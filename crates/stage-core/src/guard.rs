@@ -68,7 +68,9 @@ fn readonly() -> &'static [Rule] {
                 r"\b(rm|mv|cp|ln|chmod|chown|chflags|touch|mkdir|rmdir|install|ditto|tee|truncate)\b|plutil\s+-(replace|insert|remove|convert)",
                 "filesystem change",
             ),
-            (r"\b(osascript|open|mdutil|sfltool|lsregister)\b", "UI/system action"),
+            (r"\b(osascript|mdutil|sfltool|lsregister)\b", "UI/system action"),
+            // The macOS `open` command (not Python's open(...)): followed by space and an argument.
+            (r"(^|[;&|`]\s*|\s)open\s+[-/\x22'$~A-Za-z]", "UI/system action (open)"),
         ])
     })
 }
@@ -170,6 +172,13 @@ mod tests {
         ] {
             assert!(!check(s, Mode::Readonly).is_empty(), "{s}");
         }
+    }
+
+    #[test]
+    fn python_open_is_not_the_open_command() {
+        assert!(check("python3 -c \"import json; json.load(open('a.json'))\"", Mode::Readonly).is_empty());
+        assert!(!check("open -a TextEdit", Mode::Readonly).is_empty());
+        assert!(!check("x; open /Applications/Foo.app", Mode::Readonly).is_empty());
     }
 
     #[test]
