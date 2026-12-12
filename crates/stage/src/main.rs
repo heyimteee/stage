@@ -86,6 +86,8 @@ enum Cmd {
     Combo {
         keys: String,
     },
+    /// Unlock the stage's lock screen with the stored stage password (never printed)
+    Unlock,
     /// Copy an app/tool already on the Mac into the stage's shared apps folder
     Deploy {
         mac_path: String,
@@ -118,6 +120,20 @@ enum Cmd {
         file: Option<PathBuf>,
         #[arg(last = true)]
         script: Vec<String>,
+    },
+    /// Copy a path that exists on the Mac (console side) into the stage account's home
+    Push {
+        mac_src: String,
+        /// Destination relative to the stage account's home
+        dest: String,
+        #[arg(long, default_value_t = 1800)]
+        timeout: u64,
+    },
+    /// Rsync a local checkout to the Mac, then into the stage account's home
+    SyncSrc {
+        local: PathBuf,
+        /// Destination relative to the stage account's home (e.g. dev/glance-v13/stage-main)
+        dest: String,
     },
     /// Install/refresh the Mac-side helpers (lab dir, runner)
     Install {
@@ -360,6 +376,7 @@ fn real_main(cli: &Cli) -> Result<i32> {
         Cmd::Type { text } => simple(cli, &cfg, json!({"op":"type","text":text})),
         Cmd::Key { name } => simple(cli, &cfg, json!({"op":"key","name":name})),
         Cmd::Combo { keys } => simple(cli, &cfg, json!({"op":"combo","keys":keys})),
+        Cmd::Unlock => simple(cli, &cfg, json!({"op":"unlock"})),
         Cmd::Deploy { mac_path, name } => {
             let n = name.clone().unwrap_or_else(|| {
                 Path::new(mac_path)
@@ -455,6 +472,30 @@ fn real_main(cli: &Cli) -> Result<i32> {
             });
             Ok(if rc == 0 { 0 } else { 1 })
         }
+        Cmd::Push {
+            mac_src,
+            dest,
+            timeout,
+        } => {
+            let v = push(&cfg, mac_src, dest, *timeout)?;
+            out(cli, &v, || v["result"].as_str().unwrap_or("").to_string());
+            Ok(0)
+        }
+        Cmd::SyncSrc { local, dest } => {
+            let name = safe_name(dest);
+            let mac_dest = format!("{}/src/{name}", cfg.mac.lab_dir);
+            mac::ssh(&cfg, &format!("mkdir -p \"$HOME/{mac_dest}\"\n"))?;
+            mac::rsync_to_mac(
+                &cfg,
+                local,
+                &mac_dest,
+                &["target/", "dist/", "dist-quick/", "node_modules/"],
+            )?;
+            let home = mac::ssh(&cfg, "echo $HOME\n")?.1.trim().to_string();
+            let v = push(&cfg, &format!("{home}/{mac_dest}"), dest, 1800)?;
+            out(cli, &v, || v["result"].as_str().unwrap_or("").to_string());
+            Ok(0)
+        }
         Cmd::Install { mac_dir } => {
             let r = mac::install(&cfg, mac_dir)?;
             // Swap the runner atomically (a running sh keeps reading the old inode).
@@ -470,6 +511,41 @@ fn real_main(cli: &Cli) -> Result<i32> {
             Ok(0)
         }
     }
+}
+
+fn safe_name(dest: &str) -> String {
+    dest.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+/// xfer + stage-side atomic replace of $HOME/<dest>.
+fn push(cfg: &Config, mac_src: &str, dest: &str, timeout: u64) -> Result<Value> {
+    if dest.is_empty()
+        || dest.starts_with('/')
+        || dest.split('/').any(|p| p == ".." || p.is_empty())
+        || dest.contains('\'')
+    {
+        bail!("push: destination must be a plain relative path inside the stage home");
+    }
+    let name = safe_name(dest);
+    let x = mac::stage_xfer(cfg, mac_src, &name)?;
+    let script = format!(
+        "set -e\nd=\"$HOME/{dest}\"\nmkdir -p \"$(dirname \"$d\")\"\nrm -rf \"$d.tmp\"\nditto '{x}' \"$d.tmp\"\nrm -rf \"$d\"\nmv \"$d.tmp\" \"$d\"\necho \"pushed $d ($(du -sh \"$d\" | cut -f1))\"\n"
+    );
+    let r = job::run(cfg, Mode::Apply, "push", &script, timeout);
+    let _ = mac::clear_xfer(cfg, &name);
+    let r = r?;
+    if r.rc != 0 {
+        bail!("push job failed (rc {}): {}", r.rc, r.output.trim());
+    }
+    Ok(json!({"ok": true, "result": r.output.trim()}))
 }
 
 fn simple(cli: &Cli, cfg: &Config, req: Value) -> Result<i32> {

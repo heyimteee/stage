@@ -237,6 +237,29 @@ fn handle(cfg: &Config, sh: &Shared, req: &Value) -> Result<Value> {
                         .map(|_| json!({"ok": true}))
                         .map_err(|e| anyhow!("{e}"))
                 }
+                "unlock" => {
+                    // Lock screen: wake it, type the stage password (never logged), Return.
+                    // The password field sits at ~50% x, ~91% y of the lock screen; a click wakes
+                    // the lock screen and focuses it. Clear whatever is in it, then type.
+                    let pw = cfg.password()?;
+                    let (w, h) = v.size();
+                    let (fx, fy) = ((w / 2) as u16, (h * 91 / 100) as u16);
+                    let e = |r: std::result::Result<(), stage_rfb::Error>| {
+                        r.map_err(|e| anyhow!("{e}"))
+                    };
+                    e(v.click(fx, fy))?;
+                    std::thread::sleep(Duration::from_millis(1500));
+                    e(v.click(fx, fy))?;
+                    std::thread::sleep(Duration::from_millis(400));
+                    e(v.combo("Command+a"))?;
+                    e(v.key(stage_rfb::keysym("BackSpace").unwrap_or(0xFF08)))?;
+                    std::thread::sleep(Duration::from_millis(300));
+                    v.type_text(pw.trim_end_matches('\n'))
+                        .map_err(|e| anyhow!("{e}"))?;
+                    v.key(stage_rfb::keysym("Return").unwrap_or(0xFF0D))
+                        .map_err(|e| anyhow!("{e}"))?;
+                    Ok(json!({"ok": true}))
+                }
                 "combo" => v
                     .combo(req["keys"].as_str().unwrap_or(""))
                     .map(|_| json!({"ok": true}))

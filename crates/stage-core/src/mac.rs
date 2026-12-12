@@ -137,6 +137,64 @@ fn check_label(l: &str) -> Result<()> {
     Ok(())
 }
 
+/// Rsync a local (Linux) directory to a console-owned path on the Mac (headless, no GUI).
+pub fn rsync_to_mac(cfg: &Config, local: &Path, mac_dest: &str, excludes: &[&str]) -> Result<()> {
+    if mac_dest.contains('\'') || mac_dest.starts_with("/Applications") {
+        return Err(Error::Config("rsync: bad destination".into()));
+    }
+    let mut cmd = Command::new("rsync");
+    cmd.args(["-a", "--delete"]);
+    for e in excludes {
+        cmd.arg(format!("--exclude={e}"));
+    }
+    let mut src = local.as_os_str().to_owned();
+    src.push("/");
+    let st = cmd
+        .arg(src)
+        .arg(format!("{}:{mac_dest}/", cfg.mac.ssh_host))
+        .status()?;
+    if !st.success() {
+        return Err(Error::Command(format!(
+            "rsync {} -> {mac_dest} failed",
+            local.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Stage a console-side path in the shared transfer folder (group-readable) for a stage job to copy.
+pub fn stage_xfer(cfg: &Config, mac_src: &str, name: &str) -> Result<String> {
+    if mac_src.contains('\'') || name.contains('/') || name.contains('\'') || name.is_empty() {
+        return Err(Error::Config("xfer: bad path or name".into()));
+    }
+    if mac_src.starts_with("/Applications/") {
+        return Err(Error::Config("xfer: never from /Applications".into()));
+    }
+    let dest = format!("{}/xfer/{name}", cfg.stage.shared);
+    ssh_ok(
+        cfg,
+        &format!(
+            "set -e; src='{mac_src}'; dest='{dest}'\n\
+             [ -e \"$src\" ] || {{ echo \"missing $src\"; exit 1; }}\n\
+             mkdir -p '{shared}/xfer'; chgrp $(stat -f %Sg '{shared}') '{shared}/xfer'; chmod 2770 '{shared}/xfer'\n\
+             rm -rf \"$dest\"; ditto \"$src\" \"$dest\"\n\
+             chgrp -R $(stat -f %Sg '{shared}') \"$dest\"; chmod -R g+rX,o-rwx \"$dest\"\n\
+             xattr -dr com.apple.quarantine \"$dest\" 2>/dev/null || true\n\
+             echo \"$dest\"\n",
+            shared = cfg.stage.shared
+        ),
+    )
+    .map(|s| s.trim().to_string())
+}
+
+/// Remove a transfer copy (console side).
+pub fn clear_xfer(cfg: &Config, name: &str) -> Result<()> {
+    if name.contains('/') || name.contains('\'') || name.is_empty() {
+        return Err(Error::Config("xfer: bad name".into()));
+    }
+    ssh_ok(cfg, &format!("rm -rf '{}/xfer/{name}'\n", cfg.stage.shared)).map(|_| ())
+}
+
 /// Copy something that already exists on the Mac (built under the console account) into the
 /// shared apps folder so the stage account can read and run it.
 pub fn deploy(cfg: &Config, mac_path: &str, name: &str) -> Result<String> {

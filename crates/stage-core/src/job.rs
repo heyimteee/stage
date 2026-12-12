@@ -65,12 +65,12 @@ pub fn run(
     }
 
     let header = format!(
-        "set -u\n[ \"$(id -un)\" = {acct} ] || exit 65\n",
+        "# stage-timeout={timeout_s}\nset -u\n[ \"$(id -un)\" = {acct} ] || exit 65\n",
         acct = cfg.stage.account
     );
     let jobs = cfg.jobs_dir();
     let res = cfg.results_dir();
-    let polls = timeout_s * 2;
+    let polls = timeout_s * 2 + 60;
     let remote = format!(
         "umask 027; cat > {jobs}/{id}.tmp && mv {jobs}/{id}.tmp {jobs}/{id}.job; \
          i=0; while [ $i -lt {polls} ]; do [ -e {res}/{id}.rc ] && break; sleep 0.5; i=$((i+1)); done; \
