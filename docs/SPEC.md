@@ -36,6 +36,14 @@ worth (see `docs/PLAN.md`).
    Only third-party labels and preference/feature switches work.
 7. RFB input is real input in the stage session and never moves the console cursor. RFB framebuffer
    capture needs no Screen Recording grant.
+8. `CGEvent.postToPid` does NOT deliver to apps in the stage (off-console) session: 0/50 moves and
+   0/10 clicks arrived, while RFB clicks through the viewer arrived 10/10. Anything that injects
+   input by posting CGEvents (Glance's vsession hidden tier) needs an in-process path or Stage's
+   viewer input inside a stage.
+9. The stage session locks itself after ~25 min idle (screen saver + password) unless the stage's
+   screen saver is off; `stage unlock` types the stored password into the lock screen.
+10. A Glance test build launched directly (not hidden) in the stage is SIGKILLed by Glance's
+   hidden watcher, by design (visible window above the hidden band).
 
 ## Rules (hard; enforced in code where possible)
 
