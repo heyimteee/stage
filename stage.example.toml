@@ -1,0 +1,14 @@
+[mac]
+ssh_host = "macbook"
+vnc_host = "192.0.2.10"
+vnc_port = 5900
+console_user = "consoleuser"
+lab_dir = "dev/stage-lab"
+
+[stage]
+name = "glance"
+account = "glance-stage"
+uid = 502
+secret_file = "~/.local/share/glance-lab/stage-account.secret"
+shared = "/Users/Shared/glance-lab"
+evidence = "~/.local/share/stage/evidence"

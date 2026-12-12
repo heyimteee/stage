@@ -1,0 +1,165 @@
+//! Console-side operations over `ssh <mac>` as the console user: install the lab helper, watchdog,
+//! snapshots, deploy. All of these are read-only towards the console session except writing files
+//! under the lab directory and the shared stage folder.
+
+use std::io::Write;
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+use crate::{Config, Error, Result};
+
+/// Run a bash script on the Mac as the console user; returns (rc, stdout+stderr).
+pub fn ssh(cfg: &Config, script: &str) -> Result<(i32, String)> {
+    let mut child = Command::new("ssh")
+        .args(["-o", "BatchMode=yes", &cfg.mac.ssh_host, "bash -s"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(script.as_bytes())?;
+    let out = child.wait_with_output()?;
+    let mut s = String::from_utf8_lossy(&out.stdout).into_owned();
+    for l in String::from_utf8_lossy(&out.stderr).lines() {
+        if !l.contains("Pseudo-terminal will not be allocated") {
+            s.push_str(l);
+            s.push('\n');
+        }
+    }
+    Ok((out.status.code().unwrap_or(1), s))
+}
+
+fn ssh_ok(cfg: &Config, script: &str) -> Result<String> {
+    let (rc, out) = ssh(cfg, script)?;
+    if rc != 0 {
+        return Err(Error::Command(format!("rc {rc}: {}", out.trim())));
+    }
+    Ok(out)
+}
+
+fn lab(cfg: &Config, args: &str) -> Result<String> {
+    ssh_ok(
+        cfg,
+        &format!(
+            "STAGE_UID={} bash \"$HOME/{}/lab.sh\" {args}\n",
+            cfg.stage.uid, cfg.mac.lab_dir
+        ),
+    )
+}
+
+fn scp(cfg: &Config, local: &Path, remote: &str) -> Result<()> {
+    let st = Command::new("scp")
+        .args(["-q", "-o", "BatchMode=yes"])
+        .arg(local)
+        .arg(format!("{}:{remote}", cfg.mac.ssh_host))
+        .status()?;
+    if !st.success() {
+        return Err(Error::Command(format!("scp {} failed", local.display())));
+    }
+    Ok(())
+}
+
+/// Copy `mac/` helpers into the lab dir and the shared folder, build the Swift tools.
+pub fn install(cfg: &Config, mac_src: &Path) -> Result<String> {
+    let lab_dir = &cfg.mac.lab_dir;
+    ssh_ok(
+        cfg,
+        &format!("mkdir -p \"$HOME/{lab_dir}\" && chmod 700 \"$HOME/{lab_dir}\"\n"),
+    )?;
+    for f in ["lab.sh", "watchprobe.swift", "consolestate.swift"] {
+        scp(cfg, &mac_src.join(f), &format!("{lab_dir}/{f}"))?;
+    }
+    for f in ["runner.sh", "boot.sh"] {
+        scp(cfg, &mac_src.join(f), &format!("{}/{f}", cfg.apps_dir()))?;
+    }
+    ssh_ok(
+        cfg,
+        &format!(
+            "set -e; cd \"$HOME/{lab_dir}\"; chmod 700 lab.sh\n\
+             for t in watchprobe consolestate; do xcrun swiftc -O $t.swift -o $t 2> $t.build.log || {{ cat $t.build.log; exit 1; }}; done\n\
+             chmod 640 {apps}/runner.sh {apps}/boot.sh\n\
+             echo installed: $(ls)\n",
+            apps = cfg.apps_dir()
+        ),
+    )
+}
+
+pub fn watch_start(cfg: &Config, secs: u64) -> Result<String> {
+    lab(cfg, &format!("watch-start {secs}"))
+}
+pub fn watch_stop(cfg: &Config) -> Result<String> {
+    lab(cfg, "watch-stop")
+}
+pub fn watch_alive(cfg: &Config) -> Result<bool> {
+    Ok(lab(cfg, "watch-alive")?.trim() == "1")
+}
+pub fn event(cfg: &Config, name: &str) -> Result<()> {
+    lab(cfg, &format!("event {name}")).map(|_| ())
+}
+pub fn report(cfg: &Config, from: Option<i64>, to: Option<i64>) -> Result<serde_json::Value> {
+    let out = lab(
+        cfg,
+        &format!(
+            "report {} {}",
+            from.unwrap_or(0),
+            to.unwrap_or(99_999_999_999)
+        ),
+    )?;
+    serde_json::from_str(out.trim())
+        .map_err(|e| Error::Command(format!("report parse: {e}: {out}")))
+}
+pub fn snap(cfg: &Config, label: &str) -> Result<serde_json::Value> {
+    check_label(label)?;
+    let out = lab(cfg, &format!("snap {label}"))?;
+    serde_json::from_str(out.trim()).map_err(|e| Error::Command(format!("snap parse: {e}: {out}")))
+}
+pub fn diff(cfg: &Config, a: &str, b: &str) -> Result<serde_json::Value> {
+    check_label(a)?;
+    check_label(b)?;
+    let out = lab(cfg, &format!("diff {a} {b}"))?;
+    serde_json::from_str(out.trim()).map_err(|e| Error::Command(format!("diff parse: {e}: {out}")))
+}
+pub fn stage_session(cfg: &Config) -> Result<bool> {
+    Ok(lab(cfg, "stage-session")?.trim() == "1")
+}
+
+fn check_label(l: &str) -> Result<()> {
+    if l.is_empty()
+        || !l
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err(Error::Config(format!("bad snapshot label {l:?}")));
+    }
+    Ok(())
+}
+
+/// Copy something that already exists on the Mac (built under the console account) into the
+/// shared apps folder so the stage account can read and run it.
+pub fn deploy(cfg: &Config, mac_path: &str, name: &str) -> Result<String> {
+    if mac_path.contains('\'') || name.contains('/') || name.contains('\'') || name.is_empty() {
+        return Err(Error::Config("deploy: bad path or name".into()));
+    }
+    if mac_path.starts_with("/Applications/") {
+        return Err(Error::Config(
+            "deploy: never from /Applications (installed apps are off limits)".into(),
+        ));
+    }
+    let dest = format!("{}/{name}", cfg.apps_dir());
+    ssh_ok(
+        cfg,
+        &format!(
+            "set -e; src='{mac_path}'; dest='{dest}'\n\
+             [ -e \"$src\" ] || {{ echo \"missing $src\"; exit 1; }}\n\
+             rm -rf \"$dest.tmp\"; ditto \"$src\" \"$dest.tmp\"\n\
+             chmod -R g+rX,o-rwx \"$dest.tmp\"; chgrp -R $(stat -f %Sg '{apps}') \"$dest.tmp\"\n\
+             xattr -dr com.apple.quarantine \"$dest.tmp\" 2>/dev/null || true\n\
+             rm -rf \"$dest\"; mv \"$dest.tmp\" \"$dest\"\n\
+             echo \"deployed $dest ($(du -sh \"$dest\" | cut -f1))\"\n",
+            apps = cfg.apps_dir()
+        ),
+    )
+}

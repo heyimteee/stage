@@ -1,0 +1,122 @@
+# Stage v0 — spec
+
+Stage gives agents a hidden, isolated macOS GUI session ("a stage") on the user's Mac, so every Glance
+test and gate runs there instead of in the user's own session. v0 is an internal tool for Glance:
+CLI first, one stage (`glance`), macOS only. A Rune GUI and other OSes come only after v0 proves its
+worth (see `docs/PLAN.md`).
+
+## Terms
+
+- **Console session**: the user's own login session on the Mac (account `consoleuser`). Never touched.
+- **Stage**: a dedicated non-admin macOS account (`glance-stage`, uid 502) logged in as a background
+  GUI session through Screen Sharing. It has its own WindowServer session and a virtual 120 Hz display
+  (1800×1169 pt @2x, no notch).
+- **Viewer**: Stage's one persistent Screen Sharing (RFB) connection to the stage. All screenshots and
+  input go through it. Keeping it connected is mandatory (see Rules R7).
+- **Runner**: the launchd agent inside the stage (`dev.glance.lab.twin-runner`) that executes job
+  scripts dropped into `/Users/Shared/glance-lab/jobs`.
+- **Job**: a POSIX sh script run as the stage account through the runner, checked by the guard first.
+- **Watchdog**: read-only monitors in the console session (frame timing, WindowServer stalls,
+  console state) plus before/after process snapshots of the console session.
+
+## Facts v0 is built on (all measured 2026-12-12, macOS 27.2.1, M4, 16 GB)
+
+1. Logging in as a non-console user over Screen Sharing (ARD auth, RFB 003.889) creates that user's
+   background GUI session; it persists after disconnect.
+2. Real cost of a stage: ~1.8 GB (`footprint` sum), idle CPU ≈ 0.
+3. Metal renders and animates in the stage; `NSView.displayLink` ticks at 8.33 ms; windows become key.
+   `CVDisplayLink` is throttled (~10 Hz) there.
+4. Screen Sharing's capture agent in the stage exits 15 s after the last viewer disconnects; any later
+   agent can't find the stage's virtual display ("display index not found") and returns black frames
+   until the stage logs out and in. → one persistent viewer.
+5. Every stage login causes one WindowServer stall burst (35–50 log lines in ~2 s) with no dropped
+   frames on the console panel. The first ever login of an account restarted ~39 console services.
+   → log in rarely; keep the stage up.
+6. Apple launchd agents cannot be disabled per account (SIP; even root overrides are pruned at login).
+   Only third-party labels and preference/feature switches work.
+7. RFB input is real input in the stage session and never moves the console cursor. RFB framebuffer
+   capture needs no Screen Recording grant.
+
+## Rules (hard; enforced in code where possible)
+
+- R1 Never act on the console user's account, apps, files, or `/Applications/Glance.app`.
+- R2 Jobs run only as the stage account; the guard refuses privilege escalation, other launchd
+  domains, the console home, machine-wide state (power, network, audio, display, location), Discord,
+  network access from the stage, name-based kills. Every job and its output is audited.
+- R3 Kill only PIDs Stage started or that belong to the stage account.
+- R4 The watchdog's verdict is attached to every run. Awake WindowServer stalls outside a stage
+  login/logout window, console display mode changes, or console frames > 50 ms attributable to a run
+  fail that run.
+- R5 Console process snapshot before and after every `up`, `down`, `reset`, and `run`; restarts,
+  extra copies, and memory change are reported.
+- R6 Admin for the stage account only with the user's explicit approval, asked when needed.
+- R7 The viewer stays connected while the stage is up; a reconnect gap must stay < 10 s. A black
+  frame on a connected viewer marks the stage `capture-broken`; recovery is `stage reset`.
+- R8 Honest output: a check that did not run is reported as not run, never as pass.
+
+## Architecture
+
+```
+Linux (agents)                                    Mac
+┌──────────────────────────┐   RFB/ARD (tailnet)  ┌─────────────────────────────────────┐
+│ stage daemon  (systemd)  │◄────────────────────►│ screensharingd → stage session      │
+│  - holds the viewer      │                      │   (glance-stage, uid 502)           │
+│  - unix socket API       │   ssh as consoleuser     │   runner (launchd WatchPaths)       │
+│ stage CLI ───────────────┼─────────────────────►│ /Users/Shared/glance-lab/{jobs,     │
+│  - jobs, deploy, watch,  │  (jobs, deploy,      │     results,apps}  (group glancelab)│
+│    snapshots, evidence   │   watchdog, snaps)   │ console: watchprobe, stall stream,  │
+└──────────────────────────┘                      │   consolestate, snap (read-only)    │
+                                                  └─────────────────────────────────────┘
+```
+
+- `crates/stage-rfb`: RFB client library (ARD auth, framebuffer, input).
+- `crates/stage-core`: config, job transport + guard, console snapshots/diff, evidence bundles.
+- `crates/stage`: the `stage` binary (CLI + `stage daemon`).
+- `mac/`: files installed on the Mac (runner, bootstrap, watchdog probe, console state, snapshot).
+
+## Config (`~/.config/stage/stage.toml`)
+
+```toml
+[mac]
+ssh_host = "macbook"
+vnc_host = "192.0.2.10"
+vnc_port = 5900
+console_user = "consoleuser"
+lab_dir = "dev/stage-lab"          # relative to the console home: watchdog + snapshots live here
+
+[stage]
+name = "glance"
+account = "glance-stage"
+uid = 502
+secret_file = "~/.local/share/glance-lab/stage-account.secret"
+shared = "/Users/Shared/glance-lab"
+evidence = "~/.local/share/stage/evidence"
+```
+
+## CLI (v0)
+
+All commands accept `--json` (machine output) and exit non-zero on failure. Exit codes: 0 ok,
+1 failure, 2 usage, 3 stage not up, 4 capture broken, 97 guard refused, 98 timeout.
+
+| Command | Does |
+|---|---|
+| `stage status` | daemon/viewer state, stage session present, capture ok, stage footprint, watchdog alive + verdict |
+| `stage up` | console snapshot; start watchdog if needed; daemon connects (creates the session if absent); wait for runner; snapshot again |
+| `stage down` | snapshot; log the stage out via a job; viewer disconnects; snapshot |
+| `stage reset` | `down` + `up` |
+| `stage exec [--apply] [--timeout S] [-f FILE \| -- SCRIPT]` | run a job (readonly mode unless `--apply`) |
+| `stage shot OUT.png [--scale N]` | full-resolution or scaled screenshot through the viewer |
+| `stage click X Y`, `move X Y`, `drag X1 Y1 X2 Y2`, `type TEXT`, `key NAME`, `combo MOD+KEY` | input through the viewer (framebuffer pixel coordinates) |
+| `stage deploy MAC_PATH [--name N]` | copy an app/tool already on the Mac into `shared/apps/N` with group read/exec |
+| `stage watch start\|stop\|report` | console watchdog control and summary |
+| `stage snap LABEL`, `stage diff A B` | console + stage process snapshots and their diff |
+| `stage run NAME [--timeout S] -- SCRIPT` | evidence-wrapped job: snapshot, watchdog mark, job, snapshot, verdict → bundle |
+| `stage daemon` | run the viewer daemon (foreground; systemd user unit provided) |
+
+## Daemon socket API
+
+Unix socket `$XDG_RUNTIME_DIR/stage/<name>.sock`, one JSON object per line each way.
+Requests: `{"op":"status"}`, `{"op":"shot","scale":4}` → `{"ok":true,"png_path":...}`,
+`{"op":"click","x":..,"y":..}`, `{"op":"move",..}`, `{"op":"drag",..}`, `{"op":"type","text":..}`,
+`{"op":"key","name":..}`, `{"op":"combo","keys":"Command+space"}`, `{"op":"connect"}`,
+`{"op":"disconnect"}`. Responses always carry `ok` and, on failure, `error`.

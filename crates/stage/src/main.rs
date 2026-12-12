@@ -1,0 +1,522 @@
+//! `stage`: CLI + viewer daemon for Stage v0 (see docs/SPEC.md).
+use anyhow::{anyhow, bail, Context, Result};
+use clap::{Parser, Subcommand};
+use serde_json::{json, Value};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use stage_core::guard::Mode;
+use stage_core::{evidence::Bundle, job, mac, Config};
+
+mod daemon;
+
+#[derive(Parser)]
+#[command(
+    name = "stage",
+    about = "Hidden macOS test sessions for agents (Stage v0)"
+)]
+struct Cli {
+    /// Config file (default ~/.config/stage/stage.toml or $STAGE_CONFIG)
+    #[arg(long, global = true)]
+    config: Option<PathBuf>,
+    /// Machine-readable output
+    #[arg(long, global = true)]
+    json: bool,
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Daemon/viewer state, stage session, capture, watchdog
+    Status {
+        /// Also measure the stage's real memory (footprint; ~10 s)
+        #[arg(long)]
+        footprint: bool,
+    },
+    /// Bring the stage up (log in if needed) with snapshots and watchdog
+    Up,
+    /// Log the stage out with snapshots
+    Down,
+    /// down + up
+    Reset,
+    /// Run a job as the stage account (readonly unless --apply)
+    Exec {
+        #[arg(long)]
+        apply: bool,
+        #[arg(long, default_value_t = 300)]
+        timeout: u64,
+        #[arg(long, default_value = "exec")]
+        name: String,
+        #[arg(short = 'f', long)]
+        file: Option<PathBuf>,
+        #[arg(last = true)]
+        script: Vec<String>,
+    },
+    /// Screenshot through the viewer
+    Shot {
+        out: PathBuf,
+        #[arg(long, default_value_t = 1)]
+        scale: u32,
+    },
+    Click {
+        x: u16,
+        y: u16,
+    },
+    Move {
+        x: u16,
+        y: u16,
+    },
+    Drag {
+        x1: u16,
+        y1: u16,
+        x2: u16,
+        y2: u16,
+    },
+    Type {
+        text: String,
+    },
+    Key {
+        name: String,
+    },
+    Combo {
+        keys: String,
+    },
+    /// Copy an app/tool already on the Mac into the stage's shared apps folder
+    Deploy {
+        mac_path: String,
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// Console watchdog: start | stop | report
+    Watch {
+        action: String,
+        #[arg(long)]
+        since_min: Option<i64>,
+    },
+    /// Console + stage process snapshot
+    Snap {
+        label: String,
+    },
+    /// Console changes between two snapshots
+    Diff {
+        a: String,
+        b: String,
+    },
+    /// Evidence-wrapped job (apply mode unless --readonly)
+    Run {
+        name: String,
+        #[arg(long)]
+        readonly: bool,
+        #[arg(long, default_value_t = 1800)]
+        timeout: u64,
+        #[arg(short = 'f', long)]
+        file: Option<PathBuf>,
+        #[arg(last = true)]
+        script: Vec<String>,
+    },
+    /// Install/refresh the Mac-side helpers (lab dir, runner)
+    Install {
+        /// Path to the repo's mac/ directory
+        #[arg(long, default_value = "mac")]
+        mac_dir: PathBuf,
+    },
+    /// Run the viewer daemon in the foreground
+    Daemon,
+}
+
+fn now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn out(cli: &Cli, v: &Value, human: impl FnOnce() -> String) {
+    if cli.json {
+        println!("{}", serde_json::to_string_pretty(v).unwrap_or_default());
+    } else {
+        println!("{}", human());
+    }
+}
+
+pub fn request(cfg: &Config, req: &Value, timeout: Duration) -> Result<Value> {
+    let path = cfg.socket_path();
+    let mut s = UnixStream::connect(&path).with_context(|| {
+        format!(
+            "daemon not reachable at {} (is `stage daemon` running?)",
+            path.display()
+        )
+    })?;
+    s.set_read_timeout(Some(timeout))?;
+    s.write_all(format!("{req}\n").as_bytes())?;
+    let mut line = String::new();
+    BufReader::new(s).read_line(&mut line)?;
+    let v: Value = serde_json::from_str(line.trim()).context("daemon reply")?;
+    if v["ok"] != json!(true) {
+        bail!("daemon: {}", v["error"].as_str().unwrap_or("unknown error"));
+    }
+    Ok(v)
+}
+
+fn script_from(file: &Option<PathBuf>, script: &[String]) -> Result<String> {
+    if let Some(f) = file {
+        return Ok(std::fs::read_to_string(f).with_context(|| format!("read {}", f.display()))?);
+    }
+    if script.is_empty() {
+        let mut s = String::new();
+        std::io::stdin().read_to_string(&mut s)?;
+        return Ok(s);
+    }
+    Ok(script.join(" ") + "\n")
+}
+
+fn wait_runner(cfg: &Config, secs: u64) -> Result<()> {
+    let start = Instant::now();
+    loop {
+        match job::run(cfg, Mode::Readonly, "ping", "id -un\n", 20) {
+            Ok(r) if r.rc == 0 && r.output.contains(&cfg.stage.account) => return Ok(()),
+            _ if start.elapsed().as_secs() > secs => bail!("runner did not answer within {secs}s"),
+            _ => std::thread::sleep(Duration::from_secs(3)),
+        }
+    }
+}
+
+fn cmd_up(cfg: &Config) -> Result<Value> {
+    let tag = stage_core::stamp();
+    let before = mac::snap(cfg, &format!("up-{tag}-a"))?;
+    if !mac::watch_alive(cfg)? {
+        mac::watch_start(cfg, 7 * 86400)?;
+    }
+    let had_session = mac::stage_session(cfg)?;
+    if !had_session {
+        mac::event(cfg, "stage-login")?;
+    }
+    request(cfg, &json!({"op":"connect"}), Duration::from_secs(60))?;
+    wait_runner(cfg, 120)?;
+    std::thread::sleep(Duration::from_secs(if had_session { 1 } else { 20 }));
+    let after = mac::snap(cfg, &format!("up-{tag}-b"))?;
+    let diff = mac::diff(cfg, &format!("up-{tag}-a"), &format!("up-{tag}-b"))?;
+    let st = request(cfg, &json!({"op":"status"}), Duration::from_secs(10))?;
+    Ok(
+        json!({"logged_in_now": !had_session, "before": before, "after": after, "console_diff": diff, "viewer": st}),
+    )
+}
+
+fn cmd_down(cfg: &Config) -> Result<Value> {
+    let tag = stage_core::stamp();
+    let before = mac::snap(cfg, &format!("down-{tag}-a"))?;
+    let _ = request(cfg, &json!({"op":"disconnect"}), Duration::from_secs(20));
+    if mac::stage_session(cfg)? {
+        mac::event(cfg, "stage-logout")?;
+        let script = "( sleep 2; osascript -e 'tell application \"loginwindow\" to «event aevtrlgo»' ) >/dev/null 2>&1 &\necho logout-scheduled\n";
+        job::run(cfg, Mode::Apply, "logout", script, 30)?;
+        let t = Instant::now();
+        while mac::stage_session(cfg)? {
+            if t.elapsed().as_secs() > 90 {
+                bail!("stage session still present 90 s after logout");
+            }
+            std::thread::sleep(Duration::from_secs(3));
+        }
+    }
+    std::thread::sleep(Duration::from_secs(5));
+    let after = mac::snap(cfg, &format!("down-{tag}-b"))?;
+    let diff = mac::diff(cfg, &format!("down-{tag}-a"), &format!("down-{tag}-b"))?;
+    Ok(json!({"before": before, "after": after, "console_diff": diff}))
+}
+
+fn footprint(cfg: &Config) -> Result<Value> {
+    let s = format!(
+        "P=$(ps -axo uid=,pid= | awk '$1=={}{{print $2}}' | tr '\\n' ' ')\nfootprint --noCategories $P 2>/dev/null | awk '/Summary Footprint/{{print $3, $4}}'\n",
+        cfg.stage.uid
+    );
+    let r = job::run(cfg, Mode::Readonly, "footprint", &s, 120)?;
+    Ok(json!(r.output.trim()))
+}
+
+fn main() {
+    let cli = Cli::parse();
+    let code = match real_main(&cli) {
+        Ok(c) => c,
+        Err(e) => {
+            let code = if let Some(se) = e.downcast_ref::<stage_core::Error>() {
+                match se {
+                    stage_core::Error::Refused(_) => 97,
+                    stage_core::Error::Timeout(_) => 98,
+                    _ => 1,
+                }
+            } else if e.to_string().contains("capture-broken") {
+                4
+            } else {
+                1
+            };
+            if cli.json {
+                println!("{}", json!({"ok": false, "error": format!("{e:#}")}));
+            } else {
+                eprintln!("stage: {e:#}");
+            }
+            code
+        }
+    };
+    std::process::exit(code);
+}
+
+fn real_main(cli: &Cli) -> Result<i32> {
+    let cfg = Config::load(cli.config.as_deref())?;
+    match &cli.cmd {
+        Cmd::Daemon => {
+            daemon::run(cfg)?;
+            Ok(0)
+        }
+        Cmd::Status { footprint: fp } => {
+            let viewer = request(&cfg, &json!({"op":"status"}), Duration::from_secs(10))
+                .unwrap_or_else(|e| json!({"error": format!("{e:#}")}));
+            let session = mac::stage_session(&cfg)?;
+            let watch = mac::report(&cfg, Some(now() - 600), None)?;
+            let mut v = json!({"stage": cfg.stage.name, "session": session, "viewer": viewer, "console_last_10min": watch});
+            if *fp {
+                v["stage_footprint"] = footprint(&cfg)?;
+            }
+            out(cli, &v, || {
+                serde_json::to_string_pretty(&v).unwrap_or_default()
+            });
+            Ok(0)
+        }
+        Cmd::Up => {
+            let v = cmd_up(&cfg)?;
+            out(cli, &v, || {
+                serde_json::to_string_pretty(&v).unwrap_or_default()
+            });
+            Ok(0)
+        }
+        Cmd::Down => {
+            let v = cmd_down(&cfg)?;
+            out(cli, &v, || {
+                serde_json::to_string_pretty(&v).unwrap_or_default()
+            });
+            Ok(0)
+        }
+        Cmd::Reset => {
+            let d = cmd_down(&cfg)?;
+            let u = cmd_up(&cfg)?;
+            let v = json!({"down": d, "up": u});
+            out(cli, &v, || {
+                serde_json::to_string_pretty(&v).unwrap_or_default()
+            });
+            Ok(0)
+        }
+        Cmd::Exec {
+            apply,
+            timeout,
+            name,
+            file,
+            script,
+        } => {
+            let s = script_from(file, script)?;
+            let r = job::run(
+                &cfg,
+                if *apply { Mode::Apply } else { Mode::Readonly },
+                name,
+                &s,
+                *timeout,
+            )?;
+            if cli.json {
+                println!(
+                    "{}",
+                    json!({"ok": r.rc == 0, "rc": r.rc, "id": r.id, "output": r.output})
+                );
+            } else {
+                print!("{}", r.output);
+            }
+            Ok(r.rc.clamp(0, 255))
+        }
+        Cmd::Shot { out: path, scale } => {
+            let abs = std::path::absolute(path)?;
+            let v = request(
+                &cfg,
+                &json!({"op":"shot","scale":scale,"path":abs}),
+                Duration::from_secs(90),
+            )?;
+            out(cli, &v, || {
+                format!(
+                    "{} (nonblack {:.3})",
+                    v["png_path"].as_str().unwrap_or(""),
+                    v["nonblack"].as_f64().unwrap_or(0.0)
+                )
+            });
+            Ok(0)
+        }
+        Cmd::Click { x, y } => simple(cli, &cfg, json!({"op":"click","x":x,"y":y})),
+        Cmd::Move { x, y } => simple(cli, &cfg, json!({"op":"move","x":x,"y":y})),
+        Cmd::Drag { x1, y1, x2, y2 } => simple(
+            cli,
+            &cfg,
+            json!({"op":"drag","x1":x1,"y1":y1,"x2":x2,"y2":y2}),
+        ),
+        Cmd::Type { text } => simple(cli, &cfg, json!({"op":"type","text":text})),
+        Cmd::Key { name } => simple(cli, &cfg, json!({"op":"key","name":name})),
+        Cmd::Combo { keys } => simple(cli, &cfg, json!({"op":"combo","keys":keys})),
+        Cmd::Deploy { mac_path, name } => {
+            let n = name.clone().unwrap_or_else(|| {
+                Path::new(mac_path)
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            });
+            let r = mac::deploy(&cfg, mac_path, &n)?;
+            out(cli, &json!({"ok": true, "result": r.trim()}), || {
+                r.trim().to_string()
+            });
+            Ok(0)
+        }
+        Cmd::Watch { action, since_min } => {
+            let v = match action.as_str() {
+                "start" => json!(mac::watch_start(&cfg, 7 * 86400)?.trim()),
+                "stop" => json!(mac::watch_stop(&cfg)?.trim()),
+                "report" => mac::report(&cfg, since_min.map(|m| now() - m * 60), None)?,
+                other => bail!("watch: unknown action {other} (start|stop|report)"),
+            };
+            out(cli, &v, || {
+                serde_json::to_string_pretty(&v).unwrap_or_default()
+            });
+            Ok(0)
+        }
+        Cmd::Snap { label } => {
+            let v = mac::snap(&cfg, label)?;
+            out(cli, &v, || v.to_string());
+            Ok(0)
+        }
+        Cmd::Diff { a, b } => {
+            let v = mac::diff(&cfg, a, b)?;
+            out(cli, &v, || {
+                serde_json::to_string_pretty(&v).unwrap_or_default()
+            });
+            Ok(0)
+        }
+        Cmd::Run {
+            name,
+            readonly,
+            timeout,
+            file,
+            script,
+        } => {
+            let s = script_from(file, script)?;
+            let b = Bundle::create(&cfg, name)?;
+            b.write("script.sh", &s)?;
+            let tag = b
+                .dir
+                .file_name()
+                .map(|s| {
+                    s.to_string_lossy()
+                        .replace(|c: char| !c.is_ascii_alphanumeric() && c != '-', "")
+                })
+                .unwrap_or_default();
+            mac::snap(&cfg, &format!("{tag}-a"))?;
+            let t0 = now();
+            let r = job::run(
+                &cfg,
+                if *readonly {
+                    Mode::Readonly
+                } else {
+                    Mode::Apply
+                },
+                name,
+                &s,
+                *timeout,
+            );
+            let t1 = now();
+            mac::snap(&cfg, &format!("{tag}-b"))?;
+            let diff = mac::diff(&cfg, &format!("{tag}-a"), &format!("{tag}-b"))?;
+            let watch = mac::report(&cfg, Some(t0), Some(t1 + 10))?;
+            let (rc, output, jid) = match &r {
+                Ok(j) => (j.rc, j.output.clone(), j.id.clone()),
+                Err(e) => (-1, format!("{e:#}"), String::new()),
+            };
+            b.write("output.txt", &output)?;
+            let console = if watch["windows"].as_u64().unwrap_or(0) == 0 {
+                "not-measured (run shorter than one 10 s watchdog window)".to_string()
+            } else {
+                watch["verdict"].as_str().unwrap_or("?").to_string()
+            };
+            let v = json!({"name": name, "job_id": jid, "rc": rc, "started": t0, "ended": t1,
+                           "console_watchdog": watch, "console_verdict": console, "console_diff": diff,
+                           "bundle": b.dir});
+            b.write_json("verdict.json", &v)?;
+            let _ = Bundle::prune(&cfg, 30);
+            out(cli, &v, || {
+                format!(
+                    "{output}\n--- stage run {name}: rc={rc}, console={console}, bundle={}",
+                    b.dir.display()
+                )
+            });
+            Ok(if rc == 0 { 0 } else { 1 })
+        }
+        Cmd::Install { mac_dir } => {
+            let r = mac::install(&cfg, mac_dir)?;
+            // Swap the runner atomically (a running sh keeps reading the old inode).
+            let s = format!(
+                "cp {apps}/runner.sh \"$HOME/Library/glance-lab/runner.sh.new\" && chmod 700 \"$HOME/Library/glance-lab/runner.sh.new\" && mv \"$HOME/Library/glance-lab/runner.sh.new\" \"$HOME/Library/glance-lab/runner.sh\" && echo runner-updated\n",
+                apps = cfg.apps_dir()
+            );
+            let j = job::run(&cfg, Mode::Apply, "install-runner", &s, 60);
+            let v = json!({"mac": r.trim(), "runner": j.map(|j| j.output.trim().to_string()).unwrap_or_else(|e| format!("not updated: {e}"))});
+            out(cli, &v, || {
+                serde_json::to_string_pretty(&v).unwrap_or_default()
+            });
+            Ok(0)
+        }
+    }
+}
+
+fn simple(cli: &Cli, cfg: &Config, req: Value) -> Result<i32> {
+    let v = request(cfg, &req, Duration::from_secs(60))?;
+    out(cli, &v, || "ok".into());
+    Ok(0)
+}
+
+// Shared bits for the daemon module.
+pub struct Shared {
+    pub want_up: AtomicBool,
+    pub reconnects: AtomicU64,
+    pub viewer: Mutex<Option<stage_rfb::Viewer>>,
+    pub state: Mutex<Value>,
+}
+
+pub fn shared() -> Arc<Shared> {
+    Arc::new(Shared {
+        want_up: AtomicBool::new(false),
+        reconnects: AtomicU64::new(0),
+        viewer: Mutex::new(None),
+        state: Mutex::new(json!({})),
+    })
+}
+
+pub fn listener(path: &Path) -> Result<UnixListener> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    if path.exists() {
+        if UnixStream::connect(path).is_ok() {
+            return Err(anyhow!(
+                "another daemon is already listening on {}",
+                path.display()
+            ));
+        }
+        std::fs::remove_file(path)?;
+    }
+    Ok(UnixListener::bind(path)?)
+}
+
+pub fn set_state(sh: &Shared, k: &str, v: Value) {
+    if let Ok(mut s) = sh.state.lock() {
+        s[k] = v;
+    }
+}
+
+pub fn ordering() -> Ordering {
+    Ordering::SeqCst
+}

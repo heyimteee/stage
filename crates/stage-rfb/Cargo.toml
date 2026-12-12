@@ -1,0 +1,22 @@
+[package]
+name = "stage-rfb"
+version = "0.1.0"
+edition = "2021"
+license = "UNLICENSED"
+publish = false
+
+[dependencies]
+aes = "0.8"
+md-5 = "0.10"
+num-bigint = "0.4"
+num-traits = "0.2"
+png = "0.17"
+rand = "0.8"
+thiserror = "2"
+
+[dev-dependencies]
+aes = "0.8"
+md-5 = "0.10"
+num-bigint = "0.4"
+num-traits = "0.2"
+png = "0.17"

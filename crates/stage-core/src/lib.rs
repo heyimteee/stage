@@ -1,0 +1,33 @@
+//! Stage core: configuration, guarded job transport, console snapshots, evidence bundles.
+//! Everything here talks to the Mac over `ssh <mac.ssh_host>` as the console user; jobs reach the
+//! stage account only through the shared jobs folder and the in-stage runner.
+#![forbid(unsafe_code)]
+
+pub mod config;
+pub mod evidence;
+pub mod guard;
+pub mod job;
+pub mod mac;
+
+pub use config::Config;
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("config: {0}")]
+    Config(String),
+    #[error("guard refused:\n  {}", .0.join("\n  "))]
+    Refused(Vec<String>),
+    #[error("timeout: {0}")]
+    Timeout(String),
+    #[error("ssh/command failed: {0}")]
+    Command(String),
+    #[error("io: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// Local timestamp used in ids and logs: 20261212-191500.
+pub fn stamp() -> String {
+    chrono::Local::now().format("%Y%m%d-%H%M%S").to_string()
+}

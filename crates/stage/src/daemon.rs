@@ -1,0 +1,294 @@
+//! Viewer daemon: holds the one persistent Screen Sharing connection to the stage (SPEC R7),
+//! reconnects within seconds, keeps it alive, and serves screenshots/input over a unix socket.
+//! "want up" is persisted so a daemon restart does not log a stopped stage back in.
+
+use anyhow::{anyhow, Result};
+use serde_json::{json, Value};
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use stage_core::config::expand;
+use stage_core::Config;
+use stage_rfb::{Credentials, Viewer};
+
+use crate::{listener, ordering, set_state, shared, Shared};
+
+fn want_file(cfg: &Config) -> PathBuf {
+    expand(&format!("~/.local/state/stage/{}.want", cfg.stage.name))
+}
+
+fn persist_want(cfg: &Config, up: bool) {
+    let f = want_file(cfg);
+    if let Some(d) = f.parent() {
+        let _ = std::fs::create_dir_all(d);
+    }
+    let _ = std::fs::write(f, if up { "up\n" } else { "down\n" });
+}
+
+fn epoch() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn log(msg: &str) {
+    eprintln!("{} stage-daemon: {msg}", chrono_like());
+}
+
+fn chrono_like() -> String {
+    stage_core::stamp()
+}
+
+const BLACK: f64 = 0.002;
+
+fn connect(cfg: &Config, sh: &Shared) -> Result<()> {
+    let creds = Credentials {
+        user: cfg.stage.account.clone(),
+        password: cfg.password()?,
+    };
+    let v = Viewer::connect(
+        &cfg.mac.vnc_host,
+        cfg.mac.vnc_port,
+        &creds,
+        Duration::from_secs(20),
+    )
+    .map_err(|e| anyhow!("connect: {e}"))?;
+    let (w, h) = v.size();
+    set_state(sh, "size", json!([w, h]));
+    set_state(sh, "connected_since", json!(epoch()));
+    // Give a freshly created session time to draw, then verify capture works.
+    let mut nonblack = 0.0;
+    for _ in 0..6 {
+        if let Ok(f) = v.capture(Duration::from_secs(30)) {
+            nonblack = f.nonblack_fraction();
+            if nonblack >= BLACK {
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_secs(3));
+    }
+    set_state(sh, "capture_ok", json!(nonblack >= BLACK));
+    set_state(sh, "last_nonblack", json!(nonblack));
+    *sh.viewer.lock().unwrap() = Some(v);
+    log(&format!(
+        "connected {w}x{h}, capture nonblack={nonblack:.3}"
+    ));
+    Ok(())
+}
+
+fn supervisor(cfg: Config, sh: Arc<Shared>) {
+    let mut last_keepalive = Instant::now();
+    let mut backoff = 1u64;
+    loop {
+        std::thread::sleep(Duration::from_secs(1));
+        let want = sh.want_up.load(ordering());
+        let alive = sh
+            .viewer
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|v| v.is_alive())
+            .unwrap_or(false);
+        if want && !alive {
+            if sh.viewer.lock().unwrap().take().is_some() {
+                sh.reconnects.fetch_add(1, ordering());
+                log("viewer connection lost; reconnecting");
+            }
+            set_state(&sh, "connected", json!(false));
+            match connect(&cfg, &sh) {
+                Ok(()) => {
+                    set_state(&sh, "connected", json!(true));
+                    backoff = 1;
+                }
+                Err(e) => {
+                    set_state(&sh, "last_error", json!(format!("{e:#}")));
+                    log(&format!("{e:#}; retry in {backoff}s"));
+                    std::thread::sleep(Duration::from_secs(backoff));
+                    backoff = (backoff * 2).min(8);
+                }
+            }
+        } else if !want && alive {
+            if let Some(v) = sh.viewer.lock().unwrap().take() {
+                v.close();
+            }
+            set_state(&sh, "connected", json!(false));
+            log("disconnected (stage wanted down)");
+        } else if alive && last_keepalive.elapsed() >= Duration::from_secs(3) {
+            if let Some(v) = sh.viewer.lock().unwrap().as_ref() {
+                let _ = v.keepalive();
+            }
+            last_keepalive = Instant::now();
+        }
+    }
+}
+
+fn u16_of(v: &Value, k: &str) -> Result<u16> {
+    v[k].as_u64()
+        .and_then(|x| u16::try_from(x).ok())
+        .ok_or_else(|| anyhow!("missing/invalid {k}"))
+}
+
+fn handle(cfg: &Config, sh: &Shared, req: &Value) -> Result<Value> {
+    let op = req["op"].as_str().unwrap_or("");
+    match op {
+        "status" => {
+            let st = sh.state.lock().unwrap().clone();
+            let mut v = json!({"ok": true, "want_up": sh.want_up.load(ordering()), "reconnects": sh.reconnects.load(ordering())});
+            if let Value::Object(m) = st {
+                for (k, x) in m {
+                    v[k] = x;
+                }
+            }
+            Ok(v)
+        }
+        "connect" => {
+            sh.want_up.store(true, ordering());
+            persist_want(cfg, true);
+            let t = Instant::now();
+            while t.elapsed() < Duration::from_secs(50) {
+                if sh
+                    .viewer
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .map(|v| v.is_alive())
+                    .unwrap_or(false)
+                {
+                    return Ok(json!({"ok": true, "connected": true}));
+                }
+                std::thread::sleep(Duration::from_millis(500));
+            }
+            Err(anyhow!("viewer did not connect within 50 s"))
+        }
+        "disconnect" => {
+            sh.want_up.store(false, ordering());
+            persist_want(cfg, false);
+            if let Some(v) = sh.viewer.lock().unwrap().take() {
+                v.close();
+            }
+            set_state(sh, "connected", json!(false));
+            Ok(json!({"ok": true}))
+        }
+        _ => {
+            let guard = sh.viewer.lock().unwrap();
+            let v = guard
+                .as_ref()
+                .filter(|v| v.is_alive())
+                .ok_or_else(|| anyhow!("stage not up (viewer not connected)"))?;
+            match op {
+                "shot" => {
+                    let scale = req["scale"].as_u64().unwrap_or(1).clamp(1, 16) as u32;
+                    let f = v
+                        .capture(Duration::from_secs(60))
+                        .map_err(|e| anyhow!("capture: {e}"))?;
+                    let nb = f.nonblack_fraction();
+                    let path = req["path"].as_str().map(PathBuf::from).unwrap_or_else(|| {
+                        cfg.evidence_root()
+                            .join("shots")
+                            .join(format!("{}.png", stage_core::stamp()))
+                    });
+                    if let Some(d) = path.parent() {
+                        std::fs::create_dir_all(d)?;
+                    }
+                    std::fs::write(&path, f.to_png(scale))?;
+                    set_state(sh, "last_nonblack", json!(nb));
+                    set_state(sh, "capture_ok", json!(nb >= BLACK));
+                    if nb < BLACK {
+                        return Err(anyhow!(
+                            "capture-broken: black frame saved to {}; run `stage reset`",
+                            path.display()
+                        ));
+                    }
+                    Ok(
+                        json!({"ok": true, "png_path": path, "nonblack": nb, "width": f.width, "height": f.height}),
+                    )
+                }
+                "click" => v
+                    .click(u16_of(req, "x")?, u16_of(req, "y")?)
+                    .map(|_| json!({"ok": true}))
+                    .map_err(|e| anyhow!("{e}")),
+                "move" => v
+                    .move_to(u16_of(req, "x")?, u16_of(req, "y")?)
+                    .map(|_| json!({"ok": true}))
+                    .map_err(|e| anyhow!("{e}")),
+                "drag" => v
+                    .drag(
+                        u16_of(req, "x1")?,
+                        u16_of(req, "y1")?,
+                        u16_of(req, "x2")?,
+                        u16_of(req, "y2")?,
+                        20,
+                    )
+                    .map(|_| json!({"ok": true}))
+                    .map_err(|e| anyhow!("{e}")),
+                "type" => v
+                    .type_text(req["text"].as_str().unwrap_or(""))
+                    .map(|_| json!({"ok": true}))
+                    .map_err(|e| anyhow!("{e}")),
+                "key" => {
+                    let name = req["name"].as_str().unwrap_or("");
+                    let ks =
+                        stage_rfb::keysym(name).ok_or_else(|| anyhow!("unknown key {name:?}"))?;
+                    v.key(ks)
+                        .map(|_| json!({"ok": true}))
+                        .map_err(|e| anyhow!("{e}"))
+                }
+                "combo" => v
+                    .combo(req["keys"].as_str().unwrap_or(""))
+                    .map(|_| json!({"ok": true}))
+                    .map_err(|e| anyhow!("{e}")),
+                other => Err(anyhow!("unknown op {other:?}")),
+            }
+        }
+    }
+}
+
+fn serve(cfg: &Config, sh: &Shared, s: UnixStream) {
+    let _ = s.set_read_timeout(Some(Duration::from_secs(30)));
+    let mut w = match s.try_clone() {
+        Ok(w) => w,
+        Err(_) => return,
+    };
+    let mut line = String::new();
+    if BufReader::new(s).read_line(&mut line).is_err() {
+        return;
+    }
+    let reply = match serde_json::from_str::<Value>(line.trim()) {
+        Ok(req) => handle(cfg, sh, &req)
+            .unwrap_or_else(|e| json!({"ok": false, "error": format!("{e:#}")})),
+        Err(e) => json!({"ok": false, "error": format!("bad request: {e}")}),
+    };
+    let _ = w.write_all(format!("{reply}\n").as_bytes());
+}
+
+pub fn run(cfg: Config) -> Result<()> {
+    let sh = shared();
+    let want = std::fs::read_to_string(want_file(&cfg))
+        .map(|s| s.trim() == "up")
+        .unwrap_or(false);
+    sh.want_up.store(want, ordering());
+    set_state(&sh, "connected", json!(false));
+    let lst = listener(&cfg.socket_path())?;
+    log(&format!(
+        "listening on {} (want_up={want})",
+        cfg.socket_path().display()
+    ));
+    {
+        let (cfg, sh) = (cfg.clone(), sh.clone());
+        std::thread::spawn(move || supervisor(cfg, sh));
+    }
+    for s in lst.incoming() {
+        match s {
+            Ok(s) => {
+                let (cfg, sh) = (cfg.clone(), sh.clone());
+                std::thread::spawn(move || serve(&cfg, &sh, s));
+            }
+            Err(e) => log(&format!("accept: {e}")),
+        }
+    }
+    Ok(())
+}
