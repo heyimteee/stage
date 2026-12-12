@@ -485,12 +485,54 @@ fn real_main(cli: &Cli) -> Result<i32> {
             let name = safe_name(dest);
             let mac_dest = format!("{}/src/{name}", cfg.mac.lab_dir);
             mac::ssh(&cfg, &format!("mkdir -p \"$HOME/{mac_dest}\"\n"))?;
-            mac::rsync_to_mac(
-                &cfg,
-                local,
-                &mac_dest,
-                &["target/", "dist/", "dist-quick/", "node_modules/"],
-            )?;
+            let worktree = local.join(".git").is_file();
+            let mut excludes = vec![
+                "target/",
+                "dist/",
+                "dist-quick/",
+                "node_modules/",
+                "tools/vsession/build/",
+            ];
+            if worktree {
+                excludes.push(".git");
+            }
+            mac::rsync_to_mac(&cfg, local, &mac_dest, &excludes)?;
+            if worktree {
+                // A linked worktree's .git is a pointer to this machine; ship a standalone clone's
+                // .git (HEAD at the worktree's commit) so git works inside the stage.
+                let tmp =
+                    std::env::temp_dir().join(format!("stage-gitclone-{}", std::process::id()));
+                let _ = std::fs::remove_dir_all(&tmp);
+                let st = std::process::Command::new("git")
+                    .args(["clone", "-q", "--no-checkout", "--no-hardlinks"])
+                    .arg(local)
+                    .arg(&tmp)
+                    .status()?;
+                if !st.success() {
+                    bail!("git clone of worktree {} failed", local.display());
+                }
+                let head = std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(local)
+                    .args(["rev-parse", "HEAD"])
+                    .output()?;
+                let head = String::from_utf8_lossy(&head.stdout).trim().to_string();
+                let _ = std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(&tmp)
+                    .args(["update-ref", "HEAD", &head])
+                    .status();
+                let _ = std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(&tmp)
+                    .args(["read-tree", "HEAD"])
+                    .status();
+                mac::ssh(&cfg, &format!("g=\"$HOME/{mac_dest}/.git\"; [ -f \"$g\" ] && rm -f \"$g\"; mkdir -p \"$g\"\n"))?;
+                let r =
+                    mac::rsync_to_mac(&cfg, &tmp.join(".git"), &format!("{mac_dest}/.git"), &[]);
+                let _ = std::fs::remove_dir_all(&tmp);
+                r?;
+            }
             let home = mac::ssh(&cfg, "echo $HOME\n")?.1.trim().to_string();
             let v = push(&cfg, &format!("{home}/{mac_dest}"), dest, 1800)?;
             out(cli, &v, || v["result"].as_str().unwrap_or("").to_string());
@@ -537,7 +579,7 @@ fn push(cfg: &Config, mac_src: &str, dest: &str, timeout: u64) -> Result<Value> 
     let name = safe_name(dest);
     let x = mac::stage_xfer(cfg, mac_src, &name)?;
     let script = format!(
-        "set -e\nd=\"$HOME/{dest}\"\nmkdir -p \"$(dirname \"$d\")\"\nrm -rf \"$d.tmp\"\nditto '{x}' \"$d.tmp\"\nfor k in dist dist-quick target; do if [ -d \"$d/$k\" ] && [ ! -e \"$d.tmp/$k\" ]; then mv \"$d/$k\" \"$d.tmp/$k\"; fi; done\nrm -rf \"$d\"\nmv \"$d.tmp\" \"$d\"\necho \"pushed $d ($(du -sh \"$d\" | cut -f1))\"\n"
+        "set -e\nd=\"$HOME/{dest}\"\nmkdir -p \"$(dirname \"$d\")\"\nrm -rf \"$d.tmp\"\nditto '{x}' \"$d.tmp\"\nfor k in dist dist-quick target tools/vsession/build; do if [ -d \"$d/$k\" ] && [ ! -e \"$d.tmp/$k\" ]; then mv \"$d/$k\" \"$d.tmp/$k\"; fi; done\nrm -rf \"$d\"\nmv \"$d.tmp\" \"$d\"\necho \"pushed $d ($(du -sh \"$d\" | cut -f1))\"\n"
     );
     let r = job::run(cfg, Mode::Apply, "push", &script, timeout);
     let _ = mac::clear_xfer(cfg, &name);
