@@ -24,7 +24,7 @@ rm -f "$hw/VIOLATION"
 if [ -f "$hw/watch.pid" ] && kill -0 "$(cat "$hw/watch.pid")" 2>/dev/null; then
     echo "watcher running"
 else
-    nohup "$hw/hidden-watch" --interval 0.1 --seconds 43200 >/dev/null 2>&1 < /dev/null &
+    (cd "$hw" && exec nohup ./hidden-watch --interval 0.1 --seconds 43200 >/dev/null 2>&1 < /dev/null) &
     echo $! > "$hw/watch.pid"
     echo "watcher started"
 fi
