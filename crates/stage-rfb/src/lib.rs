@@ -1009,6 +1009,11 @@ impl Viewer {
         }
     }
 
+    /// One key transition (press or release), for callers that time their own down/up.
+    pub fn key_event(&self, down: bool, keysym: u32) -> Result<(), Error> {
+        self.send_key(down, keysym)
+    }
+
     fn send_key(&self, down: bool, keysym: u32) -> Result<(), Error> {
         self.write_bytes(&encode_key_event(down, keysym))
     }

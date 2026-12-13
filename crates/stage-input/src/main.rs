@@ -13,6 +13,12 @@
 //! show a "screen is being controlled" banner, which dismisses an open menu. `--settle S`
 //! (default 1.0) waits after connecting so the banner is up before the first action.
 //! The stage password is read from $HOME/.stage-input.secret (mode 0600, the stage's own file).
+//!
+//!   stage-input [--settle S] serve
+//! keeps ONE connection and reads one action per stdin line, answering `ok` or `err MESSAGE` on
+//! stdout after the event is sent: move X Y | down X Y | up X Y | scroll X Y TICKS |
+//! keydown NAME | keyup NAME | key NAME | quit. A move while the button is down keeps it down
+//! (a drag). EOF or `quit` releases anything still held and closes the connection.
 #![forbid(unsafe_code)]
 use std::time::Duration;
 
@@ -66,6 +72,12 @@ fn main() {
         rest.drain(0..2);
     }
     std::thread::sleep(Duration::from_secs_f64(settle.clamp(0.0, 10.0)));
+    if rest.first().map(String::as_str) == Some("serve") {
+        serve(&v, scale);
+        std::thread::sleep(Duration::from_millis(150));
+        v.close();
+        return;
+    }
     let mut result: Result<(), stage_rfb::Error> = Ok(());
     for action in rest.split(|a| a == ",") {
         if action.is_empty() {
@@ -147,5 +159,103 @@ fn main() {
     v.close();
     if let Err(e) = r {
         die(&format!("{e}"));
+    }
+}
+
+/// The line protocol behind `serve`. Every answer is written after the event went out, so the
+/// caller can time down/up and key transitions exactly as it would with CGEventPost.
+fn serve(v: &Viewer, scale: f64) {
+    use std::io::{BufRead, Write};
+    let stdin = std::io::stdin();
+    let mut stdout = std::io::stdout();
+    let mut buttons: u8 = 0;
+    let mut last = (0u16, 0u16);
+    let mut held_keys: Vec<u32> = Vec::new();
+    for line in stdin.lock().lines() {
+        let Ok(line) = line else { break };
+        let words: Vec<&str> = line.split_whitespace().collect();
+        let Some(&verb) = words.first() else { continue };
+        if verb == "quit" {
+            break;
+        }
+        let point = |i: usize| -> Option<u16> {
+            words
+                .get(i)
+                .and_then(|s| s.parse::<f64>().ok())
+                .map(|p| (p * scale).round().clamp(0.0, 65535.0) as u16)
+        };
+        let xy = || -> Result<(u16, u16), String> {
+            Ok((point(1).ok_or("missing x")?, point(2).ok_or("missing y")?))
+        };
+        let key = |i: usize| -> Result<u32, String> {
+            let name = words.get(i).ok_or("missing key")?;
+            keysym(name).ok_or_else(|| format!("unknown key {name}"))
+        };
+        let result: Result<(), String> = (|| match verb {
+            "move" => {
+                last = xy()?;
+                v.pointer(last.0, last.1, buttons)
+                    .map_err(|e| e.to_string())
+            }
+            "down" => {
+                last = xy()?;
+                buttons |= 1;
+                v.pointer(last.0, last.1, buttons)
+                    .map_err(|e| e.to_string())
+            }
+            "up" => {
+                last = xy()?;
+                buttons &= !1;
+                v.pointer(last.0, last.1, buttons)
+                    .map_err(|e| e.to_string())
+            }
+            "scroll" => {
+                last = xy()?;
+                let ticks: i32 = words
+                    .get(3)
+                    .and_then(|s| s.parse().ok())
+                    .ok_or("scroll needs TICKS")?;
+                // RFB wheel: button 4 (mask 8) up, button 5 (mask 16) down.
+                let wheel: u8 = if ticks < 0 { 8 } else { 16 };
+                v.pointer(last.0, last.1, buttons)
+                    .map_err(|e| e.to_string())?;
+                for _ in 0..ticks.unsigned_abs().min(200) {
+                    v.pointer(last.0, last.1, buttons | wheel)
+                        .and_then(|_| v.pointer(last.0, last.1, buttons))
+                        .map_err(|e| e.to_string())?;
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+                Ok(())
+            }
+            "keydown" => {
+                let k = key(1)?;
+                held_keys.push(k);
+                v.key_event(true, k).map_err(|e| e.to_string())
+            }
+            "keyup" => {
+                let k = key(1)?;
+                held_keys.retain(|held| *held != k);
+                v.key_event(false, k).map_err(|e| e.to_string())
+            }
+            "key" => v.key(key(1)?).map_err(|e| e.to_string()),
+            other => Err(format!("unknown action {other}")),
+        })();
+        let answer = match result {
+            Ok(()) => "ok".to_owned(),
+            Err(e) => format!("err {e}"),
+        };
+        if writeln!(stdout, "{answer}")
+            .and_then(|_| stdout.flush())
+            .is_err()
+        {
+            break;
+        }
+    }
+    // Never leave a button or key held in the session.
+    for k in held_keys {
+        let _ = v.key_event(false, k);
+    }
+    if buttons != 0 {
+        let _ = v.pointer(last.0, last.1, 0);
     }
 }
