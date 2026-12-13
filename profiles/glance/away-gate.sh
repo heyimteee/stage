@@ -6,6 +6,8 @@
 # hidden fidelity half, rehearsal), exactly as before a console away run.
 set -u
 # stage-include: env.sh
+# The away run measures the dev bundle that `prepare` builds itself.
+export VSESSION_FIXED="$PWD/dist/Glance Dev.app"
 [ -d tools/vsession/peer/dist/GlancePeer.app ] || tools/vsession/peer/build.sh >/dev/null 2>&1
 
 stamp=$(date +%Y%m%d-%H%M%S)
