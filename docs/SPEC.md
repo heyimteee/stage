@@ -123,6 +123,13 @@ worth (see `docs/PLAN.md`).
    resets once if the display is not live, and the Mac sleeps again because the gate flow takes
    the stage down (fact 21). The hidden tier does not depend on it.
 
+25. A stage session whose viewer was dropped is tainted even when captures look live again after a
+   reconnect: an away run on such a revived session failed target7 graphics-after-close
+   (54.9 MB at close2s, ceiling 0) while the same run from a fresh login passed every stage
+   (21/21, 2026-12-14 03:42). `stage run` resets the session once before a job when the viewer's
+   current connection started more than 120 s after the session's login (loginwindow start), or
+   when its display is not live. `stage up` also dismisses the alerts a login re-posts.
+
 ## Rules (hard; enforced in code where possible)
 
 - R1 Never act on the console user's account, apps, files, or `/Applications/Glance.app`.

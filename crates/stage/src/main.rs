@@ -346,6 +346,65 @@ fn notifications_onscreen(cfg: &Config) -> Result<bool> {
     Ok(r.output.trim().parse::<u32>().unwrap_or(0) > 0)
 }
 
+/// When the stage session logged in (its loginwindow's start), as a Unix time.
+fn stage_login_epoch(cfg: &Config) -> Result<Option<u64>> {
+    let (_, out) = stage_core::mac::ssh(
+        cfg,
+        &format!(
+            "ps -U {} -o etime=,comm= | awk '/loginwindow/ {{print $1; exit}}'\n",
+            cfg.stage.uid
+        ),
+    )?;
+    let e = out.trim();
+    if e.is_empty() {
+        return Ok(None);
+    }
+    // [[dd-]hh:]mm:ss
+    let (days, rest) = match e.split_once('-') {
+        Some((d, r)) => (d.parse::<u64>().unwrap_or(0), r),
+        None => (0, e),
+    };
+    let parts: Vec<u64> = rest.split(':').filter_map(|p| p.parse().ok()).collect();
+    let secs = match parts.as_slice() {
+        [h, m, s] => h * 3600 + m * 60 + s,
+        [m, s] => m * 60 + s,
+        _ => return Ok(None),
+    } + days * 86_400;
+    Ok(Some((now().max(0) as u64).saturating_sub(secs)))
+}
+
+/// Dismiss the system alerts a stage login re-posts ("App Background Activity", "Extensions
+/// Added": they persist even under Do Not Disturb; SPEC fact 19): hover the top alert and click its
+/// close button, which sits at the same place for each next alert. Verified by the window list.
+fn clear_notifications(cfg: &Config) -> Result<u32> {
+    let mut dismissed = 0;
+    for _ in 0..25 {
+        if !notifications_onscreen(cfg)? {
+            break;
+        }
+        request(
+            cfg,
+            &json!({"op":"move","x":3200,"y":170}),
+            Duration::from_secs(30),
+        )?;
+        std::thread::sleep(Duration::from_millis(700));
+        request(
+            cfg,
+            &json!({"op":"click","x":2888,"y":96}),
+            Duration::from_secs(30),
+        )?;
+        std::thread::sleep(Duration::from_millis(1200));
+        dismissed += 1;
+    }
+    // Park the pointer away from the notch and the alerts.
+    let _ = request(
+        cfg,
+        &json!({"op":"move","x":1800,"y":1500}),
+        Duration::from_secs(30),
+    );
+    Ok(dismissed)
+}
+
 /// A denied or timed-out prompt can leave its windowless server app (AccessibilityUIServer,
 /// UserNotificationCenter) as the stage's front app, a false baseline for focus checks. Hand the
 /// front back to Finder through LaunchServices (`open -a`; AppleScript would raise an Automation
@@ -388,6 +447,7 @@ fn cmd_up(cfg: &Config) -> Result<Value> {
     // changes the console user's trackpad (tap to click, three-finger drag). Mirror theirs and
     // re-apply, every time (they may have changed their settings since the last up).
     let input = mirror_input(cfg).unwrap_or_else(|e| json!({"error": format!("{e:#}")}));
+    let notifications = clear_notifications(cfg).unwrap_or(0);
     std::thread::sleep(Duration::from_secs(if had_session { 1 } else { 20 }));
     let after = mac::snap(cfg, &format!("up-{tag}-b"))?;
     let diff = mac::diff(cfg, &format!("up-{tag}-a"), &format!("up-{tag}-b"))?;
@@ -396,7 +456,7 @@ fn cmd_up(cfg: &Config) -> Result<Value> {
     let changes = machine_state_changes(&state_before, &state_after);
     report_machine_state("stage up", &changes);
     Ok(
-        json!({"logged_in_now": !had_session, "unlocked": unlocked, "input_settings": input, "machine_state_changes": changes, "machine_state": state_after, "before": before, "after": after, "console_diff": diff, "viewer": st}),
+        json!({"logged_in_now": !had_session, "unlocked": unlocked, "input_settings": input, "notifications_dismissed": notifications, "machine_state_changes": changes, "machine_state": state_after, "before": before, "after": after, "console_diff": diff, "viewer": st}),
     )
 }
 
@@ -821,13 +881,25 @@ fn real_main(cli: &Cli) -> Result<i32> {
             // it for as long as any job runs.
             request(&cfg, &json!({"op":"connect"}), Duration::from_secs(150))
                 .context("connect the viewer before the job")?;
-            // A dead session display (black captures after a dropped viewer) fails the visible
-            // tier: revive it with one reset before the job rather than run on a dead screen.
-            let live = request(&cfg, &json!({"op":"status"}), Duration::from_secs(10))
-                .map(|v| v["capture_ok"] != json!(false))
-                .unwrap_or(true);
-            if !live {
-                eprintln!("stage: the stage display is not live (black captures); resetting it once before the job");
+            // A session whose viewer was ever dropped is tainted even when captures look live
+            // again: its display state differs (a run on a revived session failed graphics-memory
+            // checks a fresh login passes; SPEC fact 25). So is a dead display (black captures).
+            // Either is reset once before the job.
+            let st = request(&cfg, &json!({"op":"status"}), Duration::from_secs(10))
+                .unwrap_or(json!({}));
+            let live = st["capture_ok"] != json!(false);
+            let login = stage_login_epoch(&cfg).ok().flatten();
+            let since = st["connected_since"].as_u64();
+            let revived = matches!((login, since), (Some(l), Some(c)) if c > l + 120);
+            if !live || revived {
+                eprintln!(
+                    "stage: resetting the stage once before the job ({})",
+                    if !live {
+                        "its display is not live"
+                    } else {
+                        "its viewer was reconnected after login"
+                    }
+                );
                 cmd_down(&cfg, false)?;
                 cmd_up(&cfg)?;
             }
