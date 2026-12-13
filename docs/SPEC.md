@@ -71,6 +71,12 @@ worth (see `docs/PLAN.md`).
    it orphaned the gate's working directory: the run passed but its final journal copy failed
    (exit 2). Pushes now refuse while any stage process has its cwd inside the destination.
 
+18. With no other viewer connected, the first Screen Sharing connection's input is silently
+   dropped for a while (a cold agent; cf. fact 4): `stage-input move` left the cursor unmoved,
+   a later one sometimes worked. Measured: input goes live ~1.24 s after a 1 s settle (~2.2 s after
+   connecting), consistently from cold. stage-input now proves input is live (1-point nudge read back via
+   CGEventGetLocation, up to 5 s) before any action, and fails loudly otherwise.
+
 ## Rules (hard; enforced in code where possible)
 
 - R1 Never act on the console user's account, apps, files, or `/Applications/Glance.app`.

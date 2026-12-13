@@ -19,7 +19,7 @@
 //! stdout after the event is sent: move X Y | down X Y | up X Y | scroll X Y TICKS |
 //! keydown NAME | keyup NAME | key NAME | quit. A move while the button is down keeps it down
 //! (a drag). EOF or `quit` releases anything still held and closes the connection.
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)] // one exception: the CoreGraphics cursor readout (mod cursor)
 use std::time::Duration;
 
 use stage_rfb::{keysym, Credentials, Viewer};
@@ -42,8 +42,14 @@ fn main() {
     let secret = std::fs::read_to_string(format!("{home}/.stage-input.secret"))
         .unwrap_or_else(|e| die(&format!("read {home}/.stage-input.secret: {e}")));
     let host = std::env::var("STAGE_INPUT_HOST").unwrap_or_else(|_| "127.0.0.1".into());
-    if host != "127.0.0.1" && host != "localhost" {
-        die("stage-input only drives the local session");
+    // Only this machine: binding a socket succeeds only for one of its own addresses.
+    let local = host == "localhost"
+        || host
+            .parse::<std::net::IpAddr>()
+            .ok()
+            .is_some_and(|ip| std::net::UdpSocket::bind((ip, 0)).is_ok());
+    if !local {
+        die("stage-input only drives a session on this machine");
     }
     let creds = Credentials {
         user,
@@ -72,6 +78,12 @@ fn main() {
         rest.drain(0..2);
     }
     std::thread::sleep(Duration::from_secs_f64(settle.clamp(0.0, 10.0)));
+    // A cold Screen Sharing agent (no other viewer connected) silently drops the first input
+    // (SPEC fact 18). Prove input is live before acting, or fail loudly.
+    if let Err(e) = warm_input(&v, scale) {
+        v.close();
+        die(&e);
+    }
     if rest.first().map(String::as_str) == Some("serve") {
         serve(&v, scale);
         std::thread::sleep(Duration::from_millis(150));
@@ -257,5 +269,86 @@ fn serve(v: &Viewer, scale: f64) {
     }
     if buttons != 0 {
         let _ = v.pointer(last.0, last.1, 0);
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)] // CoreGraphics FFI: the only way to read this session's cursor
+mod cursor {
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CGPoint {
+        x: f64,
+        y: f64,
+    }
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGEventCreate(source: *const std::ffi::c_void) -> *const std::ffi::c_void;
+        fn CGEventGetLocation(event: *const std::ffi::c_void) -> CGPoint;
+    }
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFRelease(cf: *const std::ffi::c_void);
+    }
+
+    /// This session's cursor, in global points with a top-left origin (stage-input's space).
+    pub fn location() -> Option<(f64, f64)> {
+        // SAFETY: CGEventCreate(NULL) returns a new event (or NULL) that we release once; the
+        // location read has no other preconditions.
+        unsafe {
+            let event = CGEventCreate(std::ptr::null());
+            if event.is_null() {
+                return None;
+            }
+            let p = CGEventGetLocation(event);
+            CFRelease(event);
+            Some((p.x, p.y))
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+mod cursor {
+    pub fn location() -> Option<(f64, f64)> {
+        None
+    }
+}
+
+/// Nudge the cursor one point and wait until this session reports it there, re-sending for up to
+/// 5 s; then put it back. Proves the connection's input reaches the session.
+fn warm_input(v: &Viewer, scale: f64) -> Result<(), String> {
+    let Some((x, y)) = cursor::location() else {
+        if std::env::var_os("STAGE_INPUT_DEBUG").is_some() {
+            eprintln!("stage-input: no cursor readout; warm-up skipped");
+        }
+        return Ok(()); // no local readout (not macOS): nothing to prove against
+    };
+    let to_px = |p: f64| (p * scale).round().clamp(0.0, 65535.0) as u16;
+    let (tx, ty) = (if x >= 1.0 { x - 1.0 } else { x + 1.0 }, y);
+    let started = std::time::Instant::now();
+    let deadline = started + Duration::from_secs(5);
+    loop {
+        v.pointer(to_px(tx), to_px(ty), 0)
+            .map_err(|e| e.to_string())?;
+        std::thread::sleep(Duration::from_millis(100));
+        let arrived = cursor::location()
+            .is_some_and(|(cx, cy)| (cx - tx).abs() < 0.75 && (cy - ty).abs() < 0.75);
+        if arrived {
+            if std::env::var_os("STAGE_INPUT_DEBUG").is_some() {
+                eprintln!(
+                    "stage-input: input live after {} ms",
+                    started.elapsed().as_millis()
+                );
+            }
+            v.pointer(to_px(x), to_px(y), 0)
+                .map_err(|e| e.to_string())?;
+            std::thread::sleep(Duration::from_millis(50));
+            return Ok(());
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(format!(
+                "input is not reaching this session (cursor stayed at {x},{y} after 5 s of nudges)"
+            ));
+        }
     }
 }
