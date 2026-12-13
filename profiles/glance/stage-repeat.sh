@@ -57,6 +57,8 @@ for f in "$O"/run-*.txt; do
     # Every value, passes included: the pane stages from build_stages, and the open footprint.
     grep -hE "GATE build_stages=" "$f" | head -1 | grep -oE '\("(pane_build|pane_layout|pane_raster|window|present)", [0-9]+\)' | tr -d '()"' | tr '\n' ' '
     grep -hoE "open_first_mb=[0-9.]+" "$f" | head -1; echo
+    # Close-cycle memory, every value (the growth checks judge these).
+    grep -hoE "(close10_mb|close30_mb|after_mb|closed_mb|cycle=[0-9]+ closed_mb|first_close)=[0-9.]+" "$f" | awk '!seen[$0]++' | tr '\n' ' '; echo
     # Main-thread CPU for the same stages (harness builds that log it): wall >> cpu = waiting.
     grep -hE "GATE build_stages_cpu=" "$f" | head -1 | grep -oE '\("(pane_build|pane_layout|pane_raster|window|present)", [0-9]+\)' | tr -d '()"' | sed 's/^/cpu:/' | tr '\n' ' '; echo
 done
