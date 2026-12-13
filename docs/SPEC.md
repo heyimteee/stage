@@ -67,6 +67,10 @@ worth (see `docs/PLAN.md`).
 16. Jobs hold `caffeinate -i` (no idle sleep under a running job) and never a display assertion;
    scripts on a Stage host must not hold one either (`caffeinate -d` keeps the console display on).
 
+17. `push`/`sync-src` replace the destination directory (rm + rename). Done under a running gate
+   it orphaned the gate's working directory: the run passed but its final journal copy failed
+   (exit 2). Pushes now refuse while any stage process has its cwd inside the destination.
+
 ## Rules (hard; enforced in code where possible)
 
 - R1 Never act on the console user's account, apps, files, or `/Applications/Glance.app`.

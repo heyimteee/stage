@@ -695,7 +695,10 @@ fn push(cfg: &Config, mac_src: &str, dest: &str, timeout: u64) -> Result<Value> 
     let name = safe_name(dest);
     let x = mac::stage_xfer(cfg, mac_src, &name)?;
     let script = format!(
-        "set -e\nd=\"$HOME/{dest}\"\nmkdir -p \"$(dirname \"$d\")\"\nrm -rf \"$d.tmp\"\nditto '{x}' \"$d.tmp\"\nfor k in dist dist-quick target tools/vsession/build; do if [ -d \"$d/$k\" ] && [ ! -e \"$d.tmp/$k\" ]; then mv \"$d/$k\" \"$d.tmp/$k\"; fi; done\nrm -rf \"$d\"\nmv \"$d.tmp\" \"$d\"\necho \"pushed $d ($(du -sh \"$d\" | cut -f1))\"\n"
+        "set -e\nd=\"$HOME/{dest}\"\n\
+         busy=$(/usr/sbin/lsof -a -d cwd -u \"$(id -un)\" -Fpn 2>/dev/null | awk -v d=\"$d\" '/^p/ {{p=substr($0,2)}} /^n/ {{n=substr($0,2); if (n==d || index(n, d \"/\")==1) print p}}' | sort -u | tr '\\n' ' ')\n\
+         if [ -n \"$busy\" ]; then echo \"refusing to replace $d: in use by pid(s) $busy(a running job works in it)\" >&2; exit 75; fi\n\
+         mkdir -p \"$(dirname \"$d\")\"\nrm -rf \"$d.tmp\"\nditto '{x}' \"$d.tmp\"\nfor k in dist dist-quick target tools/vsession/build; do if [ -d \"$d/$k\" ] && [ ! -e \"$d.tmp/$k\" ]; then mv \"$d/$k\" \"$d.tmp/$k\"; fi; done\nrm -rf \"$d\"\nmv \"$d.tmp\" \"$d\"\necho \"pushed $d ($(du -sh \"$d\" | cut -f1))\"\n"
     );
     let r = job::run(cfg, Mode::Apply, "push", &script, timeout);
     let _ = mac::clear_xfer(cfg, &name);
