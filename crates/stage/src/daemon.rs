@@ -1,8 +1,8 @@
 //! Viewer daemon: serves screenshots/input to the stage over a unix socket through ONE Screen
-//! Sharing connection, opened on demand and closed after an idle linger. A connected viewer makes
-//! screensharingd hold a machine-wide PreventSystemSleep assertion, so an always-on viewer kept the
-//! console user's Mac from ever sleeping (SPEC fact 15). "want up" (the stage session should be
-//! logged in) is persisted so a daemon restart does not log a stopped stage back in.
+//! Sharing connection, held for as long as the stage is up (want_up). A dropped viewer leaves the
+//! stage session's display unpresented until a re-login (SPEC facts 4 and 24); the Mac can sleep
+//! again once the gate flow takes the stage down (fact 21). "want up" is persisted so a daemon
+//! restart does not log a stopped stage back in.
 
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
@@ -46,10 +46,6 @@ fn chrono_like() -> String {
 }
 
 const BLACK: f64 = 0.002;
-/// Close the viewer after this long without a request (lets the Mac sleep again).
-/// 30 min: long enough that active work keeps one warm viewer (a reconnect after idle gives
-/// black frames, fact 4, cured only by a re-login), short enough that an idle Mac can sleep.
-const LINGER: Duration = Duration::from_secs(30 * 60);
 
 fn touch(sh: &Shared) {
     if let Ok(mut t) = sh.last_use.lock() {
@@ -116,15 +112,52 @@ fn connect(cfg: &Config, sh: &Shared) -> Result<()> {
 }
 
 fn supervisor(cfg: Config, sh: Arc<Shared>) {
+    // The viewer stays connected for as long as the stage is up. A dropped viewer leaves the stage
+    // session's display unpresented: visible-tier apps then behave as if nothing were visible, a
+    // reconnect captures only black, and only a re-login revives it (SPEC facts 4 and 24). The
+    // Mac can sleep again once the gate flow takes the stage down (SPEC fact 21).
     let mut last_keepalive = Instant::now();
     let mut last_idle_check = Instant::now();
+    let mut backoff = 1u64;
+    let mut next_try = Instant::now();
     loop {
         std::thread::sleep(Duration::from_secs(1));
-        // Opt-in only (`idle_down_minutes` in stage.toml; unset = never). The gate flow owns
-        // up/down; this is a backstop for a host that wants it. A running job counts as activity.
-        let idle_down = cfg.stage.idle_down_minutes.filter(|_| {
-            sh.want_up.load(ordering()) && last_idle_check.elapsed() >= Duration::from_secs(60)
-        });
+        let want = sh.want_up.load(ordering());
+        let alive = viewer_alive(&sh);
+        if want && !alive && Instant::now() >= next_try {
+            if sh.viewer.lock().unwrap().take().is_some() {
+                sh.reconnects.fetch_add(1, ordering());
+                log("viewer connection lost; reconnecting (captures may be black until a reset)");
+            }
+            match connect(&cfg, &sh) {
+                Ok(()) => {
+                    set_state(&sh, "connected", json!(true));
+                    backoff = 1;
+                }
+                Err(e) => {
+                    log(&format!("reconnect failed: {e:#}"));
+                    backoff = (backoff * 2).min(60);
+                    next_try = Instant::now() + Duration::from_secs(backoff);
+                }
+            }
+        } else if !want && alive {
+            if let Some(v) = sh.viewer.lock().unwrap().take() {
+                v.close();
+            }
+            set_state(&sh, "connected", json!(false));
+            log("disconnected (stage wanted down)");
+        } else if alive && last_keepalive.elapsed() >= Duration::from_secs(3) {
+            if let Some(v) = sh.viewer.lock().unwrap().as_ref() {
+                let _ = v.keepalive();
+            }
+            last_keepalive = Instant::now();
+        }
+        // Opt-in only (`idle_down_minutes` in stage.toml; unset = never): log the stage out after
+        // that long with no request and no job. The gate flow owns up/down otherwise.
+        let idle_down = cfg
+            .stage
+            .idle_down_minutes
+            .filter(|_| want && last_idle_check.elapsed() >= Duration::from_secs(60));
         if let Some(minutes) = idle_down {
             last_idle_check = Instant::now();
             match crate::running_jobs(&cfg) {
@@ -141,29 +174,6 @@ fn supervisor(cfg: Config, sh: Arc<Shared>) {
                 }
                 Err(e) => log(&format!("idle check: {e:#}")),
             }
-        }
-        let want = sh.want_up.load(ordering());
-        let alive = viewer_alive(&sh);
-        let idle = sh.last_use.lock().map(|t| t.elapsed()).unwrap_or(LINGER);
-        if alive && (!want || idle >= LINGER) {
-            if let Some(v) = sh.viewer.lock().unwrap().take() {
-                v.close();
-            }
-            set_state(&sh, "connected", json!(false));
-            log(if want {
-                "viewer idle; disconnected (the stage session stays logged in)"
-            } else {
-                "disconnected (stage wanted down)"
-            });
-        } else if alive && last_keepalive.elapsed() >= Duration::from_secs(3) {
-            if let Some(v) = sh.viewer.lock().unwrap().as_ref() {
-                let _ = v.keepalive();
-            }
-            last_keepalive = Instant::now();
-        } else if !alive && sh.viewer.lock().unwrap().is_some() {
-            sh.viewer.lock().unwrap().take();
-            set_state(&sh, "connected", json!(false));
-            log("viewer connection lost; will reconnect on the next request");
         }
     }
 }
@@ -185,7 +195,7 @@ fn handle(cfg: &Config, sh: &Shared, req: &Value) -> Result<Value> {
                 .map(|t| t.elapsed().as_secs())
                 .unwrap_or(0);
             let mut v = json!({"ok": true, "want_up": sh.want_up.load(ordering()), "reconnects": sh.reconnects.load(ordering()),
-                               "connected_now": viewer_alive(sh), "idle_s": idle, "linger_s": LINGER.as_secs()});
+                               "connected_now": viewer_alive(sh), "idle_s": idle});
             if let Value::Object(m) = st {
                 for (k, x) in m {
                     v[k] = x;
@@ -198,6 +208,15 @@ fn handle(cfg: &Config, sh: &Shared, req: &Value) -> Result<Value> {
             persist_want(cfg, true);
             ensure_connected(cfg, sh)?;
             Ok(json!({"ok": true, "connected": true}))
+        }
+        "release" => {
+            // Close the viewer but keep the stage logged in (want_up unchanged). For experiments
+            // and for hosts that need the Mac to sleep; the next request reconnects.
+            if let Some(v) = sh.viewer.lock().unwrap().take() {
+                v.close();
+            }
+            set_state(sh, "connected", json!(false));
+            Ok(json!({"ok": true, "released": true}))
         }
         "disconnect" => {
             sh.want_up.store(false, ordering());

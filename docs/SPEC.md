@@ -113,6 +113,16 @@ worth (see `docs/PLAN.md`).
    (private API). App Nap was ruled out as the cause of the ~30% visible-tier slowdown
    (NSAppSleepDisabled: raster 9.7-11.4 ms vs 10.4-12.6 baseline).
 
+24. The visible tier needs a connected viewer for the stage's whole up-time. With the viewer
+   released, the stage session's display is not presented: Glance's notch did not expand
+   (fidelity "Rune regions differ"), Settings did not open from the gear (peer tie), and
+   WindowServer logged synchronize-timeout bursts on the console (the unexplained 20:52/21:26
+   bursts of 2026-12-13 fell in such windows). Reproduced on demand with `stage viewer release`;
+   a reconnect then captured only black until a re-login (fact 4). So the daemon holds the viewer
+   from up to down (no idle linger; supersedes fact 15's linger), `stage run` connects it and
+   resets once if the display is not live, and the Mac sleeps again because the gate flow takes
+   the stage down (fact 21). The hidden tier does not depend on it.
+
 ## Rules (hard; enforced in code where possible)
 
 - R1 Never act on the console user's account, apps, files, or `/Applications/Glance.app`.

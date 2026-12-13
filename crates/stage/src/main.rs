@@ -40,6 +40,11 @@ enum Cmd {
     },
     /// Bring the stage up (log in if needed) with snapshots and watchdog
     Up,
+    /// Viewer control without logging the stage in or out: `connect` or `release`
+    Viewer {
+        #[arg(value_parser = ["connect", "release"])]
+        action: String,
+    },
     /// Copy the console user's trackpad/mouse/keyboard settings into the stage and re-apply them
     /// (a stage login pushes its own input settings into the shared HID driver; SPEC fact 22)
     MirrorInput,
@@ -812,6 +817,20 @@ fn real_main(cli: &Cli) -> Result<i32> {
             if !mac::stage_session(&cfg)? {
                 bail!("the stage is down (logged out); bring it up first (`stage up`, or run through the gate flow, which owns up/down)");
             }
+            // The viewer must be connected while the job runs (SPEC fact 24); the daemon then keeps
+            // it for as long as any job runs.
+            request(&cfg, &json!({"op":"connect"}), Duration::from_secs(150))
+                .context("connect the viewer before the job")?;
+            // A dead session display (black captures after a dropped viewer) fails the visible
+            // tier: revive it with one reset before the job rather than run on a dead screen.
+            let live = request(&cfg, &json!({"op":"status"}), Duration::from_secs(10))
+                .map(|v| v["capture_ok"] != json!(false))
+                .unwrap_or(true);
+            if !live {
+                eprintln!("stage: the stage display is not live (black captures); resetting it once before the job");
+                cmd_down(&cfg, false)?;
+                cmd_up(&cfg)?;
+            }
             let b = Bundle::create(&cfg, name)?;
             b.write("script.sh", &s)?;
             if ensure_unlocked(&cfg)? {
@@ -864,7 +883,8 @@ fn real_main(cli: &Cli) -> Result<i32> {
                 _ => Vec::new(),
             };
             report_machine_state(&format!("stage run {name}"), &state_changes);
-            if !state_changes.is_empty() && watch["console_input_windows"].as_u64().unwrap_or(0) > 0 {
+            if !state_changes.is_empty() && watch["console_input_windows"].as_u64().unwrap_or(0) > 0
+            {
                 eprintln!(
                     "stage: note: the console user was active during this run ({} x 10 s with input); \
                      check the system log for who made the change before attributing it to the stage \
@@ -970,6 +990,16 @@ fn real_main(cli: &Cli) -> Result<i32> {
             let home = mac::ssh(&cfg, "echo $HOME\n")?.1.trim().to_string();
             let v = push(&cfg, &format!("{home}/{mac_dest}"), dest, 1800)?;
             out(cli, &v, || v["result"].as_str().unwrap_or("").to_string());
+            Ok(0)
+        }
+        Cmd::Viewer { action } => {
+            let op = if action == "connect" {
+                "connect"
+            } else {
+                "release"
+            };
+            let v = request(&cfg, &json!({"op": op}), Duration::from_secs(150))?;
+            out(cli, &v, || v.to_string());
             Ok(0)
         }
         Cmd::MirrorInput => {
