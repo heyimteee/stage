@@ -87,6 +87,21 @@ fn main() {
                     })
             }
             "move" => v.move_to(num(1), num(2)),
+            "scroll" => {
+                let (x, y) = (num(1), num(2));
+                let ticks: i32 = action.get(3).and_then(|s| s.parse().ok()).unwrap_or_else(|| die("scroll needs TICKS"));
+                // RFB wheel: button 4 (mask 8) is up, button 5 (mask 16) is down; press+release per tick.
+                let mask: u8 = if ticks < 0 { 8 } else { 16 };
+                let mut r = v.move_to(x, y);
+                for _ in 0..ticks.unsigned_abs().min(200) {
+                    if r.is_err() {
+                        break;
+                    }
+                    r = v.pointer(x, y, mask).and_then(|_| v.pointer(x, y, 0));
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                r
+            }
             "drag" => v.drag(num(1), num(2), num(3), num(4), 20),
             "key" => {
                 let name = action.get(1).unwrap_or_else(|| die("missing key"));
