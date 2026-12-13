@@ -90,6 +90,12 @@ worth (see `docs/PLAN.md`).
    is being controlled" popover), shifting every status item to its left. Tools must connect
    before reading status-item positions and stay connected.
 
+21. Lifecycle belongs to the caller. A logged-in stage costs ~1.5-1.8 GB whether or not it is
+   used, so the gate flow (profiles/glance/run-gates.sh) runs `stage up` -> sync -> gates ->
+   `stage down` on every exit path. Stage itself never logs out on its own unless the host opts in
+   (`idle_down_minutes` in stage.toml; unset by default). `stage down`/`reset` refuse while any
+   stage job runs (`--force` overrides), so overlapping flows cannot cut each other off.
+
 ## Rules (hard; enforced in code where possible)
 
 - R1 Never act on the console user's account, apps, files, or `/Applications/Glance.app`.

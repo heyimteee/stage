@@ -29,6 +29,10 @@ pub struct Stage {
     pub secret_file: String,
     pub shared: String,
     pub evidence: String,
+    /// Opt-in: log the stage out after this many minutes with no `stage` activity and no job
+    /// running. Unset (the default) means never: the gate flow owns up/down.
+    #[serde(default)]
+    pub idle_down_minutes: Option<u64>,
 }
 
 fn default_vnc_port() -> u16 {
@@ -106,7 +110,7 @@ impl Config {
     pub fn socket_path(&self) -> PathBuf {
         let base = std::env::var_os("XDG_RUNTIME_DIR")
             .map(PathBuf::from)
-            .unwrap_or_else(|| std::env::temp_dir());
+            .unwrap_or_else(std::env::temp_dir);
         base.join("stage").join(format!("{}.sock", self.stage.name))
     }
 }

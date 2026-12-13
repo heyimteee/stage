@@ -40,10 +40,16 @@ enum Cmd {
     },
     /// Bring the stage up (log in if needed) with snapshots and watchdog
     Up,
-    /// Log the stage out with snapshots
-    Down,
-    /// down + up
-    Reset,
+    /// Log the stage out with snapshots (refuses while a stage job runs, unless --force)
+    Down {
+        #[arg(long)]
+        force: bool,
+    },
+    /// down + up (refuses while a stage job runs, unless --force)
+    Reset {
+        #[arg(long)]
+        force: bool,
+    },
     /// Run a job as the stage account (readonly unless --apply)
     Exec {
         #[arg(long)]
@@ -378,7 +384,35 @@ fn cmd_up(cfg: &Config) -> Result<Value> {
     )
 }
 
-fn cmd_down(cfg: &Config) -> Result<Value> {
+/// Stage jobs still running (the runner's per-job shells), by pid. Read from the console side
+/// with ps, so it works whatever state the stage session is in.
+pub fn running_jobs(cfg: &Config) -> Result<Vec<String>> {
+    let (_, out) = stage_core::mac::ssh(
+        cfg,
+        &format!(
+            "ps -U {} -o pid=,command= | awk '$2==\"/bin/sh\" && $3 ~ /glance-lab\\/results\\/.*\\.sh$/ {{print $1\" \"$3}}'\n",
+            cfg.stage.uid
+        ),
+    )?;
+    Ok(out
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_owned)
+        .collect())
+}
+
+fn cmd_down(cfg: &Config, force: bool) -> Result<Value> {
+    if !force {
+        let jobs = running_jobs(cfg)?;
+        if !jobs.is_empty() {
+            bail!(
+                "refusing to log the stage out: {} job(s) still running ({}); wait, or --force",
+                jobs.len(),
+                jobs.join(", ")
+            );
+        }
+    }
     let tag = stage_core::stamp();
     let before = mac::snap(cfg, &format!("down-{tag}-a"))?;
     let _ = request(cfg, &json!({"op":"disconnect"}), Duration::from_secs(20));
@@ -448,7 +482,10 @@ fn real_main(cli: &Cli) -> Result<i32> {
                 .unwrap_or_else(|e| json!({"error": format!("{e:#}")}));
             let session = mac::stage_session(&cfg)?;
             let watch = mac::report(&cfg, Some(now() - 600), None)?;
-            let mut v = json!({"stage": cfg.stage.name, "session": session, "viewer": viewer, "console_last_10min": watch});
+            let jobs = running_jobs(&cfg).unwrap_or_default();
+            let mut v = json!({"stage": cfg.stage.name, "session": session, "running_jobs": jobs,
+                               "idle_down_minutes": cfg.stage.idle_down_minutes,
+                               "viewer": viewer, "console_last_10min": watch});
             if *fp {
                 v["stage_footprint"] = footprint(&cfg)?;
             }
@@ -464,15 +501,15 @@ fn real_main(cli: &Cli) -> Result<i32> {
             });
             Ok(0)
         }
-        Cmd::Down => {
-            let v = cmd_down(&cfg)?;
+        Cmd::Down { force } => {
+            let v = cmd_down(&cfg, *force)?;
             out(cli, &v, || {
                 serde_json::to_string_pretty(&v).unwrap_or_default()
             });
             Ok(0)
         }
-        Cmd::Reset => {
-            let d = cmd_down(&cfg)?;
+        Cmd::Reset { force } => {
+            let d = cmd_down(&cfg, *force)?;
             let u = cmd_up(&cfg)?;
             let v = json!({"down": d, "up": u});
             out(cli, &v, || {
@@ -516,7 +553,7 @@ fn real_main(cli: &Cli) -> Result<i32> {
                     eprintln!(
                         "stage: capture broken after reconnect; resetting the stage session once"
                     );
-                    cmd_down(&cfg)?;
+                    cmd_down(&cfg, false)?;
                     cmd_up(&cfg)?;
                     request(&cfg, &req, Duration::from_secs(150))?
                 }

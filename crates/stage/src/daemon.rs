@@ -115,10 +115,33 @@ fn connect(cfg: &Config, sh: &Shared) -> Result<()> {
     Ok(())
 }
 
-fn supervisor(_cfg: Config, sh: Arc<Shared>) {
+fn supervisor(cfg: Config, sh: Arc<Shared>) {
     let mut last_keepalive = Instant::now();
+    let mut last_idle_check = Instant::now();
     loop {
         std::thread::sleep(Duration::from_secs(1));
+        // Opt-in only (`idle_down_minutes` in stage.toml; unset = never). The gate flow owns
+        // up/down; this is a backstop for a host that wants it. A running job counts as activity.
+        let idle_down = cfg.stage.idle_down_minutes.filter(|_| {
+            sh.want_up.load(ordering()) && last_idle_check.elapsed() >= Duration::from_secs(60)
+        });
+        if let Some(minutes) = idle_down {
+            last_idle_check = Instant::now();
+            match crate::running_jobs(&cfg) {
+                Ok(jobs) if !jobs.is_empty() => touch(&sh),
+                Ok(_) => {
+                    let idle = sh.last_use.lock().map(|t| t.elapsed()).unwrap_or_default();
+                    if idle >= Duration::from_secs(minutes * 60) {
+                        log(&format!("idle {} min with no job (idle_down_minutes={minutes}): logging the stage out", idle.as_secs() / 60));
+                        match crate::cmd_down(&cfg, false) {
+                            Ok(_) => log("idle auto-down done"),
+                            Err(e) => log(&format!("idle auto-down failed: {e:#}")),
+                        }
+                    }
+                }
+                Err(e) => log(&format!("idle check: {e:#}")),
+            }
+        }
         let want = sh.want_up.load(ordering());
         let alive = viewer_alive(&sh);
         let idle = sh.last_use.lock().map(|t| t.elapsed()).unwrap_or(LINGER);
