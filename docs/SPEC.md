@@ -60,6 +60,13 @@ worth (see `docs/PLAN.md`).
    the console, and safety guards that sample the console user (Discord, HID idle). Each needs a
    per-account or Stage-aware form.
 
+15. A connected Screen Sharing viewer makes screensharingd hold a machine-wide PreventSystemSleep
+   assertion ("Remote user is connected"). An always-on viewer therefore kept the console user's Mac
+   from ever idle-sleeping. The daemon connects on demand and closes the viewer after 120 s idle;
+   a later screenshot that comes back black (fact 4) triggers one automatic `stage reset`.
+16. Jobs hold `caffeinate -i` (no idle sleep under a running job) and never a display assertion;
+   scripts on a Stage host must not hold one either (`caffeinate -d` keeps the console display on).
+
 ## Rules (hard; enforced in code where possible)
 
 - R1 Never act on the console user's account, apps, files, or `/Applications/Glance.app`.

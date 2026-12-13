@@ -59,7 +59,10 @@ fn main() {
     let mut rest: Vec<String> = args.clone();
     let mut settle = 1.0f64;
     if rest.first().map(String::as_str) == Some("--settle") {
-        settle = rest.get(1).and_then(|s| s.parse().ok()).unwrap_or_else(|| die("--settle needs seconds"));
+        settle = rest
+            .get(1)
+            .and_then(|s| s.parse().ok())
+            .unwrap_or_else(|| die("--settle needs seconds"));
         rest.drain(0..2);
     }
     std::thread::sleep(Duration::from_secs_f64(settle.clamp(0.0, 10.0)));
@@ -69,7 +72,10 @@ fn main() {
             continue;
         }
         let num = |i: usize| -> u16 {
-            let p: f64 = action.get(i).and_then(|s| s.parse().ok()).unwrap_or_else(|| die("missing coordinate"));
+            let p: f64 = action
+                .get(i)
+                .and_then(|s| s.parse().ok())
+                .unwrap_or_else(|| die("missing coordinate"));
             (p * scale).round().clamp(0.0, 65535.0) as u16
         };
         result = match action[0].as_str() {
@@ -89,7 +95,10 @@ fn main() {
             "move" => v.move_to(num(1), num(2)),
             "scroll" => {
                 let (x, y) = (num(1), num(2));
-                let ticks: i32 = action.get(3).and_then(|s| s.parse().ok()).unwrap_or_else(|| die("scroll needs TICKS"));
+                let ticks: i32 = action
+                    .get(3)
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or_else(|| die("scroll needs TICKS"));
                 // RFB wheel: button 4 (mask 8) is up, button 5 (mask 16) is down; press+release per tick.
                 let mask: u8 = if ticks < 0 { 8 } else { 16 };
                 let mut r = v.move_to(x, y);
@@ -108,9 +117,17 @@ fn main() {
                 v.key(keysym(name).unwrap_or_else(|| die(&format!("unknown key {name}"))))
             }
             "type" => v.type_text(&action[1..].join(" ")),
-            "combo" => v.combo(action.get(1).map(String::as_str).unwrap_or_else(|| die("missing combo"))),
+            "combo" => v.combo(
+                action
+                    .get(1)
+                    .map(String::as_str)
+                    .unwrap_or_else(|| die("missing combo")),
+            ),
             "wait" => {
-                let secs: f64 = action.get(1).and_then(|s| s.parse().ok()).unwrap_or_else(|| die("wait needs seconds"));
+                let secs: f64 = action
+                    .get(1)
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or_else(|| die("wait needs seconds"));
                 std::thread::sleep(Duration::from_secs_f64(secs.clamp(0.0, 30.0)));
                 Ok(())
             }

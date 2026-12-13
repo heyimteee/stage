@@ -1,6 +1,8 @@
-//! Viewer daemon: holds the one persistent Screen Sharing connection to the stage (SPEC R7),
-//! reconnects within seconds, keeps it alive, and serves screenshots/input over a unix socket.
-//! "want up" is persisted so a daemon restart does not log a stopped stage back in.
+//! Viewer daemon: serves screenshots/input to the stage over a unix socket through ONE Screen
+//! Sharing connection, opened on demand and closed after an idle linger. A connected viewer makes
+//! screensharingd hold a machine-wide PreventSystemSleep assertion, so an always-on viewer kept the
+//! console user's Mac from ever sleeping (SPEC fact 15). "want up" (the stage session should be
+//! logged in) is persisted so a daemon restart does not log a stopped stage back in.
 
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
@@ -44,6 +46,37 @@ fn chrono_like() -> String {
 }
 
 const BLACK: f64 = 0.002;
+/// Close the viewer after this long without a request (lets the Mac sleep again).
+const LINGER: Duration = Duration::from_secs(120);
+
+fn touch(sh: &Shared) {
+    if let Ok(mut t) = sh.last_use.lock() {
+        *t = Instant::now();
+    }
+}
+
+fn viewer_alive(sh: &Shared) -> bool {
+    sh.viewer
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|v| v.is_alive())
+        .unwrap_or(false)
+}
+
+/// Connect if needed (creates the stage session when it is logged out).
+fn ensure_connected(cfg: &Config, sh: &Shared) -> Result<()> {
+    touch(sh);
+    if viewer_alive(sh) {
+        return Ok(());
+    }
+    if sh.viewer.lock().unwrap().take().is_some() {
+        sh.reconnects.fetch_add(1, ordering());
+    }
+    connect(cfg, sh)?;
+    set_state(sh, "connected", json!(true));
+    Ok(())
+}
 
 fn connect(cfg: &Config, sh: &Shared) -> Result<()> {
     let creds = Credentials {
@@ -80,48 +113,32 @@ fn connect(cfg: &Config, sh: &Shared) -> Result<()> {
     Ok(())
 }
 
-fn supervisor(cfg: Config, sh: Arc<Shared>) {
+fn supervisor(_cfg: Config, sh: Arc<Shared>) {
     let mut last_keepalive = Instant::now();
-    let mut backoff = 1u64;
     loop {
         std::thread::sleep(Duration::from_secs(1));
         let want = sh.want_up.load(ordering());
-        let alive = sh
-            .viewer
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map(|v| v.is_alive())
-            .unwrap_or(false);
-        if want && !alive {
-            if sh.viewer.lock().unwrap().take().is_some() {
-                sh.reconnects.fetch_add(1, ordering());
-                log("viewer connection lost; reconnecting");
-            }
-            set_state(&sh, "connected", json!(false));
-            match connect(&cfg, &sh) {
-                Ok(()) => {
-                    set_state(&sh, "connected", json!(true));
-                    backoff = 1;
-                }
-                Err(e) => {
-                    set_state(&sh, "last_error", json!(format!("{e:#}")));
-                    log(&format!("{e:#}; retry in {backoff}s"));
-                    std::thread::sleep(Duration::from_secs(backoff));
-                    backoff = (backoff * 2).min(8);
-                }
-            }
-        } else if !want && alive {
+        let alive = viewer_alive(&sh);
+        let idle = sh.last_use.lock().map(|t| t.elapsed()).unwrap_or(LINGER);
+        if alive && (!want || idle >= LINGER) {
             if let Some(v) = sh.viewer.lock().unwrap().take() {
                 v.close();
             }
             set_state(&sh, "connected", json!(false));
-            log("disconnected (stage wanted down)");
+            log(if want {
+                "viewer idle; disconnected (the stage session stays logged in)"
+            } else {
+                "disconnected (stage wanted down)"
+            });
         } else if alive && last_keepalive.elapsed() >= Duration::from_secs(3) {
             if let Some(v) = sh.viewer.lock().unwrap().as_ref() {
                 let _ = v.keepalive();
             }
             last_keepalive = Instant::now();
+        } else if !alive && sh.viewer.lock().unwrap().is_some() {
+            sh.viewer.lock().unwrap().take();
+            set_state(&sh, "connected", json!(false));
+            log("viewer connection lost; will reconnect on the next request");
         }
     }
 }
@@ -137,7 +154,13 @@ fn handle(cfg: &Config, sh: &Shared, req: &Value) -> Result<Value> {
     match op {
         "status" => {
             let st = sh.state.lock().unwrap().clone();
-            let mut v = json!({"ok": true, "want_up": sh.want_up.load(ordering()), "reconnects": sh.reconnects.load(ordering())});
+            let idle = sh
+                .last_use
+                .lock()
+                .map(|t| t.elapsed().as_secs())
+                .unwrap_or(0);
+            let mut v = json!({"ok": true, "want_up": sh.want_up.load(ordering()), "reconnects": sh.reconnects.load(ordering()),
+                               "connected_now": viewer_alive(sh), "idle_s": idle, "linger_s": LINGER.as_secs()});
             if let Value::Object(m) = st {
                 for (k, x) in m {
                     v[k] = x;
@@ -148,21 +171,8 @@ fn handle(cfg: &Config, sh: &Shared, req: &Value) -> Result<Value> {
         "connect" => {
             sh.want_up.store(true, ordering());
             persist_want(cfg, true);
-            let t = Instant::now();
-            while t.elapsed() < Duration::from_secs(50) {
-                if sh
-                    .viewer
-                    .lock()
-                    .unwrap()
-                    .as_ref()
-                    .map(|v| v.is_alive())
-                    .unwrap_or(false)
-                {
-                    return Ok(json!({"ok": true, "connected": true}));
-                }
-                std::thread::sleep(Duration::from_millis(500));
-            }
-            Err(anyhow!("viewer did not connect within 50 s"))
+            ensure_connected(cfg, sh)?;
+            Ok(json!({"ok": true, "connected": true}))
         }
         "disconnect" => {
             sh.want_up.store(false, ordering());
@@ -174,6 +184,10 @@ fn handle(cfg: &Config, sh: &Shared, req: &Value) -> Result<Value> {
             Ok(json!({"ok": true}))
         }
         _ => {
+            if !sh.want_up.load(ordering()) {
+                return Err(anyhow!("stage not up (run `stage up`)"));
+            }
+            ensure_connected(cfg, sh)?;
             let guard = sh.viewer.lock().unwrap();
             let v = guard
                 .as_ref()

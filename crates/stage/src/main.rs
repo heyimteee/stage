@@ -422,11 +422,20 @@ fn real_main(cli: &Cli) -> Result<i32> {
         }
         Cmd::Shot { out: path, scale } => {
             let abs = std::path::absolute(path)?;
-            let v = request(
-                &cfg,
-                &json!({"op":"shot","scale":scale,"path":abs}),
-                Duration::from_secs(90),
-            )?;
+            let req = json!({"op":"shot","scale":scale,"path":abs});
+            let v = match request(&cfg, &req, Duration::from_secs(90)) {
+                // A viewer reconnected after an idle disconnect can get a capture agent that no
+                // longer finds the stage's virtual display (SPEC fact 4): re-login once and retry.
+                Err(e) if format!("{e:#}").contains("capture-broken") => {
+                    eprintln!(
+                        "stage: capture broken after reconnect; resetting the stage session once"
+                    );
+                    cmd_down(&cfg)?;
+                    cmd_up(&cfg)?;
+                    request(&cfg, &req, Duration::from_secs(90))?
+                }
+                other => other?,
+            };
             out(cli, &v, || {
                 format!(
                     "{} (nonblack {:.3})",
@@ -681,6 +690,8 @@ fn simple(cli: &Cli, cfg: &Config, req: Value) -> Result<i32> {
 // Shared bits for the daemon module.
 pub struct Shared {
     pub want_up: AtomicBool,
+    /// Last time a request needed the viewer; the daemon disconnects after an idle linger.
+    pub last_use: Mutex<Instant>,
     pub reconnects: AtomicU64,
     pub viewer: Mutex<Option<stage_rfb::Viewer>>,
     pub state: Mutex<Value>,
@@ -689,6 +700,7 @@ pub struct Shared {
 pub fn shared() -> Arc<Shared> {
     Arc::new(Shared {
         want_up: AtomicBool::new(false),
+        last_use: Mutex::new(Instant::now()),
         reconnects: AtomicU64::new(0),
         viewer: Mutex::new(None),
         state: Mutex::new(json!({})),
