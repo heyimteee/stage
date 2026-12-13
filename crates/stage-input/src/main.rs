@@ -6,8 +6,12 @@
 //! Coordinates are logical points, top-left origin (AppKit's top-down screen space), scaled by
 //! STAGE_INPUT_SCALE (default: framebuffer width / STAGE_INPUT_POINTS_WIDE, else 2).
 //!
-//!   stage-input click X Y | rclick X Y | move X Y | drag X1 Y1 X2 Y2 | key NAME | type TEXT |
-//!               combo MOD+KEY | size
+//!   stage-input [--settle S] ACTION [, ACTION]...
+//!   ACTION: click X Y | rclick X Y | move X Y | drag X1 Y1 X2 Y2 | key NAME | type TEXT |
+//!           combo MOD+KEY | wait S | size
+//! A whole sequence runs over ONE connection: every new Screen Sharing connection makes macOS
+//! show a "screen is being controlled" banner, which dismisses an open menu. `--settle S`
+//! (default 1.0) waits after connecting so the banner is up before the first action.
 //! The stage password is read from $HOME/.stage-input.secret (mode 0600, the stage's own file).
 #![forbid(unsafe_code)]
 use std::time::Duration;
@@ -52,45 +56,60 @@ fn main() {
                 .map(|w| f64::from(fw) / w)
         })
         .unwrap_or(2.0);
-    let num = |i: usize| -> u16 {
-        let p: f64 = args
-            .get(i)
-            .and_then(|s| s.parse().ok())
-            .unwrap_or_else(|| die("missing coordinate"));
-        (p * scale).round().clamp(0.0, 65535.0) as u16
-    };
-    let r = match args[0].as_str() {
-        "click" => v.click(num(1), num(2)),
-        "rclick" => {
-            let (x, y) = (num(1), num(2));
-            v.move_to(x, y)
-                .and_then(|_| {
-                    std::thread::sleep(Duration::from_millis(120));
-                    v.pointer(x, y, 4)
-                })
-                .and_then(|_| {
-                    std::thread::sleep(Duration::from_millis(80));
-                    v.pointer(x, y, 0)
-                })
+    let mut rest: Vec<String> = args.clone();
+    let mut settle = 1.0f64;
+    if rest.first().map(String::as_str) == Some("--settle") {
+        settle = rest.get(1).and_then(|s| s.parse().ok()).unwrap_or_else(|| die("--settle needs seconds"));
+        rest.drain(0..2);
+    }
+    std::thread::sleep(Duration::from_secs_f64(settle.clamp(0.0, 10.0)));
+    let mut result: Result<(), stage_rfb::Error> = Ok(());
+    for action in rest.split(|a| a == ",") {
+        if action.is_empty() {
+            continue;
         }
-        "move" => v.move_to(num(1), num(2)),
-        "drag" => v.drag(num(1), num(2), num(3), num(4), 20),
-        "key" => {
-            let name = args.get(1).unwrap_or_else(|| die("missing key"));
-            v.key(keysym(name).unwrap_or_else(|| die(&format!("unknown key {name}"))))
+        let num = |i: usize| -> u16 {
+            let p: f64 = action.get(i).and_then(|s| s.parse().ok()).unwrap_or_else(|| die("missing coordinate"));
+            (p * scale).round().clamp(0.0, 65535.0) as u16
+        };
+        result = match action[0].as_str() {
+            "click" => v.click(num(1), num(2)),
+            "rclick" => {
+                let (x, y) = (num(1), num(2));
+                v.move_to(x, y)
+                    .and_then(|_| {
+                        std::thread::sleep(Duration::from_millis(120));
+                        v.pointer(x, y, 4)
+                    })
+                    .and_then(|_| {
+                        std::thread::sleep(Duration::from_millis(80));
+                        v.pointer(x, y, 0)
+                    })
+            }
+            "move" => v.move_to(num(1), num(2)),
+            "drag" => v.drag(num(1), num(2), num(3), num(4), 20),
+            "key" => {
+                let name = action.get(1).unwrap_or_else(|| die("missing key"));
+                v.key(keysym(name).unwrap_or_else(|| die(&format!("unknown key {name}"))))
+            }
+            "type" => v.type_text(&action[1..].join(" ")),
+            "combo" => v.combo(action.get(1).map(String::as_str).unwrap_or_else(|| die("missing combo"))),
+            "wait" => {
+                let secs: f64 = action.get(1).and_then(|s| s.parse().ok()).unwrap_or_else(|| die("wait needs seconds"));
+                std::thread::sleep(Duration::from_secs_f64(secs.clamp(0.0, 30.0)));
+                Ok(())
+            }
+            "size" => {
+                println!("{fw} {}", v.size().1);
+                Ok(())
+            }
+            other => die(&format!("unknown action {other}")),
+        };
+        if result.is_err() {
+            break;
         }
-        "type" => v.type_text(&args[1..].join(" ")),
-        "combo" => v.combo(
-            args.get(1)
-                .map(String::as_str)
-                .unwrap_or_else(|| die("missing combo")),
-        ),
-        "size" => {
-            println!("{fw} {}", v.size().1);
-            Ok(())
-        }
-        other => die(&format!("unknown action {other}")),
-    };
+    }
+    let r = result;
     // Let the last event reach the server before the connection closes.
     std::thread::sleep(Duration::from_millis(150));
     v.close();
