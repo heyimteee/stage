@@ -229,6 +229,48 @@ fn ensure_unlocked(cfg: &Config) -> Result<bool> {
     bail!("stage is still locked after 3 unlock attempts")
 }
 
+/// Privacy prompts ("X would like to control this Mac") in the stage's foreground change which
+/// app owns the menu bar and disturb focus-sensitive tests. Deny every queued one (they cascade
+/// 29 pt apart; Deny sits at +413,+149 pt from the dialog's origin) and report how many.
+fn clear_prompts(cfg: &Config) -> Result<u32> {
+    let mut denied = 0;
+    for _ in 0..60 {
+        let r = job::run(
+            cfg,
+            Mode::Readonly,
+            "prompts",
+            &format!(
+                "{}/sessioninfo | grep universalAccessAuthWarn | head -1\n",
+                cfg.apps_dir()
+            ),
+            30,
+        )?;
+        let Some(at) = r.output.split('@').nth(1) else {
+            break;
+        };
+        let mut it = at
+            .trim()
+            .trim_end_matches('"')
+            .trim_end_matches(',')
+            .split(',')
+            .map(|v| v.trim().trim_matches('"').parse::<i64>().unwrap_or(-1));
+        let (Some(x), Some(y)) = (it.next(), it.next()) else {
+            break;
+        };
+        if x < 0 || y < 0 {
+            break;
+        }
+        request(
+            cfg,
+            &json!({"op":"click","x":(x + 413) * 2,"y":(y + 149) * 2}),
+            Duration::from_secs(30),
+        )?;
+        std::thread::sleep(Duration::from_millis(1500));
+        denied += 1;
+    }
+    Ok(denied)
+}
+
 fn cmd_up(cfg: &Config) -> Result<Value> {
     let tag = stage_core::stamp();
     let before = mac::snap(cfg, &format!("up-{tag}-a"))?;
@@ -458,6 +500,10 @@ fn real_main(cli: &Cli) -> Result<i32> {
                     "the stage was locked and was unlocked before this run\n",
                 )?;
             }
+            let denied_before = clear_prompts(&cfg)?;
+            if denied_before > 0 {
+                b.write("prompts-before.txt", &format!("{denied_before} privacy prompt(s) were on the stage's screen before this run and were denied\n"))?;
+            }
             let tag = b
                 .dir
                 .file_name()
@@ -488,6 +534,7 @@ fn real_main(cli: &Cli) -> Result<i32> {
                 Err(e) => (-1, format!("{e:#}"), String::new()),
             };
             b.write("output.txt", &output)?;
+            let denied_after = clear_prompts(&cfg).unwrap_or(0);
             let console = if watch["windows"].as_u64().unwrap_or(0) == 0 {
                 "not-measured (run shorter than one 10 s watchdog window)".to_string()
             } else {
@@ -495,6 +542,7 @@ fn real_main(cli: &Cli) -> Result<i32> {
             };
             let v = json!({"name": name, "job_id": jid, "rc": rc, "started": t0, "ended": t1,
                            "console_watchdog": watch, "console_verdict": console, "console_diff": diff,
+                           "stage_prompts_before": denied_before, "stage_prompts_during": denied_after,
                            "bundle": b.dir});
             b.write_json("verdict.json", &v)?;
             let _ = Bundle::prune(&cfg, 30);
