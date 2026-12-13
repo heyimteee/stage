@@ -181,7 +181,7 @@ pub fn request(cfg: &Config, req: &Value, timeout: Duration) -> Result<Value> {
 
 fn script_from(file: &Option<PathBuf>, script: &[String]) -> Result<String> {
     if let Some(f) = file {
-        return Ok(std::fs::read_to_string(f).with_context(|| format!("read {}", f.display()))?);
+        return expand_includes(f, 0);
     }
     if script.is_empty() {
         let mut s = String::new();
@@ -189,6 +189,49 @@ fn script_from(file: &Option<PathBuf>, script: &[String]) -> Result<String> {
         return Ok(s);
     }
     Ok(script.join(" ") + "\n")
+}
+
+/// A job file may pull shared setup in with `# stage-include: NAME` (resolved next to the file;
+/// plain file names only, nesting up to 4 deep). The job still ships as one script.
+fn expand_includes(f: &std::path::Path, depth: u32) -> Result<String> {
+    let text = std::fs::read_to_string(f).with_context(|| format!("read {}", f.display()))?;
+    let mut out = String::new();
+    for line in text.lines() {
+        if let Some(name) = line.trim().strip_prefix("# stage-include:") {
+            let name = name.trim();
+            if depth >= 4 || name.is_empty() || name.contains('/') || name.starts_with('.') {
+                bail!("{}: bad stage-include `{name}`", f.display());
+            }
+            let inc = f.parent().unwrap_or(std::path::Path::new(".")).join(name);
+            out.push_str(&format!("# --- begin {name}\n"));
+            out.push_str(&expand_includes(&inc, depth + 1)?);
+            out.push_str(&format!("# --- end {name}\n"));
+        } else {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod include_tests {
+    #[test]
+    fn includes_expand_next_to_the_file_and_refuse_paths() {
+        let d = std::env::temp_dir().join(format!("stage-inc-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("env.sh"), "export A=1\n").unwrap();
+        std::fs::write(
+            d.join("job.sh"),
+            "set -u\n# stage-include: env.sh\necho $A\n",
+        )
+        .unwrap();
+        let s = super::expand_includes(&d.join("job.sh"), 0).unwrap();
+        assert!(s.contains("export A=1") && s.contains("echo $A"));
+        std::fs::write(d.join("bad.sh"), "# stage-include: ../x\n").unwrap();
+        assert!(super::expand_includes(&d.join("bad.sh"), 0).is_err());
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }
 
 fn wait_runner(cfg: &Config, secs: u64) -> Result<()> {
