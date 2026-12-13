@@ -14,7 +14,10 @@ restart_watcher() {
     (cd "$hw" && exec nohup ./hidden-watch --interval 0.1 --seconds 43200 >/dev/null 2>&1 < /dev/null) &
     echo $! > "$hw/watch.pid"
 }
-trap restart_watcher EXIT
+command -v repeat_pre >/dev/null 2>&1 || repeat_pre() { :; }
+command -v repeat_post >/dev/null 2>&1 || repeat_post() { :; }
+trap 'repeat_post; restart_watcher' EXIT
+echo "== pre"; repeat_pre
 echo stop > "$hw/STOP"; for i in $(seq 1 20); do kill -0 "$(cat "$hw/watch.pid")" 2>/dev/null || break; sleep 0.5; done
 python3 - "$O" "$ID" "$N" <<'PY'
 import json, os, subprocess, sys, time
@@ -35,6 +38,9 @@ echo "== GATE fail / accepted lines per run (metric value ceiling)"
 for f in "$O"/run-*.txt; do
     [ -e "$f" ] || continue
     echo "-- $(basename "$f")"
-    grep -hE "GATE (fail|accepted)=" "$f" | sed -E 's/^.*GATE //' | cut -c1-140
+    grep -hE "GATE (fail|accepted)=" "$f" | sed -E 's/^.*GATE //' | cut -c1-140 | awk '!seen[$0]++'
+    # Every value, passes included: the pane stages from build_stages, and the open footprint.
+    grep -hE "GATE build_stages=" "$f" | head -1 | grep -oE '\("(pane_build|pane_layout|pane_raster|window|present)", [0-9]+\)' | tr -d '()"' | tr '\n' ' '
+    grep -hoE "open_first_mb=[0-9.]+" "$f" | head -1; echo
 done
 echo "outputs: $O"
