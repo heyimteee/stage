@@ -268,7 +268,32 @@ fn clear_prompts(cfg: &Config) -> Result<u32> {
         std::thread::sleep(Duration::from_millis(1500));
         denied += 1;
     }
+    restore_front(cfg)?;
     Ok(denied)
+}
+
+/// A denied or timed-out prompt can leave its windowless server app (AccessibilityUIServer,
+/// UserNotificationCenter) as the stage's front app, a false baseline for focus checks. Hand the
+/// front back to Finder through LaunchServices (`open -a`; AppleScript would raise an Automation
+/// prompt of its own).
+fn restore_front(cfg: &Config) -> Result<()> {
+    let r = job::run(
+        cfg,
+        Mode::Apply,
+        "front",
+        concat!(
+            // JXA's ObjC bridge reads NSWorkspace in-process: no Apple events, so no prompt.
+            "f=$(osascript -l JavaScript -e 'ObjC.import(\"AppKit\"); ",
+            "$.NSWorkspace.sharedWorkspace.frontmostApplication.bundleIdentifier.js' 2>/dev/null)\n",
+            "case \"$f\" in *AccessibilityUIServer*|*UserNotificationCenter*|*SecurityAgent*|*CoreServicesUIAgent*)\n",
+            "  open -a Finder && echo \"front-restored from $f\";;\nesac\n",
+        ),
+        30,
+    )?;
+    if r.output.contains("front-restored") {
+        eprintln!("stage: {}", r.output.trim());
+    }
+    Ok(())
 }
 
 fn cmd_up(cfg: &Config) -> Result<Value> {
