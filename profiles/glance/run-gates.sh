@@ -8,6 +8,7 @@
 #     away    prepare --for away (includes the hidden gate) + the away run (~35 min)
 #     all     same as away (away's prepare already runs the hidden gate)
 #     away-diag  each remaining away stage on its own, reporting all (diagnosis; never certifies)
+#     repeat     one away stage N times (REPEAT_STAGE, REPEAT_N) for calibration data
 # Environment: STAGE_CHECKOUT (stage-side checkout name, default stage-int), GATE_ARGS.
 # Exit code: 0 when the gates pass, non-zero otherwise (70: passed but `stage down` failed). `stage down` refuses while any other stage job still runs, so two
 # overlapping flows cannot pull the session from under each other (the later down then succeeds).
@@ -16,7 +17,7 @@ MODE=${1:-away}
 SRC=${2:-$HOME/dev/glance-v13-work/wt/stage}
 DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 CHECKOUT=${STAGE_CHECKOUT:-stage-int}
-case "$MODE" in hidden|away|all|away-diag) ;; *) echo "usage: $0 [hidden|away|all|away-diag] [checkout]" >&2; exit 64 ;; esac
+case "$MODE" in hidden|away|all|away-diag|repeat) ;; *) echo "usage: $0 [hidden|away|all|away-diag|repeat] [checkout]" >&2; exit 64 ;; esac
 [ -d "$SRC" ] || { echo "no checkout at $SRC" >&2; exit 64; }
 
 down() {
@@ -46,4 +47,9 @@ case "$MODE" in
 hidden) stage run glance-hidden-gate --timeout 8800 -f "$DIR/hidden-gate.sh" ;;
 away|all) stage run glance-away-gate --timeout 10000 -f "$DIR/away-gate.sh" ;;
 away-diag) stage run glance-away-diag --timeout 7200 -f "$DIR/away-diag.sh" ;;
+repeat)
+    # The job ships as one script, so the Linux-side choices are written into a copy of it.
+    tmp=$(mktemp -d); cp "$DIR/env.sh" "$tmp/"
+    { echo "REPEAT_STAGE='${REPEAT_STAGE:-away.settings.visible}'"; echo "REPEAT_N='${REPEAT_N:-5}'"; cat "$DIR/stage-repeat.sh"; } > "$tmp/stage-repeat.sh"
+    stage run glance-stage-repeat --timeout 10000 -f "$tmp/stage-repeat.sh"; rrc=$?; rm -rf "$tmp"; exit "$rrc" ;;
 esac
