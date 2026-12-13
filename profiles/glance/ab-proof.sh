@@ -22,6 +22,13 @@ restart_watcher() {
 }
 trap restart_watcher EXIT
 echo stop > "$hw/STOP"; for i in $(seq 1 20); do kill -0 "$(cat "$hw/watch.pid")" 2>/dev/null || break; sleep 0.5; done
+echo "== smoke: one quick run of the candidate"
+mkdir -p "$O/smoke-data"
+GLANCE_GATE_AB=1 GLANCE_GATE_APP="$CAND" GLANCE_GATE_OUT="$O/smoke.log" GLANCE_DATA_DIR="$O/smoke-data" \
+    GLANCE_GATE_APP_PID="$O/smoke-pid" GLANCE_GATE_ARTIFACTS="$O/smoke-artifacts" \
+    /usr/bin/time -p scripts/gate-settings.sh --user-approved-away stage-host --quiet-done > "$O/smoke.txt" 2>&1
+grep -h "^GATE_AB" "$O/smoke.log" || { echo "SMOKE FAIL: no GATE_AB line"; tail -25 "$O/smoke.txt"; tail -15 "$O/smoke.log"; exit 1; }
+grep -h "^real" "$O/smoke.txt"
 PAIRS=${AB_PAIRS:-24}
 echo "== A/A (must pass)"; start=$(date +%s)
 scripts/gate-ab.sh --baseline "$CAND" --candidate "$CAND" --out "$O/aa" --pairs "$PAIRS" > "$O/aa.txt" 2>&1; aa=$?
