@@ -62,7 +62,8 @@ worth (see `docs/PLAN.md`).
 
 15. A connected Screen Sharing viewer makes screensharingd hold a machine-wide PreventSystemSleep
    assertion ("Remote user is connected"). An always-on viewer therefore kept the console user's Mac
-   from ever idle-sleeping. The daemon connects on demand and closes the viewer after 120 s idle;
+   from ever idle-sleeping. The daemon connects on demand and closes the viewer after 30 min idle (2 min made
+   every check-in reconnect cold: black frames, fact 4);
    a later screenshot that comes back black (fact 4) triggers one automatic `stage reset`.
 16. Jobs hold `caffeinate -i` (no idle sleep under a running job) and never a display assertion;
    scripts on a Stage host must not hold one either (`caffeinate -d` keeps the console display on).

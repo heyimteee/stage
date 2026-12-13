@@ -448,7 +448,8 @@ fn real_main(cli: &Cli) -> Result<i32> {
         Cmd::Shot { out: path, scale } => {
             let abs = std::path::absolute(path)?;
             let req = json!({"op":"shot","scale":scale,"path":abs});
-            let v = match request(&cfg, &req, Duration::from_secs(90)) {
+            // Connect (up to ~50 s on a cold agent) plus one capture.
+            let v = match request(&cfg, &req, Duration::from_secs(150)) {
                 // A viewer reconnected after an idle disconnect can get a capture agent that no
                 // longer finds the stage's virtual display (SPEC fact 4): re-login once and retry.
                 Err(e) if format!("{e:#}").contains("capture-broken") => {
@@ -457,7 +458,7 @@ fn real_main(cli: &Cli) -> Result<i32> {
                     );
                     cmd_down(&cfg)?;
                     cmd_up(&cfg)?;
-                    request(&cfg, &req, Duration::from_secs(90))?
+                    request(&cfg, &req, Duration::from_secs(150))?
                 }
                 other => other?,
             };

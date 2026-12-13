@@ -47,7 +47,9 @@ fn chrono_like() -> String {
 
 const BLACK: f64 = 0.002;
 /// Close the viewer after this long without a request (lets the Mac sleep again).
-const LINGER: Duration = Duration::from_secs(120);
+/// 30 min: long enough that active work keeps one warm viewer (a reconnect after idle gives
+/// black frames, fact 4, cured only by a re-login), short enough that an idle Mac can sleep.
+const LINGER: Duration = Duration::from_secs(30 * 60);
 
 fn touch(sh: &Shared) {
     if let Ok(mut t) = sh.last_use.lock() {
@@ -95,14 +97,14 @@ fn connect(cfg: &Config, sh: &Shared) -> Result<()> {
     set_state(sh, "connected_since", json!(epoch()));
     // Give a freshly created session time to draw, then verify capture works.
     let mut nonblack = 0.0;
-    for _ in 0..6 {
-        if let Ok(f) = v.capture(Duration::from_secs(30)) {
+    for _ in 0..4 {
+        if let Ok(f) = v.capture(Duration::from_secs(10)) {
             nonblack = f.nonblack_fraction();
             if nonblack >= BLACK {
                 break;
             }
         }
-        std::thread::sleep(Duration::from_secs(3));
+        std::thread::sleep(Duration::from_secs(2));
     }
     set_state(sh, "capture_ok", json!(nonblack >= BLACK));
     set_state(sh, "last_nonblack", json!(nonblack));
@@ -195,6 +197,15 @@ fn handle(cfg: &Config, sh: &Shared, req: &Value) -> Result<Value> {
                 .ok_or_else(|| anyhow!("stage not up (viewer not connected)"))?;
             match op {
                 "shot" => {
+                    // A connect that already saw only black frames will not recover by itself.
+                    if sh
+                        .state
+                        .lock()
+                        .map(|st| st.get("capture_ok") == Some(&json!(false)))
+                        .unwrap_or(false)
+                    {
+                        return Err(anyhow!("capture-broken: the viewer connected but captures only black frames; run `stage reset`"));
+                    }
                     let scale = req["scale"].as_u64().unwrap_or(1).clamp(1, 16) as u32;
                     let f = v
                         .capture(Duration::from_secs(60))
