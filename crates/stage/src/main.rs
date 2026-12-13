@@ -367,6 +367,7 @@ fn restore_front(cfg: &Config) -> Result<()> {
 
 fn cmd_up(cfg: &Config) -> Result<Value> {
     let tag = stage_core::stamp();
+    let state_before = machine_state(cfg)?;
     let before = mac::snap(cfg, &format!("up-{tag}-a"))?;
     if !mac::watch_alive(cfg)? {
         mac::watch_start(cfg, 7 * 86400)?;
@@ -386,9 +387,65 @@ fn cmd_up(cfg: &Config) -> Result<Value> {
     let after = mac::snap(cfg, &format!("up-{tag}-b"))?;
     let diff = mac::diff(cfg, &format!("up-{tag}-a"), &format!("up-{tag}-b"))?;
     let st = request(cfg, &json!({"op":"status"}), Duration::from_secs(10))?;
+    let state_after = machine_state(cfg)?;
+    let changes = machine_state_changes(&state_before, &state_after);
+    report_machine_state("stage up", &changes);
     Ok(
-        json!({"logged_in_now": !had_session, "unlocked": unlocked, "input_settings": input, "before": before, "after": after, "console_diff": diff, "viewer": st}),
+        json!({"logged_in_now": !had_session, "unlocked": unlocked, "input_settings": input, "machine_state_changes": changes, "machine_state": state_after, "before": before, "after": after, "console_diff": diff, "viewer": st}),
     )
+}
+
+/// Machine-wide state a stage login, logout or job could change for the console user, read
+/// read-only from the console side (SPEC fact 23). Keys whose value differs before/after an
+/// operation are reported as `machine_state_changes`. Brightness is recorded, not compared
+/// (auto-brightness follows ambient light); Night Shift/True Tone are not readable without a
+/// private API and are not monitored.
+fn machine_state(cfg: &Config) -> Result<std::collections::BTreeMap<String, String>> {
+    let script = format!(
+        "set +e\n\
+         echo \"volume=$(osascript -e 'get volume settings' 2>/dev/null)\"\n\
+         echo \"audio_out=$(system_profiler SPAudioDataType 2>/dev/null | awk '/^        [^ ].*:$/ {{d=$0}} /Default Output Device: Yes/ {{gsub(/^ +|:$/,\"\",d); print d}}')\"\n\
+         echo \"audio_in=$(system_profiler SPAudioDataType 2>/dev/null | awk '/^        [^ ].*:$/ {{d=$0}} /Default Input Device: Yes/ {{gsub(/^ +|:$/,\"\",d); print d}}')\"\n\
+         echo \"key_mapping=$(hidutil property --get UserKeyMapping 2>/dev/null | awk 'NR>1 {{print $3}}' | sort -u | tr '\\n' ' ')\"\n\
+         echo \"trackpad_driver=$(ioreg -l -w0 2>/dev/null | grep -v ApplePreferencesDefaultPreferences | grep -oE '\"(Clicking|TrackpadThreeFingerDrag|TrackpadRightClick|Dragging|DragLock|TrackpadScroll|TrackpadMomentumScroll)\"=[A-Za-z0-9]+' | sort -u | tr '\\n' ' ')\"\n\
+         echo \"keyboard_backlight=$(ioreg -l -w0 2>/dev/null | grep -oE '\"KeyboardBacklight\" = [A-Za-z]+' | sort -u | tr '\\n' ' ')\"\n\
+         echo \"stage_display_assertions=$(pmset -g assertions | sed -nE 's/.*pid ([0-9]+)\\(([^)]*)\\).*(PreventUserIdleDisplaySleep|PreventDisplaySleep|NoDisplaySleep).*/\\1 \\2 \\3/p' | while read p n a; do [ \"$(ps -o uid= -p $p 2>/dev/null | tr -d ' ')\" = {uid} ] && echo \"$n:$a\"; done | tr '\\n' ' ')\"\n\
+         echo \"~brightness_millinits=$(ioreg -r -c AppleARMBacklight -w0 2>/dev/null | grep -oE '\"BrightnessMilliNits\"=\\{{[^}}]*\\}}' | grep -oE '\"value\"=[0-9]+' | head -1)\"\n",
+        uid = cfg.stage.uid
+    );
+    let (_, out) = stage_core::mac::ssh(cfg, &script)?;
+    Ok(out
+        .lines()
+        .filter_map(|l| l.split_once('='))
+        .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
+        .collect())
+}
+
+/// Keys that changed between two machine-state snapshots (keys starting with `~` are recorded
+/// only).
+fn machine_state_changes(
+    before: &std::collections::BTreeMap<String, String>,
+    after: &std::collections::BTreeMap<String, String>,
+) -> Vec<Value> {
+    before
+        .iter()
+        .filter(|(k, _)| !k.starts_with('~'))
+        .filter_map(|(k, b)| {
+            let a = after.get(k).cloned().unwrap_or_default();
+            (a != *b).then(|| json!({"key": k, "before": b, "after": a}))
+        })
+        .collect()
+}
+
+fn report_machine_state(op: &str, changes: &[Value]) {
+    for c in changes {
+        eprintln!(
+            "stage: WARNING {op} changed machine-wide state {}: {} -> {}",
+            c["key"].as_str().unwrap_or("?"),
+            c["before"].as_str().unwrap_or(""),
+            c["after"].as_str().unwrap_or("")
+        );
+    }
 }
 
 /// Input preference domains copied whole, and global keys copied one by one.
@@ -537,6 +594,7 @@ fn cmd_down(cfg: &Config, force: bool) -> Result<Value> {
         }
     }
     let tag = stage_core::stamp();
+    let state_before = machine_state(cfg)?;
     let before = mac::snap(cfg, &format!("down-{tag}-a"))?;
     let _ = request(cfg, &json!({"op":"disconnect"}), Duration::from_secs(20));
     if mac::stage_session(cfg)? {
@@ -554,7 +612,11 @@ fn cmd_down(cfg: &Config, force: bool) -> Result<Value> {
     std::thread::sleep(Duration::from_secs(5));
     let after = mac::snap(cfg, &format!("down-{tag}-b"))?;
     let diff = mac::diff(cfg, &format!("down-{tag}-a"), &format!("down-{tag}-b"))?;
-    Ok(json!({"before": before, "after": after, "console_diff": diff}))
+    let changes = machine_state_changes(&state_before, &machine_state(cfg)?);
+    report_machine_state("stage down", &changes);
+    Ok(
+        json!({"before": before, "after": after, "console_diff": diff, "machine_state_changes": changes}),
+    )
 }
 
 fn footprint(cfg: &Config) -> Result<Value> {
@@ -747,6 +809,9 @@ fn real_main(cli: &Cli) -> Result<i32> {
             script,
         } => {
             let s = script_from(file, script)?;
+            if !mac::stage_session(&cfg)? {
+                bail!("the stage is down (logged out); bring it up first (`stage up`, or run through the gate flow, which owns up/down)");
+            }
             let b = Bundle::create(&cfg, name)?;
             b.write("script.sh", &s)?;
             if ensure_unlocked(&cfg)? {
@@ -755,6 +820,7 @@ fn real_main(cli: &Cli) -> Result<i32> {
                     "the stage was locked and was unlocked before this run\n",
                 )?;
             }
+            let state_before = machine_state(&cfg).unwrap_or_default();
             let denied_before = clear_prompts(&cfg)?;
             if denied_before > 0 {
                 b.write("prompts-before.txt", &format!("{denied_before} privacy prompt(s) were on the stage's screen before this run and were denied\n"))?;
@@ -791,6 +857,13 @@ fn real_main(cli: &Cli) -> Result<i32> {
             b.write("output.txt", &output)?;
             let denied_after = clear_prompts(&cfg).unwrap_or(0);
             let notifications = notifications_onscreen(&cfg).unwrap_or(false);
+            let state_changes = match machine_state(&cfg) {
+                Ok(after) if !state_before.is_empty() => {
+                    machine_state_changes(&state_before, &after)
+                }
+                _ => Vec::new(),
+            };
+            report_machine_state(&format!("stage run {name}"), &state_changes);
             let console = if watch["windows"].as_u64().unwrap_or(0) == 0 {
                 "not-measured (run shorter than one 10 s watchdog window)".to_string()
             } else {
@@ -800,12 +873,21 @@ fn real_main(cli: &Cli) -> Result<i32> {
                            "console_watchdog": watch, "console_verdict": console, "console_diff": diff,
                            "stage_prompts_before": denied_before, "stage_prompts_during": denied_after,
                            "stage_notifications_onscreen": notifications,
+                           "machine_state_changes": state_changes,
                            "bundle": b.dir});
             b.write_json("verdict.json", &v)?;
             let _ = Bundle::prune(&cfg, 30);
             out(cli, &v, || {
                 format!(
-                    "{output}\n--- stage run {name}: rc={rc}, console={console}{}, bundle={}",
+                    "{output}\n--- stage run {name}: rc={rc}, console={console}{}{}, bundle={}",
+                    if state_changes.is_empty() {
+                        String::new()
+                    } else {
+                        format!(
+                            ", MACHINE STATE CHANGED ({} key(s); see warnings)",
+                            state_changes.len()
+                        )
+                    },
                     if notifications {
                         ", STAGE NOTIFICATIONS ON SCREEN (they cover the top right; see SPEC fact 19)"
                     } else {

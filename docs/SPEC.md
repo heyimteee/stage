@@ -105,6 +105,14 @@ worth (see `docs/PLAN.md`).
    active values against the console's (`driver_matches_console`); `stage mirror-input` does it
    on demand. Other machine-wide state a login may push needs the same treatment when found.
 
+23. Machine-wide state is snapshotted around every `stage up`, `stage down` and `stage run`
+   (console side, read-only): volume/mute, default audio output/input, hidutil key mapping, the
+   trackpad driver's active values, keyboard backlight, display-sleep assertions held by stage
+   processes. Any change is printed as a WARNING and recorded as `machine_state_changes`.
+   Brightness is recorded only (ambient light moves it); Night Shift/True Tone are not monitored
+   (private API). App Nap was ruled out as the cause of the ~30% visible-tier slowdown
+   (NSAppSleepDisabled: raster 9.7-11.4 ms vs 10.4-12.6 baseline).
+
 ## Rules (hard; enforced in code where possible)
 
 - R1 Never act on the console user's account, apps, files, or `/Applications/Glance.app`.
