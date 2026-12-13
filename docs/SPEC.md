@@ -96,6 +96,15 @@ worth (see `docs/PLAN.md`).
    (`idle_down_minutes` in stage.toml; unset by default). `stage down`/`reset` refuse while any
    stage job runs (`--force` overrides), so overlapping flows cannot cut each other off.
 
+22. Input settings are machine-wide at the driver. A stage login pushes the stage account's own
+   trackpad/mouse/keyboard preferences into the shared HID driver: with the stage's defaults it
+   turned the console user's tap to click and three-finger drag off (their preference files
+   untouched, so the settings looked on but did nothing). `stage up` now mirrors the console
+   user's input domains (built-in/Bluetooth trackpad and mouse) and global input keys into the
+   stage, re-applies them in the stage session (activateSettings -u), and verifies the driver's
+   active values against the console's (`driver_matches_console`); `stage mirror-input` does it
+   on demand. Other machine-wide state a login may push needs the same treatment when found.
+
 ## Rules (hard; enforced in code where possible)
 
 - R1 Never act on the console user's account, apps, files, or `/Applications/Glance.app`.

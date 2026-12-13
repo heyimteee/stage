@@ -40,6 +40,9 @@ enum Cmd {
     },
     /// Bring the stage up (log in if needed) with snapshots and watchdog
     Up,
+    /// Copy the console user's trackpad/mouse/keyboard settings into the stage and re-apply them
+    /// (a stage login pushes its own input settings into the shared HID driver; SPEC fact 22)
+    MirrorInput,
     /// Log the stage out with snapshots (refuses while a stage job runs, unless --force)
     Down {
         #[arg(long)]
@@ -375,12 +378,132 @@ fn cmd_up(cfg: &Config) -> Result<Value> {
     request(cfg, &json!({"op":"connect"}), Duration::from_secs(60))?;
     wait_runner(cfg, 120)?;
     let unlocked = ensure_unlocked(cfg)?;
+    // A login pushes the stage's own input settings into the machine-wide HID driver, which
+    // changes the console user's trackpad (tap to click, three-finger drag). Mirror theirs and
+    // re-apply, every time (they may have changed their settings since the last up).
+    let input = mirror_input(cfg).unwrap_or_else(|e| json!({"error": format!("{e:#}")}));
     std::thread::sleep(Duration::from_secs(if had_session { 1 } else { 20 }));
     let after = mac::snap(cfg, &format!("up-{tag}-b"))?;
     let diff = mac::diff(cfg, &format!("up-{tag}-a"), &format!("up-{tag}-b"))?;
     let st = request(cfg, &json!({"op":"status"}), Duration::from_secs(10))?;
     Ok(
-        json!({"logged_in_now": !had_session, "unlocked": unlocked, "before": before, "after": after, "console_diff": diff, "viewer": st}),
+        json!({"logged_in_now": !had_session, "unlocked": unlocked, "input_settings": input, "before": before, "after": after, "console_diff": diff, "viewer": st}),
+    )
+}
+
+/// Input preference domains copied whole, and global keys copied one by one.
+const INPUT_DOMAINS: &[&str] = &[
+    "com.apple.AppleMultitouchTrackpad",
+    "com.apple.driver.AppleBluetoothMultitouch.trackpad",
+    "com.apple.AppleMultitouchMouse",
+    "com.apple.driver.AppleBluetoothMultitouch.mouse",
+];
+const INPUT_GLOBAL_KEYS: &[&str] = &[
+    "com.apple.mouse.tapBehavior",
+    "com.apple.trackpad.scaling",
+    "com.apple.trackpad.forceClick",
+    "com.apple.swipescrolldirection",
+    "com.apple.mouse.scaling",
+    "com.apple.mouse.doubleClickThreshold",
+    "com.apple.keyboard.fnState",
+    "KeyRepeat",
+    "InitialKeyRepeat",
+];
+
+/// Read the console user's input settings (over ssh, read-only), write the same into the stage
+/// account, and re-apply them from inside the stage session with activateSettings, so the shared
+/// HID driver ends up with the console user's values again.
+fn mirror_input(cfg: &Config) -> Result<Value> {
+    // Console side: one line per item. D <domain> <hex plist> | G <scope> <key> <type> <value> | U ...
+    let mut read = String::from("set -u\n");
+    for d in INPUT_DOMAINS {
+        read.push_str(&format!(
+            "if defaults read {d} >/dev/null 2>&1; then printf 'D {d} %s\\n' \"$(defaults export {d} - | xxd -p | tr -d '\\n')\"; else echo 'U {d}'; fi\n"
+        ));
+    }
+    for (scope, flag) in [("g", ""), ("h", "-currentHost ")] {
+        for k in INPUT_GLOBAL_KEYS {
+            read.push_str(&format!(
+                "t=$(defaults {flag}read-type -g {k} 2>/dev/null | awk '{{print $NF}}'); if [ -n \"$t\" ]; then printf 'G {scope} {k} %s %s\\n' \"$t\" \"$(defaults {flag}read -g {k})\"; else echo 'N {scope} {k}'; fi\n"
+            ));
+        }
+    }
+    let (_, out) = stage_core::mac::ssh(cfg, &read)?;
+    let mut job = String::from("set -u\n");
+    let (mut domains, mut keys) = (0, 0);
+    for line in out.lines() {
+        let f: Vec<&str> = line.split_whitespace().collect();
+        match f.as_slice() {
+            ["D", d, hex]
+                if INPUT_DOMAINS.contains(d) && hex.chars().all(|c| c.is_ascii_hexdigit()) =>
+            {
+                job.push_str(&format!("echo {hex} | xxd -r -p | defaults import {d} -\n"));
+                domains += 1;
+            }
+            ["U", d] if INPUT_DOMAINS.contains(d) => {
+                job.push_str(&format!("defaults delete {d} 2>/dev/null\n"))
+            }
+            ["G", scope, k, t, v] if INPUT_GLOBAL_KEYS.contains(k) => {
+                let flag = if *scope == "h" { "-currentHost " } else { "" };
+                let ty = match *t {
+                    "integer" => "-int",
+                    "float" => "-float",
+                    "boolean" => "-bool",
+                    _ => continue,
+                };
+                let v = if ty == "-bool" {
+                    if *v == "1" {
+                        "true"
+                    } else {
+                        "false"
+                    }
+                } else {
+                    v
+                };
+                if !v
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+                {
+                    continue;
+                }
+                job.push_str(&format!("defaults {flag}write -g {k} {ty} {v}\n"));
+                keys += 1;
+            }
+            ["N", scope, k] if INPUT_GLOBAL_KEYS.contains(k) => {
+                let flag = if *scope == "h" { "-currentHost " } else { "" };
+                job.push_str(&format!("defaults {flag}delete -g {k} 2>/dev/null\n"));
+            }
+            _ => {}
+        }
+    }
+    job.push_str("/System/Library/PrivateFrameworks/SystemAdministration.framework/Resources/activateSettings -u >/dev/null 2>&1; echo \"activate rc=$?\"\n");
+    job.push_str("defaults read com.apple.AppleMultitouchTrackpad Clicking 2>/dev/null | sed 's/^/stage Clicking=/'\n");
+    job.push_str("defaults read com.apple.AppleMultitouchTrackpad TrackpadThreeFingerDrag 2>/dev/null | sed 's/^/stage TrackpadThreeFingerDrag=/'\n");
+    let r = job::run(cfg, Mode::Apply, "mirror-input", &job, 60)?;
+    // Verify on the driver itself: its active values (not the factory defaults dictionary) must
+    // equal the console user's preferences.
+    let check = "set -u\n\
+        want_tap=$(defaults read com.apple.AppleMultitouchTrackpad Clicking 2>/dev/null || echo 0)\n\
+        want_drag=$(defaults read com.apple.AppleMultitouchTrackpad TrackpadThreeFingerDrag 2>/dev/null || echo 0)\n\
+        act=$(ioreg -l -w0 2>/dev/null | grep -v ApplePreferencesDefaultPreferences | grep -oE '\"(Clicking|TrackpadThreeFingerDrag)\"=[A-Za-z0-9]+' | sort -u | tr '\\n' ' ')\n\
+        echo \"want Clicking=$want_tap TrackpadThreeFingerDrag=$want_drag; driver $act\"\n";
+    let (_, verify) = stage_core::mac::ssh(cfg, check)?;
+    let verify = verify.trim().to_string();
+    let want = |k: &str| verify.contains(&format!("{k}=1"));
+    let has = |k: &str, v: &str| verify.contains(&format!("\"{k}\"={v}"));
+    let matches = ["Clicking", "TrackpadThreeFingerDrag"].iter().all(|k| {
+        let (yes, no) = (has(k, "Yes") || has(k, "1"), has(k, "No") || has(k, "0"));
+        if want(k) {
+            yes && !no
+        } else {
+            no && !yes
+        }
+    });
+    if !matches {
+        eprintln!("stage: WARNING the trackpad driver does not match the console user's settings: {verify}");
+    }
+    Ok(
+        json!({"domains": domains, "global_keys": keys, "stage": r.output.trim(), "driver_matches_console": matches, "driver": verify}),
     )
 }
 
@@ -757,6 +880,13 @@ fn real_main(cli: &Cli) -> Result<i32> {
             let home = mac::ssh(&cfg, "echo $HOME\n")?.1.trim().to_string();
             let v = push(&cfg, &format!("{home}/{mac_dest}"), dest, 1800)?;
             out(cli, &v, || v["result"].as_str().unwrap_or("").to_string());
+            Ok(0)
+        }
+        Cmd::MirrorInput => {
+            let v = mirror_input(&cfg)?;
+            out(cli, &v, || {
+                serde_json::to_string_pretty(&v).unwrap_or_default()
+            });
             Ok(0)
         }
         Cmd::Install { mac_dir } => {
