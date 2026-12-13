@@ -202,6 +202,33 @@ fn wait_runner(cfg: &Config, secs: u64) -> Result<()> {
     }
 }
 
+/// Whether the stage's GUI session is locked (sleep/wake or idle locks it).
+fn stage_locked(cfg: &Config) -> Result<bool> {
+    let r = job::run(
+        cfg,
+        Mode::Readonly,
+        "lockcheck",
+        &format!("{}/sessioninfo\n", cfg.apps_dir()),
+        30,
+    )?;
+    Ok(r.output.contains("\"CGSSessionScreenIsLocked\" : \"1\""))
+}
+
+/// Unlock the stage if it is locked; verified afterwards.
+fn ensure_unlocked(cfg: &Config) -> Result<bool> {
+    if !stage_locked(cfg)? {
+        return Ok(false);
+    }
+    for _ in 0..3 {
+        request(cfg, &json!({"op":"unlock"}), Duration::from_secs(60))?;
+        std::thread::sleep(Duration::from_secs(4));
+        if !stage_locked(cfg)? {
+            return Ok(true);
+        }
+    }
+    bail!("stage is still locked after 3 unlock attempts")
+}
+
 fn cmd_up(cfg: &Config) -> Result<Value> {
     let tag = stage_core::stamp();
     let before = mac::snap(cfg, &format!("up-{tag}-a"))?;
@@ -214,12 +241,13 @@ fn cmd_up(cfg: &Config) -> Result<Value> {
     }
     request(cfg, &json!({"op":"connect"}), Duration::from_secs(60))?;
     wait_runner(cfg, 120)?;
+    let unlocked = ensure_unlocked(cfg)?;
     std::thread::sleep(Duration::from_secs(if had_session { 1 } else { 20 }));
     let after = mac::snap(cfg, &format!("up-{tag}-b"))?;
     let diff = mac::diff(cfg, &format!("up-{tag}-a"), &format!("up-{tag}-b"))?;
     let st = request(cfg, &json!({"op":"status"}), Duration::from_secs(10))?;
     Ok(
-        json!({"logged_in_now": !had_session, "before": before, "after": after, "console_diff": diff, "viewer": st}),
+        json!({"logged_in_now": !had_session, "unlocked": unlocked, "before": before, "after": after, "console_diff": diff, "viewer": st}),
     )
 }
 
@@ -424,6 +452,12 @@ fn real_main(cli: &Cli) -> Result<i32> {
             let s = script_from(file, script)?;
             let b = Bundle::create(&cfg, name)?;
             b.write("script.sh", &s)?;
+            if ensure_unlocked(&cfg)? {
+                b.write(
+                    "unlocked.txt",
+                    "the stage was locked and was unlocked before this run\n",
+                )?;
+            }
             let tag = b
                 .dir
                 .file_name()

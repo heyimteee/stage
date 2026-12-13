@@ -75,6 +75,21 @@ pub fn install(cfg: &Config, mac_src: &Path) -> Result<String> {
     for f in ["runner.sh", "boot.sh"] {
         scp(cfg, &mac_src.join(f), &format!("{}/{f}", cfg.apps_dir()))?;
     }
+    // Stage-side tools (run as the stage account from the shared apps folder).
+    for f in ["sessioninfo", "winlist", "e2probe"] {
+        scp(
+            cfg,
+            &mac_src.join("tools").join(format!("{f}.swift")),
+            &format!("{}/{f}.swift", cfg.apps_dir()),
+        )?;
+    }
+    ssh_ok(
+        cfg,
+        &format!(
+            "set -e; cd '{apps}'; for t in sessioninfo winlist e2probe; do xcrun swiftc -O $t.swift -o $t 2> $t.build.log || {{ cat $t.build.log; exit 1; }}; chmod 750 $t; done\n",
+            apps = cfg.apps_dir()
+        ),
+    )?;
     ssh_ok(
         cfg,
         &format!(

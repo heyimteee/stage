@@ -176,7 +176,11 @@ mod tests {
 
     #[test]
     fn python_open_is_not_the_open_command() {
-        assert!(check("python3 -c \"import json; json.load(open('a.json'))\"", Mode::Readonly).is_empty());
+        assert!(check(
+            "python3 -c \"import json; json.load(open('a.json'))\"",
+            Mode::Readonly
+        )
+        .is_empty());
         assert!(!check("open -a TextEdit", Mode::Readonly).is_empty());
         assert!(!check("x; open /Applications/Foo.app", Mode::Readonly).is_empty());
     }
