@@ -1,0 +1,33 @@
+#!/bin/sh
+# ADR 0014 proofs on a Stage host: an A/A run (the candidate against itself) must pass, and the
+# candidate against the slow-raster canary must report a regression on pane_raster. Builds both
+# arms with scripts/gate-ab-build.sh (own worktree/target; cached). Visible tier, like away.
+set -u
+# stage-include: env.sh
+R="$PWD"; O=/tmp/glance-stage/ab-proof; rm -rf "$O"; mkdir -p "$O"
+export GLANCE_PEER_APP="$R/tools/vsession/peer/dist/GlancePeer.app" GLANCE_PEER_ORIGIN=40,40
+export GLANCE_REAL_INPUT_ABOVE_USER=1 GLANCE_USER_APPROVED_AWAY=stage-host
+export VSESSION_CTL="$R/tools/vsession/build/vsessionctl" VSESSION_DYLIB="$R/tools/vsession/build/vpointer.dylib"
+[ -d "$GLANCE_PEER_APP" ] || tools/vsession/peer/build.sh >/dev/null 2>&1
+echo "== build arms"
+cand=$(scripts/gate-ab-build.sh HEAD candidate) || exit 1
+slow=$(scripts/gate-ab-build.sh HEAD slow-raster --patch tools/gate-ab/canaries/slow-raster.patch) || exit 1
+echo "$cand"; echo "$slow"
+CAND=$(echo "$cand" | sed -n 's/^app=//p'); SLOW=$(echo "$slow" | sed -n 's/^app=//p')
+hw="$HOME/dev/glance-v13/hidden-watch"
+restart_watcher() {
+    rm -f "$hw/STOP" "$hw/VIOLATION"
+    (cd "$hw" && exec nohup ./hidden-watch --interval 0.1 --seconds 43200 >/dev/null 2>&1 < /dev/null) &
+    echo $! > "$hw/watch.pid"
+}
+trap restart_watcher EXIT
+echo stop > "$hw/STOP"; for i in $(seq 1 20); do kill -0 "$(cat "$hw/watch.pid")" 2>/dev/null || break; sleep 0.5; done
+PAIRS=${AB_PAIRS:-24}
+echo "== A/A (must pass)"; start=$(date +%s)
+scripts/gate-ab.sh --baseline "$CAND" --candidate "$CAND" --out "$O/aa" --pairs "$PAIRS" > "$O/aa.txt" 2>&1; aa=$?
+sed -n '/^overall/,$p' "$O/aa.txt"; echo "AA_EXIT=$aa ($(( $(date +%s) - start ))s)"
+echo "== candidate vs slow-raster (must be a regression on pane_raster)"; start=$(date +%s)
+scripts/gate-ab.sh --baseline "$CAND" --candidate "$SLOW" --out "$O/slow" --pairs "$PAIRS" > "$O/slow.txt" 2>&1; sl=$?
+sed -n '/^overall/,$p' "$O/slow.txt"; echo "SLOW_EXIT=$sl ($(( $(date +%s) - start ))s)"
+grep -hE "invalid|no record|predates" "$O/aa.txt" "$O/slow.txt" | head -5
+[ "$aa" = 0 ] && [ "$sl" = 1 ] && echo "AB_PROOF PASS" || { echo "AB_PROOF FAIL"; tail -15 "$O/aa.txt"; exit 1; }
