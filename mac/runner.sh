@@ -16,7 +16,9 @@ run_job() {
     t=$(sed -n 's/^# stage-timeout=\([0-9][0-9]*\)$/\1/p' "$R/$id.sh" | head -1)
     case "$t" in ''|*[!0-9]*) t=300;; esac
     [ "$t" -gt 21600 ] && t=21600
-    ( cd "$HOME" && /usr/bin/timeout -k 10 "$t" /bin/sh "$R/$id.sh" ) > "$R/$id.out" 2>&1 < /dev/null
+    # caffeinate -i: the Mac must not idle-sleep under a running job (the console user may be away
+    # and their display asleep). Never -d: a display assertion would keep the console display on.
+    ( cd "$HOME" && /usr/bin/caffeinate -i /usr/bin/timeout -k 10 "$t" /bin/sh "$R/$id.sh" ) > "$R/$id.out" 2>&1 < /dev/null
     echo $? > "$R/$id.rc.tmp" && mv "$R/$id.rc.tmp" "$R/$id.rc"
 }
 # Keep picking up new jobs while earlier ones run (launchd starts only one runner instance, and
