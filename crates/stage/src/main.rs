@@ -864,6 +864,14 @@ fn real_main(cli: &Cli) -> Result<i32> {
                 _ => Vec::new(),
             };
             report_machine_state(&format!("stage run {name}"), &state_changes);
+            if !state_changes.is_empty() && watch["console_input_windows"].as_u64().unwrap_or(0) > 0 {
+                eprintln!(
+                    "stage: note: the console user was active during this run ({} x 10 s with input); \
+                     check the system log for who made the change before attributing it to the stage \
+                     (e.g. volume keys log 'volumeDown (builtin' in ControlCenter)",
+                    watch["console_input_windows"]
+                );
+            }
             let console = if watch["windows"].as_u64().unwrap_or(0) == 0 {
                 "not-measured (run shorter than one 10 s watchdog window)".to_string()
             } else {

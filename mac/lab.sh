@@ -88,6 +88,8 @@ r = {
     "max_frame_ms": max((w["max_ms"] for w in wins), default=None),
     "over12": sum(w["over12"] for w in wins), "over50": sum(w["over50"] for w in wins),
     "ws_cpu_max": max((w["ws_cpu_max"] for w in wins), default=None),
+    # 10 s windows with console HID input: the console user was active during this window.
+    "console_input_windows": sum(1 for w in wins if w.get("hid_idle_min_s", 1e9) < 10),
     "displays": displays, "stall_lines": len(stalls),
     "stall_lines_at_stage_events": len(explained), "stall_lines_unexplained": len(unexplained),
 }
