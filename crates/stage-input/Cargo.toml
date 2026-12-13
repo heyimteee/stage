@@ -1,0 +1,13 @@
+[package]
+name = "stage-input"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "stage-input"
+path = "src/main.rs"
+
+[dependencies]
+stage-rfb = { path = "../stage-rfb" }

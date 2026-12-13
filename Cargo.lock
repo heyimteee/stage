@@ -689,6 +689,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "stage-input"
+version = "0.1.0"
+dependencies = [
+ "stage-rfb",
+]
+
+[[package]]
 name = "stage-rfb"
 version = "0.1.0"
 dependencies = [
