@@ -14,7 +14,7 @@ cat > "$HOME/Library/LaunchAgents/$L.plist" <<PL
 <key>ProgramArguments</key><array><string>/bin/sh</string><string>$HOME/Library/glance-lab/runner.sh</string></array>
 <key>WatchPaths</key><array><string>/Users/Shared/glance-lab/jobs</string></array>
 <key>ThrottleInterval</key><integer>1</integer>
-<key>ProcessType</key><string>Background</string>
+<key>ProcessType</key><string>Interactive</string>
 <key>StandardErrorPath</key><string>$HOME/Library/Logs/glance-lab-runner.log</string>
 <key>StandardOutPath</key><string>$HOME/Library/Logs/glance-lab-runner.log</string>
 </dict></plist>

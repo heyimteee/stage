@@ -45,7 +45,7 @@ echo "warm-up done"
 stamp=$(date +%Y%m%d-%H%M%S)
 mkdir -p target/glance-gate
 # shellcheck disable=SC2086
-nice -n 5 cargo run -q -p glance-gate -- run --journal "target/glance-gate/stage-$stamp.jsonl" ${GATE_ARGS:-} \
+cargo run -q -p glance-gate -- run --journal "target/glance-gate/stage-$stamp.jsonl" ${GATE_ARGS:-} \
     > "target/glance-gate/stage-$stamp.log" 2>&1
 rc=$?
 grep -E "^verdict|^reason" "target/glance-gate/stage-$stamp.log"
