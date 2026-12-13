@@ -30,4 +30,11 @@ for i in range(1, n + 1):
         rc = subprocess.call([c["program"], *c["args"]], env=env, stdout=f, stderr=subprocess.STDOUT, cwd=c.get("cwd") or None)
     print(f"run {i}: rc={rc} {time.time()-t:.0f}s", flush=True)
 PY
+# The stage is usually taken down right after this job, so the summary goes into the job output.
+echo "== GATE fail / accepted lines per run (metric value ceiling)"
+for f in "$O"/run-*.txt; do
+    [ -e "$f" ] || continue
+    echo "-- $(basename "$f")"
+    grep -hE "GATE (fail|accepted)=" "$f" | sed -E 's/^.*GATE //' | cut -c1-140
+done
 echo "outputs: $O"
