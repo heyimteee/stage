@@ -27,3 +27,16 @@ Physical-panel-only (cannot be equivalent in Stage; release-time Shadow check on
 hidden, no user away): real notch cutout placement (oracle notch band, fidelity regions, real
 gear click), ProMotion refresh/pacing, GPU/display pool memory on the real panel, real Dock/menu
 bar visibleFrame occlusion.
+
+## Progress (2026-12-13 21:00)
+- [x] 1 approval synthesized on a Stage host (glance 5339bdf)
+- [x] 2 Stage guard: own-session lock only; user-Glance seam lists own uid; away.quiet N/A (5339bdf)
+- [x] 3 paths: focusprobe built from repo source (ca1cd0b); /tmp/opencode -> GLANCE_TMP_ROOT in
+      real_input_gate.swift (fb10af1) and peer-tie (8f931e0). VSSession/peer-tie root checks
+      already hold (the stage checkout lives under ~/dev/glance-v13).
+- [x] 4 real input: stage-input `serve` (line protocol, one connection) + Swift backends in
+      real_input_gate.swift and settings-level-order.swift (fb10af1). Not yet run live.
+- [x] 5 caffeinate -di skipped on Stage; Discord/prod-Glance pgrep limited to own uid.
+- [x] AX focus queries no longer prompt without a grant (5ad5a14); `stage run` restores the
+      front app if a prompt server holds it.
+- [ ] 6/7 live: level-order, real-cursor, oracle, peer-tie, fidelity, final on Stage.
