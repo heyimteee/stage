@@ -272,6 +272,23 @@ fn clear_prompts(cfg: &Config) -> Result<u32> {
     Ok(denied)
 }
 
+/// Persistent system alerts (Login Items & Extensions) stay on the stage's screen even under Do
+/// Not Disturb; Notification Center then holds a full-screen layer-23 window whose banners cover
+/// the top right and answer WindowServer hit tests there (SPEC fact 19).
+fn notifications_onscreen(cfg: &Config) -> Result<bool> {
+    let r = job::run(
+        cfg,
+        Mode::Readonly,
+        "notifications",
+        &format!(
+            "{}/sessioninfo | grep -c 'Notification Center L23 '\n",
+            cfg.apps_dir()
+        ),
+        30,
+    )?;
+    Ok(r.output.trim().parse::<u32>().unwrap_or(0) > 0)
+}
+
 /// A denied or timed-out prompt can leave its windowless server app (AccessibilityUIServer,
 /// UserNotificationCenter) as the stage's front app, a false baseline for focus checks. Hand the
 /// front back to Finder through LaunchServices (`open -a`; AppleScript would raise an Automation
@@ -570,6 +587,7 @@ fn real_main(cli: &Cli) -> Result<i32> {
             };
             b.write("output.txt", &output)?;
             let denied_after = clear_prompts(&cfg).unwrap_or(0);
+            let notifications = notifications_onscreen(&cfg).unwrap_or(false);
             let console = if watch["windows"].as_u64().unwrap_or(0) == 0 {
                 "not-measured (run shorter than one 10 s watchdog window)".to_string()
             } else {
@@ -578,12 +596,18 @@ fn real_main(cli: &Cli) -> Result<i32> {
             let v = json!({"name": name, "job_id": jid, "rc": rc, "started": t0, "ended": t1,
                            "console_watchdog": watch, "console_verdict": console, "console_diff": diff,
                            "stage_prompts_before": denied_before, "stage_prompts_during": denied_after,
+                           "stage_notifications_onscreen": notifications,
                            "bundle": b.dir});
             b.write_json("verdict.json", &v)?;
             let _ = Bundle::prune(&cfg, 30);
             out(cli, &v, || {
                 format!(
-                    "{output}\n--- stage run {name}: rc={rc}, console={console}, bundle={}",
+                    "{output}\n--- stage run {name}: rc={rc}, console={console}{}, bundle={}",
+                    if notifications {
+                        ", STAGE NOTIFICATIONS ON SCREEN (they cover the top right; see SPEC fact 19)"
+                    } else {
+                        ""
+                    },
                     b.dir.display()
                 )
             });

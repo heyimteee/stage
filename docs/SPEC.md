@@ -78,6 +78,18 @@ worth (see `docs/PLAN.md`).
    connecting), consistently from cold. stage-input now proves input is live (1-point nudge read back via
    CGEventGetLocation, up to 5 s) before any action, and fails loudly otherwise.
 
+19. Nobody dismisses notifications in the stage session. System alerts ("Extensions Added",
+   "App Background Activity", one per app installed machine-wide) stack up on the right and
+   persist even under Do Not Disturb (now on, per user, in the stage). Notification Center then
+   holds a full-screen layer-23 window and its banners answer WindowServer hit tests in the top
+   right, which failed Glance's real-cursor level check. `stage run` reports
+   `stage_notifications_onscreen`; dismiss with the hover close button (2888,96 px for the top
+   alert, repeat). The stage's Control Center shows machine-wide Wi-Fi/Bluetooth/display/sound
+   controls: never click those.
+20. A Screen Sharing connection adds a menu-bar item to the stage session (and shows the "screen
+   is being controlled" popover), shifting every status item to its left. Tools must connect
+   before reading status-item positions and stay connected.
+
 ## Rules (hard; enforced in code where possible)
 
 - R1 Never act on the console user's account, apps, files, or `/Applications/Glance.app`.
