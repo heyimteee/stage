@@ -7,6 +7,13 @@ set -u
 export VSESSION_FIXED="$PWD/dist/Glance Dev.app"
 ID=${REPEAT_STAGE:-away.settings.visible}; N=${REPEAT_N:-5}
 O=/tmp/glance-stage/repeat; rm -rf "$O"; mkdir -p "$O"
+# The away plan measures the dev bundle `prepare` builds; rebuild it from this checkout exactly as
+# prepare does, so the measured app is the current code (REPEAT_REBUILD=0 skips).
+if [ "${REPEAT_REBUILD:-1}" = 1 ]; then
+    GLANCE_APP_NAME="Glance Dev" GLANCE_BUNDLE_ID=com.heyimteee.glance.dev \
+        nice -n 5 scripts/bundle-macos.sh > "$O/rebuild.log" 2>&1 || { tail -20 "$O/rebuild.log"; exit 1; }
+    echo "rebuilt dist/Glance Dev.app at $(git rev-parse --short HEAD 2>/dev/null)"
+fi
 cargo run -q -p glance-gate -- plan --mode away --json > "$O/plan.json" 2>"$O/plan.err" || { tail -5 "$O/plan.err"; exit 1; }
 hw="$HOME/dev/glance-v13/hidden-watch"
 restart_watcher() {
@@ -27,7 +34,15 @@ stages = d.get("stages") or d.get("plan", {}).get("stages")
 st = next(p.get("stage", p) for p in stages if p.get("stage", p)["id"] == sid)
 a = st["action"]; c = a.get("Command", {}).get("command") or a.get("command") or a
 env = dict(os.environ); env.update(c.get("env") or {})
+def host_load():
+    # Machine-wide, readable from any account: load average and seconds since the last HID
+    # input (the console user's, since the stage session gets no physical input).
+    la = subprocess.run(["sysctl", "-n", "vm.loadavg"], capture_output=True, text=True).stdout.strip()
+    io = subprocess.run(["ioreg", "-c", "IOHIDSystem", "-d", "4"], capture_output=True, text=True).stdout
+    idle = next((int(l.split()[-1]) // 10**9 for l in io.splitlines() if '"HIDIdleTime"' in l), -1)
+    return f"load={la} console_idle_s={idle}"
 for i in range(1, n + 1):
+    print(f"run {i} start: {host_load()}", flush=True)
     t = time.time()
     with open(f"{out}/run-{i}.txt", "w") as f:
         rc = subprocess.call([c["program"], *c["args"]], env=env, stdout=f, stderr=subprocess.STDOUT, cwd=c.get("cwd") or None)
