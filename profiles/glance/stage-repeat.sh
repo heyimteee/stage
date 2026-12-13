@@ -42,5 +42,7 @@ for f in "$O"/run-*.txt; do
     # Every value, passes included: the pane stages from build_stages, and the open footprint.
     grep -hE "GATE build_stages=" "$f" | head -1 | grep -oE '\("(pane_build|pane_layout|pane_raster|window|present)", [0-9]+\)' | tr -d '()"' | tr '\n' ' '
     grep -hoE "open_first_mb=[0-9.]+" "$f" | head -1; echo
+    # Main-thread CPU for the same stages (harness builds that log it): wall >> cpu = waiting.
+    grep -hE "GATE build_stages_cpu=" "$f" | head -1 | grep -oE '\("(pane_build|pane_layout|pane_raster|window|present)", [0-9]+\)' | tr -d '()"' | sed 's/^/cpu:/' | tr '\n' ' '; echo
 done
 echo "outputs: $O"
