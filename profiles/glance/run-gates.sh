@@ -10,6 +10,8 @@
 #     away-diag  each remaining away stage on its own, reporting all (diagnosis; never certifies)
 #     ab-proof   ADR 0014 proofs: A/A passes, the slow-raster canary fails
 #     repeat     one away stage N times (REPEAT_STAGE, REPEAT_N, REPEAT_PRE/REPEAT_POST hooks)
+# Settings passed into the job when set: GATE_ARGS, GLANCE_GATE_AB_BASE_REF, GLANCE_GATE_AB_PAIRS,
+#   GLANCE_GATE_AB_MAX_PAIRS, AB_PAIRS, REPEAT_STAGE, REPEAT_N.
 # Environment: STAGE_CHECKOUT (stage-side checkout name, default stage-int), GATE_ARGS.
 # Exit code: 0 when the gates pass, non-zero otherwise (70: passed but `stage down` failed). `stage down` refuses while any other stage job still runs, so two
 # overlapping flows cannot pull the session from under each other (the later down then succeeds).
@@ -44,17 +46,31 @@ echo "== sync $SRC -> dev/glance-v13/$CHECKOUT"
 synced=$(stage sync-src "$SRC" "dev/glance-v13/$CHECKOUT" 2>&1) || { echo "$synced" >&2; exit 1; }
 echo "$synced" | tail -1
 
-case "$MODE" in
-hidden) stage run glance-hidden-gate --timeout 8800 -f "$DIR/hidden-gate.sh" ;;
-away|all) stage run glance-away-gate --timeout 10000 -f "$DIR/away-gate.sh" ;;
-away-diag) stage run glance-away-diag --timeout 7200 -f "$DIR/away-diag.sh" ;;
-ab-proof) stage run glance-ab-proof --timeout 10000 -f "$DIR/ab-proof.sh" ;;
-repeat)
-    # The job ships as one script, so the Linux-side choices are written into a copy of it.
+# Jobs ship as one script, so Linux-side settings are written into a copy of the profile:
+# only these names, only when set.
+PASS_ENV="GATE_ARGS GLANCE_GATE_AB_BASE_REF GLANCE_GATE_AB_PAIRS GLANCE_GATE_AB_MAX_PAIRS AB_PAIRS REPEAT_STAGE REPEAT_N"
+run_profile() {
+    name=$1 file=$2 timeout=$3
     tmp=$(mktemp -d); cp "$DIR/env.sh" "$tmp/"
-    # REPEAT_PRE / REPEAT_POST: shell run in the stage before the runs / after them (experiments).
-    { echo "REPEAT_STAGE='${REPEAT_STAGE:-away.settings.visible}'"; echo "REPEAT_N='${REPEAT_N:-5}'"
-      printf 'repeat_pre() {\n%s\n:\n}\nrepeat_post() {\n%s\n:\n}\n' "${REPEAT_PRE:-}" "${REPEAT_POST:-}"
-      cat "$DIR/stage-repeat.sh"; } > "$tmp/stage-repeat.sh"
-    stage run glance-stage-repeat --timeout 10000 -f "$tmp/stage-repeat.sh"; rrc=$?; rm -rf "$tmp"; exit "$rrc" ;;
+    {
+        for v in $PASS_ENV; do
+            eval "val=\${$v-}"
+            [ -n "$val" ] && printf "export %s='%s'\n" "$v" "$(printf '%s' "$val" | sed "s/'/'\\\\''/g")"
+        done
+        if [ "$file" = stage-repeat.sh ]; then
+            printf 'repeat_pre() {\n%s\n:\n}\nrepeat_post() {\n%s\n:\n}\n' "${REPEAT_PRE:-}" "${REPEAT_POST:-}"
+        fi
+        cat "$DIR/$file"
+    } > "$tmp/$file"
+    stage run "$name" --timeout "$timeout" -f "$tmp/$file"; rrc=$?
+    rm -rf "$tmp"
+    return "$rrc"
+}
+
+case "$MODE" in
+hidden) run_profile glance-hidden-gate hidden-gate.sh 8800 ;;
+away|all) run_profile glance-away-gate away-gate.sh 10000 ;;
+away-diag) run_profile glance-away-diag away-diag.sh 7200 ;;
+ab-proof) run_profile glance-ab-proof ab-proof.sh 10000 ;;
+repeat) run_profile glance-stage-repeat stage-repeat.sh 10000 ;;
 esac
