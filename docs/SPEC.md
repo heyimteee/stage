@@ -44,6 +44,13 @@ worth (see `docs/PLAN.md`).
    screen saver is off; `stage unlock` types the stored password into the lock screen.
 10. A Glance test build launched directly (not hidden) in the stage is SIGKILLed by Glance's
    hidden watcher, by design (visible window above the hidden band).
+11. The stage session also locks on Mac sleep/wake even with its screen saver off. `stage up` and
+   `stage run` check `CGSSessionScreenIsLocked` and unlock first (recorded in the run bundle).
+12. Privacy prompts ("X would like to control this Mac", one per new ad-hoc binary identity that
+   asks for Events/Input Monitoring) queue up in the stage's foreground and cascade 29 pt apart.
+   A foreground prompt changes menu-bar ownership and made Glance's hidden consistency check fail
+   1-3 times in 6 (a Rune helper window placed 30 pt lower); with the prompts cleared it passed
+   8/8. `stage run` denies queued prompts before a run and counts any that appear during it.
 
 ## Rules (hard; enforced in code where possible)
 
