@@ -52,6 +52,14 @@ worth (see `docs/PLAN.md`).
    1-3 times in 6 (a Rune helper window placed 30 pt lower); with the prompts cleared it passed
    8/8. `stage run` denies queued prompts before a run and counts any that appear during it.
 
+13. The runner's launchd ProcessType decides the performance class of everything a job starts.
+   `Background` (the first runner) throttled CPU/IO and coalesced timers for the gate, its tools
+   and the app under test: runs ~3.5x slower, timing checks failing. The runner is `Interactive`.
+14. Tooling written for a single account breaks in a second one in predictable ways: fixed `/tmp`
+   paths owned by the first account, CGEventPostToPid (dropped off-console), fixed sleeps tuned to
+   the console, and safety guards that sample the console user (Discord, HID idle). Each needs a
+   per-account or Stage-aware form.
+
 ## Rules (hard; enforced in code where possible)
 
 - R1 Never act on the console user's account, apps, files, or `/Applications/Glance.app`.
