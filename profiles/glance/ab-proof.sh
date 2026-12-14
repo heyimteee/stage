@@ -30,6 +30,14 @@ GLANCE_GATE_AB=1 GLANCE_GATE_APP="$CAND" GLANCE_GATE_OUT="$O/smoke.log" GLANCE_D
     /usr/bin/time -p scripts/gate-settings.sh --user-approved-away stage-host --quiet-done > "$O/smoke.txt" 2>&1
 grep -h "^GATE_AB" "$O/smoke.log" || { echo "SMOKE FAIL: no GATE_AB line"; tail -25 "$O/smoke.txt"; tail -15 "$O/smoke.log"; exit 1; }
 grep -h "^real" "$O/smoke.txt"
+echo "== canary self-check: one quick run of leak-close must leak (>1000 KB heap growth)"
+mkdir -p "$O/leak-smoke-data"
+GLANCE_GATE_AB=1 GLANCE_GATE_APP="$LEAK" GLANCE_GATE_OUT="$O/leak-smoke.log" GLANCE_DATA_DIR="$O/leak-smoke-data" \
+    GLANCE_GATE_APP_PID="$O/leak-smoke-pid" GLANCE_GATE_ARTIFACTS="$O/leak-smoke-artifacts" \
+    scripts/gate-settings.sh --user-approved-away stage-host --quiet-done > "$O/leak-smoke.txt" 2>&1
+leaked=$(grep -h "^GATE_AB {" "$O/leak-smoke.log" | sed 's/^GATE_AB //' | python3 -c "import json,sys; print(json.load(sys.stdin).get('close_heap_growth_kb', -1))" 2>/dev/null)
+echo "leak-close close_heap_growth_kb=$leaked"
+python3 -c "import sys; sys.exit(0 if float('${leaked:--1}') > 1000 else 1)" || { echo "CANARY FAIL: leak-close does not leak; the proof would mean nothing"; exit 1; }
 PAIRS=${AB_PAIRS:-24}
 echo "== A/A (must pass)"; start=$(date +%s)
 scripts/gate-ab.sh --baseline "$CAND" --candidate "$CAND" --out "$O/aa" --pairs "$PAIRS" > "$O/aa.txt" 2>&1; aa=$?
