@@ -130,6 +130,11 @@ worth (see `docs/PLAN.md`).
    current connection started more than 120 s after the session's login (loginwindow start), or
    when its display is not live. `stage up` also dismisses the alerts a login re-posts.
 
+26. The stage session's loginwindow runs with real uid 0 and effective uid = the stage account:
+   `pgrep -U`/`ps -U` (real uid) never see it. Session checks match the effective uid
+   (`ps -axo uid=,comm=`). A first version of the jobs' "stage is down" check used `pgrep -U`
+   and refused every job; the login-time read used `ps -U` and silently never saw a login.
+
 ## Rules (hard; enforced in code where possible)
 
 - R1 Never act on the console user's account, apps, files, or `/Applications/Glance.app`.

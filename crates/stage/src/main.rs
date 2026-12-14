@@ -351,7 +351,8 @@ fn stage_login_epoch(cfg: &Config) -> Result<Option<u64>> {
     let (_, out) = stage_core::mac::ssh(
         cfg,
         &format!(
-            "ps -U {} -o etime=,comm= | awk '/loginwindow/ {{print $1; exit}}'\n",
+            // Effective uid: the session's loginwindow has real uid 0 (`ps -U` would miss it).
+            "ps -axo uid=,etime=,comm= | awk -v u={} '$1==u && $3 ~ /\\/loginwindow$/ {{print $2; exit}}'\n",
             cfg.stage.uid
         ),
     )?;
@@ -893,7 +894,7 @@ fn real_main(cli: &Cli) -> Result<i32> {
             let revived = matches!((login, since), (Some(l), Some(c)) if c > l + 120);
             if !live || revived {
                 eprintln!(
-                    "stage: resetting the stage once before the job ({})",
+                    "stage: resetting the stage once before the job ({}; login={login:?} viewer_since={since:?})",
                     if !live {
                         "its display is not live"
                     } else {
@@ -913,6 +914,10 @@ fn real_main(cli: &Cli) -> Result<i32> {
             }
             let state_before = machine_state(&cfg).unwrap_or_default();
             let denied_before = clear_prompts(&cfg)?;
+            let alerts_before = clear_notifications(&cfg).unwrap_or(0);
+            if alerts_before > 0 {
+                b.write("alerts-before.txt", &format!("{alerts_before} system alert(s) were on the stage's screen before this run and were dismissed\n"))?;
+            }
             if denied_before > 0 {
                 b.write("prompts-before.txt", &format!("{denied_before} privacy prompt(s) were on the stage's screen before this run and were denied\n"))?;
             }

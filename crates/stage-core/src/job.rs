@@ -71,10 +71,12 @@ pub fn run(
     let jobs = cfg.jobs_dir();
     let res = cfg.results_dir();
     let polls = timeout_s * 2 + 60;
-    // Refuse at once when the stage is logged out (no runner would pick the job up, and a queued
+    // Refuse at once when the stage is logged out. The session's loginwindow runs with real uid 0
+    // and effective uid = the stage account, so match the effective uid (`ps -U`/`pgrep -U`
+    // select by real uid and never see it). Refuse (no runner would pick the job up, and a queued
     // job would run unexpectedly at the next login), and dequeue a job nobody picked up.
     let remote = format!(
-        "umask 027; pgrep -U {uid} -x loginwindow >/dev/null || {{ cat >/dev/null; echo 'STAGE: the stage is down (logged out)'; exit 97; }}; \
+        "umask 027; ps -axo uid=,comm= | awk -v u={uid} '$1==u && $2 ~ /\\/loginwindow$/ {{f=1}} END {{exit !f}}' || {{ cat >/dev/null; echo 'STAGE: the stage is down (logged out)'; exit 97; }}; \
          cat > {jobs}/{id}.tmp && mv {jobs}/{id}.tmp {jobs}/{id}.job; \
          i=0; while [ $i -lt {polls} ]; do [ -e {res}/{id}.rc ] && break; sleep 0.5; i=$((i+1)); done; \
          if [ -e {res}/{id}.rc ]; then cat {res}/{id}.out; exit $(cat {res}/{id}.rc); \
