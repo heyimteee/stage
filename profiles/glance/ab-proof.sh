@@ -12,8 +12,9 @@ export VSESSION_CTL="$R/tools/vsession/build/vsessionctl" VSESSION_DYLIB="$R/too
 echo "== build arms"
 cand=$(scripts/gate-ab-build.sh HEAD candidate) || exit 1
 slow=$(scripts/gate-ab-build.sh HEAD slow-raster --patch tools/gate-ab/canaries/slow-raster.patch) || exit 1
-echo "$cand"; echo "$slow"
-CAND=$(echo "$cand" | sed -n 's/^app=//p'); SLOW=$(echo "$slow" | sed -n 's/^app=//p')
+leak=$(scripts/gate-ab-build.sh HEAD leak-close --patch tools/gate-ab/canaries/leak-close.patch) || exit 1
+echo "$cand"; echo "$slow"; echo "$leak"
+CAND=$(echo "$cand" | sed -n 's/^app=//p'); SLOW=$(echo "$slow" | sed -n 's/^app=//p'); LEAK=$(echo "$leak" | sed -n 's/^app=//p')
 hw="$HOME/dev/glance-v13/hidden-watch"
 restart_watcher() {
     rm -f "$hw/STOP" "$hw/VIOLATION"
@@ -36,5 +37,12 @@ sed -n '/^overall/,$p' "$O/aa.txt"; echo "AA_EXIT=$aa ($(( $(date +%s) - start )
 echo "== candidate vs slow-raster (must be a regression on pane_raster)"; start=$(date +%s)
 scripts/gate-ab.sh --baseline "$CAND" --candidate "$SLOW" --out "$O/slow" --pairs "$PAIRS" > "$O/slow.txt" 2>&1; sl=$?
 sed -n '/^overall/,$p' "$O/slow.txt"; echo "SLOW_EXIT=$sl ($(( $(date +%s) - start ))s)"
-grep -hE "invalid|no record|predates" "$O/aa.txt" "$O/slow.txt" | head -5
-[ "$aa" = 0 ] && [ "$sl" = 1 ] && echo "AB_PROOF PASS" || { echo "AB_PROOF FAIL"; tail -15 "$O/aa.txt"; exit 1; }
+echo "== candidate vs leak-close (must be a regression on close_growth_mb)"; start=$(date +%s)
+scripts/gate-ab.sh --baseline "$CAND" --candidate "$LEAK" --out "$O/leak" --pairs "$PAIRS" > "$O/leak.txt" 2>&1; lk=$?
+sed -n '/^overall/,$p' "$O/leak.txt"; echo "LEAK_EXIT=$lk ($(( $(date +%s) - start ))s)"
+grep -hE "invalid|no record|predates" "$O/aa.txt" "$O/slow.txt" "$O/leak.txt" | head -5
+raster=$(python3 -c "import json; print(json.load(open('$O/slow/verdict.json'))['metrics']['pane_raster_us']['verdict'])")
+growth=$(python3 -c "import json; print(json.load(open('$O/leak/verdict.json'))['metrics']['close_growth_mb']['verdict'])")
+echo "slow-raster pane_raster: $raster; leak-close close_growth_mb: $growth"
+[ "$aa" = 0 ] && [ "$sl" = 1 ] && [ "$lk" = 1 ] && [ "$raster" = regression ] && [ "$growth" = regression ] \
+    && echo "AB_PROOF PASS" || { echo "AB_PROOF FAIL"; tail -15 "$O/aa.txt"; exit 1; }
