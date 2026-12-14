@@ -71,11 +71,15 @@ pub fn run(
     let jobs = cfg.jobs_dir();
     let res = cfg.results_dir();
     let polls = timeout_s * 2 + 60;
+    // Refuse at once when the stage is logged out (no runner would pick the job up, and a queued
+    // job would run unexpectedly at the next login), and dequeue a job nobody picked up.
     let remote = format!(
-        "umask 027; cat > {jobs}/{id}.tmp && mv {jobs}/{id}.tmp {jobs}/{id}.job; \
+        "umask 027; pgrep -U {uid} -x loginwindow >/dev/null || {{ cat >/dev/null; echo 'STAGE: the stage is down (logged out)'; exit 97; }}; \
+         cat > {jobs}/{id}.tmp && mv {jobs}/{id}.tmp {jobs}/{id}.job; \
          i=0; while [ $i -lt {polls} ]; do [ -e {res}/{id}.rc ] && break; sleep 0.5; i=$((i+1)); done; \
          if [ -e {res}/{id}.rc ]; then cat {res}/{id}.out; exit $(cat {res}/{id}.rc); \
-         else echo 'STAGE: timeout waiting for job result'; exit 98; fi"
+         else rm -f {jobs}/{id}.job; echo 'STAGE: timeout waiting for job result'; exit 98; fi",
+        uid = cfg.stage.uid
     );
     let mut child = Command::new("ssh")
         .arg("-o")
@@ -110,6 +114,11 @@ pub fn run(
     )?;
     if rc == 98 {
         return Err(Error::Timeout(format!("job {id}")));
+    }
+    if rc == 97 {
+        return Err(Error::Config(format!(
+            "job {id}: the stage is down (logged out); run `stage up` or use the gate flow"
+        )));
     }
     Ok(JobResult { id, rc, output })
 }
