@@ -17,7 +17,7 @@ You are picking up **Stage**: the internal tool that runs Glance's gate inside a
 | Stage-side Mac tools | `/Users/Shared/glance-lab/apps/{stage-input, sessioninfo, winlist, e2probe}` |
 | Mac lab dir (console-owned) | `~/dev/stage-lab` (`lab.sh`, `watch/`, `stage-src/` for building `stage-input`) |
 
-**As of 2026-12-18 the Mac is unreachable from this Linux host**: `stage status` fails with `ssh: Could not resolve hostname mac-host.local`. The daemon is active; the `macbook` ssh alias resolves to a Tailscale name that isn't resolving right now. Check `ssh macbook true`, `~/.ssh/config`, `tailscale status` — fix that first, nothing runs until it's back.
+**Mac connectivity (rechecked 2026-12-18 evening)**: `ssh macbook` works again (`consoleuser@mac-host.local`); Tailscale shows `mac-host.local` active. Earlier on 2026-12-18 the hostname failed to resolve briefly — if that recurs, check `ssh macbook true`, `~/.ssh/config`, `tailscale status`.
 
 Stage config facts: stage account password in `~/.local/share/glance-lab/stage-account.secret` (never put it in job scripts). The stage account is **non-admin forever** — no sudo, no admin rights without the owner's explicit ask. Never touch `/Applications/Glance.app`, the owner's Discord, or kill anything but our own PIDs. The owner's console session must stay untouched (Stage's watchdog checks frames; `stage up/down/run` also diff machine-wide state).
 
