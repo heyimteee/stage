@@ -253,6 +253,16 @@ All commands accept `--json` (machine output) and exit non-zero on failure. Exit
 | `stage evidence list --kind <all\|twin\|shadow\|composite> --limit N` | list Twin `runs/*/verdict.json`, Shadow `shadow/*/verdict.json` and `composite-*.json` newest-first |
 | `stage evidence show ID_OR_PATH` | print one verdict JSON by file path, bundle directory or listed evidence id |
 | `stage evidence prune --kind <twin\|shadow\|composite> --keep N` | prune the oldest entries of one evidence kind to the newest N (missing directories are a no-op) |
+| `stage approvals list [--status <all\|pending\|approved\|denied\|expired>] [--stage S]` | list the R21 durable approvals queue newest fields; expired pending requests are classified `expired` |
+| `stage approvals request --stage S --kind <tcc_grant\|admin_escalation\|gui_setting\|login_item\|helper_action> --by ACTOR --reason R --command CMD --ttl-mins N` | create a durable human-approval request with risk badge (`elevated`, `privacy`, or `session`) |
+| `stage approvals approve ID --by HUMAN --note N`, `stage approvals deny ID --by HUMAN --note N` | decide a pending unexpired request as a human different from the requester; self-approval, double-decision and expired requests refuse with exit 97 |
+| `stage approvals expire` | persist `Pending -> Expired` transitions for expired requests |
+| `stage stages list [--all]` | list registered stages (active only unless `--all` includes destroyed) |
+| `stage stages show NAME` | show one stage registry record |
+| `stage stages create --profile FILE --account ACCT --uid UID` | validate and register a new stage from a profile; refuses invalid profiles, uid < 502 (R1 console/system protection), bad accounts, and duplicate active names/accounts/uids with exit 97 |
+| `stage stages clone SRC --name NEW --account ACCT --uid UID` | clone from a live source's validated profile and golden-home tag into a new stage record |
+| `stage stages transition NAME --to <running\|stopped\|resetting\|tainted\|destroyed> --reason R` | enforce the lifecycle state machine; invalid transitions and any transition from `destroyed` refuse with exit 97 |
+| `stage stages budget --host-ram-gb N` | sum running-stage RSS against 50% of host RAM and report warnings/errors |
 | `stage daemon` | run the viewer daemon (foreground; systemd user unit provided) |
 
 ## Daemon socket API

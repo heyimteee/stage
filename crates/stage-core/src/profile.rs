@@ -263,7 +263,7 @@ pub fn builtin_catalog() -> Vec<CatalogEntry> {
             Live,
             2,
             &[],
-            "Disables the stage's media remote / now-playing lookups.",
+            "Enables MediaRemote / Now Playing lookups in the stage.",
         ),
         catalog_entry(
             "batteries",
@@ -273,7 +273,7 @@ pub fn builtin_catalog() -> Vec<CatalogEntry> {
             Live,
             38,
             &[],
-            "Keeps the Batteries widget while other desktop widgets are trimmed.",
+            "Enables the Batteries widget in the stage.",
         ),
         catalog_entry(
             "finder_quicklook",
@@ -283,7 +283,7 @@ pub fn builtin_catalog() -> Vec<CatalogEntry> {
             AfterRelogin,
             128,
             &[],
-            "Stops Finder/QuickLook thumbnail and preview helpers in the stage.",
+            "Enables Finder/QuickLook thumbnail and preview helpers in the stage.",
         ),
         catalog_entry(
             "airdrop_sharing",
@@ -293,7 +293,7 @@ pub fn builtin_catalog() -> Vec<CatalogEntry> {
             AfterRelogin,
             62,
             &[],
-            "Disables sharingd/rapportd AirDrop and continuity sharing agents.",
+            "Enables sharingd/rapportd AirDrop and continuity sharing services in the stage.",
         ),
         catalog_entry(
             "handoff",
@@ -303,7 +303,7 @@ pub fn builtin_catalog() -> Vec<CatalogEntry> {
             AfterRelogin,
             13,
             &["airdrop_sharing"],
-            "Disables Handoff user-activity advertising; requires airdrop_sharing.",
+            "Enables Handoff user-activity advertising in the stage; requires airdrop_sharing.",
         ),
         catalog_entry(
             "spotlight",
@@ -313,7 +313,7 @@ pub fn builtin_catalog() -> Vec<CatalogEntry> {
             AfterRelogin,
             114,
             &[],
-            "Disables CoreSpotlight indexing and bulk import agents.",
+            "Enables CoreSpotlight indexing and bulk import agents in the stage.",
         ),
         catalog_entry(
             "siri_ai",
@@ -323,7 +323,7 @@ pub fn builtin_catalog() -> Vec<CatalogEntry> {
             AfterRelogin,
             325,
             &[],
-            "Disables Siri AI, suggestions and assistant agents.",
+            "Enables Siri AI and suggestions in the stage.",
         ),
         catalog_entry(
             "media_analysis",
@@ -333,7 +333,7 @@ pub fn builtin_catalog() -> Vec<CatalogEntry> {
             AfterRelogin,
             131,
             &[],
-            "Disables mediaanalysisd and photo library analysis agents.",
+            "Enables mediaanalysisd and photo analysis in the stage.",
         ),
         catalog_entry(
             "widgets",
@@ -343,7 +343,7 @@ pub fn builtin_catalog() -> Vec<CatalogEntry> {
             Live,
             755,
             &[],
-            "Removes non-Batteries desktop and Notification Center widgets.",
+            "Enables non-Batteries desktop and Notification Center widgets in the stage.",
         ),
         catalog_entry(
             "icloud_agents",
@@ -353,7 +353,7 @@ pub fn builtin_catalog() -> Vec<CatalogEntry> {
             AfterRelogin,
             138,
             &[],
-            "Disables iCloud, Find My and account daemon agents.",
+            "Enables iCloud, Find My and account agents in the stage.",
         ),
         catalog_entry(
             "notifications",
@@ -363,7 +363,7 @@ pub fn builtin_catalog() -> Vec<CatalogEntry> {
             Live,
             0,
             &[],
-            "Turns off notification delivery without killing NotificationCenter.",
+            "Enables notification banner delivery in the stage.",
         ),
         catalog_entry(
             "screen_saver",
@@ -373,7 +373,7 @@ pub fn builtin_catalog() -> Vec<CatalogEntry> {
             Live,
             82,
             &[],
-            "Disables the screen saver and its idle effects in the stage.",
+            "Enables the screen saver and dynamic/aerial wallpaper effects in the stage.",
         ),
         catalog_entry(
             "app_nap",
@@ -383,7 +383,7 @@ pub fn builtin_catalog() -> Vec<CatalogEntry> {
             AfterRelogin,
             0,
             &[],
-            "Controls App Nap behavior for the stage session.",
+            "Enables App Nap background throttling in the stage.",
         ),
         catalog_entry(
             "night_shift",

@@ -9,6 +9,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use stage_core::approvals::{
+    approvals_path, create_request, decide_request, expire_stale, list_requests, ApprovalKind,
+    ApprovalStatus,
+};
 use stage_core::composite::{
     compose, load_twin_evidence, ComposePolicy, CompositeOverall, TwinEvidence,
 };
@@ -22,6 +26,10 @@ use stage_core::lease::{
 use stage_core::profile::{
     builtin_catalog, diff_profiles, load_profile, preset_profile, save_profile, validate_profile,
     Preset, StageKind,
+};
+use stage_core::registry::{
+    check_concurrency_budget, clone_stage, get_stage, list_stages, register_stage, registry_path,
+    transition_stage, StageLifecycleState,
 };
 use stage_core::shadow::{
     check_shadow_script, evaluate_panel_geometry, is_shadow_frontmost_hijack, shadow_contract_env,
@@ -214,8 +222,121 @@ enum Cmd {
         #[command(subcommand)]
         action: EvidenceCmd,
     },
+    /// R21 durable approvals queue: list, request, approve, deny, expire
+    Approvals {
+        #[command(subcommand)]
+        action: ApprovalsCmd,
+    },
+    /// Declarative multi-stage registry and lifecycle state machine
+    Stages {
+        #[command(subcommand)]
+        action: StagesCmd,
+    },
     /// Run the viewer daemon in the foreground
     Daemon,
+}
+
+#[derive(Subcommand)]
+enum ApprovalsCmd {
+    /// List approval requests (filters by effective status and stage)
+    List {
+        #[arg(
+            long,
+            value_parser = ["all", "pending", "approved", "denied", "expired"],
+            default_value = "all"
+        )]
+        status: String,
+        #[arg(long)]
+        stage: Option<String>,
+    },
+    /// Create an approval request for a human-only action
+    Request {
+        #[arg(long)]
+        stage: String,
+        #[arg(
+            long,
+            value_parser = [
+                "tcc_grant",
+                "admin_escalation",
+                "gui_setting",
+                "login_item",
+                "helper_action"
+            ]
+        )]
+        kind: String,
+        #[arg(long)]
+        by: String,
+        #[arg(long)]
+        reason: String,
+        #[arg(long)]
+        command: String,
+        #[arg(long)]
+        ttl_mins: u64,
+    },
+    /// Approve a pending request as a different human actor
+    Approve {
+        id: String,
+        #[arg(long)]
+        by: String,
+        #[arg(long)]
+        note: String,
+    },
+    /// Deny a pending request as a different human actor
+    Deny {
+        id: String,
+        #[arg(long)]
+        by: String,
+        #[arg(long)]
+        note: String,
+    },
+    /// Persist Pending -> Expired transitions for expired requests
+    Expire,
+}
+
+#[derive(Subcommand)]
+enum StagesCmd {
+    /// List registered stages (active only unless --all)
+    List {
+        #[arg(long)]
+        all: bool,
+    },
+    /// Show one stage record
+    Show { name: String },
+    /// Register a new stage from a validated profile
+    Create {
+        #[arg(long)]
+        profile: PathBuf,
+        #[arg(long)]
+        account: String,
+        #[arg(long)]
+        uid: u32,
+    },
+    /// Clone a stage from a source stage's validated profile and golden-home tag
+    Clone {
+        src: String,
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        account: String,
+        #[arg(long)]
+        uid: u32,
+    },
+    /// Transition a stage through the lifecycle state machine
+    Transition {
+        name: String,
+        #[arg(
+            long,
+            value_parser = ["running", "stopped", "resetting", "tainted", "destroyed"]
+        )]
+        to: String,
+        #[arg(long)]
+        reason: String,
+    },
+    /// Check running stages against 50 percent of host RAM
+    Budget {
+        #[arg(long)]
+        host_ram_gb: u64,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1325,6 +1446,147 @@ fn real_main(cli: &Cli) -> Result<i32> {
                 Ok(0)
             }
         },
+        Cmd::Approvals { action } => {
+            let path = approvals_path(&cfg);
+            let now_unix = now().max(0) as u64;
+            match action {
+                ApprovalsCmd::List { status, stage } => {
+                    let filter = if status == "all" {
+                        None
+                    } else {
+                        Some(
+                            status
+                                .parse::<ApprovalStatus>()
+                                .map_err(|error| anyhow!(error))?,
+                        )
+                    };
+                    let requests = list_requests(&path, filter, stage.as_deref(), now_unix)?;
+                    let v = serde_json::to_value(&requests)?;
+                    out(cli, &v, || {
+                        serde_json::to_string_pretty(&v).unwrap_or_default()
+                    });
+                    Ok(0)
+                }
+                ApprovalsCmd::Request {
+                    stage,
+                    kind,
+                    by,
+                    reason,
+                    command,
+                    ttl_mins,
+                } => {
+                    let kind = kind
+                        .parse::<ApprovalKind>()
+                        .map_err(|error| anyhow!(error))?;
+                    let request = create_request(
+                        &path,
+                        stage,
+                        kind,
+                        by,
+                        reason,
+                        command,
+                        ttl_mins.saturating_mul(60),
+                        now_unix,
+                    )?;
+                    let v = serde_json::to_value(&request)?;
+                    out(cli, &v, || {
+                        serde_json::to_string_pretty(&v).unwrap_or_default()
+                    });
+                    Ok(0)
+                }
+                ApprovalsCmd::Approve { id, by, note } => {
+                    let request = decide_request(&path, id, true, by, note, now_unix)?;
+                    let v = serde_json::to_value(&request)?;
+                    out(cli, &v, || {
+                        serde_json::to_string_pretty(&v).unwrap_or_default()
+                    });
+                    Ok(0)
+                }
+                ApprovalsCmd::Deny { id, by, note } => {
+                    let request = decide_request(&path, id, false, by, note, now_unix)?;
+                    let v = serde_json::to_value(&request)?;
+                    out(cli, &v, || {
+                        serde_json::to_string_pretty(&v).unwrap_or_default()
+                    });
+                    Ok(0)
+                }
+                ApprovalsCmd::Expire => {
+                    let expired = expire_stale(&path, now_unix)?;
+                    let v = json!({"expired": expired, "path": path});
+                    out(cli, &v, || {
+                        serde_json::to_string_pretty(&v).unwrap_or_default()
+                    });
+                    Ok(0)
+                }
+            }
+        }
+        Cmd::Stages { action } => {
+            let path = registry_path(&cfg);
+            let now_unix = now().max(0) as u64;
+            match action {
+                StagesCmd::List { all } => {
+                    let stages = list_stages(&path, *all)?;
+                    let v = serde_json::to_value(&stages)?;
+                    out(cli, &v, || {
+                        serde_json::to_string_pretty(&v).unwrap_or_default()
+                    });
+                    Ok(0)
+                }
+                StagesCmd::Show { name } => {
+                    let stage = get_stage(&path, name)?;
+                    let v = serde_json::to_value(&stage)?;
+                    out(cli, &v, || {
+                        serde_json::to_string_pretty(&v).unwrap_or_default()
+                    });
+                    Ok(0)
+                }
+                StagesCmd::Create {
+                    profile,
+                    account,
+                    uid,
+                } => {
+                    let profile = load_profile(profile)?;
+                    let stage = register_stage(&path, &profile, account, *uid, now_unix)?;
+                    let v = serde_json::to_value(&stage)?;
+                    out(cli, &v, || {
+                        serde_json::to_string_pretty(&v).unwrap_or_default()
+                    });
+                    Ok(0)
+                }
+                StagesCmd::Clone {
+                    src,
+                    name,
+                    account,
+                    uid,
+                } => {
+                    let stage = clone_stage(&path, src, name, account, *uid, now_unix)?;
+                    let v = serde_json::to_value(&stage)?;
+                    out(cli, &v, || {
+                        serde_json::to_string_pretty(&v).unwrap_or_default()
+                    });
+                    Ok(0)
+                }
+                StagesCmd::Transition { name, to, reason } => {
+                    let target = to
+                        .parse::<StageLifecycleState>()
+                        .map_err(|error| anyhow!(error))?;
+                    let stage = transition_stage(&path, name, target, reason, now_unix)?;
+                    let v = serde_json::to_value(&stage)?;
+                    out(cli, &v, || {
+                        serde_json::to_string_pretty(&v).unwrap_or_default()
+                    });
+                    Ok(0)
+                }
+                StagesCmd::Budget { host_ram_gb } => {
+                    let check = check_concurrency_budget(&path, *host_ram_gb)?;
+                    let v = serde_json::to_value(&check)?;
+                    out(cli, &v, || {
+                        serde_json::to_string_pretty(&v).unwrap_or_default()
+                    });
+                    Ok(if check.ok { 0 } else { 1 })
+                }
+            }
+        }
         Cmd::Lease { action } => {
             let path = lease_path(&cfg);
             let now_unix = now().max(0) as u64;

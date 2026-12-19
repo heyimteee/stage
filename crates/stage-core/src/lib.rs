@@ -3,6 +3,7 @@
 //! stage account only through the shared jobs folder and the in-stage runner.
 #![forbid(unsafe_code)]
 
+pub mod approvals;
 pub mod composite;
 pub mod config;
 pub mod evidence;
@@ -11,6 +12,7 @@ pub mod job;
 pub mod lease;
 pub mod mac;
 pub mod profile;
+pub mod registry;
 pub mod shadow;
 
 pub use config::Config;
