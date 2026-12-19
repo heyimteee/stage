@@ -81,7 +81,7 @@ Exact behavior when `STAGE_SHADOW=1` is present at start:
    remove any temporary files, and exit 0 cleanly within 2 s. No crash reports, no leftover
    helper process, no lingering window.
 6. **Zero libvsession injection.** Shadow mode must run the real app process directly from
-   `dist/Glance.app` with `STAGE_SHADOW` contract env only: no `DYLD_INSERT_LIBRARIES` /
+   `dist/Glance Dev.app` (`com.heyimteee.glance.dev`) with `STAGE_SHADOW` contract env only: no `DYLD_INSERT_LIBRARIES` /
    `libvsession.dylib`, no `vsessionctl`, no peer app, no `VSESSION_INJECT`, no
    `GLANCE_HIDDEN_APP` fake bundle. Native gate harness arguments
    (`--glance-harness=gate-settings`, `--gate-out=...`) may be used inside the app but must execute
@@ -101,31 +101,38 @@ Add a native `Mode::Shadow` to `crates/glance-gate` (CLI: `glance-gate run --mod
 `glance-gate plan --mode shadow`; no `--mode away` approval token needed because no console away
 contract is involved). It runs natively on the console real panel inside the shadow payload:
 
-1. **Invocation.** `glance-gate run --mode shadow --out <dir> [--app <bundle>]` (default app
-   `$PWD/dist/Glance.app`, must be `com.heyimteee.glance.dev`; refuse `/Applications/Glance.app`,
-   `GLANCE_STAGE=1`, `GLANCE_SIMULATED_NOTCH`, `DYLD_INSERT_LIBRARIES`, `VSESSION_INJECT`,
-   `vsessionctl`, and peer simulation). It writes evidence under `--out` and prints `GATE ...`
-   summary lines to stdout plus a final pass/fail line; exit 0 only on a clean pass, 1 on a
-   measured failure, and never 75 because of injected-harness load. Heartbeat stale/missing or
-   process-launch failure are harness failures (non-zero, documented GATE reason).
+1. **Invocation.** `glance-gate run --mode shadow --out <dir> [--app <bundle>]` defaults to the
+   dev bundle `$PWD/dist/Glance Dev.app` (`com.heyimteee.glance.dev`); note `$PWD/dist/Glance.app`
+   is the production bundle `com.heyimteee.glance` and is not the Shadow dev target. Refuse
+   `/Applications/Glance.app`, `GLANCE_STAGE=1`, `GLANCE_SIMULATED_NOTCH`, `DYLD_INSERT_LIBRARIES`,
+   `VSESSION_INJECT`, `vsessionctl`, and peer simulation. The mode must also enforce
+   `preflight.app.not-quick` so `GlanceQuick.app` can never certify memory or latency in Shadow
+   mode. It writes evidence under `--out` and prints `GATE ...` summary lines to stdout plus a
+   final pass/fail line; exit 0 only on a clean pass, 1 on a measured failure, and never 75 because
+   of injected-harness load. Heartbeat stale/missing or process-launch failure are harness failures
+   (non-zero, documented GATE reason).
 2. **Launch.** Start the dev bundle executable directly with `STAGE_SHADOW=1`,
    `STAGE_SHADOW_RUN_ID`, `STAGE_SHADOW_HEARTBEAT` (under `--out` or a temp path),
    `STAGE_SHADOW_BADGE`, and the app's native harness arguments; strip all virtual-session env
    and verify the process image list (`vmmap`/dyld image list) has **no** `libvsession.dylib` and
    no peer app is started. Record PID, bundle id, app commit/sha256 input (passed via env or
    flags by the caller) and heartbeat timestamps.
-3. **Checks (real-panel absolute ceilings, no injection):**
+3. **Checks (real-panel ceilings read dynamically, no injection):**
    - **Geometry/lifecycle:** real built-in panel 1800×1169 @ ≥120 Hz, notch `38/790/790`,
      visible frame; app window level equals `kCGDesktopWindowLevel - 1` (below wallpaper), not
      key/main, frontmost app unchanged from launch (never Glance dev bundle); heartbeat fresh
      while running; clean SIGTERM exit 0 with no lingering PID.
-   - **Memory:** measure real process footprint/vmmap without injection: Settings open memory
-     ≤ `release.toml [settings.memory] open_mb = 33.0` (floor 28.0), closed memory ≤
-     `closed_mb = 29.4` (floor 24.4), owned graphics service memory = 0 MB; cycle 2/3 closed
-     growth within ceilings; no +10 MB dylib baseline.
-   - **Latency:** real-panel Settings first switch ≤ `17 ms` / ≤1 dropped frame, preview ≤ `18 ms`
-     / ≤3 dropped frames, standard switch/commit budgets from `[settings.latency]` and Settings
-     gate budgets; report all numbers as `GATE` lines.
+   - **Memory:** measure real process footprint/vmmap without injection and compare against every
+     memory ceiling read at run time from `release.toml` (`[settings.memory]` open/closed
+     floors+maximums, graphics limit, and cycle growth limits) via the shared release-ceilings
+     reader (`scripts/release_ceilings.py` / compiled release ceilings) — the single source of
+     truth per ADR 0006. Do not hardcode memory numbers in `glance-gate` or docs; approved
+     `release.toml` changes take effect without code edits. No +10 MB dylib baseline.
+   - **Latency:** real-panel Settings first-switch, preview, standard switch and commit budgets and
+     drop-count limits are read dynamically from `release.toml` `[settings.latency]` through the
+     same single-source-of-truth reader (so approved updates such as v1.3.6 #120
+     `preview_visible_ms = 28` stay honored automatically). Do not hardcode milliseconds or drop
+     counts; report measured values against the dynamically read ceilings as `GATE` lines.
    - **Safety/evidence:** no console input or protected app touched, no machine-wide display
      assertion, no notification/prompt on screen; evidence includes app sha256, panel JSON,
      window/heartbeat observations, command argv and timing.
@@ -159,5 +166,6 @@ coordination and review before merge. No pair edits another pair's files.
 merges `main`; (3) GATES adds `Mode::Shadow` against the app contract and merges; (4) STAGE
 updates only `profiles/glance/shadow-gate.sh` (+ docs) and runs the live Shadow proof with GATES
 and LEAD notified; (5) three-pair review of this spec's acceptance tests before any live run:
-native shadow mode clean on the real panel (no `libvsession.dylib`, memory within 33/29.4 MB and
-graphics 0, latency within ceilings), Shadow `rc=0`, and `stage compose` `overall=certified`.
+native shadow mode clean on the real panel (no `libvsession.dylib`, memory and graphics within
+the current `release.toml` ceilings read dynamically, latency within the dynamically read
+ceilings), Shadow `rc=0`, and `stage compose` `overall=certified`.

@@ -169,6 +169,17 @@ worth (see `docs/PLAN.md`).
    needs the native `STAGE_SHADOW=1` hook in Glance without dylib injection for real-panel memory
    certification.
 
+30. Bare Aqua / SIP footprint floor (measured 2026-12-19 on macOS 27.2.1 build 26B131):
+   `stage status --footprint` dropped from 2309 MB untrimmed (360 procs, 4213.5 MB RSS) to
+   1961 MB (-348 MB / -15 percent, 302 procs) with the 33-label Lean overrides, and to 1811 MB
+   (-498 MB / -22 percent, 297 procs) with `com.apple.Finder` and `com.apple.Dock.agent` unloaded.
+   44 of 46 Apple `/System/Library/LaunchAgents` returned exit 150 under SIP on `launchctl bootout`
+   and kept spawning via MachServices/XPC after re-login despite `launchctl disable` returning 0;
+   only `com.apple.Finder` and `com.apple.Dock.agent` accepted bootout (rc=0) and stayed absent
+   across re-login (requiring `launchctl bootstrap` rather than `kickstart` to revive).
+   Consequently the Twin hard floor on SIP-enabled macOS is ~1.8 GB active (0 MB active GUI at
+   rest), while Shadow (`STAGE_SHADOW=1`) is the ~30-100 MB low-RAM path.
+
 ## Rules (hard; enforced in code where possible)
 
 - R1 Never act on the console user's account, apps, files, or `/Applications/Glance.app`.

@@ -39,6 +39,15 @@ Stage v0 is a working reference implementation, not a mock-up:
   failed because its harness injects `libvsession.dylib`: ~10 MB baseline memory overhead and exit
   75 inconclusive under load (Fact 29). This confirms Shadow Phase 2 needs a native
   `STAGE_SHADOW=1` hook in the app without dylib injection for real-panel certification.
+- **Twin footprint floor (Fact 30, macOS 27.2.1 build 26B131)**: measured `stage status
+  --footprint` fell from 2309 MB untrimmed (360 procs, 4213.5 MB RSS) to 1961 MB (-348 MB /
+  -15 percent, 302 procs) with 33-label Lean overrides, and 1811 MB (-498 MB / -22 percent, 297
+  procs) with Finder and Dock unloaded. Under SIP, 44 of 46 Apple launch agents refused
+  `launchctl bootout` with exit 150 and respawned via MachServices/XPC after re-login despite
+  `launchctl disable` returning 0; only Finder and Dock accepted bootout and stayed absent across
+  re-login (needing `launchctl bootstrap`, not `kickstart`, to revive). The Twin hard floor on
+  SIP-enabled macOS is therefore ~1.8 GB active (0 MB active GUI at rest); Shadow
+  (`STAGE_SHADOW=1`) is the ~30-100 MB low-RAM path.
 - **Profiles (new foundation)**: `crates/stage-core/src/profile.rs` defines the measured toggle
   catalog, presets (Lean/Realistic/Custom), resource budgets, validation badges/warnings/errors,
   deterministic 128-bit FNV-1a profile hashes and profile diffs, all pure and Linux-testable.
