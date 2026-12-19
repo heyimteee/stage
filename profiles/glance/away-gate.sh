@@ -121,13 +121,20 @@ echo "run --mode away..."
 cargo run -q -p glance-gate -- run --mode away ${GATE_ARGS:-} \
     > "target/glance-gate/stage-away-$stamp.log" 2>&1
 rc=$?
-grep -E "^verdict|^reason" "target/glance-gate/stage-away-$stamp.log"
-sed -n '/^stages:/,$p' "target/glance-gate/stage-away-$stamp.log" | grep -E "^  [a-z]|FAIL|check .*fail" | head -80
 log="target/glance-gate/stage-away-$stamp.log"
+verdict_lines=$(grep -E "^verdict|^reason" "$log" || true)
+if [ -n "$verdict_lines" ]; then
+    printf '%s\n' "$verdict_lines"
+fi
+sed -n '/^stages:/,$p' "$log" | grep -E "^  [a-z]|FAIL|check .*fail" | head -80
 echo "AWAY_EXIT=$rc log=$log"
 # Always show the final block's verdict lines, even when the stage list is long.
 grep -E '^(FINAL:|settings memory:|warnings:|not judged:|not run:)' "$log" | head -20
 if [ "$rc" -ne 0 ]; then
+    if [ -z "$verdict_lines" ]; then
+        echo "--- away preflight/error output"
+        tail -n 30 "$log"
+    fi
     echo "--- failed stage output"
     awk '
         /^  [A-Za-z0-9._-]+[ \t]+/ {
@@ -156,10 +163,9 @@ if [ "$rc" -ne 0 ]; then
             *) ab_json="$(dirname -- "$ab_out")/settings-ab/verdict.json" ;;
         esac
     fi
-    if [ -z "$ab_json" ] || [ ! -f "$ab_json" ]; then
-        ab_json=$(ls -t target/glance-gate/away/glance-gate-*/settings-ab/verdict.json 2>/dev/null | head -1)
-    fi
-    if [ -n "$ab_json" ] && [ -f "$ab_json" ]; then
+    if [ -z "$ab_out" ]; then
+        echo "--- settings-ab not run in this invocation"
+    elif [ -n "$ab_json" ] && [ -f "$ab_json" ]; then
         echo "--- settings-ab $ab_json"
         python3 - "$ab_json" <<'PY' || true
 import json
