@@ -8,6 +8,7 @@ pub mod composite;
 pub mod config;
 pub mod events;
 pub mod evidence;
+pub mod export;
 pub mod guard;
 pub mod helper;
 pub mod job;
@@ -15,6 +16,7 @@ pub mod lease;
 pub mod mac;
 pub mod profile;
 pub mod registry;
+pub mod rpc;
 pub mod shadow;
 
 pub use config::Config;

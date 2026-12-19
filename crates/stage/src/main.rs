@@ -20,7 +20,9 @@ use stage_core::events::{append_event, events_path, read_events, EventCategory};
 use stage_core::evidence::{
     list_evidence, read_evidence_verdict, Bundle, EvidenceKind, EvidenceSummary,
 };
+use stage_core::export::{build_export_bundle, write_export_bundle};
 use stage_core::guard::Mode;
+use stage_core::helper::{plan_helper_op, HelperOp};
 use stage_core::lease::{
     acquire as lease_acquire, lease_path, release as lease_release, status as lease_status,
 };
@@ -247,8 +249,52 @@ enum Cmd {
         #[arg(long)]
         limit: Option<usize>,
     },
+    /// Plan an allowlisted Stage helper privileged operation
+    Helper {
+        #[command(subcommand)]
+        action: HelperCmd,
+    },
+    /// Local diagnostics (config, shadow safety, lease, registry, approvals, evidence, events)
+    Doctor {
+        #[arg(long)]
+        offline: bool,
+    },
     /// Run the viewer daemon in the foreground
     Daemon,
+}
+
+#[derive(Subcommand)]
+enum HelperCmd {
+    /// Plan one narrow helper operation and print shell-free argv
+    Plan {
+        #[arg(
+            long,
+            value_parser = ["create", "remove", "seed-golden", "reset-home", "firewall", "tcc"]
+        )]
+        op: String,
+        #[arg(long)]
+        account: Option<String>,
+        #[arg(long)]
+        uid: Option<u32>,
+        #[arg(long)]
+        full_name: Option<String>,
+        #[arg(long)]
+        admin: bool,
+        #[arg(long)]
+        profile_hash: Option<String>,
+        #[arg(long = "disable-label")]
+        disable_label: Vec<String>,
+        #[arg(long)]
+        golden_tag: Option<String>,
+        #[arg(long)]
+        allow_localhost_only: bool,
+        #[arg(long)]
+        service: Option<String>,
+        #[arg(long)]
+        bundle_id: Option<String>,
+        #[arg(long)]
+        approval: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -392,6 +438,14 @@ enum EvidenceCmd {
         kind: String,
         #[arg(long)]
         keep: usize,
+    },
+    /// Export one evidence artifact as a redacted R23 bundle
+    Export {
+        id_or_path: String,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long, default_value_t = 50)]
+        include_events: usize,
     },
 }
 
@@ -880,6 +934,226 @@ fn record_event(
         detail,
         now_unix,
     );
+}
+
+fn required_helper_arg(value: &Option<String>, flag: &str) -> Result<String> {
+    match value {
+        Some(value) if !value.trim().is_empty() => Ok(value.clone()),
+        _ => bail!("{flag} is required for this helper op"),
+    }
+}
+
+fn cmd_doctor(cli: &Cli, config_path: Option<&Path>, offline: bool) -> Result<i32> {
+    let mut warnings: Vec<String> = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
+    let cfg = match Config::load(config_path) {
+        Ok(cfg) => cfg,
+        Err(error) => {
+            let message = format!("{error:#}");
+            let v = json!({
+                "ok": false,
+                "offline": offline,
+                "config": {"ok": false, "error": message},
+                "warnings": warnings,
+                "errors": [message],
+            });
+            out(cli, &v, || format!("doctor: config invalid: {message}"));
+            return Ok(1);
+        }
+    };
+    let now_unix = now().max(0) as u64;
+    let shadow_enabled = cfg.shadow.enabled;
+    if shadow_enabled {
+        warnings.push(String::from(
+            "shadow.enabled is true (opt-in; requires per-run consent)",
+        ));
+    }
+    let shadow_json = json!({
+        "ok": true,
+        "enabled": shadow_enabled,
+        "default_off_safe": !shadow_enabled,
+    });
+
+    let lease_path_value = lease_path(&cfg);
+    let lease_json = match lease_status(&lease_path_value, now_unix) {
+        Ok(None) => json!({
+            "ok": true,
+            "held": false,
+            "state": null,
+            "path": lease_path_value,
+        }),
+        Ok(Some((lease, state))) => json!({
+            "ok": true,
+            "held": state == stage_core::lease::LeaseState::Active,
+            "state": state,
+            "path": lease_path_value,
+            "owner": lease.owner,
+            "reason": lease.reason,
+            "expires_at_unix": lease.expires_at_unix,
+        }),
+        Err(error) => {
+            let message = format!("{error:#}");
+            errors.push(format!("lease: {message}"));
+            json!({"ok": false, "error": message, "path": lease_path_value})
+        }
+    };
+
+    let registry = registry_path(&cfg);
+    let stages_json = match list_stages(&registry, true) {
+        Ok(stages) => {
+            let destroyed = stages
+                .iter()
+                .filter(|stage| stage.state == StageLifecycleState::Destroyed)
+                .count();
+            match check_concurrency_budget(&registry, 16) {
+                Ok(budget) => {
+                    let ok = budget.ok;
+                    if !ok {
+                        errors.push(String::from(
+                            "stages registry exceeds the 16 GB concurrency budget",
+                        ));
+                    }
+                    json!({
+                        "ok": ok,
+                        "path": registry,
+                        "count": stages.len(),
+                        "destroyed": destroyed,
+                        "concurrency_budget_16gb": budget,
+                    })
+                }
+                Err(error) => {
+                    let message = format!("{error:#}");
+                    errors.push(format!("stages: {message}"));
+                    json!({
+                        "ok": false,
+                        "path": registry,
+                        "count": stages.len(),
+                        "destroyed": destroyed,
+                        "error": message,
+                    })
+                }
+            }
+        }
+        Err(error) => {
+            let message = format!("{error:#}");
+            errors.push(format!("stages: {message}"));
+            json!({"ok": false, "path": registry, "error": message})
+        }
+    };
+
+    let approvals_json = match list_requests(&approvals_path(&cfg), None, None, now_unix) {
+        Ok(requests) => {
+            let pending = requests
+                .iter()
+                .filter(|request| request.status == ApprovalStatus::Pending)
+                .count();
+            let expired = requests
+                .iter()
+                .filter(|request| request.status == ApprovalStatus::Expired)
+                .count();
+            json!({
+                "ok": true,
+                "pending": pending,
+                "expired": expired,
+                "total": requests.len(),
+            })
+        }
+        Err(error) => {
+            let message = format!("{error:#}");
+            errors.push(format!("approvals: {message}"));
+            json!({"ok": false, "error": message})
+        }
+    };
+
+    let evidence_json = match list_evidence(&cfg, None, None) {
+        Ok(items) => {
+            let twin = items
+                .iter()
+                .filter(|item| item.kind == EvidenceKind::Twin)
+                .count();
+            let shadow = items
+                .iter()
+                .filter(|item| item.kind == EvidenceKind::Shadow)
+                .count();
+            let composite = items
+                .iter()
+                .filter(|item| item.kind == EvidenceKind::Composite)
+                .count();
+            json!({
+                "ok": true,
+                "total": items.len(),
+                "twin": twin,
+                "shadow": shadow,
+                "composite": composite,
+            })
+        }
+        Err(error) => {
+            let message = format!("{error:#}");
+            errors.push(format!("evidence: {message}"));
+            json!({"ok": false, "error": message})
+        }
+    };
+
+    let events_file = events_path(&cfg);
+    let events_json = match read_events(&events_file, None, None, None, None) {
+        Ok(events) => json!({
+            "ok": true,
+            "count": events.len(),
+            "path": events_file,
+        }),
+        Err(error) => {
+            let message = format!("{error:#}");
+            errors.push(format!("events: {message}"));
+            json!({"ok": false, "error": message, "path": events_file})
+        }
+    };
+
+    let socket = cfg.socket_path();
+    let socket_present = socket.exists();
+    if !socket_present {
+        warnings.push(format!(
+            "daemon socket not present at {} (daemon not running)",
+            socket.display()
+        ));
+    }
+    let socket_json = json!({
+        "ok": true,
+        "present": socket_present,
+        "path": socket,
+    });
+
+    let ok = errors.is_empty();
+    let config_display = config_path
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|| Config::default_path().display().to_string());
+    let v = json!({
+        "ok": ok,
+        "offline": offline,
+        "config": {"ok": true, "path": config_display, "stage": cfg.stage.name},
+        "shadow": shadow_json,
+        "lease": lease_json,
+        "stages": stages_json,
+        "approvals": approvals_json,
+        "evidence": evidence_json,
+        "events": events_json,
+        "daemon_socket": socket_json,
+        "warnings": warnings,
+        "errors": errors,
+    });
+    out(cli, &v, || {
+        format!(
+            "doctor offline: ok={ok}\nconfig: {config_display} (stage {})\nshadow.enabled={shadow_enabled}\nlease: {}\nstages: {}\napprovals: {}\nevidence: {}\nevents: {}\ndaemon socket present: {socket_present}\nwarnings: {}\nerrors: {}",
+            cfg.stage.name,
+            lease_json,
+            stages_json,
+            approvals_json,
+            evidence_json,
+            events_json,
+            warnings.join("; "),
+            errors.join("; "),
+        )
+    });
+    Ok(if ok { 0 } else { 1 })
 }
 
 fn now() -> i64 {
@@ -1433,9 +1707,13 @@ fn real_main(cli: &Cli) -> Result<i32> {
     if let Cmd::Profile { action } = &cli.cmd {
         return cmd_profile(cli, action);
     }
+    if let Cmd::Doctor { offline } = &cli.cmd {
+        return cmd_doctor(cli, cli.config.as_deref(), *offline);
+    }
     let cfg = Config::load(cli.config.as_deref())?;
     match &cli.cmd {
         Cmd::Profile { .. } => bail!("profile command must be handled before loading config"),
+        Cmd::Doctor { .. } => bail!("doctor command must be handled before loading config"),
         Cmd::Evidence { action } => match action {
             EvidenceCmd::List { kind, limit } => {
                 let filter = match kind.as_str() {
@@ -1479,6 +1757,23 @@ fn real_main(cli: &Cli) -> Result<i32> {
                 });
                 out(cli, &v, || {
                     format!("pruned {pruned} {evidence_kind} evidence entries (kept newest {keep})")
+                });
+                Ok(0)
+            }
+            EvidenceCmd::Export {
+                id_or_path,
+                out: out_path,
+                include_events,
+            } => {
+                let now_unix = now().max(0) as u64;
+                let bundle = build_export_bundle(&cfg, id_or_path, *include_events, now_unix)?;
+                write_export_bundle(out_path, &bundle)?;
+                out(cli, &bundle, || {
+                    format!(
+                        "exported {id_or_path} -> {} (schema_version=1, recent_events={})",
+                        out_path.display(),
+                        include_events
+                    )
                 });
                 Ok(0)
             }
@@ -1775,6 +2070,80 @@ fn real_main(cli: &Cli) -> Result<i32> {
                 }
             }
         }
+        Cmd::Helper { action } => match action {
+            HelperCmd::Plan {
+                op,
+                account,
+                uid,
+                full_name,
+                admin,
+                profile_hash,
+                disable_label,
+                golden_tag,
+                allow_localhost_only,
+                service,
+                bundle_id,
+                approval,
+            } => {
+                let now_unix = now().max(0) as u64;
+                let uid = uid.ok_or_else(|| anyhow!("--uid is required"))?;
+                let helper_op = match op.as_str() {
+                    "create" => HelperOp::CreateStageAccount {
+                        account: required_helper_arg(account, "--account")?,
+                        uid,
+                        full_name: full_name.clone().unwrap_or_default(),
+                        admin: *admin,
+                    },
+                    "remove" => HelperOp::RemoveStageAccount {
+                        account: required_helper_arg(account, "--account")?,
+                        uid,
+                    },
+                    "seed-golden" => HelperOp::SeedGoldenHome {
+                        account: required_helper_arg(account, "--account")?,
+                        uid,
+                        profile_hash: required_helper_arg(profile_hash, "--profile-hash")?,
+                        prelogin_disable_labels: disable_label.clone(),
+                    },
+                    "reset-home" => HelperOp::ResetHomeFromGolden {
+                        account: required_helper_arg(account, "--account")?,
+                        uid,
+                        golden_home_tag: required_helper_arg(golden_tag, "--golden-tag")?,
+                    },
+                    "firewall" => HelperOp::ApplyFirewallRules {
+                        uid,
+                        allow_localhost_only: *allow_localhost_only,
+                    },
+                    "tcc" => HelperOp::SeedTccApproval {
+                        account: required_helper_arg(account, "--account")?,
+                        uid,
+                        service: required_helper_arg(service, "--service")?,
+                        bundle_id: required_helper_arg(bundle_id, "--bundle-id")?,
+                    },
+                    other => bail!("unknown helper op: {other}"),
+                };
+                let loaded_approval = match approval {
+                    Some(id) => {
+                        let requests = list_requests(&approvals_path(&cfg), None, None, now_unix)?;
+                        match requests.into_iter().find(|request| request.id == *id) {
+                            Some(request) => Some(request),
+                            None => {
+                                return Err(stage_core::Error::Refused(vec![format!(
+                                    "approval request {id} not found"
+                                )])
+                                .into())
+                            }
+                        }
+                    }
+                    None => None,
+                };
+                let plan = plan_helper_op(helper_op, loaded_approval.as_ref(), now_unix)?;
+                let v = serde_json::to_value(&plan)?;
+                out(cli, &v, || {
+                    format!("{}\nargv: {}", plan.summary, plan.argv.join(" "))
+                });
+                Ok(0)
+            }
+        },
         Cmd::Events {
             since,
             category,
