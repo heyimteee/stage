@@ -55,7 +55,7 @@ pub fn run(
         format!("# mode={mode_s}\n{script}"),
     )?;
 
-    let hits = guard::check(script, mode);
+    let hits = guard::check_for_console_user(script, mode, &cfg.mac.console_user);
     if !hits.is_empty() {
         std::fs::write(
             dir.join(format!("{id}.out")),

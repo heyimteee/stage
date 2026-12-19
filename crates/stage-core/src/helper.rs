@@ -7,7 +7,15 @@ use crate::approvals::{ApprovalRequest, ApprovalStatus};
 use crate::{Error, Result};
 
 const HELPER_BIN: &str = "/Library/PrivilegedHelperTools/stage-helper";
-const RESERVED_ACCOUNTS: [&str; 5] = ["root", "consoleuser", "admin", "daemon", "nobody"];
+const RESERVED_ACCOUNTS: [&str; 7] = [
+    "root",
+    "admin",
+    "administrator",
+    "daemon",
+    "nobody",
+    "guest",
+    "shared",
+];
 const TCC_SERVICES: [&str; 3] = ["accessibility", "listen_event", "screen_capture"];
 const PROTECTED_BUNDLES: [&str; 2] = ["com.heyimteee.glance", "com.hnc.Discord"];
 
@@ -544,7 +552,17 @@ mod tests {
     #[test]
     fn invalid_and_reserved_accounts_are_refused() {
         for account in [
-            "", "Upper", "bad name", "a/b", "root", "consoleuser", "admin", "daemon", "nobody",
+            "",
+            "Upper",
+            "bad name",
+            "a/b",
+            "root",
+            "admin",
+            "administrator",
+            "daemon",
+            "nobody",
+            "guest",
+            "shared",
         ] {
             let op = HelperOp::SeedGoldenHome {
                 account: account.to_owned(),
@@ -562,6 +580,13 @@ mod tests {
             prelogin_disable_labels: Vec::new(),
         };
         assert!(plan_helper_op(good, None, 100).is_ok());
+        let alice = HelperOp::SeedGoldenHome {
+            account: String::from("alice"),
+            uid: 502,
+            profile_hash: String::from("h"),
+            prelogin_disable_labels: Vec::new(),
+        };
+        assert!(plan_helper_op(alice, None, 100).is_ok());
     }
 
     #[test]

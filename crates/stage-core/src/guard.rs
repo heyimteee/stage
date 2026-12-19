@@ -33,7 +33,6 @@ fn always() -> &'static [Rule] {
         rules(&[
             (r"\bsudo\b|\bsu\s|\bdoas\b", "privilege escalation"),
             (r"gui/50[01]\b|user/50[01]\b|\bsystem/", "launchd domain other than the stage's own"),
-            (r"/Users/consoleuser|~consoleuser", "console user's home"),
             (
                 r"\b(pmset|caffeinate|networksetup|airport|blueutil|scutil|nvram|csrutil|systemsetup|kextload|kmutil|spctl|profiles|fdesetup|diskutil|tmutil)\b",
                 "machine-wide power/network/security/disk tool",
@@ -111,8 +110,17 @@ fn file_redirect(code: &str) -> bool {
     false
 }
 
-/// Returns the list of violations (empty = allowed).
-pub fn check(script: &str, mode: Mode) -> Vec<String> {
+/// Returns the list of violations (empty = allowed), optionally refusing the given console
+/// user's home (`/Users/<console_user>` and `~<console_user>`). An empty `console_user` skips the
+/// dynamic home check.
+pub fn check_for_console_user(script: &str, mode: Mode, console_user: &str) -> Vec<String> {
+    let console_user = console_user.trim();
+    let home_re = if console_user.is_empty() {
+        None
+    } else {
+        let escaped = regex::escape(console_user);
+        Regex::new(&format!(r"/Users/{escaped}\b|~{escaped}\b")).ok()
+    };
     let mut hits = Vec::new();
     for (n, line) in script.lines().enumerate() {
         if line.trim_start().starts_with("#!") {
@@ -132,6 +140,11 @@ pub fn check(script: &str, mode: Mode) -> Vec<String> {
                 push(r.why);
             }
         }
+        if let Some(re) = &home_re {
+            if re.is_match(code) {
+                push("console user's home");
+            }
+        }
         if mode == Mode::Readonly {
             for r in readonly() {
                 if r.re.is_match(code) {
@@ -144,6 +157,12 @@ pub fn check(script: &str, mode: Mode) -> Vec<String> {
         }
     }
     hits
+}
+
+/// Generic guard check without a specific console user (dynamic home protection is added by
+/// [`check_for_console_user`]).
+pub fn check(script: &str, mode: Mode) -> Vec<String> {
+    check_for_console_user(script, mode, "")
 }
 
 #[cfg(test)]
@@ -195,7 +214,6 @@ mod tests {
         for s in [
             "sudo ls",
             "launchctl print gui/501",
-            "ls /Users/consoleuser/dev",
             "killall Dock",
             "pmset -g",
             "curl x",
@@ -209,5 +227,24 @@ mod tests {
             Mode::Apply
         )
         .is_empty());
+    }
+
+    #[test]
+    fn dynamic_console_user_home_is_refused_for_alice() {
+        for script in [
+            "ls /Users/alice/dev",
+            "cat ~alice/.zshrc",
+            "echo /Users/alice/Library/Preferences",
+            "cd ~alice",
+        ] {
+            let hits = check_for_console_user(script, Mode::Apply, "alice");
+            assert!(!hits.is_empty(), "expected refusal for {script}");
+            assert!(hits.iter().any(|hit| hit.contains("console user's home")));
+        }
+        assert!(check_for_console_user("ls /Users/bob/dev", Mode::Apply, "alice").is_empty());
+        assert!(check("ls /Users/alice/dev", Mode::Apply).is_empty());
+        assert!(!check_for_console_user("ls /Users/alice/dev", Mode::Readonly, "alice").is_empty());
+        assert!(!check_for_console_user("echo hi > /tmp/x", Mode::Readonly, "alice").is_empty());
+        assert!(check_for_console_user("echo hi", Mode::Apply, "").is_empty());
     }
 }

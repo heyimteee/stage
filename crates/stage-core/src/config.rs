@@ -162,7 +162,7 @@ mod tests {
 [mac]
 ssh_host = "macbook"
 vnc_host = "192.0.2.10"
-console_user = "consoleuser"
+console_user = "alice"
 [stage]
 name = "glance"
 account = "glance-stage"

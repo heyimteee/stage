@@ -277,7 +277,7 @@ mod tests {
                 ssh_host: String::from("macbook"),
                 vnc_host: String::from("127.0.0.1"),
                 vnc_port: 5900,
-                console_user: String::from("consoleuser"),
+                console_user: String::from("alice"),
                 lab_dir: String::from("dev/stage-lab"),
             },
             stage: crate::config::Stage {
@@ -309,11 +309,11 @@ mod tests {
     #[test]
     fn redact_value_scrubs_home_user_tokens_and_secret_lines() {
         let input = json!({
-            "path": "/Users/consoleuser/dev/glance/file.txt",
+            "path": "/Users/alice/dev/glance/file.txt",
             "nested": [
-                "/Users/consoleuser/Library/Logs/x",
-                {"note": "contact consoleuser at /Users/consoleuser/x"},
-                {"console_user": "consoleuser"}
+                "/Users/alice/Library/Logs/x",
+                {"note": "contact alice at /Users/alice/x"},
+                {"console_user": "alice"}
             ],
             "password": "hunter2",
             "client_secret": "s3cr3t",
@@ -324,11 +324,11 @@ mod tests {
             "plain": "Bearer standalone-token and sk-live-999999",
             "safe": "ok text"
         });
-        let redacted = redact_value(&input, "consoleuser", "/Users/consoleuser");
+        let redacted = redact_value(&input, "alice", "/Users/alice");
         let text = serde_json::to_string(&redacted).expect("serialize");
         for forbidden in [
-            "/Users/consoleuser",
-            "consoleuser",
+            "/Users/alice",
+            "alice",
             "hunter2",
             "s3cr3t",
             "plain-api-key",
@@ -372,9 +372,9 @@ mod tests {
         let artifact_value = json!({
             "rc": 0,
             "console_verdict": "clean",
-            "output": "wrote /Users/consoleuser/dev/glance/out\nAuthorization: Bearer secret-token\npassword=hunter2\napi_key=abc123\nsk-live-TOPSECRET",
+            "output": "wrote /Users/alice/dev/glance/out\nAuthorization: Bearer secret-token\npassword=hunter2\napi_key=abc123\nsk-live-TOPSECRET",
             "authorization": "Bearer inline-token",
-            "actor": "consoleuser"
+            "actor": "alice"
         });
         std::fs::write(
             run_dir.join("verdict.json"),
@@ -386,7 +386,7 @@ mod tests {
         acquire(
             &lease_path(&cfg),
             "agent-a",
-            "lease for /Users/consoleuser/work with Bearer lease-token",
+            "lease for /Users/alice/work with Bearer lease-token",
             300,
             now,
             false,
@@ -399,7 +399,7 @@ mod tests {
             "export-stage",
             ApprovalKind::HelperAction,
             "agent-a",
-            "run as consoleuser at /Users/consoleuser/x with Bearer approval-token",
+            "run as alice at /Users/alice/x with Bearer approval-token",
             "stage-helper --password hunter2",
             300,
             now,
@@ -408,7 +408,7 @@ mod tests {
         for (action, secret) in [
             ("one", "sk-old-111111"),
             ("two", "Bearer event-token"),
-            ("three", "/Users/consoleuser/secret-path"),
+            ("three", "/Users/alice/secret-path"),
             ("four", "password=eventpassword"),
         ] {
             append_event(
@@ -416,7 +416,7 @@ mod tests {
                 EventCategory::Stage,
                 Some("export-stage"),
                 action,
-                Some("consoleuser"),
+                Some("alice"),
                 true,
                 json!({"detail": secret}),
                 now,
@@ -442,8 +442,8 @@ mod tests {
 
         let text = serde_json::to_string(&bundle).expect("serialize");
         for forbidden in [
-            "/Users/consoleuser",
-            "consoleuser",
+            "/Users/alice",
+            "alice",
             "secret-token",
             "inline-token",
             "hunter2",

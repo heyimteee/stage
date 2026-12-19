@@ -811,7 +811,7 @@ mod tests {
                 ssh_host: String::from("macbook"),
                 vnc_host: String::from("127.0.0.1"),
                 vnc_port: 5900,
-                console_user: String::from("consoleuser"),
+                console_user: String::from("alice"),
                 lab_dir: String::from("dev/stage-lab"),
             },
             stage: stage_core::config::Stage {

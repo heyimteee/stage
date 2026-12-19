@@ -709,7 +709,7 @@ mod tests {
     }
 
     const REAL_STAGE_VERDICT: &str = r#"{
-        "bundle": "/home/consoleuser/.local/share/stage/evidence/runs/20261219-115830-glance-away-gate",
+        "bundle": "/home/alice/.local/share/stage/evidence/runs/20261219-115830-glance-away-gate",
         "console_diff": {"ended": 0, "ended_mb": 0, "extra_copies": [], "restarted": [], "started": 1, "started_mb": 9, "top_started": ["warmd_agent 9MB"]},
         "console_verdict": "clean",
         "console_watchdog": {"alive": true, "verdict": "clean", "problems": []},

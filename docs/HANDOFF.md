@@ -8,16 +8,16 @@ You are picking up **Stage**: the internal tool that runs Glance's gate inside a
 |---|---|
 | Stage repo (Rust CLI, daemon, Mac lab, profiles) | `~/dev/stage` (GitHub `heyimteee/stage`), `main` clean at the R18 lease milestone (shadow/lease commits `aba0996`, `0b62a64`, `5fe0f6d`, plus the R18 lease commit) |
 | Stage CLI binary | `~/.local/bin/stage` (built from `~/dev/stage`: `cargo build --release -p stage`, atomic copy to `.new` then `mv`) |
-| Stage config | `~/.config/stage/stage.toml` (`ssh_host = "macbook"`, stage uid 502, shared `/Users/Shared/glance-lab`); no `[shadow]` section today, so Shadow is off |
+| Stage config | `~/.config/stage/stage.toml` (`ssh_host = "<mac-host>"`, stage uid 502, shared `/Users/Shared/glance-lab`); no `[shadow]` section today, so Shadow is off |
 | Viewer daemon (Linux side) | systemd user unit `stage-daemon@glance`; holds one Screen Sharing connection; `journalctl --user -u stage-daemon@glance` |
 | Run bundles + `verdict.json` | `~/.local/share/stage/evidence/runs/` (newest last); Shadow bundles under `evidence/shadow/`; Mac lease at `evidence/mac.lease.json` |
-| Glance checkout | `/home/consoleuser/dev/glance` on `main` at `2e44dd9` (PR #185 merged 2026-12-19T05:52:28Z); worktree `~/dev/glance-v13-work/wt/stage` was the `stage/integration` PR branch |
+| Glance checkout | `~/dev/glance` on `main` at `2e44dd9` (PR #185 merged 2026-12-19T05:52:28Z); worktree `~/dev/glance-v13-work/wt/stage` was the `stage/integration` PR branch |
 | Issue filed | #186 (real-cursor display popup passes only 1/10 rounds — pre-existing, not blocking) |
 | Running project log | `~/dev/glance-v13-work/renewal/STATE.md` (read the last entries for history) |
 | Stage-side Mac tools | `/Users/Shared/glance-lab/apps/{stage-input, sessioninfo, winlist, e2probe}` |
 | Mac lab dir (console-owned) | `~/dev/stage-lab` (`lab.sh`, `panelprobe`, `watch/`, `stage-src/` for building `stage-input`) |
 
-**Mac connectivity**: `ssh macbook` works (`consoleuser@mac-host.local`). As of the last check on 2026-12-19 the Stage session is down, no jobs are running, and the console watchdog is clean (`verdict: clean`, no problems). If the hostname fails to resolve, check `ssh macbook true`, `~/.ssh/config`, `tailscale status`.
+**Mac connectivity**: `ssh <mac-host>` works (`consoleuser@<mac-host>`). As of the last check on 2026-12-19 the Stage session is down, no jobs are running, and the console watchdog is clean (`verdict: clean`, no problems). If the hostname fails to resolve, check `ssh <mac-host> true`, `~/.ssh/config`, private-network connectivity status.
 
 Stage config facts: stage account password in `~/.local/share/glance-lab/stage-account.secret` (never put it in job scripts). The stage account is **non-admin forever** — no sudo, no admin rights without the owner's explicit ask. Never touch `/Applications/Glance.app`, the owner's Discord, or kill anything but our own PIDs. The owner's console session must stay untouched (Stage's watchdog checks frames; `stage up/down/run` also diff machine-wide state).
 
@@ -33,7 +33,7 @@ Stage config facts: stage account password in `~/.local/share/glance-lab/stage-a
 
 ## State right now — verified 2026-12-19
 
-- **PR #185 merged** to Glance `main` at `2e44dd9`; local `/home/consoleuser/dev/glance` fast-forwarded to `2e44dd9`, clean.
+- **PR #185 merged** to Glance `main` at `2e44dd9`; local `~/dev/glance` fast-forwarded to `2e44dd9`, clean.
 - **Away r5 clean pass** on `8e3593f`: `PREPARE_EXIT=0` (hidden gate 37/37 hidden proved fresh), `AWAY_EXIT=0` (20/20 away stages), `FINAL: STAGE REGRESSION PASS (not certified) (pass); user away 33:09`, console clean, `machine_state_changes=[]`, `stage down` clean.
 - **Away r6 with the default `origin/main` baseline (`2e44dd9`)**: the baseline build works; all 5 timing primaries, `open_first_mb` and `close_heap_growth_kb` passed, console clean, `stage down` clean. It surfaced an **A/A false regression on `close_first_mb`**: identical arms swung 30–84 MB (bimodal lazy release), median delta +6.24 MB, ratio 1.121, CI [1.045, 1.578], `wilcoxon_p = 0.05264 > 0.05`, yet the metric verdict is regression because `memory_metric_verdict` omits `p < 0.05`. Under the 3-pair consensus this is **Decision A, owned by GATES** (`scripts/gate_ab_stats.py` Amendment 2) and pending owner approval; STAGE does not edit Glance.
 - **Shadow Phase 1 (1, 1b, 1c) complete on the Stage side**: commits `aba0996`, `0b62a64`, `5fe0f6d` pushed; 48 Stage tests passing. Includes `docs/SHADOW-SPEC.md`, `[shadow]` config, policy/guard/contract, `PanelGeometry` + `evaluate_panel_geometry`, `composite::load_twin_evidence` for real Stage `verdict.json` bundles, `stage shadow contract/check/run`, `stage compose`, `mac/panelprobe.swift`, `mac/lab.sh panel-info` / `shadow-preflight`, and `profiles/glance/shadow-gate.sh`.
@@ -105,8 +105,7 @@ PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts/tests   # 148+
 
 ## Comms and governance
 
-- STAGE AGY Rex block: `block:<redacted>`. STAGE OC Rex block: `block:<redacted>`.
-- GATES AGY block: `block:<redacted>`; LEAD AGY block: `block:<redacted>`.
+- Stage, Gates and Lead pairs coordinate over Rex; raw block/session/window IDs and local labels stay outside the repository.
 - Report verbatim raw outputs (exit codes, test counts, commit SHAs, `git status --short`) with a plain role-tagged prefix; no analysis, no exclamation marks, no leading bracket.
 - Quotas: cumulative 6% per day, Day N ceiling 6·N% capped at 100%; stop immediately at the ceiling.
 

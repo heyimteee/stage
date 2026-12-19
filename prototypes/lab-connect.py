@@ -17,7 +17,7 @@ import argparse, hashlib, os, secrets, socket, struct, subprocess, sys, time, zl
 
 SECRET = os.path.expanduser("~/.local/share/glance-lab/stage-account.secret")
 USERFILE = os.path.expanduser("~/.local/share/glance-lab/stage-account.user")
-CONSOLE_USER = "consoleuser"
+CONSOLE_USER = os.environ.get("STAGE_CONSOLE_USER", "consoleuser")
 
 
 def recv_exact(s, n):

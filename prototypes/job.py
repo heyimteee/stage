@@ -16,13 +16,16 @@ import argparse, datetime, os, re, subprocess, sys, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 LOG = os.path.join(HERE, "joblog")
+CONSOLE_USER = os.environ.get("STAGE_CONSOLE_USER", "consoleuser")
+CONSOLE_USER_ESC = re.escape(CONSOLE_USER)
+SSH_HOST = os.environ.get("STAGE_SSH_HOST", "mac-host")
 JOBS = "/Users/Shared/glance-lab/jobs"
 RESULTS = "/Users/Shared/glance-lab/results"
 
 ALWAYS_DENY = [
     (r"\bsudo\b|\bsu\s|\bdoas\b", "privilege escalation"),
-    (r"gui/50[01]\b|user/50[01]\b|gui/\$\(id -u consoleuser|\bsystem/", "launchd domain other than the job's own"),
-    (r"/Users/consoleuser|~consoleuser|/Users/[^/S]", "console user's home"),
+    (rf"gui/50[01]\b|user/50[01]\b|gui/\$\(id -u {CONSOLE_USER_ESC}|\bsystem/", "launchd domain other than the job's own"),
+    (rf"/Users/{CONSOLE_USER_ESC}|~{CONSOLE_USER_ESC}|/Users/[^/S]", "console user's home"),
     (r"\b(pmset|caffeinate|networksetup|airport|blueutil|scutil|nvram|csrutil|systemsetup|kextload|kmutil|spctl|profiles|fdesetup|diskutil|tmutil)\b",
      "machine-wide power/network/security/disk tool"),
     (r"\b(shutdown|reboot|halt)\b", "power control"),
@@ -85,7 +88,7 @@ def main():
               f"for i in $(seq 1 {a.timeout * 2}); do [ -e {RESULTS}/{jid}.rc ] && break; sleep 0.5; done; "
               f"if [ -e {RESULTS}/{jid}.rc ]; then cat {RESULTS}/{jid}.out; exit $(cat {RESULTS}/{jid}.rc); "
               f"else echo 'TIMEOUT waiting for result'; exit 98; fi")
-    p = subprocess.run(["ssh", "macbook", remote], input=(header + script).encode(),
+    p = subprocess.run(["ssh", SSH_HOST, remote], input=(header + script).encode(),
                        capture_output=True, timeout=a.timeout + 60)
     out = p.stdout.decode(errors="replace") + p.stderr.decode(errors="replace")
     open(os.path.join(LOG, jid + ".out"), "w").write(out + f"\n# rc={p.returncode}\n")
