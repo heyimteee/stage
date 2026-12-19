@@ -5,14 +5,22 @@ import AppKit
 import CoreGraphics
 import Foundation
 
-guard let screen = NSScreen.main else {
-    FileHandle.standardError.write(Data("panelprobe: no main screen\n".utf8))
+_ = NSApplication.shared
+_ = NSApplication.shared.setActivationPolicy(.prohibited)
+
+func screenDisplayID(_ screen: NSScreen) -> UInt32 {
+    (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value ?? 0
+}
+
+let screens = NSScreen.screens
+let builtinScreen = screens.first { CGDisplayIsBuiltin(screenDisplayID($0)) != 0 }
+guard let screen = builtinScreen ?? NSScreen.main ?? screens.first else {
+    FileHandle.standardError.write(Data("panelprobe: no screen\n".utf8))
     exit(1)
 }
 let frame = screen.frame
 let visible = screen.visibleFrame
-let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber
-let displayID = number?.uint32Value ?? 0
+let displayID = screenDisplayID(screen)
 let builtin = CGDisplayIsBuiltin(displayID) != 0
 var safeTop: Double = 0
 var auxLeft: Double = 0

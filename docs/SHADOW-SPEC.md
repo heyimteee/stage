@@ -85,6 +85,10 @@ access): it validates config enablement, consent and the script guard with the l
 optimistically true, exits 97 on refusal and 0 on pass. The Mac runner fills the real live guard
 fields for an actual run.
 
+`stage shadow run` is **local-first**: it checks `shadow.enabled == true` and valid consent
+before making any SSH call to `shadow-preflight`; a disabled config or unconsented run exits 97
+with zero SSH traffic. It then runs the live preflight and the rest of `validate_shadow_preflight`.
+
 ### 4.2 Script guard (`check_shadow_script`)
 
 Runs before any Shadow job and refuses (exit 97 in `stage shadow check`):
@@ -105,8 +109,12 @@ Runs before any Shadow job and refuses (exit 97 in `stage shadow check`):
   visible test windows) and restored afterwards; its violation count must be zero.
 - The **console watchdog** must be alive; its frame/stall record and `console_verdict` must be
   `clean`.
-- **Frontmost hijack guard**: a Shadow run must never change the frontmost app; evidence records
-  `frontmost_hijacked`. If it changes, the Shadow verdict fails.
+- **Frontmost hijack guard**: only a Glance dev/test bundle stealing focus is a hijack.
+  `is_shadow_frontmost_hijack(bundle)` is true when the trimmed lowercased frontmost bundle id
+  starts with `com.heyimteee.glance.dev` (production `com.heyimteee.glance`, Finder, browser and
+  other normal console-user app switching do not fail a non-away Shadow run). The runner records
+  `frontmost_before` and `frontmost_after` in evidence notes and sets `frontmost_hijacked` from
+  the post-run frontmost bundle; a dev-bundle hijack fails the Shadow verdict.
 - **Protected apps**: never touch Discord or `/Applications/Glance.app`; never use machine-wide
   power/display/audio/network/security tools; kill only checked PIDs.
 - No `caffeinate -d` anywhere; no display-sleep assertion is taken for a Shadow run.
@@ -283,3 +291,12 @@ Phase 1 here is Stage-only; no Glance edits were made. Proposed seam for Phase 2
   handles direct JSON, a real Stage run bundle directory, or `verdict.json`, mapping
   `job_id`/`bundle`, `ended*1000`, `rc`, `console_verdict`, `stage_notifications_onscreen`,
   `stage_prompts_during` and `machine_state_changes` (explained defaults false).
+- **Glance Shadow payload**: `profiles/glance/shadow-gate.sh` (executable, passes
+  `check_shadow_script`) is the Phase 2 payload for the console real panel. It requires
+  `STAGE_SHADOW=1` and `STAGE_SHADOW_HEARTBEAT`; refuses `GLANCE_STAGE=1` or a simulated notch
+  (must be the physical panel); runs a 2-second background heartbeat writing the epoch to
+  `STAGE_SHADOW_HEARTBEAT` (killed on EXIT by its recorded PID); verifies `CFBundleIdentifier ==
+  com.heyimteee.glance.dev` on `SHADOW_GLANCE_APP` (default `$SHADOW_GLANCE_ROOT/dist/Glance.app`);
+  and runs `$SHADOW_GLANCE_ROOT/scripts/gate-settings.sh --hidden` into a temporary log, printing
+  the `GATE` summary lines and propagating its exit code. It avoids display assertions, name-based
+  kills, privilege escalations, protected-app paths and protected preferences.

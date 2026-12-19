@@ -14,9 +14,9 @@ use stage_core::composite::{
 };
 use stage_core::guard::Mode;
 use stage_core::shadow::{
-    check_shadow_script, evaluate_panel_geometry, shadow_contract_env, valid_consent,
-    validate_shadow_preflight, PanelCheck, PanelGeometry, ShadowPreflightInput, ShadowVerdict,
-    SHADOW_BADGE, SHADOW_KIND,
+    check_shadow_script, evaluate_panel_geometry, is_shadow_frontmost_hijack, shadow_contract_env,
+    valid_consent, validate_shadow_preflight, PanelCheck, PanelGeometry, ShadowPreflightInput,
+    ShadowVerdict, SHADOW_BADGE, SHADOW_KIND,
 };
 use stage_core::{evidence::Bundle, job, mac, Config};
 
@@ -279,9 +279,38 @@ fn cmd_shadow_run(
         return Ok(97);
     }
 
+    // Local-first refusal: a disabled config or missing consent must never reach SSH.
+    let mut local_problems = Vec::new();
+    if !cfg.shadow.enabled {
+        local_problems.push(String::from(
+            "shadow.enabled is false (Shadow is off by default)",
+        ));
+    }
+    if !valid_consent(consent) {
+        local_problems.push(String::from(
+            "per-run consent is required (at least 4 non-whitespace characters)",
+        ));
+    }
+    if !local_problems.is_empty() {
+        let v = json!({
+            "ok": false,
+            "refused": true,
+            "stage": "shadow",
+            "reason": "local_preflight",
+            "problems": local_problems,
+        });
+        out(cli, &v, || {
+            format!(
+                "shadow run {name}: REFUSED (local preflight)\n  {}",
+                local_problems.join("\n  ")
+            )
+        });
+        return Ok(97);
+    }
+
     let preflight = mac::shadow_preflight(cfg)?;
     let input = ShadowPreflightInput {
-        config_enabled: cfg.shadow.enabled,
+        config_enabled: true,
         consent: consent.to_owned(),
         watcher_running: preflight["watcher_running"].as_bool().unwrap_or(false),
         watcher_violation: preflight["watcher_violation"].as_bool().unwrap_or(true),
@@ -358,7 +387,7 @@ fn cmd_shadow_run(
     bundle.write_json("watchdog.json", &watch)?;
     bundle.write_json("post-preflight.json", &post)?;
 
-    let frontmost_hijacked = preflight["frontmost"] != post["frontmost"];
+    let frontmost_hijacked = is_shadow_frontmost_hijack(post["frontmost"]["bundle"].as_str());
     let watcher_violations = u64::from(post["watcher_violation"].as_bool().unwrap_or(true));
     let console_problems: Vec<Value> = watch["problems"]
         .as_array()
@@ -416,10 +445,14 @@ fn cmd_shadow_run(
             serde_json::to_string(&console_problems)?
         ));
     }
+    notes.push(format!(
+        "frontmost_before={} frontmost_after={}",
+        preflight["frontmost"], post["frontmost"]
+    ));
     if frontmost_hijacked {
         notes.push(format!(
-            "frontmost_before={} frontmost_after={}",
-            preflight["frontmost"], post["frontmost"]
+            "shadow frontmost hijack: {}",
+            post["frontmost"]["bundle"].as_str().unwrap_or("?")
         ));
     }
     if watcher_violations > 0 {

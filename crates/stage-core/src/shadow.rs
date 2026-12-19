@@ -65,6 +65,20 @@ pub fn validate_shadow_preflight(input: &ShadowPreflightInput) -> Result<(), Vec
     }
 }
 
+/// A frontmost app is a Shadow hijack when it is Glance's dev/test bundle (prefix
+/// `com.heyimteee.glance.dev`). Normal console-user app switching during a non-away Shadow run
+/// is not a hijack; a test app stealing focus always is.
+pub fn is_shadow_frontmost_hijack(bundle: Option<&str>) -> bool {
+    bundle
+        .map(|value| {
+            value
+                .trim()
+                .to_ascii_lowercase()
+                .starts_with("com.heyimteee.glance.dev")
+        })
+        .unwrap_or(false)
+}
+
 /// The Shadow contract environment for an app run.
 pub fn shadow_contract_env(
     run_id: &str,
@@ -518,5 +532,26 @@ mod tests {
         let json = r#"{"is_builtin":true,"display_id":1,"width":1512.0,"height":982.0,"visible_x":0.0,"visible_y":0.0,"visible_width":1512.0,"visible_height":944.0,"backing_scale":2.0,"max_fps":120,"safe_area_top":38.0,"aux_top_left_width":224.0,"aux_top_right_width":224.0}"#;
         let geometry: PanelGeometry = serde_json::from_str(json).expect("panelprobe json");
         assert_eq!(geometry, real_panel_geometry());
+    }
+    #[test]
+    fn frontmost_hijack_matches_dev_bundles_only() {
+        for dev in [
+            Some("com.heyimteee.glance.dev"),
+            Some("  COM.HEYIMTEEE.GLANCE.DEV  "),
+            Some("com.heyimteee.glance.dev.peer"),
+        ] {
+            assert!(is_shadow_frontmost_hijack(dev), "{dev:?}");
+        }
+        for normal in [
+            None,
+            Some(""),
+            Some("   "),
+            Some("com.apple.finder"),
+            Some("com.apple.Safari"),
+            Some("com.heyimteee.glance"),
+            Some("net.imput.helium"),
+        ] {
+            assert!(!is_shadow_frontmost_hijack(normal), "{normal:?}");
+        }
     }
 }
