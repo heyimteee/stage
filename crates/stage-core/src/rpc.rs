@@ -9,12 +9,14 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use crate::approvals::{ApprovalRequest, ApprovalStatus};
+use crate::apply::ApplyPlan;
+use crate::approvals::{ApprovalKind, ApprovalRequest, ApprovalStatus};
 use crate::events::{EventCategory, StageEvent};
 use crate::evidence::{EvidenceKind, EvidenceSummary};
+use crate::helper::HelperPlan;
 use crate::lease::{Lease, LeaseState};
-use crate::profile::CatalogEntry;
-use crate::registry::StageRecord;
+use crate::profile::{CatalogEntry, ProfileValidation, StageProfile};
+use crate::registry::{StageLifecycleState, StageRecord};
 use crate::{Error, Result};
 
 pub const PROTOCOL_VERSION: u64 = 1;
@@ -38,6 +40,13 @@ pub struct DaemonStatus {
     pub idle_s: u64,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfilePlanResponse {
+    pub apply_plan: ApplyPlan,
+    #[serde(default)]
+    pub helper_plans: Option<Vec<HelperPlan>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -71,28 +80,30 @@ fn ensure_ok(value: &Value) -> Result<()> {
     if value.get("ok").and_then(Value::as_bool) == Some(true) {
         Ok(())
     } else {
-        Err(Error::Command(format!(
-            "daemon: {}",
-            value
-                .get("error")
-                .and_then(Value::as_str)
-                .unwrap_or("unknown error")
-        )))
+        let message = value
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown error");
+        if value.get("error_code").and_then(Value::as_str) == Some("refused") {
+            Err(Error::Refused(vec![format!("daemon: {message}")]))
+        } else {
+            Err(Error::Command(format!("daemon: {message}")))
+        }
     }
 }
 
-fn field_value(value: &Value, field: &str) -> Result<Value> {
-    ensure_ok(value)?;
-    value
+fn parse_field<T: DeserializeOwned>(value: &Value, field: &str) -> Result<T> {
+    let raw = value
         .get(field)
         .cloned()
-        .ok_or_else(|| Error::Config(format!("daemon response missing '{field}'")))
+        .ok_or_else(|| Error::Config(format!("daemon response missing '{field}'")))?;
+    serde_json::from_value(raw)
+        .map_err(|error| Error::Config(format!("daemon response '{field}': {error}")))
 }
 
 fn field_typed<T: DeserializeOwned>(value: &Value, field: &str) -> Result<T> {
-    let raw = field_value(value, field)?;
-    serde_json::from_value(raw)
-        .map_err(|error| Error::Config(format!("daemon response '{field}': {error}")))
+    ensure_ok(value)?;
+    parse_field(value, field)
 }
 
 impl DaemonClient {
@@ -183,6 +194,53 @@ impl DaemonClient {
         self.typed_field(&json!({"op": "profiles.catalog"}), "catalog")
     }
 
+    pub fn validate_profile(&self, profile: &StageProfile) -> Result<ProfileValidation> {
+        self.typed_field(
+            &json!({"op": "profiles.validate", "profile": profile}),
+            "validation",
+        )
+    }
+
+    pub fn plan_profile(
+        &self,
+        profile: &StageProfile,
+        uid: u32,
+        account: Option<&str>,
+        full_name: Option<&str>,
+        approval_id: Option<&str>,
+    ) -> Result<ProfilePlanResponse> {
+        let mut req = Map::new();
+        req.insert(
+            String::from("op"),
+            Value::String(String::from("profiles.plan")),
+        );
+        req.insert(
+            String::from("profile"),
+            serde_json::to_value(profile)
+                .map_err(|error| Error::Config(format!("profile request json: {error}")))?,
+        );
+        req.insert(String::from("uid"), json!(uid));
+        if let Some(account) = account {
+            req.insert(String::from("account"), Value::String(account.to_owned()));
+        }
+        if let Some(full_name) = full_name {
+            req.insert(
+                String::from("full_name"),
+                Value::String(full_name.to_owned()),
+            );
+        }
+        if let Some(approval_id) = approval_id {
+            req.insert(
+                String::from("approval_id"),
+                Value::String(approval_id.to_owned()),
+            );
+        }
+        let reply = self.call(&Value::Object(req))?;
+        ensure_ok(&reply)?;
+        serde_json::from_value(reply)
+            .map_err(|error| Error::Config(format!("daemon profiles.plan: {error}")))
+    }
+
     pub fn leases_status(&self) -> Result<DaemonLeaseStatus> {
         let reply = self.call(&json!({"op": "leases.status"}))?;
         ensure_ok(&reply)?;
@@ -190,11 +248,152 @@ impl DaemonClient {
             .map_err(|error| Error::Config(format!("daemon leases.status: {error}")))
     }
 
+    pub fn lease_acquire(
+        &self,
+        owner: &str,
+        reason: &str,
+        ttl_mins: u64,
+        force: bool,
+    ) -> Result<Lease> {
+        let reply = self.call(&json!({
+            "op": "leases.acquire",
+            "owner": owner,
+            "reason": reason,
+            "ttl_mins": ttl_mins,
+            "force": force,
+        }))?;
+        ensure_ok(&reply)?;
+        parse_field(&reply, "lease")
+    }
+
+    pub fn lease_release(&self, owner: &str, force: bool) -> Result<()> {
+        let reply = self.call(&json!({
+            "op": "leases.release",
+            "owner": owner,
+            "force": force,
+        }))?;
+        ensure_ok(&reply)?;
+        if reply.get("released").and_then(Value::as_bool) == Some(true) {
+            Ok(())
+        } else {
+            Err(Error::Config(String::from(
+                "daemon leases.release did not report released=true",
+            )))
+        }
+    }
+
     pub fn stages_list(&self, include_destroyed: bool) -> Result<Vec<StageRecord>> {
         self.typed_field(
             &json!({"op": "stages.list", "include_destroyed": include_destroyed}),
             "stages",
         )
+    }
+
+    pub fn stage_create(
+        &self,
+        profile: &StageProfile,
+        account: &str,
+        uid: u32,
+    ) -> Result<StageRecord> {
+        let reply = self.call(&json!({
+            "op": "stages.create",
+            "profile": profile,
+            "account": account,
+            "uid": uid,
+        }))?;
+        ensure_ok(&reply)?;
+        parse_field(&reply, "stage")
+    }
+
+    pub fn stage_clone(
+        &self,
+        source: &str,
+        name: &str,
+        account: &str,
+        uid: u32,
+    ) -> Result<StageRecord> {
+        let reply = self.call(&json!({
+            "op": "stages.clone",
+            "source": source,
+            "name": name,
+            "account": account,
+            "uid": uid,
+        }))?;
+        ensure_ok(&reply)?;
+        parse_field(&reply, "stage")
+    }
+
+    pub fn stage_transition(
+        &self,
+        name: &str,
+        target: StageLifecycleState,
+        reason: &str,
+    ) -> Result<StageRecord> {
+        let reply = self.call(&json!({
+            "op": "stages.transition",
+            "name": name,
+            "to": target.as_str(),
+            "reason": reason,
+        }))?;
+        ensure_ok(&reply)?;
+        parse_field(&reply, "stage")
+    }
+
+    pub fn approval_request(
+        &self,
+        stage: &str,
+        kind: ApprovalKind,
+        by: &str,
+        reason: &str,
+        command: &str,
+        ttl_mins: u64,
+    ) -> Result<ApprovalRequest> {
+        let reply = self.call(&json!({
+            "op": "approvals.request",
+            "stage": stage,
+            "kind": kind.as_str(),
+            "by": by,
+            "reason": reason,
+            "command": command,
+            "ttl_mins": ttl_mins,
+        }))?;
+        ensure_ok(&reply)?;
+        parse_field(&reply, "request")
+    }
+
+    pub fn approval_decide(
+        &self,
+        id: &str,
+        approve: bool,
+        by: &str,
+        note: &str,
+    ) -> Result<ApprovalRequest> {
+        let op = if approve {
+            "approvals.approve"
+        } else {
+            "approvals.deny"
+        };
+        let reply = self.call(&json!({
+            "op": op,
+            "id": id,
+            "by": by,
+            "note": note,
+        }))?;
+        ensure_ok(&reply)?;
+        parse_field(&reply, "request")
+    }
+
+    pub fn approval_expire(&self) -> Result<usize> {
+        let reply = self.call(&json!({"op": "approvals.expire"}))?;
+        ensure_ok(&reply)?;
+        let expired = reply
+            .get("expired")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| {
+                Error::Config(String::from("daemon approvals.expire missing expired"))
+            })?;
+        usize::try_from(expired)
+            .map_err(|_| Error::Config(String::from("daemon expired count out of range")))
     }
 
     pub fn approvals_list(
@@ -490,6 +689,44 @@ mod tests {
             DaemonClient::call_raw(&missing, &json!({"op": "hello"}), Duration::from_secs(1))
                 .is_err()
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn daemon_client_maps_refused_error_code_to_error_refused() {
+        let root = std::env::temp_dir().join(format!(
+            "stage-rpc-refused-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&root).expect("temp dir");
+        let socket = root.join("daemon.sock");
+        let listener = UnixListener::bind(&socket).expect("bind");
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut line = String::new();
+            BufReader::new(stream.try_clone().expect("clone"))
+                .read_line(&mut line)
+                .expect("read");
+            let reply = json!({
+                "ok": false,
+                "error": "guard refused: uid 501 is below 502",
+                "error_code": "refused"
+            });
+            stream
+                .write_all(format!("{}\n", serde_json::to_string(&reply).expect("json")).as_bytes())
+                .expect("write");
+        });
+        let client = DaemonClient::with_timeout(&socket, Duration::from_secs(5));
+        let error = client
+            .approval_decide("apr-missing", true, "owner", "no")
+            .expect_err("refused RPC");
+        assert!(matches!(error, Error::Refused(_)), "{error:?}");
+        assert!(error.to_string().contains("uid 501"));
+        server.join().expect("server");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

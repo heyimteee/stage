@@ -281,17 +281,53 @@ Screen Sharing and work while the stage is down:
 - `{"op":"hello"}` → `{"ok":true,"protocol_version":1,"stage":"<name>","ops":[...]}` listing the
   control-plane and viewer ops.
 - `{"op":"profiles.catalog"}` → `{"ok":true,"catalog":[...]}` built-in profile toggle catalog.
+- `{"op":"profiles.validate","profile":PROFILE}` → `{"ok":true,"validation":{...}}`.
+- `{"op":"profiles.plan","profile":PROFILE,"uid":U,"account":A?,"full_name":F?,"approval_id":ID?}`
+  → `{"ok":true,"apply_plan":{...}}` plus `"helper_plans":[...]` when `account` is given.
 - `{"op":"leases.status"}` → `{"ok":true,"held":bool,"state":...,"path":...,"lease":...}`.
+- `{"op":"leases.acquire","owner":O,"reason":R,"ttl_mins":N,"force":bool?}` →
+  `{"ok":true,"path":...,"lease":{...}}`; `{"op":"leases.release","owner":O,"force":bool?}` →
+  `{"ok":true,"path":...,"released":true}`.
 - `{"op":"stages.list","include_destroyed":bool}` → `{"ok":true,"stages":[...]}`.
+- `{"op":"stages.create","profile":PROFILE,"account":A,"uid":U}` →
+  `{"ok":true,"stage":{...}}`; `{"op":"stages.clone","source":S,"name":N,"account":A,"uid":U}` →
+  `{"ok":true,"stage":{...}}`; `{"op":"stages.transition","name":N,"to":STATE,"reason":R}` →
+  `{"ok":true,"stage":{...}}`.
 - `{"op":"approvals.list","status":"all|pending|approved|denied|expired","stage":S}` →
   `{"ok":true,"requests":[...]}`.
+- `{"op":"approvals.request","stage":S,"kind":K,"by":ACTOR,"reason":R,"command":CMD,"ttl_mins":N}`
+  → `{"ok":true,"request":{...}}`; `{"op":"approvals.approve"|"approvals.deny","id":ID,"by":HUMAN,"note":N}`
+  → `{"ok":true,"request":{...}}`; `{"op":"approvals.expire"}` → `{"ok":true,"expired":N}`.
 - `{"op":"evidence.list","kind":"all|twin|shadow|composite","limit":N}` →
   `{"ok":true,"evidence":[...]}`.
 - `{"op":"events.list","since":SEQ,"category":CAT,"stage":S,"limit":N}` →
   `{"ok":true,"events":[...]}`.
+
+Write-side control-plane ops mutate the same on-disk lease/registry/approvals files as the CLI and
+emit best-effort events into `events.jsonl`. Any op hitting `Error::Refused` (R1/R21 policy refusal,
+lease conflict, invalid stage transition, etc.) returns `{"ok":false,"error":...,"error_code":"refused"}`
+so typed clients (`stage_core::rpc::DaemonClient`) can distinguish policy refusals (`Error::Refused`)
+from I/O/protocol errors (`error_code:"error"`).
 
 Viewer ops require the stage to be up: `{"op":"status"}`, `{"op":"shot","scale":4}` →
 `{"ok":true,"png_path":...}`, `{"op":"click","x":..,"y":..}`, `{"op":"move",..}`,
 `{"op":"drag",..}`, `{"op":"type","text":..}`, `{"op":"key","name":..}`,
 `{"op":"combo","keys":"Command+space"}`, `{"op":"connect"}`, `{"op":"release"}`,
 `{"op":"disconnect"}`, `{"op":"unlock"}`.
+
+## Helper binary (`stage-helper`)
+
+`crates/stage-helper` is a separate workspace member binary (`#![forbid(unsafe_code)]`) depending
+only on `stage-core`, `serde_json`, `clap` and `anyhow`. Subcommands match `stage_core::helper::HelperOp`:
+`create-account`, `remove-account`, `seed-golden-home`, `reset-home`, `apply-firewall`, `seed-tcc`.
+Global flags: `--approvals-file <PATH>`, `--approval-id <ID>`, `--dry-run`, `--execute`, `--json`.
+Every operation is validated through `stage_core::helper::plan_helper_op`; operations requiring R21
+approval (admin create, remove, seed-tcc) load and verify the approval via
+`stage_core::approvals::verify_executable` and refuse R1/R21 violations (uid < 502, reserved account,
+protected bundle, missing/unapproved/expired/wrong-stage approval) with exit 97. `--dry-run` is the
+default on non-macOS and prints the exact shell-free macOS system commands (`sysadminctl`, `dscl`,
+`launchctl`, `pfctl`, `tccutil`, `sqlite3`, …) as structured JSON/human argv arrays without
+executing; `--execute` on non-macOS fails closed with exit 97. No command is ever run through a
+shell. Integration tests in `crates/stage-helper/tests/` run the compiled binary with temp approval
+files covering uid 501 refusal, unapproved remove refusal, approved remove dry-run shell-free argv,
+and Linux `--execute` refusal.

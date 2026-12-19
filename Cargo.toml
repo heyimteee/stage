@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/stage-rfb", "crates/stage-core", "crates/stage", "crates/stage-input"]
+members = ["crates/stage-rfb", "crates/stage-core", "crates/stage", "crates/stage-input", "crates/stage-helper"]
 
 [workspace.package]
 version = "0.1.0"

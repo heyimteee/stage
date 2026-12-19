@@ -689,6 +689,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "stage-helper"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "serde_json",
+ "stage-core",
+]
+
+[[package]]
 name = "stage-input"
 version = "0.1.0"
 dependencies = [

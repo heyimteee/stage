@@ -50,7 +50,7 @@ Stage v0 is a working reference implementation, not a mock-up:
 | `stage-core` | OS-neutral Rust, no `unsafe` | Config, profiles/catalog/validation/hash/diff, guard/policy, leases, evidence schemas/listing/pruning, Shadow/composite validation, job transport types | Call platform APIs directly or add UI/network dependencies |
 | `stage-macos` | macOS backend crate (objc2, like Glance) | Account create/remove, launchd/LaunchAgents, login/session inspection, input mirroring, HID/console snapshots, watchdog, Screen Sharing/RFB viewer helpers, `panelprobe`/`hidden-watch`, privileged-helper client | Act on the console user's apps/files or `/Applications/Glance.app` |
 | `staged` | Linux-side daemon (unprivileged) | Owns per-stage viewer connections and lifecycle state, serves the Unix socket, schedules jobs, leases, evidence, approvals, export | Hold root privileges or talk to the Mac except through the guarded transport |
-| `stage-helper` | macOS privileged helper (root, launchd) | Narrow allowlisted privileged operations: create/remove a stage account, groups/ACLs, firewall/pf isolation, pre-login disable list, home-template/golden-home ownership, keychain/TCC seed when admin | Offer a general root shell, bypass policy/audit, or modify the console account |
+| `stage-helper` (`crates/stage-helper`) | macOS privileged helper binary (root, launchd; Linux dry-run/testable) | Narrow allowlisted privileged operations implemented as subcommands `create-account`, `remove-account`, `seed-golden-home`, `reset-home`, `apply-firewall`, `seed-tcc`; validates every op through `stage_core::helper::plan_helper_op`, verifies R21 approvals via `verify_executable`, prints shell-free macOS argv (`sysadminctl`/`dscl`/`launchctl`/`pfctl`/`tccutil`/`sqlite3`) in dry-run and fails closed on non-macOS `--execute` with exit 97 | Offer a general root shell, bypass policy/audit/approvals, execute on non-macOS, or modify the console account |
 | `stage` CLI | Linux/macOS CLI | Stable scriptable client for all daemon/local-core commands, `--json`, documented exit codes | Have hidden state or bypass daemon policy |
 | `stage-app` | Rune GUI | Stage list, profile editor with catalog toggles/costs/badges, live view/take-over, run timeline, evidence browser, watchdog panel, approvals queue, menu-bar kill switch | Be a second source of truth (it is a daemon client) |
 
@@ -65,19 +65,26 @@ The CLI and GUI are both clients of `staged`. The v0 socket is
 `ok` and, on failure, `error`. Current ops: `status`, `shot`, `click`, `move`, `drag`, `type`,
 `key`, `combo`, `connect`, `disconnect`.
 
-Standalone protocol additions (same JSON-lines envelope, versioned handshake, local peer
-authentication, no network listener by default):
+Complete v1 read+write control-plane protocol (same JSON-lines envelope, versioned handshake,
+local peer authentication, no network listener by default, all handled before the `want_up` viewer
+gate and emitting best-effort `events.jsonl` records on state mutations):
 
-- `stages.list`, `stages.create {profile, name, admin}`, `stages.start|stop|reset|clone|destroy`,
-  `stages.health`, `stages.events {since}`.
-- `profiles.catalog`, `profiles.validate {profile}`, `profiles.diff {a,b}`,
-  `profiles.hash {profile}`.
+- `hello` (`protocol_version=1`, stage, full ops list), `profiles.catalog`,
+  `profiles.validate {profile}`, `profiles.plan {profile, uid, account?, full_name?, approval_id?}`
+  (`profiles.diff`/`profiles.hash` remain pure core/CLI helpers in v1).
 - `leases.status|acquire|release` with the same atomic semantics as the CLI.
-- `evidence.list|show|prune` mirroring `stage evidence`.
+- `stages.list`, `stages.create {profile, account, uid}`, `stages.clone {source, name, account, uid}`,
+  `stages.transition {name, to, reason}` (start/stop/reset/destroy later map onto transitions).
 - `approvals.list|request|approve|deny|expire` (R21).
-- `jobs.run|status|cancel` for guarded Mac jobs and evidence bundles.
-- Subscription/stream events for a GUI run timeline and watchdog panel; reconnect replays from the
-  event cursor so the GUI never relies on transient state.
+- `evidence.list` and `events.list` with cursor/category/stage/limit filters.
+- Policy refusals (`Error::Refused`) return `ok:false` with `error_code:"refused"` alongside the
+  error text; I/O/protocol failures use `error_code:"error"`. `stage_core::rpc::DaemonClient`
+  exposes typed methods (`hello`, `status`, `profiles_catalog`, `validate_profile`, `plan_profile`,
+  `leases_status`, `lease_acquire`, `lease_release`, `stages_list`, `stage_create`, `stage_clone`,
+  `stage_transition`, `approvals_list`, `approval_request`, `approval_decide`, `approval_expire`,
+  `evidence_list`, `events_list`) and maps `error_code:"refused"` back to `Error::Refused`.
+- Future additions (not in v1): `stages.start|stop|reset|destroy`, `stages.health`, `evidence.show/prune`
+  daemon ops, `jobs.run/status/cancel`, subscriptions/stream events for a live GUI timeline.
 
 The daemon owns viewer lifetime (hold from up to down, reconnect/reset once if capture is broken),
 leases and stage locks. CLI and GUI commands are thin RPC calls plus local pure `stage-core`
@@ -101,12 +108,13 @@ lifecycle operations.
    session state exists; viewer broken/tainted sessions reset once first.
 3. **Reset**: log out, return the home to the golden-home snapshot (fast creation-time reset),
    re-apply the pre-login disable list and profile toggles, then start fresh. Used to recover
-   `capture-broken`, tainted sessions and drift after macOS updates.
+   `capture-broken`, tainted sessions and drift after macOS updates. The privileged steps map to
+   `stage-helper reset-home` / `seed-golden-home` plans.
 4. **Clone**: create a new unique stage account from another stage's golden home + profile
    (independent viewer/lifecycle); clone never copies live home state or credentials.
-5. **Destroy**: log out, stop jobs/leases, have `stage-helper` remove the stage account, home,
-   LaunchAgents and golden snapshot, verify clean; report console/machine-state snapshots. Never
-   removes the console account or protected apps.
+5. **Destroy**: log out, stop jobs/leases, have `stage-helper remove-account` remove the stage
+   account, home, LaunchAgents and golden snapshot, verify clean; report console/machine-state
+   snapshots. Never removes the console account or protected apps.
 6. **Health/re-provision**: verify catalog entries against the current macOS build (`26B131`
    baseline; re-verify after updates), compare live drift to profile (`stage profile diff`),
    surface stale toggles and offer golden-home re-provision.

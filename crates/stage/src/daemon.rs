@@ -12,13 +12,22 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use stage_core::approvals::{approvals_path, list_requests, ApprovalStatus};
+use stage_core::apply::{compile_apply_plan, compile_provision_plan};
+use stage_core::approvals::{
+    approvals_path, create_request, decide_request, expire_stale, list_requests, ApprovalKind,
+    ApprovalRequest, ApprovalStatus,
+};
 use stage_core::config::expand;
-use stage_core::events::{events_path, read_events, EventCategory};
+use stage_core::events::{append_event, events_path, read_events, EventCategory};
 use stage_core::evidence::{list_evidence, EvidenceKind};
-use stage_core::lease::{lease_path, status as lease_status, LeaseState};
-use stage_core::profile::builtin_catalog;
-use stage_core::registry::{list_stages, registry_path};
+use stage_core::lease::{
+    acquire as lease_acquire, lease_path, release as lease_release, status as lease_status,
+    LeaseState,
+};
+use stage_core::profile::{builtin_catalog, validate_profile, StageProfile};
+use stage_core::registry::{
+    clone_stage, list_stages, register_stage, registry_path, transition_stage, StageLifecycleState,
+};
 use stage_core::Config;
 use stage_rfb::{Credentials, Viewer};
 
@@ -206,12 +215,89 @@ const DAEMON_OPS: &[&str] = &[
     "combo",
     "unlock",
     "profiles.catalog",
+    "profiles.validate",
+    "profiles.plan",
     "leases.status",
+    "leases.acquire",
+    "leases.release",
     "stages.list",
+    "stages.create",
+    "stages.clone",
+    "stages.transition",
     "approvals.list",
+    "approvals.request",
+    "approvals.approve",
+    "approvals.deny",
+    "approvals.expire",
     "evidence.list",
     "events.list",
 ];
+
+fn req_str<'a>(req: &'a Value, field: &str) -> Result<&'a str> {
+    req.get(field)
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow!("missing/invalid {field}"))
+}
+
+fn req_uid(req: &Value) -> Result<u32> {
+    let raw = req
+        .get("uid")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| anyhow!("missing/invalid uid"))?;
+    u32::try_from(raw).map_err(|_| anyhow!("uid out of range"))
+}
+
+fn parse_profile(req: &Value) -> Result<StageProfile> {
+    let raw = req
+        .get("profile")
+        .cloned()
+        .ok_or_else(|| anyhow!("missing profile"))?;
+    serde_json::from_value(raw).map_err(|error| anyhow!("invalid profile: {error}"))
+}
+
+fn load_approval_request(cfg: &Config, id: &str, now_unix: u64) -> Result<ApprovalRequest> {
+    let requests = list_requests(&approvals_path(cfg), None, None, now_unix)?;
+    match requests.into_iter().find(|request| request.id == id) {
+        Some(request) => Ok(request),
+        None => {
+            Err(stage_core::Error::Refused(vec![format!("approval request {id} not found")]).into())
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_event(
+    cfg: &Config,
+    category: EventCategory,
+    stage: Option<&str>,
+    action: &str,
+    actor: Option<&str>,
+    detail: Value,
+    now_unix: u64,
+) {
+    let _ = append_event(
+        &events_path(cfg),
+        category,
+        stage,
+        action,
+        actor,
+        true,
+        detail,
+        now_unix,
+    );
+}
+
+fn error_reply(error: anyhow::Error) -> Value {
+    let refused = matches!(
+        error.downcast_ref::<stage_core::Error>(),
+        Some(stage_core::Error::Refused(_))
+    );
+    json!({
+        "ok": false,
+        "error": format!("{error:#}"),
+        "error_code": if refused { "refused" } else { "error" },
+    })
+}
 
 fn handle(cfg: &Config, sh: &Shared, req: &Value) -> Result<Value> {
     let op = req["op"].as_str().unwrap_or("");
@@ -300,6 +386,200 @@ fn handle(cfg: &Config, sh: &Shared, req: &Value) -> Result<Value> {
                 limit,
             )?;
             Ok(json!({"ok": true, "events": events}))
+        }
+        "profiles.validate" => {
+            let profile = parse_profile(req)?;
+            let validation = validate_profile(&profile);
+            Ok(json!({"ok": true, "validation": validation}))
+        }
+        "profiles.plan" => {
+            let profile = parse_profile(req)?;
+            let uid = req_uid(req)?;
+            let now_unix = epoch();
+            if let Some(account) = req["account"].as_str() {
+                let approval = match req["approval_id"].as_str() {
+                    Some(id) => Some(load_approval_request(cfg, id, now_unix)?),
+                    None => None,
+                };
+                let full_name = req["full_name"].as_str().unwrap_or("");
+                let provision = compile_provision_plan(
+                    &profile,
+                    account,
+                    uid,
+                    full_name,
+                    approval.as_ref(),
+                    now_unix,
+                )?;
+                Ok(json!({
+                    "ok": true,
+                    "apply_plan": provision.apply_plan,
+                    "helper_plans": provision.helper_plans,
+                }))
+            } else {
+                let plan = compile_apply_plan(&profile, uid)?;
+                Ok(json!({"ok": true, "apply_plan": plan}))
+            }
+        }
+        "leases.acquire" => {
+            let owner = req_str(req, "owner")?;
+            let reason = req_str(req, "reason")?;
+            let ttl_mins = req["ttl_mins"].as_u64().unwrap_or(90);
+            let force = req["force"].as_bool().unwrap_or(false);
+            let now_unix = epoch();
+            let lease = lease_acquire(
+                &lease_path(cfg),
+                owner,
+                reason,
+                ttl_mins.saturating_mul(60),
+                now_unix,
+                force,
+            )?;
+            emit_event(
+                cfg,
+                EventCategory::Lease,
+                None,
+                "acquire",
+                Some(owner),
+                json!({"lease": &lease, "ttl_mins": ttl_mins}),
+                now_unix,
+            );
+            Ok(json!({"ok": true, "path": lease_path(cfg), "lease": lease}))
+        }
+        "leases.release" => {
+            let owner = req_str(req, "owner")?;
+            let force = req["force"].as_bool().unwrap_or(false);
+            let now_unix = epoch();
+            lease_release(&lease_path(cfg), owner, force)?;
+            emit_event(
+                cfg,
+                EventCategory::Lease,
+                None,
+                "release",
+                Some(owner),
+                json!({"owner": owner}),
+                now_unix,
+            );
+            Ok(json!({"ok": true, "path": lease_path(cfg), "released": true}))
+        }
+        "approvals.request" => {
+            let stage = req_str(req, "stage")?;
+            let kind = req_str(req, "kind")?
+                .parse::<ApprovalKind>()
+                .map_err(|error| anyhow!(error))?;
+            let by = req_str(req, "by")?;
+            let reason = req_str(req, "reason")?;
+            let command = req_str(req, "command")?;
+            let ttl_mins = req["ttl_mins"].as_u64().unwrap_or(60);
+            let now_unix = epoch();
+            let request = create_request(
+                &approvals_path(cfg),
+                stage,
+                kind,
+                by,
+                reason,
+                command,
+                ttl_mins.saturating_mul(60),
+                now_unix,
+            )?;
+            emit_event(
+                cfg,
+                EventCategory::Approval,
+                Some(request.stage.as_str()),
+                "request",
+                Some(request.requested_by.as_str()),
+                json!({"request": &request}),
+                now_unix,
+            );
+            Ok(json!({"ok": true, "request": request}))
+        }
+        "approvals.approve" | "approvals.deny" => {
+            let approve = op == "approvals.approve";
+            let id = req_str(req, "id")?;
+            let by = req_str(req, "by")?;
+            let note = req["note"].as_str().unwrap_or("");
+            let now_unix = epoch();
+            let request = decide_request(&approvals_path(cfg), id, approve, by, note, now_unix)?;
+            emit_event(
+                cfg,
+                EventCategory::Approval,
+                Some(request.stage.as_str()),
+                if approve { "approve" } else { "deny" },
+                request.decided_by.as_deref(),
+                json!({"request": &request}),
+                now_unix,
+            );
+            Ok(json!({"ok": true, "request": request}))
+        }
+        "approvals.expire" => {
+            let now_unix = epoch();
+            let expired = expire_stale(&approvals_path(cfg), now_unix)?;
+            emit_event(
+                cfg,
+                EventCategory::Approval,
+                None,
+                "expire",
+                None,
+                json!({"expired": expired}),
+                now_unix,
+            );
+            Ok(json!({"ok": true, "expired": expired}))
+        }
+        "stages.create" => {
+            let profile = parse_profile(req)?;
+            let account = req_str(req, "account")?;
+            let uid = req_uid(req)?;
+            let now_unix = epoch();
+            let stage = register_stage(&registry_path(cfg), &profile, account, uid, now_unix)?;
+            emit_event(
+                cfg,
+                EventCategory::Stage,
+                Some(stage.name.as_str()),
+                "create",
+                None,
+                json!({"stage": &stage}),
+                now_unix,
+            );
+            Ok(json!({"ok": true, "stage": stage}))
+        }
+        "stages.clone" => {
+            let source = req["source"]
+                .as_str()
+                .or_else(|| req["src"].as_str())
+                .ok_or_else(|| anyhow!("missing/invalid source"))?;
+            let name = req_str(req, "name")?;
+            let account = req_str(req, "account")?;
+            let uid = req_uid(req)?;
+            let now_unix = epoch();
+            let stage = clone_stage(&registry_path(cfg), source, name, account, uid, now_unix)?;
+            emit_event(
+                cfg,
+                EventCategory::Stage,
+                Some(stage.name.as_str()),
+                "clone",
+                None,
+                json!({"stage": &stage, "source": source}),
+                now_unix,
+            );
+            Ok(json!({"ok": true, "stage": stage}))
+        }
+        "stages.transition" => {
+            let name = req_str(req, "name")?;
+            let target = req_str(req, "to")?
+                .parse::<StageLifecycleState>()
+                .map_err(|error| anyhow!(error))?;
+            let reason = req["reason"].as_str().unwrap_or("");
+            let now_unix = epoch();
+            let stage = transition_stage(&registry_path(cfg), name, target, reason, now_unix)?;
+            emit_event(
+                cfg,
+                EventCategory::Stage,
+                Some(stage.name.as_str()),
+                "transition",
+                None,
+                json!({"stage": &stage, "to": target.as_str(), "reason": reason}),
+                now_unix,
+            );
+            Ok(json!({"ok": true, "stage": stage}))
         }
         "status" => {
             let st = sh.state.lock().unwrap().clone();
@@ -462,9 +742,12 @@ fn serve(cfg: &Config, sh: &Shared, s: UnixStream) {
         return;
     }
     let reply = match serde_json::from_str::<Value>(line.trim()) {
-        Ok(req) => handle(cfg, sh, &req)
-            .unwrap_or_else(|e| json!({"ok": false, "error": format!("{e:#}")})),
-        Err(e) => json!({"ok": false, "error": format!("bad request: {e}")}),
+        Ok(req) => handle(cfg, sh, &req).unwrap_or_else(error_reply),
+        Err(e) => json!({
+            "ok": false,
+            "error": format!("bad request: {e}"),
+            "error_code": "error",
+        }),
     };
     let _ = w.write_all(format!("{reply}\n").as_bytes());
 }
@@ -508,8 +791,10 @@ mod tests {
     use stage_core::registry::{
         register_stage, registry_path, transition_stage, StageLifecycleState,
     };
+    use stage_core::rpc::DaemonClient;
     use stage_core::Config;
     use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
     fn temp_cfg(name: &str) -> (Config, PathBuf) {
         let root = std::env::temp_dir().join(format!(
@@ -564,9 +849,20 @@ mod tests {
             "status",
             "shot",
             "profiles.catalog",
+            "profiles.validate",
+            "profiles.plan",
             "leases.status",
+            "leases.acquire",
+            "leases.release",
             "stages.list",
+            "stages.create",
+            "stages.clone",
+            "stages.transition",
             "approvals.list",
+            "approvals.request",
+            "approvals.approve",
+            "approvals.deny",
+            "approvals.expire",
             "evidence.list",
             "events.list",
         ] {
@@ -757,6 +1053,199 @@ mod tests {
         let err = handle(&cfg, &sh, &json!({"op": "unknown.op"})).expect_err("unknown");
         assert!(err.to_string().contains("stage not up"), "{err}");
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn write_control_plane_ops_round_trip_and_refusal_over_unix_socket() {
+        let (cfg, root) = temp_cfg("write-e2e");
+        let sh = shared();
+        let socket = root.join("daemon.sock");
+        let listener = crate::listener(&socket).expect("listener");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let stop_server = stop.clone();
+        let cfg_server = cfg.clone();
+        let sh_server = sh.clone();
+        let server = std::thread::spawn(move || {
+            while !stop_server.load(AtomicOrdering::SeqCst) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        serve(&cfg_server, &sh_server, stream);
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let client = DaemonClient::with_timeout(&socket, Duration::from_secs(10));
+        let hello = client.hello().expect("hello");
+        assert_eq!(hello.protocol_version, 1);
+        for expected in [
+            "profiles.validate",
+            "profiles.plan",
+            "leases.acquire",
+            "leases.release",
+            "stages.create",
+            "stages.clone",
+            "stages.transition",
+            "approvals.request",
+            "approvals.approve",
+            "approvals.deny",
+            "approvals.expire",
+        ] {
+            assert!(
+                hello.ops.iter().any(|op| op == expected),
+                "missing op {expected}"
+            );
+        }
+
+        let profile = preset_profile("rpc-stage", ProfileKind::Twin, Preset::Lean);
+        let validation = client.validate_profile(&profile).expect("validate");
+        assert!(validation.ok);
+        assert_eq!(validation.estimated_rss_mb, 1650);
+        let mut invalid = preset_profile("rpc-invalid", ProfileKind::Twin, Preset::Custom);
+        invalid.enabled_toggles = vec![String::from("wifi")];
+        let invalid_validation = client.validate_profile(&invalid).expect("validate invalid");
+        assert!(!invalid_validation.ok);
+
+        let plan = client
+            .plan_profile(&profile, 502, None, None, None)
+            .expect("plan");
+        assert_eq!(plan.apply_plan.disable_labels.len(), 33);
+        assert!(plan.helper_plans.is_none());
+        let provision = client
+            .plan_profile(&profile, 502, Some("rpc-acct"), Some("RPC Stage"), None)
+            .expect("plan provision");
+        assert_eq!(provision.helper_plans.expect("helper plans").len(), 2);
+
+        let lease = client
+            .lease_acquire("rpc-owner", "e2e lease", 30, false)
+            .expect("lease acquire");
+        assert_eq!(lease.owner, "rpc-owner");
+        assert!(client.leases_status().expect("lease status").held);
+        let conflict = client
+            .lease_acquire("rpc-other", "conflict", 30, false)
+            .expect_err("lease conflict");
+        assert!(
+            matches!(conflict, stage_core::Error::Refused(_)),
+            "{conflict:?}"
+        );
+        client.lease_release("rpc-owner", false).expect("release");
+        assert!(!client.leases_status().expect("lease status").held);
+
+        let request = client
+            .approval_request(
+                "rpc-stage",
+                ApprovalKind::TccGrant,
+                "agent-a",
+                "need accessibility",
+                "tccutil grant",
+                30,
+            )
+            .expect("approval request");
+        assert_eq!(
+            request.status,
+            stage_core::approvals::ApprovalStatus::Pending
+        );
+        let self_approve = client
+            .approval_decide(&request.id, true, "agent-a", "self")
+            .expect_err("self approval");
+        assert!(
+            matches!(self_approve, stage_core::Error::Refused(_)),
+            "{self_approve:?}"
+        );
+        let approved = client
+            .approval_decide(&request.id, true, "owner-human", "ok")
+            .expect("approval approve");
+        assert_eq!(
+            approved.status,
+            stage_core::approvals::ApprovalStatus::Approved
+        );
+        let double = client
+            .approval_decide(&request.id, false, "owner-human", "again")
+            .expect_err("double decide");
+        assert!(
+            matches!(double, stage_core::Error::Refused(_)),
+            "{double:?}"
+        );
+        let second_request = client
+            .approval_request(
+                "rpc-stage",
+                ApprovalKind::GuiSetting,
+                "agent-a",
+                "set gui option",
+                "defaults write",
+                30,
+            )
+            .expect("second request");
+        let denied = client
+            .approval_decide(&second_request.id, false, "owner-human", "no")
+            .expect("approval deny");
+        assert_eq!(denied.status, stage_core::approvals::ApprovalStatus::Denied);
+        assert_eq!(client.approval_expire().expect("expire"), 0);
+
+        let created = client
+            .stage_create(&profile, "rpc-acct", 502)
+            .expect("stage create");
+        assert_eq!(created.state, StageLifecycleState::Created);
+        let invalid_transition = client
+            .stage_transition("rpc-stage", StageLifecycleState::Stopped, "bad")
+            .expect_err("invalid transition");
+        assert!(
+            matches!(invalid_transition, stage_core::Error::Refused(_)),
+            "{invalid_transition:?}"
+        );
+        let running = client
+            .stage_transition("rpc-stage", StageLifecycleState::Running, "start")
+            .expect("transition running");
+        assert_eq!(running.state, StageLifecycleState::Running);
+        let cloned = client
+            .stage_clone("rpc-stage", "rpc-copy", "rpc-acct2", 503)
+            .expect("stage clone");
+        assert_eq!(cloned.golden_home_tag, created.golden_home_tag);
+        let stages = client.stages_list(false).expect("stages list");
+        assert_eq!(stages.len(), 2);
+
+        let raw = DaemonClient::call_raw(
+            &socket,
+            &json!({
+                "op": "stages.transition",
+                "name": "rpc-stage",
+                "to": "destroyed",
+                "reason": "invalid from running"
+            }),
+            Duration::from_secs(5),
+        )
+        .expect("raw refused reply");
+        assert_eq!(raw["ok"], false);
+        assert_eq!(raw["error_code"], "refused");
+
+        let events = client.events_list(None, None, None, None).expect("events");
+        let actions: Vec<&str> = events.iter().map(|event| event.action.as_str()).collect();
+        for expected in [
+            "acquire",
+            "release",
+            "request",
+            "approve",
+            "deny",
+            "expire",
+            "create",
+            "transition",
+            "clone",
+        ] {
+            assert!(
+                actions.contains(&expected),
+                "missing event action {expected}: {actions:?}"
+            );
+        }
+
+        stop.store(true, AtomicOrdering::SeqCst);
+        server.join().expect("server thread");
         let _ = std::fs::remove_dir_all(&root);
     }
 }
