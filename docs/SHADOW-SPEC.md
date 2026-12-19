@@ -300,3 +300,27 @@ Phase 1 here is Stage-only; no Glance edits were made. Proposed seam for Phase 2
   and runs `$SHADOW_GLANCE_ROOT/scripts/gate-settings.sh --hidden` into a temporary log, printing
   the `GATE` summary lines and propagating its exit code. It avoids display assertions, name-based
   kills, privilege escalations, protected-app paths and protected preferences.
+
+## 10. Live Phase 3 proof (2026-12-19) and Fact 29
+
+- Ran `stage shadow run glance-shadow-proof` on the console real panel with app commit `8e3593f`
+  and dev bundle sha256 `897caebca28f89488ec82fbd387796f24471604c55d21bd65a3c8c945b3e4efe`
+  (Shadow bundle
+  `~/.local/share/stage/evidence/shadow/20261219-170329-glance-shadow-proof/verdict.json`).
+- Runner evidence was clean: `console_verdict=clean`, `watcher_violations=0`,
+  `frontmost_hijacked=false`, all four physical-panel checks passed (built-in panel, 120 Hz,
+  notch geometry 38/790/790, dock/menu-bar visible frame), `machine_state_changes=[]`, and the
+  console hidden-watch stopped cleanly. The Shadow verdict is `rc=1` because the payload exited
+  75.
+- Payload result: `profiles/glance/shadow-gate.sh` calls `scripts/gate-settings.sh --hidden`,
+  which injects `libvsession.dylib`. Per **Fact 29** (SPEC), that injection adds ~10 MB of
+  baseline memory overhead and exits 75 inconclusive under load; observed GATE failures were
+  target2 preview (23 ms, 2 gaps), target3 dropped frames (1) and target7 memory (open 44.14 MB
+  vs 33 MB ceiling; closed 42.74 MB vs 29.4 MB), `GATE FAIL count=6`.
+- `stage compose` with the r5 Twin verdict (`20261219-115830-glance-away-gate`) produced
+  `overall=failed` with problem `shadow rc is 1, expected 0` in
+  `~/.local/share/stage/evidence/composite-20261219-8e3593f.json` (exit 1). This confirms Phase 2
+  needs the native Glance `STAGE_SHADOW=1` hook without dylib injection for real-panel memory
+  certification.
+- The temporary Mac checkout `~/dev/glance-v13/shadow-stage` was removed and the R18 Mac lease
+  was released after the run.

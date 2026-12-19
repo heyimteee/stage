@@ -154,6 +154,21 @@ worth (see `docs/PLAN.md`).
    panel 2026-12-19: built-in display id 1, 1800x1169 pt, 120 Hz, safe area top 38, auxiliary
    top widths 790/790, visible height 1130.
 
+29. The 2026-12-19 live Shadow Phase 3 proof on the real Mac panel (commit `8e3593f`, dev bundle
+   sha256 `897caebca28f89488ec82fbd387796f24471604c55d21bd65a3c8c945b3e4efe`, bundle
+   `~/.local/share/stage/evidence/shadow/20261219-170329-glance-shadow-proof/verdict.json`)
+   passed every Shadow runner check: console `clean`, `watcher_violations=0`,
+   `frontmost_hijacked=false`, all four physical panel checks, `machine_state_changes=[]`, and
+   clean hidden-watch stop afterward. The payload exited 75 (inconclusive) with
+   `GATE FAIL count=6`: `profiles/glance/shadow-gate.sh` runs `scripts/gate-settings.sh --hidden`,
+   which injects `libvsession.dylib` into the app. That injection adds ~10 MB of baseline memory
+   overhead and exits 75 inconclusive under load (observed target7 memory open 44.14 MB vs 33 MB
+   ceiling and closed 42.74 MB vs 29.4 MB; target2 preview and target3 dropped frames also
+   failed), so the composite verdict is failed (`shadow rc is 1` in
+   `~/.local/share/stage/evidence/composite-20261219-8e3593f.json`). This confirms Shadow Phase 2
+   needs the native `STAGE_SHADOW=1` hook in Glance without dylib injection for real-panel memory
+   certification.
+
 ## Rules (hard; enforced in code where possible)
 
 - R1 Never act on the console user's account, apps, files, or `/Applications/Glance.app`.
