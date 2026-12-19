@@ -1,0 +1,230 @@
+# Shadow Stage (Phase 1 spec)
+
+Status: Phase 1 (Stage-side spec, policy guard, composite verifier, CLI) implemented. Phase 2
+(Glance app contract + console runner wiring) is deferred and needs GATES/LEAD alignment.
+
+## 1. Twin vs Shadow boundary (R10 / R11)
+
+- **Twin** (`kind: "twin"`) is the existing Stage v0 account stage: a non-admin test account
+  (`glance-stage`) logged in as a hidden background GUI session on a virtual display. It is
+  isolated, can run visible/real-cursor checks, and on a Stage Host does paired A/B regression
+  detection (ADR 0014). It is the default stage and the internal testbed.
+- **Shadow** (`kind: "shadow"`) is the real-panel half, per R10. It runs in the console user's
+  own session on the physical panel (real 120 Hz panel, real notch, real GPU/display memory, real
+  Dock/menu bar visibleFrame); its windows stay below the desktop/wallpaper, never activate and
+  never appear in the Dock or frontmost list. It is **not isolated**; the badge is exactly
+  `hidden, not isolated`. It is off by default and requires per-run consent.
+- **R11 composite certification**: neither half certifies a release alone. A release is
+  `Certified` only when a Twin evidence verdict and a Shadow evidence verdict both pass for the
+  same app commit and binary sha256 inside the age window, with explicit attribution; a missing
+  half is `Incomplete`, never `Certified`. The Stage Host's absolute timing/memory checks do not
+  become certification (ADR 0014); Shadow supplies the physical-panel checks Twin cannot
+  reproduce.
+
+## 2. Configuration and consent
+
+`stage.toml` gains an optional `[shadow]` section (serde default keeps every existing config
+valid):
+
+```toml
+[shadow]
+enabled = false                         # off by default
+protected_apps = ["Discord", "Glance"]  # never touched during a Shadow run
+compose_max_age_hours = 24              # max skew between Twin and Shadow evidence
+heartbeat_timeout_secs = 15             # app heartbeat staleness limit
+```
+
+`enabled = true` is necessary but not sufficient: every Shadow run also requires a **per-run
+consent** string whose trimmed length is at least four Unicode characters. Blank or short
+consent refuses the run. The badge and consent are recorded in evidence and checked by the
+composite verifier.
+
+## 3. App contract (`STAGE_SHADOW=1`)
+
+The runner sets these environment variables for the app under test:
+
+| Variable | Meaning |
+|---|---|
+| `STAGE_SHADOW=1` | Turns on the Shadow contract in the app/harness |
+| `STAGE_SHADOW_RUN_ID` | Unique Shadow run id, recorded in evidence |
+| `STAGE_SHADOW_HEARTBEAT` | Path the app must touch/update periodically while running |
+| `STAGE_SHADOW_BADGE` | `hidden, not isolated` (shown/recorded verbatim) |
+| `STAGE_SHADOW_BAND_TOP` | Optional notch band top in points (when the run needs it) |
+
+Required app behaviour under the contract:
+
+1. Windows use a below-desktop window level (below the wallpaper), never activate the app, never
+   become the frontmost/key app, and do not steal focus.
+2. Use an isolated data directory; never read or write the console user's Glance data.
+3. Touch/update the heartbeat path at least once per `heartbeat_timeout_secs`.
+4. Exit immediately on `SIGTERM` (cleanup windows and temporary files).
+5. Never run `caffeinate -d` (a display assertion is machine-wide and would keep the owner's
+   display awake); `caffeinate -i` is allowed if needed.
+6. Never touch `/Applications/Glance.app` (production/installed app) or Discord (protected app).
+7. Never modify machine-wide or console-user domains, and never escalate privileges.
+
+`stage shadow contract --run-id ID --heartbeat PATH [--band-top N] [--json]` prints this
+environment and the badge. `shadow_contract_env()` in `crates/stage-core/src/shadow.rs` is the
+single source of truth for the variable names/values.
+
+## 4. Stage-side guards
+
+### 4.1 Preflight (`validate_shadow_preflight`)
+
+Every Shadow run must pass all checks before launching:
+
+- `config_enabled` is true (`shadow.enabled = true`).
+- consent trimmed length >= 4 characters.
+- hidden watcher is running and has no violation.
+- console watchdog is alive.
+- no active call/device or call-like activity (`active_call_or_device` false).
+- no other Shadow run is active (`existing_shadow_running` false).
+
+The CLI's `stage shadow check --consent ... [-f FILE | -- SCRIPT]` is an offline check (no Mac
+access): it validates config enablement, consent and the script guard with the live guard fields
+optimistically true, exits 97 on refusal and 0 on pass. The Mac runner fills the real live guard
+fields for an actual run.
+
+### 4.2 Script guard (`check_shadow_script`)
+
+Runs before any Shadow job and refuses (exit 97 in `stage shadow check`):
+
+- `caffeinate -d` (including combined flags such as `-di`; display-sleep assertion is
+  machine-wide);
+- any reference to `/Applications/Glance.app`;
+- any reference to `Discord` (case-insensitive);
+- `sudo`;
+- `osascript` with `administrator` (privilege escalation via AppleScript);
+- name-based `killall`/`pkill`;
+- `defaults write` to `NSGlobalDomain`, `-g`/`-globalDomain`, `com.apple.*`, or the production
+  Glance domain (`com.heyimteee.glance*`).
+
+### 4.3 Runtime guards
+
+- The **hidden watcher** must be stopped before any visible/Shadow stage (it otherwise kills
+  visible test windows) and restored afterwards; its violation count must be zero.
+- The **console watchdog** must be alive; its frame/stall record and `console_verdict` must be
+  `clean`.
+- **Frontmost hijack guard**: a Shadow run must never change the frontmost app; evidence records
+  `frontmost_hijacked`. If it changes, the Shadow verdict fails.
+- **Protected apps**: never touch Discord or `/Applications/Glance.app`; never use machine-wide
+  power/display/audio/network/security tools; kill only checked PIDs.
+- No `caffeinate -d` anywhere; no display-sleep assertion is taken for a Shadow run.
+
+## 5. Shadow evidence verdict schema
+
+`stage_core::shadow::ShadowVerdict` (serde JSON):
+
+```json
+{
+  "kind": "shadow",
+  "run_id": "shadow-…",
+  "app_commit": "<git commit>",
+  "app_binary_sha256": "<sha256 of tested executable>",
+  "consent": "<per-run consent>",
+  "badge": "hidden, not isolated",
+  "rc": 0,
+  "console_verdict": "clean",
+  "watcher_violations": 0,
+  "frontmost_hijacked": false,
+  "physical_panel_checks": [
+    {"name": "notch_geometry", "passed": true, "detail": ""},
+    {"name": "promotion_pacing", "passed": true, "detail": "120 Hz"},
+    {"name": "display_memory", "passed": true, "detail": ""},
+    {"name": "dock_visible_frame", "passed": true, "detail": ""}
+  ],
+  "finished_at_unix_ms": 0,
+  "notes": []
+}
+```
+
+`PanelCheck` is `{name, passed, detail}`. Physical-panel checks cover what Twin cannot prove:
+real notch cutout geometry (oracle notch band, fidelity regions, gear click), ProMotion
+refresh/pacing, real GPU/display pool memory, and real Dock/menu-bar `visibleFrame` occlusion.
+The list must be non-empty and every check `passed: true` for Shadow to be proved.
+
+Twin evidence (`TwinEvidence`) is read from the Stage Host verdict/run bundle fields:
+
+```json
+{
+  "run_id": "…",
+  "app_commit": "…",
+  "app_binary_sha256": "…",
+  "rc": 0,
+  "console_verdict": "clean",
+  "stage_notifications_onscreen": false,
+  "stage_prompts_during": 0,
+  "machine_state_changes": [{"key": "volume", "before": "…", "after": "…", "explained": true}],
+  "finished_at_unix_ms": 0
+}
+```
+
+`machine_state_changes` entries default `explained=false`; any unexplained change fails the
+Twin side.
+
+## 6. Composite certification rules (R8 / R11)
+
+`stage_core::composite::compose(twin, shadow, policy)` returns `CompositeVerdict`:
+
+- `overall`: `certified`, `incomplete`, or `failed`.
+- `app_commit`, `app_binary_sha256`, `twin_run_id`, `shadow_run_id`.
+- `twin_proved`, `shadow_proved`, `not_proved`, `problems` (explicit attribution).
+
+Rules (evaluated in this order):
+
+1. **Missing half → `Incomplete`** (never `Certified`): if either Twin or Shadow evidence is
+   missing, the result is `Incomplete` with the missing side named in `problems` and
+   `not_proved`. Both missing is also `Incomplete`.
+2. **Both present and any failure → `Failed`**:
+   - `app_commit` and `app_binary_sha256` must be non-empty on both halves and equal across Twin
+     and Shadow (commit and binary identity must match).
+   - Age skew: `abs(twin.finished_at_unix_ms - shadow.finished_at_unix_ms)` must not exceed
+     `policy.max_age_secs` (from `compose_max_age_hours`); missing timestamps fail.
+   - Twin: `rc == 0`, `console_verdict == "clean"` (case-insensitive trim),
+     `stage_notifications_onscreen == false`, `stage_prompts_during == 0`, no unexplained
+     `machine_state_changes`.
+   - Shadow: `kind == "shadow"`, `badge == "hidden, not isolated"`, consent length >= 4,
+     `rc == 0`, `console_verdict == "clean"`, `watcher_violations == 0`,
+     `frontmost_hijacked == false`, `physical_panel_checks` non-empty and all passed.
+3. **All clean → `Certified`** with attribution in `twin_proved` and `shadow_proved` and empty
+   `not_proved`/`problems`.
+
+CLI: `stage compose --twin TWIN.json --shadow SHADOW.json [--out OUT.json]
+[--max-age-hours N] [--json]` loads the evidence, applies `shadow.compose_max_age_hours` when
+`--max-age-hours` is omitted, writes `OUT.json` if given, and exits **0 only when `Certified`**,
+otherwise **1**.
+
+## 7. Phase 2 Glance seam notes (for GATES and LEAD alignment)
+
+Phase 1 here is Stage-only; no Glance edits were made. Proposed seam for Phase 2:
+
+- Glance (harness builds only, dev/QA code) reads `STAGE_SHADOW=1` and implements the contract:
+  below-desktop window level, never activate, isolated data root, heartbeat at
+  `STAGE_SHADOW_HEARTBEAT`, immediate `SIGTERM` exit, optional `STAGE_SHADOW_BAND_TOP` band
+  placement, and writes the Shadow evidence JSON with `kind: "shadow"`, badge, commit, binary
+  sha256, `rc`, `console_verdict`, `watcher_violations`, `frontmost_hijacked`,
+  `physical_panel_checks` (notch geometry, ProMotion/pacing, real display memory, Dock/menu-bar
+  visibleFrame), `finished_at_unix_ms`.
+- Same evidence contract already exists in Stage's `ShadowVerdict`; GATES/LEAD should agree on
+  field names and on the physical check names before Glance implements the writer.
+- The runner owns launch/env, stops the hidden watcher around visible/Shadow checks, keeps the
+  console watchdog alive, snapshots/restores console state, and refuses protected-app or
+  machine-wide operations. Production releases run Shadow only at release; daily runs stay on
+  Twin.
+- No production binary may enable Shadow behavior; keep the hook behind the dev/test feature or
+  a harness-only flag (ADR 0009 test-hooks policy). `STAGE_SHADOW` is not read by production
+  Glance builds.
+- After GATES/LEAD align, add a small runner that emits Twin + Shadow JSON and invokes
+  `stage compose --out ...`; until then `stage shadow check` and `stage compose` are testable
+  offline with fixture JSON via unit tests/CLI.
+
+## 8. Phase 1 files
+
+- `crates/stage-core/src/shadow.rs` — constants, preflight, contract env, script guard,
+  `PanelCheck`, `ShadowVerdict`, unit tests.
+- `crates/stage-core/src/composite.rs` — `TwinEvidence`, `ComposePolicy`, `CompositeOverall`,
+  `CompositeVerdict`, `compose`, unit tests.
+- `crates/stage-core/src/config.rs` + `stage.example.toml` — `ShadowConfig`
+  (`enabled`, `protected_apps`, `compose_max_age_hours`, `heartbeat_timeout_secs`), defaults and
+  old-config compatibility tests.
+- `crates/stage/src/main.rs` — `stage shadow contract`, `stage shadow check`, `stage compose`.

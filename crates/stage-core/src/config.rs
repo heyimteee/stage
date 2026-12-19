@@ -7,6 +7,45 @@ use crate::{Error, Result};
 pub struct Config {
     pub mac: Mac,
     pub stage: Stage,
+    /// Shadow stage policy (off by default). Older stage.toml files without a `[shadow]`
+    /// section still load through serde's default.
+    #[serde(default)]
+    pub shadow: ShadowConfig,
+}
+
+/// Shadow stage policy. Shadow is off until both `enabled = true` and a per-run consent of at
+/// least four non-whitespace characters are supplied. Defaults keep existing configs working.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct ShadowConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_shadow_protected_apps")]
+    pub protected_apps: Vec<String>,
+    #[serde(default = "default_compose_max_age_hours")]
+    pub compose_max_age_hours: u64,
+    #[serde(default = "default_heartbeat_timeout_secs")]
+    pub heartbeat_timeout_secs: u64,
+}
+
+impl Default for ShadowConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            protected_apps: default_shadow_protected_apps(),
+            compose_max_age_hours: default_compose_max_age_hours(),
+            heartbeat_timeout_secs: default_heartbeat_timeout_secs(),
+        }
+    }
+}
+
+fn default_shadow_protected_apps() -> Vec<String> {
+    vec![String::from("Discord"), String::from("Glance")]
+}
+fn default_compose_max_age_hours() -> u64 {
+    24
+}
+fn default_heartbeat_timeout_secs() -> u64 {
+    15
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -112,5 +151,46 @@ impl Config {
             .map(PathBuf::from)
             .unwrap_or_else(std::env::temp_dir);
         base.join("stage").join(format!("{}.sock", self.stage.name))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const OLD: &str = r#"
+[mac]
+ssh_host = "macbook"
+vnc_host = "192.0.2.10"
+console_user = "consoleuser"
+[stage]
+name = "glance"
+account = "glance-stage"
+uid = 502
+secret_file = "~/.secret"
+shared = "/Users/Shared/glance-lab"
+evidence = "~/.stage/evidence"
+"#;
+
+    #[test]
+    fn existing_config_without_shadow_defaults_off_and_preserves_everything() {
+        let cfg: Config = toml::from_str(OLD).expect("old config");
+        assert_eq!(cfg.shadow, ShadowConfig::default());
+        assert!(!cfg.shadow.enabled);
+        assert_eq!(cfg.shadow.protected_apps, vec!["Discord", "Glance"]);
+        assert_eq!(cfg.shadow.compose_max_age_hours, 24);
+        assert_eq!(cfg.shadow.heartbeat_timeout_secs, 15);
+    }
+
+    #[test]
+    fn shadow_section_is_read() {
+        let text = format!(
+            "{OLD}\n[shadow]\nenabled = true\nprotected_apps = [\"Discord\"]\ncompose_max_age_hours = 6\nheartbeat_timeout_secs = 5\n"
+        );
+        let cfg: Config = toml::from_str(&text).expect("shadow config");
+        assert!(cfg.shadow.enabled);
+        assert_eq!(cfg.shadow.protected_apps, vec!["Discord"]);
+        assert_eq!(cfg.shadow.compose_max_age_hours, 6);
+        assert_eq!(cfg.shadow.heartbeat_timeout_secs, 5);
     }
 }

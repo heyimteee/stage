@@ -9,7 +9,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use stage_core::composite::{compose, ComposePolicy, CompositeOverall, TwinEvidence};
 use stage_core::guard::Mode;
+use stage_core::shadow::{
+    check_shadow_script, shadow_contract_env, valid_consent, validate_shadow_preflight,
+    ShadowPreflightInput, ShadowVerdict, SHADOW_BADGE, SHADOW_KIND,
+};
 use stage_core::{evidence::Bundle, job, mac, Config};
 
 mod daemon;
@@ -155,8 +160,50 @@ enum Cmd {
         #[arg(long, default_value = "mac")]
         mac_dir: PathBuf,
     },
+    /// Shadow stage commands (Phase 1; contract and offline checks, no Mac access)
+    Shadow {
+        #[command(subcommand)]
+        action: ShadowCmd,
+    },
+    /// Compose Twin + Shadow evidence JSON into a certification verdict
+    Compose {
+        /// Twin (Stage Host) evidence JSON
+        #[arg(long)]
+        twin: Option<PathBuf>,
+        /// Shadow (real-panel) evidence JSON
+        #[arg(long)]
+        shadow: Option<PathBuf>,
+        /// Write the composite verdict JSON here
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Maximum age skew between Twin and Shadow evidence, in hours
+        #[arg(long)]
+        max_age_hours: Option<u64>,
+    },
     /// Run the viewer daemon in the foreground
     Daemon,
+}
+
+#[derive(Subcommand)]
+enum ShadowCmd {
+    /// Print the STAGE_SHADOW app contract environment and badge
+    Contract {
+        #[arg(long)]
+        run_id: String,
+        #[arg(long)]
+        heartbeat: String,
+        #[arg(long)]
+        band_top: Option<f64>,
+    },
+    /// Check shadow.enabled, per-run consent and the script guard without touching the Mac
+    Check {
+        #[arg(long)]
+        consent: String,
+        #[arg(short = 'f', long)]
+        file: Option<PathBuf>,
+        #[arg(last = true)]
+        script: Vec<String>,
+    },
 }
 
 fn now() -> i64 {
@@ -193,6 +240,10 @@ pub fn request(cfg: &Config, req: &Value, timeout: Duration) -> Result<Value> {
     Ok(v)
 }
 
+fn shell_single_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
 fn script_from(file: &Option<PathBuf>, script: &[String]) -> Result<String> {
     if let Some(f) = file {
         return expand_includes(f, 0);
@@ -226,26 +277,6 @@ fn expand_includes(f: &std::path::Path, depth: u32) -> Result<String> {
         }
     }
     Ok(out)
-}
-
-#[cfg(test)]
-mod include_tests {
-    #[test]
-    fn includes_expand_next_to_the_file_and_refuse_paths() {
-        let d = std::env::temp_dir().join(format!("stage-inc-{}", std::process::id()));
-        std::fs::create_dir_all(&d).unwrap();
-        std::fs::write(d.join("env.sh"), "export A=1\n").unwrap();
-        std::fs::write(
-            d.join("job.sh"),
-            "set -u\n# stage-include: env.sh\necho $A\n",
-        )
-        .unwrap();
-        let s = super::expand_includes(&d.join("job.sh"), 0).unwrap();
-        assert!(s.contains("export A=1") && s.contains("echo $A"));
-        std::fs::write(d.join("bad.sh"), "# stage-include: ../x\n").unwrap();
-        assert!(super::expand_includes(&d.join("bad.sh"), 0).is_err());
-        let _ = std::fs::remove_dir_all(&d);
-    }
 }
 
 fn wait_runner(cfg: &Config, secs: u64) -> Result<()> {
@@ -724,6 +755,144 @@ fn main() {
 fn real_main(cli: &Cli) -> Result<i32> {
     let cfg = Config::load(cli.config.as_deref())?;
     match &cli.cmd {
+        Cmd::Shadow { action } => match action {
+            ShadowCmd::Contract {
+                run_id,
+                heartbeat,
+                band_top,
+            } => {
+                let env = shadow_contract_env(run_id, heartbeat, *band_top);
+                let mut object = serde_json::Map::new();
+                for (key, value) in &env {
+                    object.insert((*key).to_owned(), Value::String(value.clone()));
+                }
+                let v = json!({
+                    "kind": SHADOW_KIND,
+                    "badge": SHADOW_BADGE,
+                    "env": Value::Object(object),
+                });
+                out(cli, &v, || {
+                    let mut lines: Vec<String> = env
+                        .iter()
+                        .map(|(key, value)| format!("export {key}={}", shell_single_quote(value)))
+                        .collect();
+                    lines.push(format!("# badge: {SHADOW_BADGE}"));
+                    lines.join("\n")
+                });
+                Ok(0)
+            }
+            ShadowCmd::Check {
+                consent,
+                file,
+                script,
+            } => {
+                let script_text = script_from(file, script)?;
+                // Offline check only: live watcher/watchdog/call/device/existing-run guards are
+                // probed on the Mac at run time; the local check assumes those pass and still
+                // enforces config, consent and the static script guard.
+                let input = ShadowPreflightInput {
+                    config_enabled: cfg.shadow.enabled,
+                    consent: consent.clone(),
+                    watcher_running: true,
+                    watcher_violation: false,
+                    console_watchdog_alive: true,
+                    active_call_or_device: false,
+                    existing_shadow_running: false,
+                };
+                let mut problems = validate_shadow_preflight(&input).err().unwrap_or_default();
+                if let Err(guard) = check_shadow_script(&script_text) {
+                    problems.extend(guard);
+                }
+                let refused = !problems.is_empty();
+                let v = json!({
+                    "ok": !refused,
+                    "refused": refused,
+                    "shadow_enabled": cfg.shadow.enabled,
+                    "consent_valid": valid_consent(consent),
+                    "badge": SHADOW_BADGE,
+                    "script_chars": script_text.chars().count(),
+                    "problems": problems,
+                    "note": "offline check: live watcher, watchdog, call/device and existing-run guards are evaluated on the Mac",
+                });
+                out(cli, &v, || {
+                    if refused {
+                        format!("shadow check: REFUSED\n  {}", problems.join("\n  "))
+                    } else {
+                        format!(
+                            "shadow check: ok (offline checks; live guards evaluated on the Mac) [{SHADOW_BADGE}]"
+                        )
+                    }
+                });
+                Ok(if refused { 97 } else { 0 })
+            }
+        },
+        Cmd::Compose {
+            twin,
+            shadow,
+            out: out_path,
+            max_age_hours,
+        } => {
+            let twin_ev: Option<TwinEvidence> = match twin {
+                Some(path) => {
+                    let text = std::fs::read_to_string(path)
+                        .with_context(|| format!("read twin evidence {}", path.display()))?;
+                    Some(
+                        serde_json::from_str(&text)
+                            .with_context(|| format!("parse twin evidence {}", path.display()))?,
+                    )
+                }
+                None => None,
+            };
+            let shadow_ev: Option<ShadowVerdict> = match shadow {
+                Some(path) => {
+                    let text = std::fs::read_to_string(path)
+                        .with_context(|| format!("read shadow evidence {}", path.display()))?;
+                    Some(
+                        serde_json::from_str(&text)
+                            .with_context(|| format!("parse shadow evidence {}", path.display()))?,
+                    )
+                }
+                None => None,
+            };
+            let hours = max_age_hours.unwrap_or(cfg.shadow.compose_max_age_hours);
+            let policy = ComposePolicy {
+                max_age_secs: hours.saturating_mul(3600),
+            };
+            let verdict = compose(twin_ev.as_ref(), shadow_ev.as_ref(), &policy);
+            if let Some(path) = out_path {
+                if let Some(parent) = path.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                }
+                std::fs::write(path, serde_json::to_string_pretty(&verdict)?)
+                    .with_context(|| format!("write {}", path.display()))?;
+            }
+            let v = serde_json::to_value(&verdict)?;
+            out(cli, &v, || {
+                let overall = match verdict.overall {
+                    CompositeOverall::Certified => "certified",
+                    CompositeOverall::Incomplete => "incomplete",
+                    CompositeOverall::Failed => "failed",
+                };
+                format!(
+                    "overall: {overall}\napp_commit: {}\napp_binary_sha256: {}\ntwin_run_id: {}\nshadow_run_id: {}\ntwin_proved: {}\nshadow_proved: {}\nnot_proved: {}\nproblems: {}",
+                    verdict.app_commit,
+                    verdict.app_binary_sha256,
+                    verdict.twin_run_id,
+                    verdict.shadow_run_id,
+                    verdict.twin_proved.join("; "),
+                    verdict.shadow_proved.join("; "),
+                    verdict.not_proved.join("; "),
+                    verdict.problems.join("; "),
+                )
+            });
+            Ok(if verdict.overall == CompositeOverall::Certified {
+                0
+            } else {
+                1
+            })
+        }
         Cmd::Daemon => {
             daemon::run(cfg)?;
             Ok(0)
@@ -1191,4 +1360,24 @@ pub fn set_state(sh: &Shared, k: &str, v: Value) {
 
 pub fn ordering() -> Ordering {
     Ordering::SeqCst
+}
+
+#[cfg(test)]
+mod include_tests {
+    #[test]
+    fn includes_expand_next_to_the_file_and_refuse_paths() {
+        let d = std::env::temp_dir().join(format!("stage-inc-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("env.sh"), "export A=1\n").unwrap();
+        std::fs::write(
+            d.join("job.sh"),
+            "set -u\n# stage-include: env.sh\necho $A\n",
+        )
+        .unwrap();
+        let s = super::expand_includes(&d.join("job.sh"), 0).unwrap();
+        assert!(s.contains("export A=1") && s.contains("echo $A"));
+        std::fs::write(d.join("bad.sh"), "# stage-include: ../x\n").unwrap();
+        assert!(super::expand_includes(&d.join("bad.sh"), 0).is_err());
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }

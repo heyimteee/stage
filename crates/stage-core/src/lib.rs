@@ -3,11 +3,13 @@
 //! stage account only through the shared jobs folder and the in-stage runner.
 #![forbid(unsafe_code)]
 
+pub mod composite;
 pub mod config;
 pub mod evidence;
 pub mod guard;
 pub mod job;
 pub mod mac;
+pub mod shadow;
 
 pub use config::Config;
 

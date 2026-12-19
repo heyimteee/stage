@@ -12,3 +12,11 @@ uid = 502
 secret_file = "~/.local/share/glance-lab/stage-account.secret"
 shared = "/Users/Shared/glance-lab"
 evidence = "~/.local/share/stage/evidence"
+
+# Shadow stage (Phase 1 spec in docs/SHADOW-SPEC.md). Off by default; a per-run consent of at
+# least four non-whitespace characters is required on top of enabled = true.
+# [shadow]
+# enabled = false
+# protected_apps = ["Discord", "Glance"]
+# compose_max_age_hours = 24
+# heartbeat_timeout_secs = 15
