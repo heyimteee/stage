@@ -293,13 +293,16 @@ Phase 1 here is Stage-only; no Glance edits were made. Proposed seam for Phase 2
   `stage_prompts_during` and `machine_state_changes` (explained defaults false).
 - **Glance Shadow payload**: `profiles/glance/shadow-gate.sh` (executable, passes
   `check_shadow_script`) is the Phase 2 payload for the console real panel. It requires
-  `STAGE_SHADOW=1` and `STAGE_SHADOW_HEARTBEAT`; refuses `GLANCE_STAGE=1` or a simulated notch
-  (must be the physical panel); runs a 2-second background heartbeat writing the epoch to
-  `STAGE_SHADOW_HEARTBEAT` (killed on EXIT by its recorded PID); verifies `CFBundleIdentifier ==
-  com.heyimteee.glance.dev` on `SHADOW_GLANCE_APP` (default `$SHADOW_GLANCE_ROOT/dist/Glance.app`);
-  and runs `$SHADOW_GLANCE_ROOT/scripts/gate-settings.sh --hidden` into a temporary log, printing
-  the `GATE` summary lines and propagating its exit code. It avoids display assertions, name-based
-  kills, privilege escalations, protected-app paths and protected preferences.
+  `STAGE_SHADOW=1` and `STAGE_SHADOW_HEARTBEAT`; refuses `GLANCE_STAGE=1`,
+  `GLANCE_SIMULATED_NOTCH`, `DYLD_INSERT_LIBRARIES`, `VSESSION_INJECT`, `GLANCE_HIDDEN_APP` and
+  `GLANCE_VINJECT` with exit 64; defaults `STAGE_SHADOW_BAND_TOP` to `-2147483628`; verifies
+  `CFBundleIdentifier == com.heyimteee.glance.dev` (refusing `com.heyimteee.glance` and
+  `/Applications/*`) on `SHADOW_GLANCE_APP` (default `$SHADOW_GLANCE_ROOT/dist/Glance Dev.app`);
+  creates the heartbeat parent directory for the harness-written heartbeat; and invokes native
+  `glance-gate run --mode shadow --root ... --app ... --out ...` (`SHADOW_GLANCE_GATE_BIN`, then
+  release/debug build, then `cargo run`), printing its `GATE` lines and `shadow-verdict.json`
+  summary and propagating its exit code. It avoids display assertions, name-based kills,
+  privilege escalations, protected-app paths and protected preferences.
 
 ## 10. Live Phase 3 proof (2026-12-19) and Fact 29
 
