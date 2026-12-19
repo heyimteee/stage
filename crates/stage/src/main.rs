@@ -12,16 +12,23 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use stage_core::composite::{
     compose, load_twin_evidence, ComposePolicy, CompositeOverall, TwinEvidence,
 };
+use stage_core::evidence::{
+    list_evidence, read_evidence_verdict, Bundle, EvidenceKind, EvidenceSummary,
+};
 use stage_core::guard::Mode;
 use stage_core::lease::{
     acquire as lease_acquire, lease_path, release as lease_release, status as lease_status,
+};
+use stage_core::profile::{
+    builtin_catalog, diff_profiles, load_profile, preset_profile, save_profile, validate_profile,
+    Preset, StageKind,
 };
 use stage_core::shadow::{
     check_shadow_script, evaluate_panel_geometry, is_shadow_frontmost_hijack, shadow_contract_env,
     valid_consent, validate_shadow_preflight, PanelCheck, PanelGeometry, ShadowPreflightInput,
     ShadowVerdict, SHADOW_BADGE, SHADOW_KIND,
 };
-use stage_core::{evidence::Bundle, job, mac, Config};
+use stage_core::{job, mac, Config};
 
 mod daemon;
 
@@ -197,8 +204,59 @@ enum Cmd {
         #[command(subcommand)]
         action: LeaseCmd,
     },
+    /// Standalone Stage profile catalog, presets, validation and diffs
+    Profile {
+        #[command(subcommand)]
+        action: ProfileCmd,
+    },
+    /// Evidence list, show and prune across Twin, Shadow and composite verdicts
+    Evidence {
+        #[command(subcommand)]
+        action: EvidenceCmd,
+    },
     /// Run the viewer daemon in the foreground
     Daemon,
+}
+
+#[derive(Subcommand)]
+enum ProfileCmd {
+    /// Print the built-in toggle catalog
+    Catalog,
+    /// Write a preset profile (lean, realistic, custom) as TOML or JSON
+    Preset {
+        #[arg(value_parser = ["lean", "realistic", "custom"])]
+        preset: String,
+        #[arg(long)]
+        name: String,
+        #[arg(long, value_parser = ["twin", "shadow"])]
+        kind: String,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Validate a profile file (TOML or JSON); invalid profiles exit 97
+    Validate { file: PathBuf },
+    /// Diff two profile files
+    Diff { file_a: PathBuf, file_b: PathBuf },
+}
+
+#[derive(Subcommand)]
+enum EvidenceCmd {
+    /// List evidence verdicts newest-first
+    List {
+        #[arg(long, value_parser = ["all", "twin", "shadow", "composite"], default_value = "all")]
+        kind: String,
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// Show one verdict JSON by path, bundle directory, or listed id
+    Show { id_or_path: String },
+    /// Prune one evidence kind to the newest N entries
+    Prune {
+        #[arg(long, value_parser = ["twin", "shadow", "composite"])]
+        kind: String,
+        #[arg(long)]
+        keep: usize,
+    },
 }
 
 #[derive(Subcommand)]
@@ -544,6 +602,126 @@ fn cmd_shadow_run(
         )
     });
     Ok(if clean { 0 } else { 1 })
+}
+
+fn cmd_profile(cli: &Cli, action: &ProfileCmd) -> Result<i32> {
+    match action {
+        ProfileCmd::Catalog => {
+            let catalog = builtin_catalog();
+            let v = serde_json::to_value(&catalog)?;
+            out(cli, &v, || {
+                catalog
+                    .iter()
+                    .map(|entry| {
+                        format!(
+                            "{:<24} {:>5} MB  {:<20} {:<12} {:<14} deps={} build={} enabled={} {}",
+                            entry.id,
+                            entry.estimated_rss_mb,
+                            entry.scope,
+                            entry.mechanism,
+                            entry.effect,
+                            if entry.dependencies.is_empty() {
+                                "-".to_owned()
+                            } else {
+                                entry.dependencies.join(",")
+                            },
+                            entry.verified_macos_build,
+                            entry.default_enabled,
+                            entry.description
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            });
+            Ok(0)
+        }
+        ProfileCmd::Preset {
+            preset,
+            name,
+            kind,
+            out: out_path,
+        } => {
+            let preset = preset.parse::<Preset>().map_err(|error| anyhow!(error))?;
+            let kind = kind.parse::<StageKind>().map_err(|error| anyhow!(error))?;
+            let profile = preset_profile(name, kind, preset);
+            let validation = validate_profile(&profile);
+            save_profile(out_path, &profile).map_err(|error| anyhow!(error))?;
+            let v = json!({
+                "profile": profile,
+                "validation": validation,
+                "path": out_path,
+            });
+            out(cli, &v, || {
+                format!(
+                    "wrote {} [{}, preset={}]\nvalidation: ok={} estimated_rss_mb={} hash={}\nbadges: {}\nwarnings: {}\nerrors: {}",
+                    out_path.display(),
+                    profile.kind,
+                    profile.preset,
+                    validation.ok,
+                    validation.estimated_rss_mb,
+                    validation.profile_hash,
+                    validation.badges.join("; "),
+                    validation.warnings.join("; "),
+                    validation.errors.join("; "),
+                )
+            });
+            Ok(0)
+        }
+        ProfileCmd::Validate { file } => {
+            let profile = load_profile(file).map_err(|error| anyhow!(error))?;
+            let validation = validate_profile(&profile);
+            if !validation.ok {
+                return Err(stage_core::Error::Refused(validation.errors.clone()).into());
+            }
+            let v = serde_json::to_value(&validation)?;
+            out(cli, &v, || {
+                format!(
+                    "profile ok: {}\nbadges: {}\nwarnings: {}\nerrors: {}\nestimated_rss_mb: {}\nprofile_hash: {}",
+                    validation.ok,
+                    validation.badges.join("; "),
+                    validation.warnings.join("; "),
+                    validation.errors.join("; "),
+                    validation.estimated_rss_mb,
+                    validation.profile_hash,
+                )
+            });
+            Ok(0)
+        }
+        ProfileCmd::Diff { file_a, file_b } => {
+            let a = load_profile(file_a).map_err(|error| anyhow!(error))?;
+            let b = load_profile(file_b).map_err(|error| anyhow!(error))?;
+            let diff = diff_profiles(&a, &b);
+            let v = serde_json::to_value(&diff)?;
+            out(cli, &v, || {
+                format!(
+                    "hash_a: {}\nhash_b: {}\nchanged_fields: {}\ntoggles_added: {}\ntoggles_removed: {}\nrss_delta_mb: {}",
+                    diff.hash_a,
+                    diff.hash_b,
+                    diff.changed_fields.join("; "),
+                    diff.toggles_added.join("; "),
+                    diff.toggles_removed.join("; "),
+                    diff.rss_delta_mb,
+                )
+            });
+            Ok(0)
+        }
+    }
+}
+
+fn format_evidence_line(summary: &EvidenceSummary) -> String {
+    format!(
+        "{:<9} {:<44} stamp={} rc={} console={} overall={} {}",
+        summary.kind,
+        summary.id,
+        summary.stamp,
+        summary
+            .rc
+            .map(|value| value.to_string())
+            .unwrap_or_else(|| String::from("-")),
+        summary.console_verdict.as_deref().unwrap_or("-"),
+        summary.overall.as_deref().unwrap_or("-"),
+        summary.path.display(),
+    )
 }
 
 fn now() -> i64 {
@@ -1093,8 +1271,60 @@ fn main() {
 }
 
 fn real_main(cli: &Cli) -> Result<i32> {
+    // Profile commands are pure/offline and work without a stage.toml config.
+    if let Cmd::Profile { action } = &cli.cmd {
+        return cmd_profile(cli, action);
+    }
     let cfg = Config::load(cli.config.as_deref())?;
     match &cli.cmd {
+        Cmd::Profile { .. } => bail!("profile command must be handled before loading config"),
+        Cmd::Evidence { action } => match action {
+            EvidenceCmd::List { kind, limit } => {
+                let filter = match kind.as_str() {
+                    "all" => None,
+                    "twin" => Some(EvidenceKind::Twin),
+                    "shadow" => Some(EvidenceKind::Shadow),
+                    "composite" => Some(EvidenceKind::Composite),
+                    other => bail!("unknown evidence kind: {other}"),
+                };
+                let summaries = list_evidence(&cfg, filter, Some(*limit))?;
+                let v = serde_json::to_value(&summaries)?;
+                out(cli, &v, || {
+                    summaries
+                        .iter()
+                        .map(format_evidence_line)
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                });
+                Ok(0)
+            }
+            EvidenceCmd::Show { id_or_path } => {
+                let value = read_evidence_verdict(&cfg, id_or_path).map_err(|e| anyhow!(e))?;
+                out(cli, &value, || {
+                    serde_json::to_string_pretty(&value).unwrap_or_default()
+                });
+                Ok(0)
+            }
+            EvidenceCmd::Prune { kind, keep } => {
+                let evidence_kind = match kind.as_str() {
+                    "twin" => EvidenceKind::Twin,
+                    "shadow" => EvidenceKind::Shadow,
+                    "composite" => EvidenceKind::Composite,
+                    other => bail!("unknown evidence kind: {other}"),
+                };
+                let pruned = Bundle::prune_kind(&cfg, evidence_kind, *keep)?;
+                let v = json!({
+                    "ok": true,
+                    "kind": evidence_kind,
+                    "keep": keep,
+                    "pruned": pruned,
+                });
+                out(cli, &v, || {
+                    format!("pruned {pruned} {evidence_kind} evidence entries (kept newest {keep})")
+                });
+                Ok(0)
+            }
+        },
         Cmd::Lease { action } => {
             let path = lease_path(&cfg);
             let now_unix = now().max(0) as u64;

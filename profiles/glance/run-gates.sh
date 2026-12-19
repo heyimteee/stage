@@ -12,8 +12,13 @@
 #     repeat     one away stage N times (REPEAT_STAGE, REPEAT_N, REPEAT_PRE/REPEAT_POST hooks)
 # Settings passed into the job when set: GATE_ARGS, GLANCE_GATE_AB_BASE_REF, GLANCE_GATE_AB_PAIRS,
 #   GLANCE_GATE_AB_MAX_PAIRS, AB_PAIRS, REPEAT_STAGE, REPEAT_N.
-# Environment: STAGE_CHECKOUT (stage-side checkout name, default stage-int), GATE_ARGS.
-# Exit code: 0 when the gates pass, non-zero otherwise (70: passed but `stage down` failed). `stage down` refuses while any other stage job still runs, so two
+# Environment: STAGE_CHECKOUT (stage-side checkout name, default stage-int), GATE_ARGS,
+#   STAGE_LEASE_OWNER (R18 lease owner, default stage-gates),
+#   STAGE_LEASE_TTL_MINS (R18 lease TTL in minutes, default 120),
+#   STAGE_SKIP_LEASE=1 (do not acquire/release an R18 lease; default acquires before stage up).
+# Exit code: 0 when the gates pass, non-zero otherwise (70: passed but `stage down` failed; a
+# lease acquire conflict fails fast with the lease command's exact exit code, e.g. 97, before any
+# stage up/down). `stage down` refuses while any other stage job still runs, so two
 # overlapping flows cannot pull the session from under each other (the later down then succeeds).
 set -u
 MODE=${1:-away}
@@ -23,6 +28,10 @@ CHECKOUT=${STAGE_CHECKOUT:-stage-int}
 case "$MODE" in hidden|away|all|away-diag|repeat|ab-proof) ;; *) echo "usage: $0 [hidden|away|all|away-diag|repeat|ab-proof] [checkout]" >&2; exit 64 ;; esac
 [ -d "$SRC" ] || { echo "no checkout at $SRC" >&2; exit 64; }
 
+LEASE_OWNER=${STAGE_LEASE_OWNER:-stage-gates}
+LEASE_TTL=${STAGE_LEASE_TTL_MINS:-120}
+LEASE_ACQUIRED=0
+
 down() {
     rc=$?
     trap - EXIT INT TERM HUP
@@ -31,10 +40,27 @@ down() {
         echo "stage down did not complete (see above); the stage stays up" >&2
         [ "$rc" -eq 0 ] && rc=70
     fi
+    if [ "$LEASE_ACQUIRED" = "1" ]; then
+        if ! stage lease release --owner "$LEASE_OWNER"; then
+            echo "warning: failed to release Mac lease owned by $LEASE_OWNER" >&2
+        fi
+    fi
     exit "$rc"
 }
 
-# Traps first: a half-finished `stage up` is also taken down.
+if [ "${STAGE_SKIP_LEASE:-0}" != "1" ]; then
+    lease_out=$(stage lease acquire --owner "$LEASE_OWNER" --reason "run-gates.sh $MODE" --ttl-mins "$LEASE_TTL" 2>&1)
+    lrc=$?
+    if [ "$lrc" -ne 0 ]; then
+        printf '%s\n' "$lease_out" >&2
+        exit "$lrc"
+    fi
+    [ -n "$lease_out" ] && printf '%s\n' "$lease_out"
+    LEASE_ACQUIRED=1
+fi
+
+# Traps after the lease: a half-finished `stage up` is also taken down, and a lease refusal never
+# reaches stage up/down or releases another owner's lease.
 trap down EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM

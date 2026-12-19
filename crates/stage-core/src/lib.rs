@@ -10,6 +10,7 @@ pub mod guard;
 pub mod job;
 pub mod lease;
 pub mod mac;
+pub mod profile;
 pub mod shadow;
 
 pub use config::Config;

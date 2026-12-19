@@ -246,6 +246,13 @@ All commands accept `--json` (machine output) and exit non-zero on failure. Exit
 | `stage shadow contract`, `stage shadow check --consent TEXT [-f FILE \| -- SCRIPT]`, `stage shadow run NAME --consent TEXT --app-commit SHA --app-sha256 SHA [--timeout S] [--band-top Y] [-f FILE \| -- SCRIPT]` | Shadow policy/contract; offline consent + script guard check; live console real-panel run (`hidden, not isolated`) writing a Shadow bundle and verdict (off by default, local-first refusal exit 97) |
 | `stage compose --twin TWIN --shadow SHADOW [--out OUT] [--max-age-hours N] [--app-commit SHA --app-sha256 SHA]` | compose Twin + Shadow evidence into a certification verdict (accepts direct JSON, bundle dir, or real Stage `verdict.json`; exit 0 only when certified) |
 | `stage lease status`, `stage lease acquire --owner NAME --reason TEXT [--ttl-mins N] [--force]`, `stage lease release --owner NAME [--force]` | R18 generalized Mac lease under the evidence root: atomic acquire/renew, conflict or wrong owner refuses with exit 97 |
+| `stage profile catalog` | print the built-in toggle catalog (measured RSS, scope, mechanism, effect, dependencies, verified macOS build) |
+| `stage profile preset <lean\|realistic\|custom> --name NAME --kind <twin\|shadow> --out FILE` | write a preset Stage profile as TOML or JSON |
+| `stage profile validate FILE` | validate a profile: badges, warnings, errors, estimated RSS, deterministic profile hash; invalid profiles exit 97 via guard refusal |
+| `stage profile diff FILE_A FILE_B` | compare profile hashes, changed fields, toggle additions/removals and RSS delta |
+| `stage evidence list --kind <all\|twin\|shadow\|composite> --limit N` | list Twin `runs/*/verdict.json`, Shadow `shadow/*/verdict.json` and `composite-*.json` newest-first |
+| `stage evidence show ID_OR_PATH` | print one verdict JSON by file path, bundle directory or listed evidence id |
+| `stage evidence prune --kind <twin\|shadow\|composite> --keep N` | prune the oldest entries of one evidence kind to the newest N (missing directories are a no-op) |
 | `stage daemon` | run the viewer daemon (foreground; systemd user unit provided) |
 
 ## Daemon socket API
