@@ -19,6 +19,103 @@ cargo run -q -p glance-gate -- prepare --for away ${GATE_ARGS:-} > "target/glanc
 prc=$?
 tail -25 "target/glance-gate/stage-prepare-$stamp.log"
 echo "PREPARE_EXIT=$prc"
+if [ "$prc" -ne 0 ]; then
+    echo "--- prepare soak diagnostics"
+    ev_root=$(python3 scripts/evidence_archive.py root 2>/dev/null || true)
+    soak_dir=""
+    if [ -n "$ev_root" ]; then
+        soak_dir=$(find "$ev_root/runs/hidden" "$ev_root/hidden" -mindepth 1 -maxdepth 1 -type d -iname '*soak*' -exec ls -dt {} + 2>/dev/null | head -n 1 || true)
+    fi
+    if [ -n "$soak_dir" ] && [ -d "$soak_dir" ]; then
+        echo "soak_dir=$soak_dir"
+        if [ -f "$soak_dir/progress.log" ]; then
+            echo "--- soak progress.log (tail -n 40)"
+            tail -n 40 "$soak_dir/progress.log" 2>/dev/null || true
+        else
+            echo "progress.log missing in $soak_dir"
+        fi
+        python3 - "$soak_dir" <<'PY' || true
+import json
+import sys
+from pathlib import Path
+
+soak = Path(sys.argv[1])
+files = sorted(set(list(soak.glob("*-chain.txt")) + list(soak.glob("*-fresh*.txt"))))
+
+
+def payload(text):
+    decoder = json.JSONDecoder()
+    for marker in ("\n{\n", "{\n"):
+        start = text.find(marker)
+        while start >= 0:
+            at = start + (1 if marker.startswith("\n") else 0)
+            try:
+                value, _ = decoder.raw_decode(text[at:])
+                if isinstance(value, dict):
+                    return value
+            except ValueError:
+                pass
+            start = text.find(marker, start + 1)
+    return None
+
+
+if not files:
+    print("no *-chain.txt or *-fresh*.txt files in soak dir")
+failed = 0
+for path in files:
+    text = path.read_text(errors="replace")
+    data = payload(text)
+    if data is None:
+        print("--- %s non-JSON output (last 10 lines)" % path.name)
+        for line in text.splitlines()[-10:]:
+            print("  %s" % line)
+        failed += 1
+        continue
+    scenarios = data.get("scenarios")
+    if not isinstance(scenarios, list):
+        scenarios = [data]
+    shown = False
+    for scenario in scenarios:
+        if not isinstance(scenario, dict):
+            continue
+        checks = scenario.get("checks")
+        if not isinstance(checks, list):
+            checks = []
+        bad = [check for check in checks if isinstance(check, dict) and not check.get("ok")]
+        reported = scenario.get("fail", 0)
+        reported = reported if isinstance(reported, int) else 0
+        if not bad and reported <= 0:
+            continue
+        shown = True
+        failed += 1
+        print(
+            "--- %s scenario=%s fail=%s pass=%s"
+            % (
+                path.name,
+                scenario.get("scenario", data.get("scenario", "?")),
+                reported,
+                scenario.get("pass", "?"),
+            )
+        )
+        for check in bad:
+            print(
+                "  check_id=%s detail=%s"
+                % (
+                    check.get("id", "?"),
+                    json.dumps(check.get("detail"), sort_keys=True, separators=(",", ":")),
+                )
+            )
+        if not bad:
+            print("  no failed checks named; reported fail=%s" % reported)
+    if data.get("ok") is False and not shown:
+        print("--- %s ok=false (no failed scenario detail)" % path.name)
+        failed += 1
+print("failing entries=%s" % failed)
+PY
+    else
+        echo "no soak directory under ${ev_root:-<missing evidence root>}/runs/hidden or ${ev_root:-<missing evidence root>}/hidden"
+    fi
+fi
 [ "$prc" -eq 0 ] || exit "$prc"
 echo "run --mode away..."
 cargo run -q -p glance-gate -- run --mode away ${GATE_ARGS:-} \
