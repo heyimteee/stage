@@ -263,12 +263,31 @@ All commands accept `--json` (machine output) and exit non-zero on failure. Exit
 | `stage stages clone SRC --name NEW --account ACCT --uid UID` | clone from a live source's validated profile and golden-home tag into a new stage record |
 | `stage stages transition NAME --to <running\|stopped\|resetting\|tainted\|destroyed> --reason R` | enforce the lifecycle state machine; invalid transitions and any transition from `destroyed` refuse with exit 97 |
 | `stage stages budget --host-ram-gb N` | sum running-stage RSS against 50% of host RAM and report warnings/errors |
+| `stage events [--since SEQ] [--category <lease\|stage\|approval\|shadow\|evidence\|helper>] [--stage S] [--limit N]` | replay the durable append-only JSONL event stream (`<evidence_root>/events.jsonl`) in chronological `seq` order after an optional cursor; lease, approval and stage CLI actions append best-effort events |
 | `stage daemon` | run the viewer daemon (foreground; systemd user unit provided) |
 
 ## Daemon socket API
 
 Unix socket `$XDG_RUNTIME_DIR/stage/<name>.sock`, one JSON object per line each way.
-Requests: `{"op":"status"}`, `{"op":"shot","scale":4}` → `{"ok":true,"png_path":...}`,
-`{"op":"click","x":..,"y":..}`, `{"op":"move",..}`, `{"op":"drag",..}`, `{"op":"type","text":..}`,
-`{"op":"key","name":..}`, `{"op":"combo","keys":"Command+space"}`, `{"op":"connect"}`,
-`{"op":"disconnect"}`. Responses always carry `ok` and, on failure, `error`.
+Responses always carry `ok` and, on failure, `error`.
+
+Control-plane ops are handled **before** the `want_up` viewer gate, so they never touch SSH or
+Screen Sharing and work while the stage is down:
+
+- `{"op":"hello"}` → `{"ok":true,"protocol_version":1,"stage":"<name>","ops":[...]}` listing the
+  control-plane and viewer ops.
+- `{"op":"profiles.catalog"}` → `{"ok":true,"catalog":[...]}` built-in profile toggle catalog.
+- `{"op":"leases.status"}` → `{"ok":true,"held":bool,"state":...,"path":...,"lease":...}`.
+- `{"op":"stages.list","include_destroyed":bool}` → `{"ok":true,"stages":[...]}`.
+- `{"op":"approvals.list","status":"all|pending|approved|denied|expired","stage":S}` →
+  `{"ok":true,"requests":[...]}`.
+- `{"op":"evidence.list","kind":"all|twin|shadow|composite","limit":N}` →
+  `{"ok":true,"evidence":[...]}`.
+- `{"op":"events.list","since":SEQ,"category":CAT,"stage":S,"limit":N}` →
+  `{"ok":true,"events":[...]}`.
+
+Viewer ops require the stage to be up: `{"op":"status"}`, `{"op":"shot","scale":4}` →
+`{"ok":true,"png_path":...}`, `{"op":"click","x":..,"y":..}`, `{"op":"move",..}`,
+`{"op":"drag",..}`, `{"op":"type","text":..}`, `{"op":"key","name":..}`,
+`{"op":"combo","keys":"Command+space"}`, `{"op":"connect"}`, `{"op":"release"}`,
+`{"op":"disconnect"}`, `{"op":"unlock"}`.

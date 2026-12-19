@@ -6,8 +6,10 @@
 pub mod approvals;
 pub mod composite;
 pub mod config;
+pub mod events;
 pub mod evidence;
 pub mod guard;
+pub mod helper;
 pub mod job;
 pub mod lease;
 pub mod mac;

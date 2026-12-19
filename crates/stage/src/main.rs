@@ -16,6 +16,7 @@ use stage_core::approvals::{
 use stage_core::composite::{
     compose, load_twin_evidence, ComposePolicy, CompositeOverall, TwinEvidence,
 };
+use stage_core::events::{append_event, events_path, read_events, EventCategory};
 use stage_core::evidence::{
     list_evidence, read_evidence_verdict, Bundle, EvidenceKind, EvidenceSummary,
 };
@@ -231,6 +232,20 @@ enum Cmd {
     Stages {
         #[command(subcommand)]
         action: StagesCmd,
+    },
+    /// Read the durable control-plane event stream (cursor replay)
+    Events {
+        #[arg(long)]
+        since: Option<u64>,
+        #[arg(
+            long,
+            value_parser = ["lease", "stage", "approval", "shadow", "evidence", "helper"]
+        )]
+        category: Option<String>,
+        #[arg(long)]
+        stage: Option<String>,
+        #[arg(long)]
+        limit: Option<usize>,
     },
     /// Run the viewer daemon in the foreground
     Daemon,
@@ -843,6 +858,28 @@ fn format_evidence_line(summary: &EvidenceSummary) -> String {
         summary.overall.as_deref().unwrap_or("-"),
         summary.path.display(),
     )
+}
+
+fn record_event(
+    cfg: &Config,
+    category: EventCategory,
+    stage: Option<&str>,
+    action: &str,
+    actor: Option<&str>,
+    ok: bool,
+    detail: Value,
+) {
+    let now_unix = now().max(0) as u64;
+    let _ = append_event(
+        &events_path(cfg),
+        category,
+        stage,
+        action,
+        actor,
+        ok,
+        detail,
+        now_unix,
+    );
 }
 
 fn now() -> i64 {
@@ -1488,6 +1525,15 @@ fn real_main(cli: &Cli) -> Result<i32> {
                         ttl_mins.saturating_mul(60),
                         now_unix,
                     )?;
+                    record_event(
+                        &cfg,
+                        EventCategory::Approval,
+                        Some(request.stage.as_str()),
+                        "request",
+                        Some(request.requested_by.as_str()),
+                        true,
+                        json!({"request": &request}),
+                    );
                     let v = serde_json::to_value(&request)?;
                     out(cli, &v, || {
                         serde_json::to_string_pretty(&v).unwrap_or_default()
@@ -1496,6 +1542,15 @@ fn real_main(cli: &Cli) -> Result<i32> {
                 }
                 ApprovalsCmd::Approve { id, by, note } => {
                     let request = decide_request(&path, id, true, by, note, now_unix)?;
+                    record_event(
+                        &cfg,
+                        EventCategory::Approval,
+                        Some(request.stage.as_str()),
+                        "approve",
+                        request.decided_by.as_deref().or(Some(by.as_str())),
+                        true,
+                        json!({"request": &request}),
+                    );
                     let v = serde_json::to_value(&request)?;
                     out(cli, &v, || {
                         serde_json::to_string_pretty(&v).unwrap_or_default()
@@ -1504,6 +1559,15 @@ fn real_main(cli: &Cli) -> Result<i32> {
                 }
                 ApprovalsCmd::Deny { id, by, note } => {
                     let request = decide_request(&path, id, false, by, note, now_unix)?;
+                    record_event(
+                        &cfg,
+                        EventCategory::Approval,
+                        Some(request.stage.as_str()),
+                        "deny",
+                        request.decided_by.as_deref().or(Some(by.as_str())),
+                        true,
+                        json!({"request": &request}),
+                    );
                     let v = serde_json::to_value(&request)?;
                     out(cli, &v, || {
                         serde_json::to_string_pretty(&v).unwrap_or_default()
@@ -1512,6 +1576,15 @@ fn real_main(cli: &Cli) -> Result<i32> {
                 }
                 ApprovalsCmd::Expire => {
                     let expired = expire_stale(&path, now_unix)?;
+                    record_event(
+                        &cfg,
+                        EventCategory::Approval,
+                        None,
+                        "expire",
+                        None,
+                        true,
+                        json!({"expired": expired}),
+                    );
                     let v = json!({"expired": expired, "path": path});
                     out(cli, &v, || {
                         serde_json::to_string_pretty(&v).unwrap_or_default()
@@ -1547,6 +1620,15 @@ fn real_main(cli: &Cli) -> Result<i32> {
                 } => {
                     let profile = load_profile(profile)?;
                     let stage = register_stage(&path, &profile, account, *uid, now_unix)?;
+                    record_event(
+                        &cfg,
+                        EventCategory::Stage,
+                        Some(stage.name.as_str()),
+                        "create",
+                        None,
+                        true,
+                        json!({"stage": &stage}),
+                    );
                     let v = serde_json::to_value(&stage)?;
                     out(cli, &v, || {
                         serde_json::to_string_pretty(&v).unwrap_or_default()
@@ -1560,6 +1642,15 @@ fn real_main(cli: &Cli) -> Result<i32> {
                     uid,
                 } => {
                     let stage = clone_stage(&path, src, name, account, *uid, now_unix)?;
+                    record_event(
+                        &cfg,
+                        EventCategory::Stage,
+                        Some(stage.name.as_str()),
+                        "clone",
+                        None,
+                        true,
+                        json!({"stage": &stage, "source": src}),
+                    );
                     let v = serde_json::to_value(&stage)?;
                     out(cli, &v, || {
                         serde_json::to_string_pretty(&v).unwrap_or_default()
@@ -1571,6 +1662,15 @@ fn real_main(cli: &Cli) -> Result<i32> {
                         .parse::<StageLifecycleState>()
                         .map_err(|error| anyhow!(error))?;
                     let stage = transition_stage(&path, name, target, reason, now_unix)?;
+                    record_event(
+                        &cfg,
+                        EventCategory::Stage,
+                        Some(stage.name.as_str()),
+                        "transition",
+                        None,
+                        true,
+                        json!({"stage": &stage, "to": target.as_str(), "reason": reason}),
+                    );
                     let v = serde_json::to_value(&stage)?;
                     out(cli, &v, || {
                         serde_json::to_string_pretty(&v).unwrap_or_default()
@@ -1635,6 +1735,15 @@ fn real_main(cli: &Cli) -> Result<i32> {
                         now_unix,
                         *force,
                     )?;
+                    record_event(
+                        &cfg,
+                        EventCategory::Lease,
+                        None,
+                        "acquire",
+                        Some(owner.as_str()),
+                        true,
+                        json!({"lease": &lease, "ttl_mins": ttl_mins}),
+                    );
                     let v = json!({"ok": true, "path": path, "lease": lease});
                     out(cli, &v, || {
                         format!(
@@ -1649,6 +1758,15 @@ fn real_main(cli: &Cli) -> Result<i32> {
                 }
                 LeaseCmd::Release { owner, force } => {
                     lease_release(&path, owner, *force)?;
+                    record_event(
+                        &cfg,
+                        EventCategory::Lease,
+                        None,
+                        "release",
+                        Some(owner.as_str()),
+                        true,
+                        json!({"owner": owner}),
+                    );
                     let v = json!({"ok": true, "path": path, "released": true});
                     out(cli, &v, || {
                         format!("Mac lease released ({})", path.display())
@@ -1656,6 +1774,33 @@ fn real_main(cli: &Cli) -> Result<i32> {
                     Ok(0)
                 }
             }
+        }
+        Cmd::Events {
+            since,
+            category,
+            stage,
+            limit,
+        } => {
+            let category_filter = match category {
+                Some(value) => Some(
+                    value
+                        .parse::<EventCategory>()
+                        .map_err(|error| anyhow!(error))?,
+                ),
+                None => None,
+            };
+            let events = read_events(
+                &events_path(&cfg),
+                *since,
+                category_filter,
+                stage.as_deref(),
+                *limit,
+            )?;
+            let v = serde_json::to_value(&events)?;
+            out(cli, &v, || {
+                serde_json::to_string_pretty(&v).unwrap_or_default()
+            });
+            Ok(0)
         }
         Cmd::Shadow { action } => match action {
             ShadowCmd::Contract {
