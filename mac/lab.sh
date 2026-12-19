@@ -151,6 +151,96 @@ PY
 stage-session)
   ps -axo uid=,comm= | awk -v u="$STAGE_UID" '$1==u && /loginwindow/ {n++} END {print (n>0)?1:0}'
   ;;
+panel-info)
+  [ -x ./panelprobe ] || { echo '{"error":"panelprobe missing"}'; exit 1; }
+  ./panelprobe
+  ;;
+shadow-preflight)
+  /usr/bin/python3 - <<'PY'
+import json, os, re, subprocess, time
+lab = os.getcwd()
+def alive(name):
+    p = os.path.join(lab, "watch", name + ".pid")
+    try:
+        pid = int(open(p).read().strip())
+        if pid > 1:
+            os.kill(pid, 0)
+            return True, pid
+    except Exception:
+        pass
+    return False, 0
+probe_alive, _ = alive("probe")
+stalls_alive, _ = alive("stalls")
+watch_alive = probe_alive and stalls_alive
+hw = os.environ.get("SHADOW_HIDDEN_WATCH", os.path.expanduser("~/dev/glance-v13/hidden-watch"))
+hw_pid = 0
+hw_running = False
+try:
+    hw_pid = int(open(os.path.join(hw, "watch.pid")).read().strip())
+    if hw_pid > 1:
+        os.kill(hw_pid, 0)
+        hw_running = True
+except Exception:
+    hw_running = False
+watcher_violation = os.path.exists(os.path.join(hw, "VIOLATION"))
+cs = ""
+try:
+    cs = subprocess.run([os.path.join(lab, "consolestate")], capture_output=True, text=True, timeout=5).stdout.strip()
+except Exception as e:
+    cs = "error: %s" % e
+front_bundle = None
+front_pid = None
+m = re.search(r"front=(.*?)(?:\((\d+)\))?$", cs)
+if m:
+    front_bundle = m.group(1) or None
+    if m.group(2):
+        front_pid = int(m.group(2))
+panel = None
+panel_error = None
+try:
+    pp = subprocess.run([os.path.join(lab, "panelprobe")], capture_output=True, text=True, timeout=10)
+    if pp.returncode == 0:
+        panel = json.loads(pp.stdout.strip())
+    else:
+        panel_error = (pp.stderr.strip() or ("exit %d" % pp.returncode))
+except Exception as e:
+    panel_error = str(e)
+lock_path = os.path.join(lab, "shadow.lock")
+lock_present = os.path.exists(lock_path)
+lock_text = None
+lock_age_s = None
+if lock_present:
+    try:
+        lock_text = open(lock_path).read().strip()[:200]
+        lock_age_s = max(0, int(time.time() - os.path.getmtime(lock_path)))
+    except Exception:
+        pass
+active_call_or_device = False
+try:
+    pm_out = subprocess.run(["/usr/bin/pmset", "-g", "assertions"], capture_output=True, text=True, timeout=5).stdout
+    call_re = re.compile(r"\((Zoom|FaceTime|Teams|Webex|Slack|Discord)[^)]*\)")
+    for line in pm_out.splitlines():
+        if ("PreventUserIdleDisplaySleep" in line or "PreventUserIdleSystemSleep" in line) and call_re.search(line):
+            active_call_or_device = True
+            break
+except Exception:
+    pass
+print(json.dumps({
+    "watch_alive": watch_alive,
+    "watcher_running": hw_running,
+    "watcher_violation": watcher_violation,
+    "hidden_watch": {"dir": hw, "pid": hw_pid, "running": hw_running, "violation": watcher_violation},
+    "consolestate": cs,
+    "frontmost": {"bundle": front_bundle, "pid": front_pid},
+    "panel": panel,
+    "panel_error": panel_error,
+    "shadow_lock_present": lock_present,
+    "shadow_lock": lock_text,
+    "shadow_lock_age_s": lock_age_s,
+    "active_call_or_device": active_call_or_device,
+}))
+PY
+  ;;
 *)
   sed -n '2,15p' "$0"; exit 2
   ;;

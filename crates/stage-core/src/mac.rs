@@ -69,7 +69,12 @@ pub fn install(cfg: &Config, mac_src: &Path) -> Result<String> {
         cfg,
         &format!("mkdir -p \"$HOME/{lab_dir}\" && chmod 700 \"$HOME/{lab_dir}\"\n"),
     )?;
-    for f in ["lab.sh", "watchprobe.swift", "consolestate.swift"] {
+    for f in [
+        "lab.sh",
+        "watchprobe.swift",
+        "consolestate.swift",
+        "panelprobe.swift",
+    ] {
         scp(cfg, &mac_src.join(f), &format!("{lab_dir}/{f}"))?;
     }
     for f in ["runner.sh", "boot.sh"] {
@@ -94,7 +99,7 @@ pub fn install(cfg: &Config, mac_src: &Path) -> Result<String> {
         cfg,
         &format!(
             "set -e; cd \"$HOME/{lab_dir}\"; chmod 700 lab.sh\n\
-             for t in watchprobe consolestate; do xcrun swiftc -O $t.swift -o $t 2> $t.build.log || {{ cat $t.build.log; exit 1; }}; done\n\
+             for t in watchprobe consolestate panelprobe; do xcrun swiftc -O $t.swift -o $t 2> $t.build.log || {{ cat $t.build.log; exit 1; }}; done\n\
              chmod 640 {apps}/runner.sh {apps}/boot.sh\n\
              echo installed: $(ls)\n",
             apps = cfg.apps_dir()
@@ -139,6 +144,71 @@ pub fn diff(cfg: &Config, a: &str, b: &str) -> Result<serde_json::Value> {
 }
 pub fn stage_session(cfg: &Config) -> Result<bool> {
     Ok(lab(cfg, "stage-session")?.trim() == "1")
+}
+
+/// Shadow preflight JSON from the console lab: watchdog, hidden watcher pid/VIOLATION,
+/// consolestate frontmost, panelprobe geometry and Shadow lockfile presence (read-only).
+pub fn shadow_preflight(cfg: &Config) -> Result<serde_json::Value> {
+    let out = lab(cfg, "shadow-preflight")?;
+    serde_json::from_str(out.trim())
+        .map_err(|e| Error::Command(format!("shadow-preflight parse: {e}: {out}")))
+}
+
+/// Raw panelprobe JSON for `NSScreen.main` on the console display (read-only).
+pub fn panel_info(cfg: &Config) -> Result<serde_json::Value> {
+    let out = lab(cfg, "panel-info")?;
+    serde_json::from_str(out.trim())
+        .map_err(|e| Error::Command(format!("panel-info parse: {e}: {out}")))
+}
+
+/// Create the Shadow lockfile under the console lab dir; a plain timestamp marker. The CLI
+/// removes it on every exit path. Existing lockfiles make shadow-preflight refuse a new run.
+pub fn shadow_lock_acquire(cfg: &Config) -> Result<()> {
+    ssh_ok(
+        cfg,
+        &format!(
+            "set -e; mkdir -p \"$HOME/{lab}/watch\"; date +%s > \"$HOME/{lab}/shadow.lock\"\n",
+            lab = cfg.mac.lab_dir
+        ),
+    )
+    .map(|_| ())
+}
+
+pub fn shadow_lock_release(cfg: &Config) -> Result<()> {
+    ssh_ok(
+        cfg,
+        &format!("rm -f \"$HOME/{lab}/shadow.lock\"\n", lab = cfg.mac.lab_dir),
+    )
+    .map(|_| ())
+}
+
+/// Run a Shadow script on the console user session with a wall-clock timeout (seconds).
+pub fn ssh_timeout(cfg: &Config, script: &str, secs: u64) -> Result<(i32, String)> {
+    let mut child = Command::new("ssh")
+        .args([
+            "-o",
+            "BatchMode=yes",
+            &cfg.mac.ssh_host,
+            &format!("/usr/bin/timeout -k 10 {secs} bash -s"),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(script.as_bytes())?;
+    let out = child.wait_with_output()?;
+    let mut s = String::from_utf8_lossy(&out.stdout).into_owned();
+    for l in String::from_utf8_lossy(&out.stderr).lines() {
+        if !l.contains("Pseudo-terminal will not be allocated") {
+            s.push_str(l);
+            s.push('\n');
+        }
+    }
+    Ok((out.status.code().unwrap_or(1), s))
 }
 
 fn check_label(l: &str) -> Result<()> {

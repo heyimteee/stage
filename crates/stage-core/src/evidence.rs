@@ -18,6 +18,15 @@ impl Bundle {
         Ok(Bundle { dir })
     }
 
+    /// Shadow bundles live under `evidence_root/shadow/`, separate from Twin `runs/`.
+    pub fn create_shadow(cfg: &Config, name: &str) -> Result<Bundle> {
+        let root = cfg.evidence_root().join("shadow");
+        std::fs::create_dir_all(&root)?;
+        let dir = root.join(format!("{}-{}", stamp(), name));
+        std::fs::create_dir_all(&dir)?;
+        Ok(Bundle { dir })
+    }
+
     pub fn write(&self, file: &str, contents: &str) -> Result<()> {
         std::fs::write(self.dir.join(file), contents)?;
         Ok(())
@@ -41,5 +50,54 @@ impl Bundle {
             std::fs::remove_dir_all(d)?;
         }
         Ok(n)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cfg_with_root(root: &std::path::Path) -> Config {
+        Config {
+            mac: crate::config::Mac {
+                ssh_host: String::from("macbook"),
+                vnc_host: String::from("127.0.0.1"),
+                vnc_port: 5900,
+                console_user: String::from("consoleuser"),
+                lab_dir: String::from("dev/stage-lab"),
+            },
+            stage: crate::config::Stage {
+                name: String::from("glance"),
+                account: String::from("glance-stage"),
+                uid: 502,
+                secret_file: String::from("~/.secret"),
+                shared: String::from("/Users/Shared/glance-lab"),
+                evidence: root.to_string_lossy().into_owned(),
+                idle_down_minutes: None,
+            },
+            shadow: crate::config::ShadowConfig::default(),
+        }
+    }
+
+    #[test]
+    fn shadow_bundles_are_created_under_shadow_not_runs() {
+        let root = std::env::temp_dir().join(format!(
+            "stage-evidence-shadow-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let cfg = cfg_with_root(&root);
+        let shadow = Bundle::create_shadow(&cfg, "shadow-1").expect("shadow bundle");
+        assert_eq!(
+            shadow.dir.parent().and_then(|p| p.file_name()),
+            Some(std::ffi::OsStr::new("shadow"))
+        );
+        assert!(shadow.dir.is_dir());
+        assert!(!root.join("runs").exists());
+        Bundle::create_shadow(&cfg, "shadow-2").expect("shadow bundle 2");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

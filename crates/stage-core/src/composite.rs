@@ -3,6 +3,8 @@
 //! for the same app commit and binary, within the policy age window.
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::path::{Path, PathBuf};
 
 use crate::shadow::{valid_consent, ShadowVerdict, SHADOW_BADGE, SHADOW_KIND};
 
@@ -231,6 +233,103 @@ fn cross_checks(
         }
     }
     problems
+}
+
+fn parse_real_twin_verdict(raw: &Value) -> Result<TwinEvidence, String> {
+    let text = |key: &str| {
+        raw.get(key)
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .filter(|value| !value.trim().is_empty())
+    };
+    let run_id = text("job_id")
+        .or_else(|| text("bundle"))
+        .or_else(|| text("run_id"))
+        .ok_or_else(|| String::from("twin verdict.json has no job_id or bundle (run_id)"))?;
+    let rc = raw
+        .get("rc")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| String::from("twin verdict.json has no numeric rc"))?;
+    let rc = i32::try_from(rc).map_err(|_| format!("twin verdict.json rc {rc} out of range"))?;
+    let console_verdict = raw
+        .get("console_verdict")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| String::from("twin verdict.json has no console_verdict"))?;
+    let ended = raw
+        .get("ended")
+        .and_then(|value| {
+            value
+                .as_u64()
+                .or_else(|| value.as_f64().map(|seconds| seconds.max(0.0) as u64))
+        })
+        .ok_or_else(|| String::from("twin verdict.json has no numeric ended"))?;
+    let finished_at_unix_ms = raw
+        .get("finished_at_unix_ms")
+        .and_then(Value::as_u64)
+        .unwrap_or_else(|| ended.saturating_mul(1_000));
+    let stage_notifications_onscreen = raw
+        .get("stage_notifications_onscreen")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let stage_prompts_during = raw
+        .get("stage_prompts_during")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let machine_state_changes = match raw.get("machine_state_changes") {
+        Some(Value::Null) | None => Vec::new(),
+        Some(value) => serde_json::from_value::<Vec<MachineStateChange>>(value.clone())
+            .map_err(|error| format!("twin verdict.json machine_state_changes: {error}"))?,
+    };
+    Ok(TwinEvidence {
+        run_id,
+        app_commit: text("app_commit").unwrap_or_default(),
+        app_binary_sha256: text("app_binary_sha256").unwrap_or_default(),
+        rc,
+        console_verdict,
+        stage_notifications_onscreen,
+        stage_prompts_during,
+        machine_state_changes,
+        finished_at_unix_ms,
+    })
+}
+
+/// Load Twin evidence from either a direct `TwinEvidence` JSON file, a real Stage run bundle
+/// directory (containing `verdict.json`), or that `verdict.json` itself. A real Stage verdict has
+/// `job_id`/`bundle`, `ended` (seconds), `rc`, `console_verdict`, `stage_notifications_onscreen`,
+/// `stage_prompts_during` and `machine_state_changes`; app commit/sha256 overrides fill fields the
+/// raw verdict does not carry, without overwriting values already present.
+pub fn load_twin_evidence(
+    path: &Path,
+    app_commit_override: Option<&str>,
+    app_sha256_override: Option<&str>,
+) -> Result<TwinEvidence, String> {
+    let file: PathBuf = if path.is_dir() {
+        path.join("verdict.json")
+    } else {
+        path.to_path_buf()
+    };
+    let text = std::fs::read_to_string(&file)
+        .map_err(|error| format!("read twin evidence {}: {error}", file.display()))?;
+    let raw: Value = serde_json::from_str(&text)
+        .map_err(|error| format!("parse twin evidence {}: {error}", file.display()))?;
+    let mut evidence = if raw.get("run_id").is_some() {
+        serde_json::from_value::<TwinEvidence>(raw)
+            .map_err(|error| format!("parse TwinEvidence {}: {error}", file.display()))?
+    } else {
+        parse_real_twin_verdict(&raw)?
+    };
+    if evidence.app_commit.trim().is_empty() {
+        if let Some(commit) = app_commit_override {
+            evidence.app_commit = commit.trim().to_owned();
+        }
+    }
+    if evidence.app_binary_sha256.trim().is_empty() {
+        if let Some(sha) = app_sha256_override {
+            evidence.app_binary_sha256 = sha.trim().to_owned();
+        }
+    }
+    Ok(evidence)
 }
 
 /// Compose Twin and Shadow evidence into a certification verdict. Missing halves are always
@@ -593,5 +692,111 @@ mod tests {
             serde_json::to_value(failed.overall).expect("overall"),
             serde_json::json!("incomplete")
         );
+    }
+    fn temp_json(name: &str, text: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "stage-compose-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("verdict.json");
+        std::fs::write(&path, text).expect("write verdict");
+        path
+    }
+
+    const REAL_STAGE_VERDICT: &str = r#"{
+        "bundle": "/home/consoleuser/.local/share/stage/evidence/runs/20261219-115830-glance-away-gate",
+        "console_diff": {"ended": 0, "ended_mb": 0, "extra_copies": [], "restarted": [], "started": 1, "started_mb": 9, "top_started": ["warmd_agent 9MB"]},
+        "console_verdict": "clean",
+        "console_watchdog": {"alive": true, "verdict": "clean", "problems": []},
+        "ended": 1797658730,
+        "job_id": "20261219-115852-glance-away-gate",
+        "machine_state_changes": [{"key": "volume", "before": "38", "after": "88"}],
+        "name": "glance-away-gate",
+        "rc": 0,
+        "stage_notifications_onscreen": false,
+        "stage_prompts_before": 0,
+        "stage_prompts_during": 0,
+        "started": 1797657500
+    }"#;
+
+    #[test]
+    fn loads_real_stage_verdict_json_and_bundle_directory_with_overrides() {
+        let path = temp_json("real", REAL_STAGE_VERDICT);
+        let dir = path.parent().expect("parent").to_path_buf();
+        for candidate in [&path, &dir] {
+            let ev = load_twin_evidence(candidate, Some("8e3593f"), Some("testsha"))
+                .expect("load real verdict");
+            assert_eq!(ev.run_id, "20261219-115852-glance-away-gate");
+            assert_eq!(ev.app_commit, "8e3593f");
+            assert_eq!(ev.app_binary_sha256, "testsha");
+            assert_eq!(ev.rc, 0);
+            assert_eq!(ev.console_verdict, "clean");
+            assert!(!ev.stage_notifications_onscreen);
+            assert_eq!(ev.stage_prompts_during, 0);
+            assert_eq!(ev.finished_at_unix_ms, 1_797_658_730_000);
+            assert_eq!(ev.machine_state_changes.len(), 1);
+            assert_eq!(ev.machine_state_changes[0].key, "volume");
+            assert!(!ev.machine_state_changes[0].explained);
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn real_verdict_without_job_id_uses_bundle_as_run_id() {
+        let text = r#"{
+            "bundle": "/tmp/stage-bundle-name",
+            "console_verdict": "clean",
+            "ended": 100,
+            "rc": 0
+        }"#;
+        let path = temp_json("bundle-name", text);
+        let ev = load_twin_evidence(&path, None, None).expect("fallback bundle");
+        assert_eq!(ev.run_id, "/tmp/stage-bundle-name");
+        assert_eq!(ev.finished_at_unix_ms, 100_000);
+        assert_eq!(ev.app_commit, "");
+        assert_eq!(ev.app_binary_sha256, "");
+        let _ = std::fs::remove_dir_all(path.parent().expect("parent"));
+    }
+
+    #[test]
+    fn direct_twin_evidence_json_is_not_overwritten_by_overrides() {
+        use crate::composite::MachineStateChange;
+        let direct = TwinEvidence {
+            run_id: String::from("twin-direct"),
+            app_commit: String::from("abc123"),
+            app_binary_sha256: String::from("sha-direct"),
+            rc: 0,
+            console_verdict: String::from("clean"),
+            stage_notifications_onscreen: false,
+            stage_prompts_during: 0,
+            machine_state_changes: vec![MachineStateChange {
+                key: String::from("volume"),
+                before: String::from("38"),
+                after: String::from("88"),
+                explained: true,
+            }],
+            finished_at_unix_ms: 42,
+        };
+        let path = temp_json("direct", &serde_json::to_string(&direct).expect("json"));
+        let loaded =
+            load_twin_evidence(&path, Some("override"), Some("override-sha")).expect("load direct");
+        assert_eq!(loaded, direct);
+        let _ = std::fs::remove_dir_all(path.parent().expect("parent"));
+    }
+
+    #[test]
+    fn load_twin_evidence_reports_missing_and_malformed_files() {
+        let missing = std::env::temp_dir().join("stage-compose-does-not-exist/verdict.json");
+        let error = load_twin_evidence(&missing, None, None).expect_err("missing");
+        assert!(error.contains("read twin evidence"), "{error}");
+        let path = temp_json("bad", "{not json");
+        let error = load_twin_evidence(&path, None, None).expect_err("malformed");
+        assert!(error.contains("parse twin evidence"), "{error}");
+        let _ = std::fs::remove_dir_all(path.parent().expect("parent"));
     }
 }

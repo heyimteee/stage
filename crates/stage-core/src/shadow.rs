@@ -138,6 +138,67 @@ pub fn check_shadow_script(script: &str) -> Result<(), Vec<String>> {
     }
 }
 
+/// Real-panel geometry reported by `mac/panelprobe.swift` for `NSScreen.main`. The JSON keys are
+/// snake_case matching these field names.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PanelGeometry {
+    pub is_builtin: bool,
+    pub display_id: u32,
+    pub width: f64,
+    pub height: f64,
+    pub visible_x: f64,
+    pub visible_y: f64,
+    pub visible_width: f64,
+    pub visible_height: f64,
+    pub backing_scale: f64,
+    pub max_fps: i64,
+    pub safe_area_top: f64,
+    pub aux_top_left_width: f64,
+    pub aux_top_right_width: f64,
+}
+
+/// Evaluate the physical-panel checks a Shadow run can only prove on the console's real display.
+/// A virtual Stage display fails physical_builtin_panel, hardware_notch_geometry and
+/// dock_menubar_visible_frame even when it reports 120 Hz.
+pub fn evaluate_panel_geometry(geometry: &PanelGeometry) -> Vec<PanelCheck> {
+    let builtin = PanelCheck {
+        name: String::from("physical_builtin_panel"),
+        passed: geometry.is_builtin,
+        detail: format!(
+            "is_builtin={} display_id={} {}x{}",
+            geometry.is_builtin, geometry.display_id, geometry.width, geometry.height
+        ),
+    };
+    let refresh = PanelCheck {
+        name: String::from("promotion_refresh_hz"),
+        passed: geometry.max_fps >= 120,
+        detail: format!("max_fps={} (>= 120)", geometry.max_fps),
+    };
+    let notch = PanelCheck {
+        name: String::from("hardware_notch_geometry"),
+        passed: geometry.safe_area_top > 0.0
+            && geometry.aux_top_left_width > 0.0
+            && geometry.aux_top_right_width > 0.0,
+        detail: format!(
+            "safe_area_top={} aux_top_left_width={} aux_top_right_width={}",
+            geometry.safe_area_top, geometry.aux_top_left_width, geometry.aux_top_right_width
+        ),
+    };
+    let visible = PanelCheck {
+        name: String::from("dock_menubar_visible_frame"),
+        passed: geometry.visible_height < geometry.height,
+        detail: format!(
+            "visible_x={} visible_y={} visible_width={} visible_height={} height={}",
+            geometry.visible_x,
+            geometry.visible_y,
+            geometry.visible_width,
+            geometry.visible_height,
+            geometry.height
+        ),
+    };
+    vec![builtin, refresh, notch, visible]
+}
+
 /// One physical-panel check recorded by a Shadow run (notch geometry, ProMotion, display memory,
 /// Dock/menu-bar visible frame, ...).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -348,5 +409,114 @@ mod tests {
         let json = serde_json::to_string(&verdict).expect("serialize");
         let back: ShadowVerdict = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(back, verdict);
+    }
+    fn real_panel_geometry() -> PanelGeometry {
+        PanelGeometry {
+            is_builtin: true,
+            display_id: 1,
+            width: 1512.0,
+            height: 982.0,
+            visible_x: 0.0,
+            visible_y: 0.0,
+            visible_width: 1512.0,
+            visible_height: 944.0,
+            backing_scale: 2.0,
+            max_fps: 120,
+            safe_area_top: 38.0,
+            aux_top_left_width: 224.0,
+            aux_top_right_width: 224.0,
+        }
+    }
+
+    fn virtual_display_geometry() -> PanelGeometry {
+        PanelGeometry {
+            is_builtin: false,
+            display_id: 2,
+            width: 1800.0,
+            height: 1169.0,
+            visible_x: 0.0,
+            visible_y: 0.0,
+            visible_width: 1800.0,
+            visible_height: 1169.0,
+            backing_scale: 2.0,
+            max_fps: 120,
+            safe_area_top: 0.0,
+            aux_top_left_width: 0.0,
+            aux_top_right_width: 0.0,
+        }
+    }
+
+    #[test]
+    fn physical_notched_120hz_panel_passes_all_panel_checks() {
+        let checks = evaluate_panel_geometry(&real_panel_geometry());
+        let names: Vec<&str> = checks.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "physical_builtin_panel",
+                "promotion_refresh_hz",
+                "hardware_notch_geometry",
+                "dock_menubar_visible_frame"
+            ]
+        );
+        assert!(checks.iter().all(|c| c.passed), "{checks:?}");
+    }
+
+    #[test]
+    fn virtual_display_without_notch_fails_physical_checks() {
+        let checks = evaluate_panel_geometry(&virtual_display_geometry());
+        let verdict = |name: &str| {
+            checks
+                .iter()
+                .find(|c| c.name == name)
+                .unwrap_or_else(|| panic!("missing {name}"))
+                .passed
+        };
+        assert!(!verdict("physical_builtin_panel"));
+        assert!(verdict("promotion_refresh_hz"));
+        assert!(!verdict("hardware_notch_geometry"));
+        assert!(!verdict("dock_menubar_visible_frame"));
+        assert!(checks
+            .iter()
+            .find(|c| c.name == "hardware_notch_geometry")
+            .unwrap()
+            .detail
+            .contains("safe_area_top=0"));
+    }
+
+    #[test]
+    fn low_refresh_or_partial_notch_fails_relevant_check() {
+        let mut geometry = real_panel_geometry();
+        geometry.max_fps = 60;
+        geometry.aux_top_right_width = 0.0;
+        let checks = evaluate_panel_geometry(&geometry);
+        assert!(
+            !checks
+                .iter()
+                .find(|c| c.name == "promotion_refresh_hz")
+                .unwrap()
+                .passed
+        );
+        assert!(
+            !checks
+                .iter()
+                .find(|c| c.name == "hardware_notch_geometry")
+                .unwrap()
+                .passed
+        );
+        assert!(
+            checks
+                .iter()
+                .find(|c| c.name == "physical_builtin_panel")
+                .unwrap()
+                .passed
+        );
+    }
+
+    #[test]
+    fn panel_geometry_round_trips_the_panelprobe_json_shape() {
+        let json = r#"{"is_builtin":true,"display_id":1,"width":1512.0,"height":982.0,"visible_x":0.0,"visible_y":0.0,"visible_width":1512.0,"visible_height":944.0,"backing_scale":2.0,"max_fps":120,"safe_area_top":38.0,"aux_top_left_width":224.0,"aux_top_right_width":224.0}"#;
+        let geometry: PanelGeometry = serde_json::from_str(json).expect("panelprobe json");
+        assert_eq!(geometry, real_panel_geometry());
     }
 }

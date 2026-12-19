@@ -189,10 +189,26 @@ Rules (evaluated in this order):
 3. **All clean → `Certified`** with attribution in `twin_proved` and `shadow_proved` and empty
    `not_proved`/`problems`.
 
-CLI: `stage compose --twin TWIN.json --shadow SHADOW.json [--out OUT.json]
-[--max-age-hours N] [--json]` loads the evidence, applies `shadow.compose_max_age_hours` when
-`--max-age-hours` is omitted, writes `OUT.json` if given, and exits **0 only when `Certified`**,
-otherwise **1**.
+CLI: `stage compose --twin TWIN --shadow SHADOW.json [--out OUT.json]
+[--max-age-hours N] [--app-commit SHA --app-sha256 SHA256] [--json]` loads the evidence, applies
+`shadow.compose_max_age_hours` when `--max-age-hours` is omitted, writes `OUT.json` if given, and
+exits **0 only when `Certified`**, otherwise **1**.
+
+`--twin` accepts either a direct `TwinEvidence` JSON file, a real Stage run bundle directory
+(`~/.local/share/stage/evidence/runs/<stamp>-glance-away-gate/`, containing `verdict.json`), or
+that `verdict.json` directly. Real Stage verdicts carry `job_id` (used as `run_id`, `bundle`
+fallback), `ended` seconds (`finished_at_unix_ms = ended * 1000`), `rc`, `console_verdict`,
+`stage_notifications_onscreen`, `stage_prompts_during`, and `machine_state_changes`; because the
+raw run verdict has no app identity, pass `--app-commit` and `--app-sha256` to fill those fields.
+Overrides are applied only when the field is empty, so a direct `TwinEvidence` JSON keeps its
+own values. Example:
+
+```sh
+stage compose \
+  --twin ~/.local/share/stage/evidence/runs/20261219-115830-glance-away-gate/verdict.json \
+  --app-commit 8e3593f --app-sha256 <sha256> \
+  --shadow /tmp/shadow-verdict.json --out /tmp/composite.json --json
+```
 
 ## 7. Phase 2 Glance seam notes (for GATES and LEAD alignment)
 
@@ -228,3 +244,42 @@ Phase 1 here is Stage-only; no Glance edits were made. Proposed seam for Phase 2
   (`enabled`, `protected_apps`, `compose_max_age_hours`, `heartbeat_timeout_secs`), defaults and
   old-config compatibility tests.
 - `crates/stage/src/main.rs` — `stage shadow contract`, `stage shadow check`, `stage compose`.
+
+## 9. Phase 1b: runner, panelprobe, and real Twin bundle adapter
+
+- **Panel geometry probe** (`mac/panelprobe.swift`): read-only AppKit + CoreGraphics tool; opens
+  no windows, posts no events. Prints one JSON object matching `stage_core::shadow::PanelGeometry`
+  (`is_builtin`, `display_id`, `width`, `height`, `visible_x`, `visible_y`, `visible_width`,
+  `visible_height`, `backing_scale`, `max_fps`, `safe_area_top`, `aux_top_left_width`,
+  `aux_top_right_width`) for `NSScreen.main`. `evaluate_panel_geometry` returns the four
+  `PanelCheck`s: `physical_builtin_panel`, `promotion_refresh_hz` (>= 120),
+  `hardware_notch_geometry` (safe area top > 0 and both auxiliary top widths > 0), and
+  `dock_menubar_visible_frame` (visible_height < height).
+- **Console lab** (`mac/lab.sh`): `panel-info` runs `panelprobe`; `shadow-preflight` is read-only
+  and prints JSON with `watch_alive`, hidden-watch `pid`/`running`/`VIOLATION` (`SHADOW_HIDDEN_WATCH`
+  defaults to `~/dev/glance-v13/hidden-watch`), `consolestate` + parsed `frontmost`, `panel` /
+  `panel_error`, `shadow_lock_present` (lab dir `shadow.lock`) and a conservative
+  `active_call_or_device` check. `mac::install` ships and compiles `panelprobe.swift` beside
+  `watchprobe` and `consolestate`.
+- **Shadow runner**: `stage shadow run NAME --consent REASON --app-commit SHA --app-sha256 SHA256
+  --timeout S [--band-top Y] (-f FILE | -- SCRIPT)` runs only on the console side and:
+  1. rejects forbidden script text via `check_shadow_script` (exit 97, no Mac access);
+  2. reads live `shadow-preflight`, validates it with `validate_shadow_preflight` (config enabled,
+     consent, watcher running/no violation, watchdog alive, no call/device, no existing lock);
+     refusal exits 97;
+  3. acquires `~/dev/stage-lab/shadow.lock` (removed on every exit path);
+  4. takes before snap and machine-state snapshot;
+  5. runs the script with the `STAGE_SHADOW` contract env (`STAGE_SHADOW=1`, run id, heartbeat
+     path under `~/dev/stage-lab/`, badge, optional band top) and timeout;
+  6. takes after snap, diff, machine-state snapshot/diff, watchdog report and post-preflight
+     (frontmost/bundle+pid comparison for hijack, hidden watcher VIOLATION, panelprobe);
+  7. writes a Shadow bundle under `<evidence>/shadow/<stamp>-<name>/` with `script.sh`,
+     `script.out`, `preflight.json`, snaps, diffs, machine state, `watchdog.json`,
+     `post-preflight.json` and `verdict.json` (the `ShadowVerdict` schema); and
+  8. exits 0 only when the script rc is 0, no frontmost hijack, watcher_violations 0, watchdog
+     report clean/alive, every physical-panel check passed, no machine-state changes, and app
+     commit/sha256 are non-empty; otherwise exits 1.
+- **Twin adapter**: `composite::load_twin_evidence(path, app_commit_override, app_sha256_override)`
+  handles direct JSON, a real Stage run bundle directory, or `verdict.json`, mapping
+  `job_id`/`bundle`, `ended*1000`, `rc`, `console_verdict`, `stage_notifications_onscreen`,
+  `stage_prompts_during` and `machine_state_changes` (explained defaults false).
