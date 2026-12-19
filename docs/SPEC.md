@@ -135,6 +135,25 @@ worth (see `docs/PLAN.md`).
    (`ps -axo uid=,comm=`). A first version of the jobs' "stage is down" check used `pgrep -U`
    and refused every job; the login-time read used `ps -U` and silently never saw a login.
 
+27. Anything launched directly inside an agent pane dies when that pane's process group or
+   OpenCode itself restarts, mid-run, before the flow's cleanup trap can take the stage down.
+   Long-running Mac work must be isolated under the systemd user manager: the viewer daemon runs
+   as the `stage-daemon@glance` user unit, and long gate flows/soaks are launched with
+   `systemd-run --user --collect --unit=<name> ...` (e.g.
+   `systemd-run --user --collect --unit=stage-away profiles/glance/run-gates.sh away`). Then an
+   OpenCode restart leaves the daemon and the run alive and `run-gates.sh` still owns its
+   `stage up` -> gates -> `stage down` cleanup.
+
+28. Shadow's physical checks come from `mac/panelprobe.swift`, a read-only AppKit + CoreGraphics
+   probe run on the console. It initializes `NSApplication.shared` and calls
+   `setActivationPolicy(.prohibited)` before reading screens (no Dock icon, no menu-bar
+   activation), prefers the built-in display (`CGDisplayIsBuiltin`), falls back to
+   `NSScreen.main ?? NSScreen.screens.first`, and prints one JSON object (`is_builtin`,
+   `display_id`, `width`, `height`, visible frame, `backing_scale`, `max_fps`, `safe_area_top`,
+   auxiliary top widths) without opening windows or posting events. Verified on the real Mac
+   panel 2026-12-19: built-in display id 1, 1800x1169 pt, 120 Hz, safe area top 38, auxiliary
+   top widths 790/790, visible height 1130.
+
 ## Rules (hard; enforced in code where possible)
 
 - R1 Never act on the console user's account, apps, files, or `/Applications/Glance.app`.
@@ -209,6 +228,9 @@ All commands accept `--json` (machine output) and exit non-zero on failure. Exit
 | `stage watch start\|stop\|report` | console watchdog control and summary |
 | `stage snap LABEL`, `stage diff A B` | console + stage process snapshots and their diff |
 | `stage run NAME [--timeout S] -- SCRIPT` | evidence-wrapped job: snapshot, watchdog mark, job, snapshot, verdict → bundle |
+| `stage shadow contract`, `stage shadow check --consent TEXT [-f FILE \| -- SCRIPT]`, `stage shadow run NAME --consent TEXT --app-commit SHA --app-sha256 SHA [--timeout S] [--band-top Y] [-f FILE \| -- SCRIPT]` | Shadow policy/contract; offline consent + script guard check; live console real-panel run (`hidden, not isolated`) writing a Shadow bundle and verdict (off by default, local-first refusal exit 97) |
+| `stage compose --twin TWIN --shadow SHADOW [--out OUT] [--max-age-hours N] [--app-commit SHA --app-sha256 SHA]` | compose Twin + Shadow evidence into a certification verdict (accepts direct JSON, bundle dir, or real Stage `verdict.json`; exit 0 only when certified) |
+| `stage lease status`, `stage lease acquire --owner NAME --reason TEXT [--ttl-mins N] [--force]`, `stage lease release --owner NAME [--force]` | R18 generalized Mac lease under the evidence root: atomic acquire/renew, conflict or wrong owner refuses with exit 97 |
 | `stage daemon` | run the viewer daemon (foreground; systemd user unit provided) |
 
 ## Daemon socket API

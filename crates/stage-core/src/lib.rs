@@ -8,6 +8,7 @@ pub mod config;
 pub mod evidence;
 pub mod guard;
 pub mod job;
+pub mod lease;
 pub mod mac;
 pub mod shadow;
 

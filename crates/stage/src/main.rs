@@ -13,6 +13,9 @@ use stage_core::composite::{
     compose, load_twin_evidence, ComposePolicy, CompositeOverall, TwinEvidence,
 };
 use stage_core::guard::Mode;
+use stage_core::lease::{
+    acquire as lease_acquire, lease_path, release as lease_release, status as lease_status,
+};
 use stage_core::shadow::{
     check_shadow_script, evaluate_panel_geometry, is_shadow_frontmost_hijack, shadow_contract_env,
     valid_consent, validate_shadow_preflight, PanelCheck, PanelGeometry, ShadowPreflightInput,
@@ -189,6 +192,11 @@ enum Cmd {
         #[arg(long)]
         app_sha256: Option<String>,
     },
+    /// R18 generalized Mac lease: status | acquire | release
+    Lease {
+        #[command(subcommand)]
+        action: LeaseCmd,
+    },
     /// Run the viewer daemon in the foreground
     Daemon,
 }
@@ -230,6 +238,30 @@ enum ShadowCmd {
         file: Option<PathBuf>,
         #[arg(last = true)]
         script: Vec<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum LeaseCmd {
+    /// Show the current Mac lease (active or expired)
+    Status,
+    /// Acquire or renew the Mac lease (refuses a live lease held by another owner)
+    Acquire {
+        #[arg(long)]
+        owner: String,
+        #[arg(long)]
+        reason: String,
+        #[arg(long, default_value_t = 90)]
+        ttl_mins: u64,
+        #[arg(long)]
+        force: bool,
+    },
+    /// Release the Mac lease (refuses a lease held by another owner)
+    Release {
+        #[arg(long)]
+        owner: String,
+        #[arg(long)]
+        force: bool,
     },
 }
 
@@ -1063,6 +1095,76 @@ fn main() {
 fn real_main(cli: &Cli) -> Result<i32> {
     let cfg = Config::load(cli.config.as_deref())?;
     match &cli.cmd {
+        Cmd::Lease { action } => {
+            let path = lease_path(&cfg);
+            let now_unix = now().max(0) as u64;
+            match action {
+                LeaseCmd::Status => {
+                    let current = lease_status(&path, now_unix)?;
+                    let v = match &current {
+                        None => json!({
+                            "held": false,
+                            "state": null,
+                            "path": path,
+                            "lease": null,
+                        }),
+                        Some((lease, state)) => json!({
+                            "held": *state == stage_core::lease::LeaseState::Active,
+                            "state": state,
+                            "path": path,
+                            "lease": lease,
+                        }),
+                    };
+                    out(cli, &v, || match current {
+                        None => format!("no Mac lease ({})", path.display()),
+                        Some((lease, state)) => format!(
+                            "Mac lease {:?}: owner={} reason={} acquired={} expires={} ({})",
+                            state,
+                            lease.owner,
+                            lease.reason,
+                            lease.acquired_at_unix,
+                            lease.expires_at_unix,
+                            path.display()
+                        ),
+                    });
+                    Ok(0)
+                }
+                LeaseCmd::Acquire {
+                    owner,
+                    reason,
+                    ttl_mins,
+                    force,
+                } => {
+                    let lease = lease_acquire(
+                        &path,
+                        owner,
+                        reason,
+                        ttl_mins.saturating_mul(60),
+                        now_unix,
+                        *force,
+                    )?;
+                    let v = json!({"ok": true, "path": path, "lease": lease});
+                    out(cli, &v, || {
+                        format!(
+                            "Mac lease acquired: owner={} reason={} expires={} ({})",
+                            lease.owner,
+                            lease.reason,
+                            lease.expires_at_unix,
+                            path.display()
+                        )
+                    });
+                    Ok(0)
+                }
+                LeaseCmd::Release { owner, force } => {
+                    lease_release(&path, owner, *force)?;
+                    let v = json!({"ok": true, "path": path, "released": true});
+                    out(cli, &v, || {
+                        format!("Mac lease released ({})", path.display())
+                    });
+                    Ok(0)
+                }
+            }
+        }
         Cmd::Shadow { action } => match action {
             ShadowCmd::Contract {
                 run_id,
