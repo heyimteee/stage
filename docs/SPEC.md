@@ -250,6 +250,7 @@ All commands accept `--json` (machine output) and exit non-zero on failure. Exit
 | `stage profile preset <lean\|realistic\|custom> --name NAME --kind <twin\|shadow> --out FILE` | write a preset Stage profile as TOML or JSON |
 | `stage profile validate FILE` | validate a profile: badges, warnings, errors, estimated RSS, deterministic profile hash; invalid profiles exit 97 via guard refusal |
 | `stage profile diff FILE_A FILE_B` | compare profile hashes, changed fields, toggle additions/removals and RSS delta |
+| `stage profile plan FILE --uid U [--account A --full-name F --approval ID]` | compile a validated profile into a shell-free apply plan (verified 26B131 launchctl/defaults/manual steps, KEEP floor protected, uid >= 502) and, with `--account`, the full provisioning plan with helper create/seed-golden plans (admin requires an approved matching approval ID); refusal exits 97 |
 | `stage evidence list --kind <all\|twin\|shadow\|composite> --limit N` | list Twin `runs/*/verdict.json`, Shadow `shadow/*/verdict.json` and `composite-*.json` newest-first |
 | `stage evidence show ID_OR_PATH` | print one verdict JSON by file path, bundle directory or listed evidence id |
 | `stage evidence prune --kind <twin\|shadow\|composite> --keep N` | prune the oldest entries of one evidence kind to the newest N (missing directories are a no-op) |

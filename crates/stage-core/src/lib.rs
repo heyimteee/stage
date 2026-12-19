@@ -3,6 +3,7 @@
 //! stage account only through the shared jobs folder and the in-stage runner.
 #![forbid(unsafe_code)]
 
+pub mod apply;
 pub mod approvals;
 pub mod composite;
 pub mod config;

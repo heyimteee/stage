@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use stage_core::apply::{compile_apply_plan, compile_provision_plan, ApplyPlan, ProvisionPlan};
 use stage_core::approvals::{
     approvals_path, create_request, decide_request, expire_stale, list_requests, ApprovalKind,
     ApprovalStatus,
@@ -419,6 +420,18 @@ enum ProfileCmd {
     Validate { file: PathBuf },
     /// Diff two profile files
     Diff { file_a: PathBuf, file_b: PathBuf },
+    /// Compile a profile into a shell-free apply plan (and optional provisioning helper plans)
+    Plan {
+        file: PathBuf,
+        #[arg(long)]
+        uid: u32,
+        #[arg(long)]
+        account: Option<String>,
+        #[arg(long)]
+        full_name: Option<String>,
+        #[arg(long)]
+        approval: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -794,7 +807,7 @@ fn cmd_shadow_run(
     Ok(if clean { 0 } else { 1 })
 }
 
-fn cmd_profile(cli: &Cli, action: &ProfileCmd) -> Result<i32> {
+fn cmd_profile(cli: &Cli, action: &ProfileCmd, config_path: Option<&Path>) -> Result<i32> {
     match action {
         ProfileCmd::Catalog => {
             let catalog = builtin_catalog();
@@ -894,6 +907,91 @@ fn cmd_profile(cli: &Cli, action: &ProfileCmd) -> Result<i32> {
                 )
             });
             Ok(0)
+        }
+        ProfileCmd::Plan {
+            file,
+            uid,
+            account,
+            full_name,
+            approval,
+        } => {
+            let profile = load_profile(file).map_err(|error| anyhow!(error))?;
+            if let Some(account) = account {
+                let now_unix = now().max(0) as u64;
+                let approval_request = match approval {
+                    Some(id) => {
+                        let cfg = Config::load(config_path)?;
+                        Some(load_approval_by_id(&approvals_path(&cfg), id, now_unix)?)
+                    }
+                    None => None,
+                };
+                let provision = compile_provision_plan(
+                    &profile,
+                    account,
+                    *uid,
+                    full_name.as_deref().unwrap_or(""),
+                    approval_request.as_ref(),
+                    now_unix,
+                )?;
+                let v = serde_json::to_value(&provision)?;
+                out(cli, &v, || format_provision_plan(&provision));
+                Ok(0)
+            } else {
+                if approval.is_some() || full_name.is_some() {
+                    bail!("--account is required to include helper steps");
+                }
+                let plan = compile_apply_plan(&profile, *uid)?;
+                let v = serde_json::to_value(&plan)?;
+                out(cli, &v, || format_apply_plan(&plan));
+                Ok(0)
+            }
+        }
+    }
+}
+
+fn format_apply_plan(plan: &ApplyPlan) -> String {
+    format!(
+        "profile={} hash={} uid={} kind={} estimated_rss_mb={}\nbadges: {}\nwarnings: {}\ndisable_labels ({}): {}\nenable_labels ({}): {}\nsteps: {} manual_steps: {}",
+        plan.profile_name,
+        plan.profile_hash,
+        plan.uid,
+        plan.kind,
+        plan.estimated_rss_mb,
+        plan.badges.join("; "),
+        plan.warnings.join("; "),
+        plan.disable_labels.len(),
+        plan.disable_labels.join(", "),
+        plan.enable_labels.len(),
+        plan.enable_labels.join(", "),
+        plan.steps.len(),
+        plan.manual_steps.len(),
+    )
+}
+
+fn format_provision_plan(plan: &ProvisionPlan) -> String {
+    let mut lines = vec![format_apply_plan(&plan.apply_plan)];
+    for helper in &plan.helper_plans {
+        lines.push(format!(
+            "helper: {} (requires_approval={} approval_id={})\nargv: {}",
+            helper.summary,
+            helper.requires_approval,
+            helper.approval_id.as_deref().unwrap_or("-"),
+            helper.argv.join(" ")
+        ));
+    }
+    lines.join("\n")
+}
+
+fn load_approval_by_id(
+    path: &Path,
+    id: &str,
+    now_unix: u64,
+) -> Result<stage_core::approvals::ApprovalRequest> {
+    let requests = list_requests(path, None, None, now_unix)?;
+    match requests.into_iter().find(|request| request.id == id) {
+        Some(request) => Ok(request),
+        None => {
+            Err(stage_core::Error::Refused(vec![format!("approval request {id} not found")]).into())
         }
     }
 }
@@ -1705,7 +1803,7 @@ fn main() {
 fn real_main(cli: &Cli) -> Result<i32> {
     // Profile commands are pure/offline and work without a stage.toml config.
     if let Cmd::Profile { action } = &cli.cmd {
-        return cmd_profile(cli, action);
+        return cmd_profile(cli, action, cli.config.as_deref());
     }
     if let Cmd::Doctor { offline } = &cli.cmd {
         return cmd_doctor(cli, cli.config.as_deref(), *offline);
@@ -2122,18 +2220,7 @@ fn real_main(cli: &Cli) -> Result<i32> {
                     other => bail!("unknown helper op: {other}"),
                 };
                 let loaded_approval = match approval {
-                    Some(id) => {
-                        let requests = list_requests(&approvals_path(&cfg), None, None, now_unix)?;
-                        match requests.into_iter().find(|request| request.id == *id) {
-                            Some(request) => Some(request),
-                            None => {
-                                return Err(stage_core::Error::Refused(vec![format!(
-                                    "approval request {id} not found"
-                                )])
-                                .into())
-                            }
-                        }
-                    }
+                    Some(id) => Some(load_approval_by_id(&approvals_path(&cfg), id, now_unix)?),
                     None => None,
                 };
                 let plan = plan_helper_op(helper_op, loaded_approval.as_ref(), now_unix)?;
