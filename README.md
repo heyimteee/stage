@@ -1,28 +1,56 @@
 <p align="center">
-  <img src="assets/logo.svg" alt="Stage logo" width="160">
+  <img src="assets/logo.svg" alt="Stage logo" width="168">
 </p>
 
-# Stage
+<h1 align="center">Stage</h1>
 
-**General-purpose macOS GUI testing software for developers and AI agents: one declarative test definition, three independent execution modes, and auditable evidence.**
+---
 
-Stage runs macOS applications and workflows in disposable sessions instead of disturbing the desktop you are using. It is being built as a native, local macOS test runtime with a scriptable CLI, a local JSON-RPC/NDJSON API, and stdio MCP support. The product direction is defined in [`docs/plan/GRAND-PLAN.md`](docs/plan/GRAND-PLAN.md) and its ten scoped area plans.
+<p align="center">
+  <strong>A general-purpose macOS GUI testing runtime — isolated Shadow, Twin, and Bare sessions with one declarative test contract, auditable evidence, and an agent-first API.</strong>
+</p>
+
+<p align="center">
+  <img alt="status" src="https://img.shields.io/badge/status-planning-blue">
+  <img alt="platform" src="https://img.shields.io/badge/platform-macOS-lightgrey">
+  <img alt="rust" src="https://img.shields.io/badge/Rust-2021-orange">
+  <img alt="license" src="https://img.shields.io/badge/license-UNLICENSED-lightgrey">
+</p>
+
+<p align="center">
+  <a href="#overview">Overview</a> ·
+  <a href="#modes">Modes</a> ·
+  <a href="#workflow">Workflow</a> ·
+  <a href="#architecture">Architecture</a> ·
+  <a href="#safety--evidence">Safety &amp; Evidence</a> ·
+  <a href="#documentation">Documentation</a> ·
+  <a href="#development">Development</a> ·
+  <a href="https://github.com/heyimteee/stage/issues/1">Spec</a>
+</p>
+
+---
+
+## Overview
+
+Stage runs macOS applications and GUI workflows inside disposable sessions instead of interrupting the desktop you are using. It is being built as a native, local macOS testing runtime for developers and AI agents: one declarative test definition, three independent execution modes, deterministic cleanup, and evidence that can be audited offline.
+
+The intentional differences between modes are memory class, isolation level, SIP posture, and the capabilities derived from them. Tests declare requirements from a closed capability catalog and never branch on mode. Stage owns orchestration, leases, sessions, driver operations, artifacts, and evidence; shell scripts and adapters contain only test logic.
+
+The planning set is complete and consistent. The checked-in code is currently the v0 internal baseline being migrated to the architecture below; planned features should not be treated as shipped until their tracking issues are implemented.
 
 ## Modes
 
-Every mode is independently usable. The same test definition, commands, API, and evidence structure apply everywhere; the intentional differences are memory class, isolation level, SIP posture, and the capabilities derived from them.
-
 | Mode | Isolation | SIP posture | Memory class | Display | Intended use |
 |---|---|---|---|---|---|
-| **Shadow** | Existing console session, hidden below the wallpaper, non-activating | Any recognized posture, reported; `full-sip` capability only when observed full | ~30–100 MB incremental | Real physical panel | Real-panel verification, hardware/display checks, fast local iteration |
-| **Twin** | Dedicated hidden Aqua account/session | Any recognized posture, reported; allowed on `custom_without_fs` with `full-sip` observed false | 0 MB at rest; ~1.6–1.8 GB active | Virtual display | Isolated functional and regression runs; secure default |
-| **Bare** | Dedicated hidden Aqua account/session with validated login-safe trim | Required `csrutil enable --without fs` (`custom_without_fs`) | Target ≤550 MB active (interim ≤600 MB; login-safe measurement required before availability) | Virtual display | Low-memory isolated local runs; explicit operator opt-in |
+| **Shadow** | Console session, hidden below the wallpaper, non-activating | Reported; `full-sip` only when observed full | ~30–100 MB incremental | Real physical panel | Real-panel verification, hardware checks, fast local iteration |
+| **Twin** | Dedicated hidden Aqua account/session | Reported; allowed on `custom_without_fs` with `full-sip` observed false | 0 MB at rest; ~1.6–1.8 GB active | Virtual display | Isolated functional and regression runs; secure default |
+| **Bare** | Dedicated hidden Aqua account/session with validated login-safe trim | Required `csrutil enable --without fs` (`custom_without_fs`) | Target ≤550 MB active (interim ≤600 MB; measured before availability) | Virtual display | Low-memory isolated local runs; explicit operator opt-in |
 
-Bare is never enabled automatically. It requires an operator-created per-machine consent record, a protected login/session/capture catalog (never disabled), a pre-login restore guard (`stage-guard`), and repeated fresh-login validation. Stage never changes SIP; RecoveryOS actions remain manual.
+Bare is never enabled automatically. It requires an operator-created per-machine consent record, a protected login/session/capture catalog that is never disabled, a pre-login restore guard, and repeated fresh-login validation. Stage never changes SIP; RecoveryOS actions remain manual.
 
-## One test contract
+## Workflow
 
-Projects declare what to run in `Stagefile.yaml`. The manifest is the source of truth for the CLI, API, MCP, and any future GUI.
+Projects declare what to run in `Stagefile.yaml`:
 
 ```yaml
 version: 1
@@ -36,11 +64,6 @@ modes:
   allowed: [shadow, twin, bare]
   default: twin
 
-environment:
-  display: 1800x1169@120
-  locale: en_US.UTF-8
-  fixture_home: ./fixtures/home
-
 tests:
   - name: settings-flow
     run: ./tests/settings.sh
@@ -53,58 +76,40 @@ tests:
 ```sh
 stage init
 stage modes
-stage doctor
-stage plan --mode bare
-stage test --mode twin settings-flow   # managed: plan → lease → up → tests → evidence → down
+stage plan --mode twin
+stage test --mode twin settings-flow   # plan → lease → up → tests → evidence → down
 stage test --modes shadow,twin,bare --all
 stage evidence show latest
 ```
 
-`stage test` owns lifecycle orchestration: planning, lease acquisition, session creation, setup/teardown, ordered tests, artifact capture, evidence sealing, cleanup, and release. Shell scripts (`.sh`), XCTest/pytest adapters, and future adapters are executable test bodies—not lifecycle managers. They run through the same mode-neutral driver contract and never call `stage up`/`down`, acquire leases, or branch on mode.
-
-Tests declare required capabilities from one closed catalog. Unsupported capabilities fail fast with `capability.missing` before any session or host mutation; unsupported modes are never silently substituted.
+`stage test` owns planning, leasing, session startup, hooks, ordered tests, artifact capture, evidence sealing, cleanup, and teardown. Executable scripts, XCTest, pytest, and future adapters are test bodies; they never call `stage up`/`down` or acquire leases.
 
 ## Architecture
 
-The target v1 runtime is macOS-local, with no network listener and no SSH control plane. Linux is supported as the development/CI environment for OS-neutral core tests against fake backends.
+- **Core contracts and engine** — OS-neutral schemas, mode/capability negotiation, Stagefile planner, errors, lifecycle reducer, journal, leases, cleanup, and evidence staging.
+- **`staged`** — per-user local daemon and single source of live lifecycle state, operations, events, and idempotency.
+- **`stage-viewerd`** — persistent local Screen Sharing/RFB viewer per stage, owning capture and input.
+- **`stage-driver` / `stage-driverd`** — mode-neutral local driver protocol and CLI/in-session agent for app lifecycle, AX, capture, input, clipboard, notifications, windows, and waits.
+- **`stage-helper` / `stage-guard`** — signed, allowlisted privileged helper and pre-login restore guard; no generic root shell and no SIP changes.
+- **`stage` CLI / `stage-mcp`** — thin local clients over one operation registry: JSON envelopes, NDJSON events, and stdio MCP tools.
+- **Future GUI** — thin daemon client consuming the same schemas, never a second source of truth.
 
-| Component | Responsibility |
-|---|---|
-| Core contract crates | Modes/capability negotiation, Stagefile/plan/lock, canonical errors, lifecycle state machine, lease/journal primitives, evidence schemas, RPC/agent API |
-| `staged` | Per-user local daemon; the only owner of live lifecycle state, leases, idempotency, event cursors, and operations |
-| `stage-viewerd` | One persistent Screen Sharing/RFB viewer per stage, owning capture/input and surviving reconnects within grace |
-| `stage-driver` / `stage-driverd` | Mode-neutral driver protocol, CLI client, and in-session agent for app launch, AX, capture, input, clipboard, notifications, windows, waits |
-| `stage-helper` / `stage-guard` | Signed, allowlisted privileged helper and pre-login restore guard; no generic root shell, no SIP changes |
-| `stage` CLI / `stage-mcp` | Thin local clients over the shared operation registry: JSON envelopes, NDJSON events, and stdio MCP tools |
-| Future GUI | Thin daemon client over the same operations and schemas, never a second source of truth |
+The v1 runtime is local to macOS with no network listener or SSH control plane. Linux remains the development and CI environment for OS-neutral core contracts and deterministic fake backends.
 
-The public interaction surface is one operation registry shared by CLI, local Unix-socket RPC v2, NDJSON events, and MCP. Agents can discover modes, plan, run managed tests, follow events, inspect evidence, and clean up without interactive prompts.
+## Safety & evidence
 
-## Evidence, safety, and reliability
+- **Deterministic cleanup** — stop jobs, close capture/viewer, restore labels/profile baseline, verify, log out, remove temporary state, release locks/lease only when safe, and finalize evidence even on failure.
+- **Protected login quorum** — compiled login/session/capture catalog is enforced at validation, compilation, helper execution, preflight, apply, and restore with no bypass.
+- **Least privilege** — shell-free allowlisted helper operations, local-TTY human approvals, operator-only Bare consent, and no automatic SIP or privilege escalation.
+- **Evidence v2** — immutable, integrity-checked per-run bundles with provenance, mode/SIP/display fingerprints, measurements, events, artifacts, cleanup reports, diagnostics, retention, and redaction. Legacy v1 evidence stays readable.
+- **Verification** — cross-mode conformance, fault injection, soak tests, memory benchmarks, and clean-machine install/uninstall are release gates. A check that did not run is never reported as passed.
 
-- **Canonical error contract:** one dotted error catalog and exit-code policy across CLI, RPC, MCP, and evidence; cleanup failures are first-class and never reported as success.
-- **Evidence v2:** immutable, integrity-checked bundles under a per-mode/per-run layout with provenance, mode fingerprints, measurements, events, artifacts, cleanup reports, and redaction. Legacy v1 evidence remains readable.
-- **Safety invariants:** no console-user mutations; no automatic privilege escalation or SIP modification; protected login-quorum/session/capture labels are rejected at validation, compilation, helper execution, and preflight; Bare consent is operator-only; human approvals require local TTY confirmation and are never exposed as agent/MCP decisions.
-- **Deterministic cleanup:** jobs stop, capture/viewer closes, labels restore before logout, residual state is verified, and the host lease is retained if cleanup cannot be verified; evidence finalizes even on failure.
-- **Verification:** cross-mode conformance, fault injection, soak tests, and measured memory budgets are release gates. A check that did not run is never reported as passed.
+## Documentation
 
-## Product direction and current status
-
-The planning set is complete and consistent:
-
-- [`docs/plan/GRAND-PLAN.md`](docs/plan/GRAND-PLAN.md) — product principles, modes, architecture, sprints, and resolved cross-area contracts.
-- [`docs/plan/areas/01-error-model.md`](docs/plan/areas/01-error-model.md)
-- [`docs/plan/areas/02-mode-contract-parity.md`](docs/plan/areas/02-mode-contract-parity.md)
-- [`docs/plan/areas/03-stagefile-declarative.md`](docs/plan/areas/03-stagefile-declarative.md)
-- [`docs/plan/areas/04-runtime-architecture.md`](docs/plan/areas/04-runtime-architecture.md)
-- [`docs/plan/areas/05-generic-driver-adapters.md`](docs/plan/areas/05-generic-driver-adapters.md)
-- [`docs/plan/areas/06-security-sip-trim-safety.md`](docs/plan/areas/06-security-sip-trim-safety.md)
-- [`docs/plan/areas/07-agent-api-protocol.md`](docs/plan/areas/07-agent-api-protocol.md)
-- [`docs/plan/areas/08-cli-onboarding-lifecycle.md`](docs/plan/areas/08-cli-onboarding-lifecycle.md)
-- [`docs/plan/areas/09-evidence-observability.md`](docs/plan/areas/09-evidence-observability.md)
-- [`docs/plan/areas/10-reliability-conformance.md`](docs/plan/areas/10-reliability-conformance.md)
-
-The checked-in codebase is still the v0 internal Stage baseline being refactored into the product architecture above; planned capabilities should not be treated as shipped until their tracking issues are implemented. Implementation tracking lives in GitHub Issues: the consolidated spec is [#1](https://github.com/heyimteee/stage/issues/1), with vertical-slice tickets linked as its sub-issues. Current v0 contract and lab notes remain in [`docs/SPEC.md`](docs/SPEC.md), [`docs/STANDALONE-ARCHITECTURE.md`](docs/STANDALONE-ARCHITECTURE.md), and the Shadow docs.
+- [Grand Plan](docs/plan/GRAND-PLAN.md) — product principles, architecture, sprints, and resolved contracts.
+- Planning areas: [01 Error model](docs/plan/areas/01-error-model.md) · [02 Mode contract](docs/plan/areas/02-mode-contract-parity.md) · [03 Stagefile](docs/plan/areas/03-stagefile-declarative.md) · [04 Runtime](docs/plan/areas/04-runtime-architecture.md) · [05 Driver](docs/plan/areas/05-generic-driver-adapters.md) · [06 Security](docs/plan/areas/06-security-sip-trim-safety.md) · [07 Agent API](docs/plan/areas/07-agent-api-protocol.md) · [08 CLI/onboarding](docs/plan/areas/08-cli-onboarding-lifecycle.md) · [09 Evidence](docs/plan/areas/09-evidence-observability.md) · [10 Reliability](docs/plan/areas/10-reliability-conformance.md)
+- Implementation tracking: [Spec #1](https://github.com/heyimteee/stage/issues/1) and its sub-issue tickets.
+- Current v0 references: [SPEC](docs/SPEC.md) · [Standalone architecture](docs/STANDALONE-ARCHITECTURE.md) · [Shadow spec](docs/SHADOW-SPEC.md) · [Shadow Phase 2](docs/SHADOW-PHASE2-GLANCE.md)
 
 ## Development
 
@@ -113,7 +118,7 @@ cargo test --workspace
 cargo build --release -p stage
 ```
 
-The workspace uses Rust with `#![forbid(unsafe_code)]` in OS-neutral and helper crates. See `AGENTS.md` for contributor safety rules.
+The workspace uses Rust with `#![forbid(unsafe_code)]` in OS-neutral and helper crates. See [`AGENTS.md`](AGENTS.md) for contributor safety rules.
 
 ## License
 

@@ -1,66 +1,72 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-labelledby="title desc">
   <title id="title">Stage logo</title>
-  <desc id="desc">Abstract pastel calico cat lying lazily in a horizontal S shape, drawn with soft shapes and negative space.</desc>
+  <desc id="desc">A cute white, black, and orange calico cat lying lazily with its body curved into the letter S.</desc>
   <defs>
-    <clipPath id="tile">
-      <rect x="0" y="0" width="512" height="512" rx="128"/>
+    <clipPath id="tile-clip">
+      <rect width="512" height="512" rx="118"/>
     </clipPath>
-    <mask id="cat-body" maskUnits="userSpaceOnUse" x="0" y="0" width="512" height="512">
+    <mask id="body-mask" maskUnits="userSpaceOnUse" x="0" y="0" width="512" height="512">
       <path d="M 318 120 C 220 88 150 170 210 232 C 260 284 320 284 356 332 C 398 388 330 438 236 398"
-            transform="rotate(90 256 256)" fill="none" stroke="#fff" stroke-width="84" stroke-linecap="round" stroke-linejoin="round"/>
-      <path d="M 318 120 C 220 88 150 170 210 232 C 260 284 320 284 356 332 C 398 388 330 438 236 398"
-            transform="rotate(90 256 256)" fill="none" stroke="#000" stroke-width="22" stroke-linecap="round" stroke-linejoin="round"/>
+            transform="rotate(90 256 256)" fill="none" stroke="#fff" stroke-width="88" stroke-linecap="round" stroke-linejoin="round"/>
     </mask>
-    <mask id="cat-tail" maskUnits="userSpaceOnUse" x="0" y="0" width="512" height="512">
-      <path d="M 382 322 C 430 344 470 306 448 258" fill="none" stroke="#fff" stroke-width="30" stroke-linecap="round"/>
+    <mask id="tail-mask" maskUnits="userSpaceOnUse" x="0" y="0" width="512" height="512">
+      <path d="M 366 326 C 428 346 464 378 444 414 C 428 440 392 432 378 406" fill="none" stroke="#fff" stroke-width="28" stroke-linecap="round"/>
     </mask>
-    <mask id="cat-head" maskUnits="userSpaceOnUse" x="0" y="0" width="512" height="512">
-      <g transform="rotate(-8 142 250)">
-        <circle cx="142" cy="250" r="66" fill="#fff"/>
-        <path d="M 86 216 L 92 154 L 132 194 Z" fill="#fff"/>
-        <path d="M 156 190 L 196 148 L 204 212 Z" fill="#fff"/>
+    <mask id="head-mask" maskUnits="userSpaceOnUse" x="0" y="0" width="512" height="512">
+      <g transform="rotate(-7 140 250)">
+        <path d="M 92 154 L 84 214 C 76 249 97 300 140 312 C 183 300 204 249 196 214 L 196 151 L 158 191 C 149 188 138 188 129 193 Z" fill="#fff"/>
       </g>
     </mask>
   </defs>
 
-  <g clip-path="url(#tile)">
-    <rect width="512" height="512" fill="#D2EBDD"/>
-    <!-- lazy calico body forming a horizontal S; the thin S cutout is true negative space -->
-    <g mask="url(#cat-body)">
-      <rect width="512" height="512" fill="#FFF9EF"/>
-      <ellipse cx="346" cy="210" rx="88" ry="64" fill="#F4B79E" transform="rotate(24 346 210)"/>
-      <ellipse cx="272" cy="300" rx="74" ry="52" fill="#C9B7DE" transform="rotate(-18 272 300)"/>
-      <ellipse cx="384" cy="342" rx="64" ry="48" fill="#E8A8B8" transform="rotate(16 384 342)"/>
-      <ellipse cx="178" cy="282" rx="56" ry="42" fill="#F6D6A8" transform="rotate(-22 178 282)"/>
+  <g clip-path="url(#tile-clip)">
+    <rect width="512" height="512" fill="#F3EDE2"/>
+
+    <!-- tail behind body: dark outline, white base, calico patches -->
+    <path d="M 366 326 C 428 346 464 378 444 414 C 428 440 392 432 378 406" fill="none" stroke="#262324" stroke-width="38" stroke-linecap="round"/>
+    <path d="M 366 326 C 428 346 464 378 444 414 C 428 440 392 432 378 406" fill="none" stroke="#FFFDF8" stroke-width="28" stroke-linecap="round"/>
+    <g mask="url(#tail-mask)">
+      <ellipse cx="440" cy="405" rx="28" ry="24" fill="#F28C3C" transform="rotate(20 440 405)"/>
+      <ellipse cx="424" cy="360" rx="19" ry="25" fill="#1C1A1B" transform="rotate(-24 424 360)"/>
     </g>
 
-    <!-- curling tail with a calico patch -->
-    <g mask="url(#cat-tail)">
-      <rect width="512" height="512" fill="#FFF9EF"/>
-      <ellipse cx="450" cy="278" rx="34" ry="46" fill="#F4B79E" transform="rotate(20 450 278)"/>
+    <!-- S-curved calico body with dark outline -->
+    <path d="M 318 120 C 220 88 150 170 210 232 C 260 284 320 284 356 332 C 398 388 330 438 236 398"
+          transform="rotate(90 256 256)" fill="none" stroke="#262324" stroke-width="98" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M 318 120 C 220 88 150 170 210 232 C 260 284 320 284 356 332 C 398 388 330 438 236 398"
+          transform="rotate(90 256 256)" fill="none" stroke="#FFFDF8" stroke-width="88" stroke-linecap="round" stroke-linejoin="round"/>
+    <g mask="url(#body-mask)">
+      <ellipse cx="350" cy="214" rx="74" ry="55" fill="#F28C3C" transform="rotate(22 350 214)"/>
+      <ellipse cx="368" cy="347" rx="44" ry="31" fill="#F28C3C" transform="rotate(18 368 347)"/>
+      <ellipse cx="208" cy="343" rx="38" ry="30" fill="#1C1A1B" transform="rotate(-15 208 343)"/>
+      <ellipse cx="396" cy="294" rx="22" ry="28" fill="#1C1A1B" transform="rotate(10 396 294)"/>
     </g>
 
-    <!-- calico head -->
-    <g mask="url(#cat-head)">
-      <rect width="512" height="512" fill="#FFF9EF"/>
-      <ellipse cx="112" cy="204" rx="58" ry="54" fill="#F4B79E"/>
-      <ellipse cx="182" cy="232" rx="42" ry="56" fill="#C9B7DE" transform="rotate(18 182 232)"/>
-      <ellipse cx="126" cy="286" rx="46" ry="34" fill="#F6D6A8"/>
+    <!-- calico head: white base, orange/black patches, dark outline -->
+    <g mask="url(#head-mask)">
+      <rect width="512" height="512" fill="#FFFDF8"/>
+      <ellipse cx="103" cy="201" rx="48" ry="56" fill="#F28C3C" transform="rotate(-14 103 201)"/>
+      <ellipse cx="112" cy="286" rx="30" ry="22" fill="#F28C3C" transform="rotate(-8 112 286)"/>
+      <ellipse cx="180" cy="195" rx="25" ry="31" fill="#1C1A1B" transform="rotate(18 180 195)"/>
+    </g>
+    <g transform="rotate(-7 140 250)" fill="none" stroke="#262324" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M 92 154 L 84 214 C 76 249 97 300 140 312 C 183 300 204 249 196 214 L 196 151 L 158 191 C 149 188 138 188 129 193 Z" stroke-width="5.5"/>
     </g>
 
     <!-- face -->
-    <g transform="rotate(-8 142 250)" fill="none" stroke="#66515D" stroke-linecap="round">
-      <path d="M 112 252 Q 120 260 128 252" stroke-width="5.5"/>
-      <path d="M 154 248 Q 162 256 170 248" stroke-width="5.5"/>
-      <path d="M 136 268 Q 142 274 148 268" stroke-width="4.5"/>
-      <path d="M 142 274 Q 136 284 128 280" stroke-width="3.5"/>
-      <path d="M 142 274 Q 149 284 157 280" stroke-width="3.5"/>
+    <g transform="rotate(-7 140 250)" fill="none" stroke="#262324" stroke-linecap="round">
+      <path d="M 111 252 Q 119 260 127 252" stroke-width="5.5"/>
+      <path d="M 153 249 Q 161 257 169 249" stroke-width="5.5"/>
+      <path d="M 136 267 Q 141 272 146 267" stroke-width="4.2"/>
+      <path d="M 140 272 Q 135 280 129 277" stroke-width="3.4"/>
+      <path d="M 142 272 Q 148 280 155 277" stroke-width="3.4"/>
     </g>
-    <ellipse cx="112" cy="274" rx="11" ry="7" fill="#F3B7BE" opacity="0.72" transform="rotate(-8 112 274)"/>
-    <ellipse cx="180" cy="268" rx="11" ry="7" fill="#F3B7BE" opacity="0.72" transform="rotate(-8 180 268)"/>
+    <path d="M 135 262 Q 140 259 145 262 Q 143 267 140 269 Q 138 267 135 262 Z" fill="#F28C3C"/>
 
-    <!-- little tucked paw -->
-    <path d="M 176 350 Q 158 376 188 384 Q 212 388 220 362 Z" fill="#FFF9EF"/>
-    <path d="M 190 368 Q 196 374 203 369" fill="none" stroke="#D9BFAE" stroke-width="4" stroke-linecap="round"/>
+    <!-- tucked front paws -->
+    <path d="M 205 374 Q 191 395 213 404 Q 236 409 244 385 Z" fill="#FFFDF8" stroke="#262324" stroke-width="4.5" stroke-linejoin="round"/>
+    <path d="M 216 393 Q 222 399 229 394" fill="none" stroke="#262324" stroke-width="3.2" stroke-linecap="round"/>
+    <path d="M 249 382 Q 242 404 264 409 Q 286 411 290 388 Z" fill="#FFFDF8" stroke="#262324" stroke-width="4.5" stroke-linejoin="round"/>
+    <path d="M 262 397 Q 268 403 275 398" fill="none" stroke="#262324" stroke-width="3.2" stroke-linecap="round"/>
   </g>
 </svg>
