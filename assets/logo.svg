@@ -1,0 +1,66 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-labelledby="title desc">
+  <title id="title">Stage logo</title>
+  <desc id="desc">Abstract pastel calico cat lying lazily in a horizontal S shape, drawn with soft shapes and negative space.</desc>
+  <defs>
+    <clipPath id="tile">
+      <rect x="0" y="0" width="512" height="512" rx="128"/>
+    </clipPath>
+    <mask id="cat-body" maskUnits="userSpaceOnUse" x="0" y="0" width="512" height="512">
+      <path d="M 318 120 C 220 88 150 170 210 232 C 260 284 320 284 356 332 C 398 388 330 438 236 398"
+            transform="rotate(90 256 256)" fill="none" stroke="#fff" stroke-width="84" stroke-linecap="round" stroke-linejoin="round"/>
+      <path d="M 318 120 C 220 88 150 170 210 232 C 260 284 320 284 356 332 C 398 388 330 438 236 398"
+            transform="rotate(90 256 256)" fill="none" stroke="#000" stroke-width="22" stroke-linecap="round" stroke-linejoin="round"/>
+    </mask>
+    <mask id="cat-tail" maskUnits="userSpaceOnUse" x="0" y="0" width="512" height="512">
+      <path d="M 382 322 C 430 344 470 306 448 258" fill="none" stroke="#fff" stroke-width="30" stroke-linecap="round"/>
+    </mask>
+    <mask id="cat-head" maskUnits="userSpaceOnUse" x="0" y="0" width="512" height="512">
+      <g transform="rotate(-8 142 250)">
+        <circle cx="142" cy="250" r="66" fill="#fff"/>
+        <path d="M 86 216 L 92 154 L 132 194 Z" fill="#fff"/>
+        <path d="M 156 190 L 196 148 L 204 212 Z" fill="#fff"/>
+      </g>
+    </mask>
+  </defs>
+
+  <g clip-path="url(#tile)">
+    <rect width="512" height="512" fill="#D2EBDD"/>
+    <!-- lazy calico body forming a horizontal S; the thin S cutout is true negative space -->
+    <g mask="url(#cat-body)">
+      <rect width="512" height="512" fill="#FFF9EF"/>
+      <ellipse cx="346" cy="210" rx="88" ry="64" fill="#F4B79E" transform="rotate(24 346 210)"/>
+      <ellipse cx="272" cy="300" rx="74" ry="52" fill="#C9B7DE" transform="rotate(-18 272 300)"/>
+      <ellipse cx="384" cy="342" rx="64" ry="48" fill="#E8A8B8" transform="rotate(16 384 342)"/>
+      <ellipse cx="178" cy="282" rx="56" ry="42" fill="#F6D6A8" transform="rotate(-22 178 282)"/>
+    </g>
+
+    <!-- curling tail with a calico patch -->
+    <g mask="url(#cat-tail)">
+      <rect width="512" height="512" fill="#FFF9EF"/>
+      <ellipse cx="450" cy="278" rx="34" ry="46" fill="#F4B79E" transform="rotate(20 450 278)"/>
+    </g>
+
+    <!-- calico head -->
+    <g mask="url(#cat-head)">
+      <rect width="512" height="512" fill="#FFF9EF"/>
+      <ellipse cx="112" cy="204" rx="58" ry="54" fill="#F4B79E"/>
+      <ellipse cx="182" cy="232" rx="42" ry="56" fill="#C9B7DE" transform="rotate(18 182 232)"/>
+      <ellipse cx="126" cy="286" rx="46" ry="34" fill="#F6D6A8"/>
+    </g>
+
+    <!-- face -->
+    <g transform="rotate(-8 142 250)" fill="none" stroke="#66515D" stroke-linecap="round">
+      <path d="M 112 252 Q 120 260 128 252" stroke-width="5.5"/>
+      <path d="M 154 248 Q 162 256 170 248" stroke-width="5.5"/>
+      <path d="M 136 268 Q 142 274 148 268" stroke-width="4.5"/>
+      <path d="M 142 274 Q 136 284 128 280" stroke-width="3.5"/>
+      <path d="M 142 274 Q 149 284 157 280" stroke-width="3.5"/>
+    </g>
+    <ellipse cx="112" cy="274" rx="11" ry="7" fill="#F3B7BE" opacity="0.72" transform="rotate(-8 112 274)"/>
+    <ellipse cx="180" cy="268" rx="11" ry="7" fill="#F3B7BE" opacity="0.72" transform="rotate(-8 180 268)"/>
+
+    <!-- little tucked paw -->
+    <path d="M 176 350 Q 158 376 188 384 Q 212 388 220 362 Z" fill="#FFF9EF"/>
+    <path d="M 190 368 Q 196 374 203 369" fill="none" stroke="#D9BFAE" stroke-width="4" stroke-linecap="round"/>
+  </g>
+</svg>

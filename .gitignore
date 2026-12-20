@@ -1,3 +1,4 @@
 /target
 *.png
 /evidence
+!assets/logo.png
