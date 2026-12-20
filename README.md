@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/logo.svg" alt="Stage logo" width="168">
+  <img src="assets/logo.svg?v=4135eaf" alt="Stage logo" width="168">
 </p>
 
 <h1 align="center">Stage</h1>
