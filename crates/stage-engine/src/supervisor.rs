@@ -144,6 +144,40 @@ fn now_unix() -> u64 {
         .unwrap_or(0)
 }
 
+enum CappedLedgerLine {
+    Eof,
+    Line,
+    TooLong,
+}
+
+fn read_capped_ledger_line(
+    reader: &mut impl BufRead,
+    max_bytes: usize,
+    output: &mut Vec<u8>,
+) -> std::io::Result<CappedLedgerLine> {
+    output.clear();
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            return Ok(if output.is_empty() {
+                CappedLedgerLine::Eof
+            } else {
+                CappedLedgerLine::Line
+            });
+        }
+        let newline = available.iter().position(|byte| *byte == b'\n');
+        let take = newline.map_or(available.len(), |index| index + 1);
+        if output.len().saturating_add(take) > max_bytes {
+            return Ok(CappedLedgerLine::TooLong);
+        }
+        output.extend_from_slice(&available[..take]);
+        reader.consume(take);
+        if newline.is_some() {
+            return Ok(CappedLedgerLine::Line);
+        }
+    }
+}
+
 impl ProcessLedger {
     pub fn new(path: impl Into<PathBuf>) -> Self {
         Self { path: path.into() }
@@ -192,18 +226,19 @@ impl ProcessLedger {
         let mut pending_error: Option<StageError> = None;
         loop {
             let mut line = Vec::new();
-            let read = reader
-                .read_until(b'\n', &mut line)
+            let capped = read_capped_ledger_line(&mut reader, MAX_LEDGER_LINE_BYTES, &mut line)
                 .map_err(|error| ledger_error(format!("read process ledger: {error}")))?;
-            if read == 0 {
-                break;
+            match capped {
+                CappedLedgerLine::Eof => break,
+                CappedLedgerLine::TooLong => {
+                    return Err(ledger_error(format!(
+                        "process ledger line {} exceeds {MAX_LEDGER_LINE_BYTES} bytes",
+                        line_number + 1
+                    )))
+                }
+                CappedLedgerLine::Line => {}
             }
             line_number += 1;
-            if line.len() > MAX_LEDGER_LINE_BYTES {
-                return Err(ledger_error(format!(
-                    "process ledger line {line_number} exceeds {MAX_LEDGER_LINE_BYTES} bytes"
-                )));
-            }
             let text = match String::from_utf8(line) {
                 Ok(text) => text,
                 Err(_) => {

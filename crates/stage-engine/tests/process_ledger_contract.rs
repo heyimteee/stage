@@ -253,7 +253,7 @@ fn stop_live_waits_for_whole_group_to_die_after_term_and_kill() {
 fn ledger_read_rejects_oversized_line() {
     let root = temp_root("oversized");
     let path = root.join("processes.jsonl");
-    let text = "x".repeat(stage_engine::supervisor::MAX_LEDGER_LINE_BYTES + 16);
+    let text = "x".repeat(8 * 1024 * 1024);
     fs::write(&path, format!("{text}\n")).unwrap();
     let error = ProcessLedger::new(&path).read_all().unwrap_err();
     assert_eq!(error.code, stage_core::error::ErrorCode::HostIoError);

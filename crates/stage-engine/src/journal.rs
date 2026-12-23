@@ -154,6 +154,40 @@ fn repair_journal_tail(path: &Path) -> Result<(), StageError> {
         .map_err(|error| journal_error(format!("sync repaired journal: {error}")))
 }
 
+enum CappedLine {
+    Eof,
+    Line,
+    TooLong,
+}
+
+fn read_capped_line(
+    reader: &mut impl BufRead,
+    max_bytes: usize,
+    output: &mut Vec<u8>,
+) -> std::io::Result<CappedLine> {
+    output.clear();
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            return Ok(if output.is_empty() {
+                CappedLine::Eof
+            } else {
+                CappedLine::Line
+            });
+        }
+        let newline = available.iter().position(|byte| *byte == b'\n');
+        let take = newline.map_or(available.len(), |index| index + 1);
+        if output.len().saturating_add(take) > max_bytes {
+            return Ok(CappedLine::TooLong);
+        }
+        output.extend_from_slice(&available[..take]);
+        reader.consume(take);
+        if newline.is_some() {
+            return Ok(CappedLine::Line);
+        }
+    }
+}
+
 fn for_each_journal_entry(
     path: &Path,
     mut handle: impl FnMut(JournalEntry) -> Result<(), StageError>,
@@ -168,18 +202,19 @@ fn for_each_journal_entry(
     let mut pending_error: Option<StageError> = None;
     loop {
         let mut line = Vec::new();
-        let read = reader
-            .read_until(b'\n', &mut line)
+        let capped = read_capped_line(&mut reader, MAX_JOURNAL_LINE_BYTES, &mut line)
             .map_err(|error| journal_error(format!("read journal: {error}")))?;
-        if read == 0 {
-            break;
+        match capped {
+            CappedLine::Eof => break,
+            CappedLine::TooLong => {
+                return Err(journal_error(format!(
+                    "journal line {} exceeds {MAX_JOURNAL_LINE_BYTES} bytes",
+                    line_number + 1
+                )))
+            }
+            CappedLine::Line => {}
         }
         line_number += 1;
-        if line.len() > MAX_JOURNAL_LINE_BYTES {
-            return Err(journal_error(format!(
-                "journal line {line_number} exceeds {MAX_JOURNAL_LINE_BYTES} bytes"
-            )));
-        }
         let text = match String::from_utf8(line) {
             Ok(text) => text,
             Err(_) => {

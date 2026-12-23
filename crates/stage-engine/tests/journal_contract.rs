@@ -70,7 +70,7 @@ fn journal_read_rejects_oversized_line() {
     let mut text = String::from(
         "{\"schema_version\":1,\"ts_unix\":1,\"op_id\":\"op\",\"kind\":\"phase\",\"phase\":\"",
     );
-    text.push_str(&"a".repeat(stage_engine::journal::MAX_JOURNAL_LINE_BYTES + 16));
+    text.push_str(&"a".repeat(8 * 1024 * 1024));
     text.push_str("\"}\n");
     fs::write(&path, text).unwrap();
     let error = Journal::new(&path).read_all().unwrap_err();
