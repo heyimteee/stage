@@ -80,7 +80,13 @@ Modes differ only in isolation level and SIP posture; they never differ in what 
 mode provides the full Stage feature set, and in every mode the owner keeps using the Mac
 undisturbed. A capability may be unavailable only because of an observed host fact (for example a
 Mac without a notch), never because of the selected mode. This principle supersedes any
-mode-specific capability difference elsewhere in the plan. v1 runtime is macOS-host-only/local
+mode-specific capability difference elsewhere in the plan.
+
+macOS shows only the console session on the built-in panel, so the isolated Twin and Bare sessions
+present the panel through a virtual display matching its size, backing scale and 120 Hz refresh,
+with the notch safe area supplied to the app. Every panel, notch, refresh and performance fact in
+evidence records its fidelity, `native` or `emulated`; a test that requires native panel fidelity
+fails with a clear reason in Twin or Bare and never passes on emulation. v1 runtime is macOS-host-only/local
 (Linux is dev/CI for core/fake tests only).
 
 ## 5. Declarative Stagefile
