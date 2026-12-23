@@ -811,6 +811,7 @@ name = "stage-policy"
 version = "0.1.0"
 dependencies = [
  "regex",
+ "syn 2.0.119",
  "toml",
 ]
 

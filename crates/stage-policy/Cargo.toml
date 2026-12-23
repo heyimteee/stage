@@ -11,4 +11,5 @@ workspace = true
 
 [dependencies]
 regex = "1"
+syn = { version = "2", features = ["full", "visit"] }
 toml = "0.8"
