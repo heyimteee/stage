@@ -271,16 +271,18 @@ fn mcp_stdio_initialize_tools_pagination_schemas_annotations_and_exclusions() {
         modes["outputSchema"]["$defs"]["capabilityResult"]["properties"]["status"]["enum"],
         json!(["available", "unavailable", "unprobed"])
     );
-    assert!(modes["outputSchema"]["properties"]["result"]["properties"]
-        ["capability_results"]
-        .is_object());
+    assert!(
+        modes["outputSchema"]["properties"]["result"]["properties"]["capability_results"]
+            .is_object()
+    );
     let test_tool = tools
         .iter()
         .find(|tool| tool["name"] == "stage_test")
         .unwrap();
-    assert!(test_tool["outputSchema"]["properties"]["result"]["properties"]
-        ["capability_results"]
-        .is_object());
+    assert!(
+        test_tool["outputSchema"]["properties"]["result"]["properties"]["capability_results"]
+            .is_object()
+    );
 
     let invalid = h.call_tool(20, "stage_click", json!({"x": 1}));
     assert_eq!(invalid["error"]["code"], -32602, "{invalid}");
