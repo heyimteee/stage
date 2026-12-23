@@ -955,14 +955,6 @@ impl CapabilityResult {
         }
     }
 
-    pub fn is_available(&self) -> bool {
-        matches!(self.state, CapabilityState::Available { .. })
-    }
-
-    pub fn is_unprobed(&self) -> bool {
-        matches!(self.state, CapabilityState::Unprobed { .. })
-    }
-
     pub fn fidelity(&self) -> Option<CapabilityFidelity> {
         match &self.state {
             CapabilityState::Available { fidelity, .. } => Some(*fidelity),
@@ -1003,13 +995,6 @@ impl CapabilityResult {
 
     pub fn observed_fidelity(&self) -> Option<CapabilityFidelity> {
         self.fidelity()
-    }
-
-    pub fn expected(&self) -> Option<&ExpectedDelivery> {
-        match &self.state {
-            CapabilityState::Unprobed { expected } => Some(expected),
-            _ => None,
-        }
     }
 }
 
@@ -2362,20 +2347,6 @@ impl ModeObservation {
         self.capabilities.get(id.as_str())
     }
 
-    pub fn capability_available(&self, id: CapabilityId) -> bool {
-        self.capability(id)
-            .map(|observation| observation.is_available())
-            .unwrap_or(false)
-    }
-
-    pub fn available_capabilities(&self) -> Vec<CapabilityId> {
-        CapabilityId::ALL
-            .iter()
-            .copied()
-            .filter(|id| self.capability_available(*id))
-            .collect()
-    }
-
     pub fn capability_results(&self) -> BTreeMap<String, CapabilityResult> {
         self.capabilities.clone()
     }
@@ -2836,10 +2807,6 @@ impl RequirementSet {
     pub fn is_empty(&self) -> bool {
         self.requirements.is_empty()
     }
-
-    pub fn required_fidelity(&self, capability: CapabilityId) -> Option<CapabilityFidelity> {
-        self.requirements.get(&capability).copied().flatten()
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -3141,6 +3108,7 @@ mod tests {
     use super::*;
     use crate::error::ErrorClass;
     use serde_json::Value;
+    use std::collections::BTreeSet;
 
     fn observed<T>(value: T) -> Observation<T> {
         Observation::observed(value, ObservationSource::HostProbe, 1_700_000_000)
@@ -3248,21 +3216,34 @@ mod tests {
     }
 
     #[test]
-    fn capability_catalog_definition_has_no_mode_list() {
-        let source = include_str!("mode.rs");
-        let start = source
-            .find("define_capabilities!(")
-            .expect("macro invocation");
-        let end = start + source[start..].find("\n);").expect("macro terminator");
-        let definition = &source[start..end];
-        assert!(!definition.contains("modes"));
-        assert!(!definition.contains("ModeId"));
-        let catalog = capability_catalog();
-        let value = serde_json::to_value(&catalog).unwrap();
-        for entry in value.as_array().expect("catalog array") {
-            assert!(entry.get("available_in").is_none());
-            assert!(entry.get("modes").is_none());
+    fn capability_catalog_type_has_no_mode_field_and_resolves_every_id() {
+        let CapabilitySpec {
+            id,
+            id_str,
+            description,
+        } = CAPABILITY_SPECS[0];
+        assert_eq!(id.as_str(), id_str);
+        assert!(!description.is_empty());
+        let catalog = serde_json::to_value(capability_catalog()).unwrap();
+        let keys: BTreeSet<&str> = catalog[0]
+            .as_object()
+            .expect("catalog entry")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(keys, BTreeSet::from(["description", "id"]));
+        let inputs = resolution_inputs(
+            ModeId::Twin,
+            &HostFacts::unprobed(),
+            PresentationDescriptor::virtual_display(DisplayDescriptor::virtual_canonical()),
+            DeclaredMechanisms::default(),
+            AppCooperation::Unknown,
+        );
+        let results = resolve_capabilities(&inputs);
+        for capability in CapabilityId::ALL {
+            assert!(results.contains_key(capability.as_str()));
         }
+        assert_eq!(results.len(), CapabilityId::ALL.len());
     }
 
     #[test]
@@ -3282,7 +3263,7 @@ mod tests {
                     "mode {} capability {id}",
                     entry.id
                 );
-                assert!(!result.is_available());
+                assert_eq!(result.status(), CapabilityStatus::Unprobed);
                 assert_eq!(result.fidelity(), None);
                 assert!(result.observed_fidelity().is_none());
                 assert!(result.observation_source().is_none());
@@ -4231,7 +4212,11 @@ mod tests {
         let bare = observe(ModeId::Bare, &bare_facts(SipPosture::CustomWithoutFs));
         assert!(bare.available, "{:?}", bare.reason_code);
         assert!(bare.sip.satisfied);
-        assert!(bare.capability_available(CapabilityId::BareTrim));
+        assert_eq!(
+            bare.capability(CapabilityId::BareTrim)
+                .map(|cap| cap.status()),
+            Some(CapabilityStatus::Available)
+        );
 
         let wrong_sip = observe(ModeId::Bare, &facts(SipPosture::Full));
         assert!(!wrong_sip.available);
@@ -4630,41 +4615,67 @@ mod tests {
         }
         let set = RequirementSet::from_requirements([native]);
         assert_eq!(
-            set.required_fidelity(CapabilityId::PhysicalPanel),
+            set.requirements
+                .get(&CapabilityId::PhysicalPanel)
+                .copied()
+                .flatten(),
             Some(CapabilityFidelity::Native)
         );
     }
 
     #[test]
-    fn capability_result_wire_shape_rejects_inconsistent_available_and_unavailable() {
-        let available: CapabilityResult = serde_json::from_value(serde_json::json!({
-            "status": "available",
-            "fidelity": "native",
-            "expected_fidelity": null,
-            "mechanism": "Aqua GUI session",
-            "observation_source": "host_probe",
-            "reason": null
-        }))
-        .expect("valid available");
-        assert_eq!(available.fidelity(), Some(CapabilityFidelity::Native));
-        let unavailable: CapabilityResult = serde_json::from_value(serde_json::json!({
-            "status": "unavailable",
-            "fidelity": null,
-            "expected_fidelity": null,
-            "mechanism": null,
-            "observation_source": "host_probe",
-            "reason": "host has no Aqua GUI session"
-        }))
-        .expect("valid unavailable");
-        assert_eq!(unavailable.status(), CapabilityStatus::Unavailable);
-        let invalid = serde_json::from_value::<CapabilityResult>(serde_json::json!({
-            "status": "available",
-            "fidelity": null,
-            "expected_fidelity": null,
-            "mechanism": "x",
-            "observation_source": "host_probe",
-            "reason": null
-        }));
-        assert!(invalid.is_err());
+    fn capability_result_wire_shape_round_trips_both_states() {
+        for payload in [
+            serde_json::json!({
+                "status": "available",
+                "fidelity": "native",
+                "expected_fidelity": null,
+                "mechanism": "Aqua GUI session",
+                "observation_source": "host_probe",
+                "reason": null
+            }),
+            serde_json::json!({
+                "status": "unavailable",
+                "fidelity": null,
+                "expected_fidelity": null,
+                "mechanism": null,
+                "observation_source": "host_probe",
+                "reason": "host has no Aqua GUI session"
+            }),
+            serde_json::json!({
+                "status": "unprobed",
+                "fidelity": null,
+                "expected_fidelity": "emulated",
+                "mechanism": "virtual display",
+                "observation_source": null,
+                "reason": null
+            }),
+        ] {
+            let result: CapabilityResult =
+                serde_json::from_value(payload.clone()).expect("valid wire result");
+            assert_eq!(serde_json::to_value(&result).unwrap(), payload);
+        }
+        assert!(
+            serde_json::from_value::<CapabilityResult>(serde_json::json!({
+                "status": "available",
+                "fidelity": null,
+                "expected_fidelity": null,
+                "mechanism": "x",
+                "observation_source": "host_probe",
+                "reason": null
+            }))
+            .is_err()
+        );
+        assert!(
+            serde_json::from_value::<CapabilityResult>(serde_json::json!({
+                "status": "unavailable",
+                "fidelity": "native",
+                "expected_fidelity": null,
+                "mechanism": null,
+                "observation_source": "host_probe",
+                "reason": "x"
+            }))
+            .is_err()
+        );
     }
 }

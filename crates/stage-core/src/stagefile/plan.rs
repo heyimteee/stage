@@ -537,14 +537,12 @@ fn push_refusal(
 }
 
 fn incompatible_option_refusals(
-    manifest: &NormalizedManifest,
     inputs: &PlanInputs,
     mode: ModeId,
     profile_name: &str,
     profile: &ProfileSpec,
 ) -> Vec<PlanRefusal> {
     let mut refusals = Vec::new();
-    let _ = manifest;
     if mode == ModeId::Shadow {
         if profile.golden_home {
             push_refusal(
@@ -804,7 +802,7 @@ pub fn build_plan(
             continue;
         }
         let option_refusals =
-            incompatible_option_refusals(manifest, inputs, *mode, &profile_name, profile_spec);
+            incompatible_option_refusals(inputs, *mode, &profile_name, profile_spec);
         let blocked_by_option = !option_refusals.is_empty();
         if blocked_by_option {
             refusals.extend(option_refusals.clone());
@@ -964,7 +962,7 @@ pub fn build_plan(
                 .cloned()
                 .unwrap_or_else(|| observation_for(*mode, probe_observations, app_cooperation));
             let option_refusals =
-                incompatible_option_refusals(manifest, inputs, *mode, &profile_name, profile_spec);
+                incompatible_option_refusals(inputs, *mode, &profile_name, profile_spec);
             let blocked_by_option = !option_refusals.is_empty();
             let capability_plan =
                 plan.capabilities
