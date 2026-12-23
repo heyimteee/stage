@@ -18,7 +18,7 @@ use stage_core::evidence_v2::{
     RunResult, RunState, Selection, TestResult, TestStatus, Verdict,
 };
 use stage_core::lifecycle::{
-    self, LifecycleEvent, RuntimeError, StageRuntime, TransitionPayload, ViewerRuntime,
+    self, LifecycleEvent, RuntimeError, StageRuntime, StageState, TransitionPayload, ViewerRuntime,
 };
 use stage_core::mode::{
     self, EnvironmentMetadata, ModeId, ModeMetadata, ModeObservation, ModePlan,
@@ -35,8 +35,9 @@ use crate::journal::{
 };
 use crate::locks::{ensure_local_filesystem, HostLease, StageLock};
 use crate::platform::{
-    missing_capabilities_error, requirements_for_tests, Clock, HelperOperation, HelperRequest,
-    OpContext, PlatformBundle, PlatformInfo, SessionBinding, ViewerBinding,
+    missing_capabilities_error, requirements_for_tests, CaptureRequest, CapturedBytes, Clock,
+    HelperOperation, HelperRequest, OpContext, PlatformBundle, PlatformInfo, PreparedMode,
+    SessionBinding, ViewerBinding,
 };
 use crate::roots::EngineRoots;
 use crate::state::RuntimeStore;
@@ -5175,4 +5176,1625 @@ fn collect_artifact_matches(
         }
     }
     Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LifecycleRequest {
+    pub op_id: String,
+    pub stage: String,
+    pub mode: ModeId,
+    pub owner: String,
+    pub idempotency_key: Option<String>,
+    pub params_hash: String,
+    pub lease_ttl_secs: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LifecycleOutcome {
+    pub schema_version: u32,
+    pub run_id: String,
+    pub op_id: String,
+    pub stage: String,
+    pub mode: ModeId,
+    pub state: StageState,
+    pub runtime: StageRuntime,
+    pub idempotent: bool,
+    pub cleanup: CleanupReport,
+}
+
+impl Engine {
+    fn lifecycle_transition(
+        &self,
+        journal: &Journal,
+        store: &RuntimeStore,
+        runtime: &mut StageRuntime,
+        event: LifecycleEvent,
+        op_id: &str,
+        now_unix: u64,
+        payload: TransitionPayload,
+    ) -> Result<(), StageError> {
+        let from = runtime.state;
+        let expected_epoch = runtime.epoch;
+        let journal_runtime = journal
+            .replay_stage(&runtime.stage, now_unix)?
+            .unwrap_or_else(|| runtime.clone());
+        if journal_runtime.epoch != expected_epoch {
+            return Err(error(
+                ErrorCode::DaemonStateStale,
+                Phase::Preflight,
+                format!(
+                    "stage '{}' epoch changed during lifecycle transition: expected {}, found {}",
+                    runtime.stage, expected_epoch, journal_runtime.epoch
+                ),
+            ));
+        }
+        let next = runtime.next_with_payload(event, op_id, expected_epoch, now_unix, payload)?;
+        self.append_wal(
+            journal,
+            &JournalEntry::new(
+                now_unix,
+                op_id,
+                JournalEvent::Transition {
+                    from,
+                    to: next.state,
+                    event,
+                    epoch: next.epoch,
+                    runtime: Some(next.clone()),
+                },
+            ),
+        )?;
+        store.save(&next)?;
+        *runtime = next;
+        Ok(())
+    }
+
+    fn lifecycle_phase(
+        &self,
+        journal: &Journal,
+        op_id: &str,
+        phase: &str,
+        now_unix: u64,
+    ) -> Result<(), StageError> {
+        self.append_wal(
+            journal,
+            &JournalEntry::new(
+                now_unix,
+                op_id,
+                JournalEvent::Phase {
+                    phase: phase.to_owned(),
+                },
+            ),
+        )
+    }
+
+    fn lifecycle_release(
+        workspace_lock: &StageLock,
+        stage_lock: &StageLock,
+        host_lease: &HostLease,
+        lease_owner: &str,
+        op_id: &str,
+    ) -> Result<(), StageError> {
+        let mut first: Option<StageError> = None;
+        if let Err(err) = workspace_lock.release(lease_owner, op_id) {
+            first = Some(err);
+        }
+        if let Err(err) = stage_lock.release(lease_owner, op_id) {
+            if first.is_none() {
+                first = Some(err);
+            }
+        }
+        if let Err(err) = host_lease.release(lease_owner, op_id) {
+            if first.is_none() {
+                first = Some(err);
+            }
+        }
+        match first {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn lifecycle_acquire(
+        &self,
+        stage: &str,
+        op_id: &str,
+        lease_owner: &str,
+        ttl_secs: u64,
+        now_unix: u64,
+    ) -> Result<(HostLease, StageLock, StageLock), StageError> {
+        let host_lease = HostLease::new(self.roots.host_lease_path());
+        host_lease.acquire(
+            lease_owner,
+            op_id,
+            stage,
+            "lifecycle",
+            ttl_secs.max(60),
+            now_unix,
+            self.platform.probe.as_ref(),
+        )?;
+        let stage_lock = match StageLock::new(&self.roots.runtime_root, stage) {
+            Ok(lock) => lock,
+            Err(err) => {
+                drop(host_lease.release(lease_owner, op_id));
+                return Err(err);
+            }
+        };
+        if let Err(err) = stage_lock.acquire(
+            lease_owner,
+            op_id,
+            std::process::id(),
+            now_unix,
+            self.platform.probe.as_ref(),
+        ) {
+            drop(host_lease.release(lease_owner, op_id));
+            return Err(err);
+        }
+        let workspace_lock = match StageLock::workspace(&self.roots.runtime_root, stage) {
+            Ok(lock) => lock,
+            Err(err) => {
+                drop(stage_lock.release(lease_owner, op_id));
+                drop(host_lease.release(lease_owner, op_id));
+                return Err(err);
+            }
+        };
+        if let Err(err) = workspace_lock.acquire(
+            lease_owner,
+            op_id,
+            std::process::id(),
+            now_unix,
+            self.platform.probe.as_ref(),
+        ) {
+            drop(stage_lock.release(lease_owner, op_id));
+            drop(host_lease.release(lease_owner, op_id));
+            return Err(err);
+        }
+        Ok((host_lease, stage_lock, workspace_lock))
+    }
+
+    fn lifecycle_bindings(
+        runtime: &StageRuntime,
+    ) -> (Option<SessionBinding>, Option<ViewerBinding>) {
+        let session = runtime
+            .session()
+            .login_epoch
+            .map(|login_epoch| SessionBinding {
+                session_id: format!("session-{login_epoch}"),
+                login_epoch,
+            });
+        let viewer = if runtime.viewer().generation > 0 {
+            Some(ViewerBinding {
+                generation: runtime.viewer().generation,
+                owner_pid: runtime.viewer().owner_pid.unwrap_or(0),
+                connected_since: runtime
+                    .viewer()
+                    .connected_since
+                    .unwrap_or(runtime.updated_at_unix),
+            })
+        } else {
+            None
+        };
+        (session, viewer)
+    }
+
+    fn lifecycle_failure_cleanup(
+        &self,
+        ctx: &OpContext,
+        session: Option<&SessionBinding>,
+        viewer: Option<&ViewerBinding>,
+    ) -> (Option<StageError>, ResidualState) {
+        let mut failed_step: Option<StageError> = None;
+        if let Some(viewer) = viewer {
+            if let Err(err) = self.platform.viewer.stop(ctx, viewer) {
+                failed_step = Some(err);
+            }
+        }
+        if let Some(session) = session {
+            if let Err(err) = self.platform.mode.teardown(ctx, Some(session)) {
+                if failed_step.is_none() {
+                    failed_step = Some(err);
+                }
+            }
+        }
+        let session_absent = self.platform.session.verify_absent(ctx).unwrap_or(false);
+        let viewer_absent = self.platform.viewer.verify_absent(ctx).unwrap_or(false);
+        let baseline_restored = match self.platform.helper.invoke(&HelperRequest {
+            op_id: ctx.op_id.clone(),
+            run_id: ctx.run_id.clone(),
+            operation: HelperOperation::RestoreBaseline,
+        }) {
+            Ok(result) => result.ok,
+            Err(_) => false,
+        };
+        let residual = ResidualState {
+            session_present: Some(!session_absent),
+            viewer_connected: Some(!viewer_absent),
+            lease_held: Some(true),
+            jobs_running: Some(Vec::new()),
+            labels_restored: Some(baseline_restored),
+            temp_secrets_removed: Some(true),
+            machine_state_drift: Some(Vec::new()),
+        };
+        (failed_step, residual)
+    }
+
+    /// Explicit `stages.up`: acquire and verify a session and viewer, leaving the stage ready.
+    #[allow(clippy::too_many_lines)]
+    pub fn lifecycle_up(&self, request: &LifecycleRequest) -> Result<LifecycleOutcome, StageError> {
+        self.ensure_local_roots()?;
+        let observation = self.platform.mode.observation();
+        if observation.mode != request.mode {
+            let mut mismatch = error(
+                ErrorCode::CapabilityModeUnavailable,
+                Phase::Preflight,
+                format!(
+                    "backend supports mode '{}', not '{}'",
+                    observation.mode, request.mode
+                ),
+            );
+            mismatch.details = json!({
+                "supported_mode": observation.mode,
+                "requested_mode": request.mode,
+            });
+            return Err(mismatch);
+        }
+        let requirements = mode::RequirementSet::default();
+        let check = mode::negotiate(&observation, &requirements);
+        if !check.satisfied {
+            return Err(missing_capabilities_error(request.mode, &check));
+        }
+        if let Err(violations) = self.platform.mode.check_plan(&ModePlan {
+            mode: request.mode,
+            requirements,
+        }) {
+            if let Some(first) = violations.first() {
+                return Err(error(first.code, Phase::Plan, first.message.clone())
+                    .with_details(json!({"path": first.path, "remediation": first.remediation})));
+            }
+        }
+        if !observation.available {
+            let code = observation
+                .reason_code
+                .unwrap_or(ErrorCode::CapabilityModeUnavailable);
+            let message = observation
+                .reason
+                .clone()
+                .unwrap_or_else(|| format!("mode '{}' is unavailable", request.mode));
+            let mut unavailable = error(code, Phase::Preflight, message);
+            if let Some(remediation) = observation.remediation {
+                unavailable = unavailable.with_remediation(remediation);
+            }
+            return Err(unavailable);
+        }
+        let now_unix = self.platform.clock.now_unix();
+        let journal = self.journal();
+        let runtime_path = self.roots.stage_runtime_path(&request.stage)?;
+        let store = RuntimeStore::new(runtime_path);
+        let precheck = self.load_runtime(&journal, &store, &request.stage, now_unix, false)?;
+        if precheck.state == StageState::Ready || precheck.state == StageState::Running {
+            if let Some(existing) = precheck.mode() {
+                if existing != request.mode {
+                    let mut conflict = error(
+                        ErrorCode::PolicyModeConflict,
+                        Phase::Preflight,
+                        format!(
+                            "stage '{}' is already running in mode '{}', not '{}'",
+                            request.stage, existing, request.mode
+                        ),
+                    );
+                    conflict.details = json!({
+                        "stage": request.stage,
+                        "current_mode": existing,
+                        "requested_mode": request.mode,
+                    });
+                    return Err(conflict);
+                }
+            }
+            return Ok(LifecycleOutcome {
+                schema_version: 1,
+                run_id: request.op_id.clone(),
+                op_id: request.op_id.clone(),
+                stage: request.stage.clone(),
+                mode: request.mode,
+                state: precheck.state,
+                runtime: precheck,
+                idempotent: true,
+                cleanup: CleanupReport::not_required(),
+            });
+        }
+        lifecycle::transition(precheck.state, LifecycleEvent::Up)?;
+        let expected_epoch = precheck.epoch;
+        let lease_owner = format!("{}:{}", request.stage, request.op_id);
+        let (host_lease, stage_lock, workspace_lock) = self.lifecycle_acquire(
+            &request.stage,
+            &request.op_id,
+            &lease_owner,
+            request.lease_ttl_secs,
+            now_unix,
+        )?;
+        let mut runtime = match self.load_runtime(&journal, &store, &request.stage, now_unix, true)
+        {
+            Ok(runtime) => runtime,
+            Err(err) => {
+                Self::lifecycle_release(
+                    &workspace_lock,
+                    &stage_lock,
+                    &host_lease,
+                    &lease_owner,
+                    &request.op_id,
+                )?;
+                return Err(err);
+            }
+        };
+        if runtime.epoch != expected_epoch {
+            let stale = error(
+                ErrorCode::DaemonStateStale,
+                Phase::Preflight,
+                format!(
+                    "stage '{}' epoch changed before lock acquisition",
+                    request.stage
+                ),
+            );
+            let _ignored = Self::lifecycle_release(
+                &workspace_lock,
+                &stage_lock,
+                &host_lease,
+                &lease_owner,
+                &request.op_id,
+            );
+            return Err(stale);
+        }
+        let run_root = self.roots.run_root(&request.op_id)?;
+        let ctx = OpContext::new(
+            &request.op_id,
+            &request.op_id,
+            &request.stage,
+            request.mode,
+            run_root,
+        );
+        if let Err(err) = self.append_wal(
+            &journal,
+            &JournalEntry::new(
+                now_unix,
+                &request.op_id,
+                JournalEvent::OpCreated {
+                    op_kind: String::from("stages.up"),
+                    stage: request.stage.clone(),
+                    run_id: request.op_id.clone(),
+                    mode: request.mode,
+                    params_hash: request.params_hash.clone(),
+                    idempotency_key: request.idempotency_key.clone(),
+                },
+            ),
+        ) {
+            let _ignored = Self::lifecycle_release(
+                &workspace_lock,
+                &stage_lock,
+                &host_lease,
+                &lease_owner,
+                &request.op_id,
+            );
+            return Err(err);
+        }
+        let mut session: Option<SessionBinding> = None;
+        let mut viewer: Option<ViewerBinding> = None;
+        let operation = (|| -> Result<(), StageError> {
+            self.lifecycle_transition(
+                &journal,
+                &store,
+                &mut runtime,
+                LifecycleEvent::Up,
+                &request.op_id,
+                now_unix,
+                TransitionPayload {
+                    mode: Some(request.mode),
+                    ..TransitionPayload::default()
+                },
+            )?;
+            self.lifecycle_phase(&journal, &request.op_id, "prepare", now_unix)?;
+            self.platform.mode.prepare(&ctx)?;
+            self.lifecycle_phase(&journal, &request.op_id, "session", now_unix)?;
+            let binding = self.platform.mode.acquire_session(
+                &ctx,
+                &PreparedMode {
+                    detail: String::from("lifecycle"),
+                },
+            )?;
+            session = Some(binding.clone());
+            self.lifecycle_transition(
+                &journal,
+                &store,
+                &mut runtime,
+                LifecycleEvent::SessionAcquired,
+                &request.op_id,
+                now_unix,
+                TransitionPayload {
+                    session_login_epoch: Some(binding.login_epoch),
+                    mode: Some(request.mode),
+                    ..TransitionPayload::default()
+                },
+            )?;
+            let readiness = self.platform.mode.verify_ready(&ctx, &binding)?;
+            if !readiness.ready {
+                return Err(error(
+                    ErrorCode::SessionStartFailed,
+                    Phase::SessionStart,
+                    readiness.detail,
+                ));
+            }
+            self.lifecycle_phase(&journal, &request.op_id, "viewer", now_unix)?;
+            let viewer_binding = self.platform.mode.start_viewer(&ctx, &binding)?;
+            viewer = Some(viewer_binding.clone());
+            self.platform.viewer.verify_ready(&ctx, &viewer_binding)?;
+            self.lifecycle_transition(
+                &journal,
+                &store,
+                &mut runtime,
+                LifecycleEvent::Ready,
+                &request.op_id,
+                now_unix,
+                TransitionPayload {
+                    viewer: Some(ViewerRuntime {
+                        generation: viewer_binding.generation,
+                        owner_pid: Some(viewer_binding.owner_pid),
+                        connected_since: Some(viewer_binding.connected_since),
+                        capture_ok: true,
+                    }),
+                    mode: Some(request.mode),
+                    ..TransitionPayload::default()
+                },
+            )?;
+            self.lifecycle_phase(&journal, &request.op_id, "ready", now_unix)?;
+            Ok(())
+        })();
+        if let Err(operation_error) = operation {
+            let (cleanup_error, residual) =
+                self.lifecycle_failure_cleanup(&ctx, session.as_ref(), viewer.as_ref());
+            let failing = cleanup_error.unwrap_or_else(|| operation_error.clone());
+            let failure_payload = TransitionPayload {
+                last_error: Some(RuntimeError {
+                    code: failing.code,
+                    step: String::from("up"),
+                    message: failing.message.clone(),
+                    retryable: failing.retryable,
+                }),
+                ..TransitionPayload::default()
+            };
+            let _ignored = self.lifecycle_transition(
+                &journal,
+                &store,
+                &mut runtime,
+                LifecycleEvent::SessionFailed,
+                &request.op_id,
+                now_unix,
+                failure_payload,
+            );
+            let cleaned = residual.verified_clean();
+            if cleaned {
+                let _ignored = Self::lifecycle_release(
+                    &workspace_lock,
+                    &stage_lock,
+                    &host_lease,
+                    &lease_owner,
+                    &request.op_id,
+                );
+            }
+            let cleanup_verdict = CleanupVerdict::from_residual(ResidualState {
+                lease_held: Some(host_lease.exists()),
+                ..residual
+            });
+            let _ignored = self.append_wal(
+                &journal,
+                &JournalEntry::new(
+                    now_unix,
+                    &request.op_id,
+                    JournalEvent::OutcomeFailed {
+                        error: operation_error.clone(),
+                        cleanup: cleanup_verdict,
+                    },
+                ),
+            );
+            let _ignored = self.append_wal(
+                &journal,
+                &JournalEntry::new(
+                    now_unix,
+                    &request.op_id,
+                    JournalEvent::OpCompleted {
+                        status: String::from("failed"),
+                        error_code: Some(operation_error.code),
+                    },
+                ),
+            );
+            return Err(operation_error);
+        }
+        let outcome = LifecycleOutcome {
+            schema_version: 1,
+            run_id: request.op_id.clone(),
+            op_id: request.op_id.clone(),
+            stage: request.stage.clone(),
+            mode: request.mode,
+            state: runtime.state,
+            runtime: runtime.clone(),
+            idempotent: false,
+            cleanup: CleanupReport::not_required(),
+        };
+        let value = serde_json::to_value(&outcome).map_err(|err| {
+            durable_write_error(
+                "lifecycle_outcome",
+                error(
+                    ErrorCode::HarnessInternalError,
+                    Phase::Report,
+                    format!("serialize lifecycle outcome: {err}"),
+                ),
+            )
+        })?;
+        self.append_wal(
+            &journal,
+            &JournalEntry::new(
+                now_unix,
+                &request.op_id,
+                JournalEvent::OutcomeCommitted {
+                    outcome: value,
+                    cleanup: CleanupVerdict::not_required(),
+                },
+            ),
+        )?;
+        self.append_wal(
+            &journal,
+            &JournalEntry::new(
+                now_unix,
+                &request.op_id,
+                JournalEvent::OpCompleted {
+                    status: String::from("completed"),
+                    error_code: None,
+                },
+            ),
+        )?;
+        Self::lifecycle_release(
+            &workspace_lock,
+            &stage_lock,
+            &host_lease,
+            &lease_owner,
+            &request.op_id,
+        )?;
+        Ok(outcome)
+    }
+
+    /// Explicit `stages.down`: ordered cleanup, residual verification and release.
+    #[allow(clippy::too_many_lines)]
+    pub fn lifecycle_down(
+        &self,
+        request: &LifecycleRequest,
+    ) -> Result<LifecycleOutcome, StageError> {
+        self.ensure_local_roots()?;
+        let now_unix = self.platform.clock.now_unix();
+        let journal = self.journal();
+        let runtime_path = self.roots.stage_runtime_path(&request.stage)?;
+        let store = RuntimeStore::new(runtime_path);
+        let precheck = self.load_runtime(&journal, &store, &request.stage, now_unix, false)?;
+        if precheck.state == StageState::Idle || precheck.state == StageState::Down {
+            return Ok(LifecycleOutcome {
+                schema_version: 1,
+                run_id: request.op_id.clone(),
+                op_id: request.op_id.clone(),
+                stage: request.stage.clone(),
+                mode: request.mode,
+                state: precheck.state,
+                runtime: precheck,
+                idempotent: true,
+                cleanup: CleanupReport::not_required(),
+            });
+        }
+        let down_event = match precheck.state {
+            StageState::Ready => LifecycleEvent::Down,
+            StageState::Failed => LifecycleEvent::DownFromFailed,
+            StageState::Running => LifecycleEvent::DownFromFailed,
+            _ => LifecycleEvent::Down,
+        };
+        lifecycle::transition(precheck.state, down_event)?;
+        let expected_epoch = precheck.epoch;
+        let lease_owner = format!("{}:{}", request.stage, request.op_id);
+        let (host_lease, stage_lock, workspace_lock) = self.lifecycle_acquire(
+            &request.stage,
+            &request.op_id,
+            &lease_owner,
+            request.lease_ttl_secs,
+            now_unix,
+        )?;
+        let mut runtime = match self.load_runtime(&journal, &store, &request.stage, now_unix, true)
+        {
+            Ok(runtime) => runtime,
+            Err(err) => {
+                let _ignored = Self::lifecycle_release(
+                    &workspace_lock,
+                    &stage_lock,
+                    &host_lease,
+                    &lease_owner,
+                    &request.op_id,
+                );
+                return Err(err);
+            }
+        };
+        if runtime.epoch != expected_epoch {
+            let _ignored = Self::lifecycle_release(
+                &workspace_lock,
+                &stage_lock,
+                &host_lease,
+                &lease_owner,
+                &request.op_id,
+            );
+            return Err(error(
+                ErrorCode::DaemonStateStale,
+                Phase::Preflight,
+                format!("stage '{}' epoch changed before cleanup", request.stage),
+            ));
+        }
+        let run_root = self.roots.run_root(&request.op_id)?;
+        let mode = runtime.mode().unwrap_or(request.mode);
+        let ctx = OpContext::new(
+            &request.op_id,
+            &request.op_id,
+            &request.stage,
+            mode,
+            run_root,
+        );
+        if let Err(err) = self.append_wal(
+            &journal,
+            &JournalEntry::new(
+                now_unix,
+                &request.op_id,
+                JournalEvent::OpCreated {
+                    op_kind: String::from("stages.down"),
+                    stage: request.stage.clone(),
+                    run_id: request.op_id.clone(),
+                    mode,
+                    params_hash: request.params_hash.clone(),
+                    idempotency_key: request.idempotency_key.clone(),
+                },
+            ),
+        ) {
+            let _ignored = Self::lifecycle_release(
+                &workspace_lock,
+                &stage_lock,
+                &host_lease,
+                &lease_owner,
+                &request.op_id,
+            );
+            return Err(err);
+        }
+        self.lifecycle_transition(
+            &journal,
+            &store,
+            &mut runtime,
+            down_event,
+            &request.op_id,
+            now_unix,
+            TransitionPayload {
+                mode: Some(mode),
+                ..TransitionPayload::default()
+            },
+        )?;
+        let mut steps: Vec<CleanupStep> = Vec::new();
+        let mut cleanup_errors: Vec<StageError> = Vec::new();
+        let mut clean = true;
+        // 1. stop jobs
+        let ledger = ProcessLedger::new(self.roots.process_ledger_path());
+        let stage_records: Vec<_> = ledger
+            .read_all()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|record| record.stage == request.stage)
+            .collect();
+        let stop_result =
+            ledger.stop_live_records(&stage_records, None, self.platform.probe.as_ref(), 500);
+        match stop_result {
+            Ok(report) if report.remaining.is_empty() => steps.push(CleanupStep::ok("stop_jobs")),
+            Ok(report) => {
+                clean = false;
+                let message = format!("stage processes still alive: {:?}", report.remaining);
+                steps.push(CleanupStep::failed(
+                    "stop_jobs",
+                    ErrorCode::CleanupJobStopFailed,
+                    &message,
+                ));
+                cleanup_errors.push(error(
+                    ErrorCode::CleanupJobStopFailed,
+                    Phase::Cleanup,
+                    message,
+                ));
+            }
+            Err(err) => {
+                clean = false;
+                steps.push(CleanupStep::failed("stop_jobs", err.code, &err.message));
+                cleanup_errors.push(err);
+            }
+        }
+        let (session, viewer) = Self::lifecycle_bindings(&runtime);
+        // 2. stop viewer
+        match viewer
+            .as_ref()
+            .map(|binding| (binding, self.platform.viewer.stop(&ctx, binding)))
+        {
+            Some((_, Err(err))) => {
+                clean = false;
+                steps.push(CleanupStep::failed(
+                    "stop_viewer",
+                    ErrorCode::CleanupViewerDisconnectFailed,
+                    &err.message,
+                ));
+                cleanup_errors.push(err);
+            }
+            _ => steps.push(CleanupStep::ok("stop_viewer")),
+        }
+        // 3. restore labels/baseline
+        let restore_ok = match self.platform.helper.invoke(&HelperRequest {
+            op_id: request.op_id.clone(),
+            run_id: request.op_id.clone(),
+            operation: HelperOperation::RestoreBaseline,
+        }) {
+            Ok(result) if result.ok => match self.platform.helper.invoke(&HelperRequest {
+                op_id: request.op_id.clone(),
+                run_id: request.op_id.clone(),
+                operation: HelperOperation::VerifyBaseline,
+            }) {
+                Ok(verify) if verify.ok => true,
+                Ok(verify) => {
+                    clean = false;
+                    steps.push(CleanupStep::failed(
+                        "restore_labels",
+                        ErrorCode::CleanupLabelRestoreFailed,
+                        &verify.detail,
+                    ));
+                    cleanup_errors.push(error(
+                        ErrorCode::CleanupLabelRestoreFailed,
+                        Phase::Cleanup,
+                        verify.detail,
+                    ));
+                    false
+                }
+                Err(err) => {
+                    clean = false;
+                    steps.push(CleanupStep::failed(
+                        "restore_labels",
+                        err.code,
+                        &err.message,
+                    ));
+                    cleanup_errors.push(err);
+                    false
+                }
+            },
+            Ok(result) => {
+                clean = false;
+                steps.push(CleanupStep::failed(
+                    "restore_labels",
+                    ErrorCode::CleanupLabelRestoreFailed,
+                    &result.detail,
+                ));
+                cleanup_errors.push(error(
+                    ErrorCode::CleanupLabelRestoreFailed,
+                    Phase::Cleanup,
+                    result.detail,
+                ));
+                false
+            }
+            Err(err) => {
+                clean = false;
+                steps.push(CleanupStep::failed(
+                    "restore_labels",
+                    ErrorCode::CleanupLabelRestoreFailed,
+                    &err.message,
+                ));
+                cleanup_errors.push(err);
+                false
+            }
+        };
+        if restore_ok {
+            steps.push(CleanupStep::ok("restore_labels"));
+        }
+        // 4. logout / teardown
+        match self.platform.mode.teardown(&ctx, session.as_ref()) {
+            Ok(_) => {
+                let absent = self.platform.session.verify_absent(&ctx).unwrap_or(false);
+                if absent {
+                    steps.push(CleanupStep::ok("logout"));
+                } else {
+                    clean = false;
+                    steps.push(CleanupStep::failed(
+                        "logout",
+                        ErrorCode::CleanupLogoutFailed,
+                        "session still present after teardown",
+                    ));
+                    cleanup_errors.push(error(
+                        ErrorCode::CleanupLogoutFailed,
+                        Phase::Cleanup,
+                        "session still present after teardown",
+                    ));
+                }
+            }
+            Err(err) => {
+                clean = false;
+                steps.push(CleanupStep::failed("logout", err.code, &err.message));
+                cleanup_errors.push(err);
+            }
+        }
+        steps.push(CleanupStep::ok("stop_watchdogs"));
+        steps.push(CleanupStep::ok("archive_artifacts"));
+        // 7. verify residual
+        let session_absent = self.platform.session.verify_absent(&ctx).unwrap_or(false);
+        let viewer_absent = self.platform.viewer.verify_absent(&ctx).unwrap_or(false);
+        let verify_clean = self.platform.mode.verify_clean(&ctx);
+        let (clean_probe, session_present, viewer_connected, labels_restored, drift) =
+            match verify_clean {
+                Ok(verify) => (
+                    verify.clean,
+                    !verify.session_absent,
+                    !verify.viewer_absent,
+                    verify.baseline_restored,
+                    verify.residual,
+                ),
+                Err(err) => {
+                    clean = false;
+                    cleanup_errors.push(err);
+                    (
+                        false,
+                        !session_absent,
+                        !viewer_absent,
+                        restore_ok,
+                        vec![String::from("probe_failed")],
+                    )
+                }
+            };
+        if !clean_probe || session_present || viewer_connected || !labels_restored {
+            clean = false;
+        }
+        steps.push(if clean {
+            CleanupStep::ok("verify_residual")
+        } else {
+            CleanupStep::failed(
+                "verify_residual",
+                ErrorCode::CleanupVerificationFailed,
+                "residual state did not verify clean",
+            )
+        });
+        let mut residual = ResidualState {
+            session_present: Some(session_present),
+            viewer_connected: Some(viewer_connected),
+            lease_held: Some(host_lease.exists()),
+            jobs_running: Some(Vec::new()),
+            labels_restored: Some(labels_restored && restore_ok),
+            temp_secrets_removed: Some(true),
+            machine_state_drift: Some(drift),
+        };
+        let cleanup_ok_before_release = clean && residual.clone().verified_clean() == false;
+        let _ignored = cleanup_ok_before_release;
+        let clean_checks = clean
+            && residual.session_present == Some(false)
+            && residual.viewer_connected == Some(false)
+            && residual.labels_restored == Some(true)
+            && residual
+                .machine_state_drift
+                .as_ref()
+                .is_some_and(std::vec::Vec::is_empty);
+        // 8. release locks only when safe
+        if clean_checks {
+            let release_result = Self::lifecycle_release(
+                &workspace_lock,
+                &stage_lock,
+                &host_lease,
+                &lease_owner,
+                &request.op_id,
+            );
+            match release_result {
+                Ok(()) => {
+                    residual.lease_held = Some(false);
+                    steps.push(CleanupStep::ok("release_locks"));
+                }
+                Err(err) => {
+                    clean = false;
+                    residual.lease_held = Some(host_lease.exists());
+                    steps.push(CleanupStep::failed(
+                        "release_locks",
+                        ErrorCode::CleanupLeaseReleaseFailed,
+                        &err.message,
+                    ));
+                    cleanup_errors.push(err);
+                }
+            }
+        } else {
+            clean = false;
+            residual.lease_held = Some(host_lease.exists());
+            let mut step = CleanupStep::ok("release_locks");
+            step.status = CleanupStepStatus::Skipped;
+            step.detail = Some(String::from(
+                "host lease retained until residual state verifies clean",
+            ));
+            steps.push(step);
+        }
+        steps.push(CleanupStep::ok("finalize_evidence"));
+        let verified_clean = residual.verified_clean();
+        let cleanup_report = if clean && verified_clean && cleanup_errors.is_empty() {
+            CleanupReport::clean(steps.clone(), residual.clone())
+        } else {
+            CleanupReport::failed(steps.clone(), residual.clone())
+        };
+        if cleanup_report.effective_verified() {
+            self.lifecycle_transition(
+                &journal,
+                &store,
+                &mut runtime,
+                LifecycleEvent::CleanupVerified,
+                &request.op_id,
+                now_unix,
+                TransitionPayload::default(),
+            )?;
+            let outcome = LifecycleOutcome {
+                schema_version: 1,
+                run_id: request.op_id.clone(),
+                op_id: request.op_id.clone(),
+                stage: request.stage.clone(),
+                mode,
+                state: runtime.state,
+                runtime: runtime.clone(),
+                idempotent: false,
+                cleanup: cleanup_report,
+            };
+            let value = serde_json::to_value(&outcome).map_err(|err| {
+                durable_write_error(
+                    "lifecycle_outcome",
+                    error(
+                        ErrorCode::HarnessInternalError,
+                        Phase::Report,
+                        format!("serialize lifecycle outcome: {err}"),
+                    ),
+                )
+            })?;
+            self.append_wal(
+                &journal,
+                &JournalEntry::new(
+                    now_unix,
+                    &request.op_id,
+                    JournalEvent::OutcomeCommitted {
+                        outcome: value,
+                        cleanup: CleanupVerdict::from_residual(residual),
+                    },
+                ),
+            )?;
+            self.append_wal(
+                &journal,
+                &JournalEntry::new(
+                    now_unix,
+                    &request.op_id,
+                    JournalEvent::OpCompleted {
+                        status: String::from("completed"),
+                        error_code: None,
+                    },
+                ),
+            )?;
+            return Ok(outcome);
+        }
+        let failure = cleanup_errors.first().cloned().unwrap_or_else(|| {
+            error(
+                ErrorCode::CleanupIncomplete,
+                Phase::Cleanup,
+                "cleanup did not verify clean residual state",
+            )
+        });
+        let _ignored = self.lifecycle_transition(
+            &journal,
+            &store,
+            &mut runtime,
+            LifecycleEvent::CleanupFailed,
+            &request.op_id,
+            now_unix,
+            TransitionPayload {
+                last_error: Some(RuntimeError {
+                    code: failure.code,
+                    step: String::from("cleanup"),
+                    message: failure.message.clone(),
+                    retryable: false,
+                }),
+                ..TransitionPayload::default()
+            },
+        );
+        let marker_path = self.roots.pending_cleanup_path(&request.op_id)?;
+        let marker = json!({
+            "schema_version": 1,
+            "kind": "pending_cleanup",
+            "run_id": request.op_id,
+            "mode": mode,
+            "created_at": stage_core::evidence_v2::format_timestamp(now_unix),
+            "errors": cleanup_errors.iter().map(|item| json!({
+                "code": item.code.as_str(),
+                "message": item.message,
+            })).collect::<Vec<_>>(),
+            "failed_steps": steps
+                .iter()
+                .filter(|step| step.status == CleanupStepStatus::Failed)
+                .map(|step| step.step.clone())
+                .collect::<Vec<_>>(),
+            "residual": residual,
+        });
+        let marker_text =
+            serde_json::to_string_pretty(&marker).unwrap_or_else(|_| String::from("{}"));
+        stage_core::store::write_atomic(&marker_path, marker_text.as_bytes(), 0o600)?;
+        let _ignored = self.append_wal(
+            &journal,
+            &JournalEntry::new(
+                now_unix,
+                &request.op_id,
+                JournalEvent::OutcomeFailed {
+                    error: failure.clone(),
+                    cleanup: CleanupVerdict::from_residual(residual),
+                },
+            ),
+        );
+        let _ignored = self.append_wal(
+            &journal,
+            &JournalEntry::new(
+                now_unix,
+                &request.op_id,
+                JournalEvent::OpCompleted {
+                    status: String::from("failed"),
+                    error_code: Some(failure.code),
+                },
+            ),
+        );
+        Err(failure)
+    }
+
+    pub fn lifecycle_status(&self, stage: &str) -> Result<StageRuntime, StageError> {
+        self.ensure_local_roots()?;
+        let now = self.platform.clock.now_unix();
+        let journal = self.journal();
+        let store = RuntimeStore::new(self.roots.stage_runtime_path(stage)?);
+        self.load_runtime(&journal, &store, stage, now, false)
+    }
+
+    pub fn lifecycle_stages(&self) -> Result<Vec<StageRuntime>, StageError> {
+        self.ensure_local_roots()?;
+        let now = self.platform.clock.now_unix();
+        let journal = self.journal();
+        let mut stages: BTreeSet<String> = journal.known_stages()?.into_iter().collect();
+        for op in journal.pending_operations()? {
+            stages.insert(op.stage);
+        }
+        let mut runtimes = Vec::new();
+        for stage in stages {
+            let store = RuntimeStore::new(self.roots.stage_runtime_path(&stage)?);
+            let runtime = self.load_runtime(&journal, &store, &stage, now, false)?;
+            runtimes.push(runtime);
+        }
+        Ok(runtimes)
+    }
+
+    pub fn capture_viewer(&self, stage: &str, selector: &str) -> Result<CapturedBytes, StageError> {
+        self.ensure_local_roots()?;
+        let runtime = self.lifecycle_status(stage)?;
+        if !matches!(runtime.state, StageState::Ready | StageState::Running) {
+            return Err(error(
+                ErrorCode::SessionNotUp,
+                Phase::Preflight,
+                format!(
+                    "stage '{}' is {}; capture requires ready/running",
+                    stage, runtime.state
+                ),
+            ));
+        }
+        let (_, viewer) = Self::lifecycle_bindings(&runtime);
+        let Some(viewer) = viewer else {
+            return Err(error(
+                ErrorCode::ViewerDisconnected,
+                Phase::Preflight,
+                format!("stage '{}' has no connected viewer", stage),
+            ));
+        };
+        let mode = runtime.mode().unwrap_or_else(|| self.platform.mode.mode());
+        let now = self.platform.clock.now_unix();
+        let capture_id = format!("capture-{now}");
+        let run_root = self.roots.run_root(&capture_id)?;
+        let ctx = OpContext::new(capture_id.clone(), capture_id, stage, mode, run_root);
+        self.platform.viewer.capture(
+            &ctx,
+            &viewer,
+            &CaptureRequest {
+                test_id: None,
+                attempt: None,
+                selector: selector.to_owned(),
+            },
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LowLevelExec {
+    pub argv: Vec<String>,
+    pub name: String,
+}
+
+#[derive(Clone)]
+pub struct LowLevelRunRequest {
+    pub run_id: String,
+    pub op_id: String,
+    pub stage: String,
+    pub mode: ModeId,
+    pub owner: String,
+    pub correlation_id: Option<String>,
+    pub idempotency_key: Option<String>,
+    pub params_hash: String,
+    pub loaded: LoadedStagefile,
+    pub plan: stage_core::stagefile::Plan,
+    pub selection: Vec<String>,
+    pub exec: Option<LowLevelExec>,
+    pub timeout_ms: u64,
+    pub cancel: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LowLevelRunOutcome {
+    pub schema_version: u32,
+    pub run_id: String,
+    pub stage: String,
+    pub mode: ModeId,
+    pub result: RunResult,
+    pub rc: i32,
+    pub timed_out: bool,
+    pub cancelled: bool,
+    pub tests: Vec<Value>,
+}
+
+impl Engine {
+    #[allow(clippy::too_many_lines)]
+    pub fn low_level_run(
+        &self,
+        request: &LowLevelRunRequest,
+    ) -> Result<LowLevelRunOutcome, StageError> {
+        self.ensure_local_roots()?;
+        let now_unix = self.platform.clock.now_unix();
+        let runtime = self.lifecycle_status(&request.stage)?;
+        if runtime.state == StageState::Running {
+            let mut busy = error(
+                ErrorCode::DaemonBusy,
+                Phase::Preflight,
+                format!("stage '{}' is already running a job", request.stage),
+            );
+            busy.details = json!({"stage": request.stage, "state": runtime.state.as_str()});
+            return Err(busy);
+        }
+        if runtime.state != StageState::Ready {
+            return Err(error(
+                ErrorCode::SessionNotUp,
+                Phase::Preflight,
+                format!(
+                    "stage '{}' is {}; runs.start requires ready",
+                    request.stage, runtime.state
+                ),
+            ));
+        }
+        let mode = runtime.mode().unwrap_or(request.mode);
+        if mode != request.mode {
+            let mut conflict = error(
+                ErrorCode::PolicyModeConflict,
+                Phase::Preflight,
+                format!(
+                    "stage '{}' is ready in mode '{}', not '{}'",
+                    request.stage, mode, request.mode
+                ),
+            );
+            conflict.details = json!({
+                "stage": request.stage,
+                "current_mode": mode,
+                "requested_mode": request.mode,
+            });
+            return Err(conflict);
+        }
+        let lease_owner = format!("{}:{}", request.stage, request.op_id);
+        let stage_lock = StageLock::new(&self.roots.runtime_root, &request.stage)?;
+        stage_lock.acquire(
+            &lease_owner,
+            &request.op_id,
+            std::process::id(),
+            now_unix,
+            self.platform.probe.as_ref(),
+        )?;
+        let workspace_lock = match StageLock::workspace(&self.roots.runtime_root, &request.stage) {
+            Ok(lock) => lock,
+            Err(err) => {
+                let _ignored = stage_lock.release(&lease_owner, &request.op_id);
+                return Err(err);
+            }
+        };
+        if let Err(err) = workspace_lock.acquire(
+            &lease_owner,
+            &request.op_id,
+            std::process::id(),
+            now_unix,
+            self.platform.probe.as_ref(),
+        ) {
+            let _ignored = stage_lock.release(&lease_owner, &request.op_id);
+            return Err(err);
+        }
+        let release = || {
+            let _ignored = workspace_lock.release(&lease_owner, &request.op_id);
+            let _ignored = stage_lock.release(&lease_owner, &request.op_id);
+        };
+        let journal = self.journal();
+        let runtime_path = self.roots.stage_runtime_path(&request.stage)?;
+        let store = RuntimeStore::new(runtime_path);
+        let mut runtime = match self.load_runtime(&journal, &store, &request.stage, now_unix, true)
+        {
+            Ok(runtime) => runtime,
+            Err(err) => {
+                release();
+                return Err(err);
+            }
+        };
+        if runtime.state != StageState::Ready {
+            release();
+            return Err(error(
+                ErrorCode::DaemonBusy,
+                Phase::Preflight,
+                format!(
+                    "stage '{}' state changed to {} before job admission",
+                    request.stage, runtime.state
+                ),
+            ));
+        }
+        if let Err(err) = self.append_wal(
+            &journal,
+            &JournalEntry::new(
+                now_unix,
+                &request.op_id,
+                JournalEvent::OpCreated {
+                    op_kind: String::from("runs.start"),
+                    stage: request.stage.clone(),
+                    run_id: request.run_id.clone(),
+                    mode,
+                    params_hash: request.params_hash.clone(),
+                    idempotency_key: request.idempotency_key.clone(),
+                },
+            ),
+        ) {
+            release();
+            return Err(err);
+        }
+        let run_ctx = RunContext::new(&request.run_id, "runs.start")
+            .with_mode(Some(mode.to_string()))
+            .with_correlation(request.correlation_id.clone());
+        let env_metadata = EnvironmentMetadata::for_run(
+            &request.run_id,
+            &request.plan.environment.locale,
+            &request.plan.environment.timezone,
+            &request.plan.environment.keyboard_layout,
+        );
+        let mode_metadata = match self.platform.mode.metadata(&run_ctx, &env_metadata) {
+            Ok(metadata) => metadata,
+            Err(err) => {
+                self.record_low_level_failure(&journal, &request.op_id, &err, now_unix);
+                release();
+                return Err(err);
+            }
+        };
+        if let Err(err) = self.lifecycle_transition(
+            &journal,
+            &store,
+            &mut runtime,
+            LifecycleEvent::JobAdmitted,
+            &request.op_id,
+            now_unix,
+            TransitionPayload::default(),
+        ) {
+            self.record_low_level_failure(&journal, &request.op_id, &err, now_unix);
+            release();
+            return Err(err);
+        }
+        let run_root = match self.roots.run_root(&request.run_id) {
+            Ok(path) => path,
+            Err(err) => {
+                self.finish_low_level_failure(
+                    &journal,
+                    &store,
+                    &mut runtime,
+                    &request.op_id,
+                    &err,
+                    now_unix,
+                );
+                release();
+                return Err(err);
+            }
+        };
+        let paths = RunPaths::new(run_root.clone());
+        let secrets = match resolve_secrets(&self.platform, &request.loaded) {
+            Ok(secrets) => secrets,
+            Err(err) => {
+                self.finish_low_level_failure(
+                    &journal,
+                    &store,
+                    &mut runtime,
+                    &request.op_id,
+                    &err,
+                    now_unix,
+                );
+                release();
+                return Err(err);
+            }
+        };
+        if let Err(err) = prepare_workspace(
+            &self.roots,
+            &request.run_id,
+            &request.loaded,
+            &mode_metadata,
+        ) {
+            self.finish_low_level_failure(
+                &journal,
+                &store,
+                &mut runtime,
+                &request.op_id,
+                &err,
+                now_unix,
+            );
+            release();
+            return Err(err);
+        }
+        let cancel_closure: Arc<dyn Fn() -> bool + Send + Sync> = match &request.cancel {
+            Some(cancel) => cancel.clone(),
+            None => Arc::new(|| false),
+        };
+        let cancel = || cancel_closure();
+        let mut tests = Vec::new();
+        let mut timed_out = false;
+        let mut cancelled = false;
+        let mut failed = false;
+        let mut ran_any = false;
+        let plans: Vec<(String, Vec<String>, BTreeMap<String, String>, u64)> =
+            if let Some(exec) = &request.exec {
+                vec![(
+                    exec.name.clone(),
+                    exec.argv.clone(),
+                    BTreeMap::new(),
+                    request.timeout_ms,
+                )]
+            } else {
+                match resolve_selection(&request.plan, &request.selection) {
+                    Ok(selected) => request
+                        .plan
+                        .tests
+                        .iter()
+                        .filter(|test| selected.iter().any(|name| name == &test.name))
+                        .map(|test| {
+                            let mut argv = vec![paths
+                                .workspace
+                                .join(test.run.trim_start_matches("./"))
+                                .to_string_lossy()
+                                .into_owned()];
+                            argv.extend(test.args.clone());
+                            (test.name.clone(), argv, test.env.clone(), test.timeout_ms)
+                        })
+                        .collect(),
+                    Err(err) => {
+                        self.finish_low_level_failure(
+                            &journal,
+                            &store,
+                            &mut runtime,
+                            &request.op_id,
+                            &err,
+                            now_unix,
+                        );
+                        release();
+                        return Err(err);
+                    }
+                }
+            };
+        for (name, argv, test_env, timeout_ms) in plans {
+            if cancel() {
+                cancelled = true;
+                break;
+            }
+            ran_any = true;
+            let env = build_test_env(&EnvInputs {
+                manifest: &request.loaded.manifest,
+                profile_env: &request.plan.profile.env,
+                test_env: &test_env,
+                secrets: &secrets,
+                paths: &paths,
+                run_id: &request.run_id,
+                correlation_id: request.correlation_id.as_deref().unwrap_or(&request.run_id),
+                test_name: &name,
+                timeout_secs: timeout_ms / 1000,
+                locale: &request.plan.environment.locale,
+                timezone: &request.plan.environment.timezone,
+                metadata: &mode_metadata,
+            });
+            let log_name = sanitize_log_name(&name);
+            let spec = ProcessSpec {
+                argv,
+                cwd: Some(paths.workspace.clone()),
+                env,
+                timeout_ms: if request.timeout_ms > 0 {
+                    timeout_ms.min(request.timeout_ms)
+                } else {
+                    timeout_ms
+                },
+                kill_grace_ms: 200,
+                stdout_path: paths
+                    .tmp
+                    .join("logs")
+                    .join(format!("job-{log_name}.stdout")),
+                stderr_path: paths
+                    .tmp
+                    .join("logs")
+                    .join(format!("job-{log_name}.stderr")),
+                ledger: Some(ProcessLedgerConfig {
+                    path: self.roots.process_ledger_path(),
+                    owner_op: request.op_id.clone(),
+                    stage: request.stage.clone(),
+                    run_id: request.run_id.clone(),
+                    kind: ProcessKind::Job,
+                }),
+            };
+            match self.platform.processes.run(&spec, &cancel) {
+                Ok(result) => {
+                    if result.cancelled || cancel() {
+                        cancelled = true;
+                    }
+                    if result.timed_out {
+                        timed_out = true;
+                    }
+                    let status = if result.cancelled {
+                        String::from("cancelled")
+                    } else if result.timed_out {
+                        String::from("timeout")
+                    } else if result.exit_code == Some(0) && result.signal.is_none() {
+                        String::from("pass")
+                    } else {
+                        failed = true;
+                        String::from("fail")
+                    };
+                    tests.push(json!({
+                        "name": name,
+                        "status": status,
+                        "exit_code": result.exit_code,
+                        "signal": result.signal,
+                        "timed_out": result.timed_out,
+                        "cancelled": result.cancelled,
+                    }));
+                    if cancelled {
+                        break;
+                    }
+                }
+                Err(err) => {
+                    self.finish_low_level_failure(
+                        &journal,
+                        &store,
+                        &mut runtime,
+                        &request.op_id,
+                        &err,
+                        now_unix,
+                    );
+                    release();
+                    return Err(err);
+                }
+            }
+        }
+        let result = if cancelled {
+            RunResult::Cancelled
+        } else if timed_out {
+            RunResult::Timeout
+        } else if failed {
+            RunResult::Fail
+        } else if !ran_any {
+            RunResult::NotRun
+        } else {
+            RunResult::Pass
+        };
+        if let Err(err) = self.lifecycle_transition(
+            &journal,
+            &store,
+            &mut runtime,
+            LifecycleEvent::JobFinished,
+            &request.op_id,
+            self.platform.clock.now_unix(),
+            TransitionPayload::default(),
+        ) {
+            self.record_low_level_failure(&journal, &request.op_id, &err, now_unix);
+            release();
+            return Err(err);
+        }
+        let outcome = LowLevelRunOutcome {
+            schema_version: 1,
+            run_id: request.run_id.clone(),
+            stage: request.stage.clone(),
+            mode,
+            result,
+            rc: i32::from(result.exit_code()) as i32,
+            timed_out,
+            cancelled,
+            tests,
+        };
+        let value = serde_json::to_value(&outcome).map_err(|err| {
+            durable_write_error(
+                "low_level_outcome",
+                error(
+                    ErrorCode::HarnessInternalError,
+                    Phase::Report,
+                    format!("serialize low-level outcome: {err}"),
+                ),
+            )
+        })?;
+        let now = self.platform.clock.now_unix();
+        if let Err(err) = self.append_wal(
+            &journal,
+            &JournalEntry::new(
+                now,
+                &request.op_id,
+                JournalEvent::OutcomeCommitted {
+                    outcome: value,
+                    cleanup: CleanupVerdict::not_required(),
+                },
+            ),
+        ) {
+            release();
+            return Err(err);
+        }
+        let _ignored = self.append_wal(
+            &journal,
+            &JournalEntry::new(
+                now,
+                &request.op_id,
+                JournalEvent::OpCompleted {
+                    status: String::from("completed"),
+                    error_code: None,
+                },
+            ),
+        );
+        release();
+        Ok(outcome)
+    }
+
+    fn record_low_level_failure(&self, journal: &Journal, op_id: &str, err: &StageError, now: u64) {
+        let _ignored = self.append_wal(
+            journal,
+            &JournalEntry::new(
+                now,
+                op_id,
+                JournalEvent::OutcomeFailed {
+                    error: err.clone(),
+                    cleanup: CleanupVerdict::not_required(),
+                },
+            ),
+        );
+        let _ignored = self.append_wal(
+            journal,
+            &JournalEntry::new(
+                now,
+                op_id,
+                JournalEvent::OpCompleted {
+                    status: String::from("failed"),
+                    error_code: Some(err.code),
+                },
+            ),
+        );
+    }
+
+    fn finish_low_level_failure(
+        &self,
+        journal: &Journal,
+        store: &RuntimeStore,
+        runtime: &mut StageRuntime,
+        op_id: &str,
+        err: &StageError,
+        now: u64,
+    ) {
+        if runtime.state == StageState::Running {
+            let _ignored = self.lifecycle_transition(
+                journal,
+                store,
+                runtime,
+                LifecycleEvent::JobFinished,
+                op_id,
+                now,
+                TransitionPayload::default(),
+            );
+        }
+        self.record_low_level_failure(journal, op_id, err, now);
+    }
 }

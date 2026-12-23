@@ -4321,3 +4321,64 @@ fn generated_crash_matrix_covers_compaction_boundaries() {
         let _ignored = fs::remove_dir_all(&root);
     }
 }
+
+#[test]
+fn explicit_lifecycle_up_down_verifies_session_viewer_and_idempotence() {
+    use stage_core::lifecycle::StageState;
+    use stage_engine::engine::LifecycleRequest;
+    let now = 1_790_008_000;
+    let root = temp_root("lifecycle");
+    let platform = FakePlatform::new(now);
+    let roots = EngineRoots::under(&root);
+    let engine = Engine::new(roots.clone(), platform.bundle());
+    let req = LifecycleRequest {
+        op_id: String::from("op-up-1"),
+        stage: String::from("demo"),
+        mode: ModeId::Twin,
+        owner: String::from("tester"),
+        idempotency_key: None,
+        params_hash: String::from("hash"),
+        lease_ttl_secs: 60,
+    };
+    let up = engine.lifecycle_up(&req).unwrap();
+    assert_eq!(up.state, StageState::Ready);
+    assert!(!up.idempotent);
+    assert_eq!(up.runtime.mode(), Some(ModeId::Twin));
+    let snapshot = platform.snapshot();
+    assert!(snapshot.session_present);
+    assert!(snapshot.viewer_connected);
+    assert_eq!(snapshot.session_login_count, 1);
+    assert!(!roots.host_lease_path().exists());
+
+    let again = engine
+        .lifecycle_up(&LifecycleRequest {
+            op_id: String::from("op-up-2"),
+            ..req.clone()
+        })
+        .unwrap();
+    assert!(again.idempotent);
+    assert_eq!(again.state, StageState::Ready);
+    assert_eq!(platform.snapshot().session_login_count, 1);
+
+    let down = engine
+        .lifecycle_down(&LifecycleRequest {
+            op_id: String::from("op-down-1"),
+            ..req.clone()
+        })
+        .unwrap();
+    assert_eq!(down.state, StageState::Down);
+    let snapshot = platform.snapshot();
+    assert!(!snapshot.session_present);
+    assert!(!snapshot.viewer_connected);
+    assert!(!roots.host_lease_path().exists());
+
+    let again = engine
+        .lifecycle_down(&LifecycleRequest {
+            op_id: String::from("op-down-2"),
+            ..req
+        })
+        .unwrap();
+    assert!(again.idempotent);
+    assert_eq!(again.state, StageState::Down);
+    let _ignored = fs::remove_dir_all(&root);
+}

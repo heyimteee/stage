@@ -18,6 +18,7 @@ pub const DEFAULT_JOURNAL_MAX_ENTRIES: usize = 512;
 pub const DEFAULT_JOURNAL_MAX_BYTES: u64 = 512 * 1024;
 pub const DEFAULT_IDEMPOTENCY_MAX_RECORDS: usize = 256;
 pub const DEFAULT_IDEMPOTENCY_TTL_SECS: u64 = 24 * 60 * 60;
+pub const DEFAULT_SNAPSHOT_RUN_RECORDS: usize = 128;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct JournalLimits {
@@ -170,6 +171,27 @@ pub struct SnapshotIdempotencyRecord {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct JournalRunRecord {
+    pub run_id: String,
+    pub op_id: String,
+    pub op_kind: String,
+    pub stage: String,
+    pub mode: ModeId,
+    pub params_hash: String,
+    pub idempotency_key: Option<String>,
+    pub created_at_unix: u64,
+    pub updated_at_unix: u64,
+    #[serde(default)]
+    pub completed: bool,
+    #[serde(default)]
+    pub outcome: Option<Value>,
+    #[serde(default)]
+    pub failure: Option<StageError>,
+    #[serde(default)]
+    pub cleanup: Option<CleanupVerdict>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct JournalSnapshot {
     pub schema_version: u32,
     pub generation: u64,
@@ -181,6 +203,8 @@ pub struct JournalSnapshot {
     pub retained_entries: Vec<JournalEntry>,
     #[serde(default)]
     pub idempotency: BTreeMap<String, SnapshotIdempotencyRecord>,
+    #[serde(default)]
+    pub runs: BTreeMap<String, JournalRunRecord>,
 }
 
 struct RawJournal {
@@ -306,6 +330,83 @@ fn collect_idempotency(
         .into_iter()
         .map(|(key, accum)| (key, accum.into_record()))
         .collect()
+}
+
+fn apply_run_record(records: &mut BTreeMap<String, JournalRunRecord>, entry: &JournalEntry) {
+    match &entry.event {
+        JournalEvent::OpCreated {
+            op_kind,
+            stage,
+            run_id,
+            mode,
+            params_hash,
+            idempotency_key,
+        } => {
+            if run_id.is_empty() {
+                return;
+            }
+            records.insert(
+                run_id.clone(),
+                JournalRunRecord {
+                    run_id: run_id.clone(),
+                    op_id: entry.op_id.clone(),
+                    op_kind: op_kind.clone(),
+                    stage: stage.clone(),
+                    mode: *mode,
+                    params_hash: params_hash.clone(),
+                    idempotency_key: idempotency_key.clone(),
+                    created_at_unix: entry.ts_unix,
+                    updated_at_unix: entry.ts_unix,
+                    completed: false,
+                    outcome: None,
+                    failure: None,
+                    cleanup: None,
+                },
+            );
+        }
+        JournalEvent::OutcomeCommitted { outcome, cleanup } => {
+            let Some(run_id) = outcome
+                .get("run_id")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+            else {
+                return;
+            };
+            if let Some(record) = records.get_mut(&run_id) {
+                record.outcome = Some(outcome.clone());
+                record.cleanup = Some(cleanup.clone());
+                record.updated_at_unix = record.updated_at_unix.max(entry.ts_unix);
+            }
+        }
+        JournalEvent::OutcomeFailed { error, cleanup } => {
+            if let Some(record) = records
+                .values_mut()
+                .find(|record| record.op_id == entry.op_id)
+            {
+                record.failure = Some(error.clone());
+                record.cleanup = Some(cleanup.clone());
+                record.updated_at_unix = record.updated_at_unix.max(entry.ts_unix);
+            }
+        }
+        JournalEvent::OpCompleted { .. } => {
+            if let Some(record) = records
+                .values_mut()
+                .find(|record| record.op_id == entry.op_id)
+            {
+                record.completed = true;
+                record.updated_at_unix = record.updated_at_unix.max(entry.ts_unix);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_run_records(entries: &[JournalEntry]) -> BTreeMap<String, JournalRunRecord> {
+    let mut records = BTreeMap::new();
+    for entry in entries {
+        apply_run_record(&mut records, entry);
+    }
+    records
 }
 
 fn repair_journal_tail(path: &Path) -> Result<(), StageError> {
@@ -508,7 +609,9 @@ fn apply_runtime_transition(
             next.state = *to;
             next.epoch = *epoch;
             next.active_op = match to {
-                StageState::Idle | StageState::Down | StageState::Failed => None,
+                StageState::Idle | StageState::Down | StageState::Failed | StageState::Ready => {
+                    None
+                }
                 _ => Some(entry.op_id.clone()),
             };
             next.updated_at_unix = entry.ts_unix;
@@ -733,6 +836,27 @@ impl Journal {
                 idempotency.remove(&key);
             }
         }
+        let mut runs = old_snapshot
+            .as_ref()
+            .map(|snapshot| snapshot.runs.clone())
+            .unwrap_or_default();
+        let active_runs = collect_run_records(&loaded.active);
+        for (run_id, record) in active_runs {
+            if completed_ops.contains(&record.op_id) {
+                runs.insert(run_id, record);
+            }
+        }
+        if runs.len() > DEFAULT_SNAPSHOT_RUN_RECORDS {
+            let mut ordered: Vec<(u64, String)> = runs
+                .iter()
+                .map(|(run_id, record)| (record.updated_at_unix, run_id.clone()))
+                .collect();
+            ordered.sort();
+            let drop_count = runs.len() - DEFAULT_SNAPSHOT_RUN_RECORDS;
+            for (_, run_id) in ordered.into_iter().take(drop_count) {
+                runs.remove(&run_id);
+            }
+        }
         let old_generation = old_snapshot
             .as_ref()
             .map(|snapshot| snapshot.generation)
@@ -747,6 +871,7 @@ impl Journal {
             known_stages,
             retained_entries: retained_entries.clone(),
             idempotency,
+            runs,
         };
         let mut snapshot_text = serde_json::to_string_pretty(&snapshot)
             .map_err(|error| journal_error(format!("serialize journal snapshot: {error}")))?;
@@ -796,7 +921,10 @@ impl Journal {
                         next.state = *to;
                         next.epoch = *epoch;
                         next.active_op = match to {
-                            StageState::Idle | StageState::Down | StageState::Failed => None,
+                            StageState::Idle
+                            | StageState::Down
+                            | StageState::Failed
+                            | StageState::Ready => None,
                             _ => Some(entry.op_id.clone()),
                         };
                         next.updated_at_unix = entry.ts_unix;
@@ -901,6 +1029,30 @@ impl Journal {
 
     pub fn snapshot(&self) -> Result<Option<JournalSnapshot>, StageError> {
         read_snapshot(&self.snapshot_path())
+    }
+
+    pub fn run_records(&self) -> Result<BTreeMap<String, JournalRunRecord>, StageError> {
+        let loaded = self.load()?;
+        let mut records = loaded
+            .snapshot
+            .as_ref()
+            .map(|snapshot| snapshot.runs.clone())
+            .unwrap_or_default();
+        let active = collect_run_records(&loaded.active);
+        for (run_id, record) in active {
+            let replace = records
+                .get(&run_id)
+                .map(|existing| record.updated_at_unix >= existing.updated_at_unix)
+                .unwrap_or(true);
+            if replace {
+                records.insert(run_id, record);
+            }
+        }
+        Ok(records)
+    }
+
+    pub fn run_record(&self, run_id: &str) -> Result<Option<JournalRunRecord>, StageError> {
+        Ok(self.run_records()?.remove(run_id))
     }
 
     pub fn pending_operations(&self) -> Result<Vec<PendingOperation>, StageError> {

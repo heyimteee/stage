@@ -495,6 +495,52 @@ impl HelperClient for FakeHelper {
     }
 }
 
+fn matrix_host_facts(now_unix: u64) -> HostFacts {
+    let display = stage_core::mode::DisplayDescriptor {
+        kind: stage_core::mode::DisplayKind::PhysicalPanel,
+        physical: true,
+        width_pt: Some(1800),
+        height_pt: Some(1169),
+        backing_scale: Some(2),
+        refresh_hz: Some(120),
+        safe_area_top_pt: Some(32),
+        notch: Some(true),
+    };
+    let mut facts = HostFacts {
+        sip_posture: Observation::observed(
+            SipPosture::CustomWithoutFs,
+            ObservationSource::HostProbe,
+            now_unix,
+        ),
+        physical_panel: Observation::observed(
+            stage_core::mode::PhysicalPanelFacts {
+                physical: true,
+                builtin: true,
+                notch: Some(true),
+                display: Some(display),
+            },
+            ObservationSource::HostProbe,
+            now_unix,
+        ),
+        ..HostFacts::default()
+    };
+    for mode_id in ModeId::ALL {
+        facts = facts.with_mode_facts(
+            *mode_id,
+            ModeFacts {
+                enabled: Observation::observed(true, ObservationSource::HostConfig, now_unix),
+                consent_valid: Observation::observed(true, ObservationSource::HostConfig, now_unix),
+                login_safe_validated: Observation::observed(
+                    true,
+                    ObservationSource::HostProbe,
+                    now_unix,
+                ),
+            },
+        );
+    }
+    facts
+}
+
 fn fake_host_facts(now_unix: u64) -> HostFacts {
     let mut facts = HostFacts {
         sip_posture: Observation::observed(
@@ -529,6 +575,7 @@ fn fake_host_facts(now_unix: u64) -> HostFacts {
 #[derive(Clone)]
 struct FakeInfo {
     inner: Arc<FakeInner>,
+    matrix: bool,
 }
 
 impl PlatformInfo for FakeInfo {
@@ -548,7 +595,11 @@ impl PlatformInfo for FakeInfo {
     }
 
     fn host_facts(&self) -> HostFacts {
-        fake_host_facts(self.inner.clock.now_unix())
+        if self.matrix {
+            matrix_host_facts(self.inner.clock.now_unix())
+        } else {
+            fake_host_facts(self.inner.clock.now_unix())
+        }
     }
 }
 
@@ -606,6 +657,7 @@ struct FakeModeBackend {
     session: Arc<dyn SessionProvider>,
     viewer: Arc<dyn ViewerDriver>,
     mode: ModeId,
+    matrix: bool,
 }
 
 impl FakeModeBackend {
@@ -761,7 +813,11 @@ impl ModeBackend for FakeModeBackend {
     }
 
     fn observation(&self) -> ModeObservation {
-        simulated_observation(self.mode, &self.facts())
+        if self.matrix {
+            stage_core::mode::observe(self.mode, &matrix_host_facts(self.inner.clock.now_unix()))
+        } else {
+            simulated_observation(self.mode, &self.facts())
+        }
     }
 
     fn check_plan(&self, plan: &ModePlan) -> Result<(), Vec<RuleViolation>> {
@@ -896,15 +952,27 @@ impl FakePlatform {
     pub fn new(start_unix: u64) -> Self {
         let clock = Arc::new(FakeClock::new(start_unix));
         let fake_clock = Some(clock.clone());
-        Self::build(clock, fake_clock)
+        Self::build(clock, fake_clock, ModeId::Twin, false)
     }
 
     pub fn with_clock(clock: Arc<dyn Clock>) -> Self {
-        Self::build(clock, None)
+        Self::build(clock, None, ModeId::Twin, false)
     }
 
     pub fn with_system_clock() -> Self {
-        Self::build(Arc::new(SystemClock), None)
+        Self::build(Arc::new(SystemClock), None, ModeId::Twin, false)
+    }
+
+    /// Matrix-capable fake backend for one mode using observed host facts.
+    pub fn matrix_mode(mode: ModeId, start_unix: u64) -> Self {
+        let clock = Arc::new(FakeClock::new(start_unix));
+        let fake_clock = Some(clock.clone());
+        Self::build(clock, fake_clock, mode, true)
+    }
+
+    /// Matrix-capable fake backend with an injected shared clock.
+    pub fn matrix_with_clock(mode: ModeId, clock: Arc<dyn Clock>) -> Self {
+        Self::build(clock, None, mode, true)
     }
 
     pub fn twin(start_unix: u64) -> Self {
@@ -928,7 +996,12 @@ impl FakePlatform {
         Ok(Self::new(start_unix))
     }
 
-    fn build(clock: Arc<dyn Clock>, fake_clock: Option<Arc<FakeClock>>) -> Self {
+    fn build(
+        clock: Arc<dyn Clock>,
+        fake_clock: Option<Arc<FakeClock>>,
+        mode_id: ModeId,
+        matrix: bool,
+    ) -> Self {
         let inner = Arc::new(FakeInner {
             state: Mutex::new(FakeState::default()),
             clock: clock.clone(),
@@ -949,13 +1022,15 @@ impl FakePlatform {
             inner: inner.clone(),
             session: session.clone(),
             viewer: viewer.clone(),
-            mode: ModeId::Twin,
+            mode: mode_id,
+            matrix,
         });
         let probe: Arc<dyn ProcessProbe> = Arc::new(stage_engine::platform::SystemProcessProbe);
         let processes: Arc<dyn ProcessSupervisor> =
             Arc::new(LocalSupervisor::with_probe(probe.clone()));
         let info: Arc<dyn PlatformInfo> = Arc::new(FakeInfo {
             inner: inner.clone(),
+            matrix,
         });
         let secrets: Arc<dyn SecretsProvider> = Arc::new(FakeSecrets {
             inner: inner.clone(),
