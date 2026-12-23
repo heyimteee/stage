@@ -290,14 +290,10 @@ fn supervisor_refuses_to_run_ledgered_process_without_start_identity() {
     let root = temp_root("no-identity");
     let ledger_path = root.join("processes.jsonl");
     let pid_file = root.join("child.pid");
-    let script = write_script(
-        &root,
-        "sleep.sh",
-        &format!(
-            "#!/bin/sh\necho $$ > \"{}\"\nsleep 30\n",
-            pid_file.display()
-        ),
-    );
+    let mut script_body = String::from("#!/bin/sh\necho $$ > \"");
+    script_body.push_str(&pid_file.to_string_lossy());
+    script_body.push_str("\"\nsleep 30\n");
+    let script = write_script(&root, "sleep.sh", &script_body);
     let spec = ProcessSpec {
         argv: vec![script.to_string_lossy().into_owned()],
         cwd: Some(root.clone()),

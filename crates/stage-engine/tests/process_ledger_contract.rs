@@ -191,14 +191,12 @@ fn stop_live_waits_for_whole_group_to_die_after_term_and_kill() {
     let root = temp_root("drain-group");
     let child_pid_file = root.join("child.pid");
     let script = root.join("graceful-leader.sh");
-    fs::write(
-        &script,
-        format!(
-            "#!/bin/sh\ntrap 'exit 0' TERM\nsh -c 'trap \"\" TERM; sleep 30' &\necho $! > \"{}\"\nwait\n",
-            child_pid_file.display()
-        ),
-    )
-    .unwrap();
+    let mut script_body = String::from(
+        "#!/bin/sh\ntrap 'exit 0' TERM\nsh -c 'trap \"\" TERM; sleep 30' &\necho $! > \"",
+    );
+    script_body.push_str(&child_pid_file.to_string_lossy());
+    script_body.push_str("\"\nwait\n");
+    fs::write(&script, script_body).unwrap();
     use std::os::unix::fs::PermissionsExt;
     fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
     let mut leader = {

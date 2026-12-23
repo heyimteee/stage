@@ -2309,8 +2309,10 @@ impl Engine {
             match step_kind {
                 CleanupStepKind::StopJobs => {
                     let ledger = ProcessLedger::new(self.roots.process_ledger_path());
-                    match ledger.stop_live(
+                    match ledger.stop_live_owned(
                         Some(ProcessKind::Job),
+                        &op_id,
+                        &stage,
                         self.platform.probe.as_ref(),
                         500,
                     ) {
@@ -2472,8 +2474,10 @@ impl Engine {
                 }
                 CleanupStepKind::StopWatchdogs => {
                     let ledger = ProcessLedger::new(self.roots.process_ledger_path());
-                    match ledger.stop_live(
+                    match ledger.stop_live_owned(
                         Some(ProcessKind::Watchdog),
+                        &op_id,
+                        &stage,
                         self.platform.probe.as_ref(),
                         500,
                     ) {
@@ -3479,6 +3483,21 @@ impl Engine {
         stale_staging_secs: u64,
     ) -> Result<RecoveryReport, StageError> {
         self.ensure_local_roots()?;
+        let host_lease = HostLease::new(self.roots.host_lease_path());
+        if !host_lease.claim_held()? {
+            let ledger = ProcessLedger::new(self.roots.process_ledger_path());
+            let report = ledger.stop_live(None, self.platform.probe.as_ref(), 500)?;
+            if !report.remaining.is_empty() {
+                return Err(error(
+                    ErrorCode::CleanupJobStopFailed,
+                    Phase::Restore,
+                    format!(
+                        "recovery global process sweep left processes alive: {:?}",
+                        report.remaining
+                    ),
+                ));
+            }
+        }
         let recovered_staging = stage_core::evidence_v2::recover_staging(
             &self.roots.evidence_root,
             now_unix,

@@ -1720,7 +1720,7 @@ tests:
 }
 
 #[test]
-fn cleanup_stop_jobs_and_watchdogs_kill_ledger_verified_processes() {
+fn cleanup_stop_jobs_and_watchdogs_are_scoped_to_current_owner() {
     use stage_engine::supervisor::{ProcessKind, ProcessLedger, ProcessLedgerRecord};
     use std::os::unix::process::CommandExt;
     let (root, _project, loaded) = project_with(
@@ -1733,6 +1733,8 @@ fn cleanup_stop_jobs_and_watchdogs_kill_ledger_verified_processes() {
     let roots = EngineRoots::under(&root);
     let ledger = ProcessLedger::new(roots.state_root.join("processes.jsonl"));
     let probe = platform.bundle().probe.clone();
+    let run_id = "run-20261220T155000Z-a1b2c3d4";
+    let owned_op = format!("{run_id}:stage.test");
     let spawn = || -> (std::process::Child, u32) {
         let mut command = std::process::Command::new("sleep");
         command.arg("30");
@@ -1741,12 +1743,17 @@ fn cleanup_stop_jobs_and_watchdogs_kill_ledger_verified_processes() {
         let pid = child.id();
         (child, pid)
     };
-    let (mut job_child, job_pid) = spawn();
-    let (mut watchdog_child, watchdog_pid) = spawn();
-    for (pid, kind) in [
-        (job_pid, ProcessKind::Job),
-        (watchdog_pid, ProcessKind::Watchdog),
+    let mut children = Vec::new();
+    let mut owned = Vec::new();
+    let mut cross = Vec::new();
+    for (kind, owner, stage, owned_process) in [
+        (ProcessKind::Job, owned_op.as_str(), "demo", true),
+        (ProcessKind::Watchdog, owned_op.as_str(), "demo", true),
+        (ProcessKind::Job, "other-op", "demo", false),
+        (ProcessKind::Watchdog, "other-op", "demo", false),
+        (ProcessKind::Job, owned_op.as_str(), "other-stage", false),
     ] {
+        let (child, pid) = spawn();
         ledger
             .append(&ProcessLedgerRecord {
                 schema_version: 1,
@@ -1757,15 +1764,20 @@ fn cleanup_stop_jobs_and_watchdogs_kill_ledger_verified_processes() {
                 pgid: pid,
                 start_identity: probe.start_identity(pid),
                 argv_hash: String::from("sha256:test"),
-                owner_op: String::from("other-op"),
-                stage: String::from("demo"),
-                run_id: String::from("run-other"),
+                owner_op: String::from(owner),
+                stage: String::from(stage),
+                run_id: String::from(run_id),
                 outcome: None,
             })
             .unwrap();
+        if owned_process {
+            owned.push(pid);
+        } else {
+            cross.push(pid);
+        }
+        children.push(child);
     }
     let engine = Engine::new(roots.clone(), platform.bundle());
-    let run_id = "run-20261220T155000Z-a1b2c3d4";
     let outcome = engine
         .run_test(&request(run_id, &loaded, plan, ModeId::Twin))
         .unwrap();
@@ -1789,29 +1801,34 @@ fn cleanup_stop_jobs_and_watchdogs_kill_ledger_verified_processes() {
         "{steps:?}"
     );
     std::thread::sleep(std::time::Duration::from_millis(100));
-    assert!(
-        !stage_testkit::FakePlatform::new(1)
-            .bundle()
-            .probe
-            .alive(job_pid),
-        "ledger job process survived cleanup"
-    );
-    assert!(
-        !stage_testkit::FakePlatform::new(1)
-            .bundle()
-            .probe
-            .alive(watchdog_pid),
-        "ledger watchdog process survived cleanup"
-    );
-    let _ignored = job_child.wait();
-    let _ignored = watchdog_child.wait();
-    assert!(ledger
+    for pid in &owned {
+        assert!(
+            !platform.bundle().probe.alive(*pid),
+            "owned ledger process {pid} survived cleanup"
+        );
+    }
+    for pid in &cross {
+        assert!(
+            platform.bundle().probe.alive(*pid),
+            "cross-owner ledger process {pid} was killed by routine cleanup"
+        );
+        let _ignored = std::process::Command::new("kill")
+            .arg("-KILL")
+            .arg(format!("-{pid}"))
+            .status();
+    }
+    for child in &mut children {
+        let _ignored = child.wait();
+    }
+    let remaining = ledger
         .live_processes(platform.bundle().probe.as_ref())
-        .unwrap()
-        .is_empty());
+        .unwrap();
+    assert!(
+        remaining.iter().all(|entry| !owned.contains(&entry.pid)),
+        "{remaining:?}"
+    );
     let _ignored = fs::remove_dir_all(&root);
 }
-
 #[test]
 fn large_output_is_bounded_with_truncation_marker_and_warning() {
     let yaml = r#"
@@ -2841,5 +2858,64 @@ fn recovery_rejects_epoch_mismatch_under_lock_without_mutation() {
     );
     assert!(roots.host_lease_path().exists());
     assert!(platform.snapshot().session_present);
+    let _ignored = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn recovery_global_sweep_kills_stale_ledger_processes_only_when_no_live_claim() {
+    use stage_engine::supervisor::{ProcessKind, ProcessLedger, ProcessLedgerRecord};
+    use std::os::unix::process::CommandExt;
+    let root = temp_root("recover-sweep");
+    let now = 1_790_004_800;
+    let run_id = "run-20261220T161000Z-a1b2c3d4";
+    let (roots, _op_id, _runtime_path) = seed_recovery_fixture(&root, run_id, now, None);
+    let platform = FakePlatform::new(now);
+    platform.force_residual(true, true, false);
+    let ledger = ProcessLedger::new(roots.process_ledger_path());
+    let probe = platform.bundle().probe.clone();
+    let mut children = Vec::new();
+    let mut pids = Vec::new();
+    for kind in [ProcessKind::Job, ProcessKind::Watchdog] {
+        let mut command = std::process::Command::new("sleep");
+        command.arg("30");
+        command.process_group(0);
+        let child = command.spawn().unwrap();
+        let pid = child.id();
+        ledger
+            .append(&ProcessLedgerRecord {
+                schema_version: 1,
+                ts_unix: now,
+                event: String::from("started"),
+                kind,
+                pid,
+                pgid: pid,
+                start_identity: probe.start_identity(pid),
+                argv_hash: String::from("sha256:stale"),
+                owner_op: String::from("crashed-op"),
+                stage: String::from("demo"),
+                run_id: String::from("run-crashed"),
+                outcome: None,
+            })
+            .unwrap();
+        pids.push(pid);
+        children.push(child);
+    }
+    let engine = Engine::new(roots.clone(), platform.bundle());
+    let report = engine.recover(now + 1000, 600).unwrap();
+    assert_eq!(report.recovered_operations.len(), 1);
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    for pid in &pids {
+        assert!(
+            !platform.bundle().probe.alive(*pid),
+            "recovery global sweep left process {pid} alive"
+        );
+    }
+    for child in &mut children {
+        let _ignored = child.wait();
+    }
+    assert!(ledger
+        .live_processes(platform.bundle().probe.as_ref())
+        .unwrap()
+        .is_empty());
     let _ignored = fs::remove_dir_all(&root);
 }

@@ -239,11 +239,37 @@ impl ProcessLedger {
         probe: &dyn ProcessProbe,
         grace_ms: u64,
     ) -> Result<StopReport, StageError> {
+        self.stop_live_filtered(kind, None, probe, grace_ms)
+    }
+
+    pub fn stop_live_owned(
+        &self,
+        kind: Option<ProcessKind>,
+        owner_op: &str,
+        stage: &str,
+        probe: &dyn ProcessProbe,
+        grace_ms: u64,
+    ) -> Result<StopReport, StageError> {
+        self.stop_live_filtered(kind, Some((owner_op, stage)), probe, grace_ms)
+    }
+
+    fn stop_live_filtered(
+        &self,
+        kind: Option<ProcessKind>,
+        scope: Option<(&str, &str)>,
+        probe: &dyn ProcessProbe,
+        grace_ms: u64,
+    ) -> Result<StopReport, StageError> {
         let live = self.live_processes(probe)?;
         let mut report = StopReport::default();
         for entry in live {
             if let Some(filter) = kind {
                 if entry.kind != filter {
+                    continue;
+                }
+            }
+            if let Some((owner_op, stage)) = scope {
+                if entry.record.owner_op != owner_op || entry.record.stage != stage {
                     continue;
                 }
             }
