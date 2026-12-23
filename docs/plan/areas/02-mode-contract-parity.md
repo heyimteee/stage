@@ -189,12 +189,11 @@ in evidence `mode`. Contains no personal identifiers or secrets.
     "physical": false, "safe_area_top_pt": 38, "notch": true
   },
   "capabilities": {
-    "gui": {"available": true, "fidelity": "native", "mechanism": "dedicated Aqua session",
-      "observation_source": "session probe", "reason": null, "observed": true},
-    "physical-panel": {"available": true, "fidelity": "emulated",
+    "gui": {"status": "available", "fidelity": "native", "expected_fidelity": null,
+      "mechanism": "dedicated Aqua session", "observation_source": "session probe", "reason": null},
+    "physical-panel": {"status": "available", "fidelity": "emulated", "expected_fidelity": null,
       "mechanism": "virtual display matching built-in panel geometry, scale, 120 Hz and notch safe area",
-      "observation_source": "display descriptor probe",
-      "reason": "panel facts delivered by virtual display", "observed": true}
+      "observation_source": "display descriptor probe", "reason": null}
   },
   "environment": {"workspace": "...", "artifacts": "...", "locale": "en_US.UTF-8",
                   "timezone": "UTC", "keyboard_layout": "US"},
@@ -210,7 +209,7 @@ Negotiation order (all before any `up`/test side effect):
 2. Compute requirements: test `requires` (capability IDs or `{capability, fidelity: native}`) ∩
    observed capability results after cheap live probes. Missing host fact or unmet native
    fidelity → `capability.missing` (exit 7), with
-   `{missing:[{capability, required_fidelity, observed_fidelity, mechanism, observation_source, reason_code, remediation}]}`.
+   `{missing:[{capability, required_fidelity, status, observed_fidelity?, expected_fidelity?, mechanism, observation_source, reason_code, remediation}]}`.
    Permission preflight runs before app launch: every required Stage/app permission must already
    be granted (via owner-approved setup or isolated-account seeding); otherwise fail before
    launch with `capability.tcc_grant_missing` (exit 7) and remediation "run the permission setup"
@@ -293,7 +292,7 @@ not inside the shared run root.
 | TCC/permissions | Same permission-state probe API; permission names `accessibility`, `screen_recording`, `input_monitoring`, `automation`; before real runs a separate owner-initiated setup step (`stage permissions`, onboarding or `stage doctor` remediation) triggers macOS prompts for Stage's own permissions (Accessibility for AX actions and frontmost/key observation, Screen Recording for capture, Input Monitoring for the listen-only owner-input detector) and the app under test's declared permissions; owner-approved grants are real (`native`); real runs preflight every required grant, refuse before launch with remediation "run the permission setup", and any prompt appearing during a run fails the run (counted; never clicked); tests needing seeded grants declare `tcc-isolated` | shared session: owner-approved grants are native; denied/not-determined cannot be seeded natively (not-determined would prompt mid-run) and are emulated through the in-app adapter (app reports the test's requested permission state to its own code; tests app handling, not OS enforcement; OS enforcement requires `fidelity: native`; none for non-cooperating apps). Isolated accounts keep native helper/approval seeding. TCC grants bind to code signatures: app launched via LaunchServices as its own responsible process (not attributed to Stage/terminal); setup detects ad-hoc-signed apps (grants reset each rebuild) and recommends a stable signing identity (Apple Development or local self-signed), never hiding it |
 | Clipboard | UTF-8 read/write/clear; starts empty per test; non-text types return identical unsupported error; cleared at end | Shadow snapshots and restores console plain-text pasteboard around the run |
 | Notifications | Same test-scoped post/observe/clear API; starts clean; no residual banner; `stage_notifications_onscreen=false` in verdict; arbitrary system-banner dismissal requires `notifications-dismiss` | Shadow uses test-scoped delivery/observation only and never alters console DND; dismissal is emulated for test-created banners in a shared session and never dismisses owner banners |
-| Keyboard/input | Same grammar/keycodes/readiness probe; pointer/keyboard/input-unicode/foreground/real-cursor results report `{available,fidelity,mechanism,observation_source,reason,observed}`; delivery mechanisms: viewer HID and authenticated in-app adapter dispatch are native, AX actions for pointer/keyboard/text are emulated, and in-app adapter foreground/real-cursor state is emulated without touching the owner's focus or cursor; non-cooperating apps with no non-intrusive mechanism report `none` with a clear reason; Shadow never moves the console cursor, takes keyboard focus, or uses system-wide or private per-process event injection | per-operation fidelity events record which mechanism delivered each op |
+| Keyboard/input | Same grammar/keycodes/readiness probe; pointer/keyboard/input-unicode/foreground/real-cursor results report `{status, fidelity, expected_fidelity, mechanism, observation_source, reason}`; delivery mechanisms: viewer HID and authenticated in-app adapter dispatch are native, AX actions for pointer/keyboard/text are emulated, and in-app adapter foreground/real-cursor state is emulated without touching the owner's focus or cursor; non-cooperating apps with no non-intrusive mechanism report `none` with a clear reason; Shadow never moves the console cursor, takes keyboard focus, or uses system-wide or private per-process event injection | per-operation fidelity events record which mechanism delivered each op |
 | Locale/timezone/layout | `environment.locale` (default `en_US.UTF-8`), `timezone` (default UTC) and `keyboard_layout` (default US) applied via env/launch arguments (`-AppleLocale`/`-AppleLanguages`/TZ) and reported in `session.info`; never writes `NSGlobalDomain` | same mechanism in every mode |
 | Audio/network | Loopback fixtures only on `127.0.0.1`; external network refused by guard; audio unavailable in all modes (`capability.missing`) | none |
 | Timeout/signals | Same timeout, SIGTERM→grace→SIGKILL, rc/verdict mapping, cleanup obligations | same engine logic |
@@ -350,7 +349,7 @@ Optional `MatrixVerdict` compares only cells actually executed in ≥2 modes:
     "twin": {"status": "pass", "rc": 0}, "bare": {"status": "not_run", "reason": "capability.mode_unavailable"}}, "parity": "matched"}],
   "declared_differences": [{"test": "notch-layout", "modes": ["twin", "bare"], "status": "not_run",
     "reason": "capability.missing", "capabilities": ["physical-panel"],
-    "required_fidelity": "native", "observed_fidelity": "emulated"}]
+    "required_fidelity": "native", "status": "unprobed", "expected_fidelity": "emulated", "observed_fidelity": null}]
 }
 ```
 
@@ -496,7 +495,7 @@ evidence validates schema v2; protected-label and opt-in checks enforced; legacy
 | P7 | Locale | fixture sees configured locale/format/timezone/layout in all modes even with different console setting; no global defaults write |
 | P8 | Exit/timeout/signal | payload rc recorded identically; timeout → 98 and cleanup; SIGINT/SIGTERM → 9 if cleanup clean else 70; Stage exit mapping identical |
 | P9 | Evidence schema parity | all bundles validate Area 09 v2 layout; only `mode_metadata`/capability fields (fidelity, mechanism, observation source) differ; artifact schema/hashes comparable |
-| P10 | Capability negotiation | static `stage plan` and runtime `capability.missing` only when no mechanism exists on host/app or an opt-in native-fidelity requirement is unmet (`physical-panel`/`hardware-notch` `fidelity: native` fails with clear reason when the delivered mechanism yields emulated/none, never passes on emulation); every result reports `{available,fidelity,mechanism,observation_source,reason,observed}`; default requirements accept emulated delivery, `fidelity: native` is opt-in; `full-sip` follows observed host posture; `tcc-isolated` reports native/emulated/none results per mechanisms (shared-session denied/not-determined emulated; helper-seeded isolated accounts native; non-cooperating app none); missing grants fail preflight with `capability.tcc_grant_missing` and "run the permission setup"; unknown capability or fidelity rejected at load |
+| P10 | Capability negotiation | static `stage plan` and runtime `capability.missing` only when no mechanism exists on host/app or an opt-in native-fidelity requirement is unmet (`physical-panel`/`hardware-notch` `fidelity: native` fails with clear reason when the delivered mechanism yields emulated/none, never passes on emulation); every result reports `{status, fidelity, expected_fidelity, mechanism, observation_source, reason}`; default requirements accept emulated delivery, `fidelity: native` is opt-in; `full-sip` follows observed host posture; `tcc-isolated` reports native/emulated/none results per mechanisms (shared-session denied/not-determined emulated; helper-seeded isolated accounts native; non-cooperating app none); missing grants fail preflight with `capability.tcc_grant_missing` and "run the permission setup"; unknown capability or fidelity rejected at load |
 | P11 | No silent fallback | disabled Shadow/consent missing/Bare disabled/wrong SIP/mode unavailable/capability mismatch: exact canonical code/exit, no test execution, no session/label/helper side effects, other modes untouched |
 | P12 | Bare login safety | validator/compiler/helper reject `com.apple.SystemUIServer.agent` + every protected label; restore guard on simulated failure; ≥3 repeated down/up fresh-login cycles in CI acceptance (≥10 soak/release) with no `SystemUIServerLoginFail`, healthy session, clean machine state; memory measured login-safe |
 | P13 | Lifecycle/lease | mode conflict refuses without teardown; `--replace`/`down` cleans old mode; lease conflict 97; matrix sequences modes under one lease and leaves nothing residual |

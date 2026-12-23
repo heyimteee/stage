@@ -181,10 +181,10 @@ signatures: the app launches via LaunchServices as its own responsible process, 
 ad-hoc-signed apps (grants reset each rebuild) and recommends a stable identity, never hiding it.
 Twin accepts the standard profile
 catalog with the protected floor but never Bare-only aggressive trim. Capability table comes from
-Area 02 (one `CapabilityId` catalog with `{available, fidelity, mechanism, observation_source,
-reason, observed}` results). Plan emits per-mode `supported` plus `capabilities` and
-`missing[] = {capability, required_fidelity?, observed_fidelity, mechanism, observation_source,
-reason, remediation}`; any missing capability or unmet native-fidelity requirement for a requested
+Area 02 (one `CapabilityId` catalog with `{status, fidelity, expected_fidelity, mechanism,
+observation_source, reason}` results). Plan emits per-mode `supported` plus `capabilities` and
+`missing[] = {capability, required_fidelity?, status, observed_fidelity?, expected_fidelity?,
+mechanism, observation_source, reason, remediation}`; any missing capability or unmet native-fidelity requirement for a requested
 mode is a plan-time refusal (`capability.missing`, exit 7), so no session is created and
 emulation never satisfies native fidelity.
 
@@ -243,7 +243,7 @@ for live capability facts/results into a separate `probe` object that does not c
              "artifacts": ["reports/"], "on_success": [], "on_failure": ["screenshot"]}],
   "secrets": [{"env": "API_TOKEN", "from": "host-env", "name": "STAGE_API_TOKEN"}],
   "capabilities": {"shadow": {"supported": true, "missing": []},
-                   "twin": {"supported": false, "missing": [{"capability": "physical-panel", "required_fidelity": "native", "observed_fidelity": "emulated", "mechanism": "virtual display matching built-in panel", "observation_source": "display descriptor probe", "reason": "capability.missing", "remediation": "drop fidelity: native or run where a real built-in panel probe delivers native facts"}]}},
+                   "twin": {"supported": false, "missing": [{"capability": "physical-panel", "required_fidelity": "native", "status": "unprobed", "observed_fidelity": null, "expected_fidelity": "emulated", "mechanism": "virtual display matching built-in panel", "observation_source": null, "reason": "capability.missing", "remediation": "drop fidelity: native or run where a real built-in panel probe delivers native facts"}]}},
   "matrix": [{"mode": "twin", "supported": true, "tests": [{"name": "settings-flow", "status": "runnable"}]}],
   "refusals": [],
   "warnings": []
@@ -327,7 +327,7 @@ and schema is checked by a test to stay in sync.
 | `config.mode_unknown` / `config.mode_not_allowed` | Bad mode value or not in `allowed` | Validation; list allowed modes |
 | `config.profile_unknown` / `config.profile_invalid` | Missing profile / bad StageProfile | Validation; run `stage profile validate` |
 | `policy.protected_label` | Bare trim disables protected label | Safety; Area 06 remediation |
-| `capability.missing` | Required capability unavailable from observed host facts or native fidelity unmet by delivered mechanism | Preflight; clear reason with `{available,fidelity,mechanism,observation_source}`, accept recorded fidelity or change host fact/requirement; never pass on emulation |
+| `capability.missing` | Required capability unavailable from observed host facts or native fidelity unmet by delivered mechanism | Preflight; clear reason with `{status, fidelity, expected_fidelity, mechanism, observation_source}`, accept recorded fidelity or change host fact/requirement; never pass on emulation |
 | `capability.tcc_grant_missing` | Required Stage/app permission not already granted | Preflight before app launch; remediation "run the permission setup" (`stage permissions`); no prompt during runs |
 | `config.mode_incompatible_option` | e.g. golden_home/stage_profile toggles in console session | Preflight; change option or use an isolated account session |
 | `config.secret_missing` / `config.secret_provider_unsupported` | Unresolvable secret ref | Runtime preflight; set/configure provider |
@@ -381,7 +381,7 @@ New pure module in `crates/stage-core` (Linux-testable, `#![forbid(unsafe_code)]
 | `stagefile/canonical.rs` | Canonical JSON, `sha256` manifest/lock/plan digests |
 | `stagefile/lock.rs` | `Stagefile.lock` read/write/verify, file tree digests |
 | `stagefile/plan.rs` | Mode/profile selection, capability/fidelity resolution, normalized plan + matrix |
-| `stagefile/caps.rs` | Adapter over Area 02 capability results (`available`, fidelity, mechanism, observation source); profile compatibility rules |
+| `stagefile/caps.rs` | Adapter over Area 02 capability results (`status`, fidelity/expected_fidelity, mechanism, observation source); profile compatibility rules |
 
 Dependencies to add to `stage-core`: `serde_yaml_ng` (YAML 1.2; reject duplicates/aliases/tags
 pre-normalization), `sha2`, and `globset` (ignore/artifact matching). Reuse `profile.rs`

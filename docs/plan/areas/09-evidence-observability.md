@@ -175,7 +175,9 @@ Minimal `run.json`:
     "status": "fail", "exit_code": 1, "signal": null,
     "started_at": "…Z", "ended_at": "…Z", "duration_ms": 41200,
     "requirements": ["gui", "clipboard"],
-    "capability_results": [{"id": "gui", "status": "available"}],
+    "capability_results": [{"id": "gui", "status": "available", "fidelity": "native",
+                            "expected_fidelity": null, "mechanism": "Aqua GUI session",
+                            "observation_source": "host_probe", "reason": null}],
     "attempts": [{"attempt": 1, "status": "fail", "exit_code": 1,
                   "artifact_ids": ["a-001"], "errors": ["e1"]}],
     "flake": false, "passed_after_retry": false,
@@ -276,12 +278,12 @@ shape) plus Stage provenance extensions:
                 "observation_source": "display descriptor probe",
                 "physical": false, "safe_area_top_pt": 38, "notch": true},
     "capabilities": {
-      "gui": {"available": true, "fidelity": "native", "mechanism": "dedicated Aqua session",
-              "observation_source": "session probe", "reason": null, "observed": true},
-      "physical-panel": {"available": true, "fidelity": "emulated",
+      "gui": {"status": "available", "fidelity": "native", "expected_fidelity": null,
+              "mechanism": "dedicated Aqua session", "observation_source": "session probe",
+              "reason": null},
+      "physical-panel": {"status": "available", "fidelity": "emulated", "expected_fidelity": null,
                          "mechanism": "virtual display matching built-in panel geometry, scale, 120 Hz and notch safe area",
-                         "observation_source": "display descriptor probe",
-                         "reason": "panel facts delivered by virtual display", "observed": true}
+                         "observation_source": "display descriptor probe", "reason": null}
     },
     "environment": {"workspace": "<STAGE_WORKSPACE>", "artifacts": "<STAGE_ARTIFACTS>",
                     "locale": "en_US.UTF-8"},
@@ -306,8 +308,8 @@ shape) plus Stage provenance extensions:
 }
 ```
 
-Every capability result records `{available, fidelity, mechanism, observation_source, reason,
-observed}`; when the mechanism varies within a run (e.g. in-app dispatch vs AX fallback), driver
+Every capability result records `{status, fidelity, expected_fidelity, mechanism, observation_source,
+reason}`; when the mechanism varies within a run (e.g. in-app dispatch vs AX fallback), driver
 events record per-operation fidelity, mechanism and observation source. `mode_metadata` is
 authoritative for behavior parity and contains no personal identifiers or secrets (Area 2). Never
 record raw `csrutil` output if it can vary with host config; record

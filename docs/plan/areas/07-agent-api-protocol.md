@@ -198,7 +198,7 @@ All carry `schema_version`. Key shapes:
 {"mode":"bare","isolation":"dedicated_account","sip":"custom_without_fs","display":"virtual",
  "display_fidelity":"emulated","display_mechanism":"virtual display matching built-in panel",
  "memory_class":"low","capabilities":["gui","app-launch","ax","virtual-display","bare-trim"],
- "capability_results":{"gui":{"available":true,"fidelity":"native","mechanism":"dedicated Aqua session","observation_source":"session probe","observed":true}},
+ "capability_results":{"gui":{"status":"available","fidelity":"native","expected_fidelity":null,"mechanism":"dedicated Aqua session","observation_source":"session probe","reason":null}},
  "available":false,"blockers":["policy.consent_missing"],
  "badges":["low-memory","bare-opt-in"],"missing_capabilities":[]}
 
