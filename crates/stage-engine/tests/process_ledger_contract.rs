@@ -160,3 +160,93 @@ fn ledger_records_are_durable_jsonl_and_tolerate_torn_trailing_line() {
         .contains("\"event\":\"started\"}"));
     let _ignored = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn unidentifiable_ledger_records_are_never_reported_or_killed() {
+    let root = temp_root("identity");
+    let ledger = ProcessLedger::new(root.join("processes.jsonl"));
+    let mut child = spawn_group_sleeper();
+    let pid = child.id();
+    ledger
+        .append(&record(pid, pid, None, ProcessKind::Job))
+        .unwrap();
+    let live = ledger.live_processes(&SystemProcessProbe).unwrap();
+    assert!(live.iter().all(|entry| entry.pid != pid), "{live:?}");
+    let report = ledger
+        .stop_live(Some(ProcessKind::Job), &SystemProcessProbe, 100)
+        .unwrap();
+    assert!(!report.stopped.contains(&pid), "{report:?}");
+    assert!(!report.remaining.contains(&pid), "{report:?}");
+    assert!(alive(pid), "unidentifiable process must not be killed");
+    let _ignored = Command::new("kill")
+        .arg("-KILL")
+        .arg(format!("-{pid}"))
+        .status();
+    drop(child.wait());
+    let _ignored = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn stop_live_waits_for_whole_group_to_die_after_term_and_kill() {
+    let root = temp_root("drain-group");
+    let child_pid_file = root.join("child.pid");
+    let script = root.join("graceful-leader.sh");
+    fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\ntrap 'exit 0' TERM\nsh -c 'trap \"\" TERM; sleep 30' &\necho $! > \"{}\"\nwait\n",
+            child_pid_file.display()
+        ),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut leader = {
+        let mut spawned = None;
+        for attempt in 0..40 {
+            let mut command = Command::new(&script);
+            command.process_group(0);
+            match command.spawn() {
+                Ok(child) => {
+                    spawned = Some(child);
+                    break;
+                }
+                Err(error)
+                    if attempt < 39
+                        && (error.kind() == std::io::ErrorKind::ExecutableFileBusy
+                            || error.raw_os_error() == Some(26)) =>
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => panic!("spawn leader: {error}"),
+            }
+        }
+        spawned.unwrap()
+    };
+    let pid = leader.id();
+    let identity = SystemProcessProbe.start_identity(pid);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !child_pid_file.exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let child_pid: u32 = fs::read_to_string(&child_pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let ledger = ProcessLedger::new(root.join("processes.jsonl"));
+    ledger
+        .append(&record(pid, pid, identity, ProcessKind::Job))
+        .unwrap();
+    let report = ledger
+        .stop_live(Some(ProcessKind::Job), &SystemProcessProbe, 150)
+        .unwrap();
+    assert!(report.stopped.contains(&pid), "{report:?}");
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(
+        !alive(child_pid),
+        "group member {child_pid} survived TERM/KILL drain"
+    );
+    drop(leader.wait());
+    let _ignored = fs::remove_dir_all(&root);
+}

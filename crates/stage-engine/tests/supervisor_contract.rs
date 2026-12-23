@@ -239,3 +239,98 @@ fn local_supervisor_bounds_head_and_tail_log_capture_with_truncation_marker() {
     assert!(stdout.ends_with(&vec![b'x'; 1024]));
     let _ignored = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn supervisor_records_prespawn_intent_then_confirms_started_identity() {
+    use stage_engine::supervisor::{ProcessKind, ProcessLedger, ProcessLedgerConfig};
+    let root = temp_root("intent");
+    let ledger_path = root.join("processes.jsonl");
+    let script = write_script(&root, "ok.sh", "#!/bin/sh\nexit 0\n");
+    let spec = ProcessSpec {
+        argv: vec![script.to_string_lossy().into_owned()],
+        cwd: Some(root.clone()),
+        env: BTreeMap::new(),
+        timeout_ms: 5000,
+        kill_grace_ms: 100,
+        stdout_path: root.join("intent.stdout"),
+        stderr_path: root.join("intent.stderr"),
+        ledger: Some(ProcessLedgerConfig {
+            path: ledger_path.clone(),
+            owner_op: String::from("op-1"),
+            stage: String::from("demo"),
+            run_id: String::from("run-1"),
+            kind: ProcessKind::Job,
+        }),
+    };
+    let result = LocalSupervisor::new().run(&spec, &|| false).unwrap();
+    assert_eq!(result.exit_code, Some(0));
+    let entries = ProcessLedger::new(&ledger_path).read_all().unwrap();
+    let events: Vec<&str> = entries.iter().map(|entry| entry.event.as_str()).collect();
+    assert_eq!(events, vec!["intent", "started", "finished"], "{entries:?}");
+    assert_eq!(entries[0].pid, 0);
+    assert!(entries[0].start_identity.is_none());
+    assert!(entries[1].pid > 0);
+    assert!(entries[1]
+        .start_identity
+        .as_deref()
+        .is_some_and(|value| !value.is_empty()));
+    let _ignored = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn supervisor_refuses_to_run_ledgered_process_without_start_identity() {
+    use stage_engine::platform::ProcessProbe;
+    use stage_engine::supervisor::{ProcessKind, ProcessLedger, ProcessLedgerConfig};
+    struct NoIdentity;
+    impl ProcessProbe for NoIdentity {
+        fn alive(&self, _pid: u32) -> bool {
+            true
+        }
+    }
+    let root = temp_root("no-identity");
+    let ledger_path = root.join("processes.jsonl");
+    let pid_file = root.join("child.pid");
+    let script = write_script(
+        &root,
+        "sleep.sh",
+        &format!(
+            "#!/bin/sh\necho $$ > \"{}\"\nsleep 30\n",
+            pid_file.display()
+        ),
+    );
+    let spec = ProcessSpec {
+        argv: vec![script.to_string_lossy().into_owned()],
+        cwd: Some(root.clone()),
+        env: BTreeMap::new(),
+        timeout_ms: 5000,
+        kill_grace_ms: 100,
+        stdout_path: root.join("no-id.stdout"),
+        stderr_path: root.join("no-id.stderr"),
+        ledger: Some(ProcessLedgerConfig {
+            path: ledger_path.clone(),
+            owner_op: String::from("op-1"),
+            stage: String::from("demo"),
+            run_id: String::from("run-1"),
+            kind: ProcessKind::Job,
+        }),
+    };
+    let supervisor = LocalSupervisor::with_probe(Arc::new(NoIdentity));
+    let error = supervisor.run(&spec, &|| false).unwrap_err();
+    assert_eq!(error.code, stage_core::error::ErrorCode::HostCommandFailed);
+    thread::sleep(Duration::from_millis(100));
+    if let Ok(text) = fs::read_to_string(&pid_file) {
+        if let Ok(pid) = text.trim().parse::<u32>() {
+            assert!(!alive(pid), "unidentified process {pid} survived refusal");
+        }
+    }
+    let entries = ProcessLedger::new(&ledger_path).read_all().unwrap();
+    assert!(
+        entries.iter().all(|entry| entry.event != "started"),
+        "{entries:?}"
+    );
+    assert!(
+        entries.iter().any(|entry| entry.event == "intent"),
+        "{entries:?}"
+    );
+    let _ignored = fs::remove_dir_all(&root);
+}

@@ -210,11 +210,16 @@ impl ProcessLedger {
             if !probe.alive(record.pid) {
                 continue;
             }
-            if let Some(identity) = &record.start_identity {
-                match probe.start_identity(record.pid) {
-                    Some(current) if current == *identity => {}
-                    _ => continue,
-                }
+            let Some(identity) = record
+                .start_identity
+                .as_deref()
+                .filter(|value| !value.is_empty())
+            else {
+                continue;
+            };
+            match probe.start_identity(record.pid) {
+                Some(current) if current == identity => {}
+                _ => continue,
             }
             live.push(LiveProcess {
                 pid: record.pid,
@@ -252,17 +257,19 @@ impl ProcessLedger {
             };
             send_group_signal(target, "TERM");
             let deadline = Instant::now() + Duration::from_millis(grace_ms);
-            while probe.alive(entry.pid) && Instant::now() < deadline {
+            while (probe.alive(entry.pid) || group_alive(target)) && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(5));
             }
-            if probe.alive(entry.pid) {
+            if probe.alive(entry.pid) || group_alive(target) {
                 send_group_signal(target, "KILL");
                 let kill_deadline = Instant::now() + Duration::from_secs(2);
-                while probe.alive(entry.pid) && Instant::now() < kill_deadline {
+                while (probe.alive(entry.pid) || group_alive(target))
+                    && Instant::now() < kill_deadline
+                {
                     std::thread::sleep(Duration::from_millis(5));
                 }
             }
-            if probe.alive(entry.pid) {
+            if probe.alive(entry.pid) || group_alive(target) {
                 report.remaining.push(entry.pid);
             } else {
                 report.stopped.push(entry.pid);
@@ -377,7 +384,7 @@ fn send_group_signal(pid: u32, signal: &str) {
 }
 
 fn group_alive(pgid: u32) -> bool {
-    Command::new("kill")
+    let group_exists = Command::new("kill")
         .arg("-0")
         .arg("--")
         .arg(format!("-{pgid}"))
@@ -385,7 +392,47 @@ fn group_alive(pgid: u32) -> bool {
         .stderr(Stdio::null())
         .status()
         .map(|status| status.success())
-        .unwrap_or(false)
+        .unwrap_or(false);
+    if !group_exists {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(entries) = fs::read_dir("/proc") else {
+            return true;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            if !name.chars().all(|ch| ch.is_ascii_digit()) {
+                continue;
+            }
+            let Ok(stat) = fs::read_to_string(entry.path().join("stat")) else {
+                continue;
+            };
+            let Some((_, rest)) = stat.rsplit_once(')') else {
+                continue;
+            };
+            let mut fields = rest.split_whitespace();
+            let Some(state) = fields.next() else {
+                continue;
+            };
+            let _ignored = fields.next();
+            let Some(process_group) = fields.next() else {
+                continue;
+            };
+            if process_group.parse::<u32>() == Ok(pgid) && state != "Z" && state != "X" {
+                return true;
+            }
+        }
+        false
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        true
+    }
 }
 
 fn drain_group(pgid: u32, grace_ms: u64) -> bool {
@@ -404,7 +451,7 @@ fn drain_group(pgid: u32, grace_ms: u64) -> bool {
             std::thread::sleep(Duration::from_millis(5));
         }
     }
-    true
+    !group_alive(pgid)
 }
 
 fn terminate_group(child: &mut Child, grace_ms: u64) -> Result<ExitStatus, StageError> {
@@ -540,6 +587,25 @@ impl ProcessSupervisor for LocalSupervisor {
         }
         let started = Instant::now();
         let started_at = now_unix();
+        let hashed_argv = argv_hash(&spec.argv);
+        if let Some(config) = &spec.ledger {
+            let ledger = ProcessLedger::new(&config.path);
+            let intent = ProcessLedgerRecord {
+                schema_version: PROCESS_LEDGER_SCHEMA_VERSION,
+                ts_unix: started_at,
+                event: String::from("intent"),
+                kind: config.kind,
+                pid: 0,
+                pgid: 0,
+                start_identity: None,
+                argv_hash: hashed_argv.clone(),
+                owner_op: config.owner_op.clone(),
+                stage: config.stage.clone(),
+                run_id: config.run_id.clone(),
+                outcome: Some(String::from("pending")),
+            };
+            ledger.append(&intent)?;
+        }
         let mut spawned: Option<Child> = None;
         for attempt in 0..20 {
             match command.spawn() {
@@ -581,7 +647,19 @@ impl ProcessSupervisor for LocalSupervisor {
             capture_stream(stderr_pipe, MAX_LOG_HEAD_BYTES, MAX_LOG_TAIL_BYTES)
         });
         let identity = self.probe.start_identity(pid);
-        let hashed_argv = argv_hash(&spec.argv);
+        if let (Some(config), false) = (
+            &spec.ledger,
+            identity.as_deref().is_some_and(|value| !value.is_empty()),
+        ) {
+            drop(terminate_group(&mut child, spec.kill_grace_ms));
+            let _drained = drain_group(pgid, spec.kill_grace_ms);
+            drop(stdout_thread.join());
+            drop(stderr_thread.join());
+            return Err(command_error(format!(
+                "process start identity unavailable for pid {pid} (ledger '{}')",
+                config.path.display()
+            )));
+        }
         if let Some(config) = &spec.ledger {
             let ledger = ProcessLedger::new(&config.path);
             let record = ProcessLedgerRecord {
