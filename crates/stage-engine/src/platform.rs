@@ -1,11 +1,13 @@
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use stage_core::error::{ErrorCode, Phase, StageError};
+use stage_core::evidence_v2::{BackendIdentity, OsFingerprint};
 use stage_core::mode::{
-    self, CapabilityId, ModeId, ModeMetadata, ModeObservation, ModePlan, RuleViolation,
+    self, CapabilityId, HostFacts, ModeId, ModeMetadata, ModeObservation, ModePlan, RuleViolation,
 };
+use stage_core::stagefile::schema::SecretRef;
 
 use crate::supervisor::ProcessSupervisor;
 
@@ -161,21 +163,68 @@ impl Clock for SystemClock {
 
 pub trait ProcessProbe: Send + Sync {
     fn alive(&self, pid: u32) -> bool;
+    fn start_identity(&self, _pid: u32) -> Option<String> {
+        None
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SystemProcessProbe;
 
+fn zombie_process(pid: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            if let Some((_, rest)) = stat.rsplit_once(')') {
+                if let Some(state) = rest.split_whitespace().next() {
+                    return state == "Z" || state == "X";
+                }
+            }
+        }
+        false
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        std::process::Command::new("ps")
+            .args(["-o", "stat=", "-p", &pid.to_string()])
+            .output()
+            .ok()
+            .map(|output| {
+                String::from_utf8_lossy(&output.stdout)
+                    .trim()
+                    .starts_with('Z')
+            })
+            .unwrap_or(false)
+    }
+}
+
 impl ProcessProbe for SystemProcessProbe {
     fn alive(&self, pid: u32) -> bool {
-        std::process::Command::new("kill")
+        let running = std::process::Command::new("kill")
             .arg("-0")
             .arg(pid.to_string())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .status()
             .map(|status| status.success())
-            .unwrap_or(false)
+            .unwrap_or(false);
+        running && !zombie_process(pid)
+    }
+
+    fn start_identity(&self, pid: u32) -> Option<String> {
+        let output = std::process::Command::new("ps")
+            .args(["-o", "lstart=", "-p", &pid.to_string()])
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        if text.is_empty() {
+            None
+        } else {
+            Some(text)
+        }
     }
 }
 
@@ -243,6 +292,21 @@ pub trait ModeBackend: Send + Sync {
     fn metadata(&self, ctx: &stage_core::error::RunContext) -> Result<ModeMetadata, StageError>;
 }
 
+pub trait PlatformInfo: Send + Sync {
+    fn backend(&self) -> BackendIdentity;
+    fn os_facts(&self) -> OsFingerprint;
+    fn host_key(&self) -> Option<String>;
+    fn host_facts(&self) -> HostFacts;
+}
+
+pub trait SecretsProvider: Send + Sync {
+    fn resolve(
+        &self,
+        reference: &SecretRef,
+        project_root: &Path,
+    ) -> Result<String, StageError>;
+}
+
 #[derive(Clone)]
 pub struct PlatformBundle {
     pub mode: Arc<dyn ModeBackend>,
@@ -253,6 +317,8 @@ pub struct PlatformBundle {
     pub clock: Arc<dyn Clock>,
     pub processes: Arc<dyn ProcessSupervisor>,
     pub probe: Arc<dyn ProcessProbe>,
+    pub info: Arc<dyn PlatformInfo>,
+    pub secrets: Arc<dyn SecretsProvider>,
 }
 
 impl PlatformBundle {

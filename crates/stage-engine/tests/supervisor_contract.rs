@@ -67,6 +67,7 @@ fn local_supervisor_runs_argv_exactly_captures_exit_and_bounds_timeout() {
         kill_grace_ms: 100,
         stdout_path: root.join("out.stdout"),
         stderr_path: root.join("out.stderr"),
+        ledger: None,
     };
     let started = Instant::now();
     let result = supervisor.run(&spec, &|| false).unwrap();
@@ -102,6 +103,7 @@ fn local_supervisor_runs_argv_exactly_captures_exit_and_bounds_timeout() {
         kill_grace_ms: 100,
         stdout_path: root.join("exit.stdout"),
         stderr_path: root.join("exit.stderr"),
+        ledger: None,
     };
     let result = supervisor.run(&spec, &|| false).unwrap();
     assert_eq!(result.exit_code, Some(7));
@@ -136,6 +138,7 @@ fn local_supervisor_cancel_kills_process_group_and_sets_cancelled() {
         kill_grace_ms: 100,
         stdout_path: root.join("cancel.stdout"),
         stderr_path: root.join("cancel.stderr"),
+        ledger: None,
     };
     let started = Instant::now();
     let result = supervisor
@@ -145,5 +148,80 @@ fn local_supervisor_cancel_kills_process_group_and_sets_cancelled() {
     assert!(result.cancelled);
     assert!(!result.timed_out);
     assert!(started.elapsed() < Duration::from_secs(5));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn local_supervisor_drains_background_survivors_on_normal_exit() {
+    let root = temp_root("drain-normal");
+    let pid_file = root.join("survivor.pid");
+    let script = write_script(
+        &root,
+        "background.sh",
+        "#!/bin/sh\nsleep 30 &\necho $! > \"$1\"\nexit 0\n",
+    );
+    let supervisor = LocalSupervisor::new();
+    let spec = ProcessSpec {
+        argv: vec![
+            script.to_string_lossy().into_owned(),
+            pid_file.to_string_lossy().into_owned(),
+        ],
+        cwd: Some(root.clone()),
+        env: BTreeMap::new(),
+        timeout_ms: 5000,
+        kill_grace_ms: 100,
+        stdout_path: root.join("drain.stdout"),
+        stderr_path: root.join("drain.stderr"),
+        ledger: None,
+    };
+    let result = supervisor.run(&spec, &|| false).unwrap();
+    assert_eq!(result.exit_code, Some(0));
+    assert!(result.residual_group_killed);
+    let pid: u32 = fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    thread::sleep(Duration::from_millis(100));
+    assert!(!alive(pid), "background survivor {pid} survived normal exit drain");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn local_supervisor_bounds_head_and_tail_log_capture_with_truncation_marker() {
+    let root = temp_root("bounded-output");
+    let script = write_script(
+        &root,
+        "loud.sh",
+        "#!/bin/sh\nhead -c 6000000 /dev/zero | tr '\\0' 'x'\nhead -c 6000000 /dev/zero | tr '\\0' 'y' >&2\nexit 0\n",
+    );
+    let supervisor = LocalSupervisor::new();
+    let stdout_path = root.join("loud.stdout");
+    let stderr_path = root.join("loud.stderr");
+    let spec = ProcessSpec {
+        argv: vec![script.to_string_lossy().into_owned()],
+        cwd: Some(root.clone()),
+        env: BTreeMap::new(),
+        timeout_ms: 10_000,
+        kill_grace_ms: 100,
+        stdout_path: stdout_path.clone(),
+        stderr_path: stderr_path.clone(),
+        ledger: None,
+    };
+    let result = supervisor.run(&spec, &|| false).unwrap();
+    assert_eq!(result.exit_code, Some(0));
+    assert!(result.stdout_truncated);
+    assert!(result.stderr_truncated);
+    assert_eq!(result.stdout_total_bytes, 6_000_000);
+    assert_eq!(result.stderr_total_bytes, 6_000_000);
+    let stdout = fs::read(&stdout_path).unwrap();
+    let stderr = fs::read(&stderr_path).unwrap();
+    let max_captured = 2 * 1024 * 1024 + 128;
+    assert!(stdout.len() <= max_captured, "stdout captured {} bytes", stdout.len());
+    assert!(stderr.len() <= max_captured, "stderr captured {} bytes", stderr.len());
+    let stdout_text = String::from_utf8_lossy(&stdout);
+    assert!(stdout_text.contains("[truncated "));
+    assert!(stdout.starts_with(&vec![b'x'; 1024]));
+    assert!(stdout.ends_with(&vec![b'x'; 1024]));
     let _ = fs::remove_dir_all(&root);
 }

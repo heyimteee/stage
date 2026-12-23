@@ -307,7 +307,13 @@ impl IdempotencyLedger {
                 .map_err(|error| journal_error(format!("sync idempotency ledger: {error}")))?;
         }
         if let Err(error) = fs::rename(&tmp, &self.path) {
-            let _ = fs::remove_file(&tmp);
+            if let Err(cleanup_error) = fs::remove_file(&tmp) {
+                if cleanup_error.kind() != std::io::ErrorKind::NotFound {
+                    return Err(journal_error(format!(
+                        "publish idempotency ledger: {error}; clean temp: {cleanup_error}"
+                    )));
+                }
+            }
             return Err(journal_error(format!(
                 "publish idempotency ledger: {error}"
             )));

@@ -1,0 +1,123 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use stage_engine::platform::{ProcessProbe, SystemProcessProbe};
+use stage_engine::supervisor::{ProcessKind, ProcessLedger, ProcessLedgerRecord};
+use std::fs;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
+
+fn temp_root(name: &str) -> PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!(
+        "stage-ledger-{name}-{}-{nanos}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&root).unwrap();
+    root
+}
+
+fn spawn_group_sleeper() -> u32 {
+    let mut command = Command::new("sleep");
+    command.arg("30");
+    command.process_group(0);
+    let child = command.spawn().unwrap();
+    child.id()
+}
+
+fn alive(pid: u32) -> bool {
+    SystemProcessProbe.alive(pid)
+}
+
+fn record(pid: u32, pgid: u32, identity: Option<String>, kind: ProcessKind) -> ProcessLedgerRecord {
+    ProcessLedgerRecord {
+        schema_version: 1,
+        ts_unix: 100,
+        event: String::from("started"),
+        kind,
+        pid,
+        pgid,
+        start_identity: identity,
+        argv_hash: String::from("sha256:test"),
+        owner_op: String::from("op-1"),
+        stage: String::from("demo"),
+        run_id: String::from("run-test"),
+        outcome: None,
+    }
+}
+
+#[test]
+fn ledger_stop_live_kills_verified_process_groups_and_ignores_pid_reuse() {
+    let root = temp_root("stop");
+    let ledger = ProcessLedger::new(root.join("processes.jsonl"));
+    let pid = spawn_group_sleeper();
+    let identity = SystemProcessProbe.start_identity(pid);
+    ledger
+        .append(&ProcessLedgerRecord {
+            ts_unix: 101,
+            start_identity: identity.clone(),
+            ..record(pid, pid, identity.clone(), ProcessKind::Job)
+        })
+        .unwrap();
+    let live = ledger.live_processes(&SystemProcessProbe).unwrap();
+    assert_eq!(live.len(), 1);
+    assert_eq!(live[0].pid, pid);
+
+    let reused = {
+        let mut stale = record(999_999, 999_999, Some(String::from("different-identity")), ProcessKind::Job);
+        stale.event = String::from("started");
+        stale
+    };
+    ledger.append(&reused).unwrap();
+    let report = ledger.stop_live(Some(ProcessKind::Job), &SystemProcessProbe, 200).unwrap();
+    assert!(report.stopped.contains(&pid), "{report:?}");
+    assert!(!report.remaining.contains(&pid));
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(!alive(pid), "ledger-managed process {pid} survived");
+    let still_live = ledger.live_processes(&SystemProcessProbe).unwrap();
+    assert!(still_live.iter().all(|entry| entry.pid != pid && entry.pid != 999_999));
+
+    let watchdog = spawn_group_sleeper();
+    ledger
+        .append(&record(
+            watchdog,
+            watchdog,
+            SystemProcessProbe.start_identity(watchdog),
+            ProcessKind::Watchdog,
+        ))
+        .unwrap();
+    let job_report = ledger.stop_live(Some(ProcessKind::Job), &SystemProcessProbe, 200).unwrap();
+    assert!(!job_report.stopped.contains(&watchdog));
+    assert!(alive(watchdog));
+    let watchdog_report =
+        ledger.stop_live(Some(ProcessKind::Watchdog), &SystemProcessProbe, 200).unwrap();
+    assert!(watchdog_report.stopped.contains(&watchdog));
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(!alive(watchdog));
+    let entries = ledger.read_all().unwrap();
+    assert!(entries.iter().any(|entry| entry.event == "killed" && entry.pid == pid));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn ledger_records_are_durable_jsonl_and_tolerate_torn_trailing_line() {
+    let root = temp_root("durable");
+    let path = root.join("processes.jsonl");
+    let ledger = ProcessLedger::new(&path);
+    ledger
+        .append(&record(1234, 1234, Some(String::from("t0")), ProcessKind::Job))
+        .unwrap();
+    let mut text = fs::read_to_string(&path).unwrap();
+    assert_eq!(text.lines().count(), 1);
+    text.push_str("{\"schema_version\":1,\"event\":\"started\"");
+    fs::write(&path, text).unwrap();
+    let entries = ledger.read_all().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].pid, 1234);
+    assert!(Path::new(&path).is_file());
+    let _ = fs::remove_dir_all(&root);
+}

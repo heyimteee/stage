@@ -8,6 +8,8 @@ use stage_core::mode::ModeMetadata;
 use stage_core::stagefile::schema::NormalizedManifest;
 use stage_core::stagefile::LoadedStagefile;
 
+use crate::roots::EngineRoots;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunPaths {
     pub root: PathBuf,
@@ -83,13 +85,19 @@ fn is_excluded(relative: &str, file_name: &str, set: &GlobSet) -> bool {
     relative.split('/').any(|component| set.is_match(component))
 }
 
+fn canonical_or_lexical(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
 fn copy_tree(
     base: &Path,
     current: &Path,
     destination: &Path,
     excludes: &GlobSet,
     skip_names: &[&str],
-) -> Result<(), StageError> {
+    excluded_roots: &[PathBuf],
+    destination_root: &Path,
+) -> Result<bool, StageError> {
     let entries = fs::read_dir(current)
         .map_err(|error| workspace_error(format!("read source directory: {error}")))?;
     let mut paths: Vec<PathBuf> = entries
@@ -97,10 +105,21 @@ fn copy_tree(
         .map(|entry| entry.path())
         .collect();
     paths.sort();
+    let mut copied_any = false;
     for path in paths {
         let metadata = fs::symlink_metadata(&path)
             .map_err(|error| workspace_error(format!("stat source file: {error}")))?;
         if metadata.file_type().is_symlink() {
+            continue;
+        }
+        let canonical = canonical_or_lexical(&path);
+        if excluded_roots
+            .iter()
+            .any(|root| canonical.starts_with(root))
+        {
+            continue;
+        }
+        if destination_root.starts_with(&canonical) {
             continue;
         }
         let name = path
@@ -122,9 +141,17 @@ fn copy_tree(
         }
         let target = destination.join(&relative);
         if metadata.is_dir() {
-            fs::create_dir_all(&target)
-                .map_err(|error| workspace_error(format!("create workspace directory: {error}")))?;
-            copy_tree(base, &path, destination, excludes, skip_names)?;
+            if copy_tree(
+                base,
+                &path,
+                destination,
+                excludes,
+                skip_names,
+                excluded_roots,
+                destination_root,
+            )? {
+                copied_any = true;
+            }
         } else if metadata.is_file() {
             if let Some(parent) = target.parent() {
                 fs::create_dir_all(parent).map_err(|error| {
@@ -133,9 +160,10 @@ fn copy_tree(
             }
             fs::copy(&path, &target)
                 .map_err(|error| workspace_error(format!("copy workspace file: {error}")))?;
+            copied_any = true;
         }
     }
-    Ok(())
+    Ok(copied_any)
 }
 
 fn write_environment_metadata(paths: &RunPaths, metadata: &ModeMetadata) -> Result<(), StageError> {
@@ -148,12 +176,12 @@ fn write_environment_metadata(paths: &RunPaths, metadata: &ModeMetadata) -> Resu
 }
 
 pub fn prepare_workspace(
-    roots_run_base: &Path,
+    roots: &EngineRoots,
     run_id: &str,
     loaded: &LoadedStagefile,
     metadata: &ModeMetadata,
 ) -> Result<RunPaths, StageError> {
-    let root = roots_run_base.join(run_id);
+    let root = roots.run_root(run_id)?;
     let paths = RunPaths::new(root);
     if paths.root.exists() {
         return Err(workspace_error(format!(
@@ -176,7 +204,9 @@ pub fn prepare_workspace(
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&paths.root, fs::Permissions::from_mode(0o700));
+        fs::set_permissions(&paths.root, fs::Permissions::from_mode(0o700)).map_err(|error| {
+            workspace_error(format!("set private run root permissions: {error}"))
+        })?;
     }
     let manifest = &loaded.manifest;
     let excludes = build_exclude_set(&manifest.workspace.exclude)?;
@@ -192,27 +222,93 @@ pub fn prepare_workspace(
             manifest.workspace.source
         )));
     }
+    let source_canon = canonical_or_lexical(&source_root);
+    let destination_canon = canonical_or_lexical(&paths.workspace);
+    let excluded_roots: Vec<PathBuf> = [
+        &roots.state_root,
+        &roots.runtime_root,
+        &roots.evidence_root,
+        &roots.run_root_base,
+    ]
+    .iter()
+    .map(|path| canonical_or_lexical(path))
+    .collect();
+    if excluded_roots
+        .iter()
+        .any(|root| source_canon.starts_with(root))
+    {
+        return Err(workspace_error(
+            "workspace source is inside a Stage-owned state/evidence/run root",
+        ));
+    }
+    if destination_canon == source_canon {
+        return Err(workspace_error(
+            "workspace destination must not equal the source directory",
+        ));
+    }
+    if destination_canon.starts_with(&source_canon)
+        && !excluded_roots
+            .iter()
+            .any(|root| destination_canon.starts_with(root))
+    {
+        return Err(workspace_error(
+            "workspace destination is inside the source directory",
+        ));
+    }
     copy_tree(
         &source_root,
         &source_root,
         &paths.workspace,
         &excludes,
         &["Stagefile.lock"],
+        &excluded_roots,
+        &destination_canon,
     )?;
     if let Some(fixture_home) = &manifest.environment.fixture_home {
         let fixture_source = loaded.root.join(fixture_home);
         if fixture_source.is_dir() {
+            let home_destination = canonical_or_lexical(&paths.home);
             copy_tree(
                 &fixture_source,
                 &fixture_source,
                 &paths.home,
                 &GlobSet::empty(),
                 &[],
+                &[],
+                &home_destination,
             )?;
         }
     }
     write_environment_metadata(&paths, metadata)?;
     Ok(paths)
+}
+
+pub fn reseed_fixture_home(loaded: &LoadedStagefile, paths: &RunPaths) -> Result<(), StageError> {
+    if paths.home.exists() {
+        fs::remove_dir_all(&paths.home).map_err(|error| {
+            workspace_error(format!("clear run fixture home before reset: {error}"))
+        })?;
+    }
+    fs::create_dir_all(&paths.home)
+        .map_err(|error| workspace_error(format!("recreate run fixture home: {error}")))?;
+    let Some(fixture_home) = &loaded.manifest.environment.fixture_home else {
+        return Ok(());
+    };
+    let fixture_source = loaded.root.join(fixture_home);
+    if !fixture_source.is_dir() {
+        return Ok(());
+    }
+    let destination = canonical_or_lexical(&paths.home);
+    copy_tree(
+        &fixture_source,
+        &fixture_source,
+        &paths.home,
+        &GlobSet::empty(),
+        &[],
+        &[],
+        &destination,
+    )?;
+    Ok(())
 }
 
 pub struct EnvInputs<'a> {

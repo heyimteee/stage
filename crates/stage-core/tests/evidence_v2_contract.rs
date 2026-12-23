@@ -31,7 +31,27 @@ fn temp_root(name: &str) -> PathBuf {
     root
 }
 
+fn make_writable_tree(path: &Path) {
+    let Ok(metadata) = fs::symlink_metadata(path) else {
+        return;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = if metadata.is_dir() { 0o700 } else { 0o600 };
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
+    }
+    if metadata.is_dir() {
+        if let Ok(entries) = fs::read_dir(path) {
+            for entry in entries.filter_map(Result::ok) {
+                make_writable_tree(&entry.path());
+            }
+        }
+    }
+}
+
 fn cleanup(root: &Path) {
+    make_writable_tree(root);
     let _ = fs::remove_dir_all(root);
 }
 
@@ -86,15 +106,20 @@ fn fingerprint(run_id: &str) -> EvidenceFingerprint {
     EvidenceFingerprint::new(
         metadata(run_id),
         FingerprintExtensions {
+            backend: stage_core::evidence_v2::BackendIdentity {
+                kind: String::from("fake"),
+                version: Some(String::from("test")),
+            },
             os: OsFingerprint {
-                name: String::from("linux-fake"),
-                version: String::from("test"),
-                build: String::from("fake"),
-                arch: String::from("x86_64"),
+                name: Some(String::from("linux-fake")),
+                version: Some(String::from("test")),
+                build: Some(String::from("fake")),
+                arch: Some(String::from("x86_64")),
             },
             display_identity: Value::String(String::from("virtual-display")),
-            host_key: String::from("fake-host-key"),
+            host_key: Some(String::from("fake-host-key")),
             sip_posture: SipPosture::Full,
+            facts_observed: true,
         },
     )
 }
@@ -208,6 +233,7 @@ fn sealing_writes_complete_atomic_immutable_integrity_verified_bundle() {
             "text/plain",
             ArtifactPrivacy::Public,
             b"artifact body\n",
+            stage_core::evidence_v2::ArtifactWriteOptions::default(),
         )
         .unwrap();
     assert_eq!(artifact.artifact_id, "a-001");
@@ -382,6 +408,7 @@ fn tamper_missing_extra_symlink_and_schema_corruption_are_rejected() {
     fs::write(&verdict_path, &original).unwrap();
     assert!(verify_bundle(&path).is_ok());
 
+    make_writable_tree(&path);
     fs::write(path.join("extra.txt"), "unexpected").unwrap();
     let error = verify_bundle(&path).unwrap_err();
     assert_eq!(
@@ -543,4 +570,141 @@ fn run_summary_and_evidence_refs_are_deterministic_and_serializable() {
     );
     assert_eq!(error.code.as_str(), "test.setup_failed");
     assert_eq!(RunResult::NotRun.exit_code(), 2);
+}
+
+#[test]
+fn sealed_bundle_tree_is_private_read_only_and_verify_flags_added_files() {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    let root = temp_root("immutable");
+    let run_id = "run-20261220T153006Z-a1b2c3d4";
+    let run = run_record(run_id, 1_790_000_006);
+    let writer = BundleWriter::create(&root, run_id, ModeId::Twin, &run).unwrap();
+    writer
+        .write_text("logs/tests/smoke.stdout.log", "bounded log\n")
+        .unwrap();
+    let sealed = writer
+        .seal(
+            &run,
+            &verdict_pass(&run),
+            &provenance(run_id),
+            &fingerprint(run_id),
+            &CleanupRecord::new(run_id, run_cleanup()),
+        )
+        .unwrap();
+    let mut checked = 0;
+    let mut stack = vec![sealed.path.clone()];
+    while let Some(dir) = stack.pop() {
+        let metadata = fs::symlink_metadata(&dir).unwrap();
+        let mode = metadata.permissions().mode();
+        assert_eq!(
+            mode & 0o222,
+            0,
+            "writable sealed path {} ({mode:o})",
+            dir.display()
+        );
+        assert_eq!(
+            mode & 0o077,
+            0,
+            "non-private sealed path {} ({mode:o})",
+            dir.display()
+        );
+        checked += 1;
+        if metadata.is_dir() {
+            for entry in fs::read_dir(&dir).unwrap() {
+                stack.push(entry.unwrap().path());
+            }
+        }
+    }
+    assert!(checked >= 8);
+    assert!(fs::OpenOptions::new()
+        .write(true)
+        .open(sealed.path.join("verdict.json"))
+        .is_err());
+    assert!(fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(sealed.path.join("new-file.txt"))
+        .is_err());
+    assert!(fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(sealed.path.join("logs/new-file.txt"))
+        .is_err());
+    assert!(fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(sealed.path.join("logs/tests/new-file.txt"))
+        .is_err());
+
+    // Tamper only after restoring directory permissions to prove verify catches extra files.
+    fn chmod_tree(path: &Path, mode: u32) {
+        let metadata = fs::symlink_metadata(path).unwrap();
+        let mut permissions = metadata.permissions();
+        permissions.set_mode(mode);
+        fs::set_permissions(path, permissions).unwrap();
+        if metadata.is_dir() {
+            for entry in fs::read_dir(path).unwrap() {
+                chmod_tree(&entry.unwrap().path(), mode);
+            }
+        }
+    }
+    chmod_tree(&sealed.path, 0o700);
+    let mut added = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(sealed.path.join("injected.txt"))
+        .unwrap();
+    added.write_all(b"tamper").unwrap();
+    drop(added);
+    let error = verify_bundle(&sealed.path).unwrap_err();
+    assert_eq!(
+        error.code,
+        stage_core::error::ErrorCode::HarnessEvidenceIntegrityFailed
+    );
+    assert!(error.details["path"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("injected.txt"));
+    chmod_tree(&sealed.path, 0o700);
+    cleanup(&root);
+}
+
+#[test]
+fn stale_staging_without_fingerprint_recovers_with_unknown_facts_and_never_guesses_missing_mode() {
+    let root = temp_root("recovery-facts");
+    let run_id = "run-20261220T153007Z-a1b2c3d4";
+    let run = run_record(run_id, 1_790_000_007);
+    let writer = BundleWriter::create(&root, run_id, ModeId::Twin, &run).unwrap();
+    drop(writer);
+    let recovered = recover_staging(&root, 1_790_000_007 + 601, 600).unwrap();
+    assert_eq!(recovered.len(), 1);
+    let _verified = verify_bundle(&recovered[0].path).unwrap();
+    let fingerprint: Value = serde_json::from_str(
+        &fs::read_to_string(recovered[0].path.join("fingerprint.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(fingerprint["extensions"]["sip_posture"], "unknown");
+    assert_eq!(fingerprint["extensions"]["facts_observed"], false);
+    assert_eq!(fingerprint["extensions"]["backend"]["kind"], "unknown");
+    assert_eq!(fingerprint["extensions"]["os"]["name"], Value::Null);
+    assert_eq!(fingerprint["extensions"]["host_key"], Value::Null);
+    assert_eq!(fingerprint["mode_metadata"]["sip"]["posture"], "unknown");
+    assert_eq!(fingerprint["mode_metadata"]["sip"]["observed"], false);
+    let provenance: Value = serde_json::from_str(
+        &fs::read_to_string(recovered[0].path.join("provenance.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(provenance["backend"]["kind"], "unknown");
+    assert_eq!(provenance["facts_observed"], false);
+
+    let missing_mode_id = "run-20261220T153008Z-b1b2c3d4";
+    let staging = root.join("staging").join(missing_mode_id);
+    fs::create_dir_all(&staging).unwrap();
+    fs::write(staging.join("run.json"), "{\"schema_version\":2,").unwrap();
+    let not_recovered = recover_staging(&root, u64::MAX / 2, 0).unwrap();
+    assert!(not_recovered.iter().all(|item| item.run_id != missing_mode_id));
+    let listed = list_bundles(&root).unwrap();
+    assert!(listed.iter().all(|item| item.run_id != missing_mode_id));
+    cleanup(&root);
 }

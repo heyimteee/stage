@@ -1,7 +1,9 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -10,10 +12,10 @@ use stage_core::error::{
     EvidenceRef, PartialState, Phase, ResidualState, RunContext, Severity, StageError,
 };
 use stage_core::evidence_v2::{
-    format_timestamp, ArtifactPrivacy, BundleWriter, CaptureDecision, CaptureStatus, CleanupRecord,
-    EventCategoryV2, EvidenceFingerprint, FingerprintExtensions, OsFingerprint, Provenance,
-    RecoveredStaging, RunEvent, RunRecord, RunResult, RunState, Selection, TestResult, TestStatus,
-    Verdict,
+    format_timestamp, ArtifactPrivacy, ArtifactWriteOptions, BackendIdentity, BundleWriter, CaptureDecision,
+    CaptureStatus, CleanupRecord, EventCategoryV2, EvidenceFingerprint, FingerprintExtensions,
+    Provenance, RecoveredStaging, RunEvent, RunRecord, RunResult, RunState,
+    Selection, TestResult, TestStatus, Verdict,
 };
 use stage_core::lifecycle::{self, LifecycleEvent, RuntimeError, StageRuntime, ViewerRuntime};
 use stage_core::mode::{self, ModeId, ModeMetadata, ModeObservation, ModePlan};
@@ -27,16 +29,34 @@ use crate::journal::{IdempotencyLedger, Journal, JournalEntry, JournalEvent, Pen
 use crate::locks::{HostLease, StageLock};
 use crate::platform::{
     missing_capabilities_error, requirements_for_tests, Clock, HelperOperation, HelperRequest,
-    OpContext, PlatformBundle, SessionBinding, ViewerBinding,
+    OpContext, PlatformBundle, PlatformInfo, SessionBinding, ViewerBinding,
 };
 use crate::roots::EngineRoots;
 use crate::state::RuntimeStore;
-use crate::supervisor::ProcessSpec;
+use crate::supervisor::{
+    ProcessKind, ProcessLedger, ProcessLedgerConfig, ProcessSpec, MAX_LOG_HEAD_BYTES,
+    MAX_LOG_TAIL_BYTES,
+};
 use crate::workspace::{build_test_env, prepare_workspace, EnvInputs, RunPaths};
 
 pub const OP_KIND: &str = "stage.test";
-pub const MAX_LOG_BYTES: usize = 2 * 1024 * 1024;
-pub const MAX_ARTIFACT_BYTES: usize = 32 * 1024 * 1024;
+pub const DEFAULT_SINGLE_ARTIFACT_BYTES: usize = 32 * 1024 * 1024;
+pub const DEFAULT_BUNDLE_ARTIFACT_BYTES: usize = 256 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ArtifactBudget {
+    pub single_bytes: usize,
+    pub bundle_bytes: usize,
+}
+
+impl Default for ArtifactBudget {
+    fn default() -> Self {
+        Self {
+            single_bytes: DEFAULT_SINGLE_ARTIFACT_BYTES,
+            bundle_bytes: DEFAULT_BUNDLE_ARTIFACT_BYTES,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CleanupStepKind {
@@ -79,17 +99,9 @@ pub const CLEANUP_ORDER: &[CleanupStepKind] = &[
     CleanupStepKind::FinalizeEvidence,
 ];
 
-pub const CLEANUP_STEP_NAMES: &[&str] = &[
-    "stop_jobs",
-    "stop_viewer",
-    "restore_labels",
-    "logout",
-    "stop_watchdogs",
-    "archive_artifacts",
-    "verify_residual",
-    "release_locks",
-    "finalize_evidence",
-];
+pub fn cleanup_step_names() -> Vec<&'static str> {
+    CLEANUP_ORDER.iter().map(|kind| kind.as_str()).collect()
+}
 
 #[derive(Clone)]
 pub struct TestRunRequest {
@@ -120,7 +132,7 @@ pub struct RunOutcome {
     pub bundle_path: Option<PathBuf>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RecoveredOperation {
     pub op_id: String,
     pub stage: String,
@@ -129,9 +141,11 @@ pub struct RecoveredOperation {
     pub to_state: String,
     pub cleanup_verified: bool,
     pub actions: Vec<String>,
+    #[serde(default)]
+    pub errors: Vec<StageError>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RecoveryReport {
     pub recovered_staging: Vec<RecoveredStaging>,
     pub recovered_operations: Vec<RecoveredOperation>,
@@ -141,6 +155,7 @@ pub struct RecoveryReport {
 pub struct Engine {
     roots: EngineRoots,
     platform: PlatformBundle,
+    artifact_budget: ArtifactBudget,
 }
 
 fn error(code: ErrorCode, phase: Phase, message: impl Into<String>) -> StageError {
@@ -165,19 +180,45 @@ fn sanitize_log_name(name: &str) -> String {
     }
 }
 
-fn read_bounded_tail(path: &Path, max_bytes: usize) -> Vec<u8> {
-    match fs::read(path) {
-        Ok(bytes) => {
-            if bytes.len() <= max_bytes {
-                return bytes;
-            }
-            let start = bytes.len() - max_bytes;
-            let mut out = b"[truncated]\n".to_vec();
-            out.extend_from_slice(&bytes[start..]);
-            out
-        }
-        Err(_) => Vec::new(),
+fn read_capture_file(path: &Path, max_bytes: usize) -> Result<Vec<u8>, StageError> {
+    let file = fs::File::open(path).map_err(|io_error| {
+        error(
+            ErrorCode::HostEvidenceWriteFailed,
+            Phase::Report,
+            format!("read bounded process log: {io_error}"),
+        )
+    })?;
+    let mut bytes = Vec::new();
+    file.take(u64::try_from(max_bytes.saturating_add(1)).unwrap_or(u64::MAX))
+        .read_to_end(&mut bytes)
+        .map_err(|io_error| {
+            error(
+                ErrorCode::HostEvidenceWriteFailed,
+                Phase::Report,
+                format!("read bounded process log: {io_error}"),
+            )
+        })?;
+    if bytes.len() > max_bytes {
+        return Err(error(
+            ErrorCode::HostEvidenceWriteFailed,
+            Phase::Report,
+            String::from("process log capture exceeded its bound"),
+        ));
     }
+    Ok(bytes)
+}
+
+fn durable_write_error(step: &str, err: StageError) -> StageError {
+    let mut mapped = error(
+        ErrorCode::HarnessInternalError,
+        Phase::Report,
+        format!("durable write failed during {step}: {}", err.message),
+    );
+    mapped.details = json!({
+        "step": step,
+        "cause": err.code.as_str(),
+    });
+    mapped
 }
 
 fn media_type_for(name: &str) -> &'static str {
@@ -301,43 +342,19 @@ fn resolve_selection(
     Ok(selected)
 }
 
-fn resolve_secrets(loaded: &LoadedStagefile) -> Result<BTreeMap<String, String>, StageError> {
+fn resolve_secrets(
+    platform: &PlatformBundle,
+    loaded: &LoadedStagefile,
+) -> Result<BTreeMap<String, String>, StageError> {
     let mut values = BTreeMap::new();
     for (env_name, reference) in &loaded.manifest.secrets {
-        use stage_core::stagefile::schema::SecretRef;
-        let value = match reference {
-            SecretRef::HostEnv { name } => std::env::var(name).map_err(|_| {
-                error(
-                    ErrorCode::ConfigSecretMissing,
-                    Phase::Preflight,
-                    format!("secret '{env_name}' references missing host env var '{name}'"),
-                )
-                .with_details(json!({"secret": env_name, "from": "host-env"}))
-            })?,
-            SecretRef::File { path, .. } => {
-                let full = loaded.root.join(path);
-                let bytes = fs::read(&full).map_err(|_| {
-                    error(
-                        ErrorCode::ConfigSecretMissing,
-                        Phase::Preflight,
-                        format!("secret '{env_name}' references unreadable file '{path}'"),
-                    )
-                    .with_details(json!({"secret": env_name, "from": "file"}))
-                })?;
-                let text = String::from_utf8_lossy(&bytes).into_owned();
-                text.trim_end_matches(['\r', '\n']).to_owned()
-            }
-            SecretRef::Keychain { .. } => {
-                return Err(error(
-                    ErrorCode::ConfigSecretProviderUnsupported,
-                    Phase::Preflight,
-                    format!(
-                        "secret '{env_name}' uses keychain provider which is not available on this backend"
-                    ),
-                )
-                .with_details(json!({"secret": env_name, "from": "keychain"})));
-            }
-        };
+        let value = platform
+            .secrets
+            .resolve(reference, &loaded.root)
+            .map_err(|mut error| {
+                error.context.insert(String::from("secret"), json!(env_name));
+                error
+            })?;
         values.insert(env_name.clone(), value);
     }
     Ok(values)
@@ -377,9 +394,14 @@ struct EvidenceSink<'a> {
     mode: ModeId,
     clock: Arc<dyn Clock>,
     correlation_id: Option<String>,
+    errors: RefCell<Vec<StageError>>,
 }
 
 impl EvidenceSink<'_> {
+    fn take_errors(&self) -> Vec<StageError> {
+        self.errors.borrow_mut().drain(..).collect()
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn emit(
         &self,
@@ -414,7 +436,11 @@ impl EvidenceSink<'_> {
         if !ok {
             event.severity = String::from("error");
         }
-        let _ = self.writer.append_event(&mut event);
+        if let Err(err) = self.writer.append_event(&mut event) {
+            if let Ok(mut errors) = self.errors.try_borrow_mut() {
+                errors.push(err);
+            }
+        }
     }
 }
 
@@ -527,9 +553,143 @@ fn map_cleanup_step_error(step: &str, fallback: ErrorCode, err: StageError) -> S
     mapped
 }
 
+#[allow(clippy::too_many_arguments)]
+fn build_run_envelope(
+    ctx: RunContext,
+    work_result: RunResult,
+    errors: Vec<StageError>,
+    cleanup: CleanupReport,
+    partial_state: PartialState,
+    warnings: Vec<StageError>,
+    evidence: EvidenceRef,
+    result_payload: Value,
+) -> ErrorEnvelope {
+    if work_result == RunResult::Pass
+        && errors.is_empty()
+        && cleanup.success_ok()
+    {
+        ErrorEnvelope::success_with(
+            ctx,
+            result_payload,
+            cleanup,
+            partial_state,
+            warnings,
+            evidence,
+        )
+    } else {
+        let mut final_errors = errors;
+        if final_errors.is_empty() {
+            let code = match work_result {
+                RunResult::Fail => ErrorCode::TestAssertionFailed,
+                RunResult::Cancelled => ErrorCode::CancelRequested,
+                RunResult::Timeout => ErrorCode::TimeoutTest,
+                RunResult::NotRun => ErrorCode::ConfigRunNotFound,
+                _ => ErrorCode::HarnessInternalError,
+            };
+            final_errors.push(error(
+                code,
+                Phase::Report,
+                format!(
+                    "run did not complete cleanly (result={})",
+                    work_result.as_str()
+                ),
+            ));
+        }
+        ErrorEnvelope::failure_with(
+            ctx,
+            final_errors,
+            cleanup,
+            partial_state,
+            warnings,
+            evidence,
+            Some(result_payload),
+        )
+    }
+}
+
+fn merge_release_error(primary: StageError, release: Result<(), StageError>) -> StageError {
+    match release {
+        Ok(()) => primary,
+        Err(release_err) => merge_release_errors(primary, Some(release_err)),
+    }
+}
+
+fn release_all_locks(
+    workspace_lock: &StageLock,
+    stage_lock: &StageLock,
+    host_lease: &HostLease,
+    owner: &str,
+    op_id: &str,
+) -> Option<StageError> {
+    let mut first: Option<StageError> = None;
+    if let Err(err) = workspace_lock.release(owner, op_id) {
+        first = Some(err);
+    }
+    if let Err(err) = stage_lock.release(owner, op_id) {
+        if first.is_none() {
+            first = Some(err);
+        }
+    }
+    if let Err(err) = host_lease.release(owner, op_id) {
+        if first.is_none() {
+            first = Some(err);
+        }
+    }
+    first
+}
+
+fn push_transition_result(
+    result: Result<(), StageError>,
+    errors: &mut Vec<StageError>,
+    step: &str,
+) {
+    if let Err(err) = result {
+        if matches!(
+            err.code,
+            ErrorCode::DaemonStateStale
+                | ErrorCode::DaemonBusy
+                | ErrorCode::LifecycleInvalidTransition
+        ) {
+            errors.push(err);
+        } else {
+            errors.push(durable_write_error(step, err));
+        }
+    }
+}
+
+fn merge_release_errors(primary: StageError, release_err: Option<StageError>) -> StageError {
+    match release_err {
+        None => primary,
+        Some(mut release_err) => {
+            release_err.details = json!({
+                "primary_code": primary.code.as_str(),
+                "primary_message": primary.message,
+                "release_failed": true,
+            });
+            release_err
+        }
+    }
+}
+
 impl Engine {
     pub fn new(roots: EngineRoots, platform: PlatformBundle) -> Self {
-        Self { roots, platform }
+        Self {
+            roots,
+            platform,
+            artifact_budget: ArtifactBudget::default(),
+        }
+    }
+
+    pub fn with_artifact_budget(
+        roots: EngineRoots,
+        platform: PlatformBundle,
+        artifact_budget: ArtifactBudget,
+    ) -> Self {
+        Self {
+            roots,
+            platform,
+            artifact_budget,
+        }
     }
 
     pub fn roots(&self) -> &EngineRoots {
@@ -586,16 +746,23 @@ impl Engine {
             }
         }
 
+        let backend_identity = self.platform.info.backend();
         let observation = self.platform.mode.observation();
         if observation.mode != request.mode {
-            return Err(error(
-                ErrorCode::HarnessInvariantViolation,
+            let mut mismatch = error(
+                ErrorCode::CapabilityModeUnavailable,
                 Phase::Preflight,
                 format!(
-                    "platform mode backend is '{}' but request mode is '{}'",
-                    observation.mode, request.mode
+                    "backend '{}' supports mode '{}', not '{}'",
+                    backend_identity.kind, observation.mode, request.mode
                 ),
-            ));
+            );
+            mismatch.details = json!({
+                "backend": backend_identity,
+                "supported_mode": observation.mode,
+                "requested_mode": request.mode,
+            });
+            return Err(mismatch);
         }
         let requirements = requirements_for_tests(
             &request.plan.profile.requires,
@@ -629,13 +796,11 @@ impl Engine {
             }
             return Err(unavailable);
         }
-        let secret_values = resolve_secrets(&request.loaded)?;
-
         let now = self.platform.clock.now_unix();
         let runtime_path = self.roots.stage_runtime_path(&request.stage)?;
         let runtime_store = RuntimeStore::new(runtime_path);
-        let runtime = runtime_store.load(&request.stage, now)?;
-        if let Some(active) = runtime.active_op.as_deref() {
+        let precheck_runtime = runtime_store.load(&request.stage, now)?;
+        if let Some(active) = precheck_runtime.active_op.as_deref() {
             let mut busy = error(
                 ErrorCode::DaemonBusy,
                 Phase::Preflight,
@@ -647,7 +812,10 @@ impl Engine {
             busy.details = json!({"active_op": active, "stage": request.stage});
             return Err(busy);
         }
-        lifecycle::transition(runtime.state, LifecycleEvent::Up)?;
+        lifecycle::transition(precheck_runtime.state, LifecycleEvent::Up)?;
+        let expected_epoch = precheck_runtime.epoch;
+
+        let secret_values = resolve_secrets(&self.platform, &request.loaded)?;
 
         let op_id = format!("{}:{OP_KIND}", request.run_id);
         let lease_owner = format!("{}:{op_id}", request.stage);
@@ -678,8 +846,7 @@ impl Engine {
         let stage_lock = match StageLock::new(&self.roots.runtime_root, &request.stage) {
             Ok(lock) => lock,
             Err(err) => {
-                let _ = host_lease.release(&lease_owner, &op_id);
-                return Err(err);
+                return Err(merge_release_error(err, host_lease.release(&lease_owner, &op_id)));
             }
         };
         if let Err(err) = stage_lock.acquire(
@@ -689,15 +856,95 @@ impl Engine {
             now,
             self.platform.probe.as_ref(),
         ) {
-            let _ = host_lease.release(&lease_owner, &op_id);
-            return Err(err);
+            return Err(merge_release_error(err, host_lease.release(&lease_owner, &op_id)));
         }
+        let runtime = match runtime_store.load(&request.stage, now) {
+            Ok(runtime) => runtime,
+            Err(err) => {
+                let mut release_error: Option<StageError> = None;
+                if let Err(rel) = stage_lock.release(&lease_owner, &op_id) {
+                    release_error = Some(rel);
+                }
+                if let Err(rel) = host_lease.release(&lease_owner, &op_id) {
+                    if release_error.is_none() {
+                        release_error = Some(rel);
+                    }
+                }
+                return Err(merge_release_errors(err, release_error));
+            }
+        };
+        if runtime.epoch != expected_epoch {
+            let mut stale = error(
+                ErrorCode::DaemonStateStale,
+                Phase::Preflight,
+                format!(
+                    "stage '{}' epoch changed before lock acquisition: expected {}, found {}",
+                    request.stage, expected_epoch, runtime.epoch
+                ),
+            );
+            stale.details = json!({
+                "stage": request.stage,
+                "expected_epoch": expected_epoch,
+                "current_epoch": runtime.epoch,
+            });
+            let mut release_error: Option<StageError> = None;
+            if let Err(err) = stage_lock.release(&lease_owner, &op_id) {
+                release_error = Some(err);
+            }
+            if let Err(err) = host_lease.release(&lease_owner, &op_id) {
+                if release_error.is_none() {
+                    release_error = Some(err);
+                }
+            }
+            return Err(merge_release_errors(stale, release_error));
+        }
+        if let Some(active) = runtime.active_op.as_deref() {
+            let mut busy = error(
+                ErrorCode::DaemonBusy,
+                Phase::Preflight,
+                format!(
+                    "stage '{}' already has active operation '{active}'",
+                    request.stage
+                ),
+            );
+            busy.details = json!({"active_op": active, "stage": request.stage});
+            let mut release_error: Option<StageError> = None;
+            if let Err(err) = stage_lock.release(&lease_owner, &op_id) {
+                release_error = Some(err);
+            }
+            if let Err(err) = host_lease.release(&lease_owner, &op_id) {
+                if release_error.is_none() {
+                    release_error = Some(err);
+                }
+            }
+            return Err(merge_release_errors(busy, release_error));
+        }
+        if let Err(err) = lifecycle::transition(runtime.state, LifecycleEvent::Up) {
+            let mut release_error: Option<StageError> = None;
+            if let Err(rel) = stage_lock.release(&lease_owner, &op_id) {
+                release_error = Some(rel);
+            }
+            if let Err(rel) = host_lease.release(&lease_owner, &op_id) {
+                if release_error.is_none() {
+                    release_error = Some(rel);
+                }
+            }
+            return Err(merge_release_errors(err, release_error));
+        }
+
         let workspace_lock = match StageLock::workspace(&self.roots.runtime_root, &request.stage) {
             Ok(lock) => lock,
             Err(err) => {
-                let _ = stage_lock.release(&lease_owner, &op_id);
-                let _ = host_lease.release(&lease_owner, &op_id);
-                return Err(err);
+                let mut release_error: Option<StageError> = None;
+                if let Err(rel) = stage_lock.release(&lease_owner, &op_id) {
+                    release_error = Some(rel);
+                }
+                if let Err(rel) = host_lease.release(&lease_owner, &op_id) {
+                    if release_error.is_none() {
+                        release_error = Some(rel);
+                    }
+                }
+                return Err(merge_release_errors(err, release_error));
             }
         };
         if let Err(err) = workspace_lock.acquire(
@@ -707,9 +954,16 @@ impl Engine {
             now,
             self.platform.probe.as_ref(),
         ) {
-            let _ = stage_lock.release(&lease_owner, &op_id);
-            let _ = host_lease.release(&lease_owner, &op_id);
-            return Err(err);
+            let mut release_error: Option<StageError> = None;
+            if let Err(rel) = stage_lock.release(&lease_owner, &op_id) {
+                release_error = Some(rel);
+            }
+            if let Err(rel) = host_lease.release(&lease_owner, &op_id) {
+                if release_error.is_none() {
+                    release_error = Some(rel);
+                }
+            }
+            return Err(merge_release_errors(err, release_error));
         }
 
         self.execute_accepted(AcceptedRun {
@@ -781,10 +1035,12 @@ impl Engine {
                 idempotency_key: request.idempotency_key.clone(),
             },
         )) {
-            let _ = workspace_lock.release(&lease_owner, &op_id);
-            let _ = stage_lock.release(&lease_owner, &op_id);
-            let _ = host_lease.release(&lease_owner, &op_id);
-            return Err(err);
+            let release_error =
+                release_all_locks(&workspace_lock, &stage_lock, &host_lease, &lease_owner, &op_id);
+            return Err(merge_release_errors(
+                durable_write_error("journal", err),
+                release_error,
+            ));
         }
         let run_name = if selected_plan_tests.len() == 1 {
             selected_plan_tests[0].name.clone()
@@ -806,19 +1062,25 @@ impl Engine {
         let writer =
             match BundleWriter::create(&self.roots.evidence_root, &run_id, mode, &run_record) {
                 Ok(writer) => writer,
-                Err(err) => {
-                    let _ = journal.append(&JournalEntry::new(
+                Err(mut err) => {
+                    if let Err(journal_err) = journal.append(&JournalEntry::new(
                         clock.now_unix(),
                         &op_id,
                         JournalEvent::OpCompleted {
                             status: String::from("failed"),
                             error_code: Some(err.code),
                         },
-                    ));
-                    let _ = workspace_lock.release(&lease_owner, &op_id);
-                    let _ = stage_lock.release(&lease_owner, &op_id);
-                    let _ = host_lease.release(&lease_owner, &op_id);
-                    return Err(err);
+                    )) {
+                        err = durable_write_error("journal", journal_err);
+                    }
+                    let release_error = release_all_locks(
+                        &workspace_lock,
+                        &stage_lock,
+                        &host_lease,
+                        &lease_owner,
+                        &op_id,
+                    );
+                    return Err(merge_release_errors(err, release_error));
                 }
             };
         let redactor = build_redactor(
@@ -834,12 +1096,14 @@ impl Engine {
             mode,
             clock: clock.clone(),
             correlation_id: request.correlation_id.clone(),
+            errors: RefCell::new(Vec::new()),
         };
 
         let mut work_errors: Vec<StageError> = Vec::new();
-        let warnings: Vec<StageError> = Vec::new();
+        let mut warnings: Vec<StageError> = Vec::new();
         let mut degraded: Vec<String> = Vec::new();
         let mut test_results: Vec<TestResult> = Vec::new();
+        let mut bundle_artifact_bytes: u64 = 0;
         let mut cleanup_steps: Vec<CleanupStep> = Vec::new();
         let mut cleanup_errors: Vec<StageError> = Vec::new();
         let mut teardown_failed = false;
@@ -851,10 +1115,24 @@ impl Engine {
         let paths = RunPaths::new(run_root.clone());
         let ctx = OpContext::new(&op_id, &run_id, &stage, mode, run_root.clone());
 
-        let provenance = build_provenance(request, &selected_plan_tests, &secret_values);
-        let fingerprint = build_fingerprint(observation.clone(), mode_metadata.clone());
-        let _ = writer.write_provenance(&provenance);
-        let _ = writer.write_fingerprint(&fingerprint);
+        let provenance = build_provenance(
+            request,
+            &selected_plan_tests,
+            &secret_values,
+            self.platform.info.backend(),
+            observation.sip.observed,
+        );
+        let fingerprint = build_fingerprint(
+            observation.clone(),
+            mode_metadata.clone(),
+            self.platform.info.as_ref(),
+        );
+        if let Err(err) = writer.write_provenance(&provenance) {
+            work_errors.push(err);
+        }
+        if let Err(err) = writer.write_fingerprint(&fingerprint) {
+            work_errors.push(err);
+        }
 
         let transition = |runtime: &mut StageRuntime,
                           event: LifecycleEvent,
@@ -864,8 +1142,27 @@ impl Engine {
                           now: u64|
          -> Result<(), StageError> {
             let from = runtime.state;
-            let next = runtime.next(event, &op_id, runtime.epoch, now)?;
+            let expected_epoch = runtime.epoch;
+            let stored = runtime_store.load(&stage, now)?;
+            if stored.epoch != expected_epoch {
+                let mut stale = error(
+                    ErrorCode::DaemonStateStale,
+                    Phase::Preflight,
+                    format!(
+                        "stage '{}' epoch changed during operation: expected {}, found {}",
+                        stage, expected_epoch, stored.epoch
+                    ),
+                );
+                stale.details = json!({
+                    "stage": stage,
+                    "expected_epoch": expected_epoch,
+                    "current_epoch": stored.epoch,
+                });
+                return Err(stale);
+            }
+            let next = runtime.next(event, &op_id, expected_epoch, now)?;
             runtime_store.save(&next)?;
+            *runtime = next.clone();
             journal.append(&JournalEntry::new(
                 now,
                 &op_id,
@@ -891,18 +1188,17 @@ impl Engine {
                 }),
                 None,
             );
-            *runtime = next;
             Ok(())
         };
 
-        let phase = |name: &str, journal: &Journal| {
-            let _ = journal.append(&JournalEntry::new(
+        let phase = |name: &str, journal: &Journal| -> Result<(), StageError> {
+            journal.append(&JournalEntry::new(
                 clock.now_unix(),
                 &op_id,
                 JournalEvent::Phase {
                     phase: name.to_owned(),
                 },
-            ));
+            ))
         };
 
         if let Err(err) = transition(
@@ -913,10 +1209,12 @@ impl Engine {
             &sink,
             now,
         ) {
-            let _ = workspace_lock.release(&lease_owner, &op_id);
-            let _ = stage_lock.release(&lease_owner, &op_id);
-            let _ = host_lease.release(&lease_owner, &op_id);
-            return Err(err);
+            let release_error =
+                release_all_locks(&workspace_lock, &stage_lock, &host_lease, &lease_owner, &op_id);
+            return Err(merge_release_errors(
+                durable_write_error("transition", err),
+                release_error,
+            ));
         }
         sink.emit(
             "run.started",
@@ -940,14 +1238,11 @@ impl Engine {
             json!({"owner": lease_owner, "op_id": op_id}),
             None,
         );
-        phase("workspace", &journal);
+        if let Err(err) = phase("workspace", &journal) {
+            work_errors.push(durable_write_error("journal", err));
+        }
 
-        match prepare_workspace(
-            &self.roots.run_root_base,
-            &run_id,
-            &request.loaded,
-            &mode_metadata,
-        ) {
+        match prepare_workspace(&self.roots, &run_id, &request.loaded, &mode_metadata) {
             Ok(_) => workspace_ready = true,
             Err(err) => {
                 let err = error(
@@ -961,7 +1256,9 @@ impl Engine {
 
         let mut session_ready = false;
         if workspace_ready {
-            phase("session", &journal);
+            if let Err(err) = phase("session", &journal) {
+            work_errors.push(durable_write_error("journal", err));
+        }
             let mut start_err: Option<StageError> = None;
             match self.platform.mode.prepare(&ctx) {
                 Ok(_prepared) => {}
@@ -1111,7 +1408,7 @@ impl Engine {
                     | stage_core::lifecycle::StageState::Up => LifecycleEvent::SessionFailed,
                     _ => LifecycleEvent::HealthViolation,
                 };
-                let _ = transition(
+                let transition_result = transition(
                     &mut runtime,
                     fail_event,
                     &journal,
@@ -1119,7 +1416,7 @@ impl Engine {
                     &sink,
                     clock.now_unix(),
                 );
-                let _ = runtime_store.save(&runtime);
+                push_transition_result(transition_result, &mut work_errors, "transition");
             }
         } else {
             runtime.last_error = Some(RuntimeError {
@@ -1128,7 +1425,7 @@ impl Engine {
                 message: String::from("run workspace preparation failed"),
                 retryable: false,
             });
-            let _ = transition(
+            let transition_result = transition(
                 &mut runtime,
                 LifecycleEvent::SessionFailed,
                 &journal,
@@ -1136,6 +1433,7 @@ impl Engine {
                 &sink,
                 clock.now_unix(),
             );
+            push_transition_result(transition_result, &mut work_errors, "transition");
         }
 
         if !session_ready {
@@ -1171,7 +1469,9 @@ impl Engine {
                     "could not enter running state",
                 ));
             }
-            phase("execute", &journal);
+            if let Err(err) = phase("execute", &journal) {
+            work_errors.push(durable_write_error("journal", err));
+        }
             let cancel = || request.cancel.as_ref().map(|flag| flag()).unwrap_or(false);
             let mut setup_failed = false;
             for (index, hook) in request.plan.hooks.setup.iter().enumerate() {
@@ -1213,8 +1513,12 @@ impl Engine {
                     &cancel,
                     "hooks",
                     &log_name,
+                    &op_id,
+                    &stage,
+                    &run_id,
                 ) {
                     Ok(supervised) => {
+                        warnings.extend(supervised.warnings.clone());
                         if supervised.result.cancelled || cancel() {
                             cancelled = true;
                             work_errors.push(error(
@@ -1381,6 +1685,16 @@ impl Engine {
                                     final_status = TestStatus::Error;
                                     break;
                                 }
+                                if let Err(err) =
+                                    crate::workspace::reseed_fixture_home(&request.loaded, &paths)
+                                {
+                                    work_errors.push(durable_write_error(
+                                        "retry_reset_home",
+                                        err,
+                                    ));
+                                    final_status = TestStatus::Error;
+                                    break;
+                                }
                             }
                             sink.emit(
                                 "test.retrying",
@@ -1422,8 +1736,12 @@ impl Engine {
                             &cancel,
                             "tests",
                             &log_name,
+                            &op_id,
+                            &stage,
+                            &run_id,
                         ) {
                             Ok(supervised) => {
+                                warnings.extend(supervised.warnings.clone());
                                 log_refs_all.extend(supervised.log_refs.clone());
                                 let result = supervised.result;
                                 let mut attempt_status;
@@ -1446,7 +1764,14 @@ impl Engine {
                                 }
                                 let mut attempt_artifact_ids = Vec::new();
                                 match self.collect_declared_artifacts(
-                                    test, attempt_no, &paths, &writer, &redactor, &sink,
+                                    test,
+                                    attempt_no,
+                                    &paths,
+                                    &writer,
+                                    &redactor,
+                                    &sink,
+                                    &mut bundle_artifact_bytes,
+                                    &mut warnings,
                                 ) {
                                     Ok(records) => {
                                         for record in records {
@@ -1687,7 +2012,9 @@ impl Engine {
             }
         }
 
-        phase("teardown", &journal);
+        if let Err(err) = phase("teardown", &journal) {
+            work_errors.push(durable_write_error("journal", err));
+        }
         {
             for (index, hook) in request.plan.hooks.teardown.iter().rev().enumerate() {
                 if !workspace_ready {
@@ -1724,27 +2051,31 @@ impl Engine {
                     &never_cancel,
                     "hooks",
                     &log_name,
+                    &op_id,
+                    &stage,
+                    &run_id,
                 );
                 match result {
-                    Ok(supervised)
+                    Ok(supervised) => {
+                        warnings.extend(supervised.warnings.clone());
                         if supervised.result.exit_code == Some(0)
                             && !supervised.result.timed_out
-                            && supervised.result.signal.is_none() =>
-                    {
-                        let mut step = CleanupStep::ok(&step_name);
-                        step.duration_ms = Some(supervised.result.duration_ms);
-                        cleanup_steps.push(step);
-                        sink.emit(
-                            "hook.finished",
-                            EventCategoryV2::Run,
-                            "teardown hook passed",
-                            true,
-                            Some(&hook.name),
-                            json!({"exit_code": 0, "log_refs": supervised.log_refs}),
-                            None,
-                        );
-                    }
-                    Ok(supervised) => {
+                            && supervised.result.signal.is_none()
+                        {
+                            let mut step = CleanupStep::ok(&step_name);
+                            step.duration_ms = Some(supervised.result.duration_ms);
+                            cleanup_steps.push(step);
+                            sink.emit(
+                                "hook.finished",
+                                EventCategoryV2::Run,
+                                "teardown hook passed",
+                                true,
+                                Some(&hook.name),
+                                json!({"exit_code": 0, "log_refs": supervised.log_refs}),
+                                None,
+                            );
+                            continue;
+                        }
                         teardown_failed = true;
                         let detail = format!(
                             "teardown hook '{}' failed (exit={:?}, timed_out={})",
@@ -1800,7 +2131,7 @@ impl Engine {
         }
 
         if runtime.state == stage_core::lifecycle::StageState::Running {
-            let _ = transition(
+            let transition_result = transition(
                 &mut runtime,
                 LifecycleEvent::JobFinished,
                 &journal,
@@ -1808,9 +2139,10 @@ impl Engine {
                 &sink,
                 clock.now_unix(),
             );
+            push_transition_result(transition_result, &mut work_errors, "transition");
         }
         if runtime.state == stage_core::lifecycle::StageState::Ready {
-            let _ = transition(
+            let transition_result = transition(
                 &mut runtime,
                 LifecycleEvent::Down,
                 &journal,
@@ -1818,8 +2150,9 @@ impl Engine {
                 &sink,
                 clock.now_unix(),
             );
+            push_transition_result(transition_result, &mut work_errors, "transition");
         } else if runtime.state == stage_core::lifecycle::StageState::Failed {
-            let _ = transition(
+            let transition_result = transition(
                 &mut runtime,
                 LifecycleEvent::DownFromFailed,
                 &journal,
@@ -1827,9 +2160,12 @@ impl Engine {
                 &sink,
                 clock.now_unix(),
             );
+            push_transition_result(transition_result, &mut work_errors, "transition");
         }
 
-        phase("cleanup", &journal);
+        if let Err(err) = phase("cleanup", &journal) {
+            cleanup_errors.push(durable_write_error("journal", err));
+        }
         let mut cleanup_failed = teardown_failed;
         let mut safety_ok = true;
         let mut release_host_lease = false;
@@ -1837,8 +2173,57 @@ impl Engine {
             let step_name = step_kind.as_str();
             match step_kind {
                 CleanupStepKind::StopJobs => {
-                    residual.jobs_running = Some(Vec::new());
-                    cleanup_steps.push(CleanupStep::ok(step_name));
+                    let ledger = ProcessLedger::new(self.roots.process_ledger_path());
+                    match ledger.stop_live(
+                        Some(ProcessKind::Job),
+                        self.platform.probe.as_ref(),
+                        500,
+                    ) {
+                        Ok(report) if report.remaining.is_empty() => {
+                            residual.jobs_running = Some(Vec::new());
+                            cleanup_steps.push(CleanupStep::ok(step_name));
+                        }
+                        Ok(report) => {
+                            residual.jobs_running = Some(
+                                report
+                                    .remaining
+                                    .iter()
+                                    .map(|pid| pid.to_string())
+                                    .collect(),
+                            );
+                            let detail = format!(
+                                "tracked job processes still alive: {:?}",
+                                report.remaining
+                            );
+                            cleanup_failed = true;
+                            safety_ok = false;
+                            cleanup_steps.push(CleanupStep::failed(
+                                step_name,
+                                ErrorCode::CleanupJobStopFailed,
+                                &detail,
+                            ));
+                            cleanup_errors.push(cleanup_step_error(
+                                step_name,
+                                ErrorCode::CleanupJobStopFailed,
+                                detail,
+                            ));
+                        }
+                        Err(err) => {
+                            residual.jobs_running = Some(Vec::new());
+                            cleanup_failed = true;
+                            safety_ok = false;
+                            cleanup_steps.push(CleanupStep::failed(
+                                step_name,
+                                ErrorCode::CleanupJobStopFailed,
+                                &err.message,
+                            ));
+                            cleanup_errors.push(cleanup_step_error(
+                                step_name,
+                                ErrorCode::CleanupJobStopFailed,
+                                err.message,
+                            ));
+                        }
+                    }
                 }
                 CleanupStepKind::StopViewer => {
                     let mut failed_detail: Option<(ErrorCode, String)> = None;
@@ -1956,7 +2341,48 @@ impl Engine {
                     }
                 }
                 CleanupStepKind::StopWatchdogs => {
-                    cleanup_steps.push(CleanupStep::ok(step_name));
+                    let ledger = ProcessLedger::new(self.roots.process_ledger_path());
+                    match ledger.stop_live(
+                        Some(ProcessKind::Watchdog),
+                        self.platform.probe.as_ref(),
+                        500,
+                    ) {
+                        Ok(report) if report.remaining.is_empty() => {
+                            cleanup_steps.push(CleanupStep::ok(step_name));
+                        }
+                        Ok(report) => {
+                            let detail = format!(
+                                "tracked watchdog processes still alive: {:?}",
+                                report.remaining
+                            );
+                            cleanup_failed = true;
+                            safety_ok = false;
+                            cleanup_steps.push(CleanupStep::failed(
+                                step_name,
+                                ErrorCode::CleanupJobStopFailed,
+                                &detail,
+                            ));
+                            cleanup_errors.push(cleanup_step_error(
+                                step_name,
+                                ErrorCode::CleanupJobStopFailed,
+                                detail,
+                            ));
+                        }
+                        Err(err) => {
+                            cleanup_failed = true;
+                            safety_ok = false;
+                            cleanup_steps.push(CleanupStep::failed(
+                                step_name,
+                                ErrorCode::CleanupJobStopFailed,
+                                &err.message,
+                            ));
+                            cleanup_errors.push(cleanup_step_error(
+                                step_name,
+                                ErrorCode::CleanupJobStopFailed,
+                                err.message,
+                            ));
+                        }
+                    }
                 }
                 CleanupStepKind::ArchiveArtifacts => {
                     let mut failed = None;
@@ -2126,7 +2552,40 @@ impl Engine {
         if residual.lease_held.is_none() {
             residual.lease_held = Some(host_lease.exists());
         }
-        let cleanup_ok = !cleanup_failed && cleanup_errors.is_empty();
+
+        let mut cleanup_ok = !cleanup_failed && cleanup_errors.is_empty();
+        if runtime.state == stage_core::lifecycle::StageState::Stopping {
+            if cleanup_ok {
+                let transition_result = transition(
+                    &mut runtime,
+                    LifecycleEvent::CleanupVerified,
+                    &journal,
+                    &writer,
+                    &sink,
+                    clock.now_unix(),
+                );
+                push_transition_result(transition_result, &mut cleanup_errors, "transition");
+            } else {
+                if let Some(first) = cleanup_errors.first() {
+                    runtime.last_error = Some(RuntimeError {
+                        code: first.code,
+                        step: String::from("cleanup"),
+                        message: first.message.clone(),
+                        retryable: false,
+                    });
+                }
+                let transition_result = transition(
+                    &mut runtime,
+                    LifecycleEvent::CleanupFailed,
+                    &journal,
+                    &writer,
+                    &sink,
+                    clock.now_unix(),
+                );
+                push_transition_result(transition_result, &mut cleanup_errors, "transition");
+            }
+        }
+        cleanup_ok = !cleanup_failed && cleanup_errors.is_empty();
         let cleanup_report = if cleanup_ok {
             CleanupReport::clean(cleanup_steps.clone(), residual.clone())
         } else {
@@ -2142,7 +2601,20 @@ impl Engine {
         };
 
         if !cleanup_ok {
-            let marker_path = self.roots.pending_cleanup_path(&run_id)?;
+            let marker_path = match self.roots.pending_cleanup_path(&run_id) {
+                Ok(path) => path,
+                Err(err) => {
+                    cleanup_errors.push(durable_write_error("pending_cleanup_marker", err));
+                    return Err(durable_write_error(
+                        "pending_cleanup_marker",
+                        error(
+                            ErrorCode::HostIoError,
+                            Phase::Cleanup,
+                            "invalid pending cleanup marker path",
+                        ),
+                    ));
+                }
+            };
             let marker = redactor.scrub_text_values(&json!({
                 "schema_version": 1,
                 "kind": "pending_cleanup",
@@ -2160,12 +2632,16 @@ impl Engine {
                 "residual": residual,
                 "partial_state": partial_state,
             }));
-            let _ = stage_core::evidence_v2::write_atomic(
+            let marker_text = match serde_json::to_string_pretty(&marker) {
+                Ok(text) => text,
+                Err(err) => String::from("<marker serialization failed>") + &err.to_string(),
+            };
+            if let Err(err) = stage_core::evidence_v2::write_atomic(
                 &marker_path,
-                serde_json::to_string_pretty(&marker)
-                    .unwrap_or_default()
-                    .as_bytes(),
-            );
+                marker_text.as_bytes(),
+            ) {
+                cleanup_errors.push(err);
+            }
             sink.emit(
                 "run.cleanup_failed",
                 EventCategoryV2::Run,
@@ -2184,38 +2660,18 @@ impl Engine {
         } else {
             let marker_path = self.roots.pending_cleanup_path(&run_id)?;
             if marker_path.exists() {
-                let _ = fs::remove_file(&marker_path);
-            }
-        }
-
-        if runtime.state == stage_core::lifecycle::StageState::Stopping {
-            if cleanup_ok {
-                let _ = transition(
-                    &mut runtime,
-                    LifecycleEvent::CleanupVerified,
-                    &journal,
-                    &writer,
-                    &sink,
-                    clock.now_unix(),
-                );
-            } else {
-                if let Some(first) = cleanup_errors.first() {
-                    runtime.last_error = Some(RuntimeError {
-                        code: first.code,
-                        step: String::from("cleanup"),
-                        message: first.message.clone(),
-                        retryable: false,
-                    });
+                if let Err(err) = fs::remove_file(&marker_path) {
+                    if err.kind() != std::io::ErrorKind::NotFound {
+                        work_errors.push(durable_write_error(
+                            "pending_cleanup_marker",
+                            error(
+                                ErrorCode::HostEvidenceWriteFailed,
+                                Phase::Cleanup,
+                                format!("remove stale pending cleanup marker: {err}"),
+                            ),
+                        ));
+                    }
                 }
-                let _ = transition(
-                    &mut runtime,
-                    LifecycleEvent::CleanupFailed,
-                    &journal,
-                    &writer,
-                    &sink,
-                    clock.now_unix(),
-                );
-                let _ = runtime_store.save(&runtime);
             }
         }
         sink.emit(
@@ -2234,19 +2690,45 @@ impl Engine {
 
         let mut all_errors = work_errors;
         all_errors.extend(cleanup_errors);
-        let sorted_errors = sort_errors(&redactor, all_errors);
+        all_errors.extend(sink.take_errors());
+        let mut sorted_errors = sort_errors(&redactor, all_errors);
         let sorted_warnings = sort_warnings(&redactor, warnings);
-        let work_result = derive_work_result(cancelled, &sorted_errors, &test_results);
-        let rc = if cancelled && work_result == RunResult::Cancelled {
-            9
-        } else if sorted_errors
-            .iter()
-            .any(|item| item.code == ErrorCode::TimeoutTest)
-        {
-            98
-        } else {
-            work_result.exit_code()
+        let mut work_result = derive_work_result(cancelled, &sorted_errors, &test_results);
+        let evidence_success = EvidenceRef {
+            bundle_id: Some(run_id.clone()),
+            redacted: true,
         };
+        let journal_status = if cleanup_ok { "completed" } else { "failed" };
+        let journal_error_code = sorted_errors.first().map(|item| item.code);
+        if let Err(err) = journal.append(&JournalEntry::new(
+            clock.now_unix(),
+            &op_id,
+            JournalEvent::OpCompleted {
+                status: journal_status.to_owned(),
+                error_code: journal_error_code,
+            },
+        )) {
+            sorted_errors = sort_errors(
+                &redactor,
+                {
+                    let mut items = sorted_errors;
+                    items.push(durable_write_error("journal", err));
+                    items
+                },
+            );
+            work_result = derive_work_result(cancelled, &sorted_errors, &test_results);
+        }
+        let provisional = build_run_envelope(
+            run_ctx.clone(),
+            work_result,
+            sorted_errors.clone(),
+            cleanup_report.clone(),
+            partial_state.clone(),
+            sorted_warnings.clone(),
+            evidence_success.clone(),
+            Value::Null,
+        );
+        let mut rc = i32::from(provisional.exit_code());
         let ended_unix = clock.now_unix();
         let mut checks = Vec::new();
         checks.push(stage_core::evidence_v2::CheckRecord {
@@ -2288,6 +2770,39 @@ impl Engine {
             passed: residual.labels_restored == Some(true),
             detail: None,
         });
+        sink.emit(
+            "run.finalized",
+            EventCategoryV2::Run,
+            "managed test run finalized",
+            work_result == RunResult::Pass && cleanup_ok,
+            None,
+            json!({
+                "result": work_result,
+                "cleanup": cleanup_report.status,
+                "cleanup_verified": cleanup_report.verified,
+                "partial_state": partial_state.present,
+                "rc": rc,
+            }),
+            sorted_errors.first().map(|item| item.code),
+        );
+        let final_event_errors = sink.take_errors();
+        if !final_event_errors.is_empty() {
+            let mut items = sorted_errors;
+            items.extend(final_event_errors);
+            sorted_errors = sort_errors(&redactor, items);
+            work_result = derive_work_result(cancelled, &sorted_errors, &test_results);
+            let provisional = build_run_envelope(
+                run_ctx.clone(),
+                work_result,
+                sorted_errors.clone(),
+                cleanup_report.clone(),
+                partial_state.clone(),
+                sorted_warnings.clone(),
+                evidence_success.clone(),
+                Value::Null,
+            );
+            rc = i32::from(provisional.exit_code());
+        }
         let mut verdict = Verdict::new(
             &run_record,
             work_result,
@@ -2310,56 +2825,8 @@ impl Engine {
 
         let final_run = run_record
             .clone()
-            .with_state(if work_result == RunResult::Incomplete {
-                RunState::Incomplete
-            } else {
-                RunState::Completed
-            })
+            .with_state(RunState::Completed)
             .with_times(Some(started_unix), Some(ended_unix));
-        sink.emit(
-            "run.finalized",
-            EventCategoryV2::Run,
-            "managed test run finalized",
-            work_result == RunResult::Pass && cleanup_ok,
-            None,
-            json!({
-                "result": work_result,
-                "cleanup": cleanup_report.status,
-                "cleanup_verified": cleanup_report.verified,
-                "partial_state": partial_state.present,
-                "rc": rc,
-            }),
-            sorted_errors.first().map(|item| item.code),
-        );
-        let sealed = writer.seal(
-            &final_run,
-            &verdict,
-            &provenance,
-            &fingerprint,
-            &CleanupRecord::new(&run_id, cleanup_report.clone()),
-        );
-        let mut envelope_errors = sorted_errors;
-        let mut bundle_path: Option<PathBuf> = None;
-        let evidence = match sealed {
-            Ok(sealed) => {
-                bundle_path = Some(sealed.path.clone());
-                EvidenceRef {
-                    bundle_id: Some(sealed.run_id.clone()),
-                    redacted: true,
-                }
-            }
-            Err(mut err) => {
-                err.phase = Phase::Report;
-                err.code = ErrorCode::HostEvidenceWriteFailed;
-                err.class = err.code.class();
-                envelope_errors = sort_errors(&redactor, {
-                    let mut items = envelope_errors;
-                    items.push(err);
-                    items
-                });
-                EvidenceRef::default()
-            }
-        };
         let result_payload = json!({
             "run_id": run_id,
             "mode": mode,
@@ -2379,61 +2846,77 @@ impl Engine {
                 "flake": test.flake,
             })).collect::<Vec<_>>(),
             "evidence": {
-                "bundle_id": evidence.bundle_id.clone(),
+                "bundle_id": evidence_success.bundle_id.clone(),
                 "redacted": true,
             },
         });
-        let journal_error_code = envelope_errors.first().map(|item| item.code);
-        let envelope = if work_result == RunResult::Pass
-            && envelope_errors.is_empty()
-            && cleanup_report.success_ok()
-        {
-            ErrorEnvelope::success_with(
-                run_ctx,
-                result_payload,
-                cleanup_report.clone(),
-                partial_state.clone(),
-                sorted_warnings,
-                evidence,
-            )
-        } else {
-            let mut final_errors = envelope_errors;
-            if final_errors.is_empty() {
-                let code = match work_result {
-                    RunResult::Fail => ErrorCode::TestAssertionFailed,
-                    RunResult::Cancelled => ErrorCode::CancelRequested,
-                    RunResult::Timeout => ErrorCode::TimeoutTest,
-                    RunResult::NotRun => ErrorCode::ConfigRunNotFound,
-                    _ => ErrorCode::HarnessInternalError,
-                };
-                final_errors.push(error(
-                    code,
-                    Phase::Report,
-                    format!(
-                        "run did not complete cleanly (result={})",
-                        work_result.as_str()
-                    ),
-                ));
+        let mut envelope = build_run_envelope(
+            run_ctx.clone(),
+            work_result,
+            sorted_errors.clone(),
+            cleanup_report.clone(),
+            partial_state.clone(),
+            sorted_warnings.clone(),
+            evidence_success.clone(),
+            result_payload.clone(),
+        );
+        let sealed = writer.seal(
+            &final_run,
+            &verdict,
+            &provenance,
+            &fingerprint,
+            &CleanupRecord::new(&run_id, cleanup_report.clone()),
+        );
+        let mut bundle_path: Option<PathBuf> = None;
+        match sealed {
+            Ok(sealed) => {
+                bundle_path = Some(sealed.path.clone());
             }
-            ErrorEnvelope::failure_with(
-                run_ctx,
-                final_errors,
-                cleanup_report.clone(),
-                partial_state.clone(),
-                sorted_warnings,
-                evidence,
-                Some(result_payload),
-            )
-        };
-        let journal_status = if cleanup_ok { "completed" } else { "failed" };
-        let _ = journal.append(&JournalEntry::new(
-            clock.now_unix(),
-            &op_id,
-            JournalEvent::OpCompleted {
-                status: journal_status.to_owned(),
-                error_code: journal_error_code,
-            },
-        ));
+            Err(mut seal_err) => {
+                seal_err.phase = Phase::Report;
+                seal_err.code = ErrorCode::HostEvidenceWriteFailed;
+                seal_err.class = seal_err.code.class();
+                let mut items = sorted_errors;
+                items.push(seal_err);
+                sorted_errors = sort_errors(&redactor, items);
+                work_result = derive_work_result(cancelled, &sorted_errors, &test_results);
+                let failure_evidence = EvidenceRef::default();
+                let payload = json!({
+                    "run_id": run_id,
+                    "mode": mode,
+                    "work_result": work_result,
+                    "result": work_result,
+                    "rc": rc,
+                    "cleanup": {
+                        "status": cleanup_report.status.as_str(),
+                        "verified": cleanup_report.verified,
+                    },
+                    "partial_state": partial_state.present,
+                    "tests": test_results.iter().map(|test| json!({
+                        "name": test.name,
+                        "status": test.status,
+                        "exit_code": test.exit_code,
+                        "attempts": test.attempts.len(),
+                        "flake": test.flake,
+                    })).collect::<Vec<_>>(),
+                    "evidence": {"bundle_id": null, "redacted": true},
+                });
+                envelope = build_run_envelope(
+                    run_ctx.clone(),
+                    work_result,
+                    sorted_errors.clone(),
+                    cleanup_report.clone(),
+                    partial_state.clone(),
+                    sorted_warnings.clone(),
+                    failure_evidence,
+                    payload,
+                );
+                rc = i32::from(envelope.exit_code());
+                verdict.errors = sorted_errors.clone();
+                verdict.rc = rc;
+                verdict.result = work_result;
+            }
+        }
         let outcome = RunOutcome {
             run_id: run_id.clone(),
             mode,
@@ -2449,14 +2932,16 @@ impl Engine {
             .as_deref()
             .filter(|key| !key.trim().is_empty())
         {
-            let _ = ledger.record(
+            if let Err(err) = ledger.record(
                 key,
                 &op_id,
                 OP_KIND,
                 &params_hash,
                 clock.now_unix(),
                 &outcome,
-            );
+            ) {
+                return Err(durable_write_error("idempotency_ledger", err));
+            }
         }
         Ok(outcome)
     }
@@ -2474,6 +2959,9 @@ impl Engine {
         cancel: &dyn Fn() -> bool,
         log_kind: &str,
         log_name: &str,
+        op_id: &str,
+        stage: &str,
+        run_id: &str,
     ) -> Result<SupervisedRun, StageError> {
         let stdout_path = paths
             .tmp
@@ -2491,19 +2979,49 @@ impl Engine {
             kill_grace_ms: 200,
             stdout_path: stdout_path.clone(),
             stderr_path: stderr_path.clone(),
+            ledger: Some(ProcessLedgerConfig {
+                path: self.roots.process_ledger_path(),
+                owner_op: op_id.to_owned(),
+                stage: stage.to_owned(),
+                run_id: run_id.to_owned(),
+                kind: ProcessKind::Job,
+            }),
         };
         let result = self.platform.processes.run(&spec, cancel)?;
         let stdout_rel = format!("logs/{log_kind}/{log_name}.stdout.log");
         let stderr_rel = format!("logs/{log_kind}/{log_name}.stderr.log");
-        let stdout_bytes = read_bounded_tail(&stdout_path, MAX_LOG_BYTES);
-        let stderr_bytes = read_bounded_tail(&stderr_path, MAX_LOG_BYTES);
+        let max_capture = MAX_LOG_HEAD_BYTES
+            .saturating_add(MAX_LOG_TAIL_BYTES)
+            .saturating_add(512);
+        let stdout_bytes = read_capture_file(&stdout_path, max_capture)?;
+        let stderr_bytes = read_capture_file(&stderr_path, max_capture)?;
         let stdout_text = redactor.scrub_str(&String::from_utf8_lossy(&stdout_bytes));
         let stderr_text = redactor.scrub_str(&String::from_utf8_lossy(&stderr_bytes));
         writer.write_text(&stdout_rel, &stdout_text)?;
         writer.write_text(&stderr_rel, &stderr_text)?;
+        let mut warnings = Vec::new();
+        if result.stdout_truncated || result.stderr_truncated {
+            warnings.push(
+                error(
+                    ErrorCode::EvidenceArtifactBudgetExceeded,
+                    Phase::Artifact,
+                    format!("process output for {log_kind}/{log_name} was truncated to bounded head+tail capture"),
+                )
+                .with_details(json!({
+                    "log_kind": log_kind,
+                    "log_name": log_name,
+                    "stdout_truncated": result.stdout_truncated,
+                    "stderr_truncated": result.stderr_truncated,
+                    "stdout_total_bytes": result.stdout_total_bytes,
+                    "stderr_total_bytes": result.stderr_total_bytes,
+                }))
+                .warning(),
+            );
+        }
         Ok(SupervisedRun {
             result,
             log_refs: vec![stdout_rel, stderr_rel],
+            warnings,
         })
     }
 
@@ -2516,6 +3034,8 @@ impl Engine {
         writer: &BundleWriter,
         redactor: &Redactor,
         sink: &EvidenceSink<'_>,
+        bundle_artifact_bytes: &mut u64,
+        warnings: &mut Vec<StageError>,
     ) -> Result<Vec<stage_core::evidence_v2::ArtifactRecord>, StageError> {
         let mut records = Vec::new();
         let mut seen: BTreeSet<String> = BTreeSet::new();
@@ -2542,22 +3062,84 @@ impl Engine {
                     continue;
                 }
                 let source_path = paths.workspace.join(&relative);
-                let mut bytes = fs::read(&source_path).map_err(|err| {
-                    error(
-                        ErrorCode::HostIoError,
-                        Phase::Artifact,
-                        format!("read artifact '{relative}': {err}"),
-                    )
-                })?;
-                if bytes.len() > MAX_ARTIFACT_BYTES {
-                    bytes.truncate(MAX_ARTIFACT_BYTES);
-                }
+                let remaining_bundle = self
+                    .artifact_budget
+                    .bundle_bytes
+                    .saturating_sub(usize::try_from(*bundle_artifact_bytes).unwrap_or(usize::MAX));
+                let limit = self.artifact_budget.single_bytes.min(remaining_bundle);
+                let limit_reason = if limit < self.artifact_budget.single_bytes {
+                    "bundle_limit"
+                } else {
+                    "single_artifact_limit"
+                };
+                let (raw_bytes, truncated) = read_file_limited(&source_path, limit)?;
                 let media_type = media_type_for(&relative);
-                if media_type.starts_with("text/") || media_type == "application/json" {
-                    if let Ok(text) = std::str::from_utf8(&bytes) {
-                        bytes = redactor.scrub_str(text).into_bytes();
+                let is_visual = media_type.starts_with("image/")
+                    || relative.to_ascii_lowercase().ends_with(".mp4")
+                    || relative.to_ascii_lowercase().ends_with(".webm")
+                    || relative.to_ascii_lowercase().ends_with(".mov");
+                let (bytes, options) = if is_visual {
+                    (
+                        raw_bytes,
+                        ArtifactWriteOptions {
+                            redacted: false,
+                            lossy: false,
+                            truncated,
+                        },
+                    )
+                } else {
+                    match String::from_utf8(raw_bytes.clone()) {
+                        Ok(text) => {
+                            let scrubbed = redactor.scrub_str(&text);
+                            let changed = scrubbed != text;
+                            let bytes = if changed {
+                                scrubbed.into_bytes()
+                            } else {
+                                raw_bytes
+                            };
+                            (
+                                bytes,
+                                ArtifactWriteOptions {
+                                    redacted: changed,
+                                    lossy: false,
+                                    truncated,
+                                },
+                            )
+                        }
+                        Err(_) => {
+                            let lossy = String::from_utf8_lossy(&raw_bytes);
+                            let scrubbed = redactor.scrub_str(&lossy);
+                            (
+                                scrubbed.into_bytes(),
+                                ArtifactWriteOptions {
+                                    redacted: true,
+                                    lossy: true,
+                                    truncated,
+                                },
+                            )
+                        }
                     }
+                };
+                if truncated {
+                    warnings.push(
+                        error(
+                            ErrorCode::EvidenceArtifactBudgetExceeded,
+                            Phase::Artifact,
+                            format!(
+                                "artifact '{relative}' was truncated to {limit} bytes ({limit_reason})"
+                            ),
+                        )
+                        .with_details(json!({
+                            "artifact": relative,
+                            "test": test.name,
+                            "reason": limit_reason,
+                            "limit_bytes": limit,
+                        }))
+                        .warning(),
+                    );
                 }
+                *bundle_artifact_bytes = bundle_artifact_bytes
+                    .saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
                 let filename = Path::new(&relative)
                     .file_name()
                     .map(|value| value.to_string_lossy().into_owned())
@@ -2570,6 +3152,7 @@ impl Engine {
                     media_type,
                     ArtifactPrivacy::Public,
                     &bytes,
+                    options,
                 )?;
                 sink.emit(
                     "artifact.captured",
@@ -2583,6 +3166,8 @@ impl Engine {
                         "path": record.path,
                         "bytes": record.bytes,
                         "sha256": record.sha256,
+                        "truncated": record.truncated,
+                        "redaction": record.redaction,
                     }),
                     None,
                 );
@@ -2633,7 +3218,12 @@ impl Engine {
                                         reason: None,
                                         remediation: None,
                                     };
-                                    let _ = writer.add_capture(decision);
+                                    if writer.add_capture(decision).is_err() {
+                                        outcome.degraded.push(format!(
+                                            "capture.decision_write_failed:{}",
+                                            sanitize_log_name(&test.name)
+                                        ));
+                                    }
                                     outcome.artifacts.push(record.clone());
                                     sink.emit(
                                         "artifact.captured",
@@ -2661,7 +3251,12 @@ impl Engine {
                                         reason: Some(String::from("host.io_error")),
                                         remediation: Some(redactor.scrub_str(&err.message)),
                                     };
-                                    let _ = writer.add_capture(decision);
+                                    if writer.add_capture(decision).is_err() {
+                                        outcome.degraded.push(format!(
+                                            "capture.decision_write_failed:{}",
+                                            sanitize_log_name(&test.name)
+                                        ));
+                                    }
                                     outcome.degraded.push(format!(
                                         "capture.screenshot.failed:{}",
                                         sanitize_log_name(&test.name)
@@ -2679,7 +3274,12 @@ impl Engine {
                                     reason: Some(String::from("capture_unavailable")),
                                     remediation: Some(redactor.scrub_str(&err.message)),
                                 };
-                                let _ = writer.add_capture(decision);
+                                if writer.add_capture(decision).is_err() {
+                                        outcome.degraded.push(format!(
+                                            "capture.decision_write_failed:{}",
+                                            sanitize_log_name(&test.name)
+                                        ));
+                                    }
                                 outcome.degraded.push(format!(
                                     "capture.screenshot.failed:{}",
                                     sanitize_log_name(&test.name)
@@ -2699,7 +3299,12 @@ impl Engine {
                                 "viewer binding unavailable when capture was requested",
                             )),
                         };
-                        let _ = writer.add_capture(decision);
+                        if writer.add_capture(decision).is_err() {
+                                        outcome.degraded.push(format!(
+                                            "capture.decision_write_failed:{}",
+                                            sanitize_log_name(&test.name)
+                                        ));
+                                    }
                         outcome.degraded.push(format!(
                             "capture.screenshot.failed:{}",
                             sanitize_log_name(&test.name)
@@ -2717,7 +3322,12 @@ impl Engine {
                         reason: Some(String::from("logs_collected_by_shell_adapter")),
                         remediation: None,
                     };
-                    let _ = writer.add_capture(decision);
+                    if writer.add_capture(decision).is_err() {
+                                        outcome.degraded.push(format!(
+                                            "capture.decision_write_failed:{}",
+                                            sanitize_log_name(&test.name)
+                                        ));
+                                    }
                 }
                 other => {
                     let decision = CaptureDecision {
@@ -2732,7 +3342,12 @@ impl Engine {
                             "capture selector is not implemented by the current backend",
                         )),
                     };
-                    let _ = writer.add_capture(decision);
+                    if writer.add_capture(decision).is_err() {
+                                        outcome.degraded.push(format!(
+                                            "capture.decision_write_failed:{}",
+                                            sanitize_log_name(&test.name)
+                                        ));
+                                    }
                     outcome.degraded.push(format!(
                         "capture.{}.failed:{}",
                         other.as_str(),
@@ -2773,6 +3388,7 @@ impl Engine {
         journal: &Journal,
         now_unix: u64,
     ) -> Result<RecoveredOperation, StageError> {
+        let mut errors: Vec<StageError> = Vec::new();
         let runtime_path = self.roots.stage_runtime_path(&op.stage)?;
         let store = RuntimeStore::new(runtime_path);
         let mut runtime = store.load(&op.stage, now_unix)?;
@@ -2907,7 +3523,7 @@ impl Engine {
             }
             runtime.state
         };
-        let _ = journal.append(&JournalEntry::new(
+        if let Err(err) = journal.append(&JournalEntry::new(
             now_unix,
             &op.op_id,
             JournalEvent::OpCompleted {
@@ -2922,12 +3538,16 @@ impl Engine {
                     ErrorCode::CleanupIncomplete
                 }),
             },
-        ));
+        )) {
+            errors.push(durable_write_error("recovery_journal", err));
+        }
         if cleanup_verified {
             let host_lease = HostLease::new(self.roots.host_lease_path());
             if let Some(holder) = host_lease.status(now_unix)? {
                 if holder.op_id == op.op_id {
-                    let _ = host_lease.release(&holder.owner, &holder.op_id);
+                    if let Err(err) = host_lease.release(&holder.owner, &holder.op_id) {
+                        errors.push(durable_write_error("recovery_release_host_lease", err));
+                    }
                 }
             }
             for lock in [
@@ -2936,7 +3556,9 @@ impl Engine {
             ] {
                 if let Some(holder) = lock.holder()? {
                     if holder.op_id == op.op_id {
-                        let _ = lock.release(&holder.owner, &holder.op_id);
+                        if let Err(err) = lock.release(&holder.owner, &holder.op_id) {
+                            errors.push(durable_write_error("recovery_release_lock", err));
+                        }
                     }
                 }
             }
@@ -2955,12 +3577,27 @@ impl Engine {
                     vec![String::from("stage.up"), String::from("stage.test")],
                 ),
             });
-            let _ = stage_core::evidence_v2::write_atomic(
-                &marker_path,
-                serde_json::to_string_pretty(&marker)
-                    .unwrap_or_default()
-                    .as_bytes(),
-            );
+            let marker_text = match serde_json::to_string_pretty(&marker) {
+                Ok(text) => text,
+                Err(err) => {
+                    errors.push(durable_write_error(
+                        "recovery_marker",
+                        error(
+                            ErrorCode::HostEvidenceWriteFailed,
+                            Phase::Report,
+                            format!("serialize recovery marker: {err}"),
+                        ),
+                    ));
+                    String::new()
+                }
+            };
+            if !marker_text.is_empty() {
+                if let Err(err) =
+                    stage_core::evidence_v2::write_atomic(&marker_path, marker_text.as_bytes())
+                {
+                    errors.push(durable_write_error("recovery_marker", err));
+                }
+            }
         }
         Ok(RecoveredOperation {
             op_id: op.op_id.clone(),
@@ -2970,6 +3607,7 @@ impl Engine {
             to_state: final_state.as_str().to_owned(),
             cleanup_verified,
             actions,
+            errors,
         })
     }
 
@@ -3022,7 +3660,15 @@ impl Engine {
         }
         if let Ok(run_root) = self.roots.run_root(&ctx.run_id) {
             if run_root.exists() {
-                let _ = fs::remove_dir_all(&run_root);
+                if let Err(err) = fs::remove_dir_all(&run_root) {
+                    if first_error.is_none() {
+                        first_error = Some(error(
+                            ErrorCode::HostIoError,
+                            Phase::Cleanup,
+                            format!("remove recovered run root: {err}"),
+                        ));
+                    }
+                }
             }
         }
         let clean = self.platform.mode.verify_clean(ctx)?;
@@ -3071,6 +3717,7 @@ struct AcceptedRun<'a> {
 struct SupervisedRun {
     result: crate::supervisor::ProcessResult,
     log_refs: Vec<String>,
+    warnings: Vec<StageError>,
 }
 
 #[derive(Default)]
@@ -3104,6 +3751,8 @@ fn build_provenance(
     request: &TestRunRequest,
     selected_tests: &[PlanTest],
     secrets: &BTreeMap<String, String>,
+    backend: BackendIdentity,
+    facts_observed: bool,
 ) -> Provenance {
     let mut provenance = Provenance::new(
         &request.run_id,
@@ -3112,6 +3761,8 @@ fn build_provenance(
         Some(request.plan.plan_hash.clone()),
         Some(request.profile.clone()),
     );
+    provenance.backend = backend;
+    provenance.facts_observed = facts_observed;
     if request.lockfile_sha256.is_some() {
         provenance.lockfile_version = Some(1);
         provenance.lockfile_sha256 = request.lockfile_sha256.clone();
@@ -3141,22 +3792,47 @@ fn build_provenance(
 fn build_fingerprint(
     observation: ModeObservation,
     mode_metadata: ModeMetadata,
+    info: &dyn PlatformInfo,
 ) -> EvidenceFingerprint {
     let display_identity = serde_json::to_value(mode_metadata.display).unwrap_or(Value::Null);
+    let sip_posture = observation.sip.posture;
+    let facts_observed = observation.sip.observed;
     EvidenceFingerprint::new(
         mode_metadata,
         FingerprintExtensions {
-            os: OsFingerprint {
-                name: std::env::consts::OS.to_owned(),
-                version: String::from("fake"),
-                build: env!("CARGO_PKG_VERSION").to_owned(),
-                arch: std::env::consts::ARCH.to_owned(),
-            },
+            backend: info.backend(),
+            os: info.os_facts(),
             display_identity,
-            host_key: String::from("fake-host-key"),
-            sip_posture: observation.sip.posture,
+            host_key: info.host_key(),
+            sip_posture,
+            facts_observed,
         },
     )
+}
+
+fn read_file_limited(path: &Path, max_bytes: usize) -> Result<(Vec<u8>, bool), StageError> {
+    let file = fs::File::open(path).map_err(|io_error| {
+        error(
+            ErrorCode::HostIoError,
+            Phase::Artifact,
+            format!("read artifact: {io_error}"),
+        )
+    })?;
+    let mut bytes = Vec::new();
+    file.take(u64::try_from(max_bytes.saturating_add(1)).unwrap_or(u64::MAX))
+        .read_to_end(&mut bytes)
+        .map_err(|io_error| {
+            error(
+                ErrorCode::HostIoError,
+                Phase::Artifact,
+                format!("read artifact: {io_error}"),
+            )
+        })?;
+    let truncated = bytes.len() > max_bytes;
+    if truncated {
+        bytes.truncate(max_bytes);
+    }
+    Ok((bytes, truncated))
 }
 
 fn resolve_artifact_matches(

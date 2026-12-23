@@ -62,6 +62,10 @@ impl EngineRoots {
         self.state_root.join("idempotency.json")
     }
 
+    pub fn process_ledger_path(&self) -> PathBuf {
+        self.state_root.join("processes.jsonl")
+    }
+
     pub fn stage_runtime_path(&self, stage: &str) -> Result<PathBuf, StageError> {
         if !safe_component(stage) {
             return Err(StageError::new(

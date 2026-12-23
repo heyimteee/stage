@@ -12,12 +12,16 @@ workspace = true
 name = "stage"
 path = "src/main.rs"
 
+[features]
+default = []
+fake-backend = ["dep:stage-testkit"]
+
 [dependencies]
 stage-core = { path = "../stage-core" }
 stage-engine = { path = "../stage-engine" }
 stage-project = { path = "../stage-project" }
 stage-rfb = { path = "../stage-rfb" }
-stage-testkit = { path = "../stage-testkit" }
+stage-testkit = { path = "../stage-testkit", optional = true }
 serde_json = "1"
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }

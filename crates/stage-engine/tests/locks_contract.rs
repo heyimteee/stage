@@ -143,22 +143,36 @@ fn stage_and_workspace_locks_reject_live_holder_and_reclaim_dead_holder() {
     let wrong = lock.release("op-2", "op-2").unwrap_err();
     assert_eq!(wrong.code, ErrorCode::PolicyLeaseOwnerMismatch);
     lock.release("op-1", "op-1").unwrap();
-    assert!(!lock.path().exists());
+    assert!(lock.path().exists());
+    assert!(lock.holder().unwrap().is_none());
 
-    lock.acquire("op-3", "op-3", 7777, 600, &probe).unwrap();
-    let conflict = lock.acquire("op-4", "op-4", 8888, 601, &probe).unwrap_err();
-    assert_eq!(conflict.code, ErrorCode::DaemonBusy);
+    // A crash leaves the lock file with stale holder metadata but the kernel
+    // releases the advisory lock; the next owner must reclaim without waiting.
+    let stale = serde_json::json!({
+        "schema_version": 1,
+        "name": "stage-demo",
+        "owner": "op-3",
+        "op_id": "op-3",
+        "pid": 7777,
+        "acquired_at_unix": 600
+    });
+    fs::write(lock.path(), serde_json::to_string(&stale).unwrap()).unwrap();
     probe.mark_dead(7777);
     let reclaimed = lock.acquire("op-4", "op-4", 8888, 601, &probe).unwrap();
     assert_eq!(reclaimed.op_id, "op-4");
     assert_eq!(reclaimed.pid, 8888);
+    let conflict = lock.acquire("op-5", "op-5", 9999, 602, &probe).unwrap_err();
+    assert_eq!(conflict.code, ErrorCode::DaemonBusy);
+    lock.release("op-4", "op-4").unwrap();
+    assert!(lock.holder().unwrap().is_none());
     let workspace = StageLock::workspace(&root, "demo").unwrap();
     assert_eq!(workspace.path(), root.join("locks/workspace-demo.lock"));
     assert!(StageLock::new(&root, "../escape").is_err());
     workspace
-        .acquire("op-4", "op-4", 8888, 602, &probe)
+        .acquire("op-4", "op-4", 8888, 603, &probe)
         .unwrap();
     workspace.release("op-4", "op-4").unwrap();
+    assert!(workspace.holder().unwrap().is_none());
     cleanup(&root);
 }
 
@@ -170,4 +184,130 @@ impl ExitHint for stage_core::error::StageError {
     fn exit_code_hint(&self) -> u8 {
         self.code.exit()
     }
+}
+
+#[test]
+fn corrupt_or_torn_lock_metadata_never_wedges_acquire() {
+    let root = temp_root("torn");
+    let probe = Probe::default();
+    let host_path = root.join("host.lease.json");
+    fs::write(&host_path, "{\"schema_version\":1,\"owner\":").unwrap();
+    let lease = HostLease::new(&host_path);
+    let acquired = lease
+        .acquire("alpha:op-1", "op-1", "alpha", "stage.test", 60, 100, &probe)
+        .expect("corrupt lease metadata must be reclaimed when flock is free");
+    assert_eq!(acquired.owner, "alpha:op-1");
+    assert_eq!(lease.status(100).unwrap().unwrap().owner, "alpha:op-1");
+    lease.release("alpha:op-1", "op-1").unwrap();
+
+    let lock = StageLock::new(&root, "demo").unwrap();
+    fs::create_dir_all(lock.path().parent().unwrap()).unwrap();
+    fs::write(lock.path(), "{\"schema_version\":1,").unwrap();
+    let holder = lock
+        .acquire("op-1", "op-1", 4242, 100, &probe)
+        .expect("corrupt stage lock must be reclaimed when flock is free");
+    assert_eq!(holder.op_id, "op-1");
+    lock.release("op-1", "op-1").unwrap();
+    cleanup(&root);
+}
+
+#[test]
+fn concurrent_host_lease_and_stage_lock_acquire_have_single_winner() {
+    use std::sync::{Arc, Barrier};
+    let root = temp_root("concurrent");
+    let probe = Arc::new(Probe::default());
+    let host_path = root.join("host.lease.json");
+    let contenders = 8usize;
+    let barrier = Arc::new(Barrier::new(contenders));
+    let mut handles = Vec::new();
+    for index in 0..contenders {
+        let path = host_path.clone();
+        let barrier = barrier.clone();
+        let probe = probe.clone();
+        handles.push(std::thread::spawn(move || {
+            let lease = HostLease::new(&path);
+            barrier.wait();
+            let owner = format!("owner-{index}:op-{index}");
+            let result = lease.acquire(
+                &owner,
+                &format!("op-{index}"),
+                "alpha",
+                "stage.test",
+                60,
+                100,
+                probe.as_ref(),
+            );
+            match result {
+                Ok(holder) => {
+                    std::thread::sleep(std::time::Duration::from_millis(80));
+                    lease.release(&holder.owner, &holder.op_id).unwrap();
+                    Ok(holder.owner)
+                }
+                Err(error) => Err(error.code),
+            }
+        }));
+    }
+    let results: Vec<_> = handles.into_iter().map(|handle| handle.join().unwrap()).collect();
+    let winners = results.iter().filter(|result| result.is_ok()).count();
+    let conflicts = results
+        .iter()
+        .filter(|result| **result == Err(ErrorCode::PolicyLeaseConflict))
+        .count();
+    assert_eq!(winners, 1, "{results:?}");
+    assert_eq!(conflicts, contenders - 1, "{results:?}");
+    assert!(!host_path.exists());
+
+    let stage_root = root.clone();
+    let barrier = Arc::new(Barrier::new(contenders));
+    let release = Arc::new(Barrier::new(2));
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let mut handles = Vec::new();
+    for index in 0..contenders {
+        let root = stage_root.clone();
+        let barrier = barrier.clone();
+        let release = release.clone();
+        let probe = probe.clone();
+        let sender = sender.clone();
+        handles.push(std::thread::spawn(move || {
+            let lock = StageLock::new(&root, "demo").unwrap();
+            barrier.wait();
+            let result = lock.acquire(
+                &format!("op-{index}"),
+                &format!("op-{index}"),
+                5000 + index as u32,
+                100,
+                probe.as_ref(),
+            );
+            match result {
+                Ok(holder) => {
+                    sender.send(Ok(holder.op_id.clone())).unwrap();
+                    release.wait();
+                    lock.release(&holder.owner, &holder.op_id).unwrap();
+                }
+                Err(error) => {
+                    sender.send(Err(error.code)).unwrap();
+                }
+            }
+        }));
+    }
+    drop(sender);
+    let results: Vec<_> = (0..contenders)
+        .map(|_| receiver.recv().unwrap())
+        .collect();
+    release.wait();
+    for handle in handles {
+        handle.join().unwrap();
+    }
+    assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1, "{results:?}");
+    assert_eq!(
+        results
+            .iter()
+            .filter(|result| **result == Err(ErrorCode::DaemonBusy))
+            .count(),
+        contenders - 1,
+        "{results:?}"
+    );
+    let lock = StageLock::new(&root, "demo").unwrap();
+    assert!(lock.holder().unwrap().is_none());
+    cleanup(&root);
 }

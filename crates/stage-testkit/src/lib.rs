@@ -6,15 +6,18 @@ use std::fs;
 use std::sync::{Arc, Mutex};
 
 use stage_core::error::{ErrorCode, Phase, RunContext, StageError};
+use stage_core::evidence_v2::{BackendIdentity, OsFingerprint};
 use stage_core::mode::{
     BuiltinModeContract, HostFacts, ModeContract, ModeFacts, ModeId, ModeMetadata, ModeObservation,
     ModePlan, RuleViolation, SipPosture,
 };
+use stage_core::stagefile::schema::SecretRef;
 use stage_engine::platform::{
     AccountProvider, AccountStatus, CaptureRequest, CapturedBytes, CleanVerify, Clock, FaultInfo,
     HelperClient, HelperOperation, HelperRequest, HelperResult, ModeBackend, OpContext,
-    PlatformBundle, PreparedMode, ProcessProbe, Readiness, RecoveryPlan, SessionBinding,
-    SessionProvider, SystemClock, TeardownReport, ViewerBinding, ViewerDriver,
+    PlatformBundle, PlatformInfo, PreparedMode, ProcessProbe, Readiness, RecoveryPlan,
+    SecretsProvider, SessionBinding, SessionProvider, SystemClock, TeardownReport, ViewerBinding,
+    ViewerDriver,
 };
 use stage_engine::supervisor::{LocalSupervisor, ProcessSupervisor};
 
@@ -35,6 +38,7 @@ pub struct FakeFaults {
     pub fail_helper_verify: bool,
     pub fail_reset_home: bool,
     pub fail_prepare: bool,
+    pub fail_secret_resolve: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -317,13 +321,33 @@ impl ViewerDriver for FakeViewer {
             })
         })?;
         let driver_dir = ctx.run_root.join("driver");
-        let _ = fs::create_dir_all(&driver_dir);
+        fs::create_dir_all(&driver_dir).map_err(|error| {
+            fake_error(
+                ErrorCode::HostIoError,
+                Phase::Viewer,
+                format!("create fake driver directory: {error}"),
+            )
+        })?;
         let token_path = driver_dir.join("token");
-        let _ = fs::write(&token_path, "fake-driver-token\n");
+        fs::write(&token_path, "fake-driver-token\n").map_err(|error| {
+            fake_error(
+                ErrorCode::HostIoError,
+                Phase::Viewer,
+                format!("write fake driver token: {error}"),
+            )
+        })?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600));
+            fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600)).map_err(
+                |error| {
+                    fake_error(
+                        ErrorCode::HostIoError,
+                        Phase::Viewer,
+                        format!("set fake driver token permissions: {error}"),
+                    )
+                },
+            )?;
         }
         Ok(binding)
     }
@@ -464,6 +488,87 @@ impl HelperClient for FakeHelper {
                 }
             }
         })
+    }
+}
+
+#[derive(Clone)]
+struct FakeInfo;
+
+impl PlatformInfo for FakeInfo {
+    fn backend(&self) -> BackendIdentity {
+        BackendIdentity {
+            kind: String::from("fake"),
+            version: Some(env!("CARGO_PKG_VERSION").to_owned()),
+        }
+    }
+
+    fn os_facts(&self) -> OsFingerprint {
+        OsFingerprint::default()
+    }
+
+    fn host_key(&self) -> Option<String> {
+        None
+    }
+
+    fn host_facts(&self) -> HostFacts {
+        let mut facts = HostFacts {
+            sip_posture: SipPosture::Full,
+            availability_checked: true,
+            ..HostFacts::default()
+        };
+        facts = facts.with_mode_facts(
+            ModeId::Twin,
+            ModeFacts {
+                enabled: Some(true),
+                consent_valid: Some(true),
+                login_safe_validated: Some(true),
+            },
+        );
+        facts
+    }
+}
+
+#[derive(Clone)]
+struct FakeSecrets {
+    inner: Arc<FakeInner>,
+}
+
+impl SecretsProvider for FakeSecrets {
+    fn resolve(&self, reference: &SecretRef, project_root: &std::path::Path) -> Result<String, StageError> {
+        if self.inner.snapshot_state().faults.fail_secret_resolve {
+            return Err(fake_error(
+                ErrorCode::ConfigSecretMissing,
+                Phase::Preflight,
+                "fake secret provider refused resolution",
+            ));
+        }
+        match reference {
+            SecretRef::HostEnv { name } => std::env::var(name).map_err(|_| {
+                fake_error(
+                    ErrorCode::ConfigSecretMissing,
+                    Phase::Preflight,
+                    format!("secret references missing host env var '{name}'"),
+                )
+            }),
+            SecretRef::File { path, .. } => {
+                let full = project_root.join(path);
+                let bytes = fs::read(&full).map_err(|_| {
+                    fake_error(
+                        ErrorCode::ConfigSecretMissing,
+                        Phase::Preflight,
+                        format!("secret references unreadable file '{path}'"),
+                    )
+                })?;
+                Ok(String::from_utf8_lossy(&bytes)
+                    .trim_end_matches(['\r', '\n'])
+                    .to_owned())
+            }
+            SecretRef::Keychain { .. } => Err(fake_error(
+                ErrorCode::ConfigSecretProviderUnsupported,
+                Phase::Preflight,
+                "keychain secret provider is not available in the fake backend",
+            )),
+        }
     }
 }
 
@@ -643,6 +748,23 @@ impl FakePlatform {
         Self::new(start_unix)
     }
 
+    pub fn for_mode(mode: ModeId, start_unix: u64) -> Result<Self, StageError> {
+        if mode != ModeId::Twin {
+            let mut error = fake_error(
+                ErrorCode::CapabilityModeUnavailable,
+                Phase::Preflight,
+                format!("fake platform backend supports only twin, not '{mode}'"),
+            );
+            error.details = serde_json::json!({
+                "backend": "fake",
+                "requested_mode": mode,
+                "supported_modes": ["twin"],
+            });
+            return Err(error);
+        }
+        Ok(Self::new(start_unix))
+    }
+
     fn build(clock: Arc<dyn Clock>, fake_clock: Option<Arc<FakeClock>>) -> Self {
         let inner = Arc::new(FakeInner {
             state: Mutex::new(FakeState::default()),
@@ -668,6 +790,10 @@ impl FakePlatform {
         });
         let processes: Arc<dyn ProcessSupervisor> = Arc::new(LocalSupervisor::new());
         let probe: Arc<dyn ProcessProbe> = Arc::new(stage_engine::platform::SystemProcessProbe);
+        let info: Arc<dyn PlatformInfo> = Arc::new(FakeInfo);
+        let secrets: Arc<dyn SecretsProvider> = Arc::new(FakeSecrets {
+            inner: inner.clone(),
+        });
         let bundle = PlatformBundle {
             mode,
             account,
@@ -677,6 +803,8 @@ impl FakePlatform {
             clock,
             processes,
             probe,
+            info,
+            secrets,
         };
         Self {
             inner,

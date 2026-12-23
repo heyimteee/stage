@@ -321,6 +321,9 @@ enum Cmd {
         profile: Option<String>,
         #[arg(long)]
         idempotency_key: Option<String>,
+        /// Platform backend selection (explicit; fake requires the dev fake-backend feature)
+        #[arg(long)]
+        backend: Option<String>,
         /// Optional test names to run (defaults to all tests in plan order)
         tests: Vec<String>,
     },
@@ -1653,7 +1656,65 @@ struct TestArgs<'a> {
     mode: Option<&'a str>,
     profile: Option<&'a str>,
     idempotency_key: Option<&'a str>,
+    backend: Option<&'a str>,
     tests: &'a [String],
+}
+
+fn backend_unavailable_error(
+    message: impl Into<String>,
+    mode: Option<ModeId>,
+    backend: Option<&str>,
+) -> StageError {
+    let mut error = StageError::new(
+        ErrorCode::CapabilityModeUnavailable,
+        Phase::Preflight,
+        message,
+    );
+    error.details = json!({
+        "mode": mode,
+        "backend": backend,
+        "available_backends": if cfg!(feature = "fake-backend") { vec!["fake"] } else { Vec::<&str>::new() },
+    });
+    error
+}
+
+fn select_backend(
+    backend: Option<&str>,
+    mode: ModeId,
+) -> std::result::Result<stage_engine::platform::PlatformBundle, StageError> {
+    match backend {
+        Some("fake") => {
+            #[cfg(feature = "fake-backend")]
+            {
+                if mode != ModeId::Twin {
+                    return Err(backend_unavailable_error(
+                        "fake backend supports only the twin mode and never other modes",
+                        Some(mode),
+                        Some("fake"),
+                    ));
+                }
+                Ok(stage_testkit::FakePlatform::with_system_clock().bundle())
+            }
+            #[cfg(not(feature = "fake-backend"))]
+            {
+                Err(backend_unavailable_error(
+                    "fake backend is not compiled into this build; it requires the dev cargo feature 'fake-backend'",
+                    Some(mode),
+                    Some("fake"),
+                ))
+            }
+        }
+        Some(other) => Err(backend_unavailable_error(
+            format!("unknown or unavailable platform backend '{other}'"),
+            Some(mode),
+            Some(other),
+        )),
+        None => Err(backend_unavailable_error(
+            "no platform backend is available for this build; Stage fails closed rather than selecting a backend implicitly",
+            Some(mode),
+            None,
+        )),
+    }
 }
 
 fn format_test_human(value: &Value) -> String {
@@ -1767,17 +1828,32 @@ fn cmd_test(cli: &Cli, args: TestArgs<'_>) -> Result<i32> {
         .unwrap_or(0);
     let run_id =
         stage_core::evidence_v2::new_run_id(now_unix, &format!("{}-{nanos}", std::process::id()));
+    let platform_bundle = match select_backend(args.backend, mode) {
+        Ok(bundle) => bundle,
+        Err(error) => {
+            let ctx =
+                RunContext::new(&run_id, "stage.test").with_mode(Some(mode.to_string()));
+            let envelope = ErrorEnvelope::failure(
+                ctx,
+                vec![error],
+                CleanupReport::not_required(),
+                PartialState::none(),
+            );
+            return Ok(print_envelope(cli, &envelope, |_| String::new()));
+        }
+    };
     let cancel_flag = Arc::new(AtomicBool::new(false));
-    let _ = signal_hook::flag::register(signal_hook::consts::SIGINT, cancel_flag.clone());
-    let _ = signal_hook::flag::register(signal_hook::consts::SIGTERM, cancel_flag.clone());
+    signal_hook::flag::register(signal_hook::consts::SIGINT, cancel_flag.clone())
+        .map_err(|error| anyhow!("install SIGINT handler: {error}"))?;
+    signal_hook::flag::register(signal_hook::consts::SIGTERM, cancel_flag.clone())
+        .map_err(|error| anyhow!("install SIGTERM handler: {error}"))?;
     let cancel_closure = {
         let flag = cancel_flag.clone();
         Arc::new(move || flag.load(Ordering::SeqCst))
     };
-    let platform = stage_testkit::FakePlatform::with_system_clock();
     let engine = stage_engine::engine::Engine::new(
         stage_engine::roots::EngineRoots::from_env(),
-        platform.bundle(),
+        platform_bundle,
     );
     let request = stage_engine::engine::TestRunRequest {
         run_id: run_id.clone(),
@@ -2766,6 +2842,7 @@ fn real_main(cli: &Cli) -> Result<i32> {
         mode,
         profile,
         idempotency_key,
+        backend,
         tests,
     } = &cli.cmd
     {
@@ -2776,6 +2853,7 @@ fn real_main(cli: &Cli) -> Result<i32> {
                 mode: mode.as_deref(),
                 profile: profile.as_deref(),
                 idempotency_key: idempotency_key.as_deref(),
+                backend: backend.as_deref(),
                 tests,
             },
         );

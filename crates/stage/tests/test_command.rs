@@ -1,4 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#![cfg(feature = "fake-backend")]
 
 use serde_json::Value;
 use stage_core::evidence_v2::{verify_bundle, RunResult};
@@ -157,7 +158,7 @@ fn stage_test_mode_twin_json_runs_managed_lifecycle_seals_evidence_and_redacts()
     let env = Env::new("success");
     env.write_stagefile(success_yaml());
     write_success_scripts(&env);
-    let (code, value, stdout, stderr) = env.run(&["test", "--mode", "twin", "--json"]);
+    let (code, value, stdout, stderr) = env.run(&["test", "--mode", "twin", "--backend", "fake", "--json"]);
     assert_eq!(code, 0, "stdout={stdout} stderr={stderr}");
     assert_eq!(value["schema_version"], 1);
     assert_eq!(value["ok"], true);
@@ -194,6 +195,18 @@ fn stage_test_mode_twin_json_runs_managed_lifecycle_seals_evidence_and_redacts()
     assert!(bundle_path.join("events.ndjson").is_file());
     assert!(bundle_path.join("cleanup.json").is_file());
     assert!(bundle_path.join("integrity.json").is_file());
+    let provenance: Value = serde_json::from_str(
+        &fs::read_to_string(bundle_path.join("provenance.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(provenance["backend"]["kind"], "fake");
+    let fingerprint: Value = serde_json::from_str(
+        &fs::read_to_string(bundle_path.join("fingerprint.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(fingerprint["extensions"]["backend"]["kind"], "fake");
+    assert_eq!(fingerprint["extensions"]["os"]["name"], Value::Null);
+    assert_eq!(fingerprint["extensions"]["host_key"], Value::Null);
     let manifest: Value = serde_json::from_str(
         &fs::read_to_string(bundle_path.join("artifacts/manifest.json")).unwrap(),
     )
@@ -219,7 +232,6 @@ fn stage_test_mode_twin_json_runs_managed_lifecycle_seals_evidence_and_redacts()
     assert!(!stderr.contains(&env.secret_value));
     assert!(!stdout.contains(&env.root.to_string_lossy().into_owned()));
     assert!(!evidence_root.join("host.lease.json").exists());
-    assert!(!env.xdg.join("runtime/stage/locks/stage-demo.lock").exists());
     assert!(!evidence_root.join("pending-cleanup").exists());
     assert!(!env.xdg.join("state/stage/runs").join(run_id).exists());
     assert!(evidence_root
@@ -228,7 +240,7 @@ fn stage_test_mode_twin_json_runs_managed_lifecycle_seals_evidence_and_redacts()
         .map(|mut entries| entries.next().is_none())
         .unwrap_or(true));
 
-    let (code2, value2, stdout2, stderr2) = env.run(&["test", "--mode", "twin", "--json"]);
+    let (code2, value2, stdout2, stderr2) = env.run(&["test", "--mode", "twin", "--backend", "fake", "--json"]);
     assert_eq!(code2, 0, "stdout={stdout2} stderr={stderr2}");
     assert_ne!(value2["run_id"], value["run_id"]);
     assert!(value2["ok"].as_bool().unwrap());
@@ -243,6 +255,8 @@ fn stage_test_mode_twin_json_runs_managed_lifecycle_seals_evidence_and_redacts()
         "test",
         "--mode",
         "twin",
+        "--backend",
+        "fake",
         "--idempotency-key",
         "cli-key",
         "--json",
@@ -252,6 +266,8 @@ fn stage_test_mode_twin_json_runs_managed_lifecycle_seals_evidence_and_redacts()
         "test",
         "--mode",
         "twin",
+        "--backend",
+        "fake",
         "--idempotency-key",
         "cli-key",
         "--json",
@@ -279,7 +295,7 @@ fn stage_test_product_failure_timeout_capability_refusal_and_cancel_map_to_contr
         "tests/smoke.sh",
         "#!/bin/sh\nset -eu\nmkdir -p \"$STAGE_WORKSPACE/reports\"\necho failed > \"$STAGE_WORKSPACE/reports/out.txt\"\nexit 1\n",
     );
-    let (code, value, stdout, stderr) = env.run(&["test", "--mode", "twin", "--json"]);
+    let (code, value, stdout, stderr) = env.run(&["test", "--mode", "twin", "--backend", "fake", "--json"]);
     assert_eq!(code, 1, "stdout={stdout} stderr={stderr}");
     assert_eq!(value["ok"], false);
     assert_eq!(value["error_code"], "error");
@@ -310,7 +326,7 @@ tests:
     );
     env.write_script("tests/hang.sh", "#!/bin/sh\nsleep 30\n");
     let started = std::time::Instant::now();
-    let (code, value, stdout, stderr) = env.run(&["test", "--mode", "twin", "--json"]);
+    let (code, value, stdout, stderr) = env.run(&["test", "--mode", "twin", "--backend", "fake", "--json"]);
     assert!(started.elapsed() < std::time::Duration::from_secs(8));
     assert_eq!(code, 98, "stdout={stdout} stderr={stderr}");
     assert_eq!(value["ok"], false);
@@ -342,7 +358,7 @@ tests:
 "#,
     );
     env.write_script("tests/panel.sh", "#!/bin/sh\nexit 0\n");
-    let (code, value, stdout, stderr) = env.run(&["test", "--mode", "twin", "--json"]);
+    let (code, value, stdout, stderr) = env.run(&["test", "--mode", "twin", "--backend", "fake", "--json"]);
     assert_eq!(code, 7, "stdout={stdout} stderr={stderr}");
     assert_eq!(value["ok"], false);
     assert!(value["errors"]
@@ -390,7 +406,7 @@ tests:
         "#!/bin/sh\necho teardown-ran\nexit 0\n",
     );
     let child = env
-        .command(&["test", "--mode", "twin", "--json"])
+        .command(&["test", "--mode", "twin", "--backend", "fake", "--json"])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -440,5 +456,34 @@ tests:
         }
     }
     assert!(!env.evidence_root().join("host.lease.json").exists());
+    let _ = fs::remove_dir_all(&env.root);
+}
+
+#[test]
+fn stage_test_fake_backend_rejects_non_twin_mode_explicitly() {
+    let env = Env::new("fake-shadow");
+    env.write_stagefile(
+        r#"
+version: 1
+name: demo
+modes:
+  allowed: [shadow, twin]
+  default: twin
+tests:
+  - name: smoke
+    run: ./tests/smoke.sh
+    timeout: 10s
+"#,
+    );
+    env.write_script("tests/smoke.sh", "#!/bin/sh\nexit 0\n");
+    let (code, value, stdout, stderr) =
+        env.run(&["test", "--mode", "shadow", "--backend", "fake", "--json"]);
+    assert_eq!(code, 7, "stdout={stdout} stderr={stderr}");
+    assert_eq!(value["ok"], false);
+    assert_eq!(value["errors"][0]["code"], "capability.mode_unavailable");
+    assert_eq!(value["cleanup"]["status"], "not_required");
+    assert!(!env.evidence_root().join("runs").exists());
+    assert!(!env.evidence_root().join("host.lease.json").exists());
+    assert!(!env.evidence_root().join("staging").exists());
     let _ = fs::remove_dir_all(&env.root);
 }

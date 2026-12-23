@@ -551,6 +551,10 @@ pub struct Provenance {
     pub profile: Option<String>,
     #[serde(default)]
     pub test_hashes: BTreeMap<String, String>,
+    #[serde(default)]
+    pub backend: BackendIdentity,
+    #[serde(default)]
+    pub facts_observed: bool,
     pub invocation: InvocationProvenance,
 }
 
@@ -576,25 +580,52 @@ impl Provenance {
             lockfile_sha256: None,
             profile,
             test_hashes: BTreeMap::new(),
+            backend: BackendIdentity::unknown(),
+            facts_observed: false,
             invocation: InvocationProvenance::default(),
         }
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct BackendIdentity {
+    pub kind: String,
+    #[serde(default)]
+    pub version: Option<String>,
+}
+
+impl BackendIdentity {
+    pub fn unknown() -> Self {
+        Self {
+            kind: String::from("unknown"),
+            version: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct OsFingerprint {
-    pub name: String,
-    pub version: String,
-    pub build: String,
-    pub arch: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub build: Option<String>,
+    #[serde(default)]
+    pub arch: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FingerprintExtensions {
+    #[serde(default)]
+    pub backend: BackendIdentity,
     pub os: OsFingerprint,
     pub display_identity: Value,
-    pub host_key: String,
+    #[serde(default)]
+    pub host_key: Option<String>,
     pub sip_posture: SipPosture,
+    #[serde(default)]
+    pub facts_observed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -721,6 +752,25 @@ pub struct ArtifactRecord {
     pub redaction: String,
     #[serde(default)]
     pub truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ArtifactWriteOptions {
+    pub redacted: bool,
+    pub lossy: bool,
+    pub truncated: bool,
+}
+
+impl ArtifactWriteOptions {
+    fn redaction_label(&self) -> String {
+        if self.redacted && self.lossy {
+            String::from("lossy-redacted")
+        } else if self.redacted {
+            String::from("redacted")
+        } else {
+            String::from("none")
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -916,7 +966,8 @@ fn ensure_dir(path: &Path) -> Result<(), StageError> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+            .map_err(|error| write_error(format!("set directory permissions: {error}")))?;
     }
     Ok(())
 }
@@ -938,7 +989,13 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), StageError> {
             .map_err(|error| write_error(format!("sync temp file: {error}")))?;
     }
     if let Err(error) = fs::rename(&tmp, path) {
-        let _ = fs::remove_file(&tmp);
+        if let Err(cleanup_error) = fs::remove_file(&tmp) {
+            if cleanup_error.kind() != std::io::ErrorKind::NotFound {
+                return Err(write_error(format!(
+                    "replace file atomically: {error}; clean temp: {cleanup_error}"
+                )));
+            }
+        }
         return Err(write_error(format!("replace file atomically: {error}")));
     }
     Ok(())
@@ -951,17 +1008,19 @@ fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), StageEr
     write_atomic(path, text.as_bytes())
 }
 
-fn fsync_dir(path: &Path) {
+fn fsync_dir(path: &Path) -> Result<(), StageError> {
     #[cfg(unix)]
     {
-        if let Ok(file) = fs::File::open(path) {
-            let _ = file.sync_all();
-        }
+        let file = fs::File::open(path)
+            .map_err(|error| write_error(format!("open directory for sync: {error}")))?;
+        file.sync_all()
+            .map_err(|error| write_error(format!("sync directory: {error}")))?;
     }
     #[cfg(not(unix))]
     {
-        let _ = path;
+        let _path = path;
     }
+    Ok(())
 }
 
 fn sanitize_filename(name: &str) -> String {
@@ -1112,6 +1171,8 @@ impl BundleWriter {
             .map_err(|error| write_error(format!("append run event: {error}")))?;
         file.flush()
             .map_err(|error| write_error(format!("flush run event: {error}")))?;
+        file.sync_data()
+            .map_err(|error| write_error(format!("sync run event: {error}")))?;
         self.next_event_seq.set(next);
         Ok(())
     }
@@ -1126,6 +1187,7 @@ impl BundleWriter {
         media_type: &str,
         privacy_class: ArtifactPrivacy,
         bytes: &[u8],
+        options: ArtifactWriteOptions,
     ) -> Result<ArtifactRecord, StageError> {
         let seq = self.next_artifact_seq.get().saturating_add(1);
         self.next_artifact_seq.set(seq);
@@ -1143,8 +1205,8 @@ impl BundleWriter {
             bytes: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
             sha256: sha256_hex(bytes),
             privacy_class,
-            redaction: String::from("none"),
-            truncated: false,
+            redaction: options.redaction_label(),
+            truncated: options.truncated,
         };
         self.artifacts
             .try_borrow_mut()
@@ -1267,11 +1329,13 @@ impl BundleWriter {
         write_json_atomic(&self.staging_dir.join("run.json"), &final_run)?;
         let mode_marker = self.staging_dir.join(".mode");
         if mode_marker.exists() {
-            let _ = fs::remove_file(&mode_marker);
+            fs::remove_file(&mode_marker)
+                .map_err(|error| write_error(format!("remove staging mode marker: {error}")))?;
         }
         let integrity = compute_integrity(&self.staging_dir)?;
         write_json_atomic(&self.staging_dir.join("integrity.json"), &integrity)?;
-        fsync_dir(&self.staging_dir);
+        sync_bundle_files(&self.staging_dir)?;
+        fsync_dir(&self.staging_dir)?;
         let parent = self.evidence_root.join("runs").join(self.mode.as_str());
         ensure_dir(&parent)?;
         let final_path = parent.join(&self.run_id);
@@ -1286,8 +1350,8 @@ impl BundleWriter {
                 "publish sealed bundle atomically: {error}"
             )));
         }
-        let _ = mark_read_only(&final_path);
-        fsync_dir(&parent);
+        mark_read_only_tree(&final_path)?;
+        fsync_dir(&parent)?;
         Ok(SealedBundle {
             run_id: self.run_id.clone(),
             mode: self.mode,
@@ -1297,28 +1361,56 @@ impl BundleWriter {
     }
 }
 
-fn mark_read_only(dir: &Path) -> Result<(), std::io::Error> {
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
+fn sync_bundle_files(dir: &Path) -> Result<(), StageError> {
+    for entry in fs::read_dir(dir)
+        .map_err(|error| write_error(format!("read bundle directory for sync: {error}")))?
+    {
+        let entry = entry.map_err(|error| write_error(format!("read bundle entry: {error}")))?;
         let path = entry.path();
-        let metadata = fs::symlink_metadata(&path)?;
+        let metadata = fs::symlink_metadata(&path)
+            .map_err(|error| write_error(format!("stat bundle entry: {error}")))?;
         if metadata.is_dir() {
-            mark_read_only(&path)?;
+            sync_bundle_files(&path)?;
         } else if metadata.is_file() {
-            let mut permissions = metadata.permissions();
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                permissions.set_mode(0o444);
-            }
-            #[cfg(not(unix))]
-            {
-                permissions.set_readonly(true);
-            }
-            fs::set_permissions(&path, permissions)?;
+            let file = fs::File::open(&path)
+                .map_err(|error| write_error(format!("open bundle file for sync: {error}")))?;
+            file.sync_all()
+                .map_err(|error| write_error(format!("fsync bundle file: {error}")))?;
         }
     }
     Ok(())
+}
+
+fn mark_read_only_tree(root: &Path) -> Result<(), StageError> {
+    fn apply(path: &Path) -> Result<(), StageError> {
+        let metadata = fs::symlink_metadata(path)
+            .map_err(|error| write_error(format!("stat sealed path: {error}")))?;
+        if metadata.file_type().is_symlink() {
+            return Err(write_error("sealed evidence bundle contains a symlink"));
+        }
+        if metadata.is_dir() {
+            let entries = fs::read_dir(path)
+                .map_err(|error| write_error(format!("read sealed directory: {error}")))?;
+            for entry in entries {
+                let entry =
+                    entry.map_err(|error| write_error(format!("read sealed entry: {error}")))?;
+                apply(&entry.path())?;
+            }
+        }
+        let mut permissions = metadata.permissions();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            permissions.set_mode(if metadata.is_dir() { 0o500 } else { 0o400 });
+        }
+        #[cfg(not(unix))]
+        {
+            permissions.set_readonly(true);
+        }
+        fs::set_permissions(path, permissions)
+            .map_err(|error| write_error(format!("set sealed permissions: {error}")))
+    }
+    apply(root)
 }
 
 fn collect_relative_files(root: &Path) -> Result<Vec<String>, StageError> {
@@ -1645,11 +1737,7 @@ pub fn list_bundles(evidence_root: &Path) -> Result<Vec<BundleSummary>, StageErr
 
 fn recovery_metadata(run_id: &str, mode: ModeId) -> ModeMetadata {
     let contract = BuiltinModeContract::new(mode);
-    let facts = HostFacts {
-        sip_posture: SipPosture::Full,
-        availability_checked: true,
-        ..HostFacts::default()
-    };
+    let facts = HostFacts::unprobed();
     let observation = contract.probe(&facts);
     let ctx = RunContext::new(run_id, "stage.recover");
     contract
@@ -1689,11 +1777,13 @@ fn recover_one_staging(
     if now_unix < created_unix.saturating_add(stale_after_secs) {
         return Ok(None);
     }
-    let mode = existing_run
+    let Some(mode) = existing_run
         .as_ref()
         .map(|run| run.mode)
         .or_else(|| read_mode_marker(staging))
-        .unwrap_or(ModeId::Twin);
+    else {
+        return Ok(None);
+    };
     let destination_dir = evidence_root.join("runs").join(mode.as_str());
     let destination = destination_dir.join(run_id);
     if destination.exists() {
@@ -1732,15 +1822,12 @@ fn recover_one_staging(
             EvidenceFingerprint::new(
                 recovery_metadata(run_id, mode),
                 FingerprintExtensions {
-                    os: OsFingerprint {
-                        name: String::from("unknown"),
-                        version: String::from("unknown"),
-                        build: String::from("unknown"),
-                        arch: std::env::consts::ARCH.to_owned(),
-                    },
+                    backend: BackendIdentity::unknown(),
+                    os: OsFingerprint::default(),
                     display_identity: Value::String(String::from("unknown")),
-                    host_key: String::from("unknown"),
+                    host_key: None,
                     sip_posture: SipPosture::Unknown,
+                    facts_observed: false,
                 },
             )
         });
@@ -1857,11 +1944,14 @@ fn recover_one_staging(
 
     let mode_marker = staging.join(".mode");
     if mode_marker.exists() {
-        let _ = fs::remove_file(&mode_marker);
+        fs::remove_file(&mode_marker)
+            .map_err(|error| write_error(format!("remove staging mode marker: {error}")))?;
     }
     let existing_integrity = staging.join("integrity.json");
     if existing_integrity.exists() {
-        let _ = fs::remove_file(&existing_integrity);
+        fs::remove_file(&existing_integrity).map_err(|error| {
+            write_error(format!("remove previous staging integrity manifest: {error}"))
+        })?;
     }
     let integrity = compute_integrity(staging)?;
     write_json_atomic(&existing_integrity, &integrity)?;
@@ -1871,8 +1961,8 @@ fn recover_one_staging(
             "publish recovered staging bundle: {error}"
         )));
     }
-    let _ = mark_read_only(&destination);
-    fsync_dir(&destination_dir);
+    mark_read_only_tree(&destination)?;
+    fsync_dir(&destination_dir)?;
     Ok(Some(RecoveredStaging {
         run_id: run_id.to_owned(),
         mode,

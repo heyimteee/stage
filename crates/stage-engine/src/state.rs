@@ -95,7 +95,13 @@ impl RuntimeStore {
                 .map_err(|error| state_error(format!("sync runtime state: {error}")))?;
         }
         if let Err(error) = fs::rename(&tmp, &self.path) {
-            let _ = fs::remove_file(&tmp);
+            if let Err(cleanup_error) = fs::remove_file(&tmp) {
+                if cleanup_error.kind() != std::io::ErrorKind::NotFound {
+                    return Err(state_error(format!(
+                        "replace runtime state: {error}; clean temp: {cleanup_error}"
+                    )));
+                }
+            }
             return Err(state_error(format!("replace runtime state: {error}")));
         }
         Ok(())
