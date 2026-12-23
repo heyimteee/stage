@@ -162,9 +162,30 @@ fn modes_json_reports_closed_catalog_metadata_availability_and_reasons() {
     assert_eq!(shadow["isolation"]["level"], "console_session");
     assert_eq!(shadow["memory"]["class"], "incremental");
     assert_eq!(shadow["display"]["physical"], true);
-    assert_eq!(shadow["capabilities"]["physical-panel"]["observed"], false);
-    assert_eq!(shadow["capabilities"]["physical-panel"]["fidelity"], "none");
-    assert_eq!(shadow["capabilities"]["physical-panel"]["available"], false);
+    assert_eq!(
+        shadow["capabilities"]["physical-panel"]["status"],
+        "unprobed"
+    );
+    assert_eq!(
+        shadow["capabilities"]["physical-panel"]["fidelity"],
+        Value::Null
+    );
+    assert_eq!(
+        shadow["capabilities"]["physical-panel"]["expected_fidelity"],
+        "native"
+    );
+    assert_eq!(
+        shadow["capabilities"]["physical-panel"]["observation_source"],
+        Value::Null
+    );
+    assert_eq!(
+        shadow["capabilities"]["virtual-display"]["status"],
+        "unprobed"
+    );
+    assert_eq!(
+        shadow["capabilities"]["virtual-display"]["expected_fidelity"],
+        "none"
+    );
 
     let twin = modes.iter().find(|mode| mode["id"] == "twin").unwrap();
     assert_eq!(twin["available"], false);
@@ -175,34 +196,66 @@ fn modes_json_reports_closed_catalog_metadata_availability_and_reasons() {
     assert_eq!(twin["display"]["backing_scale"], 2);
     assert_eq!(twin["display"]["refresh_hz"], 120);
     assert_eq!(twin["memory"]["at_rest_mb"], 0);
-    assert_eq!(twin["capabilities"]["full-sip"]["observed"], false);
-    assert_eq!(twin["capabilities"]["full-sip"]["fidelity"], "none");
-    assert_eq!(twin["capabilities"]["physical-panel"]["available"], true);
+    assert_eq!(twin["capabilities"]["full-sip"]["status"], "unprobed");
+    assert_eq!(
+        twin["capabilities"]["full-sip"]["expected_fidelity"],
+        "native"
+    );
+    assert_eq!(twin["capabilities"]["physical-panel"]["status"], "unprobed");
     assert_eq!(
         twin["capabilities"]["physical-panel"]["fidelity"],
+        Value::Null
+    );
+    assert_eq!(
+        twin["capabilities"]["physical-panel"]["expected_fidelity"],
         "emulated"
     );
     assert_eq!(
         twin["capabilities"]["physical-panel"]["mechanism"],
         "virtual display matching built-in panel geometry, scale, 120 Hz and notch safe area"
     );
-    assert_eq!(twin["capabilities"]["external-network"]["available"], false);
-    assert_eq!(twin["capabilities"]["external-network"]["fidelity"], "none");
-    assert_eq!(twin["capabilities"]["external-network"]["observed"], true);
+    assert_eq!(
+        twin["capabilities"]["physical-panel"]["observation_source"],
+        Value::Null
+    );
+    assert!(twin["capabilities"]["physical-panel"]["reason"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("expected"));
+    assert_eq!(
+        twin["capabilities"]["virtual-display"]["status"],
+        "unprobed"
+    );
+    assert_eq!(
+        twin["capabilities"]["virtual-display"]["expected_fidelity"],
+        "native"
+    );
+    assert_eq!(
+        twin["capabilities"]["external-network"]["status"],
+        "unprobed"
+    );
+    assert_eq!(
+        twin["capabilities"]["external-network"]["expected_fidelity"],
+        "none"
+    );
     let capability_entry = &twin["capabilities"]["gui"];
     for key in [
-        "available",
+        "status",
         "fidelity",
+        "expected_fidelity",
         "mechanism",
         "observation_source",
         "reason",
-        "observed",
     ] {
         assert!(
             capability_entry.get(key).is_some(),
             "missing capability result key {key}: {capability_entry}"
         );
     }
+    assert!(capability_entry.get("available").is_none());
+    assert!(capability_entry.get("observed").is_none());
+    assert_eq!(capability_entry["status"], "unprobed");
+    assert_eq!(capability_entry["expected_fidelity"], "native");
 
     let bare = modes.iter().find(|mode| mode["id"] == "bare").unwrap();
     assert_eq!(bare["available"], false);
@@ -211,18 +264,21 @@ fn modes_json_reports_closed_catalog_metadata_availability_and_reasons() {
     assert_eq!(bare["memory"]["class"], "low");
     assert_eq!(bare["memory"]["target_active_mb"], 550);
     assert_eq!(bare["memory"]["measurement"], "not_measured");
-    assert_eq!(bare["capabilities"]["audio-output"]["available"], false);
-    assert_eq!(bare["capabilities"]["audio-output"]["fidelity"], "none");
-    assert_eq!(bare["capabilities"]["audio-output"]["observed"], true);
-    assert!(bare["capabilities"]["audio-output"]["reason"]
-        .as_str()
-        .unwrap_or_default()
-        .contains("audio"));
-    assert_eq!(bare["capabilities"]["physical-panel"]["available"], true);
+    assert_eq!(bare["capabilities"]["audio-output"]["status"], "unprobed");
     assert_eq!(
-        bare["capabilities"]["physical-panel"]["fidelity"],
+        bare["capabilities"]["audio-output"]["expected_fidelity"],
+        "none"
+    );
+    assert_eq!(bare["capabilities"]["physical-panel"]["status"], "unprobed");
+    assert_eq!(
+        bare["capabilities"]["physical-panel"]["expected_fidelity"],
         "emulated"
     );
+    for mode in modes {
+        for (_, capability) in mode["capabilities"].as_object().expect("capabilities") {
+            assert_eq!(capability["status"], "unprobed", "{capability}");
+        }
+    }
 
     let (code, value, _, _) = run(&root, &["modes", "--mode", "bare", "--json"]);
     assert_eq!(code, 7);
@@ -494,12 +550,24 @@ tests:
         .iter()
         .any(|refusal| refusal["capability"] == "external-network"));
     assert_eq!(
-        plan["capabilities"]["shadow"]["results"]["external-network"]["fidelity"],
+        plan["capabilities"]["shadow"]["results"]["external-network"]["status"],
+        "unprobed"
+    );
+    assert_eq!(
+        plan["capabilities"]["shadow"]["results"]["external-network"]["expected_fidelity"],
         "none"
     );
     assert_eq!(
-        plan["capabilities"]["shadow"]["results"]["pointer-input"]["observed"],
-        false
+        plan["capabilities"]["shadow"]["results"]["pointer-input"]["status"],
+        "unprobed"
+    );
+    assert_eq!(
+        plan["capabilities"]["shadow"]["results"]["pointer-input"]["expected_fidelity"],
+        "emulated"
+    );
+    assert_eq!(
+        plan["capabilities"]["shadow"]["results"]["pointer-input"]["fidelity"],
+        Value::Null
     );
     assert_eq!(plan["matrix"][0]["tests"][0]["status"], "not_applicable");
     assert_eq!(

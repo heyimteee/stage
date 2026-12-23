@@ -112,9 +112,10 @@ orchestration, planning, environment construction, evidence and verdict logic ar
 ### 4.2 Capability model
 
 One closed, versioned capability catalog applies to every mode; unknown IDs or fidelity values
-are validation errors, never ignored. Each capability result is
-`{available, fidelity: native|emulated|none, mechanism, observation_source, reason, observed}`
-derived from cheap live host facts and how the capability was actually delivered in that run
+are validation errors, never ignored. Each capability result is a tri-state
+`{status: available|unavailable|unprobed, fidelity, expected_fidelity, mechanism, observation_source, reason}`:
+`available`/`unavailable` require an accepted host observation, while presentation/design alone
+yields `unprobed` with `expected_fidelity`, derived from cheap live host facts and how the capability was actually delivered in that run
 (delivery mechanism + observed host facts + app cooperation). The mode contributes only its
 presentation (console panel vs virtual display); fidelity is never a property or lookup of the
 mode, and any mode can yield either label. Evidence records the per-capability result and
@@ -163,7 +164,7 @@ experimental and not in the v1 catalog (tests cannot request it), and Shadow nev
 system-wide or private per-process event injection. The in-app adapter contract is usable by a
 cooperating app in any mode; its environment variables use the `STAGE_SHADOW*` names (set only
 for the target app process; tests/scripts MUST NOT read or receive them). `stage modes --json` reports
-per-capability `{available, fidelity, mechanism, observation_source, reason, observed}` with
+per-capability `{status, fidelity, expected_fidelity, mechanism, observation_source, reason}` with
 remediation; default `requires` accept emulated delivery, while a manifest requirement for
 `fidelity: native` is opt-in and is checked against the delivered/observed result, never passing
 on emulation.

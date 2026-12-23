@@ -11,9 +11,11 @@ use super::schema::{
 use super::StagefileError;
 use crate::error::{ErrorClass, ErrorCode, Phase, Remediation, RunContext, StageError};
 use crate::mode::{
-    self, CapabilityFidelity, CapabilityId, CapabilityRequirement, CapabilityResult, HostFacts,
-    MissingCapability, ModeId, RequirementSet, CAPABILITY_CATALOG_VERSION,
+    self, CapabilityFidelity, CapabilityId, CapabilityRequirement, CapabilityResult,
+    CapabilityStatus, HostFacts, MissingCapability, ModeId, RequirementSet,
+    CAPABILITY_CATALOG_VERSION,
 };
+use crate::observe::ObservationSource;
 use crate::profile::Preset;
 
 pub const PLAN_VERSION: u32 = 1;
@@ -157,11 +159,15 @@ pub struct PlanMissingCapability {
     pub capability: CapabilityId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub required_fidelity: Option<CapabilityFidelity>,
-    pub observed_fidelity: CapabilityFidelity,
+    pub status: CapabilityStatus,
+    #[serde(default)]
+    pub observed_fidelity: Option<CapabilityFidelity>,
+    #[serde(default)]
+    pub expected_fidelity: Option<CapabilityFidelity>,
     #[serde(default)]
     pub mechanism: Option<String>,
     #[serde(default)]
-    pub observation_source: Option<String>,
+    pub observation_source: Option<ObservationSource>,
     pub reason: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
@@ -416,9 +422,11 @@ fn map_requirement_missing(
         .map(|missing| PlanMissingCapability {
             capability: missing.capability,
             required_fidelity: missing.required_fidelity,
+            status: missing.status,
             observed_fidelity: missing.observed_fidelity,
+            expected_fidelity: missing.expected_fidelity,
             mechanism: missing.mechanism.clone(),
-            observation_source: missing.observation_source.clone(),
+            observation_source: missing.observation_source,
             reason: String::from(reason_code.as_str()),
             detail: Some(missing.reason.clone()),
             remediation: missing.remediation.clone(),
@@ -1540,11 +1548,11 @@ tests:
             .iter()
             .any(|missing| missing.capability == CapabilityId::PhysicalPanel));
         assert_eq!(
-            probed.plan.capabilities["shadow"].results["physical-panel"].fidelity,
-            CapabilityFidelity::Emulated
+            probed.plan.capabilities["shadow"].results["physical-panel"].fidelity(),
+            Some(CapabilityFidelity::Emulated)
         );
         assert_eq!(
-            probed.plan.capabilities["shadow"].results["physical-panel"].mechanism.as_deref(),
+            probed.plan.capabilities["shadow"].results["physical-panel"].mechanism(),
             Some("synthesized panel geometry matching built-in size, scale, 120 Hz and notch safe area")
         );
     }
@@ -1586,7 +1594,13 @@ tests:
             missing[0].required_fidelity,
             Some(CapabilityFidelity::Native)
         );
-        assert_eq!(missing[0].observed_fidelity, CapabilityFidelity::Emulated);
+        assert_eq!(missing[0].status, CapabilityStatus::Unprobed);
+        assert_eq!(missing[0].observed_fidelity, None);
+        assert_eq!(
+            missing[0].expected_fidelity,
+            Some(CapabilityFidelity::Emulated)
+        );
+        assert_eq!(missing[0].observation_source, None);
         assert_eq!(missing[0].reason, "capability.missing");
         assert!(missing[0].remediation.contains("fidelity: native"));
         assert_eq!(
@@ -1650,10 +1664,17 @@ tests:
         )
         .unwrap();
         let base_metadata = base.plan.mode_metadata.as_ref().expect("base metadata");
-        assert!(!base_metadata.capabilities["physical-panel"].observed);
         assert_eq!(
-            base_metadata.capabilities["physical-panel"].fidelity,
-            CapabilityFidelity::None
+            base_metadata.capabilities["physical-panel"].status(),
+            CapabilityStatus::Unprobed
+        );
+        assert_eq!(
+            base_metadata.capabilities["physical-panel"].expected_fidelity(),
+            Some(CapabilityFidelity::Native)
+        );
+        assert_eq!(
+            base_metadata.capabilities["physical-panel"].fidelity(),
+            None
         );
         let probe_facts = HostFacts {
             sip_posture: observed(mode::SipPosture::Full),
@@ -1697,10 +1718,13 @@ tests:
         let metadata = probed.plan.mode_metadata.as_ref().expect("probed metadata");
         assert_eq!(metadata.sip.posture, mode::SipPosture::Full);
         assert!(metadata.sip.observed);
-        assert!(metadata.capabilities["physical-panel"].observed);
         assert_eq!(
-            metadata.capabilities["physical-panel"].fidelity,
-            CapabilityFidelity::Emulated
+            metadata.capabilities["physical-panel"].status(),
+            CapabilityStatus::Available
+        );
+        assert_eq!(
+            metadata.capabilities["physical-panel"].fidelity(),
+            Some(CapabilityFidelity::Emulated)
         );
         assert_eq!(
             metadata.capabilities["physical-panel"],

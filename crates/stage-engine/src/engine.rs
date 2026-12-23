@@ -626,7 +626,10 @@ fn skipped_test_result(
                 .capability(capability)
                 .cloned()
                 .unwrap_or_else(|| {
-                    stage_core::mode::CapabilityResult::unprobed("capability not resolved")
+                    stage_core::mode::CapabilityResult::unprobed_expected(
+                        stage_core::mode::CapabilityFidelity::None,
+                        None,
+                    )
                 });
             stage_core::evidence_v2::CapabilityResult::from_mode_result(capability, &result)
         })
@@ -2462,8 +2465,9 @@ impl Engine {
                                 .capability(capability)
                                 .cloned()
                                 .unwrap_or_else(|| {
-                                    stage_core::mode::CapabilityResult::unprobed(
-                                        "capability not resolved",
+                                    stage_core::mode::CapabilityResult::unprobed_expected(
+                                        stage_core::mode::CapabilityFidelity::None,
+                                        None,
                                     )
                                 });
                             stage_core::evidence_v2::CapabilityResult::from_mode_result(
