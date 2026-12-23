@@ -1022,9 +1022,9 @@ fn record_event(
     actor: Option<&str>,
     ok: bool,
     detail: Value,
-) {
+) -> Result<()> {
     let now_unix = now().max(0) as u64;
-    let _ = append_event(
+    append_event(
         &events_path(cfg),
         category,
         stage,
@@ -1033,7 +1033,8 @@ fn record_event(
         ok,
         detail,
         now_unix,
-    );
+    )?;
+    Ok(())
 }
 
 fn required_helper_arg(value: &Option<String>, flag: &str) -> Result<String> {
@@ -1479,6 +1480,10 @@ fn clear_notifications(cfg: &Config) -> Result<u32> {
         dismissed += 1;
     }
     // Park the pointer away from the notch and the alerts.
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "parking the pointer after the alerts were dismissed is best-effort cleanup; failing it would hide the dismissal count"
+    )]
     let _ = request(
         cfg,
         &json!({"op":"move","x":1800,"y":1500}),
@@ -1743,6 +1748,10 @@ fn cmd_down(cfg: &Config, force: bool) -> Result<Value> {
     let tag = stage_core::stamp();
     let state_before = machine_state(cfg)?;
     let before = mac::snap(cfg, &format!("down-{tag}-a"))?;
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "best-effort viewer disconnect before logout; logout must proceed even if the daemon is not running"
+    )]
     let _ = request(cfg, &json!({"op":"disconnect"}), Duration::from_secs(20));
     if mac::stage_session(cfg)? {
         mac::event(cfg, "stage-logout")?;
@@ -1928,7 +1937,7 @@ fn real_main(cli: &Cli) -> Result<i32> {
                         Some(request.requested_by.as_str()),
                         true,
                         json!({"request": &request}),
-                    );
+                    )?;
                     let v = serde_json::to_value(&request)?;
                     out(cli, &v, || {
                         serde_json::to_string_pretty(&v).unwrap_or_default()
@@ -1945,7 +1954,7 @@ fn real_main(cli: &Cli) -> Result<i32> {
                         request.decided_by.as_deref().or(Some(by.as_str())),
                         true,
                         json!({"request": &request}),
-                    );
+                    )?;
                     let v = serde_json::to_value(&request)?;
                     out(cli, &v, || {
                         serde_json::to_string_pretty(&v).unwrap_or_default()
@@ -1962,7 +1971,7 @@ fn real_main(cli: &Cli) -> Result<i32> {
                         request.decided_by.as_deref().or(Some(by.as_str())),
                         true,
                         json!({"request": &request}),
-                    );
+                    )?;
                     let v = serde_json::to_value(&request)?;
                     out(cli, &v, || {
                         serde_json::to_string_pretty(&v).unwrap_or_default()
@@ -1979,7 +1988,7 @@ fn real_main(cli: &Cli) -> Result<i32> {
                         None,
                         true,
                         json!({"expired": expired}),
-                    );
+                    )?;
                     let v = json!({"expired": expired, "path": path});
                     out(cli, &v, || {
                         serde_json::to_string_pretty(&v).unwrap_or_default()
@@ -2023,7 +2032,7 @@ fn real_main(cli: &Cli) -> Result<i32> {
                         None,
                         true,
                         json!({"stage": &stage}),
-                    );
+                    )?;
                     let v = serde_json::to_value(&stage)?;
                     out(cli, &v, || {
                         serde_json::to_string_pretty(&v).unwrap_or_default()
@@ -2045,7 +2054,7 @@ fn real_main(cli: &Cli) -> Result<i32> {
                         None,
                         true,
                         json!({"stage": &stage, "source": src}),
-                    );
+                    )?;
                     let v = serde_json::to_value(&stage)?;
                     out(cli, &v, || {
                         serde_json::to_string_pretty(&v).unwrap_or_default()
@@ -2065,7 +2074,7 @@ fn real_main(cli: &Cli) -> Result<i32> {
                         None,
                         true,
                         json!({"stage": &stage, "to": target.as_str(), "reason": reason}),
-                    );
+                    )?;
                     let v = serde_json::to_value(&stage)?;
                     out(cli, &v, || {
                         serde_json::to_string_pretty(&v).unwrap_or_default()
@@ -2138,7 +2147,7 @@ fn real_main(cli: &Cli) -> Result<i32> {
                         Some(owner.as_str()),
                         true,
                         json!({"lease": &lease, "ttl_mins": ttl_mins}),
-                    );
+                    )?;
                     let v = json!({"ok": true, "path": path, "lease": lease});
                     out(cli, &v, || {
                         format!(
@@ -2161,7 +2170,7 @@ fn real_main(cli: &Cli) -> Result<i32> {
                         Some(owner.as_str()),
                         true,
                         json!({"owner": owner}),
-                    );
+                    )?;
                     let v = json!({"ok": true, "path": path, "released": true});
                     out(cli, &v, || {
                         format!("Mac lease released ({})", path.display())
@@ -2665,6 +2674,10 @@ fn real_main(cli: &Cli) -> Result<i32> {
                            "machine_state_changes": state_changes,
                            "bundle": b.dir});
             b.write_json("verdict.json", &v)?;
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "best-effort retention cleanup after the verdict was written; failing the run now would hide its result"
+            )]
             let _ = Bundle::prune(&cfg, 30);
             out(cli, &v, || {
                 format!(
@@ -2717,6 +2730,10 @@ fn real_main(cli: &Cli) -> Result<i32> {
                 // .git (HEAD at the worktree's commit) so git works inside the stage.
                 let tmp =
                     std::env::temp_dir().join(format!("stage-gitclone-{}", std::process::id()));
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "best-effort removal of a stale temp clone; a leftover directory makes the following git clone fail with its own error"
+                )]
                 let _ = std::fs::remove_dir_all(&tmp);
                 let st = std::process::Command::new("git")
                     .args(["clone", "-q", "--no-checkout", "--no-hardlinks"])
@@ -2732,19 +2749,15 @@ fn real_main(cli: &Cli) -> Result<i32> {
                     .args(["rev-parse", "HEAD"])
                     .output()?;
                 let head = String::from_utf8_lossy(&head.stdout).trim().to_string();
-                let _ = std::process::Command::new("git")
-                    .arg("-C")
-                    .arg(&tmp)
-                    .args(["update-ref", "HEAD", &head])
-                    .status();
-                let _ = std::process::Command::new("git")
-                    .arg("-C")
-                    .arg(&tmp)
-                    .args(["read-tree", "HEAD"])
-                    .status();
+                run_git_in(&tmp, &["update-ref", "HEAD", &head])?;
+                run_git_in(&tmp, &["read-tree", "HEAD"])?;
                 mac::ssh(&cfg, &format!("g=\"$HOME/{mac_dest}/.git\"; [ -f \"$g\" ] && rm -f \"$g\"; mkdir -p \"$g\"\n"))?;
                 let r =
                     mac::rsync_to_mac(&cfg, &tmp.join(".git"), &format!("{mac_dest}/.git"), &[]);
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "best-effort cleanup of the temporary clone; the rsync result is returned separately"
+                )]
                 let _ = std::fs::remove_dir_all(&tmp);
                 r?;
             }
@@ -2799,6 +2812,23 @@ fn safe_name(dest: &str) -> String {
         .collect()
 }
 
+fn run_git_in(repo: &Path, args: &[&str]) -> Result<()> {
+    let status = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .status()
+        .with_context(|| format!("run git {} in {}", args.join(" "), repo.display()))?;
+    if !status.success() {
+        bail!(
+            "git {} in {} failed ({status})",
+            args.join(" "),
+            repo.display()
+        );
+    }
+    Ok(())
+}
+
 /// xfer + stage-side atomic replace of $HOME/<dest>.
 fn push(cfg: &Config, mac_src: &str, dest: &str, timeout: u64) -> Result<Value> {
     if dest.is_empty()
@@ -2817,6 +2847,10 @@ fn push(cfg: &Config, mac_src: &str, dest: &str, timeout: u64) -> Result<Value> 
          mkdir -p \"$(dirname \"$d\")\"\nrm -rf \"$d.tmp\"\nditto '{x}' \"$d.tmp\"\nfor k in dist dist-quick target tools/vsession/build tools/vsession/peer/dist tools/vsession/dylib/build tools/vsession/user-input/build; do if [ -d \"$d/$k\" ] && [ ! -e \"$d.tmp/$k\" ]; then mkdir -p \"$(dirname \"$d.tmp/$k\")\"; mv \"$d/$k\" \"$d.tmp/$k\"; fi; done\nrm -rf \"$d\"\nmv \"$d.tmp\" \"$d\"\necho \"pushed $d ($(du -sh \"$d\" | cut -f1))\"\n"
     );
     let r = job::run(cfg, Mode::Apply, "push", &script, timeout);
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "best-effort transfer cleanup; the push job result (including failure) is returned separately"
+    )]
     let _ = mac::clear_xfer(cfg, &name);
     let r = r?;
     if r.rc != 0 {
@@ -2893,6 +2927,77 @@ mod include_tests {
         assert!(s.contains("export A=1") && s.contains("echo $A"));
         std::fs::write(d.join("bad.sh"), "# stage-include: ../x\n").unwrap();
         assert!(super::expand_includes(&d.join("bad.sh"), 0).is_err());
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "test cleanup of the temporary directory is best-effort and has no error channel"
+        )]
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn git_in_reports_nonzero_exit() {
+        let d = std::env::temp_dir().join(format!(
+            "stage-git-in-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&d).unwrap();
+        let error = super::run_git_in(
+            &d,
+            &[
+                "update-ref",
+                "HEAD",
+                "0000000000000000000000000000000000000000",
+            ],
+        )
+        .expect_err("not a git repository");
+        assert!(error.to_string().contains("update-ref"), "{error}");
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "test cleanup of the temporary directory is best-effort and has no error channel"
+        )]
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn record_event_reports_append_failure() {
+        let root = std::env::temp_dir().join(format!(
+            "stage-record-event-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let blocker = root.join("not-a-directory");
+        std::fs::write(&blocker, "x").unwrap();
+        let mut cfg = stage_core::Config::load(Some(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../stage.example.toml"),
+        ))
+        .expect("load example config");
+        cfg.stage.evidence = blocker.to_string_lossy().into_owned();
+        let error = super::record_event(
+            &cfg,
+            stage_core::events::EventCategory::Stage,
+            None,
+            "create",
+            None,
+            true,
+            serde_json::json!({}),
+        )
+        .expect_err("unwritable events path");
+        assert!(
+            error.downcast_ref::<stage_core::Error>().is_some(),
+            "{error}"
+        );
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "test cleanup of the temporary directory is best-effort and has no error channel"
+        )]
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

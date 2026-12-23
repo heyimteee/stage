@@ -743,6 +743,10 @@ mod tests {
             assert_eq!(ev.machine_state_changes[0].key, "volume");
             assert!(!ev.machine_state_changes[0].explained);
         }
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "test cleanup of the temporary directory is best-effort and has no error channel"
+        )]
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -760,6 +764,10 @@ mod tests {
         assert_eq!(ev.finished_at_unix_ms, 100_000);
         assert_eq!(ev.app_commit, "");
         assert_eq!(ev.app_binary_sha256, "");
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "test cleanup of the temporary directory is best-effort and has no error channel"
+        )]
         let _ = std::fs::remove_dir_all(path.parent().expect("parent"));
     }
 
@@ -786,6 +794,10 @@ mod tests {
         let loaded =
             load_twin_evidence(&path, Some("override"), Some("override-sha")).expect("load direct");
         assert_eq!(loaded, direct);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "test cleanup of the temporary directory is best-effort and has no error channel"
+        )]
         let _ = std::fs::remove_dir_all(path.parent().expect("parent"));
     }
 
@@ -797,6 +809,10 @@ mod tests {
         let path = temp_json("bad", "{not json");
         let error = load_twin_evidence(&path, None, None).expect_err("malformed");
         assert!(error.contains("parse twin evidence"), "{error}");
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "test cleanup of the temporary directory is best-effort and has no error channel"
+        )]
         let _ = std::fs::remove_dir_all(path.parent().expect("parent"));
     }
 }

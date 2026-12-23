@@ -420,6 +420,10 @@ mod tests {
         assert!(shadow.dir.is_dir());
         assert!(!root.join("runs").exists());
         Bundle::create_shadow(&cfg, "shadow-2").expect("shadow bundle 2");
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "test cleanup of the temporary directory is best-effort and has no error channel"
+        )]
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -503,6 +507,10 @@ mod tests {
         assert_eq!(limited.len(), 2);
         assert_eq!(limited[0].id, "composite-20261219-120000-abc");
         assert_eq!(limited[1].id, "20261219-110000-b");
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "test cleanup of the temporary directory is best-effort and has no error channel"
+        )]
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -545,6 +553,10 @@ mod tests {
         let no_verdict = root.join("runs/20261219-140000-empty");
         std::fs::create_dir_all(&no_verdict).expect("dir");
         assert!(read_evidence_verdict(&cfg, &no_verdict.to_string_lossy()).is_err());
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "test cleanup of the temporary directory is best-effort and has no error channel"
+        )]
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -623,6 +635,10 @@ mod tests {
         // Existing Bundle::prune still prunes the newest-aware runs directory.
         assert_eq!(Bundle::prune(&cfg, 1).expect("legacy prune"), 1);
         assert!(root.join("runs/20261219-120000-c").exists());
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "test cleanup of the temporary directory is best-effort and has no error channel"
+        )]
         let _ = std::fs::remove_dir_all(&root);
     }
 }
