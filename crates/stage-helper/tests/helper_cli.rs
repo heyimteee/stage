@@ -33,6 +33,10 @@ fn temp_root(name: &str) -> PathBuf {
 }
 
 fn cleanup(root: &Path) {
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "test cleanup of the temporary directory is best-effort and has no error channel"
+    )]
     let _ = std::fs::remove_dir_all(root);
 }
 

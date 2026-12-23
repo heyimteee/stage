@@ -143,7 +143,12 @@ fn send_update(stream: &mut TcpStream, rects: &[(u16, u16, u16, u16)]) -> bool {
 }
 
 fn server_thread(stream: TcpStream, state: Arc<ServerState>, opts: ServerOptions) {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
+    if stream
+        .set_read_timeout(Some(Duration::from_secs(15)))
+        .is_err()
+    {
+        return;
+    }
     let mut stream = stream;
 
     // ProtocolVersion.
@@ -203,9 +208,14 @@ fn server_thread(stream: TcpStream, state: Arc<ServerState>, opts: ServerOptions
 
     if user != opts.user || password != opts.password {
         let reason = b"invalid credentials";
-        let _ = stream.write_all(&1u32.to_be_bytes());
-        let _ = stream.write_all(&(reason.len() as u32).to_be_bytes());
-        let _ = stream.write_all(reason);
+        if stream.write_all(&1u32.to_be_bytes()).is_err()
+            || stream
+                .write_all(&(reason.len() as u32).to_be_bytes())
+                .is_err()
+            || stream.write_all(reason).is_err()
+        {
+            return;
+        }
         return;
     }
     if stream.write_all(&0u32.to_be_bytes()).is_err() {

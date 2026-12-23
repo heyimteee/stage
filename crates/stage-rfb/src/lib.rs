@@ -38,6 +38,12 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+fn set_stream_timeouts(stream: &TcpStream, timeout: Option<Duration>) -> Result<(), Error> {
+    stream.set_read_timeout(timeout).map_err(Error::Io)?;
+    stream.set_write_timeout(timeout).map_err(Error::Io)?;
+    Ok(())
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("io: {0}")]
@@ -695,8 +701,7 @@ impl Viewer {
                 })
             }
         };
-        let _ = stream.set_read_timeout(Some(effective));
-        let _ = stream.set_write_timeout(Some(effective));
+        set_stream_timeouts(&stream, Some(effective))?;
 
         // ProtocolVersion: read the server's, announce ours (003.889).
         let mut version = [0u8; 12];
@@ -777,8 +782,7 @@ impl Viewer {
         write_all(&mut stream, &encode_set_pixel_format(), "set-pixel-format")?;
         write_all(&mut stream, &encode_set_encodings(), "set-encodings")?;
 
-        let _ = stream.set_read_timeout(None);
-        let _ = stream.set_write_timeout(None);
+        set_stream_timeouts(&stream, None)?;
 
         let shared = Arc::new(Shared {
             width,
@@ -995,9 +999,17 @@ impl Viewer {
         }
         self.shared.cond.notify_all();
         if let Ok(stream) = self.writer.lock() {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "close is infallible and the socket is being torn down; a shutdown error cannot change the outcome"
+            )]
             let _ = stream.shutdown(Shutdown::Both);
         }
         if let Some(handle) = self.reader.take() {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "close is infallible; a panicked reader thread is already recorded as a failure on the shared state"
+            )]
             let _ = handle.join();
         }
     }
@@ -1253,5 +1265,16 @@ mod tests {
         assert_eq!(interpolate(10, 20, 2, 4), 15);
         assert_eq!(interpolate(10, 20, 4, 4), 20);
         assert_eq!(interpolate(20, 10, 4, 4), 10);
+    }
+
+    #[test]
+    fn stream_timeout_errors_are_propagated() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let client = TcpStream::connect(addr).expect("connect");
+        let (_server, _) = listener.accept().expect("accept");
+        let error = set_stream_timeouts(&client, Some(Duration::ZERO))
+            .expect_err("zero timeout is rejected by the OS");
+        assert!(matches!(error, Error::Io(_)), "{error:?}");
     }
 }

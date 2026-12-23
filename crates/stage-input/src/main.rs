@@ -265,9 +265,17 @@ fn serve(v: &Viewer, scale: f64) {
     }
     // Never leave a button or key held in the session.
     for k in held_keys {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "final key release during input-loop shutdown has no error channel; the session is ending"
+        )]
         let _ = v.key_event(false, k);
     }
     if buttons != 0 {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "final button release during input-loop shutdown has no error channel; the session is ending"
+        )]
         let _ = v.pointer(last.0, last.1, 0);
     }
 }

@@ -116,6 +116,10 @@ pub fn write_export_bundle(path: &Path, bundle: &Value) -> Result<()> {
         .map_err(|error| Error::Config(format!("export json: {error}")))?;
     std::fs::write(&tmp, text)?;
     if let Err(error) = std::fs::rename(&tmp, path) {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "returns the rename error; failing to clean up the temp file is secondary and cannot displace it"
+        )]
         let _ = std::fs::remove_file(&tmp);
         return Err(Error::Io(error));
     }
@@ -321,6 +325,10 @@ mod tests {
         assert!(text.contains("<HOME>"));
         assert!(text.contains("<REDACTED>"));
         assert!(text.contains("<USER>"));
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "test cleanup of the temporary directory is best-effort and has no error channel"
+        )]
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -349,6 +357,10 @@ mod tests {
             .collect();
         assert_eq!(entries, vec!["out.json"], "no temp file remains");
         assert!(build_export_bundle(&cfg, "missing-artifact", 1, 42).is_err());
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "test cleanup of the temporary directory is best-effort and has no error channel"
+        )]
         let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -122,6 +122,10 @@ fn write_stages(path: &Path, stages: &[StageRecord]) -> Result<()> {
         .map_err(|error| Error::Config(format!("registry json: {error}")))?;
     std::fs::write(&tmp, json)?;
     if let Err(error) = std::fs::rename(&tmp, path) {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "returns the rename error; failing to clean up the temp file is secondary and cannot displace it"
+        )]
         let _ = std::fs::remove_file(&tmp);
         return Err(Error::Io(error));
     }
@@ -422,6 +426,10 @@ mod tests {
 
     fn cleanup(path: &Path) {
         if let Some(parent) = path.parent() {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "test cleanup of the temporary directory is best-effort and has no error channel"
+            )]
             let _ = std::fs::remove_dir_all(parent);
         }
     }

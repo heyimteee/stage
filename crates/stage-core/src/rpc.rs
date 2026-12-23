@@ -689,6 +689,10 @@ mod tests {
             DaemonClient::call_raw(&missing, &json!({"op": "hello"}), Duration::from_secs(1))
                 .is_err()
         );
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "test cleanup of the temporary directory is best-effort and has no error channel"
+        )]
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -727,6 +731,10 @@ mod tests {
         assert!(matches!(error, Error::Refused(_)), "{error:?}");
         assert!(error.to_string().contains("uid 501"));
         server.join().expect("server");
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "test cleanup of the temporary directory is best-effort and has no error channel"
+        )]
         let _ = std::fs::remove_dir_all(&root);
     }
 }
