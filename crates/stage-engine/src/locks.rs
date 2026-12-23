@@ -508,31 +508,19 @@ impl HostLease {
         probe_claim_lock(&self.claim_path())
     }
 
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "bounded lock-contention retry backoff"
-    )]
     pub fn try_claim(&self) -> Result<Option<HostClaimGuard>, StageError> {
         let claim_path = self.claim_path();
         let file = open_private_file(&claim_path, true)?;
-        for attempt in 0..10 {
-            match file.try_lock() {
-                Ok(()) => {
-                    return Ok(Some(HostClaimGuard {
-                        file,
-                        path: self.path.clone(),
-                    }))
-                }
-                Err(TryLockError::WouldBlock) if attempt < 9 => {
-                    std::thread::sleep(std::time::Duration::from_millis(5));
-                }
-                Err(TryLockError::WouldBlock) => return Ok(None),
-                Err(TryLockError::Error(error)) => {
-                    return Err(io_error(format!("lock host lease claim: {error}")))
-                }
+        match file.try_lock() {
+            Ok(()) => Ok(Some(HostClaimGuard {
+                file,
+                path: self.path.clone(),
+            })),
+            Err(TryLockError::WouldBlock) => Ok(None),
+            Err(TryLockError::Error(error)) => {
+                Err(io_error(format!("lock host lease claim: {error}")))
             }
         }
-        Ok(None)
     }
 
     pub fn exists(&self) -> bool {
@@ -540,10 +528,6 @@ impl HostLease {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "bounded lock-contention retry backoff"
-    )]
     pub fn acquire(
         &self,
         owner: &str,
@@ -576,44 +560,25 @@ impl HostLease {
             .map_err(|_| io_error("host lease mutex poisoned"))?;
         let new_claim = if guard.is_none() {
             let claim_file = open_private_file(&self.claim_path(), true)?;
-            let mut locked = false;
-            for attempt in 0..10 {
-                match claim_file.try_lock() {
-                    Ok(()) => {
-                        locked = true;
-                        break;
-                    }
-                    Err(TryLockError::WouldBlock) if attempt < 9 => {
-                        let holder = read_holder_lenient(&self.path);
-                        let retry = match &holder {
-                            None => true,
-                            Some(holder) => holder.owner == owner,
-                        };
-                        if !retry {
-                            break;
-                        }
-                        std::thread::sleep(std::time::Duration::from_millis(5));
-                    }
-                    Err(TryLockError::WouldBlock) => break,
-                    Err(TryLockError::Error(error)) => {
-                        return Err(io_error(format!("lock host lease claim: {error}")));
-                    }
+            match claim_file.try_lock() {
+                Ok(()) => Some(claim_file),
+                Err(TryLockError::WouldBlock) => {
+                    return Err(match read_holder_lenient(&self.path) {
+                        Some(holder) => conflict_error(
+                            &holder,
+                            if now_unix < holder.expires_at_unix {
+                                "lease_active"
+                            } else {
+                                "lease_expired_holder_alive"
+                            },
+                        ),
+                        None => conflict_unreadable(),
+                    });
+                }
+                Err(TryLockError::Error(error)) => {
+                    return Err(io_error(format!("lock host lease claim: {error}")));
                 }
             }
-            if !locked {
-                return Err(match read_holder_lenient(&self.path) {
-                    Some(holder) => conflict_error(
-                        &holder,
-                        if now_unix < holder.expires_at_unix {
-                            "lease_active"
-                        } else {
-                            "lease_expired_holder_alive"
-                        },
-                    ),
-                    None => conflict_unreadable(),
-                });
-            }
-            Some(claim_file)
         } else {
             None
         };
@@ -671,7 +636,9 @@ impl HostLease {
                 }
             }
             remove_file_if_present(&self.path)?;
-            *guard = None;
+            if let Some(file) = guard.take() {
+                let _ignored = file.unlock();
+            }
             return Ok(());
         }
         if let Some(holder) = read_holder_lenient(&self.path) {
@@ -700,6 +667,7 @@ impl HostLease {
                     }
                 }
                 remove_file_if_present(&self.path)?;
+                let _ignored = claim_file.unlock();
                 drop(claim_file);
                 Ok(())
             }
@@ -709,6 +677,16 @@ impl HostLease {
             )),
             Err(TryLockError::Error(error)) => {
                 Err(io_error(format!("lock host lease claim: {error}")))
+            }
+        }
+    }
+}
+
+impl Drop for HostLease {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.claim.lock() {
+            if let Some(file) = guard.take() {
+                let _ignored = file.unlock();
             }
         }
     }
@@ -823,10 +801,6 @@ impl StageLock {
         }
     }
 
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "bounded lock-contention retry backoff"
-    )]
     pub fn acquire(
         &self,
         owner: &str,
@@ -858,39 +832,26 @@ impl StageLock {
             return Err(error);
         }
         let mut file = open_private_file(&self.path, true)?;
-        let mut locked = false;
-        for attempt in 0..10 {
-            match file.try_lock() {
-                Ok(()) => {
-                    locked = true;
-                    break;
-                }
-                Err(TryLockError::WouldBlock) if attempt < 9 => {
-                    if read_lock_holder_lenient(&self.path).is_some() {
-                        break;
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(5));
-                }
-                Err(TryLockError::WouldBlock) => break,
-                Err(TryLockError::Error(error)) => {
-                    return Err(io_error(format!("lock stage lock file: {error}")));
-                }
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => {
+                let holder = read_lock_holder_lenient(&self.path);
+                let mut error = lease_error(
+                    ErrorCode::DaemonBusy,
+                    format!("lock '{}' is held by another operation", self.name),
+                );
+                error.details = match holder {
+                    Some(holder) => serde_json::json!({
+                        "reason": "lock_held",
+                        "holder": holder,
+                    }),
+                    None => serde_json::json!({"reason": "lock_held_unreadable"}),
+                };
+                return Err(error);
             }
-        }
-        if !locked {
-            let holder = read_lock_holder_lenient(&self.path);
-            let mut error = lease_error(
-                ErrorCode::DaemonBusy,
-                format!("lock '{}' is held by another operation", self.name),
-            );
-            error.details = match holder {
-                Some(holder) => serde_json::json!({
-                    "reason": "lock_held",
-                    "holder": holder,
-                }),
-                None => serde_json::json!({"reason": "lock_held_unreadable"}),
-            };
-            return Err(error);
+            Err(TryLockError::Error(error)) => {
+                return Err(io_error(format!("lock stage lock file: {error}")));
+            }
         }
         let holder = LockHolder {
             schema_version: LOCK_SCHEMA_VERSION,
@@ -921,7 +882,9 @@ impl StageLock {
                 ));
             }
             clear_lock_file(file)?;
-            *guard = None;
+            if let Some((file, _)) = guard.take() {
+                let _ignored = file.unlock();
+            }
             return Ok(());
         }
         if let Some(holder) = read_lock_holder_lenient(&self.path) {
@@ -950,6 +913,7 @@ impl StageLock {
                     }
                 }
                 clear_lock_file(&mut file)?;
+                let _ignored = file.unlock();
                 drop(file);
                 Ok(())
             }
@@ -969,6 +933,7 @@ impl Drop for StageLock {
         if let Ok(mut guard) = self.held.lock() {
             if let Some((mut file, _)) = guard.take() {
                 drop(clear_lock_file(&mut file));
+                let _ignored = file.unlock();
             }
         }
     }

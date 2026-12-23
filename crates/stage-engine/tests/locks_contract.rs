@@ -425,3 +425,75 @@ fn filesystem_locality_uses_mountinfo_and_mount_flag_fixtures() {
     }
     cleanup(&root);
 }
+
+#[test]
+fn child_spawned_while_holding_locks_does_not_keep_lock_after_release() {
+    let root = temp_root("child-dup");
+    let probe = Probe::default();
+    let host_path = root.join("host.lease.json");
+    let lease = HostLease::new(&host_path);
+    lease
+        .acquire("alpha:op-1", "op-1", "alpha", "stage.test", 60, 100, &probe)
+        .unwrap();
+    let lock = StageLock::new(&root, "demo").unwrap();
+    lock.acquire("op-1", "op-1", 1000, 100, &probe).unwrap();
+    let mut child = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    lease.release("alpha:op-1", "op-1").unwrap();
+    lock.release("op-1", "op-1").unwrap();
+    let renewed = HostLease::new(&host_path);
+    renewed
+        .acquire("alpha:op-2", "op-2", "alpha", "stage.test", 60, 101, &probe)
+        .expect("released host lease must be immediately reacquirable while child runs");
+    let relocked = StageLock::new(&root, "demo").unwrap();
+    relocked
+        .acquire("op-2", "op-2", 1001, 101, &probe)
+        .expect("released stage lock must be immediately reacquirable while child runs");
+    relocked.release("op-2", "op-2").unwrap();
+    renewed.release("alpha:op-2", "op-2").unwrap();
+    let _ignored = child.kill();
+    let _ignored = child.wait();
+    cleanup(&root);
+}
+
+#[test]
+fn live_flock_without_metadata_is_reported_as_conflict_not_transient() {
+    use std::fs::OpenOptions;
+    let root = temp_root("unwritten-holder");
+    let probe = Probe::default();
+    let host_path = root.join("host.lease.json");
+    let claim_path = root.join(".host.lease.json.lock");
+    let claim_file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&claim_path)
+        .unwrap();
+    claim_file.try_lock().unwrap();
+    let started = std::time::Instant::now();
+    let error = HostLease::new(&host_path)
+        .acquire("alpha:op-1", "op-1", "alpha", "stage.test", 60, 100, &probe)
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::PolicyLeaseConflict);
+    assert!(started.elapsed() < std::time::Duration::from_millis(200));
+    let _ignored = claim_file.unlock();
+
+    let lock = StageLock::new(&root, "demo").unwrap();
+    fs::create_dir_all(lock.path().parent().unwrap()).unwrap();
+    let held = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(lock.path())
+        .unwrap();
+    held.try_lock().unwrap();
+    let error = lock.acquire("op-1", "op-1", 4242, 100, &probe).unwrap_err();
+    assert_eq!(error.code, ErrorCode::DaemonBusy);
+    assert_eq!(error.details["reason"], "lock_held_unreadable");
+    let _ignored = held.unlock();
+    cleanup(&root);
+}
