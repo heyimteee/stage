@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use stage_core::error::{ErrorCode, Phase, StageError};
@@ -78,6 +78,36 @@ fn journal_error(message: impl Into<String>) -> StageError {
     StageError::new(ErrorCode::HostIoError, Phase::Report, message)
 }
 
+fn repair_journal_tail(path: &Path) -> Result<(), StageError> {
+    let mut file = match OpenOptions::new().read(true).write(true).open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(journal_error(format!("open journal for repair: {error}"))),
+    };
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
+        .map_err(|error| journal_error(format!("read journal for repair: {error}")))?;
+    if bytes.is_empty() || bytes.last() == Some(&b'\n') {
+        return Ok(());
+    }
+    let boundary = bytes
+        .iter()
+        .rposition(|byte| *byte == b'\n')
+        .map_or(0, |index| index + 1);
+    let tail = &bytes[boundary..];
+    if serde_json::from_slice::<JournalEntry>(tail).is_ok() {
+        file.seek(SeekFrom::End(0))
+            .map_err(|error| journal_error(format!("seek journal for repair: {error}")))?;
+        file.write_all(b"\n")
+            .map_err(|error| journal_error(format!("terminate journal line: {error}")))?;
+    } else {
+        file.set_len(boundary as u64)
+            .map_err(|error| journal_error(format!("truncate torn journal tail: {error}")))?;
+    }
+    file.sync_all()
+        .map_err(|error| journal_error(format!("sync repaired journal: {error}")))
+}
+
 #[derive(Debug, Clone)]
 pub struct Journal {
     path: PathBuf,
@@ -99,6 +129,7 @@ impl Journal {
                     .map_err(|error| journal_error(format!("create journal directory: {error}")))?;
             }
         }
+        repair_journal_tail(&self.path)?;
         let mut line = serde_json::to_string(entry)
             .map_err(|error| journal_error(format!("serialize journal entry: {error}")))?;
         line.push('\n');
@@ -125,13 +156,22 @@ impl Journal {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(error) => return Err(journal_error(format!("read journal: {error}"))),
         };
+        let lines: Vec<&str> = text
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .collect();
         let mut entries = Vec::new();
-        for (index, line) in text.lines().enumerate() {
-            if line.trim().is_empty() {
-                continue;
-            }
-            let entry: JournalEntry = serde_json::from_str(line)
-                .map_err(|error| journal_error(format!("journal line {}: {error}", index + 1)))?;
+        for (index, line) in lines.iter().enumerate() {
+            let entry: JournalEntry = match serde_json::from_str(line) {
+                Ok(entry) => entry,
+                Err(_) if index + 1 == lines.len() => break,
+                Err(error) => {
+                    return Err(journal_error(format!(
+                        "journal line {}: {error}",
+                        index + 1
+                    )))
+                }
+            };
             if entry.schema_version != JOURNAL_SCHEMA_VERSION {
                 return Err(journal_error(format!(
                     "journal line {} has unsupported schema version {}",

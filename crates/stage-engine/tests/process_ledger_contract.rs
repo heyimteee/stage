@@ -144,5 +144,19 @@ fn ledger_records_are_durable_jsonl_and_tolerate_torn_trailing_line() {
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].pid, 1234);
     assert!(Path::new(&path).is_file());
+    ledger
+        .append(&record(
+            5678,
+            5678,
+            Some(String::from("t1")),
+            ProcessKind::Job,
+        ))
+        .unwrap();
+    let entries = ledger.read_all().unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[1].pid, 5678);
+    assert!(!fs::read_to_string(&path)
+        .unwrap()
+        .contains("\"event\":\"started\"}"));
     let _ignored = fs::remove_dir_all(&root);
 }

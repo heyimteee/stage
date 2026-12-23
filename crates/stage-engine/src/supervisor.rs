@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::Arc;
@@ -76,6 +76,40 @@ fn ledger_error(message: impl Into<String>) -> StageError {
     StageError::new(ErrorCode::HostIoError, Phase::Execute, message)
 }
 
+fn repair_ledger_tail(path: &Path) -> Result<(), StageError> {
+    let mut file = match OpenOptions::new().read(true).write(true).open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(ledger_error(format!(
+                "open process ledger for repair: {error}"
+            )))
+        }
+    };
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
+        .map_err(|error| ledger_error(format!("read process ledger for repair: {error}")))?;
+    if bytes.is_empty() || bytes.last() == Some(&b'\n') {
+        return Ok(());
+    }
+    let boundary = bytes
+        .iter()
+        .rposition(|byte| *byte == b'\n')
+        .map_or(0, |index| index + 1);
+    let tail = &bytes[boundary..];
+    if serde_json::from_slice::<ProcessLedgerRecord>(tail).is_ok() {
+        file.seek(SeekFrom::End(0))
+            .map_err(|error| ledger_error(format!("seek process ledger for repair: {error}")))?;
+        file.write_all(b"\n")
+            .map_err(|error| ledger_error(format!("terminate process ledger line: {error}")))?;
+    } else {
+        file.set_len(boundary as u64)
+            .map_err(|error| ledger_error(format!("truncate torn process ledger tail: {error}")))?;
+    }
+    file.sync_all()
+        .map_err(|error| ledger_error(format!("sync repaired process ledger: {error}")))
+}
+
 fn now_unix() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -99,6 +133,7 @@ impl ProcessLedger {
                     .map_err(|error| ledger_error(format!("create ledger directory: {error}")))?;
             }
         }
+        repair_ledger_tail(&self.path)?;
         let mut line = serde_json::to_string(record)
             .map_err(|error| ledger_error(format!("serialize ledger record: {error}")))?;
         line.push('\n');
