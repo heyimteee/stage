@@ -1,0 +1,746 @@
+#![forbid(unsafe_code)]
+#![allow(clippy::result_large_err)]
+
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::sync::{Arc, Mutex};
+
+use stage_core::error::{ErrorCode, Phase, RunContext, StageError};
+use stage_core::mode::{
+    BuiltinModeContract, HostFacts, ModeContract, ModeFacts, ModeId, ModeMetadata, ModeObservation,
+    ModePlan, RuleViolation, SipPosture,
+};
+use stage_engine::platform::{
+    AccountProvider, AccountStatus, CaptureRequest, CapturedBytes, CleanVerify, Clock, FaultInfo,
+    HelperClient, HelperOperation, HelperRequest, HelperResult, ModeBackend, OpContext,
+    PlatformBundle, PreparedMode, ProcessProbe, Readiness, RecoveryPlan, SessionBinding,
+    SessionProvider, SystemClock, TeardownReport, ViewerBinding, ViewerDriver,
+};
+use stage_engine::supervisor::{LocalSupervisor, ProcessSupervisor};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct FakeFaults {
+    pub fail_account_verify: bool,
+    pub fail_session_login: bool,
+    pub fail_session_ready: bool,
+    pub fail_session_logout: bool,
+    pub fail_verify_session_absent: bool,
+    pub fail_viewer_start: bool,
+    pub fail_viewer_ready: bool,
+    pub fail_viewer_capture: bool,
+    pub fail_viewer_stop: bool,
+    pub fail_verify_viewer_absent: bool,
+    pub fail_helper_snapshot: bool,
+    pub fail_helper_restore: bool,
+    pub fail_helper_verify: bool,
+    pub fail_reset_home: bool,
+    pub fail_prepare: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FakeSnapshot {
+    pub account_present: bool,
+    pub account_verified: bool,
+    pub session_present: bool,
+    pub viewer_connected: bool,
+    pub baseline_snapshotted: bool,
+    pub baseline_restored: bool,
+    pub home_reset_count: u64,
+    pub capture_count: u64,
+    pub session_login_count: u64,
+    pub viewer_start_count: u64,
+    pub helper_invocations: Vec<HelperOperation>,
+}
+
+#[derive(Debug)]
+struct FakeState {
+    account_present: bool,
+    account_verified: bool,
+    session_present: bool,
+    viewer_connected: bool,
+    baseline_snapshotted: bool,
+    baseline_restored: bool,
+    home_reset_count: u64,
+    capture_count: u64,
+    session_login_count: u64,
+    session_epoch: u64,
+    viewer_generation: u64,
+    viewer_start_count: u64,
+    helper_invocations: Vec<HelperOperation>,
+    faults: FakeFaults,
+}
+
+impl Default for FakeState {
+    fn default() -> Self {
+        Self {
+            account_present: true,
+            account_verified: false,
+            session_present: false,
+            viewer_connected: false,
+            baseline_snapshotted: false,
+            baseline_restored: true,
+            home_reset_count: 0,
+            capture_count: 0,
+            session_login_count: 0,
+            session_epoch: 0,
+            viewer_generation: 0,
+            viewer_start_count: 0,
+            helper_invocations: Vec::new(),
+            faults: FakeFaults::default(),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct FakeClock {
+    state: Mutex<(u64, u64)>,
+}
+
+impl FakeClock {
+    pub fn new(start_unix: u64) -> Self {
+        Self {
+            state: Mutex::new((start_unix, start_unix.saturating_mul(1000))),
+        }
+    }
+
+    pub fn advance_ms(&self, ms: u64) {
+        if let Ok(mut state) = self.state.lock() {
+            state.1 = state.1.saturating_add(ms);
+            state.0 = state.1 / 1000;
+        }
+    }
+
+    pub fn set_unix(&self, unix: u64) {
+        if let Ok(mut state) = self.state.lock() {
+            state.0 = unix;
+            state.1 = unix.saturating_mul(1000);
+        }
+    }
+}
+
+impl Clock for FakeClock {
+    fn now_unix(&self) -> u64 {
+        self.state.lock().map(|state| state.0).unwrap_or(0)
+    }
+
+    fn now_unix_ms(&self) -> u64 {
+        self.state.lock().map(|state| state.1).unwrap_or(0)
+    }
+
+    fn sleep_ms(&self, ms: u64) {
+        self.advance_ms(ms);
+    }
+}
+
+struct FakeInner {
+    state: Mutex<FakeState>,
+    clock: Arc<dyn Clock>,
+}
+
+impl FakeInner {
+    fn with_state<T>(&self, f: impl FnOnce(&mut FakeState) -> T) -> T {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        f(&mut guard)
+    }
+
+    fn snapshot_state(&self) -> FakeState {
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        FakeState {
+            account_present: guard.account_present,
+            account_verified: guard.account_verified,
+            session_present: guard.session_present,
+            viewer_connected: guard.viewer_connected,
+            baseline_snapshotted: guard.baseline_snapshotted,
+            baseline_restored: guard.baseline_restored,
+            home_reset_count: guard.home_reset_count,
+            capture_count: guard.capture_count,
+            session_login_count: guard.session_login_count,
+            session_epoch: guard.session_epoch,
+            viewer_generation: guard.viewer_generation,
+            viewer_start_count: guard.viewer_start_count,
+            helper_invocations: guard.helper_invocations.clone(),
+            faults: guard.faults,
+        }
+    }
+}
+
+fn fake_error(code: ErrorCode, phase: Phase, message: impl Into<String>) -> StageError {
+    StageError::new(code, phase, message)
+}
+
+#[derive(Clone)]
+struct FakeAccount {
+    inner: Arc<FakeInner>,
+}
+
+impl AccountProvider for FakeAccount {
+    fn verify_account(&self, _ctx: &OpContext) -> Result<AccountStatus, StageError> {
+        self.inner.with_state(|state| {
+            if state.faults.fail_account_verify || !state.account_present {
+                return Err(fake_error(
+                    ErrorCode::SessionAccountLocked,
+                    Phase::Preflight,
+                    "fake account is locked or absent",
+                ));
+            }
+            state.account_verified = true;
+            Ok(AccountStatus {
+                account: String::from("stage-test"),
+                uid: 502,
+                verified: true,
+            })
+        })
+    }
+
+    fn reset_home(&self, _ctx: &OpContext) -> Result<(), StageError> {
+        self.inner.with_state(|state| {
+            if state.faults.fail_reset_home {
+                return Err(fake_error(
+                    ErrorCode::TestFixtureFailed,
+                    Phase::Execute,
+                    "fake golden home reset failed",
+                ));
+            }
+            state.home_reset_count = state.home_reset_count.saturating_add(1);
+            Ok(())
+        })
+    }
+}
+
+#[derive(Clone)]
+struct FakeSession {
+    inner: Arc<FakeInner>,
+}
+
+impl SessionProvider for FakeSession {
+    fn login(&self, _ctx: &OpContext) -> Result<SessionBinding, StageError> {
+        self.inner.with_state(|state| {
+            if state.faults.fail_session_login {
+                return Err(fake_error(
+                    ErrorCode::SessionStartFailed,
+                    Phase::SessionStart,
+                    "fake session login failed",
+                ));
+            }
+            state.session_present = true;
+            state.session_login_count = state.session_login_count.saturating_add(1);
+            state.session_epoch = state.session_epoch.saturating_add(1);
+            Ok(SessionBinding {
+                session_id: format!("fake-session-{}", state.session_epoch),
+                login_epoch: state.session_epoch,
+            })
+        })
+    }
+
+    fn verify_ready(
+        &self,
+        _ctx: &OpContext,
+        session: &SessionBinding,
+    ) -> Result<Readiness, StageError> {
+        self.inner.with_state(|state| {
+            if state.faults.fail_session_ready || !state.session_present {
+                return Ok(Readiness {
+                    ready: false,
+                    detail: format!("session {} is not ready", session.session_id),
+                });
+            }
+            Ok(Readiness {
+                ready: true,
+                detail: format!("session {} ready", session.session_id),
+            })
+        })
+    }
+
+    fn logout(&self, _ctx: &OpContext, _session: &SessionBinding) -> Result<(), StageError> {
+        self.inner.with_state(|state| {
+            if state.faults.fail_session_logout {
+                return Err(fake_error(
+                    ErrorCode::CleanupLogoutFailed,
+                    Phase::Cleanup,
+                    "fake logout failed",
+                ));
+            }
+            state.session_present = false;
+            Ok(())
+        })
+    }
+
+    fn verify_absent(&self, _ctx: &OpContext) -> Result<bool, StageError> {
+        self.inner.with_state(|state| {
+            if state.faults.fail_verify_session_absent {
+                return Ok(!state.session_present && false);
+            }
+            Ok(!state.session_present)
+        })
+    }
+}
+
+#[derive(Clone)]
+struct FakeViewer {
+    inner: Arc<FakeInner>,
+}
+
+impl ViewerDriver for FakeViewer {
+    fn start(
+        &self,
+        ctx: &OpContext,
+        session: &SessionBinding,
+    ) -> Result<ViewerBinding, StageError> {
+        if session.login_epoch == 0 {
+            return Err(fake_error(
+                ErrorCode::ViewerDisconnected,
+                Phase::Viewer,
+                "viewer requires a live session",
+            ));
+        }
+        let binding = self.inner.with_state(|state| {
+            if state.faults.fail_viewer_start || !state.session_present {
+                return Err(fake_error(
+                    ErrorCode::ViewerDisconnected,
+                    Phase::Viewer,
+                    "fake viewer failed to attach",
+                ));
+            }
+            state.viewer_connected = true;
+            state.viewer_generation = state.viewer_generation.saturating_add(1);
+            state.viewer_start_count = state.viewer_start_count.saturating_add(1);
+            Ok(ViewerBinding {
+                generation: state.viewer_generation,
+                owner_pid: 9100,
+                connected_since: self.inner.clock.now_unix(),
+            })
+        })?;
+        let driver_dir = ctx.run_root.join("driver");
+        let _ = fs::create_dir_all(&driver_dir);
+        let token_path = driver_dir.join("token");
+        let _ = fs::write(&token_path, "fake-driver-token\n");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600));
+        }
+        Ok(binding)
+    }
+
+    fn verify_ready(&self, _ctx: &OpContext, viewer: &ViewerBinding) -> Result<(), StageError> {
+        self.inner.with_state(|state| {
+            if state.faults.fail_viewer_ready {
+                return Err(fake_error(
+                    ErrorCode::ViewerCaptureBroken,
+                    Phase::Viewer,
+                    "fake viewer black frame",
+                ));
+            }
+            if !state.viewer_connected || viewer.generation == 0 {
+                return Err(fake_error(
+                    ErrorCode::ViewerDisconnected,
+                    Phase::Viewer,
+                    "fake viewer is not connected",
+                ));
+            }
+            Ok(())
+        })
+    }
+
+    fn capture(
+        &self,
+        _ctx: &OpContext,
+        viewer: &ViewerBinding,
+        request: &CaptureRequest,
+    ) -> Result<CapturedBytes, StageError> {
+        self.inner.with_state(|state| {
+            if state.faults.fail_viewer_capture || !state.viewer_connected {
+                return Err(fake_error(
+                    ErrorCode::ViewerCaptureBroken,
+                    Phase::Artifact,
+                    format!("fake capture failed for {}", request.selector),
+                ));
+            }
+            if viewer.generation == 0 {
+                return Err(fake_error(
+                    ErrorCode::ViewerDisconnected,
+                    Phase::Artifact,
+                    "viewer generation is zero",
+                ));
+            }
+            state.capture_count = state.capture_count.saturating_add(1);
+            Ok(CapturedBytes {
+                media_type: String::from("image/png"),
+                extension: String::from("png"),
+                bytes: b"\x89PNG\r\n\x1a\nfake-capture".to_vec(),
+            })
+        })
+    }
+
+    fn stop(&self, _ctx: &OpContext, _viewer: &ViewerBinding) -> Result<(), StageError> {
+        self.inner.with_state(|state| {
+            if state.faults.fail_viewer_stop {
+                return Err(fake_error(
+                    ErrorCode::CleanupViewerDisconnectFailed,
+                    Phase::Cleanup,
+                    "fake viewer disconnect failed",
+                ));
+            }
+            state.viewer_connected = false;
+            Ok(())
+        })
+    }
+
+    fn verify_absent(&self, _ctx: &OpContext) -> Result<bool, StageError> {
+        self.inner.with_state(|state| {
+            if state.faults.fail_verify_viewer_absent {
+                return Ok(!state.viewer_connected && false);
+            }
+            Ok(!state.viewer_connected)
+        })
+    }
+}
+
+#[derive(Clone)]
+struct FakeHelper {
+    inner: Arc<FakeInner>,
+}
+
+impl HelperClient for FakeHelper {
+    fn invoke(&self, request: &HelperRequest) -> Result<HelperResult, StageError> {
+        self.inner.with_state(|state| {
+            state.helper_invocations.push(request.operation);
+            match request.operation {
+                HelperOperation::SnapshotBaseline => {
+                    if state.faults.fail_helper_snapshot {
+                        return Err(fake_error(
+                            ErrorCode::HostHelperUnavailable,
+                            Phase::SessionStart,
+                            "fake helper snapshot-baseline failed",
+                        ));
+                    }
+                    state.baseline_snapshotted = true;
+                    Ok(HelperResult {
+                        operation: request.operation,
+                        ok: true,
+                        detail: String::from("baseline captured"),
+                    })
+                }
+                HelperOperation::RestoreBaseline => {
+                    if state.faults.fail_helper_restore {
+                        state.baseline_restored = false;
+                        return Err(fake_error(
+                            ErrorCode::CleanupLabelRestoreFailed,
+                            Phase::Cleanup,
+                            "fake helper restore-baseline failed",
+                        ));
+                    }
+                    state.baseline_restored = true;
+                    Ok(HelperResult {
+                        operation: request.operation,
+                        ok: true,
+                        detail: String::from("baseline restored"),
+                    })
+                }
+                HelperOperation::VerifyBaseline => {
+                    if state.faults.fail_helper_verify {
+                        return Ok(HelperResult {
+                            operation: request.operation,
+                            ok: false,
+                            detail: String::from("fake baseline verification failed"),
+                        });
+                    }
+                    let ok = state.baseline_restored;
+                    Ok(HelperResult {
+                        operation: request.operation,
+                        ok,
+                        detail: if ok {
+                            String::from("baseline verified")
+                        } else {
+                            String::from("baseline differs from snapshot")
+                        },
+                    })
+                }
+            }
+        })
+    }
+}
+
+#[derive(Clone)]
+struct FakeModeBackend {
+    inner: Arc<FakeInner>,
+    session: Arc<dyn SessionProvider>,
+    viewer: Arc<dyn ViewerDriver>,
+    mode: ModeId,
+}
+
+impl FakeModeBackend {
+    fn facts(&self) -> HostFacts {
+        let mut facts = HostFacts {
+            sip_posture: SipPosture::Full,
+            availability_checked: true,
+            ..HostFacts::default()
+        };
+        for mode_id in ModeId::ALL {
+            let enabled = *mode_id == self.mode;
+            facts = facts.with_mode_facts(
+                *mode_id,
+                ModeFacts {
+                    enabled: Some(enabled),
+                    consent_valid: Some(enabled),
+                    login_safe_validated: Some(enabled),
+                },
+            );
+        }
+        facts
+    }
+}
+
+impl ModeBackend for FakeModeBackend {
+    fn mode(&self) -> ModeId {
+        self.mode
+    }
+
+    fn observation(&self) -> ModeObservation {
+        let contract = BuiltinModeContract::new(self.mode);
+        contract.probe(&self.facts())
+    }
+
+    fn check_plan(&self, plan: &ModePlan) -> Result<(), Vec<RuleViolation>> {
+        BuiltinModeContract::new(self.mode).validate_plan(plan)
+    }
+
+    fn prepare(&self, _ctx: &OpContext) -> Result<PreparedMode, StageError> {
+        self.inner.with_state(|state| {
+            if state.faults.fail_prepare {
+                return Err(fake_error(
+                    ErrorCode::SessionStartFailed,
+                    Phase::SessionStart,
+                    "fake mode prepare failed",
+                ));
+            }
+            Ok(PreparedMode {
+                detail: String::from("fake prepared"),
+            })
+        })
+    }
+
+    fn acquire_session(
+        &self,
+        ctx: &OpContext,
+        _prepared: &PreparedMode,
+    ) -> Result<SessionBinding, StageError> {
+        self.session.login(ctx)
+    }
+
+    fn verify_ready(
+        &self,
+        ctx: &OpContext,
+        session: &SessionBinding,
+    ) -> Result<Readiness, StageError> {
+        self.session.verify_ready(ctx, session)
+    }
+
+    fn start_viewer(
+        &self,
+        ctx: &OpContext,
+        session: &SessionBinding,
+    ) -> Result<ViewerBinding, StageError> {
+        self.viewer.start(ctx, session)
+    }
+
+    fn teardown(
+        &self,
+        ctx: &OpContext,
+        session: Option<&SessionBinding>,
+    ) -> Result<TeardownReport, StageError> {
+        if let Some(session) = session {
+            self.session.logout(ctx, session)?;
+        } else {
+            self.inner.with_state(|state| {
+                if state.faults.fail_session_logout {
+                    return Err(fake_error(
+                        ErrorCode::CleanupLogoutFailed,
+                        Phase::Cleanup,
+                        "fake logout failed",
+                    ));
+                }
+                state.session_present = false;
+                if !state.faults.fail_viewer_stop {
+                    state.viewer_connected = false;
+                }
+                Ok(())
+            })?;
+        }
+        Ok(TeardownReport {
+            detail: String::from("fake teardown complete"),
+        })
+    }
+
+    fn recover(&self, _ctx: &OpContext, fault: &FaultInfo) -> Result<RecoveryPlan, StageError> {
+        Ok(RecoveryPlan {
+            actions: vec![
+                String::from("restore_baseline"),
+                String::from("stop_viewer"),
+                String::from("logout"),
+                format!("code:{}", fault.code.as_str()),
+            ],
+        })
+    }
+
+    fn verify_clean(&self, _ctx: &OpContext) -> Result<CleanVerify, StageError> {
+        self.inner.with_state(|state| {
+            let mut residual = Vec::new();
+            if state.session_present {
+                residual.push(String::from("session_present"));
+            }
+            if state.viewer_connected {
+                residual.push(String::from("viewer_connected"));
+            }
+            if !state.baseline_restored {
+                residual.push(String::from("labels_not_restored"));
+            }
+            Ok(CleanVerify {
+                clean: residual.is_empty(),
+                session_absent: !state.session_present,
+                viewer_absent: !state.viewer_connected,
+                baseline_restored: state.baseline_restored,
+                residual,
+            })
+        })
+    }
+
+    fn metadata(&self, ctx: &RunContext) -> Result<ModeMetadata, StageError> {
+        let observation = self.observation();
+        BuiltinModeContract::new(self.mode).metadata(ctx, &observation)
+    }
+}
+
+#[derive(Clone)]
+pub struct FakePlatform {
+    inner: Arc<FakeInner>,
+    bundle: PlatformBundle,
+    fake_clock: Option<Arc<FakeClock>>,
+}
+
+impl FakePlatform {
+    pub fn new(start_unix: u64) -> Self {
+        let clock = Arc::new(FakeClock::new(start_unix));
+        let fake_clock = Some(clock.clone());
+        Self::build(clock, fake_clock)
+    }
+
+    pub fn with_clock(clock: Arc<dyn Clock>) -> Self {
+        Self::build(clock, None)
+    }
+
+    pub fn with_system_clock() -> Self {
+        Self::build(Arc::new(SystemClock), None)
+    }
+
+    pub fn twin(start_unix: u64) -> Self {
+        Self::new(start_unix)
+    }
+
+    fn build(clock: Arc<dyn Clock>, fake_clock: Option<Arc<FakeClock>>) -> Self {
+        let inner = Arc::new(FakeInner {
+            state: Mutex::new(FakeState::default()),
+            clock: clock.clone(),
+        });
+        let session: Arc<dyn SessionProvider> = Arc::new(FakeSession {
+            inner: inner.clone(),
+        });
+        let viewer: Arc<dyn ViewerDriver> = Arc::new(FakeViewer {
+            inner: inner.clone(),
+        });
+        let account: Arc<dyn AccountProvider> = Arc::new(FakeAccount {
+            inner: inner.clone(),
+        });
+        let helper: Arc<dyn HelperClient> = Arc::new(FakeHelper {
+            inner: inner.clone(),
+        });
+        let mode: Arc<dyn ModeBackend> = Arc::new(FakeModeBackend {
+            inner: inner.clone(),
+            session: session.clone(),
+            viewer: viewer.clone(),
+            mode: ModeId::Twin,
+        });
+        let processes: Arc<dyn ProcessSupervisor> = Arc::new(LocalSupervisor::new());
+        let probe: Arc<dyn ProcessProbe> = Arc::new(stage_engine::platform::SystemProcessProbe);
+        let bundle = PlatformBundle {
+            mode,
+            account,
+            session,
+            viewer,
+            helper,
+            clock,
+            processes,
+            probe,
+        };
+        Self {
+            inner,
+            bundle,
+            fake_clock,
+        }
+    }
+
+    pub fn bundle(&self) -> PlatformBundle {
+        self.bundle.clone()
+    }
+
+    pub fn clock(&self) -> Arc<dyn Clock> {
+        self.bundle.clock.clone()
+    }
+
+    pub fn fake_clock(&self) -> Option<Arc<FakeClock>> {
+        self.fake_clock.clone()
+    }
+
+    pub fn advance_ms(&self, ms: u64) {
+        if let Some(clock) = &self.fake_clock {
+            clock.advance_ms(ms);
+        }
+    }
+
+    pub fn set_faults(&self, faults: FakeFaults) {
+        self.inner.with_state(|state| {
+            state.faults = faults;
+        });
+    }
+
+    pub fn faults(&self) -> FakeFaults {
+        self.inner.snapshot_state().faults
+    }
+
+    pub fn snapshot(&self) -> FakeSnapshot {
+        let state = self.inner.snapshot_state();
+        FakeSnapshot {
+            account_present: state.account_present,
+            account_verified: state.account_verified,
+            session_present: state.session_present,
+            viewer_connected: state.viewer_connected,
+            baseline_snapshotted: state.baseline_snapshotted,
+            baseline_restored: state.baseline_restored,
+            home_reset_count: state.home_reset_count,
+            capture_count: state.capture_count,
+            session_login_count: state.session_login_count,
+            viewer_start_count: state.viewer_start_count,
+            helper_invocations: state.helper_invocations,
+        }
+    }
+
+    pub fn force_residual(&self, session: bool, viewer: bool, baseline: bool) {
+        self.inner.with_state(|state| {
+            state.session_present = session;
+            state.viewer_connected = viewer;
+            state.baseline_restored = baseline;
+        });
+    }
+
+    pub fn set_account_present(&self, present: bool) {
+        self.inner.with_state(|state| {
+            state.account_present = present;
+        });
+    }
+}

@@ -14,8 +14,11 @@ path = "src/main.rs"
 
 [dependencies]
 stage-core = { path = "../stage-core" }
+stage-engine = { path = "../stage-engine" }
 stage-project = { path = "../stage-project" }
 stage-rfb = { path = "../stage-rfb" }
+stage-testkit = { path = "../stage-testkit" }
 serde_json = "1"
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
+signal-hook = "0.3"

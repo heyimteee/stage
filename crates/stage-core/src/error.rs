@@ -961,6 +961,17 @@ pub enum CleanupStatus {
     Failed,
 }
 
+impl CleanupStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CleanupStatus::NotRequired => "not_required",
+            CleanupStatus::Clean => "clean",
+            CleanupStatus::Degraded => "degraded",
+            CleanupStatus::Failed => "failed",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CleanupStepStatus {

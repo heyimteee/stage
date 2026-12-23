@@ -1,0 +1,3248 @@
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use stage_core::error::{
+    CleanupReport, CleanupStep, CleanupStepStatus, ErrorClass, ErrorCode, ErrorEnvelope,
+    EvidenceRef, PartialState, Phase, ResidualState, RunContext, Severity, StageError,
+};
+use stage_core::evidence_v2::{
+    format_timestamp, ArtifactPrivacy, BundleWriter, CaptureDecision, CaptureStatus, CleanupRecord,
+    EventCategoryV2, EvidenceFingerprint, FingerprintExtensions, OsFingerprint, Provenance,
+    RecoveredStaging, RunEvent, RunRecord, RunResult, RunState, Selection, TestResult, TestStatus,
+    Verdict,
+};
+use stage_core::lifecycle::{self, LifecycleEvent, RuntimeError, StageRuntime, ViewerRuntime};
+use stage_core::mode::{self, ModeId, ModeMetadata, ModeObservation, ModePlan};
+use stage_core::redact::Redactor;
+use stage_core::stagefile::plan::PlanTest;
+use stage_core::stagefile::schema::CaptureSelector;
+use stage_core::stagefile::schema::RetryOn;
+use stage_core::stagefile::LoadedStagefile;
+
+use crate::journal::{IdempotencyLedger, Journal, JournalEntry, JournalEvent, PendingOperation};
+use crate::locks::{HostLease, StageLock};
+use crate::platform::{
+    missing_capabilities_error, requirements_for_tests, Clock, HelperOperation, HelperRequest,
+    OpContext, PlatformBundle, SessionBinding, ViewerBinding,
+};
+use crate::roots::EngineRoots;
+use crate::state::RuntimeStore;
+use crate::supervisor::ProcessSpec;
+use crate::workspace::{build_test_env, prepare_workspace, EnvInputs, RunPaths};
+
+pub const OP_KIND: &str = "stage.test";
+pub const MAX_LOG_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_ARTIFACT_BYTES: usize = 32 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CleanupStepKind {
+    StopJobs,
+    StopViewer,
+    RestoreLabels,
+    Logout,
+    StopWatchdogs,
+    ArchiveArtifacts,
+    VerifyResidual,
+    ReleaseLocks,
+    FinalizeEvidence,
+}
+
+impl CleanupStepKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            CleanupStepKind::StopJobs => "stop_jobs",
+            CleanupStepKind::StopViewer => "stop_viewer",
+            CleanupStepKind::RestoreLabels => "restore_labels",
+            CleanupStepKind::Logout => "logout",
+            CleanupStepKind::StopWatchdogs => "stop_watchdogs",
+            CleanupStepKind::ArchiveArtifacts => "archive_artifacts",
+            CleanupStepKind::VerifyResidual => "verify_residual",
+            CleanupStepKind::ReleaseLocks => "release_locks",
+            CleanupStepKind::FinalizeEvidence => "finalize_evidence",
+        }
+    }
+}
+
+pub const CLEANUP_ORDER: &[CleanupStepKind] = &[
+    CleanupStepKind::StopJobs,
+    CleanupStepKind::StopViewer,
+    CleanupStepKind::RestoreLabels,
+    CleanupStepKind::Logout,
+    CleanupStepKind::StopWatchdogs,
+    CleanupStepKind::ArchiveArtifacts,
+    CleanupStepKind::VerifyResidual,
+    CleanupStepKind::ReleaseLocks,
+    CleanupStepKind::FinalizeEvidence,
+];
+
+pub const CLEANUP_STEP_NAMES: &[&str] = &[
+    "stop_jobs",
+    "stop_viewer",
+    "restore_labels",
+    "logout",
+    "stop_watchdogs",
+    "archive_artifacts",
+    "verify_residual",
+    "release_locks",
+    "finalize_evidence",
+];
+
+#[derive(Clone)]
+pub struct TestRunRequest {
+    pub run_id: String,
+    pub stage: String,
+    pub mode: ModeId,
+    pub owner: String,
+    pub correlation_id: Option<String>,
+    pub idempotency_key: Option<String>,
+    pub loaded: LoadedStagefile,
+    pub plan: stage_core::stagefile::Plan,
+    pub profile: String,
+    pub selection: Vec<String>,
+    pub lockfile_sha256: Option<String>,
+    pub lease_ttl_secs: u64,
+    pub cancel: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RunOutcome {
+    pub run_id: String,
+    pub mode: ModeId,
+    pub result: RunResult,
+    pub envelope: ErrorEnvelope,
+    pub verdict: Verdict,
+    pub cleanup: CleanupReport,
+    pub partial_state: PartialState,
+    pub bundle_path: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoveredOperation {
+    pub op_id: String,
+    pub stage: String,
+    pub run_id: String,
+    pub from_state: String,
+    pub to_state: String,
+    pub cleanup_verified: bool,
+    pub actions: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoveryReport {
+    pub recovered_staging: Vec<RecoveredStaging>,
+    pub recovered_operations: Vec<RecoveredOperation>,
+}
+
+#[derive(Clone)]
+pub struct Engine {
+    roots: EngineRoots,
+    platform: PlatformBundle,
+}
+
+fn error(code: ErrorCode, phase: Phase, message: impl Into<String>) -> StageError {
+    StageError::new(code, phase, message)
+}
+
+fn sanitize_log_name(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-') {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if cleaned.is_empty() {
+        String::from("log")
+    } else {
+        cleaned
+    }
+}
+
+fn read_bounded_tail(path: &Path, max_bytes: usize) -> Vec<u8> {
+    match fs::read(path) {
+        Ok(bytes) => {
+            if bytes.len() <= max_bytes {
+                return bytes;
+            }
+            let start = bytes.len() - max_bytes;
+            let mut out = b"[truncated]\n".to_vec();
+            out.extend_from_slice(&bytes[start..]);
+            out
+        }
+        Err(_) => Vec::new(),
+    }
+}
+
+fn media_type_for(name: &str) -> &'static str {
+    let lower = name.to_ascii_lowercase();
+    if lower.ends_with(".png") {
+        "image/png"
+    } else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+        "image/jpeg"
+    } else if lower.ends_with(".json") {
+        "application/json"
+    } else if lower.ends_with(".html") {
+        "text/html"
+    } else if lower.ends_with(".txt") || lower.ends_with(".log") || lower.ends_with(".md") {
+        "text/plain"
+    } else {
+        "application/octet-stream"
+    }
+}
+
+fn scrub_env_error(redactor: &Redactor, mut error: StageError) -> StageError {
+    error.message = redactor.scrub_str(&error.message);
+    error.remediation.summary = redactor.scrub_str(&error.remediation.summary);
+    error.remediation.do_not = error
+        .remediation
+        .do_not
+        .iter()
+        .map(|item| redactor.scrub_str(item))
+        .collect();
+    for step in &mut error.remediation.steps {
+        if let Some(instruction) = &step.instruction {
+            step.instruction = Some(redactor.scrub_str(instruction));
+        }
+        if let Some(detail) = &step.detail {
+            step.detail = Some(redactor.scrub_str(detail));
+        }
+        if let Some(expect) = &step.expect {
+            step.expect = Some(redactor.scrub_text_values(expect));
+        }
+    }
+    error.details = redactor.scrub_text_values(&error.details);
+    let context = Value::Object(error.context.clone());
+    if let Value::Object(scrubbed) = redactor.scrub_text_values(&context) {
+        error.context = scrubbed;
+    }
+    error
+}
+
+fn sort_errors(redactor: &Redactor, errors: Vec<StageError>) -> Vec<StageError> {
+    let mut sorted: Vec<StageError> = errors
+        .into_iter()
+        .map(|item| scrub_env_error(redactor, item))
+        .collect();
+    sorted.sort_by(|a, b| a.sort_key().cmp(&b.sort_key()));
+    for (index, item) in sorted.iter_mut().enumerate() {
+        item.id = format!("e{}", index + 1);
+    }
+    sorted
+}
+
+fn sort_warnings(redactor: &Redactor, warnings: Vec<StageError>) -> Vec<StageError> {
+    let mut sorted: Vec<StageError> = warnings
+        .into_iter()
+        .map(|mut item| {
+            let mut scrubbed = scrub_env_error(redactor, item);
+            scrubbed.severity = Severity::Warning;
+            item = scrubbed;
+            item
+        })
+        .collect();
+    sorted.sort_by(|a, b| a.sort_key().cmp(&b.sort_key()));
+    for (index, item) in sorted.iter_mut().enumerate() {
+        item.id = format!("w{}", index + 1);
+    }
+    sorted
+}
+
+fn params_hash(request: &TestRunRequest, selected: &[String]) -> String {
+    let value = json!({
+        "kind": OP_KIND,
+        "stage": request.stage,
+        "mode": request.mode,
+        "manifest_sha256": request.loaded.manifest_sha256,
+        "plan_hash": request.plan.plan_hash,
+        "profile": request.profile,
+        "selection": selected,
+        "lockfile_sha256": request.lockfile_sha256,
+    });
+    stage_core::stagefile::canonical::sha256_json(&value)
+}
+
+fn resolve_selection(
+    plan: &stage_core::stagefile::Plan,
+    requested: &[String],
+) -> Result<Vec<String>, StageError> {
+    let plan_names: BTreeSet<&str> = plan.tests.iter().map(|test| test.name.as_str()).collect();
+    let selected: Vec<String> = if requested.is_empty() {
+        plan.tests.iter().map(|test| test.name.clone()).collect()
+    } else {
+        let mut selected = Vec::new();
+        for name in requested {
+            if !plan_names.contains(name.as_str()) {
+                return Err(error(
+                    ErrorCode::ConfigRunNotFound,
+                    Phase::Plan,
+                    format!("test '{name}' is not declared in the Stagefile"),
+                ));
+            }
+            if !selected.contains(name) {
+                selected.push(name.clone());
+            }
+        }
+        selected
+    };
+    if selected.is_empty() {
+        return Err(error(
+            ErrorCode::ConfigUsageInvalid,
+            Phase::Plan,
+            "no tests are selected for this run",
+        ));
+    }
+    Ok(selected)
+}
+
+fn resolve_secrets(loaded: &LoadedStagefile) -> Result<BTreeMap<String, String>, StageError> {
+    let mut values = BTreeMap::new();
+    for (env_name, reference) in &loaded.manifest.secrets {
+        use stage_core::stagefile::schema::SecretRef;
+        let value = match reference {
+            SecretRef::HostEnv { name } => std::env::var(name).map_err(|_| {
+                error(
+                    ErrorCode::ConfigSecretMissing,
+                    Phase::Preflight,
+                    format!("secret '{env_name}' references missing host env var '{name}'"),
+                )
+                .with_details(json!({"secret": env_name, "from": "host-env"}))
+            })?,
+            SecretRef::File { path, .. } => {
+                let full = loaded.root.join(path);
+                let bytes = fs::read(&full).map_err(|_| {
+                    error(
+                        ErrorCode::ConfigSecretMissing,
+                        Phase::Preflight,
+                        format!("secret '{env_name}' references unreadable file '{path}'"),
+                    )
+                    .with_details(json!({"secret": env_name, "from": "file"}))
+                })?;
+                let text = String::from_utf8_lossy(&bytes).into_owned();
+                text.trim_end_matches(['\r', '\n']).to_owned()
+            }
+            SecretRef::Keychain { .. } => {
+                return Err(error(
+                    ErrorCode::ConfigSecretProviderUnsupported,
+                    Phase::Preflight,
+                    format!(
+                        "secret '{env_name}' uses keychain provider which is not available on this backend"
+                    ),
+                )
+                .with_details(json!({"secret": env_name, "from": "keychain"})));
+            }
+        };
+        values.insert(env_name.clone(), value);
+    }
+    Ok(values)
+}
+
+fn build_redactor(
+    loaded: &LoadedStagefile,
+    paths: &RunPaths,
+    secrets: &BTreeMap<String, String>,
+) -> Redactor {
+    let mut homes = vec![
+        paths.root.to_string_lossy().into_owned(),
+        loaded.root.to_string_lossy().into_owned(),
+    ];
+    if let Ok(home) = std::env::var("HOME") {
+        if !home.trim().is_empty() {
+            homes.push(home);
+        }
+    }
+    let mut users = Vec::new();
+    for key in ["USER", "LOGNAME"] {
+        if let Ok(value) = std::env::var(key) {
+            if !value.trim().is_empty() {
+                users.push(value);
+            }
+        }
+    }
+    let known: Vec<String> = secrets.values().cloned().collect();
+    Redactor::new(homes, users).with_known_secrets(&known)
+}
+
+struct EvidenceSink<'a> {
+    writer: &'a BundleWriter,
+    redactor: &'a Redactor,
+    run_id: &'a str,
+    stage: &'a str,
+    mode: ModeId,
+    clock: Arc<dyn Clock>,
+    correlation_id: Option<String>,
+}
+
+impl EvidenceSink<'_> {
+    #[allow(clippy::too_many_arguments)]
+    fn emit(
+        &self,
+        event_type: &str,
+        category: EventCategoryV2,
+        message: &str,
+        ok: bool,
+        test: Option<&str>,
+        data: Value,
+        code: Option<ErrorCode>,
+    ) {
+        let now = self.clock.now_unix();
+        let mut event = RunEvent::new(
+            self.run_id,
+            self.stage,
+            self.mode,
+            now,
+            event_type,
+            category,
+            self.redactor.scrub_str(message),
+        )
+        .with_ok(ok)
+        .with_data(self.redactor.scrub_text_values(&data));
+        if let Some(test) = test {
+            event = event.with_test(test);
+        }
+        if let Some(code) = code {
+            event.code = Some(code.as_str().to_owned());
+            event.error_class = Some(code.class().as_str().to_owned());
+        }
+        event.correlation_id = self.correlation_id.clone();
+        if !ok {
+            event.severity = String::from("error");
+        }
+        let _ = self.writer.append_event(&mut event);
+    }
+}
+
+fn skipped_test_result(
+    test: &PlanTest,
+    status: TestStatus,
+    reason: &str,
+    observation: &ModeObservation,
+    now_unix: u64,
+) -> TestResult {
+    let capability_results = test
+        .requires
+        .iter()
+        .map(|cap| stage_core::evidence_v2::CapabilityResult {
+            id: *cap,
+            status: if observation.capability_available(*cap) {
+                String::from("available")
+            } else {
+                String::from("missing")
+            },
+        })
+        .collect();
+    TestResult {
+        test_id: test.name.clone(),
+        name: test.name.clone(),
+        adapter: String::from("shell"),
+        status,
+        exit_code: None,
+        signal: None,
+        started_at: format_timestamp(now_unix),
+        ended_at: format_timestamp(now_unix),
+        duration_ms: 0,
+        requirements: test.requires.clone(),
+        capability_results,
+        attempts: Vec::new(),
+        flake: false,
+        passed_after_retry: false,
+        measurement_ids: Vec::new(),
+        artifact_ids: Vec::new(),
+        log_refs: Vec::new(),
+        skipped_reason: Some(reason.to_owned()),
+    }
+}
+
+fn derive_work_result(cancelled: bool, errors: &[StageError], tests: &[TestResult]) -> RunResult {
+    if cancelled {
+        return RunResult::Cancelled;
+    }
+    if errors.iter().any(|item| {
+        matches!(
+            item.class,
+            ErrorClass::HarnessFailure
+                | ErrorClass::EnvironmentFailure
+                | ErrorClass::PolicyRefusal
+                | ErrorClass::CapabilityFailure
+                | ErrorClass::UserError
+        )
+    }) {
+        return RunResult::Error;
+    }
+    if errors
+        .iter()
+        .any(|item| item.class == ErrorClass::ProductFailure || item.code == ErrorCode::TimeoutTest)
+    {
+        return RunResult::Fail;
+    }
+    if tests.iter().any(|test| {
+        matches!(
+            test.status,
+            TestStatus::Fail | TestStatus::Timeout | TestStatus::Interrupted
+        )
+    }) {
+        return RunResult::Fail;
+    }
+    if tests.iter().any(|test| test.status == TestStatus::Error) {
+        return RunResult::Error;
+    }
+    if tests.is_empty() {
+        return RunResult::Error;
+    }
+    RunResult::Pass
+}
+
+fn cleanup_step_error(step: &str, fallback: ErrorCode, message: impl Into<String>) -> StageError {
+    let code = if fallback.class() == ErrorClass::CleanupFailure {
+        fallback
+    } else {
+        ErrorCode::CleanupIncomplete
+    };
+    error(
+        code,
+        Phase::Cleanup,
+        format!("cleanup step '{step}': {}", message.into()),
+    )
+    .with_details(json!({"step": step}))
+}
+
+fn map_cleanup_step_error(step: &str, fallback: ErrorCode, err: StageError) -> StageError {
+    let code = if err.code.class() == ErrorClass::CleanupFailure {
+        err.code
+    } else {
+        fallback
+    };
+    let mut mapped = error(
+        code,
+        Phase::Cleanup,
+        format!("cleanup step '{step}': {}", err.message),
+    );
+    mapped.details = json!({"step": step, "cause": err.code.as_str()});
+    mapped
+}
+
+impl Engine {
+    pub fn new(roots: EngineRoots, platform: PlatformBundle) -> Self {
+        Self { roots, platform }
+    }
+
+    pub fn roots(&self) -> &EngineRoots {
+        &self.roots
+    }
+
+    pub fn platform(&self) -> &PlatformBundle {
+        &self.platform
+    }
+
+    pub fn run_test(&self, request: &TestRunRequest) -> Result<RunOutcome, StageError> {
+        let selected = resolve_selection(&request.plan, &request.selection)?;
+        if !request.plan.modes.allowed.contains(&request.mode) {
+            return Err(error(
+                ErrorCode::ConfigModeNotAllowed,
+                Phase::Plan,
+                format!("mode '{}' is not allowed by this Stagefile", request.mode),
+            ));
+        }
+        if !request.plan.requested.modes.contains(&request.mode) {
+            return Err(error(
+                ErrorCode::ConfigOptionConflict,
+                Phase::Plan,
+                format!(
+                    "plan was built for modes {:?}, not '{}'",
+                    request.plan.requested.modes, request.mode
+                ),
+            ));
+        }
+        let params_hash = params_hash(request, &selected);
+        let ledger = IdempotencyLedger::new(self.roots.idempotency_path());
+        if let Some(key) = request
+            .idempotency_key
+            .as_deref()
+            .filter(|key| !key.trim().is_empty())
+        {
+            if let Some(record) = ledger.lookup::<RunOutcome>(key)? {
+                if record.kind != OP_KIND || record.params_hash != params_hash {
+                    let mut conflict = error(
+                        ErrorCode::DaemonIdempotencyConflict,
+                        Phase::Preflight,
+                        format!(
+                            "idempotency key '{key}' was already used with different parameters"
+                        ),
+                    );
+                    conflict.details = json!({
+                        "key": key,
+                        "existing_op_id": record.op_id,
+                        "existing_kind": record.kind,
+                    });
+                    return Err(conflict);
+                }
+                return Ok(record.outcome);
+            }
+        }
+
+        let observation = self.platform.mode.observation();
+        if observation.mode != request.mode {
+            return Err(error(
+                ErrorCode::HarnessInvariantViolation,
+                Phase::Preflight,
+                format!(
+                    "platform mode backend is '{}' but request mode is '{}'",
+                    observation.mode, request.mode
+                ),
+            ));
+        }
+        let requirements = requirements_for_tests(
+            &request.plan.profile.requires,
+            &request.plan.tests,
+            &selected,
+        );
+        let check = mode::negotiate(&observation, &requirements);
+        if !check.satisfied {
+            return Err(missing_capabilities_error(request.mode, &check.missing));
+        }
+        if let Err(violations) = self.platform.mode.check_plan(&ModePlan {
+            mode: request.mode,
+            requirements: requirements.clone(),
+        }) {
+            if let Some(first) = violations.first() {
+                return Err(error(first.code, Phase::Plan, first.message.clone())
+                    .with_details(json!({"path": first.path, "remediation": first.remediation})));
+            }
+        }
+        if !observation.available {
+            let code = observation
+                .reason_code
+                .unwrap_or(ErrorCode::CapabilityModeUnavailable);
+            let message = observation
+                .reason
+                .clone()
+                .unwrap_or_else(|| format!("mode '{}' is unavailable", request.mode));
+            let mut unavailable = error(code, Phase::Preflight, message);
+            if let Some(remediation) = observation.remediation {
+                unavailable = unavailable.with_remediation(remediation);
+            }
+            return Err(unavailable);
+        }
+        let secret_values = resolve_secrets(&request.loaded)?;
+
+        let now = self.platform.clock.now_unix();
+        let runtime_path = self.roots.stage_runtime_path(&request.stage)?;
+        let runtime_store = RuntimeStore::new(runtime_path);
+        let runtime = runtime_store.load(&request.stage, now)?;
+        if let Some(active) = runtime.active_op.as_deref() {
+            let mut busy = error(
+                ErrorCode::DaemonBusy,
+                Phase::Preflight,
+                format!(
+                    "stage '{}' already has active operation '{active}'",
+                    request.stage
+                ),
+            );
+            busy.details = json!({"active_op": active, "stage": request.stage});
+            return Err(busy);
+        }
+        lifecycle::transition(runtime.state, LifecycleEvent::Up)?;
+
+        let op_id = format!("{}:{OP_KIND}", request.run_id);
+        let lease_owner = format!("{}:{op_id}", request.stage);
+        let run_root = self.roots.run_root(&request.run_id)?;
+        let pre_ctx = OpContext::new(
+            &op_id,
+            &request.run_id,
+            &request.stage,
+            request.mode,
+            run_root.clone(),
+        );
+        self.platform.account.verify_account(&pre_ctx)?;
+        let run_ctx = RunContext::new(&request.run_id, OP_KIND)
+            .with_mode(Some(request.mode.to_string()))
+            .with_correlation(request.correlation_id.clone());
+        let mode_metadata = self.platform.mode.metadata(&run_ctx)?;
+
+        let host_lease = HostLease::new(self.roots.host_lease_path());
+        host_lease.acquire(
+            &lease_owner,
+            &op_id,
+            &request.stage,
+            OP_KIND,
+            request.lease_ttl_secs.max(1),
+            now,
+            self.platform.probe.as_ref(),
+        )?;
+        let stage_lock = match StageLock::new(&self.roots.runtime_root, &request.stage) {
+            Ok(lock) => lock,
+            Err(err) => {
+                let _ = host_lease.release(&lease_owner, &op_id);
+                return Err(err);
+            }
+        };
+        if let Err(err) = stage_lock.acquire(
+            &lease_owner,
+            &op_id,
+            std::process::id(),
+            now,
+            self.platform.probe.as_ref(),
+        ) {
+            let _ = host_lease.release(&lease_owner, &op_id);
+            return Err(err);
+        }
+        let workspace_lock = match StageLock::workspace(&self.roots.runtime_root, &request.stage) {
+            Ok(lock) => lock,
+            Err(err) => {
+                let _ = stage_lock.release(&lease_owner, &op_id);
+                let _ = host_lease.release(&lease_owner, &op_id);
+                return Err(err);
+            }
+        };
+        if let Err(err) = workspace_lock.acquire(
+            &lease_owner,
+            &op_id,
+            std::process::id(),
+            now,
+            self.platform.probe.as_ref(),
+        ) {
+            let _ = stage_lock.release(&lease_owner, &op_id);
+            let _ = host_lease.release(&lease_owner, &op_id);
+            return Err(err);
+        }
+
+        self.execute_accepted(AcceptedRun {
+            request,
+            selected,
+            params_hash,
+            observation,
+            mode_metadata,
+            secret_values,
+            runtime,
+            runtime_store,
+            op_id,
+            lease_owner,
+            host_lease,
+            stage_lock,
+            workspace_lock,
+            ledger,
+            run_ctx,
+            run_root,
+            op_now: now,
+        })
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn execute_accepted(&self, accepted: AcceptedRun<'_>) -> Result<RunOutcome, StageError> {
+        let AcceptedRun {
+            request,
+            selected,
+            params_hash,
+            observation,
+            mode_metadata,
+            secret_values,
+            runtime,
+            runtime_store,
+            op_id,
+            lease_owner,
+            host_lease,
+            stage_lock,
+            workspace_lock,
+            ledger,
+            run_ctx,
+            run_root,
+            op_now,
+        } = accepted;
+        let mode = request.mode;
+        let run_id = request.run_id.clone();
+        let stage = request.stage.clone();
+        let clock = self.platform.clock.clone();
+        let journal = Journal::new(self.roots.journal_path());
+        let mut runtime = runtime;
+        let now = op_now;
+        let selected_plan_tests: Vec<PlanTest> = request
+            .plan
+            .tests
+            .iter()
+            .filter(|test| selected.iter().any(|name| name == &test.name))
+            .cloned()
+            .collect();
+
+        if let Err(err) = journal.append(&JournalEntry::new(
+            now,
+            &op_id,
+            JournalEvent::OpCreated {
+                op_kind: String::from(OP_KIND),
+                stage: stage.clone(),
+                run_id: run_id.clone(),
+                mode,
+                params_hash: params_hash.clone(),
+                idempotency_key: request.idempotency_key.clone(),
+            },
+        )) {
+            let _ = workspace_lock.release(&lease_owner, &op_id);
+            let _ = stage_lock.release(&lease_owner, &op_id);
+            let _ = host_lease.release(&lease_owner, &op_id);
+            return Err(err);
+        }
+        let run_name = if selected_plan_tests.len() == 1 {
+            selected_plan_tests[0].name.clone()
+        } else {
+            stage.clone()
+        };
+        let selection = Selection {
+            all: request.selection.is_empty(),
+            tests: selected.clone(),
+            plan_hash: Some(request.plan.plan_hash.clone()),
+            lockfile_sha256: request.lockfile_sha256.clone(),
+            profile: Some(request.profile.clone()),
+        };
+        let started_unix = clock.now_unix();
+        let run_record = RunRecord::new(&run_id, &stage, &run_name, mode, started_unix, selection)
+            .with_state(RunState::Running)
+            .with_times(Some(started_unix), None);
+
+        let writer =
+            match BundleWriter::create(&self.roots.evidence_root, &run_id, mode, &run_record) {
+                Ok(writer) => writer,
+                Err(err) => {
+                    let _ = journal.append(&JournalEntry::new(
+                        clock.now_unix(),
+                        &op_id,
+                        JournalEvent::OpCompleted {
+                            status: String::from("failed"),
+                            error_code: Some(err.code),
+                        },
+                    ));
+                    let _ = workspace_lock.release(&lease_owner, &op_id);
+                    let _ = stage_lock.release(&lease_owner, &op_id);
+                    let _ = host_lease.release(&lease_owner, &op_id);
+                    return Err(err);
+                }
+            };
+        let redactor = build_redactor(
+            &request.loaded,
+            &RunPaths::new(run_root.clone()),
+            &secret_values,
+        );
+        let sink = EvidenceSink {
+            writer: &writer,
+            redactor: &redactor,
+            run_id: &run_id,
+            stage: &stage,
+            mode,
+            clock: clock.clone(),
+            correlation_id: request.correlation_id.clone(),
+        };
+
+        let mut work_errors: Vec<StageError> = Vec::new();
+        let warnings: Vec<StageError> = Vec::new();
+        let mut degraded: Vec<String> = Vec::new();
+        let mut test_results: Vec<TestResult> = Vec::new();
+        let mut cleanup_steps: Vec<CleanupStep> = Vec::new();
+        let mut cleanup_errors: Vec<StageError> = Vec::new();
+        let mut teardown_failed = false;
+        let mut residual = ResidualState::default();
+        let mut cancelled = false;
+        let mut workspace_ready = false;
+        let mut session: Option<SessionBinding> = None;
+        let mut viewer: Option<ViewerBinding> = None;
+        let paths = RunPaths::new(run_root.clone());
+        let ctx = OpContext::new(&op_id, &run_id, &stage, mode, run_root.clone());
+
+        let provenance = build_provenance(request, &selected_plan_tests, &secret_values);
+        let fingerprint = build_fingerprint(observation.clone(), mode_metadata.clone());
+        let _ = writer.write_provenance(&provenance);
+        let _ = writer.write_fingerprint(&fingerprint);
+
+        let transition = |runtime: &mut StageRuntime,
+                          event: LifecycleEvent,
+                          journal: &Journal,
+                          _writer: &BundleWriter,
+                          sink: &EvidenceSink<'_>,
+                          now: u64|
+         -> Result<(), StageError> {
+            let from = runtime.state;
+            let next = runtime.next(event, &op_id, runtime.epoch, now)?;
+            runtime_store.save(&next)?;
+            journal.append(&JournalEntry::new(
+                now,
+                &op_id,
+                JournalEvent::Transition {
+                    from,
+                    to: next.state,
+                    event,
+                    epoch: next.epoch,
+                },
+            ))?;
+            sink.emit(
+                "stage.transitioned",
+                EventCategoryV2::Stage,
+                &format!("stage transitioned {} -> {}", from, next.state),
+                true,
+                None,
+                json!({
+                    "from": from,
+                    "to": next.state,
+                    "event": event,
+                    "epoch": next.epoch,
+                    "op_id": op_id,
+                }),
+                None,
+            );
+            *runtime = next;
+            Ok(())
+        };
+
+        let phase = |name: &str, journal: &Journal| {
+            let _ = journal.append(&JournalEntry::new(
+                clock.now_unix(),
+                &op_id,
+                JournalEvent::Phase {
+                    phase: name.to_owned(),
+                },
+            ));
+        };
+
+        if let Err(err) = transition(
+            &mut runtime,
+            LifecycleEvent::Up,
+            &journal,
+            &writer,
+            &sink,
+            now,
+        ) {
+            let _ = workspace_lock.release(&lease_owner, &op_id);
+            let _ = stage_lock.release(&lease_owner, &op_id);
+            let _ = host_lease.release(&lease_owner, &op_id);
+            return Err(err);
+        }
+        sink.emit(
+            "run.started",
+            EventCategoryV2::Run,
+            "managed test run started",
+            true,
+            None,
+            json!({
+                "mode": mode,
+                "selected": selected,
+                "correlation_id": request.correlation_id,
+            }),
+            None,
+        );
+        sink.emit(
+            "lease.acquired",
+            EventCategoryV2::Lease,
+            "host lease acquired",
+            true,
+            None,
+            json!({"owner": lease_owner, "op_id": op_id}),
+            None,
+        );
+        phase("workspace", &journal);
+
+        match prepare_workspace(
+            &self.roots.run_root_base,
+            &run_id,
+            &request.loaded,
+            &mode_metadata,
+        ) {
+            Ok(_) => workspace_ready = true,
+            Err(err) => {
+                let err = error(
+                    ErrorCode::HostIoError,
+                    Phase::Preflight,
+                    format!("prepare run workspace failed: {}", err.message),
+                );
+                work_errors.push(err);
+            }
+        }
+
+        let mut session_ready = false;
+        if workspace_ready {
+            phase("session", &journal);
+            let mut start_err: Option<StageError> = None;
+            match self.platform.mode.prepare(&ctx) {
+                Ok(_prepared) => {}
+                Err(err) => start_err = Some(err),
+            }
+            if start_err.is_none() && request.plan.profile.golden_home {
+                if let Err(err) = self.platform.account.reset_home(&ctx) {
+                    start_err = Some(err);
+                }
+            }
+            if start_err.is_none() {
+                match self.platform.helper.invoke(&HelperRequest {
+                    op_id: op_id.clone(),
+                    run_id: run_id.clone(),
+                    operation: HelperOperation::SnapshotBaseline,
+                }) {
+                    Ok(result) if result.ok => {
+                        sink.emit(
+                            "helper.invoked",
+                            EventCategoryV2::Helper,
+                            "helper snapshot-baseline completed",
+                            true,
+                            None,
+                            json!({"operation": "snapshot_baseline", "detail": result.detail}),
+                            None,
+                        );
+                    }
+                    Ok(result) => {
+                        start_err = Some(error(
+                            ErrorCode::HostHelperUnavailable,
+                            Phase::SessionStart,
+                            format!("helper snapshot-baseline failed: {}", result.detail),
+                        ));
+                    }
+                    Err(err) => {
+                        start_err = Some(map_cleanup_step_error(
+                            "snapshot_baseline",
+                            ErrorCode::HostHelperUnavailable,
+                            err,
+                        ))
+                    }
+                }
+            }
+            if start_err.is_none() {
+                match self.platform.mode.acquire_session(
+                    &ctx,
+                    &crate::platform::PreparedMode {
+                        detail: String::from("prepared"),
+                    },
+                ) {
+                    Ok(binding) => {
+                        runtime.session.login_epoch = Some(binding.login_epoch);
+                        session = Some(binding);
+                        sink.emit(
+                            "session.started",
+                            EventCategoryV2::Stage,
+                            "session acquired",
+                            true,
+                            None,
+                            json!({"login_epoch": runtime.session.login_epoch}),
+                            None,
+                        );
+                    }
+                    Err(err) => start_err = Some(err),
+                }
+            }
+            if start_err.is_none() {
+                if let Some(binding) = session.as_ref() {
+                    match self.platform.mode.start_viewer(&ctx, binding) {
+                        Ok(viewer_binding) => {
+                            runtime.viewer = ViewerRuntime {
+                                generation: viewer_binding.generation,
+                                owner_pid: Some(viewer_binding.owner_pid),
+                                connected_since: Some(viewer_binding.connected_since),
+                                capture_ok: true,
+                            };
+                            viewer = Some(viewer_binding);
+                        }
+                        Err(err) => start_err = Some(err),
+                    }
+                }
+            }
+            if start_err.is_none() {
+                if let Err(err) = transition(
+                    &mut runtime,
+                    LifecycleEvent::SessionAcquired,
+                    &journal,
+                    &writer,
+                    &sink,
+                    clock.now_unix(),
+                ) {
+                    start_err = Some(err);
+                }
+            }
+            if start_err.is_none() {
+                if let Some(viewer_binding) = viewer.as_ref() {
+                    if let Err(err) = self.platform.viewer.verify_ready(&ctx, viewer_binding) {
+                        start_err = Some(err);
+                    }
+                }
+            }
+            if start_err.is_none() {
+                if let Some(session_binding) = session.as_ref() {
+                    match self.platform.mode.verify_ready(&ctx, session_binding) {
+                        Ok(readiness) if readiness.ready => {}
+                        Ok(readiness) => {
+                            start_err = Some(error(
+                                ErrorCode::SessionStartFailed,
+                                Phase::SessionStart,
+                                format!("session not ready: {}", readiness.detail),
+                            ));
+                        }
+                        Err(err) => start_err = Some(err),
+                    }
+                }
+            }
+            if start_err.is_none() {
+                if let Err(err) = transition(
+                    &mut runtime,
+                    LifecycleEvent::Ready,
+                    &journal,
+                    &writer,
+                    &sink,
+                    clock.now_unix(),
+                ) {
+                    start_err = Some(err);
+                } else {
+                    session_ready = true;
+                }
+            }
+            if let Some(err) = start_err {
+                work_errors.push(err);
+                runtime.last_error = Some(RuntimeError {
+                    code: work_errors
+                        .last()
+                        .map(|item| item.code)
+                        .unwrap_or(ErrorCode::HarnessInternalError),
+                    step: String::from("session_start"),
+                    message: work_errors
+                        .last()
+                        .map(|item| item.message.clone())
+                        .unwrap_or_default(),
+                    retryable: false,
+                });
+                let fail_event = match runtime.state {
+                    stage_core::lifecycle::StageState::Starting
+                    | stage_core::lifecycle::StageState::Up => LifecycleEvent::SessionFailed,
+                    _ => LifecycleEvent::HealthViolation,
+                };
+                let _ = transition(
+                    &mut runtime,
+                    fail_event,
+                    &journal,
+                    &writer,
+                    &sink,
+                    clock.now_unix(),
+                );
+                let _ = runtime_store.save(&runtime);
+            }
+        } else {
+            runtime.last_error = Some(RuntimeError {
+                code: ErrorCode::HostIoError,
+                step: String::from("workspace"),
+                message: String::from("run workspace preparation failed"),
+                retryable: false,
+            });
+            let _ = transition(
+                &mut runtime,
+                LifecycleEvent::SessionFailed,
+                &journal,
+                &writer,
+                &sink,
+                clock.now_unix(),
+            );
+        }
+
+        if !session_ready {
+            let reason = work_errors
+                .last()
+                .map(|item| item.code.as_str().to_owned())
+                .unwrap_or_else(|| String::from("session.start_failed"));
+            for test in &selected_plan_tests {
+                test_results.push(skipped_test_result(
+                    test,
+                    TestStatus::NotRun,
+                    &reason,
+                    &observation,
+                    clock.now_unix(),
+                ));
+            }
+        }
+
+        if session_ready {
+            if transition(
+                &mut runtime,
+                LifecycleEvent::JobAdmitted,
+                &journal,
+                &writer,
+                &sink,
+                clock.now_unix(),
+            )
+            .is_err()
+            {
+                work_errors.push(error(
+                    ErrorCode::LifecycleInvalidTransition,
+                    Phase::Execute,
+                    "could not enter running state",
+                ));
+            }
+            phase("execute", &journal);
+            let cancel = || request.cancel.as_ref().map(|flag| flag()).unwrap_or(false);
+            let mut setup_failed = false;
+            for (index, hook) in request.plan.hooks.setup.iter().enumerate() {
+                if cancel() {
+                    cancelled = true;
+                    work_errors.push(error(
+                        ErrorCode::CancelRequested,
+                        Phase::Execute,
+                        "run cancelled during setup hooks",
+                    ));
+                    break;
+                }
+                let env = build_test_env(&EnvInputs {
+                    manifest: &request.loaded.manifest,
+                    profile_env: &request.plan.profile.env,
+                    test_env: &BTreeMap::new(),
+                    secrets: &secret_values,
+                    paths: &paths,
+                    run_id: &run_id,
+                    correlation_id: request.correlation_id.as_deref().unwrap_or(&run_id),
+                    test_name: &hook.name,
+                    timeout_secs: hook.timeout_ms / 1000,
+                    locale: &request.plan.environment.locale,
+                    timezone: &request.plan.environment.timezone,
+                    metadata: &mode_metadata,
+                });
+                let exe = paths.workspace.join(hook.run.trim_start_matches("./"));
+                let mut argv = vec![exe.to_string_lossy().into_owned()];
+                argv.extend(hook.args.clone());
+                let log_name = format!("setup-{index}-{}", sanitize_log_name(&hook.name));
+                match self.run_supervised(
+                    &writer,
+                    &redactor,
+                    &paths,
+                    &paths.workspace,
+                    &argv,
+                    &env,
+                    hook.timeout_ms,
+                    &cancel,
+                    "hooks",
+                    &log_name,
+                ) {
+                    Ok(supervised) => {
+                        if supervised.result.cancelled || cancel() {
+                            cancelled = true;
+                            work_errors.push(error(
+                                ErrorCode::CancelRequested,
+                                Phase::Execute,
+                                format!("setup hook '{}' was cancelled", hook.name),
+                            ));
+                            break;
+                        }
+                        if supervised.result.timed_out || supervised.result.exit_code != Some(0) {
+                            setup_failed = true;
+                            let mut failure = error(
+                                ErrorCode::TestSetupFailed,
+                                Phase::Execute,
+                                format!(
+                                    "setup hook '{}' failed (exit={:?}, timed_out={})",
+                                    hook.name,
+                                    supervised.result.exit_code,
+                                    supervised.result.timed_out
+                                ),
+                            );
+                            failure
+                                .context
+                                .insert(String::from("hook"), json!(hook.name));
+                            work_errors.push(failure);
+                            sink.emit(
+                                "hook.finished",
+                                EventCategoryV2::Run,
+                                "setup hook failed",
+                                false,
+                                Some(&hook.name),
+                                json!({
+                                    "exit_code": supervised.result.exit_code,
+                                    "timed_out": supervised.result.timed_out,
+                                    "log_refs": supervised.log_refs,
+                                }),
+                                Some(ErrorCode::TestSetupFailed),
+                            );
+                            break;
+                        }
+                        sink.emit(
+                            "hook.finished",
+                            EventCategoryV2::Run,
+                            "setup hook passed",
+                            true,
+                            Some(&hook.name),
+                            json!({"exit_code": 0, "log_refs": supervised.log_refs}),
+                            None,
+                        );
+                    }
+                    Err(err) => {
+                        setup_failed = true;
+                        let mut failure = error(
+                            ErrorCode::TestSetupFailed,
+                            Phase::Execute,
+                            format!("setup hook '{}' could not run: {}", hook.name, err.message),
+                        );
+                        failure
+                            .context
+                            .insert(String::from("hook"), json!(hook.name));
+                        work_errors.push(failure);
+                        break;
+                    }
+                }
+            }
+
+            if setup_failed || cancelled {
+                let status = if cancelled {
+                    TestStatus::NotRun
+                } else {
+                    TestStatus::Skipped
+                };
+                let reason = if cancelled {
+                    "cancel.requested"
+                } else {
+                    "test.setup_failed"
+                };
+                for test in &selected_plan_tests {
+                    test_results.push(skipped_test_result(
+                        test,
+                        status,
+                        reason,
+                        &observation,
+                        clock.now_unix(),
+                    ));
+                }
+            } else {
+                let mut stop_scheduling = false;
+                let mut status_by_name: BTreeMap<String, TestStatus> = BTreeMap::new();
+                for test in &selected_plan_tests {
+                    if cancelled {
+                        test_results.push(skipped_test_result(
+                            test,
+                            TestStatus::NotRun,
+                            "cancel.requested",
+                            &observation,
+                            clock.now_unix(),
+                        ));
+                        status_by_name.insert(test.name.clone(), TestStatus::NotRun);
+                        continue;
+                    }
+                    if stop_scheduling {
+                        test_results.push(skipped_test_result(
+                            test,
+                            TestStatus::NotRun,
+                            "fail_fast",
+                            &observation,
+                            clock.now_unix(),
+                        ));
+                        status_by_name.insert(test.name.clone(), TestStatus::NotRun);
+                        continue;
+                    }
+                    let dependency_failed = test.depends_on.iter().any(|dep| {
+                        status_by_name
+                            .get(dep)
+                            .map(|status| *status != TestStatus::Pass)
+                            .unwrap_or(true)
+                    });
+                    if dependency_failed {
+                        test_results.push(skipped_test_result(
+                            test,
+                            TestStatus::Skipped,
+                            "dependency_failed",
+                            &observation,
+                            clock.now_unix(),
+                        ));
+                        status_by_name.insert(test.name.clone(), TestStatus::Skipped);
+                        continue;
+                    }
+                    let test_started = clock.now_unix();
+                    sink.emit(
+                        "test.started",
+                        EventCategoryV2::Run,
+                        &format!("test '{}' started", test.name),
+                        true,
+                        Some(&test.name),
+                        json!({"order": test.order, "timeout_ms": test.timeout_ms}),
+                        None,
+                    );
+                    let mut attempts: Vec<stage_core::evidence_v2::AttemptRecord> = Vec::new();
+                    let mut log_refs_all: Vec<String> = Vec::new();
+                    let mut artifact_ids_all: Vec<String> = Vec::new();
+                    let mut final_status = TestStatus::Error;
+                    let mut final_exit: Option<i32> = None;
+                    let mut final_signal: Option<i32> = None;
+                    let total_attempts = test.attempts.max(1);
+                    for attempt_no in 1..=total_attempts {
+                        if cancel() {
+                            cancelled = true;
+                            if attempts.is_empty() {
+                                final_status = TestStatus::NotRun;
+                            } else {
+                                final_status = TestStatus::Interrupted;
+                            }
+                            break;
+                        }
+                        if attempt_no > 1 {
+                            if test.retries.backoff_ms > 0 {
+                                self.platform.clock.sleep_ms(test.retries.backoff_ms);
+                            }
+                            if test.retries.reset_home {
+                                if let Err(err) = self.platform.account.reset_home(&ctx) {
+                                    work_errors.push(err);
+                                    final_status = TestStatus::Error;
+                                    break;
+                                }
+                            }
+                            sink.emit(
+                                "test.retrying",
+                                EventCategoryV2::Run,
+                                &format!("retrying test '{}' attempt {attempt_no}", test.name),
+                                true,
+                                Some(&test.name),
+                                json!({"attempt": attempt_no, "backoff_ms": test.retries.backoff_ms}),
+                                None,
+                            );
+                        }
+                        let env = build_test_env(&EnvInputs {
+                            manifest: &request.loaded.manifest,
+                            profile_env: &request.plan.profile.env,
+                            test_env: &test.env,
+                            secrets: &secret_values,
+                            paths: &paths,
+                            run_id: &run_id,
+                            correlation_id: request.correlation_id.as_deref().unwrap_or(&run_id),
+                            test_name: &test.name,
+                            timeout_secs: test.timeout_ms / 1000,
+                            locale: &request.plan.environment.locale,
+                            timezone: &request.plan.environment.timezone,
+                            metadata: &mode_metadata,
+                        });
+                        let exe = paths.workspace.join(test.run.trim_start_matches("./"));
+                        let mut argv = vec![exe.to_string_lossy().into_owned()];
+                        argv.extend(test.args.clone());
+                        let log_name =
+                            format!("{}-attempt-{attempt_no}", sanitize_log_name(&test.name));
+                        match self.run_supervised(
+                            &writer,
+                            &redactor,
+                            &paths,
+                            &paths.workspace,
+                            &argv,
+                            &env,
+                            test.timeout_ms,
+                            &cancel,
+                            "tests",
+                            &log_name,
+                        ) {
+                            Ok(supervised) => {
+                                log_refs_all.extend(supervised.log_refs.clone());
+                                let result = supervised.result;
+                                let mut attempt_status;
+                                let mut attempt_errors: Vec<String> = Vec::new();
+                                if result.cancelled || cancel() {
+                                    cancelled = true;
+                                    attempt_status = TestStatus::Interrupted;
+                                    attempt_errors.push(String::from("cancel.requested"));
+                                } else if result.timed_out {
+                                    attempt_status = TestStatus::Timeout;
+                                    attempt_errors.push(String::from("timeout.test"));
+                                } else if result.exit_code == Some(0) && result.signal.is_none() {
+                                    attempt_status = TestStatus::Pass;
+                                } else if result.signal.is_some() && result.exit_code.is_none() {
+                                    attempt_status = TestStatus::Fail;
+                                    attempt_errors.push(String::from("test.app_crashed"));
+                                } else {
+                                    attempt_status = TestStatus::Fail;
+                                    attempt_errors.push(String::from("test.assertion_failed"));
+                                }
+                                let mut attempt_artifact_ids = Vec::new();
+                                match self.collect_declared_artifacts(
+                                    test, attempt_no, &paths, &writer, &redactor, &sink,
+                                ) {
+                                    Ok(records) => {
+                                        for record in records {
+                                            attempt_artifact_ids.push(record.artifact_id.clone());
+                                        }
+                                    }
+                                    Err(mut err) => {
+                                        err.context.insert(String::from("test"), json!(test.name));
+                                        err.context
+                                            .insert(String::from("attempt"), json!(attempt_no));
+                                        attempt_errors.push(err.code.as_str().to_owned());
+                                        work_errors.push(err);
+                                        attempt_status = TestStatus::Error;
+                                    }
+                                }
+                                if attempt_status == TestStatus::Pass {
+                                    let captures = self.run_captures(
+                                        &test.on_success,
+                                        test,
+                                        attempt_no,
+                                        viewer.as_ref(),
+                                        &ctx,
+                                        &writer,
+                                        &redactor,
+                                        &sink,
+                                    );
+                                    for record in captures.artifacts {
+                                        attempt_artifact_ids.push(record.artifact_id.clone());
+                                    }
+                                    log_refs_all.extend(captures.log_refs);
+                                    degraded.extend(captures.degraded);
+                                } else if !cancelled {
+                                    let captures = self.run_captures(
+                                        &test.on_failure,
+                                        test,
+                                        attempt_no,
+                                        viewer.as_ref(),
+                                        &ctx,
+                                        &writer,
+                                        &redactor,
+                                        &sink,
+                                    );
+                                    for record in captures.artifacts {
+                                        attempt_artifact_ids.push(record.artifact_id.clone());
+                                    }
+                                    log_refs_all.extend(captures.log_refs);
+                                    degraded.extend(captures.degraded);
+                                }
+                                artifact_ids_all.extend(attempt_artifact_ids.clone());
+                                attempts.push(stage_core::evidence_v2::AttemptRecord {
+                                    attempt: attempt_no,
+                                    status: attempt_status,
+                                    exit_code: result.exit_code,
+                                    signal: result.signal,
+                                    duration_ms: result.duration_ms,
+                                    timed_out: result.timed_out,
+                                    cancelled: result.cancelled,
+                                    artifact_ids: attempt_artifact_ids,
+                                    errors: attempt_errors.clone(),
+                                    log_refs: supervised.log_refs,
+                                });
+                                final_exit = result.exit_code;
+                                final_signal = result.signal;
+                                if attempt_status == TestStatus::Pass {
+                                    final_status = TestStatus::Pass;
+                                    break;
+                                }
+                                if attempt_status == TestStatus::Interrupted && cancelled {
+                                    final_status = TestStatus::Interrupted;
+                                    break;
+                                }
+                                let retryable = attempt_no < total_attempts
+                                    && match attempt_status {
+                                        TestStatus::Timeout => test
+                                            .retries
+                                            .on
+                                            .iter()
+                                            .any(|rule| matches!(rule, RetryOn::Timeout)),
+                                        TestStatus::Fail => result
+                                            .exit_code
+                                            .and_then(|code| u8::try_from(code).ok())
+                                            .map(|code| {
+                                                test.retries.on.contains(&RetryOn::ExitCode(code))
+                                            })
+                                            .unwrap_or(false),
+                                        _ => false,
+                                    };
+                                final_status = attempt_status;
+                                if retryable {
+                                    continue;
+                                }
+                                break;
+                            }
+                            Err(err) => {
+                                let mut failure = error(
+                                    ErrorCode::TestAdapterFailed,
+                                    Phase::Execute,
+                                    format!("test '{}' could not run: {}", test.name, err.message),
+                                );
+                                failure
+                                    .context
+                                    .insert(String::from("test"), json!(test.name));
+                                work_errors.push(failure);
+                                attempts.push(stage_core::evidence_v2::AttemptRecord {
+                                    attempt: attempt_no,
+                                    status: TestStatus::Error,
+                                    exit_code: None,
+                                    signal: None,
+                                    duration_ms: 0,
+                                    timed_out: false,
+                                    cancelled: false,
+                                    artifact_ids: Vec::new(),
+                                    errors: vec![String::from("test.adapter_failed")],
+                                    log_refs: Vec::new(),
+                                });
+                                final_status = TestStatus::Error;
+                                break;
+                            }
+                        }
+                    }
+                    if final_status == TestStatus::Timeout {
+                        let mut timeout_error = error(
+                            ErrorCode::TimeoutTest,
+                            Phase::Execute,
+                            format!("test '{}' exceeded its timeout", test.name),
+                        );
+                        timeout_error
+                            .context
+                            .insert(String::from("test"), json!(test.name));
+                        work_errors.push(timeout_error);
+                    } else if final_status == TestStatus::Fail && !cancelled {
+                        let code = if final_signal.is_some() && final_exit.is_none() {
+                            ErrorCode::TestAppCrashed
+                        } else {
+                            ErrorCode::TestAssertionFailed
+                        };
+                        let mut failure = error(
+                            code,
+                            Phase::Execute,
+                            format!(
+                                "test '{}' failed (exit={:?}, signal={:?})",
+                                test.name, final_exit, final_signal
+                            ),
+                        );
+                        failure
+                            .context
+                            .insert(String::from("test"), json!(test.name));
+                        failure.details = json!({
+                            "test": test.name,
+                            "exit_code": final_exit,
+                            "signal": final_signal,
+                        });
+                        work_errors.push(failure);
+                    }
+                    let test_ended = clock.now_unix();
+                    let flake = attempts.len() > 1 && final_status == TestStatus::Pass;
+                    if flake {
+                        degraded.push(format!("test.flaky:{}", test.name));
+                    }
+                    let capability_results = test
+                        .requires
+                        .iter()
+                        .map(|cap| stage_core::evidence_v2::CapabilityResult {
+                            id: *cap,
+                            status: if observation.capability_available(*cap) {
+                                String::from("available")
+                            } else {
+                                String::from("missing")
+                            },
+                        })
+                        .collect();
+                    let skipped_reason = match final_status {
+                        TestStatus::NotRun => Some(String::from("cancel.requested")),
+                        _ => None,
+                    };
+                    if cancelled
+                        && !work_errors
+                            .iter()
+                            .any(|item| item.code == ErrorCode::CancelRequested)
+                    {
+                        work_errors.push(error(
+                            ErrorCode::CancelRequested,
+                            Phase::Execute,
+                            format!("test '{}' was cancelled", test.name),
+                        ));
+                    }
+                    let test_result = TestResult {
+                        test_id: test.name.clone(),
+                        name: test.name.clone(),
+                        adapter: String::from("shell"),
+                        status: final_status,
+                        exit_code: final_exit,
+                        signal: final_signal,
+                        started_at: format_timestamp(test_started),
+                        ended_at: format_timestamp(test_ended),
+                        duration_ms: attempts.iter().map(|attempt| attempt.duration_ms).sum(),
+                        requirements: test.requires.clone(),
+                        capability_results,
+                        attempts,
+                        flake,
+                        passed_after_retry: flake,
+                        measurement_ids: Vec::new(),
+                        artifact_ids: artifact_ids_all,
+                        log_refs: log_refs_all,
+                        skipped_reason,
+                    };
+                    sink.emit(
+                        "test.finished",
+                        EventCategoryV2::Run,
+                        &format!("test '{}' finished as {}", test.name, final_status.as_str()),
+                        final_status == TestStatus::Pass,
+                        Some(&test.name),
+                        json!({
+                            "status": final_status,
+                            "exit_code": final_exit,
+                            "signal": final_signal,
+                            "attempts": test_result.attempts.len(),
+                            "flake": flake,
+                        }),
+                        if final_status == TestStatus::Pass {
+                            None
+                        } else if final_status == TestStatus::Timeout {
+                            Some(ErrorCode::TimeoutTest)
+                        } else if final_status == TestStatus::Error {
+                            Some(ErrorCode::TestAdapterFailed)
+                        } else if final_status == TestStatus::Interrupted {
+                            Some(ErrorCode::CancelRequested)
+                        } else {
+                            Some(ErrorCode::TestAssertionFailed)
+                        },
+                    );
+                    status_by_name.insert(test.name.clone(), final_status);
+                    if final_status != TestStatus::Pass && test.fail_fast {
+                        stop_scheduling = true;
+                    }
+                    test_results.push(test_result);
+                }
+            }
+        }
+
+        phase("teardown", &journal);
+        {
+            for (index, hook) in request.plan.hooks.teardown.iter().rev().enumerate() {
+                if !workspace_ready {
+                    break;
+                }
+                let env = build_test_env(&EnvInputs {
+                    manifest: &request.loaded.manifest,
+                    profile_env: &request.plan.profile.env,
+                    test_env: &BTreeMap::new(),
+                    secrets: &secret_values,
+                    paths: &paths,
+                    run_id: &run_id,
+                    correlation_id: request.correlation_id.as_deref().unwrap_or(&run_id),
+                    test_name: &hook.name,
+                    timeout_secs: hook.timeout_ms / 1000,
+                    locale: &request.plan.environment.locale,
+                    timezone: &request.plan.environment.timezone,
+                    metadata: &mode_metadata,
+                });
+                let exe = paths.workspace.join(hook.run.trim_start_matches("./"));
+                let mut argv = vec![exe.to_string_lossy().into_owned()];
+                argv.extend(hook.args.clone());
+                let log_name = format!("teardown-{index}-{}", sanitize_log_name(&hook.name));
+                let never_cancel = || false;
+                let step_name = format!("teardown:{}", hook.name);
+                let result = self.run_supervised(
+                    &writer,
+                    &redactor,
+                    &paths,
+                    &paths.workspace,
+                    &argv,
+                    &env,
+                    hook.timeout_ms,
+                    &never_cancel,
+                    "hooks",
+                    &log_name,
+                );
+                match result {
+                    Ok(supervised)
+                        if supervised.result.exit_code == Some(0)
+                            && !supervised.result.timed_out
+                            && supervised.result.signal.is_none() =>
+                    {
+                        let mut step = CleanupStep::ok(&step_name);
+                        step.duration_ms = Some(supervised.result.duration_ms);
+                        cleanup_steps.push(step);
+                        sink.emit(
+                            "hook.finished",
+                            EventCategoryV2::Run,
+                            "teardown hook passed",
+                            true,
+                            Some(&hook.name),
+                            json!({"exit_code": 0, "log_refs": supervised.log_refs}),
+                            None,
+                        );
+                    }
+                    Ok(supervised) => {
+                        teardown_failed = true;
+                        let detail = format!(
+                            "teardown hook '{}' failed (exit={:?}, timed_out={})",
+                            hook.name, supervised.result.exit_code, supervised.result.timed_out
+                        );
+                        let mut step = CleanupStep::failed(
+                            &step_name,
+                            ErrorCode::CleanupTeardownFailed,
+                            &detail,
+                        );
+                        step.duration_ms = Some(supervised.result.duration_ms);
+                        cleanup_steps.push(step);
+                        let mut failure =
+                            error(ErrorCode::CleanupTeardownFailed, Phase::Cleanup, detail);
+                        failure
+                            .context
+                            .insert(String::from("hook"), json!(hook.name));
+                        cleanup_errors.push(failure);
+                        sink.emit(
+                            "hook.finished",
+                            EventCategoryV2::Run,
+                            "teardown hook failed",
+                            false,
+                            Some(&hook.name),
+                            json!({
+                                "exit_code": supervised.result.exit_code,
+                                "timed_out": supervised.result.timed_out,
+                                "log_refs": supervised.log_refs,
+                            }),
+                            Some(ErrorCode::CleanupTeardownFailed),
+                        );
+                    }
+                    Err(err) => {
+                        teardown_failed = true;
+                        let detail = format!(
+                            "teardown hook '{}' could not run: {}",
+                            hook.name, err.message
+                        );
+                        cleanup_steps.push(CleanupStep::failed(
+                            &step_name,
+                            ErrorCode::CleanupTeardownFailed,
+                            &detail,
+                        ));
+                        let mut failure =
+                            error(ErrorCode::CleanupTeardownFailed, Phase::Cleanup, detail);
+                        failure
+                            .context
+                            .insert(String::from("hook"), json!(hook.name));
+                        cleanup_errors.push(failure);
+                    }
+                }
+            }
+        }
+
+        if runtime.state == stage_core::lifecycle::StageState::Running {
+            let _ = transition(
+                &mut runtime,
+                LifecycleEvent::JobFinished,
+                &journal,
+                &writer,
+                &sink,
+                clock.now_unix(),
+            );
+        }
+        if runtime.state == stage_core::lifecycle::StageState::Ready {
+            let _ = transition(
+                &mut runtime,
+                LifecycleEvent::Down,
+                &journal,
+                &writer,
+                &sink,
+                clock.now_unix(),
+            );
+        } else if runtime.state == stage_core::lifecycle::StageState::Failed {
+            let _ = transition(
+                &mut runtime,
+                LifecycleEvent::DownFromFailed,
+                &journal,
+                &writer,
+                &sink,
+                clock.now_unix(),
+            );
+        }
+
+        phase("cleanup", &journal);
+        let mut cleanup_failed = teardown_failed;
+        let mut safety_ok = true;
+        let mut release_host_lease = false;
+        for step_kind in CLEANUP_ORDER {
+            let step_name = step_kind.as_str();
+            match step_kind {
+                CleanupStepKind::StopJobs => {
+                    residual.jobs_running = Some(Vec::new());
+                    cleanup_steps.push(CleanupStep::ok(step_name));
+                }
+                CleanupStepKind::StopViewer => {
+                    let mut failed_detail: Option<(ErrorCode, String)> = None;
+                    if let Some(binding) = viewer.as_ref() {
+                        if let Err(err) = self.platform.viewer.stop(&ctx, binding) {
+                            failed_detail = Some((
+                                ErrorCode::CleanupViewerDisconnectFailed,
+                                err.message.clone(),
+                            ));
+                        }
+                    }
+                    let absent = match self.platform.viewer.verify_absent(&ctx) {
+                        Ok(absent) => absent,
+                        Err(err) => {
+                            if failed_detail.is_none() {
+                                failed_detail = Some((
+                                    ErrorCode::CleanupViewerDisconnectFailed,
+                                    err.message.clone(),
+                                ));
+                            }
+                            false
+                        }
+                    };
+                    residual.viewer_connected = Some(!absent);
+                    if !absent && failed_detail.is_none() {
+                        failed_detail = Some((
+                            ErrorCode::CleanupViewerDisconnectFailed,
+                            String::from("viewer still connected after stop"),
+                        ));
+                    }
+                    if let Some((code, detail)) = failed_detail {
+                        cleanup_failed = true;
+                        safety_ok = false;
+                        cleanup_steps.push(CleanupStep::failed(step_name, code, &detail));
+                        cleanup_errors.push(cleanup_step_error(step_name, code, detail));
+                    } else {
+                        cleanup_steps.push(CleanupStep::ok(step_name));
+                    }
+                }
+                CleanupStepKind::RestoreLabels => {
+                    let mut failure: Option<(ErrorCode, String)> = None;
+                    match self.platform.helper.invoke(&HelperRequest {
+                        op_id: op_id.clone(),
+                        run_id: run_id.clone(),
+                        operation: HelperOperation::RestoreBaseline,
+                    }) {
+                        Ok(result) if result.ok => {}
+                        Ok(result) => {
+                            failure = Some((ErrorCode::CleanupLabelRestoreFailed, result.detail));
+                        }
+                        Err(err) => {
+                            failure = Some((ErrorCode::CleanupLabelRestoreFailed, err.message));
+                        }
+                    }
+                    let verified = match self.platform.helper.invoke(&HelperRequest {
+                        op_id: op_id.clone(),
+                        run_id: run_id.clone(),
+                        operation: HelperOperation::VerifyBaseline,
+                    }) {
+                        Ok(result) => result.ok,
+                        Err(err) => {
+                            if failure.is_none() {
+                                failure = Some((ErrorCode::CleanupLabelRestoreFailed, err.message));
+                            }
+                            false
+                        }
+                    };
+                    residual.labels_restored = Some(verified);
+                    if !verified && failure.is_none() {
+                        failure = Some((
+                            ErrorCode::CleanupLabelRestoreFailed,
+                            String::from("baseline verification failed"),
+                        ));
+                    }
+                    if let Some((code, detail)) = failure {
+                        cleanup_failed = true;
+                        safety_ok = false;
+                        cleanup_steps.push(CleanupStep::failed(step_name, code, &detail));
+                        cleanup_errors.push(cleanup_step_error(step_name, code, detail));
+                    } else {
+                        cleanup_steps.push(CleanupStep::ok(step_name));
+                    }
+                }
+                CleanupStepKind::Logout => {
+                    let mut failure: Option<(ErrorCode, String)> = None;
+                    match self.platform.mode.teardown(&ctx, session.as_ref()) {
+                        Ok(_) => {}
+                        Err(err) => {
+                            failure = Some((ErrorCode::CleanupLogoutFailed, err.message));
+                        }
+                    }
+                    let absent = match self.platform.session.verify_absent(&ctx) {
+                        Ok(absent) => absent,
+                        Err(err) => {
+                            if failure.is_none() {
+                                failure = Some((ErrorCode::CleanupLogoutFailed, err.message));
+                            }
+                            false
+                        }
+                    };
+                    residual.session_present = Some(!absent);
+                    if !absent && failure.is_none() {
+                        failure = Some((
+                            ErrorCode::CleanupLogoutFailed,
+                            String::from("session still present after logout"),
+                        ));
+                    }
+                    if let Some((code, detail)) = failure {
+                        cleanup_failed = true;
+                        safety_ok = false;
+                        cleanup_steps.push(CleanupStep::failed(step_name, code, &detail));
+                        cleanup_errors.push(cleanup_step_error(step_name, code, detail));
+                    } else {
+                        cleanup_steps.push(CleanupStep::ok(step_name));
+                    }
+                }
+                CleanupStepKind::StopWatchdogs => {
+                    cleanup_steps.push(CleanupStep::ok(step_name));
+                }
+                CleanupStepKind::ArchiveArtifacts => {
+                    let mut failed = None;
+                    if paths.root.exists() {
+                        if let Err(err) = fs::remove_dir_all(&paths.root) {
+                            failed = Some(format!("remove run root: {err}"));
+                        }
+                    }
+                    let removed = failed.is_none();
+                    residual.temp_secrets_removed = Some(removed);
+                    if let Some(detail) = failed {
+                        cleanup_failed = true;
+                        safety_ok = false;
+                        cleanup_steps.push(CleanupStep::failed(
+                            step_name,
+                            ErrorCode::CleanupSecretRemovalFailed,
+                            &detail,
+                        ));
+                        cleanup_errors.push(cleanup_step_error(
+                            step_name,
+                            ErrorCode::CleanupSecretRemovalFailed,
+                            detail,
+                        ));
+                    } else {
+                        cleanup_steps.push(CleanupStep::ok(step_name));
+                    }
+                }
+                CleanupStepKind::VerifyResidual => {
+                    let mut failure: Option<(ErrorCode, String)> = None;
+                    match self.platform.mode.verify_clean(&ctx) {
+                        Ok(clean) => {
+                            residual.session_present = Some(!clean.session_absent);
+                            residual.viewer_connected = Some(!clean.viewer_absent);
+                            residual.labels_restored = Some(clean.baseline_restored);
+                            residual.machine_state_drift = Some(clean.residual.clone());
+                            if !clean.clean
+                                || !clean.session_absent
+                                || !clean.viewer_absent
+                                || !clean.baseline_restored
+                            {
+                                failure = Some((
+                                    ErrorCode::CleanupVerificationFailed,
+                                    format!(
+                                        "residual state detected: {}",
+                                        clean.residual.join(", ")
+                                    ),
+                                ));
+                            }
+                        }
+                        Err(err) => {
+                            failure = Some((ErrorCode::CleanupVerificationFailed, err.message));
+                        }
+                    }
+                    if residual.jobs_running.is_none() {
+                        residual.jobs_running = Some(Vec::new());
+                    }
+                    if residual.temp_secrets_removed.is_none() {
+                        residual.temp_secrets_removed = Some(true);
+                    }
+                    if residual.machine_state_drift.is_none() {
+                        residual.machine_state_drift = Some(Vec::new());
+                    }
+                    if residual.session_present != Some(false)
+                        || residual.viewer_connected != Some(false)
+                        || residual.labels_restored != Some(true)
+                        || residual.temp_secrets_removed != Some(true)
+                    {
+                        if failure.is_none() {
+                            failure = Some((
+                                ErrorCode::CleanupVerificationFailed,
+                                String::from("residual probes did not verify clean state"),
+                            ));
+                        }
+                        safety_ok = false;
+                    }
+                    if let Some((code, detail)) = failure {
+                        cleanup_failed = true;
+                        safety_ok = false;
+                        cleanup_steps.push(CleanupStep::failed(step_name, code, &detail));
+                        cleanup_errors.push(cleanup_step_error(step_name, code, detail));
+                    } else {
+                        cleanup_steps.push(CleanupStep::ok(step_name));
+                    }
+                }
+                CleanupStepKind::ReleaseLocks => {
+                    if let Err(err) = workspace_lock.release(&lease_owner, &op_id) {
+                        cleanup_failed = true;
+                        cleanup_steps.push(CleanupStep::failed(
+                            step_name,
+                            ErrorCode::CleanupLeaseReleaseFailed,
+                            &err.message,
+                        ));
+                        cleanup_errors.push(cleanup_step_error(
+                            step_name,
+                            ErrorCode::CleanupLeaseReleaseFailed,
+                            err.message,
+                        ));
+                    }
+                    if let Err(err) = stage_lock.release(&lease_owner, &op_id) {
+                        cleanup_failed = true;
+                        cleanup_steps.push(CleanupStep::failed(
+                            step_name,
+                            ErrorCode::CleanupLeaseReleaseFailed,
+                            &err.message,
+                        ));
+                        cleanup_errors.push(cleanup_step_error(
+                            step_name,
+                            ErrorCode::CleanupLeaseReleaseFailed,
+                            err.message,
+                        ));
+                    }
+                    if safety_ok && !cleanup_failed {
+                        match host_lease.release(&lease_owner, &op_id) {
+                            Ok(()) => {
+                                residual.lease_held = Some(false);
+                                release_host_lease = true;
+                                cleanup_steps.push(CleanupStep::ok(step_name));
+                            }
+                            Err(err) => {
+                                cleanup_failed = true;
+                                residual.lease_held = Some(true);
+                                cleanup_steps.push(CleanupStep::failed(
+                                    step_name,
+                                    ErrorCode::CleanupLeaseReleaseFailed,
+                                    &err.message,
+                                ));
+                                cleanup_errors.push(cleanup_step_error(
+                                    step_name,
+                                    ErrorCode::CleanupLeaseReleaseFailed,
+                                    err.message,
+                                ));
+                            }
+                        }
+                    } else {
+                        residual.lease_held = Some(host_lease.exists());
+                        let mut step = CleanupStep::ok(step_name);
+                        step.status = CleanupStepStatus::Skipped;
+                        step.detail = Some(String::from(
+                            "host lease retained because cleanup did not verify residual state",
+                        ));
+                        cleanup_steps.push(step);
+                    }
+                }
+                CleanupStepKind::FinalizeEvidence => {
+                    cleanup_steps.push(CleanupStep::ok(step_name));
+                }
+            }
+        }
+        if residual.session_present.is_none() {
+            residual.session_present = Some(false);
+        }
+        if residual.viewer_connected.is_none() {
+            residual.viewer_connected = Some(false);
+        }
+        if residual.labels_restored.is_none() {
+            residual.labels_restored = Some(true);
+        }
+        if residual.jobs_running.is_none() {
+            residual.jobs_running = Some(Vec::new());
+        }
+        if residual.temp_secrets_removed.is_none() {
+            residual.temp_secrets_removed = Some(true);
+        }
+        if residual.machine_state_drift.is_none() {
+            residual.machine_state_drift = Some(Vec::new());
+        }
+        if residual.lease_held.is_none() {
+            residual.lease_held = Some(host_lease.exists());
+        }
+        let cleanup_ok = !cleanup_failed && cleanup_errors.is_empty();
+        let cleanup_report = if cleanup_ok {
+            CleanupReport::clean(cleanup_steps.clone(), residual.clone())
+        } else {
+            CleanupReport::failed(cleanup_steps.clone(), residual.clone())
+        };
+        let partial_state = if cleanup_ok {
+            PartialState::none()
+        } else {
+            PartialState::present(
+                "run cleanup did not verify clean residual state; recover before starting new work",
+                vec![String::from("stage.up"), String::from("stage.test")],
+            )
+        };
+
+        if !cleanup_ok {
+            let marker_path = self.roots.pending_cleanup_path(&run_id)?;
+            let marker = redactor.scrub_text_values(&json!({
+                "schema_version": 1,
+                "kind": "pending_cleanup",
+                "run_id": run_id,
+                "mode": mode,
+                "created_at": format_timestamp(clock.now_unix()),
+                "errors": cleanup_errors.iter().map(|item| json!({
+                    "code": item.code.as_str(),
+                    "message": item.message,
+                })).collect::<Vec<_>>(),
+                "failed_steps": cleanup_report.steps.iter()
+                    .filter(|step| step.status == CleanupStepStatus::Failed)
+                    .map(|step| step.step.clone())
+                    .collect::<Vec<_>>(),
+                "residual": residual,
+                "partial_state": partial_state,
+            }));
+            let _ = stage_core::evidence_v2::write_atomic(
+                &marker_path,
+                serde_json::to_string_pretty(&marker)
+                    .unwrap_or_default()
+                    .as_bytes(),
+            );
+            sink.emit(
+                "run.cleanup_failed",
+                EventCategoryV2::Run,
+                "cleanup did not verify residual state",
+                false,
+                None,
+                json!({
+                    "failed_steps": cleanup_report.steps.iter()
+                        .filter(|step| step.status == CleanupStepStatus::Failed)
+                        .map(|step| step.step.clone())
+                        .collect::<Vec<_>>(),
+                    "residual": residual,
+                }),
+                cleanup_errors.first().map(|item| item.code),
+            );
+        } else {
+            let marker_path = self.roots.pending_cleanup_path(&run_id)?;
+            if marker_path.exists() {
+                let _ = fs::remove_file(&marker_path);
+            }
+        }
+
+        if runtime.state == stage_core::lifecycle::StageState::Stopping {
+            if cleanup_ok {
+                let _ = transition(
+                    &mut runtime,
+                    LifecycleEvent::CleanupVerified,
+                    &journal,
+                    &writer,
+                    &sink,
+                    clock.now_unix(),
+                );
+            } else {
+                if let Some(first) = cleanup_errors.first() {
+                    runtime.last_error = Some(RuntimeError {
+                        code: first.code,
+                        step: String::from("cleanup"),
+                        message: first.message.clone(),
+                        retryable: false,
+                    });
+                }
+                let _ = transition(
+                    &mut runtime,
+                    LifecycleEvent::CleanupFailed,
+                    &journal,
+                    &writer,
+                    &sink,
+                    clock.now_unix(),
+                );
+                let _ = runtime_store.save(&runtime);
+            }
+        }
+        sink.emit(
+            "lease.released",
+            EventCategoryV2::Lease,
+            if release_host_lease {
+                "host lease released"
+            } else {
+                "host lease retained"
+            },
+            release_host_lease,
+            None,
+            json!({"owner": lease_owner, "leased_held": residual.lease_held}),
+            None,
+        );
+
+        let mut all_errors = work_errors;
+        all_errors.extend(cleanup_errors);
+        let sorted_errors = sort_errors(&redactor, all_errors);
+        let sorted_warnings = sort_warnings(&redactor, warnings);
+        let work_result = derive_work_result(cancelled, &sorted_errors, &test_results);
+        let rc = if cancelled && work_result == RunResult::Cancelled {
+            9
+        } else if sorted_errors
+            .iter()
+            .any(|item| item.code == ErrorCode::TimeoutTest)
+        {
+            98
+        } else {
+            work_result.exit_code()
+        };
+        let ended_unix = clock.now_unix();
+        let mut checks = Vec::new();
+        checks.push(stage_core::evidence_v2::CheckRecord {
+            id: String::from("cleanup"),
+            status: if cleanup_ok { "pass" } else { "fail" }.to_owned(),
+            passed: cleanup_ok,
+            detail: Some(format!("status={}", cleanup_report.status.as_str())),
+        });
+        checks.push(stage_core::evidence_v2::CheckRecord {
+            id: String::from("session_absent"),
+            status: if residual.session_present == Some(false) {
+                "pass"
+            } else {
+                "fail"
+            }
+            .to_owned(),
+            passed: residual.session_present == Some(false),
+            detail: None,
+        });
+        checks.push(stage_core::evidence_v2::CheckRecord {
+            id: String::from("viewer_absent"),
+            status: if residual.viewer_connected == Some(false) {
+                "pass"
+            } else {
+                "fail"
+            }
+            .to_owned(),
+            passed: residual.viewer_connected == Some(false),
+            detail: None,
+        });
+        checks.push(stage_core::evidence_v2::CheckRecord {
+            id: String::from("baseline_restored"),
+            status: if residual.labels_restored == Some(true) {
+                "pass"
+            } else {
+                "fail"
+            }
+            .to_owned(),
+            passed: residual.labels_restored == Some(true),
+            detail: None,
+        });
+        let mut verdict = Verdict::new(
+            &run_record,
+            work_result,
+            mode_metadata.clone(),
+            cleanup_report.clone(),
+            partial_state.clone(),
+        );
+        verdict.errors = sorted_errors.clone();
+        verdict.warnings = sorted_warnings.clone();
+        verdict.tests = test_results.clone();
+        verdict.summary = stage_core::evidence_v2::RunSummary::from_tests(&test_results);
+        verdict.checks = checks;
+        verdict.degraded = degraded;
+        verdict.rc = rc;
+        verdict.console_verdict = if cleanup_ok {
+            String::from("clean")
+        } else {
+            String::from("attention")
+        };
+
+        let final_run = run_record
+            .clone()
+            .with_state(if work_result == RunResult::Incomplete {
+                RunState::Incomplete
+            } else {
+                RunState::Completed
+            })
+            .with_times(Some(started_unix), Some(ended_unix));
+        sink.emit(
+            "run.finalized",
+            EventCategoryV2::Run,
+            "managed test run finalized",
+            work_result == RunResult::Pass && cleanup_ok,
+            None,
+            json!({
+                "result": work_result,
+                "cleanup": cleanup_report.status,
+                "cleanup_verified": cleanup_report.verified,
+                "partial_state": partial_state.present,
+                "rc": rc,
+            }),
+            sorted_errors.first().map(|item| item.code),
+        );
+        let sealed = writer.seal(
+            &final_run,
+            &verdict,
+            &provenance,
+            &fingerprint,
+            &CleanupRecord::new(&run_id, cleanup_report.clone()),
+        );
+        let mut envelope_errors = sorted_errors;
+        let mut bundle_path: Option<PathBuf> = None;
+        let evidence = match sealed {
+            Ok(sealed) => {
+                bundle_path = Some(sealed.path.clone());
+                EvidenceRef {
+                    bundle_id: Some(sealed.run_id.clone()),
+                    redacted: true,
+                }
+            }
+            Err(mut err) => {
+                err.phase = Phase::Report;
+                err.code = ErrorCode::HostEvidenceWriteFailed;
+                err.class = err.code.class();
+                envelope_errors = sort_errors(&redactor, {
+                    let mut items = envelope_errors;
+                    items.push(err);
+                    items
+                });
+                EvidenceRef::default()
+            }
+        };
+        let result_payload = json!({
+            "run_id": run_id,
+            "mode": mode,
+            "work_result": work_result,
+            "result": work_result,
+            "rc": rc,
+            "cleanup": {
+                "status": cleanup_report.status.as_str(),
+                "verified": cleanup_report.verified,
+            },
+            "partial_state": partial_state.present,
+            "tests": test_results.iter().map(|test| json!({
+                "name": test.name,
+                "status": test.status,
+                "exit_code": test.exit_code,
+                "attempts": test.attempts.len(),
+                "flake": test.flake,
+            })).collect::<Vec<_>>(),
+            "evidence": {
+                "bundle_id": evidence.bundle_id.clone(),
+                "redacted": true,
+            },
+        });
+        let journal_error_code = envelope_errors.first().map(|item| item.code);
+        let envelope = if work_result == RunResult::Pass
+            && envelope_errors.is_empty()
+            && cleanup_report.success_ok()
+        {
+            ErrorEnvelope::success_with(
+                run_ctx,
+                result_payload,
+                cleanup_report.clone(),
+                partial_state.clone(),
+                sorted_warnings,
+                evidence,
+            )
+        } else {
+            let mut final_errors = envelope_errors;
+            if final_errors.is_empty() {
+                let code = match work_result {
+                    RunResult::Fail => ErrorCode::TestAssertionFailed,
+                    RunResult::Cancelled => ErrorCode::CancelRequested,
+                    RunResult::Timeout => ErrorCode::TimeoutTest,
+                    RunResult::NotRun => ErrorCode::ConfigRunNotFound,
+                    _ => ErrorCode::HarnessInternalError,
+                };
+                final_errors.push(error(
+                    code,
+                    Phase::Report,
+                    format!(
+                        "run did not complete cleanly (result={})",
+                        work_result.as_str()
+                    ),
+                ));
+            }
+            ErrorEnvelope::failure_with(
+                run_ctx,
+                final_errors,
+                cleanup_report.clone(),
+                partial_state.clone(),
+                sorted_warnings,
+                evidence,
+                Some(result_payload),
+            )
+        };
+        let journal_status = if cleanup_ok { "completed" } else { "failed" };
+        let _ = journal.append(&JournalEntry::new(
+            clock.now_unix(),
+            &op_id,
+            JournalEvent::OpCompleted {
+                status: journal_status.to_owned(),
+                error_code: journal_error_code,
+            },
+        ));
+        let outcome = RunOutcome {
+            run_id: run_id.clone(),
+            mode,
+            result: work_result,
+            envelope,
+            verdict,
+            cleanup: cleanup_report,
+            partial_state,
+            bundle_path,
+        };
+        if let Some(key) = request
+            .idempotency_key
+            .as_deref()
+            .filter(|key| !key.trim().is_empty())
+        {
+            let _ = ledger.record(
+                key,
+                &op_id,
+                OP_KIND,
+                &params_hash,
+                clock.now_unix(),
+                &outcome,
+            );
+        }
+        Ok(outcome)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_supervised(
+        &self,
+        writer: &BundleWriter,
+        redactor: &Redactor,
+        paths: &RunPaths,
+        cwd: &Path,
+        argv: &[String],
+        env: &BTreeMap<String, String>,
+        timeout_ms: u64,
+        cancel: &dyn Fn() -> bool,
+        log_kind: &str,
+        log_name: &str,
+    ) -> Result<SupervisedRun, StageError> {
+        let stdout_path = paths
+            .tmp
+            .join("logs")
+            .join(format!("{log_kind}-{log_name}.stdout"));
+        let stderr_path = paths
+            .tmp
+            .join("logs")
+            .join(format!("{log_kind}-{log_name}.stderr"));
+        let spec = ProcessSpec {
+            argv: argv.to_vec(),
+            cwd: Some(cwd.to_path_buf()),
+            env: env.clone(),
+            timeout_ms,
+            kill_grace_ms: 200,
+            stdout_path: stdout_path.clone(),
+            stderr_path: stderr_path.clone(),
+        };
+        let result = self.platform.processes.run(&spec, cancel)?;
+        let stdout_rel = format!("logs/{log_kind}/{log_name}.stdout.log");
+        let stderr_rel = format!("logs/{log_kind}/{log_name}.stderr.log");
+        let stdout_bytes = read_bounded_tail(&stdout_path, MAX_LOG_BYTES);
+        let stderr_bytes = read_bounded_tail(&stderr_path, MAX_LOG_BYTES);
+        let stdout_text = redactor.scrub_str(&String::from_utf8_lossy(&stdout_bytes));
+        let stderr_text = redactor.scrub_str(&String::from_utf8_lossy(&stderr_bytes));
+        writer.write_text(&stdout_rel, &stdout_text)?;
+        writer.write_text(&stderr_rel, &stderr_text)?;
+        Ok(SupervisedRun {
+            result,
+            log_refs: vec![stdout_rel, stderr_rel],
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn collect_declared_artifacts(
+        &self,
+        test: &PlanTest,
+        attempt: u32,
+        paths: &RunPaths,
+        writer: &BundleWriter,
+        redactor: &Redactor,
+        sink: &EvidenceSink<'_>,
+    ) -> Result<Vec<stage_core::evidence_v2::ArtifactRecord>, StageError> {
+        let mut records = Vec::new();
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        for declaration in &test.artifacts {
+            let required = test.required_artifacts.contains(declaration);
+            let matches = resolve_artifact_matches(&paths.workspace, declaration)?;
+            if matches.is_empty() {
+                if required {
+                    let mut err = error(
+                        ErrorCode::TestArtifactMissing,
+                        Phase::Artifact,
+                        format!(
+                            "required artifact '{}' was not produced by test '{}'",
+                            declaration, test.name
+                        ),
+                    );
+                    err.details = json!({"artifact": declaration, "test": test.name});
+                    return Err(err);
+                }
+                continue;
+            }
+            for relative in matches {
+                if !seen.insert(relative.clone()) {
+                    continue;
+                }
+                let source_path = paths.workspace.join(&relative);
+                let mut bytes = fs::read(&source_path).map_err(|err| {
+                    error(
+                        ErrorCode::HostIoError,
+                        Phase::Artifact,
+                        format!("read artifact '{relative}': {err}"),
+                    )
+                })?;
+                if bytes.len() > MAX_ARTIFACT_BYTES {
+                    bytes.truncate(MAX_ARTIFACT_BYTES);
+                }
+                let media_type = media_type_for(&relative);
+                if media_type.starts_with("text/") || media_type == "application/json" {
+                    if let Ok(text) = std::str::from_utf8(&bytes) {
+                        bytes = redactor.scrub_str(text).into_bytes();
+                    }
+                }
+                let filename = Path::new(&relative)
+                    .file_name()
+                    .map(|value| value.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| String::from("artifact"));
+                let record = writer.add_artifact(
+                    Some(&test.name),
+                    Some(attempt),
+                    Some(&relative),
+                    &filename,
+                    media_type,
+                    ArtifactPrivacy::Public,
+                    &bytes,
+                )?;
+                sink.emit(
+                    "artifact.captured",
+                    EventCategoryV2::Run,
+                    &format!("artifact '{relative}' captured"),
+                    true,
+                    Some(&test.name),
+                    json!({
+                        "artifact_id": record.artifact_id,
+                        "source_path": relative,
+                        "path": record.path,
+                        "bytes": record.bytes,
+                        "sha256": record.sha256,
+                    }),
+                    None,
+                );
+                records.push(record);
+            }
+        }
+        Ok(records)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_captures(
+        &self,
+        selectors: &[CaptureSelector],
+        test: &PlanTest,
+        attempt: u32,
+        viewer: Option<&ViewerBinding>,
+        ctx: &OpContext,
+        writer: &BundleWriter,
+        redactor: &Redactor,
+        sink: &EvidenceSink<'_>,
+    ) -> CaptureOutcome {
+        let mut outcome = CaptureOutcome::default();
+        for selector in selectors {
+            match selector {
+                CaptureSelector::Screenshot => {
+                    if let Some(viewer_binding) = viewer {
+                        let request = crate::platform::CaptureRequest {
+                            test_id: Some(test.name.clone()),
+                            attempt: Some(attempt),
+                            selector: String::from("screenshot"),
+                        };
+                        match self.platform.viewer.capture(ctx, viewer_binding, &request) {
+                            Ok(captured) => match writer.add_visual_artifact(
+                                Some(&test.name),
+                                Some(attempt),
+                                "screenshot",
+                                &captured.extension,
+                                &captured.bytes,
+                            ) {
+                                Ok(record) => {
+                                    let decision = CaptureDecision {
+                                        selector: String::from("screenshot"),
+                                        test_id: Some(test.name.clone()),
+                                        attempt: Some(attempt),
+                                        status: CaptureStatus::Captured,
+                                        artifact_id: Some(record.artifact_id.clone()),
+                                        path: Some(record.path.clone()),
+                                        reason: None,
+                                        remediation: None,
+                                    };
+                                    let _ = writer.add_capture(decision);
+                                    outcome.artifacts.push(record.clone());
+                                    sink.emit(
+                                        "artifact.captured",
+                                        EventCategoryV2::Run,
+                                        "screenshot capture recorded",
+                                        true,
+                                        Some(&test.name),
+                                        json!({
+                                            "selector": "screenshot",
+                                            "artifact_id": record.artifact_id,
+                                            "path": record.path,
+                                            "media_type": captured.media_type,
+                                        }),
+                                        None,
+                                    );
+                                }
+                                Err(err) => {
+                                    let decision = CaptureDecision {
+                                        selector: String::from("screenshot"),
+                                        test_id: Some(test.name.clone()),
+                                        attempt: Some(attempt),
+                                        status: CaptureStatus::Failed,
+                                        artifact_id: None,
+                                        path: None,
+                                        reason: Some(String::from("host.io_error")),
+                                        remediation: Some(redactor.scrub_str(&err.message)),
+                                    };
+                                    let _ = writer.add_capture(decision);
+                                    outcome.degraded.push(format!(
+                                        "capture.screenshot.failed:{}",
+                                        sanitize_log_name(&test.name)
+                                    ));
+                                }
+                            },
+                            Err(err) => {
+                                let decision = CaptureDecision {
+                                    selector: String::from("screenshot"),
+                                    test_id: Some(test.name.clone()),
+                                    attempt: Some(attempt),
+                                    status: CaptureStatus::Failed,
+                                    artifact_id: None,
+                                    path: None,
+                                    reason: Some(String::from("capture_unavailable")),
+                                    remediation: Some(redactor.scrub_str(&err.message)),
+                                };
+                                let _ = writer.add_capture(decision);
+                                outcome.degraded.push(format!(
+                                    "capture.screenshot.failed:{}",
+                                    sanitize_log_name(&test.name)
+                                ));
+                            }
+                        }
+                    } else {
+                        let decision = CaptureDecision {
+                            selector: String::from("screenshot"),
+                            test_id: Some(test.name.clone()),
+                            attempt: Some(attempt),
+                            status: CaptureStatus::Failed,
+                            artifact_id: None,
+                            path: None,
+                            reason: Some(String::from("capture_unavailable")),
+                            remediation: Some(String::from(
+                                "viewer binding unavailable when capture was requested",
+                            )),
+                        };
+                        let _ = writer.add_capture(decision);
+                        outcome.degraded.push(format!(
+                            "capture.screenshot.failed:{}",
+                            sanitize_log_name(&test.name)
+                        ));
+                    }
+                }
+                CaptureSelector::Logs => {
+                    let decision = CaptureDecision {
+                        selector: String::from("logs"),
+                        test_id: Some(test.name.clone()),
+                        attempt: Some(attempt),
+                        status: CaptureStatus::Captured,
+                        artifact_id: None,
+                        path: None,
+                        reason: Some(String::from("logs_collected_by_shell_adapter")),
+                        remediation: None,
+                    };
+                    let _ = writer.add_capture(decision);
+                }
+                other => {
+                    let decision = CaptureDecision {
+                        selector: other.as_str().to_owned(),
+                        test_id: Some(test.name.clone()),
+                        attempt: Some(attempt),
+                        status: CaptureStatus::Failed,
+                        artifact_id: None,
+                        path: None,
+                        reason: Some(String::from("capture_unavailable")),
+                        remediation: Some(String::from(
+                            "capture selector is not implemented by the current backend",
+                        )),
+                    };
+                    let _ = writer.add_capture(decision);
+                    outcome.degraded.push(format!(
+                        "capture.{}.failed:{}",
+                        other.as_str(),
+                        sanitize_log_name(&test.name)
+                    ));
+                }
+            }
+        }
+        outcome
+    }
+
+    pub fn recover(
+        &self,
+        now_unix: u64,
+        stale_staging_secs: u64,
+    ) -> Result<RecoveryReport, StageError> {
+        let recovered_staging = stage_core::evidence_v2::recover_staging(
+            &self.roots.evidence_root,
+            now_unix,
+            stale_staging_secs,
+        )?;
+        let journal = Journal::new(self.roots.journal_path());
+        let pending = journal.pending_operations()?;
+        let mut recovered_operations = Vec::new();
+        for op in pending {
+            let recovered = self.recover_operation(&op, &journal, now_unix)?;
+            recovered_operations.push(recovered);
+        }
+        Ok(RecoveryReport {
+            recovered_staging,
+            recovered_operations,
+        })
+    }
+
+    fn recover_operation(
+        &self,
+        op: &PendingOperation,
+        journal: &Journal,
+        now_unix: u64,
+    ) -> Result<RecoveredOperation, StageError> {
+        let runtime_path = self.roots.stage_runtime_path(&op.stage)?;
+        let store = RuntimeStore::new(runtime_path);
+        let mut runtime = store.load(&op.stage, now_unix)?;
+        let from_state = runtime.state;
+        let run_root = self.roots.run_root(&op.run_id)?;
+        let ctx = OpContext::new(&op.op_id, &op.run_id, &op.stage, op.mode, run_root);
+        let plan = self.platform.mode.recover(
+            &ctx,
+            &crate::platform::FaultInfo {
+                code: ErrorCode::DaemonStateStale,
+                phase: Phase::Report,
+                message: format!(
+                    "recovering non-terminal operation '{}' from phase '{}'",
+                    op.op_kind, op.last_phase
+                ),
+            },
+        )?;
+        let mut actions = plan.actions;
+        let cleanup_verified = self.recover_cleanup(&ctx).is_ok();
+        if !cleanup_verified {
+            actions.push(String::from("cleanup_unverified"));
+        }
+        if from_state != stage_core::lifecycle::StageState::Stopping
+            && from_state != stage_core::lifecycle::StageState::Down
+            && from_state != stage_core::lifecycle::StageState::Idle
+        {
+            let recover_event = match from_state {
+                stage_core::lifecycle::StageState::Starting
+                | stage_core::lifecycle::StageState::Up => LifecycleEvent::Rollback,
+                stage_core::lifecycle::StageState::Ready
+                | stage_core::lifecycle::StageState::Running => LifecycleEvent::HealthRecoverable,
+                stage_core::lifecycle::StageState::Failed => LifecycleEvent::Recover,
+                _ => LifecycleEvent::Recover,
+            };
+            let next = runtime.next(recover_event, &op.op_id, runtime.epoch, now_unix)?;
+            store.save(&next)?;
+            append_transition(journal, now_unix, &op.op_id, &runtime, &next, recover_event)?;
+            runtime = next;
+        }
+        let final_state = if matches!(
+            from_state,
+            stage_core::lifecycle::StageState::Down | stage_core::lifecycle::StageState::Idle
+        ) {
+            from_state
+        } else if from_state == stage_core::lifecycle::StageState::Stopping {
+            if cleanup_verified {
+                let next = runtime.next(
+                    LifecycleEvent::CleanupVerified,
+                    &op.op_id,
+                    runtime.epoch,
+                    now_unix,
+                )?;
+                store.save(&next)?;
+                append_transition(
+                    journal,
+                    now_unix,
+                    &op.op_id,
+                    &runtime,
+                    &next,
+                    LifecycleEvent::CleanupVerified,
+                )?;
+                runtime = next;
+            } else {
+                let mut failed = runtime.clone();
+                failed.last_error = Some(RuntimeError {
+                    code: ErrorCode::CleanupIncomplete,
+                    step: String::from("recovery"),
+                    message: String::from("recovery cleanup did not verify residual state"),
+                    retryable: false,
+                });
+                let next = failed.next(
+                    LifecycleEvent::CleanupFailed,
+                    &op.op_id,
+                    runtime.epoch,
+                    now_unix,
+                )?;
+                store.save(&next)?;
+                append_transition(
+                    journal,
+                    now_unix,
+                    &op.op_id,
+                    &failed,
+                    &next,
+                    LifecycleEvent::CleanupFailed,
+                )?;
+                runtime = next;
+            }
+            runtime.state
+        } else if cleanup_verified {
+            let next = runtime.next(
+                LifecycleEvent::RecoveryCompleteNoSession,
+                &op.op_id,
+                runtime.epoch,
+                now_unix,
+            )?;
+            store.save(&next)?;
+            append_transition(
+                journal,
+                now_unix,
+                &op.op_id,
+                &runtime,
+                &next,
+                LifecycleEvent::RecoveryCompleteNoSession,
+            )?;
+            runtime = next;
+            runtime.state
+        } else {
+            let mut failed = runtime.clone();
+            failed.last_error = Some(RuntimeError {
+                code: ErrorCode::CleanupIncomplete,
+                step: String::from("recovery"),
+                message: String::from("recovery cleanup did not verify residual state"),
+                retryable: false,
+            });
+            if let Ok(next) = failed.next(
+                LifecycleEvent::RecoveryFailed,
+                &op.op_id,
+                runtime.epoch,
+                now_unix,
+            ) {
+                store.save(&next)?;
+                let before = failed.clone();
+                append_transition(
+                    journal,
+                    now_unix,
+                    &op.op_id,
+                    &before,
+                    &next,
+                    LifecycleEvent::RecoveryFailed,
+                )?;
+                runtime = next;
+            }
+            runtime.state
+        };
+        let _ = journal.append(&JournalEntry::new(
+            now_unix,
+            &op.op_id,
+            JournalEvent::OpCompleted {
+                status: if cleanup_verified {
+                    String::from("recovered")
+                } else {
+                    String::from("failed")
+                },
+                error_code: Some(if cleanup_verified {
+                    ErrorCode::DaemonStateStale
+                } else {
+                    ErrorCode::CleanupIncomplete
+                }),
+            },
+        ));
+        if cleanup_verified {
+            let host_lease = HostLease::new(self.roots.host_lease_path());
+            if let Some(holder) = host_lease.status(now_unix)? {
+                if holder.op_id == op.op_id {
+                    let _ = host_lease.release(&holder.owner, &holder.op_id);
+                }
+            }
+            for lock in [
+                StageLock::new(&self.roots.runtime_root, &op.stage)?,
+                StageLock::workspace(&self.roots.runtime_root, &op.stage)?,
+            ] {
+                if let Some(holder) = lock.holder()? {
+                    if holder.op_id == op.op_id {
+                        let _ = lock.release(&holder.owner, &holder.op_id);
+                    }
+                }
+            }
+        } else {
+            let marker_path = self.roots.pending_cleanup_path(&op.run_id)?;
+            let marker = json!({
+                "schema_version": 1,
+                "kind": "pending_cleanup",
+                "run_id": op.run_id,
+                "mode": op.mode,
+                "created_at": format_timestamp(now_unix),
+                "errors": [{"code": "cleanup.incomplete", "message": "recovered operation left unverified residual state"}],
+                "failed_steps": ["recovery"],
+                "partial_state": PartialState::present(
+                    "recovery did not verify residual state",
+                    vec![String::from("stage.up"), String::from("stage.test")],
+                ),
+            });
+            let _ = stage_core::evidence_v2::write_atomic(
+                &marker_path,
+                serde_json::to_string_pretty(&marker)
+                    .unwrap_or_default()
+                    .as_bytes(),
+            );
+        }
+        Ok(RecoveredOperation {
+            op_id: op.op_id.clone(),
+            stage: op.stage.clone(),
+            run_id: op.run_id.clone(),
+            from_state: from_state.as_str().to_owned(),
+            to_state: final_state.as_str().to_owned(),
+            cleanup_verified,
+            actions,
+        })
+    }
+
+    fn recover_cleanup(&self, ctx: &OpContext) -> Result<(), StageError> {
+        let mut first_error: Option<StageError> = None;
+        if let Err(err) = self.platform.mode.teardown(ctx, None) {
+            first_error = Some(err);
+        }
+        match self.platform.helper.invoke(&HelperRequest {
+            op_id: ctx.op_id.clone(),
+            run_id: ctx.run_id.clone(),
+            operation: HelperOperation::RestoreBaseline,
+        }) {
+            Ok(result) if result.ok => {}
+            Ok(result) => {
+                if first_error.is_none() {
+                    first_error = Some(error(
+                        ErrorCode::CleanupLabelRestoreFailed,
+                        Phase::Restore,
+                        result.detail,
+                    ));
+                }
+            }
+            Err(err) => {
+                if first_error.is_none() {
+                    first_error = Some(err);
+                }
+            }
+        }
+        match self.platform.helper.invoke(&HelperRequest {
+            op_id: ctx.op_id.clone(),
+            run_id: ctx.run_id.clone(),
+            operation: HelperOperation::VerifyBaseline,
+        }) {
+            Ok(result) if result.ok => {}
+            Ok(result) => {
+                if first_error.is_none() {
+                    first_error = Some(error(
+                        ErrorCode::CleanupLabelRestoreFailed,
+                        Phase::Restore,
+                        result.detail,
+                    ));
+                }
+            }
+            Err(err) => {
+                if first_error.is_none() {
+                    first_error = Some(err);
+                }
+            }
+        }
+        if let Ok(run_root) = self.roots.run_root(&ctx.run_id) {
+            if run_root.exists() {
+                let _ = fs::remove_dir_all(&run_root);
+            }
+        }
+        let clean = self.platform.mode.verify_clean(ctx)?;
+        if clean.clean
+            && clean.session_absent
+            && clean.viewer_absent
+            && clean.baseline_restored
+            && first_error.is_none()
+        {
+            Ok(())
+        } else if let Some(err) = first_error {
+            Err(err)
+        } else {
+            Err(error(
+                ErrorCode::CleanupVerificationFailed,
+                Phase::Cleanup,
+                format!(
+                    "residual state after recovery: {}",
+                    clean.residual.join(", ")
+                ),
+            ))
+        }
+    }
+}
+
+struct AcceptedRun<'a> {
+    request: &'a TestRunRequest,
+    selected: Vec<String>,
+    params_hash: String,
+    observation: ModeObservation,
+    mode_metadata: ModeMetadata,
+    secret_values: BTreeMap<String, String>,
+    runtime: StageRuntime,
+    runtime_store: RuntimeStore,
+    op_id: String,
+    lease_owner: String,
+    host_lease: HostLease,
+    stage_lock: StageLock,
+    workspace_lock: StageLock,
+    ledger: IdempotencyLedger,
+    run_ctx: RunContext,
+    run_root: PathBuf,
+    op_now: u64,
+}
+
+struct SupervisedRun {
+    result: crate::supervisor::ProcessResult,
+    log_refs: Vec<String>,
+}
+
+#[derive(Default)]
+struct CaptureOutcome {
+    artifacts: Vec<stage_core::evidence_v2::ArtifactRecord>,
+    log_refs: Vec<String>,
+    degraded: Vec<String>,
+}
+
+fn append_transition(
+    journal: &Journal,
+    now_unix: u64,
+    op_id: &str,
+    before: &StageRuntime,
+    after: &StageRuntime,
+    event: LifecycleEvent,
+) -> Result<(), StageError> {
+    journal.append(&JournalEntry::new(
+        now_unix,
+        op_id,
+        JournalEvent::Transition {
+            from: before.state,
+            to: after.state,
+            event,
+            epoch: after.epoch,
+        },
+    ))
+}
+
+fn build_provenance(
+    request: &TestRunRequest,
+    selected_tests: &[PlanTest],
+    secrets: &BTreeMap<String, String>,
+) -> Provenance {
+    let mut provenance = Provenance::new(
+        &request.run_id,
+        env!("CARGO_PKG_VERSION"),
+        request.loaded.manifest_sha256.clone(),
+        Some(request.plan.plan_hash.clone()),
+        Some(request.profile.clone()),
+    );
+    if request.lockfile_sha256.is_some() {
+        provenance.lockfile_version = Some(1);
+        provenance.lockfile_sha256 = request.lockfile_sha256.clone();
+    }
+    let mut test_hashes = BTreeMap::new();
+    for test in selected_tests {
+        let value = json!({
+            "name": test.name,
+            "run": test.run,
+            "args": test.args,
+            "timeout_ms": test.timeout_ms,
+        });
+        test_hashes.insert(
+            test.name.clone(),
+            stage_core::stagefile::canonical::sha256_json(&value),
+        );
+    }
+    provenance.test_hashes = test_hashes;
+    let mut env_names: Vec<String> = secrets.keys().cloned().collect();
+    env_names.sort();
+    provenance.invocation.env_names = env_names;
+    provenance.invocation.correlation_id = request.correlation_id.clone();
+    provenance.daemon_version = Some(env!("CARGO_PKG_VERSION").to_owned());
+    provenance
+}
+
+fn build_fingerprint(
+    observation: ModeObservation,
+    mode_metadata: ModeMetadata,
+) -> EvidenceFingerprint {
+    let display_identity = serde_json::to_value(mode_metadata.display).unwrap_or(Value::Null);
+    EvidenceFingerprint::new(
+        mode_metadata,
+        FingerprintExtensions {
+            os: OsFingerprint {
+                name: std::env::consts::OS.to_owned(),
+                version: String::from("fake"),
+                build: env!("CARGO_PKG_VERSION").to_owned(),
+                arch: std::env::consts::ARCH.to_owned(),
+            },
+            display_identity,
+            host_key: String::from("fake-host-key"),
+            sip_posture: observation.sip.posture,
+        },
+    )
+}
+
+fn resolve_artifact_matches(
+    workspace: &Path,
+    declaration: &str,
+) -> Result<Vec<String>, StageError> {
+    let trimmed = declaration.trim();
+    let (directory_decl, pattern) = if trimmed.ends_with('/') {
+        (true, trimmed.trim_end_matches('/').to_owned())
+    } else {
+        (false, trimmed.trim_start_matches("./").to_owned())
+    };
+    let glob = globset::Glob::new(&pattern)
+        .map_err(|err| {
+            error(
+                ErrorCode::HostIoError,
+                Phase::Artifact,
+                format!("invalid artifact glob '{declaration}': {err}"),
+            )
+        })?
+        .compile_matcher();
+    let mut matched = Vec::new();
+    collect_artifact_matches(
+        workspace,
+        workspace,
+        &pattern,
+        &glob,
+        directory_decl,
+        &mut matched,
+    )?;
+    matched.sort();
+    matched.dedup();
+    Ok(matched)
+}
+
+fn collect_artifact_matches(
+    base: &Path,
+    current: &Path,
+    pattern: &str,
+    matcher: &globset::GlobMatcher,
+    directory_decl: bool,
+    out: &mut Vec<String>,
+) -> Result<(), StageError> {
+    let entries = match fs::read_dir(current) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => {
+            return Err(error(
+                ErrorCode::HostIoError,
+                Phase::Artifact,
+                format!("scan workspace artifacts: {err}"),
+            ))
+        }
+    };
+    let mut paths: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .collect();
+    paths.sort();
+    for path in paths {
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(_) => continue,
+        };
+        if metadata.file_type().is_symlink() {
+            continue;
+        }
+        let relative = path
+            .strip_prefix(base)
+            .unwrap_or(&path)
+            .components()
+            .map(|component| component.as_os_str().to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join("/");
+        if metadata.is_dir() {
+            collect_artifact_matches(base, &path, pattern, matcher, directory_decl, out)?;
+        } else if metadata.is_file() {
+            let matches = if directory_decl {
+                relative == pattern || relative.starts_with(&format!("{pattern}/"))
+            } else {
+                relative == pattern || matcher.is_match(&relative)
+            };
+            if matches {
+                out.push(relative);
+            }
+        }
+    }
+    Ok(())
+}

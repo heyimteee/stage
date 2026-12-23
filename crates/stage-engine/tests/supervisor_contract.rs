@@ -1,0 +1,149 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use stage_engine::supervisor::{LocalSupervisor, ProcessSpec, ProcessSupervisor};
+use std::collections::BTreeMap;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+fn temp_root(name: &str) -> PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!(
+        "stage-supervisor-{name}-{}-{nanos}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&root).unwrap();
+    root
+}
+
+fn write_script(root: &Path, name: &str, body: &str) -> PathBuf {
+    let path = root.join(name);
+    fs::write(&path, body).unwrap();
+    let mut permissions = fs::metadata(&path).unwrap().permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(&path, permissions).unwrap();
+    path
+}
+
+fn alive(pid: u32) -> bool {
+    Command::new("kill")
+        .arg("-0")
+        .arg(pid.to_string())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
+}
+
+#[test]
+fn local_supervisor_runs_argv_exactly_captures_exit_and_bounds_timeout() {
+    let root = temp_root("exit-timeout");
+    let _ = fs::remove_file(root.join("child.pid"));
+    let script = write_script(
+        &root,
+        "long.sh",
+        "#!/bin/sh\nsleep 30 &\necho $! > \"$1\"\nwait\n",
+    );
+    let pid_file = root.join("child.pid");
+    let _ = fs::remove_file(&pid_file);
+    let supervisor = LocalSupervisor::new();
+    let spec = ProcessSpec {
+        argv: vec![
+            script.to_string_lossy().into_owned(),
+            pid_file.to_string_lossy().into_owned(),
+        ],
+        cwd: Some(root.clone()),
+        env: BTreeMap::new(),
+        timeout_ms: 250,
+        kill_grace_ms: 100,
+        stdout_path: root.join("out.stdout"),
+        stderr_path: root.join("out.stderr"),
+    };
+    let started = Instant::now();
+    let result = supervisor.run(&spec, &|| false).unwrap();
+    let elapsed = started.elapsed();
+    assert!(result.timed_out);
+    assert!(!result.cancelled);
+    assert!(result.duration_ms >= 200);
+    assert!(elapsed < Duration::from_secs(5), "timeout took {elapsed:?}");
+    assert!(result.exit_code.is_none() || result.signal.is_some());
+    assert!(root.join("out.stdout").is_file());
+    assert!(root.join("out.stderr").is_file());
+    if let Ok(text) = fs::read_to_string(&pid_file) {
+        if let Ok(pid) = text.trim().parse::<u32>() {
+            thread::sleep(Duration::from_millis(100));
+            let _ = Command::new("kill")
+                .arg("-KILL")
+                .arg(format!("-{pid}"))
+                .status();
+            assert!(!alive(pid), "child process {pid} survived timeout kill");
+        }
+    }
+
+    let exit_script = write_script(
+        &root,
+        "exit7.sh",
+        "#!/bin/sh\necho out\necho err >&2\nexit 7\n",
+    );
+    let spec = ProcessSpec {
+        argv: vec![exit_script.to_string_lossy().into_owned()],
+        cwd: Some(root.clone()),
+        env: BTreeMap::new(),
+        timeout_ms: 5000,
+        kill_grace_ms: 100,
+        stdout_path: root.join("exit.stdout"),
+        stderr_path: root.join("exit.stderr"),
+    };
+    let result = supervisor.run(&spec, &|| false).unwrap();
+    assert_eq!(result.exit_code, Some(7));
+    assert!(!result.timed_out);
+    assert_eq!(
+        fs::read_to_string(root.join("exit.stdout")).unwrap(),
+        "out\n"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("exit.stderr")).unwrap(),
+        "err\n"
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn local_supervisor_cancel_kills_process_group_and_sets_cancelled() {
+    let root = temp_root("cancel");
+    let script = write_script(&root, "sleep.sh", "#!/bin/sh\nsleep 30\n");
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_thread = cancel.clone();
+    let handle = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(80));
+        cancel_thread.store(true, Ordering::SeqCst);
+    });
+    let supervisor = LocalSupervisor::new();
+    let spec = ProcessSpec {
+        argv: vec![script.to_string_lossy().into_owned()],
+        cwd: Some(root.clone()),
+        env: BTreeMap::new(),
+        timeout_ms: 10_000,
+        kill_grace_ms: 100,
+        stdout_path: root.join("cancel.stdout"),
+        stderr_path: root.join("cancel.stderr"),
+    };
+    let started = Instant::now();
+    let result = supervisor
+        .run(&spec, &|| cancel.load(Ordering::SeqCst))
+        .unwrap();
+    handle.join().unwrap();
+    assert!(result.cancelled);
+    assert!(!result.timed_out);
+    assert!(started.elapsed() < Duration::from_secs(5));
+    let _ = fs::remove_dir_all(&root);
+}
