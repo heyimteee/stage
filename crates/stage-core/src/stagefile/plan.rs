@@ -1660,10 +1660,102 @@ tests:
     }
 
     #[test]
+    fn plan_with_unknown_cooperation_does_not_refuse_native_pointer_statically() {
+        let unknown_yaml = r#"
+version: 1
+name: demo
+modes:
+  allowed: [shadow]
+  default: shadow
+tests:
+  - name: pointer
+    run: ./tests/a.sh
+    requires:
+      - capability: pointer-input
+        fidelity: native
+"#;
+        let unknown = loaded("unknown-coop", unknown_yaml);
+        let outcome = build_plan(
+            &unknown,
+            &PlanOptions {
+                modes: Some(vec![ModeId::Shadow]),
+                ..PlanOptions::default()
+            },
+            &inputs_with_script(),
+        )
+        .expect("plan");
+        assert_eq!(outcome.exit_code(), 0, "{:?}", outcome.plan.refusals);
+        assert!(outcome.plan.refusals.is_empty());
+        assert!(outcome.plan.capabilities["shadow"].missing.is_empty());
+        let pointer = &outcome.plan.capabilities["shadow"].results["pointer-input"];
+        assert_eq!(pointer.status(), CapabilityStatus::Unprobed);
+        assert_eq!(pointer.expected_fidelity(), None);
+        assert!(pointer
+            .mechanism()
+            .unwrap_or_default()
+            .contains("in-app adapter"));
+        let unprobed = &outcome.plan.capabilities["shadow"].unprobed;
+        let pointer_unprobed = unprobed
+            .iter()
+            .find(|entry| entry.capability == CapabilityId::PointerInput)
+            .expect("pointer unprobed entry");
+        assert_eq!(pointer_unprobed.expected_fidelity, None);
+        assert!(unprobed
+            .iter()
+            .all(|entry| entry.capability != CapabilityId::PointerInput
+                || entry.expected_fidelity.is_none()));
+
+        let noncooperating_yaml = unknown_yaml.replace(
+            "name: demo\n",
+            "name: demo\napp:\n  bundle: ./App.app\n  in_app_adapter: false\n",
+        );
+        let noncooperating = loaded("noncoop-required", &noncooperating_yaml);
+        let refused = build_plan(
+            &noncooperating,
+            &PlanOptions {
+                modes: Some(vec![ModeId::Shadow]),
+                ..PlanOptions::default()
+            },
+            &inputs_with_script(),
+        )
+        .expect("plan");
+        assert_eq!(refused.exit_code(), 7, "{:?}", refused.plan.refusals);
+        assert!(refused
+            .plan
+            .refusals
+            .iter()
+            .any(|r| r.code == ErrorCode::CapabilityMissing
+                && r.capability == Some(CapabilityId::PointerInput)));
+
+        let cooperating_yaml = unknown_yaml.replace(
+            "name: demo\n",
+            "name: demo\napp:\n  bundle: ./App.app\n  in_app_adapter: true\n",
+        );
+        let cooperating = loaded("coop-optional", &cooperating_yaml);
+        let allowed = build_plan(
+            &cooperating,
+            &PlanOptions {
+                modes: Some(vec![ModeId::Shadow]),
+                ..PlanOptions::default()
+            },
+            &inputs_with_script(),
+        )
+        .expect("plan");
+        assert_eq!(allowed.exit_code(), 0, "{:?}", allowed.plan.refusals);
+        assert_eq!(
+            allowed.plan.capabilities["shadow"].results["pointer-input"].expected_fidelity(),
+            Some(CapabilityFidelity::Native)
+        );
+    }
+
+    #[test]
     fn probe_rebuilds_capability_refusals_and_keeps_option_refusals() {
         let option_yaml = r#"
 version: 1
 name: demo
+app:
+  bundle: ./App.app
+  in_app_adapter: false
 modes:
   allowed: [shadow]
   default: shadow
