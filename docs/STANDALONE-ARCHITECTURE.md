@@ -20,6 +20,12 @@ profiles, a Rune GUI and a privileged helper without weakening the v0 safety rul
 listing/pruning and Shadow/composite composition are testable on Linux with temp directories and
 no Mac SSH. Platform code stays behind the Mac backend.
 
+Distribution/signing: Stage is signed with a local stable self-signed code-signing identity
+created or reused at install (in the owner's login keychain or a Stage-owned keychain) so TCC
+grants persist across Stage updates; there is no Developer ID and no notarization. Upgrade
+re-signs with the same identity, uninstall offers to remove it, and `doctor` reports identity
+presence/validity and grant state.
+
 ## 2. Daemon and socket protocol
 
 The CLI and GUI are both clients of `staged` over a local JSON-lines socket (no network listener by
@@ -78,6 +84,17 @@ changes, privileged helper actions beyond the allowlist). R21 defines a durable 
 - Requests are visible in the same daemon event stream as stage lifecycle and evidence, so the GUI
   approvals panel and CLI agree.
 
+Separately, shared-session macOS TCC permissions use an owner-initiated setup step (`stage
+permissions`, onboarding or `stage doctor` remediation) that triggers prompts for Stage's own
+Accessibility, Screen Recording and Input Monitoring (listen-only owner-input detector) and the
+app under test's declared permissions; approvals yield real (`native`) grants. Real runs preflight
+all required grants and never prompt (missing grants refuse before launch with "run the permission
+setup"; a prompt during a run fails the run). Shared-session denied/not-determined `tcc-isolated`
+states are emulated through the in-app adapter for app-handling tests (none for non-cooperating
+apps; OS enforcement requires `fidelity: native`); isolated accounts keep native helper seeding.
+Apps launch via LaunchServices as their own responsible process, and setup warns on ad-hoc-signed
+apps (grants reset each rebuild) recommending a stable signing identity.
+
 ## 5. Profiles and Glance `stage.toml` integration
 
 A standalone profile is a validated, hashed document:
@@ -113,20 +130,25 @@ A standalone profile is a validated, hashed document:
 From Phase 1–3 and Fact 29:
 
 - Twin and Shadow are distinct kinds: Twin measures in a hidden test account (regression
-  detection only); Shadow runs hidden below the wallpaper on the console real panel (physical
-  checks only: built-in panel, >= 120 Hz, hardware notch geometry, dock/menu-bar visible frame via
-  read-only `panelprobe.swift`). Composite certification requires both clean for the same app
-  commit + binary sha256 within the configured max age.
+  detection only); Shadow runs in the console session while the owner is active on the real
+  built-in panel, never taking the cursor or keyboard focus and never showing on screen (a
+  below-wallpaper window level is an implementation detail). Shadow supplies the real-panel
+  checks (built-in panel, observed refresh, hardware notch geometry, dock/menu-bar visible frame
+  via read-only `panelprobe.swift`); a virtual-display mechanism can only yield emulated
+  panel/notch fidelity. Composite certification requires both clean for the same app commit +
+  binary sha256 within the configured max age.
 - Shadow is off by default and local-first: disabled config or missing per-run consent refuses
   with exit 97 before any SSH; the script guard rejects display assertions, machine-wide writes,
   name-based kills, privilege escalation, protected apps and Discord; a Shadow lock prevents
   concurrent runs; the hidden watcher must be running with no `VIOLATION`; a Glance dev bundle
   prefix (`com.heyimteee.glance.dev`) winning frontmost is a hijack while ordinary user app
   switching is recorded and allowed.
-- Native `STAGE_SHADOW=1` support in the app (hidden below wallpaper, never activate, heartbeat)
-  is required for the first genuinely clean real-panel memory certification. Dylib-injected
-  harness runs (`scripts/gate-settings.sh --hidden` injecting `libvsession.dylib`) add ~10 MB
-  baseline overhead and exit 75 inconclusive under load; standalone Shadow verification must not
-  reuse that injection path.
+- Support for the mode-neutral in-app adapter contract (the three coexistence guarantees in the
+  console presentation, heartbeat, and the authenticated in-process adapter for native
+  click/typing plus emulated foreground/real-cursor) is required for the first genuinely clean
+  real-panel memory certification; below-wallpaper window level is the reference technique, not
+  the contract. Dylib-injected harness runs (`scripts/gate-settings.sh --hidden`
+  injecting `libvsession.dylib`) add ~10 MB baseline overhead and exit 75 inconclusive under load;
+  standalone Shadow verification must not reuse that injection path.
 - Panel/geometry and machine-state readings come from read-only probes; Shadow never edits the
   console's protected preferences or leaves hidden watchers running after cleanup.
