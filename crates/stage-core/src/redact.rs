@@ -197,6 +197,38 @@ impl Redactor {
         self.scrub_str_counted_with_extra(text, &[]).0
     }
 
+    pub fn scrub_bytes(&self, bytes: &[u8]) -> (Vec<u8>, bool) {
+        let mut out = bytes.to_vec();
+        let mut changed = false;
+        let mut needles: Vec<(&[u8], &[u8])> = Vec::new();
+        for secret in &self.known_secrets {
+            needles.push((secret.as_bytes(), b"<REDACTED>"));
+        }
+        for home in &self.home_paths {
+            needles.push((home.as_bytes(), b"<HOME>"));
+        }
+        needles.sort_by_key(|(needle, _)| std::cmp::Reverse(needle.len()));
+        for (needle, replacement) in needles {
+            if needle.is_empty() || out.len() < needle.len() {
+                continue;
+            }
+            let mut next = Vec::with_capacity(out.len());
+            let mut index = 0;
+            while index < out.len() {
+                if out[index..].starts_with(needle) {
+                    next.extend_from_slice(replacement);
+                    index += needle.len();
+                    changed = true;
+                } else {
+                    next.push(out[index]);
+                    index += 1;
+                }
+            }
+            out = next;
+        }
+        (out, changed)
+    }
+
     fn extra_user_res_for_value(&self, value: &Value) -> Vec<Regex> {
         let mut names = Vec::new();
         collect_generic_usernames(value, &mut names);

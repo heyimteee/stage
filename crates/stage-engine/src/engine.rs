@@ -12,10 +12,10 @@ use stage_core::error::{
     EvidenceRef, PartialState, Phase, ResidualState, RunContext, Severity, StageError,
 };
 use stage_core::evidence_v2::{
-    format_timestamp, ArtifactPrivacy, ArtifactWriteOptions, BackendIdentity, BundleWriter,
-    CaptureDecision, CaptureStatus, CleanupRecord, EventCategoryV2, EvidenceFingerprint,
-    FingerprintExtensions, Provenance, RecoveredStaging, RunEvent, RunRecord, RunResult, RunState,
-    Selection, TestResult, TestStatus, Verdict,
+    format_timestamp, ArtifactLimits, ArtifactPrivacy, ArtifactWriteOptions, BackendIdentity,
+    BundleWriter, CaptureDecision, CaptureStatus, CleanupRecord, EventCategoryV2,
+    EvidenceFingerprint, FingerprintExtensions, Provenance, RecoveredStaging, RunEvent, RunRecord,
+    RunResult, RunState, Selection, TestResult, TestStatus, Verdict,
 };
 use stage_core::lifecycle::{self, LifecycleEvent, RuntimeError, StageRuntime, ViewerRuntime};
 use stage_core::mode::{
@@ -158,6 +158,7 @@ pub struct Engine {
     roots: EngineRoots,
     platform: PlatformBundle,
     artifact_budget: ArtifactBudget,
+    max_artifacts: usize,
 }
 
 fn error(code: ErrorCode, phase: Phase, message: impl Into<String>) -> StageError {
@@ -776,6 +777,7 @@ impl Engine {
             roots,
             platform,
             artifact_budget: ArtifactBudget::default(),
+            max_artifacts: stage_core::evidence_v2::DEFAULT_MAX_ARTIFACTS,
         }
     }
 
@@ -788,7 +790,29 @@ impl Engine {
             roots,
             platform,
             artifact_budget,
+            max_artifacts: stage_core::evidence_v2::DEFAULT_MAX_ARTIFACTS,
         }
+    }
+
+    pub fn with_artifact_limits(
+        roots: EngineRoots,
+        platform: PlatformBundle,
+        limits: ArtifactLimits,
+    ) -> Self {
+        Self {
+            roots,
+            platform,
+            artifact_budget: ArtifactBudget {
+                single_bytes: limits.single_bytes,
+                bundle_bytes: limits.bundle_bytes,
+            },
+            max_artifacts: limits.max_artifacts,
+        }
+    }
+
+    pub fn with_artifact_count_limit(mut self, max_artifacts: usize) -> Self {
+        self.max_artifacts = max_artifacts;
+        self
     }
 
     pub fn roots(&self) -> &EngineRoots {
@@ -1214,6 +1238,11 @@ impl Engine {
                     return Err(merge_release_errors(err, release_error));
                 }
             };
+        writer.set_artifact_limits(ArtifactLimits {
+            single_bytes: self.artifact_budget.single_bytes,
+            bundle_bytes: self.artifact_budget.bundle_bytes,
+            max_artifacts: self.max_artifacts,
+        });
         let redactor = build_redactor(
             &request.loaded,
             &RunPaths::new(run_root.clone()),
@@ -2806,6 +2835,30 @@ impl Engine {
             None,
         );
 
+        for overflow in writer.take_budget_overflows() {
+            warnings.push(
+                error(
+                    ErrorCode::EvidenceArtifactBudgetExceeded,
+                    Phase::Artifact,
+                    format!(
+                        "artifact '{}' exceeded {:?} budget ({} -> {} bytes, limit {})",
+                        overflow.path,
+                        overflow.reason,
+                        overflow.original_bytes,
+                        overflow.stored_bytes,
+                        overflow.limit
+                    ),
+                )
+                .with_details(json!({
+                    "artifact": overflow.path,
+                    "reason": overflow.reason,
+                    "original_bytes": overflow.original_bytes,
+                    "stored_bytes": overflow.stored_bytes,
+                    "limit_bytes": overflow.limit,
+                }))
+                .warning(),
+            );
+        }
         let mut all_errors = work_errors;
         all_errors.extend(cleanup_errors);
         all_errors.extend(sink.take_errors());
@@ -3196,6 +3249,7 @@ impl Engine {
                     || relative.to_ascii_lowercase().ends_with(".mp4")
                     || relative.to_ascii_lowercase().ends_with(".webm")
                     || relative.to_ascii_lowercase().ends_with(".mov");
+                let mut media_type = String::from(media_type);
                 let (bytes, options) = if is_visual {
                     (
                         raw_bytes,
@@ -3225,13 +3279,13 @@ impl Engine {
                             )
                         }
                         Err(_) => {
-                            let lossy = String::from_utf8_lossy(&raw_bytes);
-                            let scrubbed = redactor.scrub_str(&lossy);
+                            media_type = String::from("application/octet-stream");
+                            let (scrubbed, changed) = redactor.scrub_bytes(&raw_bytes);
                             (
-                                scrubbed.into_bytes(),
+                                scrubbed,
                                 ArtifactWriteOptions {
-                                    redacted: true,
-                                    lossy: true,
+                                    redacted: changed,
+                                    lossy: false,
                                     truncated,
                                 },
                             )
@@ -3267,11 +3321,14 @@ impl Engine {
                     Some(attempt),
                     Some(&relative),
                     &filename,
-                    media_type,
+                    &media_type,
                     ArtifactPrivacy::Public,
                     &bytes,
                     options,
                 )?;
+                if record.path.is_empty() {
+                    continue;
+                }
                 sink.emit(
                     "artifact.captured",
                     EventCategoryV2::Run,
@@ -3323,8 +3380,27 @@ impl Engine {
                                 Some(attempt),
                                 "screenshot",
                                 &captured.extension,
+                                &captured.media_type,
                                 &captured.bytes,
                             ) {
+                                Ok(record) if record.path.is_empty() => {
+                                    let decision = CaptureDecision {
+                                        selector: String::from("screenshot"),
+                                        test_id: Some(test.name.clone()),
+                                        attempt: Some(attempt),
+                                        status: CaptureStatus::Skipped,
+                                        artifact_id: None,
+                                        path: None,
+                                        reason: Some(String::from("size_limit")),
+                                        remediation: None,
+                                    };
+                                    if writer.add_capture(decision).is_err() {
+                                        outcome.degraded.push(format!(
+                                            "capture.decision_write_failed:{}",
+                                            sanitize_log_name(&test.name)
+                                        ));
+                                    }
+                                }
                                 Ok(record) => {
                                     let decision = CaptureDecision {
                                         selector: String::from("screenshot"),
@@ -3354,6 +3430,7 @@ impl Engine {
                                             "artifact_id": record.artifact_id,
                                             "path": record.path,
                                             "media_type": captured.media_type,
+                                            "truncated": record.truncated,
                                         }),
                                         None,
                                     );

@@ -726,3 +726,102 @@ fn stale_staging_without_fingerprint_recovers_with_unknown_facts_and_never_guess
     assert!(listed.iter().all(|item| item.run_id != missing_mode_id));
     cleanup(&root);
 }
+
+#[test]
+fn bundle_writer_enforces_single_bundle_count_limits_for_all_artifact_kinds() {
+    use stage_core::evidence_v2::{ArtifactLimits, ArtifactPrivacy, ArtifactWriteOptions};
+    let root = temp_root("budgets");
+    let run_id = "run-20261220T153010Z-a1b2c3d4";
+    let run = run_record(run_id, 1_790_000_010);
+    let writer = BundleWriter::create(&root, run_id, ModeId::Twin, &run).unwrap();
+    writer.set_artifact_limits(ArtifactLimits {
+        single_bytes: 8,
+        bundle_bytes: 14,
+        max_artifacts: 3,
+    });
+    writer
+        .write_text("logs/tests/smoke.stdout.log", "0123456789")
+        .unwrap();
+    let staging_log = writer.staging_dir().join("logs/tests/smoke.stdout.log");
+    assert_eq!(fs::read(&staging_log).unwrap(), b"01234567");
+
+    let visual = writer
+        .add_visual_artifact(
+            Some("smoke"),
+            Some(1),
+            "screenshot",
+            "webp",
+            "image/webp",
+            b"ABCDEFGHIJ",
+        )
+        .unwrap();
+    assert_eq!(visual.media_type, "image/webp");
+    assert_eq!(visual.bytes, 6);
+    assert!(visual.truncated);
+    assert_eq!(
+        fs::read(writer.staging_dir().join(&visual.path)).unwrap(),
+        b"ABCDEF"
+    );
+
+    let declared = writer
+        .add_artifact(
+            Some("smoke"),
+            Some(1),
+            Some("reports/blob.bin"),
+            "blob.bin",
+            "application/octet-stream",
+            ArtifactPrivacy::Public,
+            b"12345",
+            ArtifactWriteOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(declared.bytes, 0);
+    assert!(declared.truncated);
+    assert_eq!(
+        fs::read(writer.staging_dir().join(&declared.path)).unwrap(),
+        b""
+    );
+
+    let skipped = writer
+        .add_artifact(
+            Some("smoke"),
+            Some(1),
+            Some("reports/extra.bin"),
+            "extra.bin",
+            "application/octet-stream",
+            ArtifactPrivacy::Public,
+            b"x",
+            ArtifactWriteOptions::default(),
+        )
+        .unwrap();
+    assert!(skipped.path.is_empty(), "{skipped:?}");
+    assert!(skipped.truncated);
+    let overflows = writer.take_budget_overflows();
+    let reasons: Vec<&str> = overflows.iter().map(|item| item.reason.as_str()).collect();
+    assert!(reasons.contains(&"single_artifact_limit"), "{overflows:?}");
+    assert!(reasons.contains(&"bundle_limit"), "{overflows:?}");
+    assert!(reasons.contains(&"count_limit"), "{overflows:?}");
+
+    let sealed = writer
+        .seal(
+            &run,
+            &verdict_pass(&run),
+            &provenance(run_id),
+            &fingerprint(run_id),
+            &CleanupRecord::new(run_id, run_cleanup()),
+        )
+        .unwrap();
+    let manifest: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(sealed.path.join("artifacts/manifest.json")).unwrap(),
+    )
+    .unwrap();
+    let artifacts = manifest["artifacts"].as_array().unwrap();
+    assert_eq!(artifacts.len(), 2, "{manifest}");
+    let stored_total: u64 = artifacts
+        .iter()
+        .map(|artifact| artifact["bytes"].as_u64().unwrap())
+        .sum();
+    assert_eq!(stored_total, 6);
+    assert_eq!(verify_bundle(&sealed.path).unwrap().result, RunResult::Pass);
+    cleanup(&root);
+}

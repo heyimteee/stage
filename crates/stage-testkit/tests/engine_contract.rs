@@ -1953,9 +1953,11 @@ tests:
         .iter()
         .find(|artifact| artifact["source_path"] == "reports/binary.dat")
         .unwrap();
-    assert_eq!(binary_artifact["redaction"], "lossy-redacted");
+    assert_eq!(binary_artifact["redaction"], "redacted");
+    assert_eq!(binary_artifact["media_type"], "application/octet-stream");
     let binary_bytes =
         fs::read(bundle_path.join(binary_artifact["path"].as_str().unwrap())).unwrap();
+    assert!(binary_bytes.starts_with(&[0xff, 0xfe]));
     let binary_text = String::from_utf8_lossy(&binary_bytes);
     assert!(!binary_text.contains(&secret_value));
     assert!(binary_text.contains("<REDACTED>"));
@@ -2917,5 +2919,120 @@ fn recovery_global_sweep_kills_stale_ledger_processes_only_when_no_live_claim() 
         .live_processes(platform.bundle().probe.as_ref())
         .unwrap()
         .is_empty());
+    let _ignored = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn non_utf8_declared_artifact_is_stored_as_binary_without_lossy_redaction() {
+    let yaml = r#"
+version: 1
+name: demo
+modes:
+  allowed: [twin]
+  default: twin
+tests:
+  - name: binary
+    run: ./tests/binary.sh
+    timeout: 10s
+    artifacts:
+      - path: reports/blob.bin
+        required: true
+"#;
+    let script = "#!/bin/sh\nset -eu\nmkdir -p \"$STAGE_WORKSPACE/reports\"\nprintf '\\377\\000\\376\\001binary' > \"$STAGE_WORKSPACE/reports/blob.bin\"\nexit 0\n";
+    let (root, _project, loaded) =
+        project_with("binary-artifact", yaml, &[("tests/binary.sh", script)]);
+    let plan = plan_for(&loaded, ModeId::Twin);
+    let platform = FakePlatform::new(1_790_003_300);
+    let roots = EngineRoots::under(&root);
+    let engine = Engine::new(roots.clone(), platform.bundle());
+    let outcome = engine
+        .run_test(&request(
+            "run-20261220T155500Z-a1b2c3d4",
+            &loaded,
+            plan,
+            ModeId::Twin,
+        ))
+        .unwrap();
+    assert!(outcome.envelope.ok, "{:?}", outcome.envelope.errors);
+    let bundle_path = outcome.bundle_path.unwrap();
+    let manifest: Value = serde_json::from_str(
+        &fs::read_to_string(bundle_path.join("artifacts/manifest.json")).unwrap(),
+    )
+    .unwrap();
+    let artifact = manifest["artifacts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|artifact| artifact["source_path"] == "reports/blob.bin")
+        .unwrap();
+    assert_eq!(artifact["media_type"], "application/octet-stream");
+    assert_eq!(artifact["redaction"], "none");
+    assert_eq!(artifact["truncated"], false);
+    let expected = b"\xff\x00\xfe\x01binary";
+    let stored = fs::read(bundle_path.join(artifact["path"].as_str().unwrap())).unwrap();
+    assert_eq!(stored, expected);
+    assert_eq!(artifact["bytes"], expected.len() as u64);
+    assert_eq!(
+        artifact["sha256"],
+        stage_core::evidence_v2::sha256_hex(expected)
+    );
+    assert_eq!(verify_bundle(&bundle_path).unwrap().result, RunResult::Pass);
+    let _ignored = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn engine_count_budget_skips_excess_artifacts_and_warns_without_failing() {
+    use stage_core::evidence_v2::ArtifactLimits;
+    let yaml = r#"
+version: 1
+name: demo
+modes:
+  allowed: [twin]
+  default: twin
+tests:
+  - name: many
+    run: ./tests/many.sh
+    timeout: 10s
+    artifacts:
+      - path: reports/a.txt
+        required: true
+      - path: reports/b.txt
+        required: true
+      - path: reports/c.txt
+        required: true
+"#;
+    let script = "#!/bin/sh\nset -eu\nmkdir -p \"$STAGE_WORKSPACE/reports\"\nfor name in a b c; do echo \"$name\" > \"$STAGE_WORKSPACE/reports/$name.txt\"; done\nexit 0\n";
+    let (root, _project, loaded) = project_with("count-budget", yaml, &[("tests/many.sh", script)]);
+    let plan = plan_for(&loaded, ModeId::Twin);
+    let platform = FakePlatform::new(1_790_003_400);
+    let roots = EngineRoots::under(&root);
+    let engine = Engine::with_artifact_limits(
+        roots.clone(),
+        platform.bundle(),
+        ArtifactLimits {
+            single_bytes: 1024 * 1024,
+            bundle_bytes: 1024 * 1024,
+            max_artifacts: 4,
+        },
+    );
+    let outcome = engine
+        .run_test(&request(
+            "run-20261220T155600Z-a1b2c3d4",
+            &loaded,
+            plan,
+            ModeId::Twin,
+        ))
+        .unwrap();
+    assert!(outcome.envelope.ok, "{:?}", outcome.envelope.errors);
+    assert!(outcome.verdict.warnings.iter().any(|warning| {
+        warning.code == stage_core::error::ErrorCode::EvidenceArtifactBudgetExceeded
+    }));
+    let bundle_path = outcome.bundle_path.unwrap();
+    let manifest: Value = serde_json::from_str(
+        &fs::read_to_string(bundle_path.join("artifacts/manifest.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(manifest["artifacts"].as_array().unwrap().len(), 2);
+    assert_eq!(verify_bundle(&bundle_path).unwrap().result, RunResult::Pass);
     let _ignored = fs::remove_dir_all(&root);
 }

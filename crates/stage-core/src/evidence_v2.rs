@@ -774,6 +774,36 @@ impl ArtifactWriteOptions {
     }
 }
 
+pub const DEFAULT_SINGLE_ARTIFACT_BYTES: usize = 32 * 1024 * 1024;
+pub const DEFAULT_BUNDLE_ARTIFACT_BYTES: usize = 256 * 1024 * 1024;
+pub const DEFAULT_MAX_ARTIFACTS: usize = 256;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ArtifactLimits {
+    pub single_bytes: usize,
+    pub bundle_bytes: usize,
+    pub max_artifacts: usize,
+}
+
+impl Default for ArtifactLimits {
+    fn default() -> Self {
+        Self {
+            single_bytes: DEFAULT_SINGLE_ARTIFACT_BYTES,
+            bundle_bytes: DEFAULT_BUNDLE_ARTIFACT_BYTES,
+            max_artifacts: DEFAULT_MAX_ARTIFACTS,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtifactBudgetOverflow {
+    pub path: String,
+    pub reason: String,
+    pub original_bytes: u64,
+    pub stored_bytes: u64,
+    pub limit: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArtifactManifest {
     pub schema_version: u32,
@@ -1052,6 +1082,10 @@ pub struct BundleWriter {
     next_artifact_seq: Cell<u64>,
     artifacts: RefCell<Vec<ArtifactRecord>>,
     captures: RefCell<Vec<CaptureDecision>>,
+    limits: Cell<ArtifactLimits>,
+    used_bytes: Cell<usize>,
+    used_count: Cell<usize>,
+    budget_overflows: RefCell<Vec<ArtifactBudgetOverflow>>,
 }
 
 impl BundleWriter {
@@ -1080,6 +1114,10 @@ impl BundleWriter {
             next_artifact_seq: Cell::new(0),
             artifacts: RefCell::new(Vec::new()),
             captures: RefCell::new(Vec::new()),
+            limits: Cell::new(ArtifactLimits::default()),
+            used_bytes: Cell::new(0),
+            used_count: Cell::new(0),
+            budget_overflows: RefCell::new(Vec::new()),
         };
         write_atomic(
             &writer.staging_dir.join(".mode"),
@@ -1137,6 +1175,50 @@ impl BundleWriter {
     }
 
     pub fn write_bytes(&self, relative: &str, bytes: &[u8]) -> Result<(), StageError> {
+        let _ignored = self.write_budgeted(relative, bytes)?;
+        Ok(())
+    }
+
+    pub fn set_artifact_limits(&self, limits: ArtifactLimits) {
+        self.limits.set(limits);
+    }
+
+    pub fn with_artifact_limits(self, limits: ArtifactLimits) -> Self {
+        self.set_artifact_limits(limits);
+        self
+    }
+
+    pub fn take_budget_overflows(&self) -> Vec<ArtifactBudgetOverflow> {
+        self.budget_overflows
+            .try_borrow_mut()
+            .map(|mut items| std::mem::take(&mut *items))
+            .unwrap_or_default()
+    }
+
+    fn record_overflow(
+        &self,
+        path: &str,
+        reason: &str,
+        original_bytes: usize,
+        stored_bytes: usize,
+        limit: usize,
+    ) {
+        if let Ok(mut overflows) = self.budget_overflows.try_borrow_mut() {
+            overflows.push(ArtifactBudgetOverflow {
+                path: path.to_owned(),
+                reason: reason.to_owned(),
+                original_bytes: u64::try_from(original_bytes).unwrap_or(u64::MAX),
+                stored_bytes: u64::try_from(stored_bytes).unwrap_or(u64::MAX),
+                limit,
+            });
+        }
+    }
+
+    fn write_budgeted(
+        &self,
+        relative: &str,
+        bytes: &[u8],
+    ) -> Result<(Vec<u8>, bool, bool), StageError> {
         if !safe_relative(relative) {
             return Err(write_error(format!(
                 "invalid evidence-relative path '{relative}'"
@@ -1145,7 +1227,39 @@ impl BundleWriter {
         if relative == "integrity.json" || relative == ".mode" || relative.starts_with(".tmp") {
             return Err(write_error(format!("reserved evidence path '{relative}'")));
         }
-        write_atomic(&self.staging_dir.join(relative), bytes)
+        let limits = self.limits.get();
+        let used_count = self.used_count.get();
+        if used_count >= limits.max_artifacts {
+            self.record_overflow(
+                relative,
+                "count_limit",
+                bytes.len(),
+                0,
+                limits.max_artifacts,
+            );
+            return Ok((Vec::new(), true, false));
+        }
+        let used_bytes = self.used_bytes.get();
+        let remaining = limits.bundle_bytes.saturating_sub(used_bytes);
+        let allow = limits.single_bytes.min(remaining);
+        let truncated = bytes.len() > allow;
+        let stored = if truncated {
+            bytes[..allow].to_vec()
+        } else {
+            bytes.to_vec()
+        };
+        if truncated {
+            let reason = if allow < limits.single_bytes {
+                "bundle_limit"
+            } else {
+                "single_artifact_limit"
+            };
+            self.record_overflow(relative, reason, bytes.len(), stored.len(), allow);
+        }
+        write_atomic(&self.staging_dir.join(relative), &stored)?;
+        self.used_bytes.set(used_bytes.saturating_add(stored.len()));
+        self.used_count.set(used_count.saturating_add(1));
+        Ok((stored, truncated, true))
     }
 
     pub fn append_event(&self, event: &mut RunEvent) -> Result<(), StageError> {
@@ -1194,25 +1308,27 @@ impl BundleWriter {
         self.next_artifact_seq.set(seq);
         let artifact_id = format!("a-{seq:03}");
         let relative = format!("artifacts/{artifact_id}_{}", sanitize_filename(filename));
-        self.write_bytes(&relative, bytes)?;
+        let (stored, budget_truncated, admitted) = self.write_budgeted(&relative, bytes)?;
         let record = ArtifactRecord {
             artifact_id,
             test_id: test_id.map(str::to_owned),
             attempt,
             selector: None,
             source_path: source_path.map(str::to_owned),
-            path: relative,
+            path: if admitted { relative } else { String::new() },
             media_type: media_type.to_owned(),
-            bytes: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
-            sha256: sha256_hex(bytes),
+            bytes: u64::try_from(stored.len()).unwrap_or(u64::MAX),
+            sha256: sha256_hex(&stored),
             privacy_class,
             redaction: options.redaction_label(),
-            truncated: options.truncated,
+            truncated: options.truncated || budget_truncated,
         };
-        self.artifacts
-            .try_borrow_mut()
-            .map_err(|_| write_error("artifact store is busy"))?
-            .push(record.clone());
+        if admitted {
+            self.artifacts
+                .try_borrow_mut()
+                .map_err(|_| write_error("artifact store is busy"))?
+                .push(record.clone());
+        }
         Ok(record)
     }
 
@@ -1223,6 +1339,7 @@ impl BundleWriter {
         attempt: Option<u32>,
         selector: &str,
         extension: &str,
+        media_type: &str,
         bytes: &[u8],
     ) -> Result<ArtifactRecord, StageError> {
         let seq = self.next_artifact_seq.get().saturating_add(1);
@@ -1234,25 +1351,31 @@ impl BundleWriter {
         } else {
             format!("screenshots/{artifact_id}.{ext}")
         };
-        self.write_bytes(&relative, bytes)?;
+        let (stored, budget_truncated, admitted) = self.write_budgeted(&relative, bytes)?;
         let record = ArtifactRecord {
             artifact_id,
             test_id: test_id.map(str::to_owned),
             attempt,
             selector: Some(selector.to_owned()),
             source_path: None,
-            path: relative,
-            media_type: String::from("image/png"),
-            bytes: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
-            sha256: sha256_hex(bytes),
+            path: if admitted { relative } else { String::new() },
+            media_type: if media_type.is_empty() {
+                String::from("application/octet-stream")
+            } else {
+                media_type.to_owned()
+            },
+            bytes: u64::try_from(stored.len()).unwrap_or(u64::MAX),
+            sha256: sha256_hex(&stored),
             privacy_class: ArtifactPrivacy::SensitiveVisual,
             redaction: String::from("none"),
-            truncated: false,
+            truncated: budget_truncated,
         };
-        self.artifacts
-            .try_borrow_mut()
-            .map_err(|_| write_error("artifact store is busy"))?
-            .push(record.clone());
+        if admitted {
+            self.artifacts
+                .try_borrow_mut()
+                .map_err(|_| write_error("artifact store is busy"))?
+                .push(record.clone());
+        }
         Ok(record)
     }
 
