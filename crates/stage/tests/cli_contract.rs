@@ -1,0 +1,605 @@
+use serde_json::Value;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn binary() -> &'static str {
+    env!("CARGO_BIN_EXE_stage")
+}
+
+fn temp_root(name: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let seq = COUNTER.fetch_add(1, Ordering::SeqCst);
+    let root = std::env::temp_dir().join(format!(
+        "stage-cli-{name}-{}-{nanos}-{seq}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&root).expect("temp root");
+    root
+}
+
+fn cleanup(root: &Path) {
+    let _ = fs::remove_dir_all(root);
+}
+
+fn run(root: &Path, args: &[&str]) -> (i32, Value, String, String) {
+    let config_missing = root.join("no-config.toml");
+    let output = Command::new(binary())
+        .args(args)
+        .current_dir(root)
+        .env("HOME", root)
+        .env("XDG_CONFIG_HOME", root.join("config"))
+        .env("XDG_RUNTIME_DIR", root.join("run"))
+        .env("XDG_STATE_HOME", root.join("state"))
+        .env("XDG_CACHE_HOME", root.join("cache"))
+        .env("STAGE_CONFIG", &config_missing)
+        .env_remove("STAGE_FILE")
+        .env_remove("STAGE_MODE")
+        .env_remove("STAGE_MODES")
+        .env_remove("STAGE_PROFILE")
+        .output()
+        .expect("run stage");
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    let json = serde_json::from_str::<Value>(stdout.trim())
+        .unwrap_or_else(|error| panic!("stdout is not JSON ({error}): {stdout}\nstderr: {stderr}"));
+    (output.status.code().unwrap_or(-1), json, stdout, stderr)
+}
+
+fn write_fixture(root: &Path) {
+    fs::create_dir_all(root.join("tests")).expect("tests dir");
+    fs::create_dir_all(root.join("fixtures/home")).expect("fixtures dir");
+    fs::write(root.join("tests/smoke.sh"), "#!/bin/sh\nexit 0\n").expect("script");
+    fs::write(root.join("fixtures/home/prefs.txt"), "seed\n").expect("fixture");
+}
+
+fn valid_yaml() -> &'static str {
+    r#"
+version: 1
+name: demo
+modes:
+  allowed: [shadow, twin, bare]
+  default: twin
+environment:
+  locale: en_US.UTF-8
+  timezone: UTC
+  keyboard_layout: US
+  fixture_home: ./fixtures/home
+secrets:
+  API_TOKEN:
+    from: host-env
+    name: STAGE_API_TOKEN
+tests:
+  - name: smoke
+    run: ./tests/smoke.sh
+    args: ["--suite", "smoke"]
+    timeout: 2m
+    requires: [gui, clipboard]
+    artifacts:
+      - path: reports/
+        required: true
+    on_failure: [screenshot, logs]
+"#
+}
+
+#[test]
+fn modes_json_reports_closed_catalog_metadata_availability_and_reasons() {
+    let root = temp_root("modes");
+    let (code, value, stdout, _) = run(&root, &["modes", "--json"]);
+    assert_eq!(code, 0);
+    assert_eq!(value["ok"], true);
+    assert_eq!(value["schema_version"], 1);
+    assert_eq!(value["operation"], "stage.modes");
+    value["cleanup"].get("status").expect("cleanup status");
+    let result = &value["result"];
+    assert_eq!(result["schema_version"], 1);
+    assert_eq!(result["capability_catalog_version"], "1");
+    let capabilities = result["capabilities"].as_array().expect("capabilities");
+    let ids: Vec<&str> = capabilities
+        .iter()
+        .map(|entry| entry["id"].as_str().expect("id"))
+        .collect();
+    assert_eq!(
+        ids,
+        vec![
+            "gui",
+            "app-launch",
+            "app-foreground",
+            "capture-screenshot",
+            "capture-recording",
+            "ax",
+            "pointer-input",
+            "keyboard-input",
+            "input-unicode",
+            "real-cursor",
+            "clipboard",
+            "notifications",
+            "notifications-dismiss",
+            "locale",
+            "network-loopback",
+            "external-network",
+            "audio-output",
+            "isolated-session",
+            "tcc-isolated",
+            "full-sip",
+            "physical-panel",
+            "hardware-notch",
+            "virtual-display",
+            "bare-trim"
+        ]
+    );
+    let modes = result["modes"].as_array().expect("modes");
+    assert_eq!(modes.len(), 3);
+    let shadow = modes.iter().find(|mode| mode["id"] == "shadow").unwrap();
+    assert_eq!(shadow["available"], false);
+    assert_eq!(shadow["reason_code"], "policy.shadow_disabled");
+    assert_eq!(shadow["isolation"]["level"], "console_session");
+    assert_eq!(shadow["memory"]["class"], "incremental");
+    assert_eq!(shadow["display"]["physical"], true);
+    assert!(shadow["remediation"]["steps"].as_array().is_some());
+
+    let twin = modes.iter().find(|mode| mode["id"] == "twin").unwrap();
+    assert_eq!(twin["available"], true);
+    assert_eq!(twin["isolation"]["level"], "dedicated_account");
+    assert_eq!(twin["display"]["width_pt"], 1800);
+    assert_eq!(twin["display"]["height_pt"], 1169);
+    assert_eq!(twin["display"]["backing_scale"], 2);
+    assert_eq!(twin["display"]["refresh_hz"], 120);
+    assert_eq!(twin["memory"]["at_rest_mb"], 0);
+
+    let bare = modes.iter().find(|mode| mode["id"] == "bare").unwrap();
+    assert_eq!(bare["available"], false);
+    assert_eq!(bare["reason_code"], "capability.sip_posture_mismatch");
+    assert_eq!(bare["memory"]["class"], "low");
+    assert_eq!(bare["memory"]["target_active_mb"], 550);
+    assert_eq!(bare["memory"]["measurement"], "not_measured");
+    assert_eq!(
+        bare["capabilities"]["audio-output"]["reason_code"],
+        "capability.missing"
+    );
+    assert_eq!(bare["capabilities"]["physical-panel"]["available"], false);
+
+    let (code, value, _, _) = run(&root, &["modes", "--mode", "bare", "--json"]);
+    assert_eq!(code, 7);
+    assert_eq!(value["ok"], false);
+    assert_eq!(
+        value["errors"][0]["code"],
+        "capability.sip_posture_mismatch"
+    );
+    assert_eq!(value["error_code"], "error");
+
+    let (code, value, _, _) = run(&root, &["modes", "--mode", "shadow", "--json"]);
+    assert_eq!(code, 97);
+    assert_eq!(value["error_code"], "refused");
+    assert_eq!(value["errors"][0]["code"], "policy.shadow_disabled");
+
+    let stdout_text = stdout;
+    assert!(!stdout_text.contains(&root.to_string_lossy().into_owned()));
+    cleanup(&root);
+}
+
+#[test]
+fn validate_and_plan_invalid_manifest_report_all_diagnostics_sorted_in_envelope_exit_2() {
+    let root = temp_root("invalid");
+    fs::write(
+        root.join("Stagefile.yaml"),
+        r#"
+version: 2
+name: Bad_Name
+unknown_key: true
+modes:
+  allowed: [shadow, nope]
+  default: bare
+environment:
+  fixture_home: ../escape
+tests:
+  - name: smoke
+    run: /absolute/script.sh
+    timeout: 42h
+    requires: [gui, input-targeted]
+    depends_on: [ghost]
+    retries:
+      max: 5
+    on_failure: [bogus]
+  - name: smoke
+    run: ./tests/smoke.sh
+"#,
+    )
+    .expect("write bad manifest");
+    for args in [vec!["validate", "--json"], vec!["plan", "--json"]] {
+        let (code, value, stdout, _) = run(&root, &args);
+        assert_eq!(code, 2, "{args:?}: {stdout}");
+        assert_eq!(value["ok"], false);
+        assert_eq!(value["schema_version"], 1);
+        assert_eq!(value["error_code"], "error");
+        let errors = value["errors"].as_array().expect("errors");
+        assert!(errors.len() >= 10, "{errors:#?}");
+        let primary = value["primary_error_id"].as_str().unwrap();
+        assert_eq!(primary, errors[0]["id"].as_str().unwrap());
+        for error in errors {
+            assert_eq!(error["class"], "user_error");
+            assert!(error["code"].as_str().unwrap().starts_with("config."));
+            assert!(error["details"]["pointer"].as_str().is_some());
+            assert_eq!(error["retry"]["eligible"], false);
+            assert_eq!(error["retryable"], false);
+        }
+        let result = &value["result"];
+        if args[0] == "plan" {
+            assert_eq!(result["plan_version"], 1);
+            assert_eq!(result["plan_hash"], Value::Null);
+        } else {
+            assert_eq!(result["schema_version"], 1);
+            assert_eq!(result["valid"], false);
+        }
+        let diagnostics = result["diagnostics"].as_array().expect("diagnostics");
+        let pointers: Vec<&str> = diagnostics
+            .iter()
+            .map(|diagnostic| diagnostic["pointer"].as_str().expect("pointer"))
+            .collect();
+        let mut sorted = pointers.clone();
+        sorted.sort();
+        assert_eq!(pointers, sorted, "diagnostics must be sorted by pointer");
+        let codes: Vec<&str> = diagnostics
+            .iter()
+            .map(|diagnostic| diagnostic["code"].as_str().expect("code"))
+            .collect();
+        for expected in [
+            "config.manifest_version_unsupported",
+            "config.mode_unknown",
+            "config.mode_not_allowed",
+            "config.manifest_path_escape",
+            "config.timeout_out_of_range",
+            "config.manifest_schema_invalid",
+            "config.dependency_unknown",
+            "config.duplicate_test_name",
+            "config.retry_policy_invalid",
+        ] {
+            assert!(codes.contains(&expected), "missing {expected}: {codes:?}");
+        }
+        assert!(!stdout.contains(&root.to_string_lossy().into_owned()));
+    }
+    cleanup(&root);
+}
+
+#[test]
+fn validate_is_deterministic_and_contains_no_host_paths() {
+    let root = temp_root("validate-ok");
+    write_fixture(&root);
+    fs::write(root.join("Stagefile.yaml"), valid_yaml()).expect("manifest");
+    let (code, first, stdout_a, _) = run(&root, &["validate", "--json"]);
+    let (code_b, second, stdout_b, _) = run(&root, &["validate", "--json"]);
+    assert_eq!(code, 0);
+    assert_eq!(code_b, 0);
+    assert_eq!(stdout_a, stdout_b);
+    assert_eq!(first, second);
+    assert_eq!(first["ok"], true);
+    assert_eq!(first["result"]["valid"], true);
+    assert_eq!(first["result"]["diagnostics"], serde_json::json!([]));
+    assert_eq!(first["result"]["manifest"]["path"], "Stagefile.yaml");
+    assert_eq!(
+        first["result"]["manifest"]["sha256"]
+            .as_str()
+            .unwrap()
+            .len(),
+        64
+    );
+    assert!(!stdout_a.contains(&root.to_string_lossy().into_owned()));
+    assert!(!stdout_a.contains("/home/"));
+    cleanup(&root);
+}
+
+#[test]
+fn plan_lock_frozen_probe_and_hashing_are_deterministic() {
+    let root = temp_root("plan");
+    write_fixture(&root);
+    fs::write(root.join("Stagefile.yaml"), valid_yaml()).expect("manifest");
+    let (code, plan_a, stdout_a, _) = run(&root, &["plan", "--json"]);
+    let (_, plan_b, stdout_b, _) = run(&root, &["plan", "--json"]);
+    assert_eq!(code, 0);
+    assert_eq!(stdout_a, stdout_b);
+    assert_eq!(plan_a, plan_b);
+    assert_eq!(plan_a["ok"], true);
+    let plan = &plan_a["result"];
+    assert_eq!(plan["plan_version"], 1);
+    let hash = plan["plan_hash"].as_str().expect("plan hash");
+    assert!(hash.starts_with("sha256:"));
+    assert_eq!(hash.len(), 7 + 64);
+    assert_eq!(plan["manifest"]["path"], "Stagefile.yaml");
+    assert_eq!(plan["requested"]["modes"], serde_json::json!(["twin"]));
+    assert_eq!(plan["requested"]["profile"], "default");
+    assert_eq!(plan["lock"]["status"], "missing");
+    assert_eq!(plan["environment"]["locale"], "en_US.UTF-8");
+    assert_eq!(plan["environment"]["timezone"], "UTC");
+    assert_eq!(plan["environment"]["keyboard_layout"], "US");
+    assert_eq!(plan["secrets"][0]["env"], "API_TOKEN");
+    assert_eq!(plan["secrets"][0]["from"], "host-env");
+    assert_eq!(plan["tests"][0]["name"], "smoke");
+    assert_eq!(plan["tests"][0]["order"], 1);
+    assert_eq!(plan["tests"][0]["timeout_ms"], 120000);
+    assert_eq!(plan["tests"][0]["attempts"], 1);
+    assert_eq!(plan["matrix"][0]["supported"], true);
+    assert_eq!(plan["matrix"][0]["tests"][0]["status"], "runnable");
+    assert!(!stdout_a.contains("STAGE_API_TOKEN="));
+    assert!(!stdout_a.contains(&root.to_string_lossy().into_owned()));
+
+    let (code, lock_value, _, _) = run(&root, &["lock", "--json"]);
+    assert_eq!(code, 0);
+    assert_eq!(lock_value["ok"], true);
+    assert_eq!(lock_value["result"]["path"], "Stagefile.lock");
+    assert_eq!(lock_value["result"]["plan_hash"], hash);
+    assert_eq!(lock_value["result"]["lockfile_version"], 1);
+    assert_eq!(lock_value["result"]["capability_catalog_version"], "1");
+    let lock_file: Value =
+        serde_json::from_str(&fs::read_to_string(root.join("Stagefile.lock")).expect("lock file"))
+            .expect("lock json");
+    assert_eq!(lock_file["plan_hash"], hash);
+    assert!(lock_file["files"]["tests/smoke.sh"]
+        .as_str()
+        .unwrap()
+        .starts_with("sha256:"));
+    assert!(lock_file["files"]["fixtures/home"]
+        .as_str()
+        .unwrap()
+        .starts_with("sha256:"));
+    let lock_text = fs::read_to_string(root.join("Stagefile.lock")).expect("lock text");
+    assert!(!lock_text.contains("STAGE_API_TOKEN="));
+    assert!(!lock_text.contains(&root.to_string_lossy().into_owned()));
+
+    let (code, frozen, _, _) = run(&root, &["plan", "--json", "--frozen"]);
+    assert_eq!(code, 0);
+    assert_eq!(frozen["result"]["lock"]["status"], "current");
+    assert_eq!(frozen["result"]["plan_hash"], hash);
+
+    let (code, probed, _, _) = run(&root, &["plan", "--json", "--probe"]);
+    assert_eq!(code, 0);
+    assert_eq!(probed["result"]["plan_hash"], hash);
+    assert_eq!(probed["result"]["probe"]["probed"], true);
+
+    fs::write(root.join("tests/smoke.sh"), "#!/bin/sh\necho changed\n").expect("change script");
+    let (code, stale, _, _) = run(&root, &["plan", "--json", "--frozen"]);
+    assert_eq!(code, 2);
+    assert_eq!(stale["ok"], false);
+    assert_eq!(stale["errors"][0]["code"], "config.plan_stale");
+    let (code, stale_plan, _, _) = run(&root, &["plan", "--json"]);
+    assert_eq!(code, 0);
+    assert_eq!(stale_plan["result"]["lock"]["status"], "stale");
+    assert_ne!(stale_plan["result"]["plan_hash"], hash);
+
+    fs::write(
+        root.join("Stagefile.yaml"),
+        valid_yaml().replace(
+            "secrets:",
+            "profiles:\n  default:\n    golden_home: false\n  alt:\n    golden_home: false\nsecrets:",
+        ),
+    )
+    .expect("profiles manifest");
+    let (_, base_profile, _, _) = run(
+        &root,
+        &["plan", "--mode", "twin", "--profile", "default", "--json"],
+    );
+    let (_, alt_profile, _, _) = run(
+        &root,
+        &["plan", "--mode", "twin", "--profile", "alt", "--json"],
+    );
+    assert_ne!(
+        base_profile["result"]["plan_hash"],
+        alt_profile["result"]["plan_hash"]
+    );
+    assert!(alt_profile["result"]["profile"]["name"] == "alt");
+    cleanup(&root);
+}
+
+#[test]
+fn plan_refuses_missing_capabilities_exit_7_and_incompatible_options_exit_2() {
+    let root = temp_root("refusals");
+    write_fixture(&root);
+    fs::write(
+        root.join("Stagefile.yaml"),
+        r#"
+version: 1
+name: demo
+modes:
+  allowed: [shadow, twin, bare]
+  default: shadow
+tests:
+  - name: pointer
+    run: ./tests/smoke.sh
+    requires: [gui, pointer-input, external-network]
+"#,
+    )
+    .expect("manifest");
+    let (code, value, _, _) = run(&root, &["plan", "--mode", "shadow", "--json"]);
+    assert_eq!(code, 7);
+    assert_eq!(value["ok"], false);
+    assert!(value["errors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|error| error["code"] == "capability.missing"));
+    let plan = &value["result"];
+    assert!(plan["refusals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|refusal| refusal["capability"] == "pointer-input"));
+    assert_eq!(plan["matrix"][0]["tests"][0]["status"], "not_applicable");
+    assert_eq!(
+        plan["matrix"][0]["tests"][0]["reason"],
+        "capability.missing"
+    );
+
+    fs::write(
+        root.join("Stagefile.yaml"),
+        r#"
+version: 1
+name: demo
+modes:
+  allowed: [shadow, twin]
+  default: shadow
+environment:
+  display: 1800x1169@120
+profiles:
+  default:
+    golden_home: true
+    permissions: [accessibility]
+    stage_profile:
+      preset: realistic
+tests:
+  - name: smoke
+    run: ./tests/smoke.sh
+"#,
+    )
+    .expect("manifest");
+    let (code, value, _, _) = run(&root, &["plan", "--mode", "shadow", "--json"]);
+    assert_eq!(code, 2);
+    assert!(value["errors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|error| error["code"] == "config.mode_incompatible_option"));
+    assert!(value["result"]["refusals"].as_array().unwrap().len() >= 4);
+
+    fs::write(
+        root.join("Stagefile.yaml"),
+        r#"
+version: 1
+name: demo
+modes:
+  allowed: [twin, bare]
+  default: twin
+tests:
+  - name: smoke
+    run: ./tests/smoke.sh
+"#,
+    )
+    .expect("bare manifest");
+    let (code, base, _, _) = run(&root, &["plan", "--mode", "bare", "--json"]);
+    assert_eq!(code, 0);
+    let (code, probed, _, _) = run(&root, &["plan", "--mode", "bare", "--probe", "--json"]);
+    assert_eq!(code, 7);
+    assert_eq!(
+        probed["errors"][0]["code"],
+        "capability.sip_posture_mismatch"
+    );
+    assert_eq!(probed["result"]["plan_hash"], base["result"]["plan_hash"]);
+
+    let (code, value, _, _) = run(&root, &["plan", "--mode", "nope", "--json"]);
+    assert_eq!(code, 2);
+    assert_eq!(value["errors"][0]["code"], "config.mode_unknown");
+    let (code, value, _, _) = run(&root, &["plan", "--profile", "missing", "--json"]);
+    assert_eq!(code, 2);
+    assert_eq!(value["errors"][0]["code"], "config.profile_unknown");
+    let (code, value, _, _) = run(
+        &root,
+        &["plan", "--mode", "twin", "--modes", "twin,bare", "--json"],
+    );
+    assert_eq!(code, 2);
+    assert_eq!(value["errors"][0]["code"], "config.option_conflict");
+    cleanup(&root);
+}
+
+#[test]
+fn doctor_json_is_deterministic_read_only_and_redacted() {
+    let root = temp_root("doctor");
+    let before: Vec<_> = fs::read_dir(&root)
+        .unwrap()
+        .flat_map(|entry| entry.ok())
+        .map(|entry| entry.file_name())
+        .collect();
+    let (code, first, stdout_a, _) = run(&root, &["doctor", "--json"]);
+    let (code_b, second, stdout_b, _) = run(&root, &["doctor", "--json"]);
+    assert_eq!(code, 0, "{stdout_a}");
+    assert_eq!(code_b, 0);
+    assert_eq!(stdout_a, stdout_b);
+    assert_eq!(first, second);
+    assert_eq!(first["ok"], true);
+    assert_eq!(first["operation"], "stage.doctor");
+    let result = &first["result"];
+    assert_eq!(result["schema_version"], 2);
+    assert_eq!(result["kind"], "doctor");
+    assert_eq!(result["offline"], false);
+    let checks = result["checks"].as_array().expect("checks");
+    assert!(!checks.is_empty());
+    let ids: Vec<&str> = checks
+        .iter()
+        .map(|check| check["id"].as_str().unwrap())
+        .collect();
+    let mut sorted = ids.clone();
+    sorted.sort();
+    assert_eq!(ids, sorted);
+    assert!(checks.iter().all(|check| check["duration_ms"] == 0));
+    assert!(checks
+        .iter()
+        .any(|check| check["id"] == "contract.error_catalog" && check["status"] == "pass"));
+    assert!(checks
+        .iter()
+        .any(|check| check["id"] == "mode.bare" || check["id"] == "modes.contract"));
+    let after: Vec<_> = fs::read_dir(&root)
+        .unwrap()
+        .flat_map(|entry| entry.ok())
+        .map(|entry| entry.file_name())
+        .collect();
+    assert_eq!(before, after, "doctor must not write files");
+    let root_text = root.to_string_lossy().into_owned();
+    assert!(!stdout_a.contains(&root_text));
+    assert!(!stdout_a.contains("/home/"));
+    assert!(!stdout_a.contains("/Users/"));
+    assert!(!stdout_a.contains("tristan"));
+
+    let (code, value, _, _) = run(&root, &["doctor", "--mode", "bare", "--json"]);
+    assert_eq!(code, 7);
+    assert_eq!(value["ok"], false);
+    assert!(value["errors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|error| error["code"] == "capability.sip_posture_mismatch"));
+    assert!(value["result"]["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|check| check["id"] == "mode.bare" && check["status"] == "fail"));
+    cleanup(&root);
+}
+
+#[test]
+fn usage_errors_with_json_use_canonical_envelope_and_exit_2() {
+    let root = temp_root("usage");
+    let output = Command::new(binary())
+        .args(["--json", "plan", "--not-a-flag"])
+        .current_dir(&root)
+        .env("HOME", &root)
+        .output()
+        .expect("run stage");
+    assert_eq!(output.status.code(), Some(2));
+    let value: Value = serde_json::from_slice(&output.stdout).expect("json");
+    assert_eq!(value["ok"], false);
+    assert_eq!(value["schema_version"], 1);
+    assert_eq!(value["error_code"], "error");
+    assert_eq!(value["errors"][0]["code"], "config.usage_invalid");
+    assert_eq!(value["errors"][0]["class"], "user_error");
+    assert_eq!(value["errors"][0]["phase"], "parse");
+    cleanup(&root);
+}
+
+#[test]
+fn existing_v0_profile_commands_still_work() {
+    let root = temp_root("v0");
+    let output = Command::new(binary())
+        .args(["--json", "profile", "catalog"])
+        .current_dir(&root)
+        .env("HOME", &root)
+        .output()
+        .expect("run stage");
+    assert_eq!(output.status.code(), Some(0));
+    let value: Value = serde_json::from_slice(&output.stdout).expect("json");
+    assert!(value.as_array().is_some_and(|items| !items.is_empty()));
+    cleanup(&root);
+}

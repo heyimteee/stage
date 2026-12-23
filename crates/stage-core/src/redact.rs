@@ -1,8 +1,3 @@
-//! Shared versioned redactor for errors, envelopes, events, doctor diagnostics and exports.
-//! Redaction runs before any sink: home paths become `<HOME>`, user/account names `<USER>`,
-//! host identifiers/private addresses/email become `<STAGE_HOST>`, temp paths `<TMP>`, and
-//! bearer/api-key/key-value secrets become `<REDACTED>`.
-
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -78,8 +73,7 @@ fn private_host_re() -> &'static Regex {
 fn email_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
-            .expect("email regex")
+        Regex::new(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b").expect("email regex")
     })
 }
 
@@ -113,9 +107,7 @@ impl Redactor {
             .into_iter()
             .map(|user| user.trim().to_owned())
             .filter(|user| !user.is_empty())
-            .filter_map(|user| {
-                Regex::new(&format!(r"(?i)\b{}\b", regex::escape(&user))).ok()
-            })
+            .filter_map(|user| Regex::new(&format!(r"(?i)\b{}\b", regex::escape(&user))).ok())
             .collect();
         Self {
             home_paths: homes,
@@ -273,13 +265,10 @@ fn merge_counts(target: &mut BTreeMap<String, u64>, source: BTreeMap<String, u64
     }
 }
 
-/// Recursively redact a JSON value. Home paths become `<HOME>`, standalone console-user mentions
-/// become `<USER>`, and secrets become `<REDACTED>`.
 pub fn redact_value(value: &Value, console_user: &str, home_dir: &str) -> Value {
     Redactor::for_single_user(console_user, home_dir).scrub_value(value)
 }
 
-/// Scrub a plain text string with the single-user redactor.
 pub fn redact_str(text: &str, console_user: &str, home_dir: &str) -> String {
     Redactor::for_single_user(console_user, home_dir).scrub_str(text)
 }
@@ -327,7 +316,14 @@ mod tests {
         assert_eq!(report.rules_version, REDACTION_RULES_VERSION);
         assert_eq!(report.applied_at, 42);
         assert!(report.counts_by_rule.get("home_path").copied().unwrap_or(0) >= 1);
-        assert!(report.counts_by_rule.get("known_secret").copied().unwrap_or(0) >= 1);
+        assert!(
+            report
+                .counts_by_rule
+                .get("known_secret")
+                .copied()
+                .unwrap_or(0)
+                >= 1
+        );
         assert_eq!(scrubbed["password"], "<REDACTED>");
         assert_eq!(scrubbed["safe"], "generic text");
     }

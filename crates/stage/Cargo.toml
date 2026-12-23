@@ -11,6 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 stage-core = { path = "../stage-core" }
+stage-project = { path = "../stage-project" }
 stage-rfb = { path = "../stage-rfb" }
 serde_json = "1"
 anyhow = "1"

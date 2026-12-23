@@ -7,9 +7,10 @@ pub mod apply;
 pub mod approvals;
 pub mod composite;
 pub mod config;
+pub mod doctor;
+pub mod error;
 pub mod events;
 pub mod evidence;
-pub mod error;
 pub mod export;
 pub mod guard;
 pub mod helper;
@@ -22,6 +23,7 @@ pub mod redact;
 pub mod registry;
 pub mod rpc;
 pub mod shadow;
+pub mod stagefile;
 
 pub use config::Config;
 

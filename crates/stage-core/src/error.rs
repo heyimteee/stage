@@ -1,99 +1,76 @@
-//! Area 01 canonical error contract: closed taxonomy, dotted code catalog, retry and remediation
-//! decisions, cleanup/partial-state reporting, deterministic aggregation and shared envelope.
-
-use serde::{Deserialize, Serialize};
+use serde::de;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{json, Map, Value};
 use std::fmt;
 
 pub const ENVELOPE_SCHEMA_VERSION: u32 = 1;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ErrorClass {
-    ProductFailure,
-    HarnessFailure,
-    EnvironmentFailure,
-    CapabilityFailure,
-    UserError,
-    PolicyRefusal,
-    Timeout,
-    Cancelled,
-    CleanupFailure,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum RetryPolicyKind {
+    Never,
+    Conditional,
+    Declared,
 }
 
-impl ErrorClass {
-    pub const ALL: [ErrorClass; 9] = [
-        ErrorClass::ProductFailure,
-        ErrorClass::HarnessFailure,
-        ErrorClass::EnvironmentFailure,
-        ErrorClass::CapabilityFailure,
-        ErrorClass::UserError,
-        ErrorClass::PolicyRefusal,
-        ErrorClass::Timeout,
-        ErrorClass::Cancelled,
-        ErrorClass::CleanupFailure,
-    ];
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            ErrorClass::ProductFailure => "product_failure",
-            ErrorClass::HarnessFailure => "harness_failure",
-            ErrorClass::EnvironmentFailure => "environment_failure",
-            ErrorClass::CapabilityFailure => "capability_failure",
-            ErrorClass::UserError => "user_error",
-            ErrorClass::PolicyRefusal => "policy_refusal",
-            ErrorClass::Timeout => "timeout",
-            ErrorClass::Cancelled => "cancelled",
-            ErrorClass::CleanupFailure => "cleanup_failure",
-        }
-    }
-
-    /// Aggregation precedence rank: cleanup outranks everything, product is last.
-    pub fn rank(self) -> u8 {
-        match self {
-            ErrorClass::CleanupFailure => 1,
-            ErrorClass::PolicyRefusal => 2,
-            ErrorClass::CapabilityFailure => 3,
-            ErrorClass::EnvironmentFailure => 4,
-            ErrorClass::HarnessFailure => 5,
-            ErrorClass::Timeout => 6,
-            ErrorClass::Cancelled => 7,
-            ErrorClass::UserError => 8,
-            ErrorClass::ProductFailure => 9,
-        }
-    }
-
-    pub fn default_exit_code(self) -> u8 {
-        match self {
-            ErrorClass::ProductFailure => 1,
-            ErrorClass::HarnessFailure => 5,
-            ErrorClass::EnvironmentFailure => 6,
-            ErrorClass::CapabilityFailure => 7,
-            ErrorClass::UserError => 2,
-            ErrorClass::PolicyRefusal => 97,
-            ErrorClass::Timeout => 98,
-            ErrorClass::Cancelled => 9,
-            ErrorClass::CleanupFailure => 70,
-        }
-    }
-
-    /// Whether this class may ever carry an eligible retry decision.
-    pub fn allows_retry(self) -> bool {
-        matches!(
-            self,
-            ErrorClass::ProductFailure | ErrorClass::EnvironmentFailure | ErrorClass::Timeout
-        )
-    }
-
-    pub fn retry_policy(self) -> RetryPolicyKind {
-        match self {
-            ErrorClass::ProductFailure => RetryPolicyKind::Declared,
-            ErrorClass::EnvironmentFailure => RetryPolicyKind::Conditional,
-            ErrorClass::Timeout => RetryPolicyKind::Conditional,
-            _ => RetryPolicyKind::Never,
-        }
-    }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ErrorClassSpec {
+    pub class: ErrorClass,
+    pub name: &'static str,
+    pub rank: u8,
+    pub exit: u8,
+    pub allows_retry: bool,
+    pub retry_policy: RetryPolicyKind,
 }
+
+macro_rules! define_error_classes {
+    ($( $variant:ident => ($name:literal, $rank:literal, $exit:literal, $allows:literal, $retry:ident) ),* $(,)?) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        pub enum ErrorClass { $($variant),* }
+
+        pub const CLASS_CATALOG: &[ErrorClassSpec] = &[
+            $(ErrorClassSpec {
+                class: ErrorClass::$variant,
+                name: $name,
+                rank: $rank,
+                exit: $exit,
+                allows_retry: $allows,
+                retry_policy: RetryPolicyKind::$retry,
+            }),*
+        ];
+
+        impl ErrorClass {
+            pub const ALL: &'static [ErrorClass] = &[$(ErrorClass::$variant),*];
+
+            pub fn spec(self) -> &'static ErrorClassSpec {
+                CLASS_CATALOG
+                    .iter()
+                    .find(|spec| spec.class == self)
+                    .unwrap_or(&CLASS_CATALOG[0])
+            }
+
+            pub fn as_str(self) -> &'static str { self.spec().name }
+            pub fn from_name(name: &str) -> Option<Self> {
+                CLASS_CATALOG.iter().find(|spec| spec.name == name).map(|spec| spec.class)
+            }
+            pub fn rank(self) -> u8 { self.spec().rank }
+            pub fn default_exit_code(self) -> u8 { self.spec().exit }
+            pub fn allows_retry(self) -> bool { self.spec().allows_retry }
+            pub fn retry_policy(self) -> RetryPolicyKind { self.spec().retry_policy }
+        }
+    };
+}
+
+define_error_classes!(
+    ProductFailure => ("product_failure", 9, 1, true, Declared),
+    HarnessFailure => ("harness_failure", 5, 5, false, Never),
+    EnvironmentFailure => ("environment_failure", 4, 6, true, Conditional),
+    CapabilityFailure => ("capability_failure", 3, 7, false, Never),
+    UserError => ("user_error", 8, 2, false, Never),
+    PolicyRefusal => ("policy_refusal", 2, 97, false, Never),
+    Timeout => ("timeout", 6, 98, true, Conditional),
+    Cancelled => ("cancelled", 7, 9, false, Never),
+    CleanupFailure => ("cleanup_failure", 1, 70, false, Never),
+);
 
 impl fmt::Display for ErrorClass {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -101,8 +78,21 @@ impl fmt::Display for ErrorClass {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+impl Serialize for ErrorClass {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for ErrorClass {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let name = String::deserialize(deserializer)?;
+        ErrorClass::from_name(&name)
+            .ok_or_else(|| de::Error::custom(format!("unknown error class '{name}'")))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Severity {
     Fatal,
     Error,
@@ -133,8 +123,25 @@ impl fmt::Display for Severity {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+impl Serialize for Severity {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for Severity {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let name = String::deserialize(deserializer)?;
+        match name.as_str() {
+            "fatal" => Ok(Severity::Fatal),
+            "error" => Ok(Severity::Error),
+            "warning" => Ok(Severity::Warning),
+            other => Err(de::Error::custom(format!("unknown severity '{other}'"))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Phase {
     Parse,
     Validate,
@@ -192,180 +199,234 @@ impl fmt::Display for Phase {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RetryPolicyKind {
-    Never,
-    Conditional,
-    Declared,
+impl Serialize for Phase {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for Phase {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let name = String::deserialize(deserializer)?;
+        match name.as_str() {
+            "parse" => Ok(Phase::Parse),
+            "validate" => Ok(Phase::Validate),
+            "plan" => Ok(Phase::Plan),
+            "preflight" => Ok(Phase::Preflight),
+            "lease" => Ok(Phase::Lease),
+            "session_start" => Ok(Phase::SessionStart),
+            "viewer" => Ok(Phase::Viewer),
+            "execute" => Ok(Phase::Execute),
+            "artifact" => Ok(Phase::Artifact),
+            "cleanup" => Ok(Phase::Cleanup),
+            "restore" => Ok(Phase::Restore),
+            "report" => Ok(Phase::Report),
+            other => Err(de::Error::custom(format!("unknown phase '{other}'"))),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CodeEntry {
+    pub id: ErrorCode,
     pub code: &'static str,
     pub class: ErrorClass,
     pub exit: u8,
     pub retry: RetryPolicyKind,
 }
 
-const fn code(
-    code: &'static str,
-    class: ErrorClass,
-    exit: u8,
-    retry: RetryPolicyKind,
-) -> CodeEntry {
-    CodeEntry {
-        code,
-        class,
-        exit,
-        retry,
+macro_rules! define_error_codes {
+    ($( $variant:ident => ($code:literal, $class:ident, $exit:literal, $retry:ident) ),* $(,)?) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+        pub enum ErrorCode { $($variant),* }
+
+        pub const ERROR_CATALOG: &[CodeEntry] = &[
+            $(CodeEntry {
+                id: ErrorCode::$variant,
+                code: $code,
+                class: ErrorClass::$class,
+                exit: $exit,
+                retry: RetryPolicyKind::$retry,
+            }),*
+        ];
+
+        impl ErrorCode {
+            pub const ALL: &'static [ErrorCode] = &[$(ErrorCode::$variant),*];
+            pub fn as_str(self) -> &'static str { self.entry().code }
+            pub fn from_code(code: &str) -> Option<Self> {
+                ERROR_CATALOG.iter().find(|entry| entry.code == code).map(|entry| entry.id)
+            }
+            pub fn entry(self) -> &'static CodeEntry {
+                ERROR_CATALOG
+                    .iter()
+                    .find(|entry| entry.id == self)
+                    .unwrap_or(&ERROR_CATALOG[0])
+            }
+            pub fn class(self) -> ErrorClass { self.entry().class }
+            pub fn exit(self) -> u8 { self.entry().exit }
+            pub fn retry_policy(self) -> RetryPolicyKind { self.entry().retry }
+        }
+    };
+}
+
+define_error_codes!(
+    ConfigInvalidToml => ("config.invalid_toml", UserError, 2, Never),
+    ConfigStagefileInvalid => ("config.stagefile_invalid", UserError, 2, Never),
+    ConfigManifestNotFound => ("config.manifest_not_found", UserError, 2, Never),
+    ConfigManifestAmbiguous => ("config.manifest_ambiguous", UserError, 2, Never),
+    ConfigManifestParseError => ("config.manifest_parse_error", UserError, 2, Never),
+    ConfigManifestSchemaInvalid => ("config.manifest_schema_invalid", UserError, 2, Never),
+    ConfigManifestVersionUnsupported => ("config.manifest_version_unsupported", UserError, 2, Never),
+    ConfigManifestPathEscape => ("config.manifest_path_escape", UserError, 2, Never),
+    ConfigModeNotAllowed => ("config.mode_not_allowed", UserError, 2, Never),
+    ConfigModeUnknown => ("config.mode_unknown", UserError, 2, Never),
+    ConfigModeAmbiguous => ("config.mode_ambiguous", UserError, 2, Never),
+    ConfigModeIncompatibleOption => ("config.mode_incompatible_option", UserError, 2, Never),
+    ConfigOptionConflict => ("config.option_conflict", UserError, 2, Never),
+    ConfigUsageInvalid => ("config.usage_invalid", UserError, 2, Never),
+    ConfigStageNotFound => ("config.stage_not_found", UserError, 2, Never),
+    ConfigRunNotFound => ("config.run_not_found", UserError, 2, Never),
+    ConfigNotInitialized => ("config.not_initialized", UserError, 2, Never),
+    ConfigProfileUnknown => ("config.profile_unknown", UserError, 2, Never),
+    ConfigProfileInvalid => ("config.profile_invalid", UserError, 2, Never),
+    ConfigDuplicateTestName => ("config.duplicate_test_name", UserError, 2, Never),
+    ConfigSecretMissing => ("config.secret_missing", UserError, 2, Never),
+    ConfigSecretProviderUnsupported => ("config.secret_provider_unsupported", UserError, 2, Never),
+    ConfigDependencyUnknown => ("config.dependency_unknown", UserError, 2, Never),
+    ConfigDependencyCycle => ("config.dependency_cycle", UserError, 2, Never),
+    ConfigTimeoutOutOfRange => ("config.timeout_out_of_range", UserError, 2, Never),
+    ConfigRetryPolicyInvalid => ("config.retry_policy_invalid", UserError, 2, Never),
+    ConfigPlanStale => ("config.plan_stale", UserError, 2, Never),
+    ConfigLockMissing => ("config.lock_missing", UserError, 2, Never),
+    ConfigBundleMissing => ("config.bundle_missing", UserError, 2, Never),
+    ConfigInteractiveRequired => ("config.interactive_required", UserError, 2, Never),
+    PolicyGuardRefused => ("policy.guard_refused", PolicyRefusal, 97, Never),
+    PolicyProtectedLabel => ("policy.protected_label", PolicyRefusal, 97, Never),
+    PolicyConsoleUserTarget => ("policy.console_user_target", PolicyRefusal, 97, Never),
+    PolicySipMutationForbidden => ("policy.sip_mutation_forbidden", PolicyRefusal, 97, Never),
+    PolicyApprovalRequired => ("policy.approval_required", PolicyRefusal, 97, Never),
+    PolicyApprovalDenied => ("policy.approval_denied", PolicyRefusal, 97, Never),
+    PolicyApprovalExpired => ("policy.approval_expired", PolicyRefusal, 97, Never),
+    PolicySelfApproval => ("policy.self_approval", PolicyRefusal, 97, Never),
+    PolicyLeaseConflict => ("policy.lease_conflict", PolicyRefusal, 97, Never),
+    PolicyLeaseOwnerMismatch => ("policy.lease_owner_mismatch", PolicyRefusal, 97, Never),
+    PolicyModeConflict => ("policy.mode_conflict", PolicyRefusal, 97, Never),
+    PolicyPeerDenied => ("policy.peer_denied", PolicyRefusal, 97, Never),
+    PolicyConfigScopeViolation => ("policy.config_scope_violation", PolicyRefusal, 97, Never),
+    PolicyHelperIdentityMismatch => ("policy.helper_identity_mismatch", PolicyRefusal, 97, Never),
+    PolicyHelperOpUnapproved => ("policy.helper_op_unapproved", PolicyRefusal, 97, Never),
+    PolicyShadowDisabled => ("policy.shadow_disabled", PolicyRefusal, 97, Never),
+    PolicyConsentMissing => ("policy.consent_missing", PolicyRefusal, 97, Never),
+    LifecycleInvalidTransition => ("lifecycle.invalid_transition", PolicyRefusal, 97, Never),
+    CapabilityMissing => ("capability.missing", CapabilityFailure, 7, Never),
+    CapabilityModeUnavailable => ("capability.mode_unavailable", CapabilityFailure, 7, Never),
+    CapabilitySipPostureMismatch => ("capability.sip_posture_mismatch", CapabilityFailure, 7, Never),
+    CapabilityLoginQuorumRequired => ("capability.login_quorum_required", CapabilityFailure, 7, Never),
+    CapabilityPhysicalPanelMissing => ("capability.physical_panel_missing", CapabilityFailure, 7, Never),
+    CapabilityRealCursorUnavailable => ("capability.real_cursor_unavailable", CapabilityFailure, 7, Never),
+    CapabilityDisplayGeometryMismatch => ("capability.display_geometry_mismatch", CapabilityFailure, 7, Never),
+    CapabilityHardwareProbeUnavailable => ("capability.hardware_probe_unavailable", CapabilityFailure, 7, Never),
+    CapabilityTccGrantMissing => ("capability.tcc_grant_missing", CapabilityFailure, 7, Never),
+    SessionNotUp => ("session.not_up", EnvironmentFailure, 3, Conditional),
+    SessionLocked => ("session.locked", EnvironmentFailure, 6, Conditional),
+    SessionAccountLocked => ("session.account_locked", EnvironmentFailure, 6, Never),
+    SessionTainted => ("session.tainted", EnvironmentFailure, 6, Never),
+    SessionLoginQuorumFailed => ("session.login_quorum_failed", EnvironmentFailure, 6, Never),
+    SessionStartFailed => ("session.start_failed", EnvironmentFailure, 6, Conditional),
+    SessionLogoutFailed => ("session.logout_failed", EnvironmentFailure, 6, Conditional),
+    SessionDrift => ("session.drift", EnvironmentFailure, 6, Conditional),
+    ViewerDisconnected => ("viewer.disconnected", EnvironmentFailure, 6, Conditional),
+    ViewerCaptureBroken => ("viewer.capture_broken", EnvironmentFailure, 4, Never),
+    ViewerDropped => ("viewer.dropped", EnvironmentFailure, 6, Never),
+    ViewerInputNotLive => ("viewer.input_not_live", EnvironmentFailure, 6, Conditional),
+    DaemonUnavailable => ("daemon.unavailable", EnvironmentFailure, 6, Conditional),
+    DaemonBusy => ("daemon.busy", EnvironmentFailure, 6, Conditional),
+    DaemonRestarted => ("daemon.restarted", EnvironmentFailure, 6, Conditional),
+    DaemonStateStale => ("daemon.state_stale", EnvironmentFailure, 6, Conditional),
+    DaemonTimeout => ("daemon.timeout", Timeout, 98, Conditional),
+    DaemonProtocolUnsupported => ("daemon.protocol_unsupported", EnvironmentFailure, 6, Never),
+    DaemonEventLogUnavailable => ("daemon.event_log_unavailable", EnvironmentFailure, 6, Never),
+    DaemonIdempotencyConflict => ("daemon.idempotency_conflict", UserError, 2, Never),
+    DaemonRateLimited => ("daemon.rate_limited", EnvironmentFailure, 6, Conditional),
+    EventsCursorExpired => ("events.cursor_expired", EnvironmentFailure, 6, Conditional),
+    RequestInvalid => ("request.invalid", UserError, 2, Never),
+    RequestUnknownOp => ("request.unknown_op", UserError, 2, Never),
+    HostDiskPressure => ("host.disk_pressure", EnvironmentFailure, 6, Never),
+    HostCommandFailed => ("host.command_failed", EnvironmentFailure, 6, Conditional),
+    HostHelperUnavailable => ("host.helper_unavailable", EnvironmentFailure, 6, Never),
+    HostEvidenceWriteFailed => ("host.evidence_write_failed", EnvironmentFailure, 6, Never),
+    HostIoError => ("host.io_error", EnvironmentFailure, 6, Conditional),
+    HostSipPostureChanged => ("host.sip_posture_changed", EnvironmentFailure, 6, Never),
+    TestAssertionFailed => ("test.assertion_failed", ProductFailure, 1, Declared),
+    TestAppCrashed => ("test.app_crashed", ProductFailure, 1, Declared),
+    TestAppHung => ("test.app_hung", ProductFailure, 1, Declared),
+    DriverNotFound => ("driver.not_found", ProductFailure, 1, Never),
+    DriverStaleRef => ("driver.stale_ref", ProductFailure, 1, Never),
+    TestArtifactMissing => ("test.artifact_missing", HarnessFailure, 5, Never),
+    TestFixtureFailed => ("test.fixture_failed", HarnessFailure, 5, Never),
+    TestAdapterFailed => ("test.adapter_failed", HarnessFailure, 5, Never),
+    TestSetupFailed => ("test.setup_failed", HarnessFailure, 5, Never),
+    TestArtifactDigestMismatch => ("test.artifact_digest_mismatch", HarnessFailure, 5, Never),
+    DriverInvalidArgument => ("driver.invalid_argument", UserError, 2, Never),
+    DriverConflict => ("driver.conflict", EnvironmentFailure, 6, Never),
+    HarnessInternalError => ("harness.internal_error", HarnessFailure, 5, Never),
+    HarnessInvariantViolation => ("harness.invariant_violation", HarnessFailure, 5, Never),
+    HarnessEvidenceSchemaInvalid => ("harness.evidence_schema_invalid", HarnessFailure, 5, Never),
+    HarnessEvidenceIntegrityFailed => ("harness.evidence_integrity_failed", HarnessFailure, 5, Never),
+    HarnessEvidenceInputChanged => ("harness.evidence_input_changed", HarnessFailure, 5, Never),
+    HarnessAppChangedMidRun => ("harness.app_changed_mid_run", HarnessFailure, 5, Never),
+    HarnessEvidenceRedactionFailed => ("harness.evidence_redaction_failed", HarnessFailure, 5, Never),
+    EvidenceArtifactBudgetExceeded => ("evidence.artifact_budget_exceeded", HarnessFailure, 0, Never),
+    TimeoutOperation => ("timeout.operation", Timeout, 98, Conditional),
+    TimeoutTest => ("timeout.test", Timeout, 98, Declared),
+    TimeoutCleanup => ("timeout.cleanup", CleanupFailure, 70, Never),
+    CancelRequested => ("cancel.requested", Cancelled, 9, Never),
+    CancelShutdown => ("cancel.shutdown", Cancelled, 9, Never),
+    CleanupIncomplete => ("cleanup.incomplete", CleanupFailure, 70, Never),
+    CleanupTeardownFailed => ("cleanup.teardown_failed", CleanupFailure, 70, Never),
+    CleanupJobStopFailed => ("cleanup.job_stop_failed", CleanupFailure, 70, Never),
+    CleanupLogoutFailed => ("cleanup.logout_failed", CleanupFailure, 70, Never),
+    CleanupLabelRestoreFailed => ("cleanup.label_restore_failed", CleanupFailure, 70, Never),
+    CleanupViewerDisconnectFailed => ("cleanup.viewer_disconnect_failed", CleanupFailure, 70, Never),
+    CleanupLeaseReleaseFailed => ("cleanup.lease_release_failed", CleanupFailure, 70, Never),
+    CleanupSecretRemovalFailed => ("cleanup.secret_removal_failed", CleanupFailure, 70, Never),
+    CleanupVerificationFailed => ("cleanup.verification_failed", CleanupFailure, 70, Never),
+);
+
+impl fmt::Display for ErrorCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
     }
 }
 
-use ErrorClass::{
-    Cancelled, CapabilityFailure, CleanupFailure, EnvironmentFailure, HarnessFailure, PolicyRefusal,
-    ProductFailure, Timeout as TimeoutClass, UserError,
-};
-use RetryPolicyKind::{Conditional as ConditionalRetry, Declared as DeclaredRetry, Never};
+impl PartialEq<&str> for ErrorCode {
+    fn eq(&self, other: &&str) -> bool {
+        self.as_str() == *other
+    }
+}
 
-/// Closed Area 01 error-code catalog. Dotted codes only; renaming requires a schema bump.
-pub const ERROR_CATALOG: &[CodeEntry] = &[
-    // Configuration / Stagefile (user_error, exit 2)
-    code("config.invalid_toml", UserError, 2, Never),
-    code("config.stagefile_invalid", UserError, 2, Never),
-    code("config.manifest_not_found", UserError, 2, Never),
-    code("config.manifest_ambiguous", UserError, 2, Never),
-    code("config.manifest_parse_error", UserError, 2, Never),
-    code("config.manifest_schema_invalid", UserError, 2, Never),
-    code("config.manifest_version_unsupported", UserError, 2, Never),
-    code("config.manifest_path_escape", UserError, 2, Never),
-    code("config.mode_not_allowed", UserError, 2, Never),
-    code("config.mode_unknown", UserError, 2, Never),
-    code("config.mode_ambiguous", UserError, 2, Never),
-    code("config.mode_incompatible_option", UserError, 2, Never),
-    code("config.option_conflict", UserError, 2, Never),
-    code("config.usage_invalid", UserError, 2, Never),
-    code("config.stage_not_found", UserError, 2, Never),
-    code("config.run_not_found", UserError, 2, Never),
-    code("config.not_initialized", UserError, 2, Never),
-    code("config.profile_unknown", UserError, 2, Never),
-    code("config.profile_invalid", UserError, 2, Never),
-    code("config.duplicate_test_name", UserError, 2, Never),
-    code("config.secret_missing", UserError, 2, Never),
-    code("config.secret_provider_unsupported", UserError, 2, Never),
-    code("config.dependency_unknown", UserError, 2, Never),
-    code("config.dependency_cycle", UserError, 2, Never),
-    code("config.timeout_out_of_range", UserError, 2, Never),
-    code("config.retry_policy_invalid", UserError, 2, Never),
-    code("config.plan_stale", UserError, 2, Never),
-    code("config.lock_missing", UserError, 2, Never),
-    code("config.bundle_missing", UserError, 2, Never),
-    code("config.interactive_required", UserError, 2, Never),
-    // Policy refusals (exit 97)
-    code("policy.guard_refused", PolicyRefusal, 97, Never),
-    code("policy.protected_label", PolicyRefusal, 97, Never),
-    code("policy.console_user_target", PolicyRefusal, 97, Never),
-    code("policy.sip_mutation_forbidden", PolicyRefusal, 97, Never),
-    code("policy.approval_required", PolicyRefusal, 97, Never),
-    code("policy.approval_denied", PolicyRefusal, 97, Never),
-    code("policy.approval_expired", PolicyRefusal, 97, Never),
-    code("policy.self_approval", PolicyRefusal, 97, Never),
-    code("policy.lease_conflict", PolicyRefusal, 97, Never),
-    code("policy.lease_owner_mismatch", PolicyRefusal, 97, Never),
-    code("policy.mode_conflict", PolicyRefusal, 97, Never),
-    code("policy.peer_denied", PolicyRefusal, 97, Never),
-    code("policy.config_scope_violation", PolicyRefusal, 97, Never),
-    code("policy.helper_identity_mismatch", PolicyRefusal, 97, Never),
-    code("policy.helper_op_unapproved", PolicyRefusal, 97, Never),
-    code("policy.shadow_disabled", PolicyRefusal, 97, Never),
-    code("policy.consent_missing", PolicyRefusal, 97, Never),
-    code("lifecycle.invalid_transition", PolicyRefusal, 97, Never),
-    // Capability / mode / SIP (exit 7)
-    code("capability.missing", CapabilityFailure, 7, Never),
-    code("capability.mode_unavailable", CapabilityFailure, 7, Never),
-    code("capability.sip_posture_mismatch", CapabilityFailure, 7, Never),
-    code("capability.login_quorum_required", CapabilityFailure, 7, Never),
-    code("capability.physical_panel_missing", CapabilityFailure, 7, Never),
-    code("capability.real_cursor_unavailable", CapabilityFailure, 7, Never),
-    code("capability.display_geometry_mismatch", CapabilityFailure, 7, Never),
-    code("capability.hardware_probe_unavailable", CapabilityFailure, 7, Never),
-    code("capability.tcc_grant_missing", CapabilityFailure, 7, Never),
-    // Session / viewer / daemon / host (environment_failure, exit 6 unless overridden)
-    code("session.not_up", EnvironmentFailure, 3, ConditionalRetry),
-    code("session.locked", EnvironmentFailure, 6, ConditionalRetry),
-    code("session.account_locked", EnvironmentFailure, 6, Never),
-    code("session.tainted", EnvironmentFailure, 6, Never),
-    code("session.login_quorum_failed", EnvironmentFailure, 6, Never),
-    code("session.start_failed", EnvironmentFailure, 6, ConditionalRetry),
-    code("session.logout_failed", EnvironmentFailure, 6, ConditionalRetry),
-    code("session.drift", EnvironmentFailure, 6, ConditionalRetry),
-    code("viewer.disconnected", EnvironmentFailure, 6, ConditionalRetry),
-    code("viewer.capture_broken", EnvironmentFailure, 4, Never),
-    code("viewer.dropped", EnvironmentFailure, 6, Never),
-    code("viewer.input_not_live", EnvironmentFailure, 6, ConditionalRetry),
-    code("daemon.unavailable", EnvironmentFailure, 6, ConditionalRetry),
-    code("daemon.busy", EnvironmentFailure, 6, ConditionalRetry),
-    code("daemon.restarted", EnvironmentFailure, 6, ConditionalRetry),
-    code("daemon.state_stale", EnvironmentFailure, 6, ConditionalRetry),
-    code("daemon.timeout", TimeoutClass, 98, ConditionalRetry),
-    code("daemon.protocol_unsupported", EnvironmentFailure, 6, Never),
-    code("daemon.event_log_unavailable", EnvironmentFailure, 6, Never),
-    code("daemon.idempotency_conflict", UserError, 2, Never),
-    code("daemon.rate_limited", EnvironmentFailure, 6, ConditionalRetry),
-    code("events.cursor_expired", EnvironmentFailure, 6, ConditionalRetry),
-    code("request.invalid", UserError, 2, Never),
-    code("request.unknown_op", UserError, 2, Never),
-    code("host.disk_pressure", EnvironmentFailure, 6, Never),
-    code("host.command_failed", EnvironmentFailure, 6, ConditionalRetry),
-    code("host.helper_unavailable", EnvironmentFailure, 6, Never),
-    code("host.evidence_write_failed", EnvironmentFailure, 6, Never),
-    code("host.io_error", EnvironmentFailure, 6, ConditionalRetry),
-    code("host.sip_posture_changed", EnvironmentFailure, 6, Never),
-    // Product / harness / driver
-    code("test.assertion_failed", ProductFailure, 1, DeclaredRetry),
-    code("test.app_crashed", ProductFailure, 1, DeclaredRetry),
-    code("test.app_hung", ProductFailure, 1, DeclaredRetry),
-    code("driver.not_found", ProductFailure, 1, Never),
-    code("driver.stale_ref", ProductFailure, 1, Never),
-    code("test.artifact_missing", HarnessFailure, 5, Never),
-    code("test.fixture_failed", HarnessFailure, 5, Never),
-    code("test.adapter_failed", HarnessFailure, 5, Never),
-    code("test.setup_failed", HarnessFailure, 5, Never),
-    code("test.artifact_digest_mismatch", HarnessFailure, 5, Never),
-    code("driver.invalid_argument", UserError, 2, Never),
-    code("driver.conflict", EnvironmentFailure, 6, Never),
-    code("harness.internal_error", HarnessFailure, 5, Never),
-    code("harness.invariant_violation", HarnessFailure, 5, Never),
-    code("harness.evidence_schema_invalid", HarnessFailure, 5, Never),
-    code("harness.evidence_integrity_failed", HarnessFailure, 5, Never),
-    code("harness.evidence_input_changed", HarnessFailure, 5, Never),
-    code("harness.app_changed_mid_run", HarnessFailure, 5, Never),
-    code("harness.evidence_redaction_failed", HarnessFailure, 5, Never),
-    code(
-        "evidence.artifact_budget_exceeded",
-        HarnessFailure,
-        0,
-        Never,
-    ),
-    // Timeout / cancel / cleanup
-    code("timeout.operation", TimeoutClass, 98, ConditionalRetry),
-    code("timeout.test", TimeoutClass, 98, DeclaredRetry),
-    code("timeout.cleanup", CleanupFailure, 70, Never),
-    code("cancel.requested", Cancelled, 9, Never),
-    code("cancel.shutdown", Cancelled, 9, Never),
-    code("cleanup.incomplete", CleanupFailure, 70, Never),
-    code("cleanup.teardown_failed", CleanupFailure, 70, Never),
-    code("cleanup.job_stop_failed", CleanupFailure, 70, Never),
-    code("cleanup.logout_failed", CleanupFailure, 70, Never),
-    code("cleanup.label_restore_failed", CleanupFailure, 70, Never),
-    code("cleanup.viewer_disconnect_failed", CleanupFailure, 70, Never),
-    code("cleanup.lease_release_failed", CleanupFailure, 70, Never),
-    code("cleanup.secret_removal_failed", CleanupFailure, 70, Never),
-    code("cleanup.verification_failed", CleanupFailure, 70, Never),
-];
+impl PartialEq<str> for ErrorCode {
+    fn eq(&self, other: &str) -> bool {
+        self.as_str() == other
+    }
+}
+
+impl Serialize for ErrorCode {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for ErrorCode {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let code = String::deserialize(deserializer)?;
+        ErrorCode::from_code(&code)
+            .ok_or_else(|| de::Error::custom(format!("unknown error code '{code}'")))
+    }
+}
 
 pub fn lookup_code(code: &str) -> Option<&'static CodeEntry> {
-    ERROR_CATALOG.iter().find(|entry| entry.code == code)
+    ErrorCode::from_code(code).map(ErrorCode::entry)
 }
 
 pub fn is_dotted_code(code: &str) -> bool {
@@ -446,7 +507,7 @@ impl RetryDecision {
         if self.eligible {
             self.max_attempts >= 1 && self.max_attempts <= 2 && !self.reason.trim().is_empty()
         } else {
-            self.max_attempts == 0 && self.reason.trim().is_empty() == false
+            self.max_attempts == 0 && !self.reason.trim().is_empty()
         }
     }
 }
@@ -602,7 +663,9 @@ impl RemediationStep {
                     return Err(String::from("command step requires non-empty argv"));
                 }
                 if self.mutates != Some(false) {
-                    return Err(String::from("command step must be read-only (mutates: false)"));
+                    return Err(String::from(
+                        "command step must be read-only (mutates: false)",
+                    ));
                 }
                 if self.instruction.is_some() {
                     return Err(String::from("command step must not carry a shell string"));
@@ -632,9 +695,10 @@ impl RemediationStep {
                 }
             }
             StepKind::Doc | StepKind::InspectEvidence | StepKind::RequestApproval => {
-                if self.kind == StepKind::RequestApproval && self.instruction.is_none() && self.detail.is_none() {
-                    // Approval requests are valid without free text; the approval id lives in context.
-                }
+                if self.kind == StepKind::RequestApproval
+                    && self.instruction.is_none()
+                    && self.detail.is_none()
+                {}
             }
         }
         Ok(())
@@ -734,7 +798,7 @@ impl Remediation {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StageError {
     pub id: String,
-    pub code: String,
+    pub code: ErrorCode,
     pub class: ErrorClass,
     pub severity: Severity,
     pub phase: Phase,
@@ -750,15 +814,15 @@ pub struct StageError {
 }
 
 impl StageError {
-    pub fn new(code: &str, phase: Phase, message: impl Into<String>) -> Self {
-        let spec = lookup_code(code);
-        let class = spec.map(|entry| entry.class).unwrap_or(ErrorClass::HarnessFailure);
+    pub fn new(code: ErrorCode, phase: Phase, message: impl Into<String>) -> Self {
+        let spec = code.entry();
+        let class = spec.class;
         let message = message.into();
         let retry = RetryDecision::never("retry is not enabled for this error");
         let remediation = default_remediation(code, class, &message);
         Self {
             id: String::from("e1"),
-            code: code.to_owned(),
+            code,
             class,
             severity: if class == ErrorClass::CleanupFailure {
                 Severity::Fatal
@@ -836,9 +900,8 @@ impl StageError {
     }
 
     fn enforce_retry(&mut self) {
-        let spec = lookup_code(&self.code);
-        let allowed = self.class.allows_retry()
-            && spec.map(|entry| entry.retry) != Some(RetryPolicyKind::Never);
+        let allowed =
+            self.class.allows_retry() && self.code.retry_policy() != RetryPolicyKind::Never;
         if !allowed {
             self.retry = RetryDecision::never("retry is never allowed for this error class/code");
         } else if self.retry.eligible {
@@ -859,7 +922,7 @@ impl StageError {
         self.severity == Severity::Warning
     }
 
-    pub fn sort_key(&self) -> (u8, u8, u8, &str, &str) {
+    pub fn sort_key(&self) -> (u8, u8, u8, &'static str, &str) {
         (
             self.severity.rank(),
             self.class.rank(),
@@ -870,7 +933,7 @@ impl StageError {
     }
 }
 
-fn default_remediation(code: &str, class: ErrorClass, message: &str) -> Remediation {
+fn default_remediation(code: ErrorCode, class: ErrorClass, message: &str) -> Remediation {
     let (action, human) = match class {
         ErrorClass::ProductFailure => (AgentAction::InspectEvidence, false),
         ErrorClass::UserError => (AgentAction::FixAndRetry, false),
@@ -884,11 +947,7 @@ fn default_remediation(code: &str, class: ErrorClass, message: &str) -> Remediat
             (AgentAction::EscalateHuman, false)
         }
     };
-    let summary = if code.is_empty() {
-        String::from("Inspect the failure and retry as directed.")
-    } else {
-        format!("Resolve `{code}`: {message}")
-    };
+    let summary = format!("Resolve `{}`: {message}", code.as_str());
     Remediation::new(summary, action).human_required(human)
 }
 
@@ -917,7 +976,7 @@ pub struct CleanupStep {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub error_code: Option<String>,
+    pub error_code: Option<ErrorCode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -936,12 +995,12 @@ impl CleanupStep {
         }
     }
 
-    pub fn failed(step: &str, code: &str, detail: &str) -> Self {
+    pub fn failed(step: &str, code: ErrorCode, detail: &str) -> Self {
         Self {
             step: step.to_owned(),
             status: CleanupStepStatus::Failed,
             duration_ms: None,
-            error_code: Some(code.to_owned()),
+            error_code: Some(code),
             error_id: None,
             detail: Some(detail.to_owned()),
         }
@@ -950,19 +1009,19 @@ impl CleanupStep {
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct ResidualState {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_present: Option<bool>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub viewer_connected: Option<bool>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lease_held: Option<bool>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jobs_running: Option<Vec<String>>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub labels_restored: Option<bool>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub temp_secrets_removed: Option<bool>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machine_state_drift: Option<Vec<String>>,
 }
 
@@ -1060,16 +1119,15 @@ impl CleanupReport {
         }
     }
 
-    /// Effective verification accounts for unprobed residual fields on cleanup-bearing reports.
     pub fn effective_verified(&self) -> bool {
         if self.status == CleanupStatus::NotRequired {
             return true;
         }
         self.verified
             && self.status != CleanupStatus::Failed
-            && matches!(self.residual.session_present, Some(_))
-            && matches!(self.residual.lease_held, Some(_))
-            && matches!(self.residual.labels_restored, Some(_))
+            && self.residual.session_present.is_some()
+            && self.residual.lease_held.is_some()
+            && self.residual.labels_restored.is_some()
             && !self
                 .steps
                 .iter()
@@ -1173,7 +1231,6 @@ impl RunContext {
         }
     }
 
-    /// Deterministic offline context for read-only local commands; no clock or host data.
     pub fn deterministic(operation: &str) -> Self {
         use sha2::{Digest, Sha256};
         let digest = Sha256::digest(operation.as_bytes());
@@ -1203,6 +1260,28 @@ impl RunContext {
     pub fn with_attempt(mut self, attempt: u32) -> Self {
         self.attempt = attempt.max(1);
         self
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LegacyErrorHint {
+    Error,
+    Refused,
+}
+
+impl LegacyErrorHint {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LegacyErrorHint::Error => "error",
+            LegacyErrorHint::Refused => "refused",
+        }
+    }
+}
+
+impl PartialEq<&str> for LegacyErrorHint {
+    fn eq(&self, other: &&str) -> bool {
+        self.as_str() == *other
     }
 }
 
@@ -1236,7 +1315,7 @@ pub struct ErrorEnvelope {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub error_code: Option<String>,
+    pub error_code: Option<LegacyErrorHint>,
 }
 
 impl ErrorEnvelope {
@@ -1363,7 +1442,7 @@ impl ErrorEnvelope {
                 .any(|error| error.class == ErrorClass::CleanupFailure)
         {
             let mut cleanup_error = StageError::new(
-                "cleanup.incomplete",
+                ErrorCode::CleanupIncomplete,
                 Phase::Cleanup,
                 "cleanup failed or could not be verified",
             )
@@ -1374,8 +1453,8 @@ impl ErrorEnvelope {
                     .iter()
                     .find(|step| step.status == CleanupStepStatus::Failed)
                 {
-                    if let Some(code) = step.error_code.as_deref() {
-                        cleanup_error.code = code.to_owned();
+                    if let Some(code) = step.error_code {
+                        cleanup_error.code = code;
                         cleanup_error.class = ErrorClass::CleanupFailure;
                     }
                 }
@@ -1386,7 +1465,7 @@ impl ErrorEnvelope {
         if fatal_errors.is_empty() {
             fatal_errors.push(
                 StageError::new(
-                    "harness.internal_error",
+                    ErrorCode::HarnessInternalError,
                     Phase::Report,
                     "failure envelope constructed without a fatal error",
                 )
@@ -1396,13 +1475,13 @@ impl ErrorEnvelope {
         if fatal_errors
             .iter()
             .any(|error| error.class == ErrorClass::CleanupFailure)
+            && !cleanup.success_ok()
+            && !partial_state.present
         {
-            if !cleanup.success_ok() && !partial_state.present {
-                partial_state = PartialState::present(
-                    "Cleanup failure left possible residual state.",
-                    vec![String::from("stage.up"), String::from("stage.test")],
-                );
-            }
+            partial_state = PartialState::present(
+                "Cleanup failure left possible residual state.",
+                vec![String::from("stage.up"), String::from("stage.test")],
+            );
         }
         fatal_errors.sort_by(|a, b| a.sort_key().cmp(&b.sort_key()));
         for (index, error) in fatal_errors.iter_mut().enumerate() {
@@ -1416,13 +1495,17 @@ impl ErrorEnvelope {
                 warning.id = format!("w{}", index + 1);
             }
         }
-        let primary = fatal_errors.first().expect("non-empty fatal errors");
-        let primary_id = primary.id.clone();
-        let message = primary.message.clone();
-        let error_code = if primary.class == ErrorClass::PolicyRefusal {
-            String::from("refused")
-        } else {
-            String::from("error")
+        let (primary_id, message, error_code) = match fatal_errors.first() {
+            Some(primary) => (
+                primary.id.clone(),
+                primary.message.clone(),
+                if primary.class == ErrorClass::PolicyRefusal {
+                    LegacyErrorHint::Refused
+                } else {
+                    LegacyErrorHint::Error
+                },
+            ),
+            None => (String::new(), String::new(), LegacyErrorHint::Error),
         };
         Self {
             schema_version: ENVELOPE_SCHEMA_VERSION,
@@ -1464,15 +1547,12 @@ impl ErrorEnvelope {
         let Some(primary) = self.primary_error() else {
             return 5;
         };
-        if let Some(entry) = lookup_code(&primary.code) {
-            if entry.exit != 0 {
-                return entry.exit;
-            }
+        if primary.code.exit() != 0 {
+            return primary.code.exit();
         }
         primary.class.default_exit_code()
     }
 
-    /// Validate structural invariants; used by contract and schema tests.
     pub fn check_invariants(&self) -> std::result::Result<(), String> {
         if self.schema_version != ENVELOPE_SCHEMA_VERSION {
             return Err(String::from("unsupported envelope schema_version"));
@@ -1482,7 +1562,9 @@ impl ErrorEnvelope {
                 return Err(String::from("ok envelope must not carry errors"));
             }
             if self.error.is_some() || self.error_code.is_some() {
-                return Err(String::from("ok envelope must not carry legacy error hints"));
+                return Err(String::from(
+                    "ok envelope must not carry legacy error hints",
+                ));
             }
             if !self.cleanup.success_ok() {
                 return Err(String::from("ok envelope requires verified cleanup"));
@@ -1522,10 +1604,8 @@ impl ErrorEnvelope {
                         "ineligible error class carried an eligible retry",
                     ));
                 }
-                if let Some(entry) = lookup_code(&error.code) {
-                    if entry.retry == RetryPolicyKind::Never && error.retry.eligible {
-                        return Err(String::from("never-retry code carried an eligible retry"));
-                    }
+                if error.code.retry_policy() == RetryPolicyKind::Never && error.retry.eligible {
+                    return Err(String::from("never-retry code carried an eligible retry"));
                 }
                 error.remediation.validate()?;
             }
@@ -1546,34 +1626,16 @@ impl ErrorEnvelope {
     }
 }
 
-impl From<ErrorClass> for StageError {
-    fn from(class: ErrorClass) -> Self {
-        let code = match class {
-            ErrorClass::ProductFailure => "test.assertion_failed",
-            ErrorClass::HarnessFailure => "harness.internal_error",
-            ErrorClass::EnvironmentFailure => "host.command_failed",
-            ErrorClass::CapabilityFailure => "capability.missing",
-            ErrorClass::UserError => "config.usage_invalid",
-            ErrorClass::PolicyRefusal => "policy.guard_refused",
-            ErrorClass::Timeout => "timeout.operation",
-            ErrorClass::Cancelled => "cancel.requested",
-            ErrorClass::CleanupFailure => "cleanup.incomplete",
-        };
-        StageError::new(code, Phase::Execute, class.as_str())
-    }
-}
-
-/// Convert a legacy `stage_core::Error` into the canonical error record boundary.
 pub fn from_legacy_error(error: &crate::Error) -> StageError {
     use crate::Error;
     match error {
         Error::Config(message) => {
             let code = if message.contains("mode") {
-                "config.option_conflict"
+                ErrorCode::ConfigOptionConflict
             } else if message.contains("stagefile") || message.contains("manifest") {
-                "config.stagefile_invalid"
+                ErrorCode::ConfigStagefileInvalid
             } else {
-                "config.invalid_toml"
+                ErrorCode::ConfigInvalidToml
             };
             StageError::new(code, Phase::Parse, message.clone())
         }
@@ -1581,45 +1643,43 @@ pub fn from_legacy_error(error: &crate::Error) -> StageError {
             let joined = problems.join("; ");
             let lower = joined.to_ascii_lowercase();
             let code = if lower.contains("protected label") || lower.contains("com.apple.") {
-                "policy.protected_label"
+                ErrorCode::PolicyProtectedLabel
             } else if lower.contains("lease") {
-                if lower.contains("owner") || lower.contains("held by") {
-                    "policy.lease_conflict"
-                } else {
-                    "policy.lease_conflict"
-                }
+                ErrorCode::PolicyLeaseConflict
             } else if lower.contains("self-approval") || lower.contains("requester") {
-                "policy.self_approval"
+                ErrorCode::PolicySelfApproval
             } else if lower.contains("approval") {
-                "policy.approval_required"
+                ErrorCode::PolicyApprovalRequired
             } else if lower.contains("stagefile") || lower.contains("config") {
-                "policy.config_scope_violation"
-            } else if lower.contains("shadow") && (lower.contains("disabled") || lower.contains("off")) {
-                "policy.shadow_disabled"
+                ErrorCode::PolicyConfigScopeViolation
+            } else if lower.contains("shadow")
+                && (lower.contains("disabled") || lower.contains("off"))
+            {
+                ErrorCode::PolicyShadowDisabled
             } else if lower.contains("consent") {
-                "policy.consent_missing"
+                ErrorCode::PolicyConsentMissing
             } else {
-                "policy.guard_refused"
+                ErrorCode::PolicyGuardRefused
             };
             StageError::new(code, Phase::Preflight, joined)
                 .with_details(json!({"problems": problems}))
         }
         Error::Timeout(message) => {
-            StageError::new("timeout.operation", Phase::Execute, message.clone())
+            StageError::new(ErrorCode::TimeoutOperation, Phase::Execute, message.clone())
         }
         Error::Command(message) => {
             let lower = message.to_ascii_lowercase();
             let code = if lower.contains("daemon not reachable") || lower.contains("connect") {
-                "daemon.unavailable"
+                ErrorCode::DaemonUnavailable
             } else if lower.contains("capture-broken") {
-                "viewer.capture_broken"
+                ErrorCode::ViewerCaptureBroken
             } else {
-                "host.command_failed"
+                ErrorCode::HostCommandFailed
             };
             StageError::new(code, Phase::Execute, message.clone())
         }
         Error::Io(io_error) => {
-            StageError::new("host.io_error", Phase::Execute, io_error.to_string())
+            StageError::new(ErrorCode::HostIoError, Phase::Execute, io_error.to_string())
         }
     }
 }
@@ -1634,7 +1694,11 @@ mod tests {
     fn catalog_codes_are_unique_dotted_and_map_to_declared_class_and_exit() {
         let mut seen = BTreeSet::new();
         for entry in ERROR_CATALOG {
-            assert!(seen.insert(entry.code), "duplicate catalog code {}", entry.code);
+            assert!(
+                seen.insert(entry.code),
+                "duplicate catalog code {}",
+                entry.code
+            );
             assert!(
                 is_dotted_code(entry.code),
                 "code must be dotted lowercase: {}",
@@ -1655,56 +1719,78 @@ mod tests {
         for exit in [8u8, 76, 130] {
             assert!(ERROR_CATALOG.iter().all(|entry| entry.exit != exit));
         }
+        assert_eq!(ErrorCode::ALL.len(), ERROR_CATALOG.len());
+        let mut class_names = BTreeSet::new();
         for class in ErrorClass::ALL {
+            assert!(class_names.insert(class.as_str()));
             assert!(class.default_exit_code() != 0);
+            assert_eq!(ErrorClass::from_name(class.as_str()), Some(*class));
+            assert_eq!(class.retry_policy(), class.retry_policy());
+        }
+        let mut ranks: Vec<u8> = ErrorClass::ALL.iter().map(|class| class.rank()).collect();
+        ranks.sort_unstable();
+        ranks.dedup();
+        assert_eq!(ranks, vec![1, 2, 3, 4, 5, 6, 7, 8, 9]);
+        for (index, entry) in ERROR_CATALOG.iter().enumerate() {
+            assert_eq!(entry.id.entry().code, entry.code);
+            assert_eq!(ErrorCode::ALL[index], entry.id);
+            assert_eq!(entry.class, entry.id.class());
+            assert_eq!(entry.exit, entry.id.exit());
+            assert_eq!(entry.retry, entry.id.retry_policy());
         }
     }
 
     #[test]
     fn catalog_covers_core_dotted_codes_and_legacy_overrides() {
         for code in [
-            "config.manifest_schema_invalid",
-            "config.manifest_path_escape",
-            "config.mode_incompatible_option",
-            "config.timeout_out_of_range",
-            "config.retry_policy_invalid",
-            "policy.protected_label",
-            "policy.shadow_disabled",
-            "policy.lease_conflict",
-            "capability.missing",
-            "capability.sip_posture_mismatch",
-            "test.assertion_failed",
-            "cleanup.teardown_failed",
-            "timeout.operation",
-            "cancel.requested",
-            "harness.evidence_integrity_failed",
+            ErrorCode::ConfigManifestSchemaInvalid,
+            ErrorCode::ConfigManifestPathEscape,
+            ErrorCode::ConfigModeIncompatibleOption,
+            ErrorCode::ConfigTimeoutOutOfRange,
+            ErrorCode::ConfigRetryPolicyInvalid,
+            ErrorCode::PolicyProtectedLabel,
+            ErrorCode::PolicyShadowDisabled,
+            ErrorCode::PolicyLeaseConflict,
+            ErrorCode::CapabilityMissing,
+            ErrorCode::CapabilitySipPostureMismatch,
+            ErrorCode::TestAssertionFailed,
+            ErrorCode::CleanupTeardownFailed,
+            ErrorCode::TimeoutOperation,
+            ErrorCode::CancelRequested,
+            ErrorCode::HarnessEvidenceIntegrityFailed,
         ] {
-            assert!(lookup_code(code).is_some(), "missing catalog code {code}");
+            assert_eq!(code.entry().id, code);
+            assert_eq!(lookup_code(code.as_str()).unwrap().id, code);
         }
         assert_eq!(lookup_code("session.not_up").unwrap().exit, 3);
-        assert_eq!(lookup_code("viewer.capture_broken").unwrap().exit, 4);
+        assert_eq!(ErrorCode::ViewerCaptureBroken.exit(), 4);
         assert_eq!(lookup_code("timeout.cleanup").unwrap().exit, 70);
-        assert_eq!(lookup_code("policy.lease_conflict").unwrap().exit, 97);
+        assert_eq!(ErrorCode::PolicyLeaseConflict.exit(), 97);
         assert_eq!(lookup_code("capability.missing").unwrap().exit, 7);
         assert_eq!(lookup_code("timeout.test").unwrap().exit, 98);
     }
 
     #[test]
     fn aggregation_is_permutation_invariant_and_cleanup_always_wins() {
-        let ctx = RunContext::new("run-20261220T101502Z-a1b2c3d4", "stage.test").with_mode(Some("bare".into()));
-        let product = StageError::new("test.assertion_failed", Phase::Execute, "test failed");
-        let harness = StageError::new("harness.internal_error", Phase::Report, "bug");
+        let ctx = RunContext::new("run-20261220T101502Z-a1b2c3d4", "stage.test")
+            .with_mode(Some("bare".into()));
+        let product = StageError::new(
+            ErrorCode::TestAssertionFailed,
+            Phase::Execute,
+            "test failed",
+        );
+        let harness = StageError::new(ErrorCode::HarnessInternalError, Phase::Report, "bug");
         let cleanup = StageError::new(
-            "cleanup.label_restore_failed",
+            ErrorCode::CleanupLabelRestoreFailed,
             Phase::Cleanup,
             "labels not restored",
         )
         .with_severity(Severity::Fatal);
-        let conflict = StageError::new("capability.missing", Phase::Preflight, "missing");
+        let conflict = StageError::new(ErrorCode::CapabilityMissing, Phase::Preflight, "missing");
         let cleanup_report = CleanupReport::failed(
             vec![CleanupStep::failed(
                 "restore_launchd_labels",
-                "cleanup.label_restore_failed",
+                ErrorCode::CleanupLabelRestoreFailed,
                 "2 labels remain",
             )],
             ResidualState::partial(false, true, false),
@@ -1712,7 +1798,12 @@ mod tests {
         let partial = PartialState::present("labels remain", vec![String::from("stage.test")]);
         let a = ErrorEnvelope::failure(
             ctx.clone(),
-            vec![product.clone(), harness.clone(), cleanup.clone(), conflict.clone()],
+            vec![
+                product.clone(),
+                harness.clone(),
+                cleanup.clone(),
+                conflict.clone(),
+            ],
             cleanup_report.clone(),
             partial.clone(),
         );
@@ -1725,18 +1816,21 @@ mod tests {
         assert_eq!(a.to_json(), b.to_json());
         a.check_invariants().expect("invariants");
         assert_eq!(a.exit_code(), 70);
-        assert_eq!(a.primary_error().unwrap().code, "cleanup.label_restore_failed");
+        assert_eq!(
+            a.primary_error().unwrap().code,
+            "cleanup.label_restore_failed"
+        );
         assert_eq!(a.primary_error().unwrap().severity, Severity::Fatal);
-        assert_eq!(a.error_code.as_deref(), Some("error"));
+        assert_eq!(a.error_code, Some(LegacyErrorHint::Error));
         assert_eq!(a.errors.len(), 4);
     }
 
     #[test]
     fn warnings_never_change_exit_or_primary() {
         let ctx = RunContext::new("run-1", "stage.test");
-        let primary = StageError::new("test.assertion_failed", Phase::Execute, "failed");
+        let primary = StageError::new(ErrorCode::TestAssertionFailed, Phase::Execute, "failed");
         let warning = StageError::new(
-            "evidence.artifact_budget_exceeded",
+            ErrorCode::EvidenceArtifactBudgetExceeded,
             Phase::Artifact,
             "artifact truncated",
         )
@@ -1771,11 +1865,11 @@ mod tests {
     #[test]
     fn retry_invariants_hold_for_never_classes_and_declared_product_retries() {
         let cases = [
-            ("harness.internal_error", ErrorClass::HarnessFailure),
-            ("policy.lease_conflict", ErrorClass::PolicyRefusal),
-            ("capability.missing", ErrorClass::CapabilityFailure),
-            ("cancel.requested", ErrorClass::Cancelled),
-            ("cleanup.incomplete", ErrorClass::CleanupFailure),
+            (ErrorCode::HarnessInternalError, ErrorClass::HarnessFailure),
+            (ErrorCode::PolicyLeaseConflict, ErrorClass::PolicyRefusal),
+            (ErrorCode::CapabilityMissing, ErrorClass::CapabilityFailure),
+            (ErrorCode::CancelRequested, ErrorClass::Cancelled),
+            (ErrorCode::CleanupIncomplete, ErrorClass::CleanupFailure),
         ];
         for (code, class) in cases {
             let error = StageError::new(code, Phase::Execute, "x").with_conditional_retry(
@@ -1788,16 +1882,16 @@ mod tests {
             assert_eq!(error.retry.max_attempts, 0);
             assert!(!error.retryable);
         }
-        let product = StageError::new("test.assertion_failed", Phase::Execute, "x")
+        let product = StageError::new(ErrorCode::TestAssertionFailed, Phase::Execute, "x")
             .with_declared_retry(2, "declared exit code retry")
             .with_id("p");
         assert!(product.retry.eligible);
         assert_eq!(product.retry.max_attempts, 2);
         assert!(product.retryable);
-        let clamped = StageError::new("test.assertion_failed", Phase::Execute, "x")
+        let clamped = StageError::new(ErrorCode::TestAssertionFailed, Phase::Execute, "x")
             .with_declared_retry(9, "bounded");
         assert_eq!(clamped.retry.max_attempts, 2);
-        let env_error = StageError::new("session.not_up", Phase::Preflight, "no session")
+        let env_error = StageError::new(ErrorCode::SessionNotUp, Phase::Preflight, "no session")
             .with_conditional_retry(
                 1,
                 vec![
@@ -1813,8 +1907,7 @@ mod tests {
     fn envelope_failure_and_success_shapes_match_area01_contract() {
         let ctx = RunContext::new("run-20261220T101502Z-a1b2c3d4", "stage.test")
             .with_mode(Some("bare".into()));
-        let error = StageError::new(
-            "capability.sip_posture_mismatch",
+        let error = StageError::new(ErrorCode::CapabilitySipPostureMismatch,
             Phase::Preflight,
             "Bare requires SIP with filesystem protections disabled; Stage never changes SIP automatically.",
         )
@@ -1853,10 +1946,16 @@ mod tests {
         assert_eq!(value["ok"], false);
         assert_eq!(value["primary_error_id"], "e1");
         assert_eq!(value["error_code"], "error");
-        assert_eq!(value["errors"][0]["code"], "capability.sip_posture_mismatch");
+        assert_eq!(
+            value["errors"][0]["code"],
+            "capability.sip_posture_mismatch"
+        );
         assert_eq!(value["errors"][0]["class"], "capability_failure");
         assert_eq!(value["errors"][0]["retry"]["eligible"], false);
-        assert_eq!(value["errors"][0]["remediation"]["agent_action"], "escalate_human");
+        assert_eq!(
+            value["errors"][0]["remediation"]["agent_action"],
+            "escalate_human"
+        );
         assert_eq!(value["cleanup"]["status"], "not_required");
         assert_eq!(value["partial_state"]["present"], false);
         assert_eq!(value["evidence"]["redacted"], true);
@@ -1864,11 +1963,15 @@ mod tests {
 
         let refused = ErrorEnvelope::failure(
             RunContext::new("run-2", "stage.up"),
-            vec![StageError::new("policy.shadow_disabled", Phase::Preflight, "off")],
+            vec![StageError::new(
+                ErrorCode::PolicyShadowDisabled,
+                Phase::Preflight,
+                "off",
+            )],
             CleanupReport::not_required(),
             PartialState::none(),
         );
-        assert_eq!(refused.error_code.as_deref(), Some("refused"));
+        assert_eq!(refused.error_code, Some(LegacyErrorHint::Refused));
         assert_eq!(refused.exit_code(), 97);
     }
 
@@ -1877,7 +1980,7 @@ mod tests {
         let failed = CleanupReport::failed(
             vec![CleanupStep::failed(
                 "logout",
-                "cleanup.logout_failed",
+                ErrorCode::CleanupLogoutFailed,
                 "session still present",
             )],
             ResidualState::partial(true, true, true),
@@ -1901,11 +2004,8 @@ mod tests {
             residual: ResidualState::default(),
         };
         assert!(!unprobed.effective_verified());
-        let envelope = ErrorEnvelope::success(
-            RunContext::new("run-2", "stage.test"),
-            json!({}),
-            unprobed,
-        );
+        let envelope =
+            ErrorEnvelope::success(RunContext::new("run-2", "stage.test"), json!({}), unprobed);
         assert!(!envelope.ok);
         assert_eq!(envelope.exit_code(), 70);
     }
@@ -1933,18 +2033,15 @@ mod tests {
         let refused = from_legacy_error(&crate::Error::Refused(vec![String::from(
             "Mac lease held by other-owner",
         )]));
-        assert_eq!(refused.code, "policy.lease_conflict");
+        assert_eq!(refused.code, ErrorCode::PolicyLeaseConflict);
         assert_eq!(refused.class, ErrorClass::PolicyRefusal);
         let protected = from_legacy_error(&crate::Error::Refused(vec![String::from(
             "protected label com.apple.SystemUIServer.agent",
         )]));
-        assert_eq!(protected.code, "policy.protected_label");
+        assert_eq!(protected.code, ErrorCode::PolicyProtectedLabel);
         let timeout = from_legacy_error(&crate::Error::Timeout(String::from("slow")));
-        assert_eq!(timeout.code, "timeout.operation");
-        let io = from_legacy_error(&crate::Error::Io(std::io::Error::new(
-            std::io::ErrorKind::Other,
-            "disk",
-        )));
+        assert_eq!(timeout.code, ErrorCode::TimeoutOperation);
+        let io = from_legacy_error(&crate::Error::Io(std::io::Error::other("disk")));
         assert_eq!(io.class, ErrorClass::EnvironmentFailure);
     }
 
@@ -1952,14 +2049,17 @@ mod tests {
     fn envelope_json_roundtrips_and_shared_shape_works_for_cli_rpc_and_mcp() {
         let envelope = ErrorEnvelope::failure(
             RunContext::new("run-1", "stage.plan"),
-            vec![StageError::new("config.plan_stale", Phase::Plan, "lock stale")],
+            vec![StageError::new(
+                ErrorCode::ConfigPlanStale,
+                Phase::Plan,
+                "lock stale",
+            )],
             CleanupReport::not_required(),
             PartialState::none(),
         );
         let value = envelope.to_json();
         let parsed: ErrorEnvelope = serde_json::from_value(value.clone()).expect("roundtrip");
         assert_eq!(parsed, envelope);
-        // CLI --json, RPC error `error` payload and MCP structuredContent share this exact object.
         let rpc = json!({"id": "req-1", "protocol_version": 2, "ok": false, "error": value});
         let mcp = json!({"isError": true, "structuredContent": value});
         assert_eq!(rpc["error"]["errors"][0]["code"], "config.plan_stale");

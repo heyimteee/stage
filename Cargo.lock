@@ -726,6 +726,7 @@ dependencies = [
  "clap",
  "serde_json",
  "stage-core",
+ "stage-project",
  "stage-rfb",
 ]
 
@@ -759,6 +760,15 @@ name = "stage-input"
 version = "0.1.0"
 dependencies = [
  "stage-rfb",
+]
+
+[[package]]
+name = "stage-project"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "sha2",
+ "stage-core",
 ]
 
 [[package]]
