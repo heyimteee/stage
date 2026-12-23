@@ -230,6 +230,13 @@ tests:
             assert_eq!(error["retry"]["eligible"], false);
             assert_eq!(error["retryable"], false);
         }
+        let error_pointers: Vec<&str> = errors
+            .iter()
+            .map(|error| error["details"]["pointer"].as_str().expect("pointer"))
+            .collect();
+        let mut sorted_error_pointers = error_pointers.clone();
+        sorted_error_pointers.sort();
+        assert_eq!(error_pointers, sorted_error_pointers);
         let result = &value["result"];
         if args[0] == "plan" {
             assert_eq!(result["plan_version"], 1);

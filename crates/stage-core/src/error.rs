@@ -922,11 +922,12 @@ impl StageError {
         self.severity == Severity::Warning
     }
 
-    pub fn sort_key(&self) -> (u8, u8, u8, &'static str, &str) {
+    pub fn sort_key(&self) -> (u8, u8, u8, Option<&str>, &'static str, &str) {
         (
             self.severity.rank(),
             self.class.rank(),
             self.phase.order(),
+            self.details.get("pointer").and_then(Value::as_str),
             self.code.as_str(),
             self.id.as_str(),
         )
