@@ -2967,3 +2967,72 @@ fn replay_repairs_missing_idempotency_view_and_verifies_sealed_bundle() {
     fs::write(&verdict_path, original).unwrap();
     let _ignored = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn recovery_global_sweep_holds_host_claim_and_stage_locks() {
+    use std::sync::Mutex;
+    let now = 1_790_005_700;
+    let (root, roots, loaded, plan, _counter, platform) = crash_fixture("recover-sweep-lock", now);
+    let crash_hook = Arc::new(|boundary: &str| {
+        if boundary == "journal.phase.execute" {
+            std::panic::resume_unwind(Box::new(CrashSignal));
+        }
+    });
+    let engine = Engine::new(roots.clone(), platform.bundle()).with_durable_write_hook(crash_hook);
+    let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        engine.run_test(&request(
+            "run-20261220T162600Z-a1b2c3d4",
+            &loaded,
+            plan,
+            ModeId::Twin,
+        ))
+    }));
+    assert!(crashed.is_err());
+    let observed = Arc::new(Mutex::new(Vec::new()));
+    let observed_hook = observed.clone();
+    let hook_roots = roots.clone();
+    let recovery_hook = Arc::new(move |boundary: &str| {
+        if boundary == "recovery.global_sweep" {
+            let claim = stage_engine::locks::HostLease::new(hook_roots.host_lease_path())
+                .claim_held()
+                .unwrap();
+            let holder = stage_engine::locks::StageLock::new(&hook_roots.runtime_root, "demo")
+                .unwrap()
+                .holder()
+                .unwrap()
+                .map(|value| value.owner);
+            observed_hook.lock().unwrap().push((claim, holder));
+        }
+    });
+    let recovery =
+        Engine::new(roots.clone(), platform.bundle()).with_durable_write_hook(recovery_hook);
+    let report = recovery.recover(now + 1000, 600).unwrap();
+    assert_eq!(report.recovered_operations.len(), 1);
+    let observed = observed.lock().unwrap();
+    assert_eq!(observed.len(), 1, "sweep boundary was not observed");
+    assert!(
+        observed[0].0,
+        "host claim was not held across recovery sweep"
+    );
+    assert!(
+        observed[0]
+            .1
+            .as_deref()
+            .is_some_and(|owner| owner.starts_with("recovery:")),
+        "stage lock was not held across recovery sweep: {:?}",
+        observed[0]
+    );
+    assert!(
+        !stage_engine::locks::HostLease::new(roots.host_lease_path())
+            .claim_held()
+            .unwrap()
+    );
+    assert!(
+        stage_engine::locks::StageLock::new(&roots.runtime_root, "demo")
+            .unwrap()
+            .holder()
+            .unwrap()
+            .is_none()
+    );
+    let _ignored = fs::remove_dir_all(&root);
+}
