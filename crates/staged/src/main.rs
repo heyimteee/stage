@@ -111,7 +111,14 @@ fn build_config(cli: &Cli) -> DaemonConfig {
 
 fn run(cli: Cli) -> Result<(), StageError> {
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
-    let backend = cli.backend.as_deref().unwrap_or("");
+    let env_backend = std::env::var("STAGE_BACKEND")
+        .ok()
+        .filter(|value| !value.trim().is_empty());
+    let backend = cli
+        .backend
+        .as_deref()
+        .or(env_backend.as_deref())
+        .unwrap_or("");
     let factory = match backend {
         "fake" => fake_factory(clock.clone())?,
         "" => {

@@ -382,7 +382,8 @@ enum Cmd {
         #[arg(long)]
         detach: bool,
     },
-    /// Run the viewer daemon in the foreground
+    /// Legacy hidden alias for the local staged daemon
+    #[command(hide = true)]
     Daemon,
 }
 
@@ -3196,6 +3197,7 @@ fn command_operation(cmd: &Cmd) -> &'static str {
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let json_requested = args.iter().any(|arg| arg == "--json");
+    let ndjson_requested = args.iter().any(|arg| arg == "--ndjson");
     let cli = match Cli::try_parse_from(&args) {
         Ok(cli) => cli,
         Err(error) => {
@@ -3219,7 +3221,9 @@ fn main() {
                 CleanupReport::not_required(),
                 PartialState::none(),
             );
-            let code = emit_envelope(json_requested, false, &envelope, |_| String::new());
+            let code = emit_envelope(json_requested, ndjson_requested, &envelope, |_| {
+                String::new()
+            });
             std::process::exit(code);
         }
     };
@@ -3876,7 +3880,24 @@ fn side_owner(cli: &Cli) -> Option<String> {
     cli.owner.clone()
 }
 
+fn run_staged_alias() -> Result<Option<i32>> {
+    let exe = std::env::current_exe()?;
+    let Some(candidate) = exe.parent().map(|dir| dir.join("staged")) else {
+        return Ok(None);
+    };
+    if !candidate.is_file() {
+        return Ok(None);
+    }
+    let status = std::process::Command::new(&candidate).status()?;
+    Ok(Some(status.code().unwrap_or(5)))
+}
+
 fn real_main(cli: &Cli) -> Result<i32> {
+    if matches!(cli.cmd, Cmd::Daemon) {
+        if let Some(code) = run_staged_alias()? {
+            return Ok(code);
+        }
+    }
     if let Some(code) = try_daemon_command(cli)? {
         return Ok(code);
     }
