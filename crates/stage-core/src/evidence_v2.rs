@@ -1284,12 +1284,18 @@ impl BundleWriter {
             .map_err(|error| write_error(format!("open events file: {error}")))?;
         file.write_all(line.as_bytes())
             .map_err(|error| write_error(format!("append run event: {error}")))?;
-        file.flush()
-            .map_err(|error| write_error(format!("flush run event: {error}")))?;
-        file.sync_data()
-            .map_err(|error| write_error(format!("sync run event: {error}")))?;
         self.next_event_seq.set(next);
         Ok(())
+    }
+
+    pub fn flush_events(&self) -> Result<(), StageError> {
+        let path = self.staging_dir.join("events.ndjson");
+        let file = fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .map_err(|error| write_error(format!("open events file for sync: {error}")))?;
+        file.sync_all()
+            .map_err(|error| write_error(format!("sync run events: {error}")))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1451,6 +1457,7 @@ impl BundleWriter {
         }
         final_run.files = RunFiles::canonical();
         write_json_atomic(&self.staging_dir.join("run.json"), &final_run)?;
+        self.flush_events()?;
         let mode_marker = self.staging_dir.join(".mode");
         if mode_marker.exists() {
             fs::remove_file(&mode_marker)

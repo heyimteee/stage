@@ -145,9 +145,17 @@ impl Journal {
             .map_err(|error| journal_error(format!("open journal: {error}")))?;
         file.write_all(line.as_bytes())
             .map_err(|error| journal_error(format!("append journal: {error}")))?;
-        file.sync_all()
-            .map_err(|error| journal_error(format!("sync journal: {error}")))?;
         Ok(())
+    }
+
+    pub fn sync(&self) -> Result<(), StageError> {
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)
+            .map_err(|error| journal_error(format!("open journal for sync: {error}")))?;
+        file.sync_all()
+            .map_err(|error| journal_error(format!("sync journal: {error}")))
     }
 
     pub fn read_all(&self) -> Result<Vec<JournalEntry>, StageError> {

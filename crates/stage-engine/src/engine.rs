@@ -1299,7 +1299,7 @@ impl Engine {
         let transition = |runtime: &mut StageRuntime,
                           event: LifecycleEvent,
                           journal: &Journal,
-                          _writer: &BundleWriter,
+                          writer: &BundleWriter,
                           sink: &EvidenceSink<'_>,
                           now: u64|
          -> Result<(), StageError> {
@@ -1350,6 +1350,8 @@ impl Engine {
                 }),
                 None,
             );
+            journal.sync()?;
+            writer.flush_events()?;
             Ok(())
         };
 
@@ -1360,7 +1362,9 @@ impl Engine {
                 JournalEvent::Phase {
                     phase: name.to_owned(),
                 },
-            ))
+            ))?;
+            journal.sync()?;
+            writer.flush_events()
         };
 
         if let Err(err) = transition(
@@ -2882,6 +2886,14 @@ impl Engine {
             });
             work_result = derive_work_result(cancelled, &sorted_errors, &test_results);
         }
+        if let Err(err) = journal.sync() {
+            sorted_errors = sort_errors(&redactor, {
+                let mut items = sorted_errors;
+                items.push(durable_write_error("journal_sync", err));
+                items
+            });
+            work_result = derive_work_result(cancelled, &sorted_errors, &test_results);
+        }
         let ended_unix = clock.now_unix();
         let mut checks = Vec::new();
         checks.push(stage_core::evidence_v2::CheckRecord {
@@ -3862,6 +3874,9 @@ impl Engine {
                     errors.push(durable_write_error("recovery_marker", err));
                 }
             }
+        }
+        if let Err(err) = journal.sync() {
+            errors.push(durable_write_error("recovery_journal_sync", err));
         }
         Ok(Some(RecoveredOperation {
             op_id: op.op_id.clone(),
