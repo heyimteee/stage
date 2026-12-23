@@ -4,12 +4,11 @@
 
 use serde_json::{json, Value};
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::time::Duration;
 
 fn temp_root(name: &str) -> PathBuf {
     let nanos = std::time::SystemTime::now()
@@ -24,44 +23,28 @@ fn temp_root(name: &str) -> PathBuf {
     root
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "poll for the child daemon's observable listening socket before driving it"
-)]
-fn wait_for_socket(path: &Path) {
-    for _ in 0..200 {
-        if UnixStream::connect(path).is_ok() {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    panic!("daemon socket {} did not become ready", path.display());
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "poll for the test script's observable start marker before killing the daemon"
-)]
-fn wait_for_file(path: &Path) {
-    for _ in 0..300 {
-        if path.exists() {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    panic!("marker {} was not written", path.display());
-}
-
 fn spawn_staged(root: &Path, socket: &Path) -> Child {
-    Command::new(env!("CARGO_BIN_EXE_staged"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_staged"))
         .args(["--backend", "fake", "--socket"])
         .arg(socket)
         .env("STAGE_HOME", root)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .spawn()
-        .unwrap()
+        .unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    let read = reader.read_line(&mut line).unwrap();
+    if read == 0 || !line.contains("staged ready socket=") {
+        let mut stderr = String::new();
+        if let Some(mut pipe) = child.stderr.take() {
+            drop(pipe.read_to_string(&mut stderr));
+        }
+        panic!("daemon did not report readiness: stdout={line:?} stderr={stderr}");
+    }
+    child
 }
 
 fn send(stream: &mut UnixStream, value: &Value) {
@@ -99,7 +82,9 @@ fn kill_9_restart_reconciles_persisted_run_without_duplicate_side_effects() {
     fs::create_dir_all(project.join("fixtures/profile")).unwrap();
     fs::write(project.join("fixtures/profile/prefs.txt"), "seed\n").unwrap();
     let counter = root.join("counter.txt");
-    let started = root.join("started.txt");
+    let started = root.join("started.pipe");
+    let mkfifo = Command::new("mkfifo").arg(&started).status().unwrap();
+    assert!(mkfifo.success(), "mkfifo failed");
     let pid_file = root.join("pid.txt");
     let script = project.join("tests/slow.sh");
     fs::write(
@@ -137,7 +122,6 @@ tests:
     fs::write(&stagefile, yaml).unwrap();
 
     let mut child = spawn_staged(&root, &socket);
-    wait_for_socket(&socket);
     let detached = call(
         &socket,
         json!({
@@ -155,12 +139,25 @@ tests:
     );
     assert_eq!(detached["ok"], true, "{detached}");
     let run_id = detached["result"]["run_id"].as_str().unwrap().to_owned();
-    wait_for_file(&started);
+    let approval = call(
+        &socket,
+        json!({
+            "op": "approvals.request",
+            "id": "approval-before-kill",
+            "owner": "agent-a",
+            "params": {"kind": "helper_action", "summary": "must survive kill -9"},
+        }),
+    );
+    assert_eq!(approval["ok"], true, "{approval}");
+    let approval_id = approval["result"]["id"].as_str().unwrap().to_owned();
+    let mut pipe = fs::File::open(&started).unwrap();
+    let mut started_line = String::new();
+    pipe.read_to_string(&mut started_line).unwrap();
+    assert_eq!(started_line.trim(), "started");
     child.kill().unwrap();
     let _ignored = child.wait();
 
     let mut child2 = spawn_staged(&root, &socket);
-    wait_for_socket(&socket);
     let events = call(
         &socket,
         json!({"op": "events.list", "id": "events", "params": {}}),
@@ -176,6 +173,20 @@ tests:
     assert!(
         event_types.contains(&"run.reconciled") || event_types.contains(&"run.finalized"),
         "{event_types:?}"
+    );
+
+    let approvals = call(
+        &socket,
+        json!({"op": "approvals.list", "id": "approvals", "params": {}}),
+    );
+    assert_eq!(approvals["ok"], true, "{approvals}");
+    assert!(
+        approvals["result"]["approvals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["id"] == approval_id.as_str()),
+        "approval WAL/snapshot must survive kill -9: {approvals}"
     );
 
     let shown = call(
@@ -208,6 +219,14 @@ tests:
         }),
     );
     assert_eq!(replay["ok"], false, "{replay}");
+    assert_eq!(
+        replay["errors"][0]["details"]["status"], "failed",
+        "{replay}"
+    );
+    assert_eq!(
+        replay["errors"][0]["details"]["recoverable"], false,
+        "{replay}"
+    );
     let text = fs::read_to_string(&counter).unwrap_or_default();
     assert_eq!(
         text.lines().filter(|line| *line == "start").count(),

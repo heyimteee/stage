@@ -20,6 +20,7 @@ struct Harness {
     roots: EngineRoots,
     running: Option<staged::daemon::RunningDaemon>,
     socket: PathBuf,
+    platforms: Vec<stage_testkit::FakePlatform>,
 }
 
 impl Harness {
@@ -51,15 +52,17 @@ fn temp_root(name: &str) -> PathBuf {
     root
 }
 
-fn factory_for_modes(modes: &[ModeId]) -> PlatformFactory {
+fn factory_for_modes(modes: &[ModeId]) -> (PlatformFactory, Vec<stage_testkit::FakePlatform>) {
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let mut bundles = BTreeMap::new();
+    let mut platforms = Vec::new();
     for mode in modes {
         let platform = stage_testkit::FakePlatform::matrix_with_clock(*mode, clock.clone());
         bundles.insert(*mode, platform.bundle());
+        platforms.push(platform);
     }
     let bundles = Arc::new(bundles);
-    Arc::new(move |mode| {
+    let factory: PlatformFactory = Arc::new(move |mode| {
         bundles.get(&mode).cloned().ok_or_else(|| {
             stage_core::error::StageError::new(
                 stage_core::error::ErrorCode::CapabilityModeUnavailable,
@@ -67,7 +70,8 @@ fn factory_for_modes(modes: &[ModeId]) -> PlatformFactory {
                 format!("mode {mode} unavailable in test backend"),
             )
         })
-    })
+    });
+    (factory, platforms)
 }
 
 fn start_harness(name: &str) -> Harness {
@@ -84,7 +88,8 @@ fn start_harness_with(
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let mut config = DaemonConfig::default();
     configure(&mut config);
-    let daemon = Daemon::new(roots.clone(), factory_for_modes(modes), clock, config).unwrap();
+    let (factory, platforms) = factory_for_modes(modes);
+    let daemon = Daemon::new(roots.clone(), factory, clock, config).unwrap();
     let running = daemon.start(None).unwrap();
     let socket = running.socket_path().to_path_buf();
     Harness {
@@ -92,6 +97,7 @@ fn start_harness_with(
         roots,
         running: Some(running),
         socket,
+        platforms,
     }
 }
 
@@ -202,6 +208,9 @@ fn socket_is_private_hello_negotiates_and_unsupported_protocol_fails_closed() {
     assert_eq!(response["ok"], true, "{response}");
     assert_eq!(response["protocol_version"], 2);
     assert_eq!(response["min_supported"], 2);
+    assert_eq!(response["backend"]["kind"], "fake");
+    assert_eq!(response["backend_kind"], "fake");
+    assert!(response["backend"]["version"].is_string());
     assert!(response["daemon_instance_id"].as_str().is_some());
     assert_eq!(response["schemas"]["event"], 2);
     assert!(response["capabilities"]
@@ -281,6 +290,8 @@ fn managed_tests_run_replays_idempotency_conflicts_fail_closed_and_records_event
     let first = call(&h.socket, request.clone());
     assert_eq!(first["ok"], true, "{first}");
     assert_eq!(first["operation"], "tests.run");
+    assert_eq!(first["backend"]["kind"], "fake");
+    assert_eq!(first["backend_kind"], "fake");
     assert_eq!(first["result"]["work_result"], "pass");
     assert_eq!(first["result"]["result"], "pass");
     assert_eq!(
@@ -332,6 +343,11 @@ fn managed_tests_run_replays_idempotency_conflicts_fail_closed_and_records_event
         .collect();
     assert!(types.contains(&"run.started"), "{types:?}");
     assert!(types.contains(&"run.finalized"), "{types:?}");
+    for event in events["result"]["events"].as_array().unwrap() {
+        assert_eq!(event["data"]["backend"]["kind"], "fake", "{event}");
+        assert_eq!(event["data"]["backend_kind"], "fake", "{event}");
+        assert_eq!(event["backend"]["kind"], "fake", "{event}");
+    }
 }
 
 #[test]
@@ -380,6 +396,21 @@ fn explicit_lifecycle_ops_and_capture_input_work_over_socket() {
     );
     assert_eq!(click["ok"], true, "{click}");
     assert_eq!(click["result"]["capability"], "pointer-input");
+    assert_eq!(click["result"]["mechanism"], "fake-viewer-delivery");
+    assert_eq!(click["result"]["observation_source"], "fake");
+    assert_eq!(click["result"]["delivered_events"], 1);
+    let delivered: Vec<_> = h
+        .platforms
+        .iter()
+        .flat_map(|platform| platform.snapshot().input_events)
+        .collect();
+    assert_eq!(
+        delivered.len(),
+        1,
+        "fake backend must observe the input call"
+    );
+    assert_eq!(delivered[0].operation, "input.click");
+    assert_eq!(delivered[0].action, json!({"x": 10, "y": 20}));
     let down = call(
         &h.socket,
         json!({
@@ -721,6 +752,20 @@ fn event_log_failure_fails_closed_before_mutation_side_effects() {
     assert_eq!(up["ok"], false, "{up}");
     assert_eq!(up["errors"][0]["code"], "daemon.event_log_unavailable");
     assert_eq!(up["errors"][0]["class"], "environment_failure");
+    let approval = call(
+        &h.socket,
+        json!({
+            "op": "approvals.request",
+            "id": "approval",
+            "owner": "agent-a",
+            "params": {"kind": "helper_action", "summary": "must fail closed"},
+        }),
+    );
+    assert_eq!(approval["ok"], false, "{approval}");
+    assert_eq!(
+        approval["errors"][0]["code"],
+        "daemon.event_log_unavailable"
+    );
     let showed = call(
         &h.socket,
         json!({"op": "stages.show", "id": "show", "params": {"stage": "demo"}}),
@@ -807,8 +852,8 @@ fn rate_limits_bound_subscriptions_and_input_ops() {
 
 #[test]
 fn slow_subscriber_is_disconnected_with_cursor_expired_and_expired_subscribe_fails_closed() {
-    use stage_core::events_v2::EventV2;
     use stage_core::evidence_v2::EventCategoryV2;
+    use stage_platform::events_v2::EventV2;
 
     let h = start_harness_with("slow", &[ModeId::Twin], |config| {
         config.limits.max_subscriptions = 2;
@@ -857,7 +902,7 @@ fn slow_subscriber_is_disconnected_with_cursor_expired_and_expired_subscribe_fai
     h.inner().events.append(second, h.inner().now()).unwrap();
     h.inner().events.append(third, h.inner().now()).unwrap();
     let mut saw_error = false;
-    for _ in 0..4 {
+    for _ in 0..10 {
         let frame = read_line(&mut reader);
         if frame["type"] == "error" {
             assert_eq!(frame["errors"][0]["code"], "events.cursor_expired");
@@ -902,9 +947,16 @@ fn slow_subscriber_is_disconnected_with_cursor_expired_and_expired_subscribe_fai
     let frame = read_line(&mut reader);
     assert_eq!(frame["type"], "error");
     assert_eq!(frame["errors"][0]["code"], "events.cursor_expired");
+    let listed = call(
+        &h2.socket,
+        json!({"op": "events.list", "id": "listed", "params": {}}),
+    );
+    let floor = listed["result"]["retained_from_seq"].as_u64().unwrap();
+    assert!(floor > 1, "{listed}");
+    assert_eq!(frame["errors"][0]["details"]["retained_from_seq"], floor);
     assert_eq!(
-        frame["errors"][0]["details"]["retained_from_seq"],
-        frame["errors"][0]["details"]["retained_from_seq"]
+        frame["errors"][0]["details"]["fresh_cursor"],
+        floor.saturating_sub(1)
     );
 }
 
@@ -1004,15 +1056,15 @@ fn oversized_protocol_frame_is_rejected_and_closed_without_mutation() {
     });
     let (mut stream, mut reader) = connect(&h.socket);
     assert_eq!(hello(&mut stream, &mut reader, 2)["ok"], true);
-    send(
-        &mut stream,
-        &json!({
-            "op": "stages.up",
-            "id": "big",
-            "owner": "agent-a",
-            "params": {"stage": "demo", "mode": "twin", "padding": "x".repeat(1024)},
-        }),
-    );
+    let oversized = json!({
+        "op": "stages.up",
+        "id": "big",
+        "owner": "agent-a",
+        "params": {"stage": "demo", "mode": "twin", "padding": "x".repeat(1024)},
+    });
+    drop(stream.write_all(serde_json::to_string(&oversized).unwrap().as_bytes()));
+    drop(stream.write_all(b"\n"));
+    drop(stream.flush());
     let response = read_line(&mut reader);
     assert_eq!(response["ok"], false);
     assert_eq!(response["errors"][0]["code"], "request.invalid");
@@ -1022,4 +1074,439 @@ fn oversized_protocol_frame_is_rejected_and_closed_without_mutation() {
         read.is_err() || trailing.is_empty(),
         "oversized frame must close connection"
     );
+}
+
+#[test]
+fn provenance_backend_identity_and_health_degrade_are_observable() {
+    let h = start_harness("provenance");
+    let health = call(
+        &h.socket,
+        json!({"op": "daemon.health", "id": "health", "params": {}}),
+    );
+    assert_eq!(health["ok"], true, "{health}");
+    assert_eq!(health["backend"]["kind"], "fake");
+    assert_eq!(health["backend"]["kind"], "fake");
+    assert_eq!(health["backend_kind"], "fake");
+    assert_eq!(health["result"]["backend"]["kind"], "fake");
+    assert_eq!(health["result"]["backend_kind"], "fake");
+    assert_eq!(health["result"]["status"], "ok");
+
+    let lease_path = h.roots.host_lease_path();
+    fs::write(&lease_path, "{}").unwrap();
+    let claim_path = lease_path.with_file_name(".host.lease.json.lock");
+    if claim_path.exists() {
+        fs::remove_file(&claim_path).unwrap();
+    }
+    fs::create_dir_all(&claim_path).unwrap();
+    let degraded = call(
+        &h.socket,
+        json!({"op": "daemon.health", "id": "health-degraded", "params": {}}),
+    );
+    assert_eq!(degraded["ok"], true, "{degraded}");
+    assert_eq!(degraded["result"]["status"], "degraded", "{degraded}");
+    assert_eq!(degraded["result"]["lease_status"], "error");
+    fs::remove_dir_all(&claim_path).unwrap();
+    fs::remove_file(&lease_path).unwrap();
+
+    let events = call(
+        &h.socket,
+        json!({"op": "events.list", "id": "events", "params": {}}),
+    );
+    assert_eq!(events["ok"], true, "{events}");
+    let started = events["result"]["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|event| event["type"] == "daemon.started")
+        .expect("daemon.started event");
+    assert_eq!(started["data"]["backend"]["kind"], "fake");
+    for event in events["result"]["events"].as_array().unwrap() {
+        assert_eq!(event["data"]["backend"]["kind"], "fake", "{event}");
+        assert_eq!(event["data"]["backend_kind"], "fake", "{event}");
+        assert_eq!(event["backend"]["kind"], "fake", "{event}");
+    }
+}
+
+#[test]
+fn manifest_requests_require_client_cwd_or_resolved_file() {
+    let h = start_harness("manifest-location");
+    let project = h.root.join("project");
+    write_fixture(&project, &[]);
+    let counter = h.root.join("counter.txt");
+    let file = write_stagefile(&project, &counter, false);
+
+    let no_location = call(
+        &h.socket,
+        json!({"op": "plan.resolve", "id": "no-location", "params": {}}),
+    );
+    assert_eq!(no_location["ok"], false, "{no_location}");
+    assert_eq!(no_location["errors"][0]["code"], "request.invalid");
+
+    let relative_file = call(
+        &h.socket,
+        json!({"op": "plan.resolve", "id": "relative", "params": {"file": "Stagefile.yaml"}}),
+    );
+    assert_eq!(relative_file["ok"], false, "{relative_file}");
+    assert_eq!(relative_file["errors"][0]["code"], "request.invalid");
+
+    let relative_cwd = call(
+        &h.socket,
+        json!({"op": "plan.resolve", "id": "bad-cwd", "params": {"cwd": "project"}}),
+    );
+    assert_eq!(relative_cwd["ok"], false, "{relative_cwd}");
+    assert_eq!(relative_cwd["errors"][0]["code"], "request.invalid");
+
+    let missing_cwd = call(
+        &h.socket,
+        json!({
+            "op": "plan.resolve",
+            "id": "missing-cwd",
+            "params": {"cwd": h.root.join("does-not-exist").to_string_lossy()},
+        }),
+    );
+    assert_eq!(missing_cwd["ok"], false, "{missing_cwd}");
+    assert_eq!(missing_cwd["errors"][0]["code"], "config.usage_invalid");
+
+    let resolved = call(
+        &h.socket,
+        json!({
+            "op": "plan.resolve",
+            "id": "resolved",
+            "params": {"cwd": project.to_string_lossy()},
+        }),
+    );
+    assert_eq!(resolved["ok"], true, "{resolved}");
+    assert_eq!(resolved["result"]["name"], "demo");
+
+    let from_file = call(
+        &h.socket,
+        json!({
+            "op": "plan.resolve",
+            "id": "from-file",
+            "params": {"file": file.to_string_lossy()},
+        }),
+    );
+    assert_eq!(from_file["ok"], true, "{from_file}");
+    assert_eq!(from_file["result"]["name"], "demo");
+}
+
+#[test]
+fn approvals_persist_with_wal_paginate_honestly_and_fail_closed_on_corruption() {
+    let root = temp_root("approvals");
+    let roots = EngineRoots::under(&root);
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let (factory, _platforms) = factory_for_modes(&[ModeId::Shadow, ModeId::Twin, ModeId::Bare]);
+    let daemon = Daemon::new(
+        roots.clone(),
+        factory.clone(),
+        clock.clone(),
+        DaemonConfig::default(),
+    )
+    .unwrap();
+    let running = daemon.start(None).unwrap();
+    let socket = running.socket_path().to_path_buf();
+    let second = Daemon::new(
+        roots.clone(),
+        factory.clone(),
+        clock.clone(),
+        DaemonConfig::default(),
+    );
+    assert!(
+        second.is_err(),
+        "singleton lock must reject a second daemon"
+    );
+
+    for index in 0..5 {
+        let response = call(
+            &socket,
+            json!({
+                "op": "approvals.request",
+                "id": format!("approval-{index}"),
+                "owner": "agent-a",
+                "params": {"kind": "helper_action", "summary": format!("request {index}")},
+            }),
+        );
+        assert_eq!(response["ok"], true, "{response}");
+    }
+    let first_page = call(
+        &socket,
+        json!({"op": "approvals.list", "id": "page-1", "params": {"limit": 2}}),
+    );
+    assert_eq!(first_page["ok"], true, "{first_page}");
+    let page_one = first_page["result"]["approvals"].as_array().unwrap();
+    assert_eq!(page_one.len(), 2);
+    assert_eq!(first_page["result"]["has_more"], true);
+    let cursor = first_page["result"]["next_cursor"]
+        .as_str()
+        .expect("next cursor")
+        .to_owned();
+    let second_page = call(
+        &socket,
+        json!({
+            "op": "approvals.list",
+            "id": "page-2",
+            "params": {"limit": 2, "cursor": cursor},
+        }),
+    );
+    assert_eq!(second_page["ok"], true, "{second_page}");
+    let page_two = second_page["result"]["approvals"].as_array().unwrap();
+    assert_eq!(page_two.len(), 2);
+    assert!(!page_one.iter().any(|item| page_two.contains(item)));
+    running.stop();
+
+    let daemon = Daemon::new(
+        roots.clone(),
+        factory.clone(),
+        clock.clone(),
+        DaemonConfig::default(),
+    )
+    .unwrap();
+    let running = daemon.start(None).unwrap();
+    let socket = running.socket_path().to_path_buf();
+    let listed = call(
+        &socket,
+        json!({"op": "approvals.list", "id": "after-restart", "params": {}}),
+    );
+    assert_eq!(listed["ok"], true, "{listed}");
+    assert_eq!(listed["result"]["approvals"].as_array().unwrap().len(), 5);
+    running.stop();
+
+    let corrupt = roots.state_root.join("approvals-daemon.json");
+    fs::write(&corrupt, "not valid json").unwrap();
+    let failed = Daemon::new(
+        roots.clone(),
+        factory.clone(),
+        clock.clone(),
+        DaemonConfig::default(),
+    );
+    assert!(failed.is_err(), "corrupt approval store must fail closed");
+    fs::remove_file(&corrupt).unwrap();
+    let wal = roots.state_root.join("approvals-daemon.wal");
+    fs::write(&wal, "{\"schema_version\":99,\"record\":{}}\n").unwrap();
+    let failed = Daemon::new(
+        roots.clone(),
+        factory.clone(),
+        clock.clone(),
+        DaemonConfig::default(),
+    );
+    assert!(
+        failed.is_err(),
+        "invalid approval WAL schema must fail closed"
+    );
+    fs::write(
+        &wal,
+        "{\"schema_version\":1,\"record\":{\"id\":\"x\"}}\n{\"schema_version\":1",
+    )
+    .unwrap();
+    let failed = Daemon::new(roots.clone(), factory, clock, DaemonConfig::default());
+    assert!(failed.is_err(), "truncated approval WAL must fail closed");
+    let _ignored = fs::set_permissions(&root, fs::Permissions::from_mode(0o700));
+    let _ignored = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn failed_idempotent_mutation_replays_recorded_failure_without_reexecution() {
+    let h = start_harness("failed-replay");
+    let project = h.root.join("project");
+    write_fixture(
+        &project,
+        &[(
+            "tests/smoke.sh",
+            "#!/bin/sh\nset -eu\necho run >> \"$COUNTER_FILE\"\nexit 1\n",
+        )],
+    );
+    let counter = h.root.join("counter.txt");
+    let file = write_stagefile(&project, &counter, false);
+    let request = json!({
+        "op": "tests.run",
+        "id": "run-fail",
+        "owner": "agent-a",
+        "idempotency_key": "fail-key",
+        "params": {
+            "file": file.to_string_lossy(),
+            "mode": "twin",
+            "test": "smoke",
+            "wait": true,
+        },
+    });
+    let first = call(&h.socket, request.clone());
+    assert_eq!(first["ok"], false, "{first}");
+    let code = first["errors"][0]["code"].clone();
+    assert_eq!(first["backend"]["kind"], "fake");
+    assert_eq!(fs::read_to_string(&counter).unwrap().lines().count(), 1);
+    let mut replay_request = request;
+    replay_request["id"] = json!("run-fail-replay");
+    let replay = call(&h.socket, replay_request);
+    assert_eq!(replay["ok"], false, "{replay}");
+    assert_eq!(replay["replayed"], true, "{replay}");
+    assert_eq!(replay["errors"][0]["code"], code, "{replay}");
+    assert_eq!(
+        fs::read_to_string(&counter).unwrap().lines().count(),
+        1,
+        "failed idempotent replay must not re-execute"
+    );
+}
+
+#[test]
+fn limit_schemas_reject_zero_and_socket_binding_is_ownership_safe() {
+    let h = start_harness("limits-socket");
+    for (op, params) in [
+        ("events.list", json!({"limit": 0})),
+        ("runs.list", json!({"limit": 0})),
+        ("approvals.list", json!({"limit": 0})),
+        ("evidence.list", json!({"limit": 0})),
+    ] {
+        let response = call(
+            &h.socket,
+            json!({"op": op, "id": format!("limit-{op}"), "params": params}),
+        );
+        assert_eq!(response["ok"], false, "{op}: {response}");
+        assert_eq!(response["errors"][0]["code"], "request.invalid", "{op}");
+    }
+    let root = temp_root("socket-safety");
+    let roots = EngineRoots::under(&root);
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let (factory, _platforms) = factory_for_modes(&[ModeId::Twin]);
+    let non_socket_root = temp_root("socket-file");
+    let non_socket_roots = EngineRoots::under(&non_socket_root);
+    let non_socket_path = non_socket_roots.runtime_root.join("control.sock");
+    fs::create_dir_all(non_socket_path.parent().unwrap()).unwrap();
+    fs::write(&non_socket_path, "not a socket").unwrap();
+    let daemon = Daemon::new(
+        non_socket_roots,
+        factory.clone(),
+        clock.clone(),
+        DaemonConfig::default(),
+    )
+    .unwrap();
+    let err = daemon.start(Some(non_socket_path.clone())).err().unwrap();
+    assert_eq!(err.code, stage_core::error::ErrorCode::HostIoError);
+    assert!(
+        non_socket_path.is_file(),
+        "non-socket path must not be removed"
+    );
+
+    let socket_path = roots.runtime_root.join("control.sock");
+    fs::create_dir_all(socket_path.parent().unwrap()).unwrap();
+    let stale = std::os::unix::net::UnixListener::bind(&socket_path).unwrap();
+    drop(stale);
+    assert!(socket_path.exists());
+    let daemon = Daemon::new(
+        roots.clone(),
+        factory.clone(),
+        clock.clone(),
+        DaemonConfig::default(),
+    )
+    .unwrap();
+    let running = daemon.start(Some(socket_path.clone())).unwrap();
+    assert!(!socket_path.exists() || UnixStream::connect(&socket_path).is_ok());
+    running.stop();
+    assert!(
+        !socket_path.exists(),
+        "owned socket must be removed on exit"
+    );
+
+    let live_root = temp_root("socket-live");
+    let live_roots = EngineRoots::under(&live_root);
+    let live_path = live_roots.runtime_root.join("control.sock");
+    fs::create_dir_all(live_path.parent().unwrap()).unwrap();
+    let live_listener = std::os::unix::net::UnixListener::bind(&live_path).unwrap();
+    let daemon = Daemon::new(live_roots, factory, clock, DaemonConfig::default()).unwrap();
+    let err = daemon.start(Some(live_path.clone())).err().unwrap();
+    assert_eq!(err.code, stage_core::error::ErrorCode::DaemonBusy);
+    assert!(UnixStream::connect(&live_path).is_ok());
+    drop(live_listener);
+    let _ignored = fs::set_permissions(&root, fs::Permissions::from_mode(0o700));
+    let _ignored = fs::remove_dir_all(&root);
+    let _ignored = fs::set_permissions(&non_socket_root, fs::Permissions::from_mode(0o700));
+    let _ignored = fs::remove_dir_all(&non_socket_root);
+    let _ignored = fs::set_permissions(&live_root, fs::Permissions::from_mode(0o700));
+    let _ignored = fs::remove_dir_all(&live_root);
+}
+
+#[test]
+fn interrupted_mutation_intent_is_resolved_to_terminal_failure_on_startup() {
+    use stage_engine::journal::{Journal, JournalEntry, JournalEvent};
+    let root = temp_root("pending-mutation");
+    let roots = EngineRoots::under(&root);
+    let project = root.join("project");
+    write_fixture(
+        &project,
+        &[(
+            "tests/smoke.sh",
+            "#!/bin/sh\nset -eu\necho run >> \"$COUNTER_FILE\"\nexit 0\n",
+        )],
+    );
+    let counter = root.join("counter.txt");
+    let file = write_stagefile(&project, &counter, false);
+    let peer_uid = stage_platform::unix::current_uid().unwrap();
+    let scope = format!("mutation:v1:{peer_uid}:tests.run:pending-key");
+    let params = json!({
+        "file": file.to_string_lossy(),
+        "mode": "twin",
+        "wait": true,
+    });
+    let mut canonical = params.clone();
+    if let Some(object) = canonical.as_object_mut() {
+        object.remove("wait");
+        object.remove("timeout_ms");
+    }
+    let params_hash =
+        stage_core::evidence_v2::sha256_hex(serde_json::to_string(&canonical).unwrap().as_bytes());
+    let journal = Journal::new(roots.journal_path());
+    journal
+        .append_synced(&JournalEntry::new(
+            100,
+            "mut-pending",
+            JournalEvent::MutationIntent {
+                scope: scope.clone(),
+                key: String::from("pending-key"),
+                op: String::from("tests.run"),
+                peer_uid,
+                params_hash,
+                run_id: None,
+                stage: None,
+                mode: None,
+            },
+        ))
+        .unwrap();
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let (factory, _platforms) = factory_for_modes(&[ModeId::Shadow, ModeId::Twin, ModeId::Bare]);
+    let daemon = Daemon::new(roots.clone(), factory, clock, DaemonConfig::default()).unwrap();
+    let running = daemon.start(None).unwrap();
+    let socket = running.socket_path().to_path_buf();
+    let journal = Journal::new(roots.journal_path());
+    assert!(journal.pending_mutations().unwrap().is_empty());
+    assert!(journal.idempotency_record(&scope).unwrap().is_some());
+    let replay = call(
+        &socket,
+        json!({
+            "op": "tests.run",
+            "id": "replay-pending",
+            "owner": "agent-a",
+            "idempotency_key": "pending-key",
+            "params": params,
+        }),
+    );
+    assert_eq!(replay["ok"], false, "{replay}");
+    assert_eq!(replay["replayed"], true, "{replay}");
+    assert_eq!(
+        replay["errors"][0]["code"], "daemon.state_stale",
+        "{replay}"
+    );
+    assert_eq!(
+        replay["errors"][0]["details"]["status"], "failed",
+        "{replay}"
+    );
+    assert_eq!(
+        replay["errors"][0]["details"]["recoverable"], false,
+        "{replay}"
+    );
+    assert!(
+        !counter.exists(),
+        "interrupted mutation must not re-execute"
+    );
+    running.stop();
+    let _ignored = fs::set_permissions(&root, fs::Permissions::from_mode(0o700));
+    let _ignored = fs::remove_dir_all(&root);
 }

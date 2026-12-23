@@ -2,12 +2,12 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::Instant;
 
@@ -18,15 +18,16 @@ use stage_core::error::{
     CleanupReport, ErrorCode, ErrorEnvelope, PartialState, Phase, ResidualState, RunContext,
     StageError,
 };
-use stage_core::events_v2::{EventLog, EventLogConfig, EventV2};
-use stage_core::evidence_v2::{EventCategoryV2 as EventCategoryV2Alias, RunResult};
+use stage_core::evidence_v2::{
+    BackendIdentity, EventCategoryV2 as EventCategoryV2Alias, RunResult,
+};
 use stage_core::mode::ModeId;
 use stage_core::observe::ObservationSource;
 use stage_engine::engine::{Engine, RunOutcome};
 use stage_engine::platform::{Clock, PlatformBundle};
 use stage_engine::roots::EngineRoots;
+use stage_platform::events_v2::{EventLog, EventLogConfig, EventV2};
 
-use crate::idempotency::IdempotencyStore;
 use crate::ops;
 use crate::runs::{RunHandle, RunMeta};
 
@@ -65,10 +66,34 @@ pub struct ApprovalRecord {
     pub created_at_unix: u64,
 }
 
+const APPROVAL_STORE_SCHEMA_VERSION: u32 = 1;
+const APPROVAL_WAL_SCHEMA_VERSION: u32 = 1;
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct ApprovalStoreFile {
     schema_version: u32,
     records: Vec<ApprovalRecord>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct ApprovalWalEntry {
+    schema_version: u32,
+    record: ApprovalRecord,
+}
+
+fn validate_approval_record(record: &ApprovalRecord) -> Result<(), StageError> {
+    if record.id.trim().is_empty()
+        || record.kind.trim().is_empty()
+        || record.summary.trim().is_empty()
+        || record.requester.trim().is_empty()
+        || record.status.trim().is_empty()
+    {
+        return Err(daemon_error(
+            ErrorCode::HostIoError,
+            "approval store contains an invalid record",
+        ));
+    }
+    Ok(())
 }
 
 pub struct DaemonInner {
@@ -79,27 +104,31 @@ pub struct DaemonInner {
     pub instance_id: String,
     pub started_at_unix: u64,
     pub events: EventLog,
-    pub idempotency: IdempotencyStore,
+    pub backend: BackendIdentity,
     pub approvals: Mutex<Vec<ApprovalRecord>>,
     pub runs: Mutex<BTreeMap<String, Arc<RunHandle>>>,
     pub run_aliases: Mutex<BTreeMap<String, Arc<RunHandle>>>,
     pub run_counter: AtomicU64,
     pub connections: AtomicUsize,
+    pub in_flight: AtomicUsize,
     pub subscriptions: AtomicUsize,
+    pub inflight_mutations: Mutex<BTreeSet<String>>,
+    pub inflight_cond: Condvar,
     pub input_times: Mutex<VecDeque<Instant>>,
     pub shutdown: AtomicBool,
     pub recovery_summary: Mutex<Value>,
 }
 
-#[derive(Clone)]
 pub struct Daemon {
     pub inner: Arc<DaemonInner>,
+    singleton_lock: Option<stage_platform::store::LockGuard>,
 }
 
 pub struct RunningDaemon {
     pub inner: Arc<DaemonInner>,
     socket_path: PathBuf,
     join: Option<JoinHandle<()>>,
+    _singleton_lock: Option<stage_platform::store::LockGuard>,
 }
 
 impl RunningDaemon {
@@ -154,18 +183,118 @@ fn generate_instance_id(clock: &dyn Clock) -> String {
     format!("daemon-{}-{}", clock.now_unix(), nanos)
 }
 
-fn approvals_path(roots: &EngineRoots) -> PathBuf {
+pub(crate) fn approvals_path(roots: &EngineRoots) -> PathBuf {
     roots.state_root.join("approvals-daemon.json")
 }
 
-fn load_approvals(roots: &EngineRoots) -> Vec<ApprovalRecord> {
+pub(crate) fn approvals_wal_path(roots: &EngineRoots) -> PathBuf {
+    roots.state_root.join("approvals-daemon.wal")
+}
+
+fn apply_approval_record(records: &mut Vec<ApprovalRecord>, record: ApprovalRecord) {
+    if let Some(existing) = records.iter_mut().find(|item| item.id == record.id) {
+        *existing = record;
+    } else {
+        records.push(record);
+    }
+}
+
+fn load_approvals(roots: &EngineRoots) -> Result<Vec<ApprovalRecord>, StageError> {
     let path = approvals_path(roots);
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return Vec::new();
-    };
-    serde_json::from_str::<ApprovalStoreFile>(&text)
-        .map(|file| file.records)
-        .unwrap_or_default()
+    let mut records = Vec::new();
+    match std::fs::read_to_string(&path) {
+        Ok(text) => {
+            let file: ApprovalStoreFile = serde_json::from_str(&text).map_err(|error| {
+                daemon_error(
+                    ErrorCode::HostIoError,
+                    format!("parse approval store {}: {error}", path.display()),
+                )
+            })?;
+            if file.schema_version != APPROVAL_STORE_SCHEMA_VERSION {
+                return Err(daemon_error(
+                    ErrorCode::HostIoError,
+                    format!(
+                        "approval store {} has unsupported schema_version {}",
+                        path.display(),
+                        file.schema_version
+                    ),
+                ));
+            }
+            for record in file.records {
+                validate_approval_record(&record)?;
+                apply_approval_record(&mut records, record);
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(daemon_error(
+                ErrorCode::HostIoError,
+                format!("read approval store {}: {error}", path.display()),
+            ))
+        }
+    }
+    let wal_path = approvals_wal_path(roots);
+    match std::fs::read_to_string(&wal_path) {
+        Ok(text) => {
+            for (index, line) in text.lines().enumerate() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let entry: ApprovalWalEntry = serde_json::from_str(trimmed).map_err(|error| {
+                    daemon_error(
+                        ErrorCode::HostIoError,
+                        format!(
+                            "parse approval WAL {} line {}: {error}",
+                            wal_path.display(),
+                            index + 1
+                        ),
+                    )
+                })?;
+                if entry.schema_version != APPROVAL_WAL_SCHEMA_VERSION {
+                    return Err(daemon_error(
+                        ErrorCode::HostIoError,
+                        format!(
+                            "approval WAL {} line {} has unsupported schema_version {}",
+                            wal_path.display(),
+                            index + 1,
+                            entry.schema_version
+                        ),
+                    ));
+                }
+                validate_approval_record(&entry.record)?;
+                apply_approval_record(&mut records, entry.record);
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(daemon_error(
+                ErrorCode::HostIoError,
+                format!("read approval WAL {}: {error}", wal_path.display()),
+            ))
+        }
+    }
+    Ok(records)
+}
+
+fn probe_backend_identity(factory: &PlatformFactory) -> Result<BackendIdentity, StageError> {
+    let mut last_error: Option<StageError> = None;
+    for mode in [ModeId::Twin, ModeId::Shadow, ModeId::Bare] {
+        match factory(mode) {
+            Ok(bundle) => return Ok(bundle.info.backend()),
+            Err(error) => {
+                if last_error.is_none() {
+                    last_error = Some(error);
+                }
+            }
+        }
+    }
+    Err(last_error.unwrap_or_else(|| {
+        daemon_error(
+            ErrorCode::CapabilityModeUnavailable,
+            "no platform backend is available for staged",
+        )
+    }))
 }
 
 impl Daemon {
@@ -175,17 +304,42 @@ impl Daemon {
         clock: Arc<dyn Clock>,
         config: DaemonConfig,
     ) -> Result<Self, StageError> {
+        stage_platform::store::ensure_private_dir(&roots.state_root)?;
+        let lock_path = roots.state_root.join("daemon.lock");
+        let mut singleton_lock = None;
+        for attempt in 0..20 {
+            match stage_platform::store::try_lock_exclusive(&lock_path)? {
+                Some(lock) => {
+                    singleton_lock = Some(lock);
+                    break;
+                }
+                None if attempt == 19 => {
+                    return Err(daemon_error(
+                        ErrorCode::DaemonBusy,
+                        format!(
+                            "another staged daemon already holds the state root lock {}",
+                            lock_path.display()
+                        ),
+                    ));
+                }
+                None => clock.sleep_ms(5),
+            }
+        }
+        let singleton_lock = singleton_lock.ok_or_else(|| {
+            daemon_error(
+                ErrorCode::DaemonBusy,
+                format!(
+                    "another staged daemon already holds the state root lock {}",
+                    lock_path.display()
+                ),
+            )
+        })?;
         let started_at_unix = now_unix(clock.as_ref());
         let instance_id = generate_instance_id(clock.as_ref());
         let events = EventLog::with_config(roots.evidence_root.clone(), config.event_log);
         let tail_marker = events.recover_tail(started_at_unix)?;
-        let idempotency = IdempotencyStore::open(
-            roots.state_root.join("daemon-idempotency.json"),
-            config.limits.max_idempotency_records,
-            config.limits.idempotency_ttl_secs,
-            started_at_unix,
-        )?;
-        let approvals = Mutex::new(load_approvals(&roots));
+        let backend = probe_backend_identity(&factory)?;
+        let approvals = Mutex::new(load_approvals(&roots)?);
         let inner = Arc::new(DaemonInner {
             roots,
             factory,
@@ -194,18 +348,22 @@ impl Daemon {
             instance_id,
             started_at_unix,
             events,
-            idempotency,
+            backend,
             approvals,
             runs: Mutex::new(BTreeMap::new()),
             run_aliases: Mutex::new(BTreeMap::new()),
             run_counter: AtomicU64::new(1),
             connections: AtomicUsize::new(0),
+            in_flight: AtomicUsize::new(0),
             subscriptions: AtomicUsize::new(0),
+            inflight_mutations: Mutex::new(BTreeSet::new()),
+            inflight_cond: Condvar::new(),
             input_times: Mutex::new(VecDeque::new()),
             shutdown: AtomicBool::new(false),
             recovery_summary: Mutex::new(Value::Null),
         });
         let recovery = ops::recover_on_startup(&inner)?;
+        ops::resolve_pending_mutations(&inner)?;
         let restart_needed = tail_marker.is_some()
             || !recovery.recovered_staging.is_empty()
             || !recovery.recovered_operations.is_empty()
@@ -231,6 +389,8 @@ impl Daemon {
                 "pid": std::process::id(),
                 "instance_id": inner.instance_id,
                 "protocol_version": PROTOCOL_VERSION,
+                "backend": inner.backend,
+                "backend_kind": inner.backend.kind,
                 "recovered_operations": recovery.recovered_operations.len(),
                 "recovered_staging": recovery.recovered_staging.len(),
                 "recovery_errors": recovery.errors.len(),
@@ -247,6 +407,8 @@ impl Daemon {
                 )
                 .with_data(json!({
                     "instance_id": inner.instance_id,
+                    "backend": inner.backend,
+                    "backend_kind": inner.backend.kind,
                     "recovery": recovery_value,
                     "tail_recovered": tail_marker.is_some(),
                 })),
@@ -271,19 +433,22 @@ impl Daemon {
                 )?;
             }
         }
-        Ok(Self { inner })
+        Ok(Self {
+            inner,
+            singleton_lock: Some(singleton_lock),
+        })
     }
 
-    pub fn start(self, socket_path: Option<PathBuf>) -> Result<RunningDaemon, StageError> {
+    pub fn start(mut self, socket_path: Option<PathBuf>) -> Result<RunningDaemon, StageError> {
         let path =
             socket_path.unwrap_or_else(|| self.inner.roots.runtime_root.join("control.sock"));
-        let listener = bind_private_socket(&path)?;
+        let (listener, identity) = bind_private_socket(&path)?;
         let inner = self.inner.clone();
         let socket_for_thread = path.clone();
         let handle = std::thread::Builder::new()
             .name(String::from("staged-accept"))
             .spawn(move || {
-                accept_loop(inner, listener, socket_for_thread);
+                accept_loop(inner, listener, socket_for_thread, identity);
             })
             .map_err(|error| {
                 daemon_error(
@@ -295,47 +460,142 @@ impl Daemon {
             inner: self.inner,
             socket_path: path,
             join: Some(handle),
+            _singleton_lock: self.singleton_lock.take(),
         })
     }
 }
 
-fn bind_private_socket(path: &Path) -> Result<UnixListener, StageError> {
+fn bind_private_socket(
+    path: &Path,
+) -> Result<(UnixListener, stage_platform::unix::SocketIdentity), StageError> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    stage_core::store::ensure_dir(parent, 0o700)?;
-    if path.exists() {
-        if UnixStream::connect(path).is_ok() {
+    stage_platform::store::ensure_private_dir(parent)?;
+    let owner_uid = stage_platform::unix::current_uid()?;
+    if let Some(existing) = stage_platform::unix::socket_identity(path)? {
+        if existing.uid != owner_uid {
             return Err(daemon_error(
-                ErrorCode::DaemonBusy,
-                format!("another daemon already listens on {}", path.display()),
+                ErrorCode::PolicyPeerDenied,
+                format!(
+                    "refusing to replace control socket {} owned by uid {} (daemon uid {owner_uid})",
+                    path.display(),
+                    existing.uid
+                ),
             ));
         }
-        stage_core::store::remove_file_if_exists(path)?;
+        match UnixStream::connect(path) {
+            Ok(_) => {
+                return Err(daemon_error(
+                    ErrorCode::DaemonBusy,
+                    format!("another daemon already listens on {}", path.display()),
+                ));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
+                let again = stage_platform::unix::socket_identity(path)?;
+                if again != Some(existing) {
+                    return Err(daemon_error(
+                        ErrorCode::DaemonBusy,
+                        format!(
+                            "control socket {} changed while checking staleness",
+                            path.display()
+                        ),
+                    ));
+                }
+                stage_platform::store::remove_file_if_exists(path)?;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(daemon_error(
+                    ErrorCode::HostIoError,
+                    format!(
+                        "cannot verify existing control socket {}: {error}",
+                        path.display()
+                    ),
+                ));
+            }
+        }
     }
-    let listener = UnixListener::bind(path).map_err(|error| {
+    let listener =
+        stage_platform::unix::with_private_umask(|| UnixListener::bind(path)).map_err(|error| {
+            daemon_error(
+                ErrorCode::HostIoError,
+                format!("bind control socket {}: {error}", path.display()),
+            )
+        })?;
+    let identity = stage_platform::unix::socket_identity(path)?.ok_or_else(|| {
         daemon_error(
             ErrorCode::HostIoError,
-            format!("bind control socket {}: {error}", path.display()),
+            format!("bound control socket {} is missing", path.display()),
         )
     })?;
-    stage_core::store::set_permissions(path, 0o600)?;
-    Ok(listener)
+    if identity.uid != owner_uid {
+        return Err(daemon_error(
+            ErrorCode::PolicyPeerDenied,
+            format!(
+                "bound control socket {} has unexpected owner uid {}",
+                path.display(),
+                identity.uid
+            ),
+        ));
+    }
+    stage_platform::unix::set_file_permissions(path, 0o600)?;
+    Ok((listener, identity))
 }
 
-fn accept_loop(inner: Arc<DaemonInner>, listener: UnixListener, socket_path: PathBuf) {
+fn accept_loop(
+    inner: Arc<DaemonInner>,
+    listener: UnixListener,
+    socket_path: PathBuf,
+    identity: stage_platform::unix::SocketIdentity,
+) {
     for incoming in listener.incoming() {
         if inner.shutdown.load(Ordering::SeqCst) {
             break;
         }
         match incoming {
             Ok(stream) => {
+                let max_connections = inner
+                    .config
+                    .limits
+                    .max_in_flight_requests
+                    .max(1)
+                    .saturating_add(inner.config.limits.max_subscriptions.max(1));
+                let active = inner.connections.fetch_add(1, Ordering::SeqCst) + 1;
+                if active > max_connections {
+                    inner.connections.fetch_sub(1, Ordering::SeqCst);
+                    let mut stream = stream;
+                    let request = blank_request("hello");
+                    let mut error = daemon_error(
+                        ErrorCode::DaemonRateLimited,
+                        format!("connection limit of {max_connections} reached"),
+                    );
+                    error = error.with_conditional_retry(
+                        1,
+                        Vec::new(),
+                        "close an idle connection or subscription and retry",
+                    );
+                    error.details = json!({"retry_after_ms": 1000, "limit": max_connections});
+                    let envelope = inner.failure_envelope(
+                        "hello",
+                        &request,
+                        None,
+                        vec![error],
+                        None,
+                        None,
+                        None,
+                    );
+                    let _ignored = write_json_line(&mut stream, &api::envelope_json(&envelope));
+                    continue;
+                }
                 let client_inner = inner.clone();
-                let _ignored = std::thread::Builder::new()
+                let spawn = std::thread::Builder::new()
                     .name(String::from("staged-client"))
                     .spawn(move || {
-                        client_inner.connections.fetch_add(1, Ordering::SeqCst);
                         serve_connection(client_inner.clone(), stream);
                         client_inner.connections.fetch_sub(1, Ordering::SeqCst);
                     });
+                if spawn.is_err() {
+                    inner.connections.fetch_sub(1, Ordering::SeqCst);
+                }
             }
             Err(error) => {
                 if inner.shutdown.load(Ordering::SeqCst) {
@@ -345,7 +605,13 @@ fn accept_loop(inner: Arc<DaemonInner>, listener: UnixListener, socket_path: Pat
             }
         }
     }
-    let _ignored = stage_core::store::remove_file_if_exists(&socket_path);
+    if stage_platform::unix::socket_identity(&socket_path)
+        .ok()
+        .flatten()
+        == Some(identity)
+    {
+        let _ignored = stage_platform::store::remove_file_if_exists(&socket_path);
+    }
 }
 
 enum LineRead {
@@ -408,11 +674,11 @@ fn request_id_from_raw(value: &Value) -> Option<String> {
 }
 
 fn serve_connection(inner: Arc<DaemonInner>, stream: UnixStream) {
-    let owner_uid = match stage_core::unix::current_uid() {
+    let owner_uid = match stage_platform::unix::current_uid() {
         Ok(uid) => uid,
         Err(_) => return,
     };
-    let peer_uid = match stage_core::unix::peer_uid(&stream) {
+    let peer_uid = match stage_platform::unix::peer_uid(&stream) {
         Ok(uid) => uid,
         Err(error) => {
             let mut stream = stream;
@@ -438,7 +704,7 @@ fn serve_connection(inner: Arc<DaemonInner>, stream: UnixStream) {
             return;
         }
     };
-    if !stage_core::unix::peer_allowed(peer_uid, owner_uid) {
+    if !stage_platform::unix::peer_allowed(peer_uid, owner_uid) {
         let mut stream = stream;
         let error = daemon_error(
             ErrorCode::PolicyPeerDenied,
@@ -650,7 +916,37 @@ fn serve_connection(inner: Arc<DaemonInner>, stream: UnixStream) {
             ops::serve_subscription(&inner, &mut writer, &request);
             break;
         }
-        let response = ops::dispatch(&inner, &request, peer_uid);
+        let max_in_flight = inner.config.limits.max_in_flight_requests.max(1);
+        let previous = inner.in_flight.fetch_add(1, Ordering::SeqCst);
+        if previous >= max_in_flight {
+            inner.in_flight.fetch_sub(1, Ordering::SeqCst);
+            let mut error = daemon_error(
+                ErrorCode::DaemonRateLimited,
+                format!("in-flight request limit of {max_in_flight} reached"),
+            );
+            error = error.with_conditional_retry(
+                1,
+                Vec::new(),
+                "wait for in-flight work to finish before retrying",
+            );
+            error.details = json!({"retry_after_ms": 1000, "limit": max_in_flight});
+            let response =
+                inner.failure_envelope(&request.op, &request, None, vec![error], None, None, None);
+            if !write_json_line(&mut writer, &api::envelope_json(&response)) {
+                break;
+            }
+            continue;
+        }
+        let response = {
+            struct InFlightGuard<'a>(&'a AtomicUsize);
+            impl Drop for InFlightGuard<'_> {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, Ordering::SeqCst);
+                }
+            }
+            let _guard = InFlightGuard(&inner.in_flight);
+            ops::dispatch(&inner, &request, peer_uid)
+        };
         if !write_json_line(&mut writer, &response) {
             break;
         }
@@ -690,6 +986,8 @@ impl DaemonInner {
             protocol_version: PROTOCOL_VERSION,
             min_supported: api::MIN_SUPPORTED_PROTOCOL_VERSION,
             daemon_instance_id: self.instance_id.clone(),
+            backend: self.backend.clone(),
+            backend_kind: self.backend.kind.clone(),
             schemas: api::schemas(),
             capabilities: api::capabilities(),
             ops,
@@ -702,6 +1000,7 @@ impl DaemonInner {
             payload_value.clone(),
             CleanupReport::not_required(),
         )
+        .with_backend(self.backend.clone())
         .with_protocol(PROTOCOL_VERSION, request_id);
         let mut value = api::envelope_json(&envelope);
         if let Some(object) = value.as_object_mut() {
@@ -719,8 +1018,27 @@ impl DaemonInner {
         value
     }
 
-    pub fn emit_event(&self, event: EventV2) -> Result<EventV2, StageError> {
+    pub fn emit_event(&self, mut event: EventV2) -> Result<EventV2, StageError> {
         let now = self.now();
+        let backend_kind = self.backend.kind.clone();
+        let backend = serde_json::to_value(&self.backend).unwrap_or(Value::Null);
+        event.backend = Some(self.backend.clone());
+        match &mut event.data {
+            Value::Object(object) => {
+                object.insert(String::from("backend"), backend);
+                object.insert(String::from("backend_kind"), json!(backend_kind));
+            }
+            Value::Null => {
+                event.data = json!({"backend": backend, "backend_kind": backend_kind});
+            }
+            other => {
+                *other = json!({
+                    "value": other.clone(),
+                    "backend": backend,
+                    "backend_kind": backend_kind,
+                });
+            }
+        }
         self.events.append(event, now).map_err(event_log_error)
     }
 
@@ -738,6 +1056,7 @@ impl DaemonInner {
         let run_id = run_id.unwrap_or_default();
         let ctx = api::context_for(operation, request, &run_id);
         ErrorEnvelope::success(ctx, result, CleanupReport::not_required())
+            .with_backend(self.backend.clone())
             .with_protocol(PROTOCOL_VERSION, request.id.clone())
     }
 
@@ -794,7 +1113,9 @@ impl DaemonInner {
             ),
             None => ErrorEnvelope::failure(ctx, errors, cleanup, partial_state),
         };
-        envelope.with_protocol(PROTOCOL_VERSION, request.id.clone())
+        envelope
+            .with_backend(self.backend.clone())
+            .with_protocol(PROTOCOL_VERSION, request.id.clone())
     }
 
     pub fn error_envelope(

@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write;
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -17,21 +17,23 @@ use stage_core::error::{
     CleanupReport, ErrorCode, ErrorEnvelope, PartialState, Phase, ResidualState, RunContext,
     StageError,
 };
-use stage_core::events_v2::{EventFilter, EventV2, SubscriptionNext};
 use stage_core::evidence_v2::{EventCategoryV2, RunResult};
 use stage_core::mode::ModeId;
 use stage_core::stagefile::{
     LoadedStagefile, OverrideSource, PlanOptions, PlanOverride, StagefileError,
 };
-use stage_core::store;
 use stage_engine::engine::{
     LifecycleRequest, LowLevelExec, LowLevelRunOutcome, LowLevelRunRequest, RecoveryReport,
     TestRunRequest,
 };
 use stage_engine::journal::Journal;
 use stage_engine::locks::HostLease;
+use stage_platform::events_v2::{EventFilter, EventV2, SubscriptionNext};
+use stage_platform::store;
 
-use crate::daemon::{run_meta_for, ApprovalRecord, DaemonInner};
+use crate::daemon::{
+    approvals_path, approvals_wal_path, run_meta_for, ApprovalRecord, DaemonInner,
+};
 use crate::runs::{finished_from_error, finished_from_outcome, FinishedRun, RunHandle};
 
 fn request_error(code: ErrorCode, message: impl Into<String>) -> StageError {
@@ -59,28 +61,95 @@ fn stage_error_from_stagefile(error: StagefileError) -> StageError {
     })
 }
 
-fn manifest_explicit_path(params: &Value) -> Option<PathBuf> {
-    params
-        .get("file")
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-        .or_else(|| {
-            std::env::var("STAGE_FILE")
-                .ok()
-                .filter(|value| !value.is_empty())
-        })
-        .map(PathBuf::from)
+fn manifest_location(params: &Value) -> Result<(Option<PathBuf>, PathBuf), StageError> {
+    let cwd_param = match params.get("cwd") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) if !text.trim().is_empty() => {
+            let path = PathBuf::from(text);
+            if !path.is_absolute() {
+                return Err(request_error(
+                    ErrorCode::RequestInvalid,
+                    "cwd must be an absolute path supplied by the client",
+                ));
+            }
+            if !path.is_dir() {
+                return Err(request_error(
+                    ErrorCode::ConfigUsageInvalid,
+                    format!(
+                        "client cwd '{}' is not an existing directory",
+                        path.display()
+                    ),
+                ));
+            }
+            Some(path)
+        }
+        Some(_) => {
+            return Err(request_error(
+                ErrorCode::RequestInvalid,
+                "cwd must be a non-empty absolute path string",
+            ))
+        }
+    };
+    let file_param = match params.get("file") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) if !text.trim().is_empty() => Some(PathBuf::from(text)),
+        Some(_) => {
+            return Err(request_error(
+                ErrorCode::RequestInvalid,
+                "file must be a non-empty path string",
+            ))
+        }
+    };
+    let (cwd, explicit) = match (cwd_param, file_param) {
+        (Some(cwd), Some(file)) => {
+            let resolved = if file.is_absolute() {
+                file
+            } else {
+                cwd.join(file)
+            };
+            (cwd, Some(resolved))
+        }
+        (Some(cwd), None) => (cwd, None),
+        (None, Some(file)) if file.is_absolute() => {
+            let parent = file
+                .parent()
+                .filter(|path| !path.as_os_str().is_empty())
+                .map(Path::to_path_buf)
+                .ok_or_else(|| {
+                    request_error(
+                        ErrorCode::RequestInvalid,
+                        "resolved manifest path has no parent directory",
+                    )
+                })?;
+            (parent, Some(file))
+        }
+        (None, Some(_)) => {
+            return Err(request_error(
+                ErrorCode::RequestInvalid,
+                "relative manifest path requires client cwd",
+            ))
+        }
+        (None, None) => {
+            return Err(request_error(
+                ErrorCode::RequestInvalid,
+                "manifest request requires client cwd or resolved manifest path",
+            ))
+        }
+    };
+    if !cwd.is_dir() {
+        return Err(request_error(
+            ErrorCode::ConfigUsageInvalid,
+            format!(
+                "client cwd '{}' is not an existing directory",
+                cwd.display()
+            ),
+        ));
+    }
+    Ok((explicit, cwd))
 }
 
-fn load_manifest(inner: &DaemonInner, params: &Value) -> Result<LoadedStagefile, StageError> {
-    let explicit = manifest_explicit_path(params);
-    let cwd = std::env::current_dir().map_err(|error| {
-        StageError::new(
-            ErrorCode::HostIoError,
-            Phase::Preflight,
-            format!("cannot determine project working directory: {error}"),
-        )
-    })?;
+fn load_manifest(_inner: &DaemonInner, params: &Value) -> Result<LoadedStagefile, StageError> {
+    let (explicit, cwd) = manifest_location(params)?;
     let discovered =
         stage_project::discover(explicit.as_deref(), &cwd).map_err(stage_error_from_stagefile)?;
     let loaded = stage_project::load_discovered(discovered).map_err(stage_error_from_stagefile)?;
@@ -95,7 +164,6 @@ fn load_manifest(inner: &DaemonInner, params: &Value) -> Result<LoadedStagefile,
             ));
         }
     }
-    let _ = inner;
     Ok(loaded)
 }
 
@@ -142,14 +210,10 @@ fn build_plan_for(
     modes_override: Option<Vec<ModeId>>,
 ) -> Result<stage_core::stagefile::PlanOutcome, StageError> {
     let mut overrides = Vec::new();
-    if params.get("file").is_some() || std::env::var_os("STAGE_FILE").is_some() {
+    if params.get("file").is_some() {
         overrides.push(PlanOverride {
             field: String::from("file"),
-            source: if params.get("file").is_some() {
-                OverrideSource::Cli
-            } else {
-                OverrideSource::Env
-            },
+            source: OverrideSource::Cli,
             value: json!(loaded.display_path),
         });
     }
@@ -191,38 +255,51 @@ fn build_plan_for(
 }
 
 fn canonical_params_hash(params: &Value) -> String {
-    let text = serde_json::to_string(params).unwrap_or_default();
+    let mut canonical = params.clone();
+    if let Some(object) = canonical.as_object_mut() {
+        object.remove("wait");
+        object.remove("timeout_ms");
+    }
+    let text = serde_json::to_string(&canonical).unwrap_or_default();
     stage_core::evidence_v2::sha256_hex(text.as_bytes())
 }
 
 pub fn recover_on_startup(inner: &Arc<DaemonInner>) -> Result<RecoveryReport, StageError> {
     let journal = Journal::new(inner.roots.journal_path());
-    let pending = journal.pending_operations().unwrap_or_default();
+    let pending = journal.pending_operations()?;
     let mut modes = BTreeSet::new();
     for op in &pending {
         modes.insert(op.mode);
     }
     let mut engines = Vec::new();
     if modes.is_empty() {
+        let mut first_error: Option<StageError> = None;
         for mode in [ModeId::Twin, ModeId::Shadow, ModeId::Bare] {
-            if let Ok(engine) = inner.engine_for(mode) {
-                engines.push(engine);
-                break;
+            match inner.engine_for(mode) {
+                Ok(engine) => {
+                    engines.push(engine);
+                    break;
+                }
+                Err(error) => {
+                    if first_error.is_none() {
+                        first_error = Some(error);
+                    }
+                }
             }
+        }
+        if engines.is_empty() {
+            return Err(first_error.unwrap_or_else(|| {
+                StageError::new(
+                    ErrorCode::CapabilityModeUnavailable,
+                    Phase::Preflight,
+                    "no platform backend is available for staged",
+                )
+            }));
         }
     } else {
         for mode in modes {
-            if let Ok(engine) = inner.engine_for(mode) {
-                engines.push(engine);
-            }
+            engines.push(inner.engine_for(mode)?);
         }
-    }
-    if engines.is_empty() {
-        return Err(StageError::new(
-            ErrorCode::CapabilityModeUnavailable,
-            Phase::Preflight,
-            "no platform backend is available for staged",
-        ));
     }
     let now = inner.now();
     let mut merged = RecoveryReport {
@@ -240,7 +317,147 @@ pub fn recover_on_startup(inner: &Arc<DaemonInner>) -> Result<RecoveryReport, St
         merged.skipped.extend(report.skipped);
         merged.errors.extend(report.errors);
     }
+    if let Some(error) = merged.errors.first() {
+        return Err(error.clone());
+    }
     Ok(merged)
+}
+
+pub fn resolve_pending_mutations(inner: &Arc<DaemonInner>) -> Result<(), StageError> {
+    let journal = Journal::new(inner.roots.journal_path());
+    let pending = journal.pending_mutations()?;
+    for item in pending {
+        if let Some(record) = journal.idempotency_record(&item.scope)? {
+            if record.committed.is_some() || record.failed.is_some() {
+                continue;
+            }
+        }
+        let outcome = resolve_interrupted_mutation_envelope(inner, &journal, &item)?;
+        journal.mutation_complete(&item.scope, outcome, inner.now())?;
+    }
+    Ok(())
+}
+
+fn synthetic_request(op: &str) -> RpcRequest {
+    RpcRequest {
+        op: op.to_owned(),
+        id: None,
+        protocol_version: Some(PROTOCOL_VERSION),
+        idempotency_key: None,
+        owner: None,
+        correlation_id: None,
+        request_id: None,
+        params: json!({}),
+    }
+}
+
+fn recorded_failure_envelope(
+    inner: &DaemonInner,
+    operation: &str,
+    request: &RpcRequest,
+    run_id: Option<String>,
+    record: Option<&stage_engine::journal::JournalIdempotencyRecord>,
+    raw_key: &str,
+) -> ErrorEnvelope {
+    let run_id = run_id
+        .or_else(|| record.map(|item| item.run_id.clone()))
+        .filter(|value| !value.is_empty());
+    if let Some(record) = record {
+        if let Some(failed) = record.failed.clone() {
+            if let Ok(mut failure) = serde_json::from_value::<StageError>(failed) {
+                failure.details = json!({
+                    "key": raw_key,
+                    "op_id": record.op_id,
+                    "status": "failed",
+                    "recoverable": false,
+                });
+                return inner.failure_envelope(
+                    operation,
+                    request,
+                    run_id,
+                    vec![failure],
+                    None,
+                    None,
+                    None,
+                );
+            }
+        }
+        if let Some(committed) = record.committed.clone() {
+            if let Some(envelope) = committed.get("envelope").cloned() {
+                if envelope.is_object() {
+                    if let Ok(envelope) = serde_json::from_value::<ErrorEnvelope>(envelope) {
+                        return envelope;
+                    }
+                }
+            }
+        }
+    }
+    let mut error = StageError::new(
+        ErrorCode::DaemonStateStale,
+        Phase::Report,
+        format!("operation '{operation}' was interrupted before a terminal outcome was recorded"),
+    );
+    error.details = json!({
+        "key": raw_key,
+        "operation": operation,
+        "status": "failed",
+        "recoverable": false,
+        "interrupted": true,
+    });
+    inner.failure_envelope(operation, request, run_id, vec![error], None, None, None)
+}
+
+fn resolve_interrupted_mutation_envelope(
+    inner: &DaemonInner,
+    journal: &Journal,
+    pending: &stage_engine::journal::PendingMutation,
+) -> Result<Value, StageError> {
+    let request = synthetic_request(&pending.op);
+    let engine_record = journal.idempotency_record(&pending.key)?;
+    if let Some(record) = engine_record {
+        if record.kind == "stage.test"
+            || record.kind == "runs.start"
+            || record.kind == "stages.up"
+            || record.kind == "stages.down"
+            || record.kind == "stages.reset"
+        {
+            if let Some(committed) = record.committed.clone() {
+                if let Some(envelope) = committed.get("envelope").cloned() {
+                    if envelope.is_object() {
+                        return Ok(envelope);
+                    }
+                }
+                if record.kind == "runs.start" {
+                    if let Ok(outcome) = serde_json::from_value::<
+                        stage_engine::engine::LowLevelRunOutcome,
+                    >(committed.clone())
+                    {
+                        if let Ok(finished) = low_level_finished(&record.run_id, &outcome) {
+                            return Ok(api::envelope_json(&finished.envelope));
+                        }
+                    }
+                }
+            }
+        }
+        let envelope = recorded_failure_envelope(
+            inner,
+            &pending.op,
+            &request,
+            pending.run_id.clone(),
+            Some(&record),
+            &pending.key,
+        );
+        return Ok(api::envelope_json(&envelope));
+    }
+    let envelope = recorded_failure_envelope(
+        inner,
+        &pending.op,
+        &request,
+        pending.run_id.clone(),
+        None,
+        &pending.key,
+    );
+    Ok(api::envelope_json(&envelope))
 }
 
 fn modes_report_value(inner: &DaemonInner) -> Value {
@@ -323,22 +540,50 @@ fn find_handle(inner: &DaemonInner, run_id: &str) -> Option<Arc<RunHandle>> {
 }
 
 fn remember_run(inner: &DaemonInner, handle: Arc<RunHandle>) {
-    let mut runs = inner
-        .runs
+    {
+        let mut runs = inner
+            .runs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        runs.insert(handle.meta.run_id.clone(), handle);
+    }
+    prune_run_state(inner);
+}
+
+fn prune_run_state(inner: &DaemonInner) {
+    let max_handles = inner.config.limits.max_runs.max(8) * 4;
+    let live_ids = {
+        let mut runs = inner
+            .runs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if runs.len() > max_handles {
+            let mut removable: Vec<(u64, String)> = runs
+                .iter()
+                .filter(|(_, item)| item.is_finished())
+                .map(|(id, item)| (item.meta.started_at_unix, id.clone()))
+                .collect();
+            removable.sort();
+            let drop_count = runs.len().saturating_sub(max_handles);
+            for (_, id) in removable.into_iter().take(drop_count) {
+                runs.remove(&id);
+            }
+        }
+        runs.keys().cloned().collect::<BTreeSet<String>>()
+    };
+    let max_aliases = max_handles.saturating_mul(4).max(32);
+    let mut aliases = inner
+        .run_aliases
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    runs.insert(handle.meta.run_id.clone(), handle.clone());
-    let max_handles = inner.config.limits.max_runs.max(8) * 4;
-    if runs.len() > max_handles {
-        let mut removable: Vec<(u64, String)> = runs
-            .iter()
-            .filter(|(_, item)| item.is_finished())
-            .map(|(id, item)| (item.meta.started_at_unix, id.clone()))
-            .collect();
-        removable.sort();
-        let drop_count = runs.len().saturating_sub(max_handles);
-        for (_, id) in removable.into_iter().take(drop_count) {
-            runs.remove(&id);
+    aliases.retain(|child_id, handle| {
+        child_id != &handle.meta.run_id && live_ids.contains(&handle.meta.run_id)
+    });
+    if aliases.len() > max_aliases {
+        let drop_count = aliases.len() - max_aliases;
+        let keys: Vec<String> = aliases.keys().take(drop_count).cloned().collect();
+        for key in keys {
+            aliases.remove(&key);
         }
     }
 }
@@ -431,6 +676,7 @@ fn replay_stored_response(
                 let mut envelope = finished.envelope;
                 envelope = envelope.with_protocol(PROTOCOL_VERSION, request.id.clone());
                 envelope.replayed = Some(true);
+                envelope = attach_daemon_backend(inner, envelope);
                 return api::envelope_json(&envelope);
             }
         } else if let Some(view) = persisted_run_view(inner, &run_id) {
@@ -441,14 +687,7 @@ fn replay_stored_response(
             if state != "running" {
                 if let Some(mut envelope) = view.get("envelope").cloned() {
                     if envelope.get("errors").and_then(Value::as_array).is_some() {
-                        if let Some(object) = envelope.as_object_mut() {
-                            object
-                                .insert(String::from("protocol_version"), json!(PROTOCOL_VERSION));
-                            if let Some(id) = &request.id {
-                                object.insert(String::from("id"), json!(id));
-                            }
-                            object.insert(String::from("replayed"), json!(true));
-                        }
+                        stamp_replayed_response(inner, &mut envelope, request);
                         return envelope;
                     }
                 }
@@ -480,14 +719,40 @@ fn replay_stored_response(
             }
         }
     }
-    if let Some(object) = stored.as_object_mut() {
+    stamp_replayed_response(inner, &mut stored, request);
+    stored
+}
+
+fn stamp_replayed_response(inner: &DaemonInner, value: &mut Value, request: &RpcRequest) {
+    if let Some(object) = value.as_object_mut() {
         object.insert(String::from("protocol_version"), json!(PROTOCOL_VERSION));
         if let Some(id) = &request.id {
             object.insert(String::from("id"), json!(id));
         }
         object.insert(String::from("replayed"), json!(true));
+        if !object.contains_key("backend") {
+            object.insert(
+                String::from("backend"),
+                serde_json::to_value(&inner.backend).unwrap_or(Value::Null),
+            );
+        }
+        object
+            .entry(String::from("backend_kind"))
+            .or_insert_with(|| json!(inner.backend.kind));
+        if let Some(errors) = object.get_mut("errors").and_then(Value::as_array_mut) {
+            for error in errors {
+                if let Some(error_object) = error.as_object_mut() {
+                    let details = error_object
+                        .entry(String::from("details"))
+                        .or_insert_with(|| json!({}));
+                    if let Some(details_object) = details.as_object_mut() {
+                        details_object.insert(String::from("status"), json!("failed"));
+                        details_object.insert(String::from("recoverable"), json!(false));
+                    }
+                }
+            }
+        }
     }
-    stored
 }
 
 pub fn dispatch(inner: &Arc<DaemonInner>, request: &RpcRequest, peer_uid: u32) -> Value {
@@ -588,18 +853,14 @@ pub fn dispatch(inner: &Arc<DaemonInner>, request: &RpcRequest, peer_uid: u32) -
         };
     }
     let params_hash = canonical_params_hash(&request.params);
-    let mut token = None;
-    if let Some(key) = request.idempotency_key.as_deref() {
-        match inner
-            .idempotency
-            .begin(peer_uid, descriptor.name, key, &params_hash, inner.now())
-        {
-            Ok(crate::idempotency::IdempotencyStart::Replay(stored)) => {
-                return replay_stored_response(inner, stored, request);
-            }
-            Ok(crate::idempotency::IdempotencyStart::Execute(begin_token)) => {
-                token = Some(begin_token);
-            }
+    let key = request
+        .idempotency_key
+        .as_deref()
+        .filter(|item| !item.trim().is_empty());
+    if let Some(key) = key {
+        let scope = format!("mutation:v1:{peer_uid}:{}:{key}", descriptor.name);
+        let _guard = match acquire_inflight(inner, &scope) {
+            Ok(guard) => guard,
             Err(error) => {
                 return api::envelope_json(&inner.failure_envelope(
                     descriptor.name,
@@ -611,7 +872,99 @@ pub fn dispatch(inner: &Arc<DaemonInner>, request: &RpcRequest, peer_uid: u32) -
                     None,
                 ));
             }
+        };
+        let journal = Journal::new(inner.roots.journal_path());
+        let begin = match journal.mutation_begin(
+            &scope,
+            key,
+            descriptor.name,
+            peer_uid,
+            &params_hash,
+            inner.now(),
+        ) {
+            Ok(begin) => begin,
+            Err(error) => {
+                return api::envelope_json(&inner.failure_envelope(
+                    descriptor.name,
+                    request,
+                    None,
+                    vec![error],
+                    None,
+                    None,
+                    None,
+                ));
+            }
+        };
+        match begin {
+            stage_engine::journal::MutationBegin::Replay(stored) => {
+                return replay_stored_response(inner, stored, request);
+            }
+            stage_engine::journal::MutationBegin::Pending { .. } => {
+                let mut error = StageError::new(
+                    ErrorCode::DaemonStateStale,
+                    Phase::Preflight,
+                    format!(
+                        "operation '{}' with idempotency key '{key}' is incomplete; recovery is required before retry",
+                        descriptor.name
+                    ),
+                );
+                error.details = json!({
+                    "key": key,
+                    "operation": descriptor.name,
+                    "status": "failed",
+                    "recoverable": false,
+                    "incomplete": true,
+                });
+                return api::envelope_json(&inner.failure_envelope(
+                    descriptor.name,
+                    request,
+                    None,
+                    vec![error],
+                    None,
+                    None,
+                    None,
+                ));
+            }
+            stage_engine::journal::MutationBegin::Execute {
+                scope: _op_scope, ..
+            } => {}
         }
+        let result = execute_op(inner, descriptor, request, peer_uid);
+        let mut envelope = match result {
+            Ok(envelope) => envelope,
+            Err(error) => inner.failure_envelope(
+                descriptor.name,
+                request,
+                None,
+                vec![error],
+                None,
+                None,
+                None,
+            ),
+        };
+        normalize_idempotency_details(&mut envelope, &scope, key);
+        let envelope = attach_daemon_backend(inner, envelope);
+        let envelope = envelope.with_protocol(PROTOCOL_VERSION, request.id.clone());
+        let mut value = api::envelope_json(&envelope);
+        if let Some(object) = value.as_object_mut() {
+            object.insert(String::from("protocol_version"), json!(PROTOCOL_VERSION));
+            if let Some(id) = &request.id {
+                object.insert(String::from("id"), json!(id));
+            }
+        }
+        if let Err(error) = journal.mutation_complete(&scope, value.clone(), inner.now()) {
+            let failure = inner.failure_envelope(
+                descriptor.name,
+                request,
+                None,
+                vec![error],
+                None,
+                None,
+                None,
+            );
+            return api::envelope_json(&failure);
+        }
+        return value;
     }
     let result = execute_op(inner, descriptor, request, peer_uid);
     let envelope = match result {
@@ -626,36 +979,9 @@ pub fn dispatch(inner: &Arc<DaemonInner>, request: &RpcRequest, peer_uid: u32) -
             None,
         ),
     };
+    let envelope = attach_daemon_backend(inner, envelope);
     let envelope = envelope.with_protocol(PROTOCOL_VERSION, request.id.clone());
-    let event_unavailable = !envelope.ok
-        && envelope
-            .primary_error()
-            .map(|error| error.code == ErrorCode::DaemonEventLogUnavailable)
-            .unwrap_or(false);
     let mut value = api::envelope_json(&envelope);
-    if let (Some(begin_token), Some(key)) = (token, request.idempotency_key.as_deref()) {
-        if event_unavailable {
-            inner.idempotency.abort(&begin_token);
-        } else if let Err(error) = inner.idempotency.finish(
-            &begin_token,
-            descriptor.name,
-            peer_uid,
-            key,
-            value.clone(),
-            inner.now(),
-        ) {
-            let failure = inner.failure_envelope(
-                descriptor.name,
-                request,
-                None,
-                vec![error],
-                None,
-                None,
-                None,
-            );
-            return api::envelope_json(&failure);
-        }
-    }
     if let Some(object) = value.as_object_mut() {
         object.insert(String::from("protocol_version"), json!(PROTOCOL_VERSION));
         if let Some(id) = &request.id {
@@ -663,6 +989,75 @@ pub fn dispatch(inner: &Arc<DaemonInner>, request: &RpcRequest, peer_uid: u32) -
         }
     }
     value
+}
+
+fn attach_daemon_backend(inner: &Arc<DaemonInner>, envelope: ErrorEnvelope) -> ErrorEnvelope {
+    if envelope.backend.is_some() {
+        envelope
+    } else {
+        envelope.with_backend(inner.backend.clone())
+    }
+}
+
+struct InflightGuard<'a> {
+    inner: &'a Arc<DaemonInner>,
+    scope: String,
+}
+
+impl Drop for InflightGuard<'_> {
+    fn drop(&mut self) {
+        let mut inflight = self
+            .inner
+            .inflight_mutations
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inflight.remove(&self.scope);
+        self.inner.inflight_cond.notify_all();
+    }
+}
+
+fn acquire_inflight<'a>(
+    inner: &'a Arc<DaemonInner>,
+    scope: &str,
+) -> Result<InflightGuard<'a>, StageError> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut inflight = inner
+        .inflight_mutations
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    loop {
+        if !inflight.contains(scope) {
+            inflight.insert(scope.to_owned());
+            return Ok(InflightGuard {
+                inner,
+                scope: scope.to_owned(),
+            });
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            let mut error = StageError::new(
+                ErrorCode::DaemonBusy,
+                Phase::Preflight,
+                "idempotent mutation with this key is still in flight",
+            );
+            error.details = json!({"retryable": true});
+            return Err(error);
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        let (next, _) = inner
+            .inflight_cond
+            .wait_timeout(inflight, remaining)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inflight = next;
+    }
+}
+
+fn normalize_idempotency_details(envelope: &mut ErrorEnvelope, scope: &str, key: &str) {
+    for error in &mut envelope.errors {
+        if error.details.get("key").and_then(Value::as_str) == Some(scope) {
+            error.details["key"] = json!(key);
+        }
+    }
 }
 
 fn execute_op(
@@ -807,7 +1202,7 @@ fn handle_doctor(
         None => None,
     };
     let mut checks = Vec::new();
-    match load_manifest(inner, &json!({"file": request.params.get("file")})) {
+    match load_manifest(inner, &request.params) {
         Ok(_) => checks.push(DoctorCheck::pass(
             "config.stagefile",
             "config",
@@ -952,11 +1347,10 @@ fn handle_health(
     request: &RpcRequest,
 ) -> Result<ErrorEnvelope, StageError> {
     let now = inner.now();
-    let lease_held = HostLease::new(inner.roots.host_lease_path())
-        .status(now)
-        .ok()
-        .flatten()
-        .is_some();
+    let (lease_held, lease_ok) = match HostLease::new(inner.roots.host_lease_path()).status(now) {
+        Ok(holder) => (holder.is_some(), true),
+        Err(_) => (false, false),
+    };
     let active_runs = inner
         .runs
         .lock()
@@ -968,14 +1362,12 @@ fn handle_health(
         .events
         .read_after(None, &EventFilter::default(), Some(0), 200)
         .is_ok();
-    let status = if event_ok {
-        if lease_held {
-            "degraded"
-        } else {
-            "ok"
-        }
-    } else {
+    let status = if !event_ok {
         "unhealthy"
+    } else if lease_held || !lease_ok {
+        "degraded"
+    } else {
+        "ok"
     };
     let recovery = inner
         .recovery_summary
@@ -989,6 +1381,8 @@ fn handle_health(
         "protocol_version": PROTOCOL_VERSION,
         "pid": std::process::id(),
         "instance_id": inner.instance_id,
+        "backend": inner.backend,
+        "backend_kind": inner.backend.kind,
         "started_at_unix": inner.started_at_unix,
         "uptime_s": now.saturating_sub(inner.started_at_unix),
         "socket_ok": true,
@@ -996,6 +1390,7 @@ fn handle_health(
         "last_event_seq": inner.events.last_seq(),
         "active_runs": active_runs,
         "host_lease_held": lease_held,
+        "lease_status": if lease_ok { "ok" } else { "error" },
         "recovery": recovery,
         "checks": [],
         "stale_after_ms": inner.config.limits.max_wait_ms.saturating_mul(2),
@@ -1053,12 +1448,13 @@ fn handle_logs_tail(
         .get("limit")
         .and_then(Value::as_u64)
         .map(|value| value as usize)
-        .unwrap_or(50);
+        .unwrap_or(50)
+        .max(1);
     let page = inner.events.read_after(
         None,
         &filter,
         Some(limit),
-        inner.config.limits.max_page_size,
+        inner.config.limits.max_page_size.max(1),
     )?;
     let lines: Vec<Value> = page
         .events
@@ -1162,13 +1558,9 @@ fn handle_stages_up(
     inner: &Arc<DaemonInner>,
     request: &RpcRequest,
 ) -> Result<ErrorEnvelope, StageError> {
-    let loaded = load_manifest(inner, &request.params).ok();
     let stage = match request.params.get("stage").and_then(Value::as_str) {
         Some(stage) => stage.to_owned(),
-        None => loaded
-            .as_ref()
-            .map(|item| item.manifest.name.clone())
-            .ok_or_else(|| request_error(ErrorCode::ConfigUsageInvalid, "stage is required"))?,
+        None => load_manifest(inner, &request.params)?.manifest.name.clone(),
     };
     let mode_text = request
         .params
@@ -1259,13 +1651,9 @@ fn handle_stages_down(
         });
         return Err(error);
     }
-    let loaded = load_manifest(inner, &request.params).ok();
     let stage = match request.params.get("stage").and_then(Value::as_str) {
         Some(stage) => stage.to_owned(),
-        None => loaded
-            .as_ref()
-            .map(|item| item.manifest.name.clone())
-            .ok_or_else(|| request_error(ErrorCode::ConfigUsageInvalid, "stage is required"))?,
+        None => load_manifest(inner, &request.params)?.manifest.name.clone(),
     };
     if !stage_known(inner, &stage) {
         return Err(request_error(
@@ -1494,7 +1882,7 @@ fn spawn_single_run(
     let worker_operation = operation.to_owned();
     let worker_mode = mode;
     let worker_run_id = run_id.clone();
-    let _ignored = std::thread::Builder::new()
+    let spawn = std::thread::Builder::new()
         .name(format!("staged-run-{run_id}"))
         .spawn(move || {
             let result = execute(&worker_handle);
@@ -1516,13 +1904,29 @@ fn spawn_single_run(
                 &worker_operation,
             );
         });
+    if let Err(error) = spawn {
+        let failure = StageError::new(
+            ErrorCode::HarnessInternalError,
+            Phase::Report,
+            format!("spawn run worker for {run_id}: {error}"),
+        );
+        let finished = finished_from_error(
+            &run_id,
+            operation,
+            &stage,
+            Some(mode.to_string()),
+            failure.clone(),
+        );
+        finish_run(inner, request, &handle, finished, operation);
+        return Err(failure);
+    }
     if wait {
         let timeout = inner.config.limits.max_wait_ms;
         if let Some(finished) = handle.wait_timeout(timeout) {
             let mut envelope = finished.envelope;
             envelope.operation = operation.to_owned();
             envelope.run_id = run_id;
-            return Ok(envelope);
+            return Ok(attach_daemon_backend(inner, envelope));
         }
     }
     Ok(inner.success_envelope(
@@ -1604,6 +2008,7 @@ fn finish_run(
     }
     finished.envelope.operation = operation.to_owned();
     finished.envelope.run_id = run_id;
+    finished.envelope = attach_daemon_backend(inner, finished.envelope);
     handle.finish(finished);
 }
 
@@ -1794,6 +2199,7 @@ fn spawn_matrix_run(
             aliases.insert(child_id.clone(), handle.clone());
         }
     }
+    prune_run_state(inner);
     let worker_inner = inner.clone();
     let worker_request = request.clone();
     let worker_handle = handle.clone();
@@ -1807,7 +2213,7 @@ fn spawn_matrix_run(
         .correlation_id
         .clone()
         .or_else(|| request.request_id.clone());
-    let _ignored = std::thread::Builder::new()
+    let spawn = std::thread::Builder::new()
         .name(format!("staged-matrix-{parent_id}"))
         .spawn(move || {
             let mut summaries = Vec::new();
@@ -1832,6 +2238,7 @@ fn spawn_matrix_run(
                         &cancelled,
                         None,
                         None,
+                        &worker_inner.backend,
                     ));
                     errors.extend(cancelled.envelope.errors.clone());
                     continue;
@@ -1857,7 +2264,14 @@ fn spawn_matrix_run(
                         Some(mode.to_string()),
                         error,
                     );
-                    summaries.push(matrix_summary(child_id, *mode, &failed, None, None));
+                    summaries.push(matrix_summary(
+                        child_id,
+                        *mode,
+                        &failed,
+                        None,
+                        None,
+                        &worker_inner.backend,
+                    ));
                     continue;
                 }
                 let cancelled_handle = worker_handle.clone();
@@ -1935,6 +2349,7 @@ fn spawn_matrix_run(
                     &finished,
                     None,
                     Some(capabilities),
+                    &worker_inner.backend,
                 ));
             }
             let aggregate_result = json!({
@@ -2009,13 +2424,23 @@ fn spawn_matrix_run(
                 "tests.run",
             );
         });
+    if let Err(error) = spawn {
+        let failure = StageError::new(
+            ErrorCode::HarnessInternalError,
+            Phase::Report,
+            format!("spawn matrix run worker for {parent_id}: {error}"),
+        );
+        let finished = finished_from_error(&parent_id, "tests.run", &stage, None, failure.clone());
+        finish_run(inner, request, &handle, finished, "tests.run");
+        return Err(failure);
+    }
     if wait {
         let timeout = inner.config.limits.max_wait_ms;
         if let Some(finished) = handle.wait_timeout(timeout) {
             let mut envelope = finished.envelope;
             envelope.operation = String::from("tests.run");
             envelope.run_id = parent_id;
-            return Ok(envelope);
+            return Ok(attach_daemon_backend(inner, envelope));
         }
     }
     let children_list: Vec<Value> = children
@@ -2067,11 +2492,16 @@ fn matrix_summary(
     finished: &FinishedRun,
     primary_capabilities: Option<Value>,
     extra_capabilities: Option<Value>,
+    backend: &stage_core::evidence_v2::BackendIdentity,
 ) -> Value {
     let capabilities = extra_capabilities
         .or(primary_capabilities)
         .unwrap_or(Value::Null);
-    let envelope_value = api::envelope_json(&finished.envelope);
+    let mut envelope = finished.envelope.clone();
+    if envelope.backend.is_none() {
+        envelope = envelope.with_backend(backend.clone());
+    }
+    let envelope_value = api::envelope_json(&envelope);
     json!({
         "run_id": run_id,
         "mode": mode,
@@ -2299,6 +2729,35 @@ fn low_level_finished(
     })
 }
 
+fn envelope_from_persisted_view(
+    inner: &Arc<DaemonInner>,
+    request: &RpcRequest,
+    operation: &str,
+    run_id: &str,
+    view: &Value,
+) -> Option<Value> {
+    let envelope = view.get("envelope").cloned()?;
+    if !envelope.is_object() {
+        return None;
+    }
+    let mut value = envelope;
+    if let Some(object) = value.as_object_mut() {
+        object.insert(String::from("operation"), json!(operation));
+        object.insert(String::from("run_id"), json!(run_id));
+        object.insert(String::from("protocol_version"), json!(PROTOCOL_VERSION));
+        if let Some(id) = &request.id {
+            object.insert(String::from("id"), json!(id));
+        }
+        if !object.contains_key("backend") {
+            object.insert(
+                String::from("backend"),
+                serde_json::to_value(&inner.backend).unwrap_or(Value::Null),
+            );
+        }
+    }
+    Some(value)
+}
+
 fn handle_runs_wait(
     inner: &Arc<DaemonInner>,
     request: &RpcRequest,
@@ -2313,7 +2772,8 @@ fn handle_runs_wait(
         if let Some(finished) = handle.wait_timeout(timeout) {
             let mut envelope = finished.envelope;
             envelope.run_id = handle.meta.run_id.clone();
-            envelope.operation = handle.meta.operation.clone();
+            envelope.operation = String::from("runs.wait");
+            envelope = attach_daemon_backend(inner, envelope);
             return Ok(envelope);
         }
         return Ok(inner.success_envelope(
@@ -2337,12 +2797,70 @@ fn handle_runs_wait(
         if state == "running" {
             return Ok(inner.success_envelope("runs.wait", request, Some(run_id.to_owned()), view));
         }
+        let failed = view
+            .get("envelope")
+            .and_then(|item| item.get("ok"))
+            .and_then(Value::as_bool)
+            == Some(false);
+        if failed {
+            if let Some(mut value) =
+                envelope_from_persisted_view(inner, request, "runs.wait", run_id, &view)
+            {
+                if let Some(object) = value.as_object_mut() {
+                    object.insert(String::from("ok"), json!(false));
+                }
+                return match serde_json::from_value::<ErrorEnvelope>(value) {
+                    Ok(envelope) => Ok(envelope),
+                    Err(_) => Ok(inner.failure_envelope(
+                        "runs.wait",
+                        request,
+                        Some(run_id.to_owned()),
+                        vec![run_stale_error(run_id, &view)],
+                        None,
+                        None,
+                        Some(view),
+                    )),
+                };
+            }
+            return Ok(inner.failure_envelope(
+                "runs.wait",
+                request,
+                Some(run_id.to_owned()),
+                vec![run_stale_error(run_id, &view)],
+                None,
+                None,
+                Some(view),
+            ));
+        }
         return Ok(inner.success_envelope("runs.wait", request, Some(run_id.to_owned()), view));
     }
     Err(request_error(
         ErrorCode::ConfigRunNotFound,
         format!("run '{run_id}' was not found"),
     ))
+}
+
+fn run_stale_error(run_id: &str, view: &Value) -> StageError {
+    let state = view
+        .get("state")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    let mut error = StageError::new(
+        ErrorCode::DaemonStateStale,
+        Phase::Report,
+        format!(
+            "reconciled run '{run_id}' ended in state '{state}' after daemon restart; inspect runs.show/events before retrying"
+        ),
+    );
+    error.details = json!({
+        "run_id": run_id,
+        "state": state,
+        "result": view.get("result"),
+        "reconciled": true,
+        "status": "failed",
+        "recoverable": false,
+    });
+    error
 }
 
 fn handle_runs_cancel(
@@ -2357,6 +2875,29 @@ fn handle_runs_cancel(
     let owner = request.owner.clone().unwrap_or_default();
     let Some(handle) = find_handle(inner, run_id) else {
         if let Some(view) = persisted_run_view(inner, run_id) {
+            let failed = view
+                .get("envelope")
+                .and_then(|item| item.get("ok"))
+                .and_then(Value::as_bool)
+                == Some(false);
+            if failed {
+                if let Some(value) =
+                    envelope_from_persisted_view(inner, request, "runs.cancel", run_id, &view)
+                {
+                    if let Ok(envelope) = serde_json::from_value::<ErrorEnvelope>(value) {
+                        return Ok(envelope);
+                    }
+                }
+                return Ok(inner.failure_envelope(
+                    "runs.cancel",
+                    request,
+                    Some(run_id.to_owned()),
+                    vec![run_stale_error(run_id, &view)],
+                    None,
+                    None,
+                    Some(view),
+                ));
+            }
             return Ok(inner.success_envelope(
                 "runs.cancel",
                 request,
@@ -2393,6 +2934,7 @@ fn handle_runs_cancel(
         if let Some(finished) = handle.snapshot() {
             let mut envelope = finished.envelope;
             envelope.operation = String::from("runs.cancel");
+            envelope = attach_daemon_backend(inner, envelope);
             return Ok(envelope);
         }
     }
@@ -2417,7 +2959,8 @@ fn handle_runs_cancel(
     if let Some(finished) = handle.wait_timeout(wait_timeout.max(1)) {
         let mut envelope = finished.envelope;
         envelope.run_id = handle.meta.run_id.clone();
-        envelope.operation = String::from("tests.run");
+        envelope.operation = String::from("runs.cancel");
+        envelope = attach_daemon_backend(inner, envelope);
         return Ok(envelope);
     }
     Ok(inner.success_envelope(
@@ -2482,7 +3025,8 @@ fn handle_runs_list(
         .and_then(Value::as_u64)
         .map(|value| value as usize)
         .unwrap_or(inner.config.limits.max_page_size)
-        .min(inner.config.limits.max_page_size);
+        .max(1)
+        .min(inner.config.limits.max_page_size.max(1));
     let has_more = views.len() > limit;
     views.truncate(limit);
     let next_cursor = if has_more {
@@ -2579,10 +3123,39 @@ fn run_view_from_journal(record: &stage_engine::journal::JournalRunRecord) -> Va
         record.op_kind.as_str()
     };
     let outcome = record.outcome.as_ref();
-    let envelope_value = outcome
+    let mut envelope_value = outcome
         .and_then(|value| value.get("envelope"))
         .cloned()
         .unwrap_or(Value::Null);
+    if envelope_value.is_null() {
+        if let Some(mut failure) = record.failure.clone() {
+            failure.details = json!({
+                "key": record.idempotency_key,
+                "op_id": record.op_id,
+                "status": "failed",
+                "recoverable": false,
+            });
+            let mut ctx = stage_core::error::RunContext::new(&record.run_id, operation)
+                .with_mode(Some(record.mode.to_string()));
+            ctx.operation = operation.to_owned();
+            let cleanup = match &record.cleanup {
+                Some(verdict) if !verdict.verified_clean() => {
+                    stage_core::error::CleanupReport::failed(
+                        Vec::new(),
+                        stage_core::error::ResidualState::default(),
+                    )
+                }
+                _ => stage_core::error::CleanupReport::not_required(),
+            };
+            let envelope = ErrorEnvelope::failure(
+                ctx,
+                vec![failure],
+                cleanup,
+                stage_core::error::PartialState::none(),
+            );
+            envelope_value = api::envelope_json(&envelope);
+        }
+    }
     let result = outcome
         .and_then(|value| value.get("verdict"))
         .and_then(|verdict| verdict.get("result"))
@@ -2677,6 +3250,19 @@ fn all_run_views(inner: &DaemonInner) -> Vec<Value> {
                 .or_insert_with(|| run_view_from_bundle(&summary));
         }
     }
+    let backend = serde_json::to_value(&inner.backend).unwrap_or(Value::Null);
+    for view in by_id.values_mut() {
+        if let Some(object) = view.as_object_mut() {
+            if let Some(envelope) = object.get_mut("envelope").and_then(Value::as_object_mut) {
+                envelope
+                    .entry(String::from("backend"))
+                    .or_insert_with(|| backend.clone());
+                envelope
+                    .entry(String::from("backend_kind"))
+                    .or_insert_with(|| json!(inner.backend.kind));
+            }
+        }
+    }
     by_id.into_values().collect()
 }
 
@@ -2750,7 +3336,7 @@ fn handle_shot(
     let file_name = format!("{capture_id}.{extension}");
     let relative = format!("captures/{file_name}");
     let path = inner.roots.evidence_root.join("captures").join(&file_name);
-    store::write_atomic(&path, &captured.bytes, 0o600)?;
+    store::write_atomic_private(&path, &captured.bytes, 0o600)?;
     let sha256 = stage_core::evidence_v2::sha256_hex(&captured.bytes);
     let result = json!({
         "schema_version": 1,
@@ -2979,31 +3565,18 @@ fn handle_input(
         });
         return Err(error);
     }
-    let result = json!({
-        "schema_version": 1,
-        "operation": descriptor.name,
-        "action": action,
-        "stage": stage,
-        "mode": mode,
-        "capability": capability.as_str(),
-        "capability_result": capability_result,
-        "fidelity": capability_result.get("fidelity").cloned().unwrap_or(Value::Null),
-    });
+    let receipt = engine.deliver_input(&stage, descriptor.name, action.clone())?;
+    let result = receipt.result_value(capability.as_str(), &capability_result);
     emit_run_event(
         inner,
         request,
         "input.performed",
-        &stage,
-        Some(mode.as_str()),
+        receipt.stage(),
+        Some(receipt.mode().as_str()),
         &format!("input-{}", inner.now()),
         true,
         format!("{} performed on stage {stage}", descriptor.name),
-        json!({
-            "operation": descriptor.name,
-            "mode": mode,
-            "action": action,
-            "capability": capability.as_str(),
-        }),
+        receipt.event_data(),
         None,
     )?;
     Ok(inner.success_envelope(descriptor.name, request, None, result))
@@ -3019,7 +3592,7 @@ fn parse_event_filter_params(params: &Value) -> Result<EventFilter, StageError> 
         .get("run_id")
         .and_then(Value::as_str)
         .map(str::to_owned);
-    stage_core::events_v2::filter_from_parts(category, stage, run_id)
+    stage_platform::events_v2::filter_from_parts(category, stage, run_id)
 }
 
 fn handle_events_list(
@@ -3034,7 +3607,8 @@ fn handle_events_list(
         .and_then(Value::as_u64)
         .map(|value| value as usize)
         .unwrap_or(inner.config.limits.max_page_size)
-        .min(inner.config.limits.max_page_size);
+        .max(1)
+        .min(inner.config.limits.max_page_size.max(1));
     let page = inner.events.read_after(
         since,
         &filter,
@@ -3049,16 +3623,23 @@ pub fn serve_subscription(inner: &Arc<DaemonInner>, stream: &mut UnixStream, req
     let Some(descriptor) = api::operation("events.subscribe") else {
         return;
     };
+    let wait_ms = request
+        .params
+        .get("wait_ms")
+        .and_then(Value::as_u64)
+        .unwrap_or(inner.config.limits.max_wait_ms)
+        .min(inner.config.limits.max_wait_ms);
+    let deadline = Instant::now() + Duration::from_millis(wait_ms);
     if let Err(reason) = api::validate_params(descriptor, &request.params) {
         let mut error = request_error(ErrorCode::RequestInvalid, reason);
         error.details = json!({"operation": "events.subscribe"});
-        send_subscription_error(inner, stream, request, error);
+        send_subscription_error(inner, stream, request, error, deadline);
         return;
     }
     let filter = match parse_event_filter_params(&request.params) {
         Ok(filter) => filter,
         Err(error) => {
-            send_subscription_error(inner, stream, request, error);
+            send_subscription_error(inner, stream, request, error, deadline);
             return;
         }
     };
@@ -3071,14 +3652,14 @@ pub fn serve_subscription(inner: &Arc<DaemonInner>, stream: &mut UnixStream, req
         );
         error = error.with_conditional_retry(1, Vec::new(), "close another subscription and retry");
         error.details = json!({"retry_after_ms": 1000, "limit": max_subs});
-        send_subscription_error(inner, stream, request, error);
+        send_subscription_error(inner, stream, request, error, deadline);
         return;
     }
     let since = request.params.get("since_seq").and_then(Value::as_u64);
     let mut subscription = match inner.events.subscribe(since, filter.clone()) {
         Ok(subscription) => subscription,
         Err(error) => {
-            send_subscription_error(inner, stream, request, error);
+            send_subscription_error(inner, stream, request, error, deadline);
             return;
         }
     };
@@ -3090,23 +3671,24 @@ pub fn serve_subscription(inner: &Arc<DaemonInner>, stream: &mut UnixStream, req
         }
     }
     let _guard = SubscriptionGuard(inner);
-    let wait_ms = request
-        .params
-        .get("wait_ms")
-        .and_then(Value::as_u64)
-        .unwrap_or(inner.config.limits.max_wait_ms)
-        .min(inner.config.limits.max_wait_ms);
     let heartbeat_ms = request
         .params
         .get("heartbeat_ms")
         .and_then(Value::as_u64)
         .unwrap_or(inner.config.limits.heartbeat_interval_ms);
-    let deadline = Instant::now() + Duration::from_millis(wait_ms);
-    if !write_frame(stream, &subscription.ack_value()) {
+    if !write_frame_until(stream, &subscription.ack_value(), deadline) {
         return;
     }
     let mut last_sent = subscription.last_seq();
     loop {
+        if Instant::now() >= deadline {
+            let _ = write_frame_until(
+                stream,
+                &json!({"type": "end", "next_seq": last_sent}),
+                Instant::now() + Duration::from_millis(1),
+            );
+            return;
+        }
         let page = match inner.events.read_after(
             Some(last_sent),
             &filter,
@@ -3115,7 +3697,7 @@ pub fn serve_subscription(inner: &Arc<DaemonInner>, stream: &mut UnixStream, req
         ) {
             Ok(page) => page,
             Err(error) => {
-                send_subscription_error(inner, stream, request, error);
+                send_subscription_error(inner, stream, request, error, deadline);
                 return;
             }
         };
@@ -3123,7 +3705,15 @@ pub fn serve_subscription(inner: &Arc<DaemonInner>, stream: &mut UnixStream, req
             if event.seq <= last_sent {
                 continue;
             }
-            if !write_event_frame(stream, event) {
+            if Instant::now() >= deadline {
+                let _ = write_frame_until(
+                    stream,
+                    &json!({"type": "end", "next_seq": last_sent}),
+                    Instant::now() + Duration::from_millis(1),
+                );
+                return;
+            }
+            if !write_event_frame_until(stream, event, deadline) {
                 return;
             }
             last_sent = event.seq;
@@ -3136,7 +3726,11 @@ pub fn serve_subscription(inner: &Arc<DaemonInner>, stream: &mut UnixStream, req
     loop {
         let now = Instant::now();
         if now >= deadline {
-            let _ = write_frame(stream, &json!({"type": "end", "next_seq": last_sent}));
+            let _ = write_frame_until(
+                stream,
+                &json!({"type": "end", "next_seq": last_sent}),
+                Instant::now() + Duration::from_millis(1),
+            );
             return;
         }
         let remaining = deadline.saturating_duration_since(now);
@@ -3147,7 +3741,7 @@ pub fn serve_subscription(inner: &Arc<DaemonInner>, stream: &mut UnixStream, req
         };
         match subscription.next(slice) {
             SubscriptionNext::Event(event) => {
-                if event.seq > last_sent && !write_event_frame(stream, &event) {
+                if event.seq > last_sent && !write_event_frame_until(stream, &event, deadline) {
                     return;
                 }
                 if event.seq > last_sent {
@@ -3156,33 +3750,51 @@ pub fn serve_subscription(inner: &Arc<DaemonInner>, stream: &mut UnixStream, req
             }
             SubscriptionNext::Timeout => {
                 if Instant::now() >= deadline {
-                    let _ = write_frame(stream, &json!({"type": "end", "next_seq": last_sent}));
+                    let _ = write_frame_until(
+                        stream,
+                        &json!({"type": "end", "next_seq": last_sent}),
+                        Instant::now() + Duration::from_millis(1),
+                    );
                     return;
                 }
-                if !write_frame(
+                if !write_frame_until(
                     stream,
                     &json!({
                         "type": "heartbeat",
                         "next_seq": last_sent,
                         "ts_unix": inner.now(),
                     }),
+                    deadline,
                 ) {
                     return;
                 }
             }
             SubscriptionNext::Overflow(error) => {
-                send_subscription_error(inner, stream, request, error);
+                send_subscription_error(inner, stream, request, error, deadline);
                 return;
             }
             SubscriptionNext::Closed => {
-                let _ = write_frame(stream, &json!({"type": "end", "next_seq": last_sent}));
+                let _ = write_frame_until(
+                    stream,
+                    &json!({"type": "end", "next_seq": last_sent}),
+                    deadline,
+                );
                 return;
             }
         }
     }
 }
 
-fn write_frame(stream: &mut UnixStream, frame: &Value) -> bool {
+fn write_frame_until(stream: &mut UnixStream, frame: &Value, deadline: Instant) -> bool {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let timeout = if remaining.is_zero() {
+        Duration::from_millis(1)
+    } else {
+        remaining
+    };
+    if stream.set_write_timeout(Some(timeout)).is_err() {
+        return false;
+    }
     let Ok(text) = serde_json::to_string(frame) else {
         return false;
     };
@@ -3195,11 +3807,12 @@ fn write_frame(stream: &mut UnixStream, frame: &Value) -> bool {
     stream.flush().is_ok()
 }
 
-fn write_event_frame(stream: &mut UnixStream, event: &EventV2) -> bool {
+fn write_event_frame_until(stream: &mut UnixStream, event: &EventV2, deadline: Instant) -> bool {
     let value = serde_json::to_value(event).unwrap_or(Value::Null);
-    write_frame(
+    write_frame_until(
         stream,
         &json!({"type": "event", "seq": event.seq, "event": value}),
+        deadline,
     )
 }
 
@@ -3208,6 +3821,7 @@ fn send_subscription_error(
     stream: &mut UnixStream,
     request: &RpcRequest,
     error: StageError,
+    deadline: Instant,
 ) {
     let mut envelope: ErrorEnvelope = inner.failure_envelope(
         "events.subscribe",
@@ -3230,7 +3844,7 @@ fn send_subscription_error(
             object.insert(String::from("retry_after_ms"), retry);
         }
     }
-    let _ = write_frame(stream, &frame);
+    let _ = write_frame_until(stream, &frame, deadline);
 }
 
 fn handle_evidence_list(
@@ -3282,7 +3896,8 @@ fn handle_evidence_list(
         .and_then(Value::as_u64)
         .map(|value| value as usize)
         .unwrap_or(inner.config.limits.max_page_size)
-        .min(inner.config.limits.max_page_size);
+        .max(1)
+        .min(inner.config.limits.max_page_size.max(1));
     let has_more = runs.len() > limit;
     runs.truncate(limit);
     let next_cursor = if has_more {
@@ -3417,9 +4032,15 @@ fn handle_evidence_export(
     let out_present = match request.params.get("out").and_then(Value::as_str) {
         Some(out) => {
             let path = PathBuf::from(out);
+            if !path.is_absolute() {
+                return Err(request_error(
+                    ErrorCode::RequestInvalid,
+                    "evidence export out must be an absolute path resolved by the client",
+                ));
+            }
             let mut text = serde_json::to_string_pretty(&export).unwrap_or_default();
             text.push('\n');
-            store::write_atomic(&path, text.as_bytes(), 0o600)?;
+            store::write_atomic_user(&path, text.as_bytes())?;
             true
         }
         None => false,
@@ -3450,7 +4071,26 @@ fn handle_evidence_export(
 }
 
 fn approvals_file(inner: &DaemonInner) -> PathBuf {
-    inner.roots.state_root.join("approvals-daemon.json")
+    approvals_path(&inner.roots)
+}
+
+fn append_approval_wal(inner: &DaemonInner, record: &ApprovalRecord) -> Result<(), StageError> {
+    let entry = json!({
+        "schema_version": 1,
+        "record": record,
+    });
+    let mut line = serde_json::to_string(&entry).map_err(|error| {
+        StageError::new(
+            ErrorCode::HostIoError,
+            Phase::Report,
+            format!("serialize approval WAL entry: {error}"),
+        )
+    })?;
+    line.push('\n');
+    let path = approvals_wal_path(&inner.roots);
+    store::append_bytes_private(&path, line.as_bytes(), 0o600)?;
+    store::sync_file(&path)?;
+    Ok(())
 }
 
 fn persist_approvals(inner: &DaemonInner, records: &[ApprovalRecord]) -> Result<(), StageError> {
@@ -3458,9 +4098,15 @@ fn persist_approvals(inner: &DaemonInner, records: &[ApprovalRecord]) -> Result<
         "schema_version": 1,
         "records": records,
     });
-    let mut text = serde_json::to_string_pretty(&value).unwrap_or_else(|_| String::from("{}"));
+    let mut text = serde_json::to_string_pretty(&value).map_err(|error| {
+        StageError::new(
+            ErrorCode::HostIoError,
+            Phase::Report,
+            format!("serialize approval store: {error}"),
+        )
+    })?;
     text.push('\n');
-    store::write_atomic(&approvals_file(inner), text.as_bytes(), 0o600)
+    store::write_atomic_private(&approvals_file(inner), text.as_bytes(), 0o600)
 }
 
 fn handle_approvals_list(
@@ -3468,21 +4114,45 @@ fn handle_approvals_list(
     request: &RpcRequest,
 ) -> Result<ErrorEnvelope, StageError> {
     let status = request.params.get("status").and_then(Value::as_str);
+    let cursor = request.params.get("cursor").and_then(Value::as_str);
     let limit = request
         .params
         .get("limit")
         .and_then(Value::as_u64)
         .map(|value| value as usize)
         .unwrap_or(inner.config.limits.max_page_size)
-        .min(inner.config.limits.max_page_size);
-    let records = inner
-        .approvals
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let approvals: Vec<Value> = records
+        .max(1)
+        .min(inner.config.limits.max_page_size.max(1));
+    let records: Vec<ApprovalRecord> = {
+        let records = inner
+            .approvals
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        records
+            .iter()
+            .filter(|record| status.map(|value| record.status == value).unwrap_or(true))
+            .cloned()
+            .collect()
+    };
+    let mut filtered = records;
+    if let Some(cursor) = cursor {
+        let Some(index) = filtered.iter().position(|record| record.id == cursor) else {
+            return Err(request_error(
+                ErrorCode::RequestInvalid,
+                format!("unknown approvals cursor '{cursor}'"),
+            ));
+        };
+        filtered.drain(..=index);
+    }
+    let has_more = filtered.len() > limit;
+    filtered.truncate(limit);
+    let next_cursor = if has_more {
+        filtered.last().map(|record| record.id.clone())
+    } else {
+        None
+    };
+    let approvals: Vec<Value> = filtered
         .iter()
-        .filter(|record| status.map(|value| record.status == value).unwrap_or(true))
-        .take(limit)
         .map(|record| serde_json::to_value(record).unwrap_or(Value::Null))
         .collect();
     Ok(inner.success_envelope(
@@ -3492,8 +4162,8 @@ fn handle_approvals_list(
         json!({
             "schema_version": 1,
             "approvals": approvals,
-            "next_cursor": Value::Null,
-            "has_more": false,
+            "next_cursor": next_cursor,
+            "has_more": has_more,
         }),
     ))
 }
@@ -3551,14 +4221,15 @@ fn handle_approvals_request(
     }));
     event = event.with_correlation(request.correlation_id.clone(), request.request_id.clone());
     inner.emit_event(event)?;
+    let mut records = inner
+        .approvals
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    append_approval_wal(inner, &record)?;
+    let mut candidate = records.clone();
+    candidate.push(record.clone());
+    persist_approvals(inner, &candidate)?;
+    records.push(record.clone());
     let value = serde_json::to_value(&record).unwrap_or(Value::Null);
-    {
-        let mut records = inner
-            .approvals
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        records.push(record.clone());
-        persist_approvals(inner, &records)?;
-    }
     Ok(inner.success_envelope("approvals.request", request, None, value))
 }

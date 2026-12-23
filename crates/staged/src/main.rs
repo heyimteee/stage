@@ -10,13 +10,13 @@ use std::sync::Arc;
 
 use stage_core::api::Limits;
 use stage_core::error::{ErrorCode, Phase, StageError};
-use stage_core::events_v2::EventLogConfig;
 #[cfg(feature = "fake-backend")]
 use stage_core::mode::ModeId;
 #[cfg(feature = "fake-backend")]
 use stage_engine::platform::PlatformBundle;
 use stage_engine::platform::{Clock, SystemClock};
 use stage_engine::roots::EngineRoots;
+use stage_platform::events_v2::EventLogConfig;
 use staged::daemon::{Daemon, DaemonConfig, PlatformFactory};
 
 #[derive(Parser)]
@@ -111,14 +111,7 @@ fn build_config(cli: &Cli) -> DaemonConfig {
 
 fn run(cli: Cli) -> Result<(), StageError> {
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
-    let env_backend = std::env::var("STAGE_BACKEND")
-        .ok()
-        .filter(|value| !value.trim().is_empty());
-    let backend = cli
-        .backend
-        .as_deref()
-        .or(env_backend.as_deref())
-        .unwrap_or("");
+    let backend = cli.backend.as_deref().unwrap_or("");
     let factory = match backend {
         "fake" => fake_factory(clock.clone())?,
         "" => {
@@ -138,6 +131,16 @@ fn run(cli: Cli) -> Result<(), StageError> {
     let roots = EngineRoots::from_env();
     let daemon = Daemon::new(roots, factory, clock, config)?;
     let running = daemon.start(cli.socket)?;
+    {
+        use std::io::Write;
+        let mut stdout = std::io::stdout().lock();
+        drop(writeln!(
+            stdout,
+            "staged ready socket={}",
+            running.socket_path().display()
+        ));
+        drop(stdout.flush());
+    }
     running.join().map_err(|_| {
         startup_error(
             ErrorCode::HarnessInternalError,
