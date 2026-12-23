@@ -173,44 +173,126 @@ pub trait ProcessProbe: Send + Sync {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SystemProcessProbe;
 
-fn zombie_process(pid: u32) -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-            if let Some((_, rest)) = stat.rsplit_once(')') {
-                if let Some(state) = rest.split_whitespace().next() {
-                    return state == "Z" || state == "X";
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessEntry {
+    pub pid: u32,
+    pub pgid: u32,
+    pub state: char,
+}
+
+impl ProcessEntry {
+    pub fn is_live(&self) -> bool {
+        self.state != 'Z' && self.state != 'X'
+    }
+}
+
+pub trait ProcessTable: Send + Sync {
+    fn snapshot(&self) -> Option<Vec<ProcessEntry>>;
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SystemProcessTable;
+
+pub fn parse_proc_stat_entry(pid: u32, stat: &str) -> Option<ProcessEntry> {
+    let (_, rest) = stat.rsplit_once(')')?;
+    let mut fields = rest.split_whitespace();
+    let state = fields.next()?.chars().next()?;
+    let _ppid = fields.next()?;
+    let pgid = fields.next()?.parse::<u32>().ok()?;
+    Some(ProcessEntry { pid, pgid, state })
+}
+
+pub fn parse_ps_table(output: &str) -> Vec<ProcessEntry> {
+    let mut entries = Vec::new();
+    for line in output.lines() {
+        let mut fields = line.split_whitespace();
+        let Some(pid) = fields.next().and_then(|value| value.parse::<u32>().ok()) else {
+            continue;
+        };
+        let Some(pgid) = fields.next().and_then(|value| value.parse::<u32>().ok()) else {
+            continue;
+        };
+        let Some(state) = fields.next().and_then(|value| value.chars().next()) else {
+            continue;
+        };
+        entries.push(ProcessEntry { pid, pgid, state });
+    }
+    entries
+}
+
+impl ProcessTable for SystemProcessTable {
+    fn snapshot(&self) -> Option<Vec<ProcessEntry>> {
+        #[cfg(target_os = "linux")]
+        {
+            let entries = std::fs::read_dir("/proc").ok()?;
+            let mut processes = Vec::new();
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let Some(name) = name.to_str() else {
+                    continue;
+                };
+                if !name.chars().all(|ch| ch.is_ascii_digit()) {
+                    continue;
+                }
+                let Ok(pid) = name.parse::<u32>() else {
+                    continue;
+                };
+                let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+                    continue;
+                };
+                if let Some(parsed) = parse_proc_stat_entry(pid, &stat) {
+                    processes.push(parsed);
                 }
             }
+            Some(processes)
         }
-        false
+        #[cfg(target_os = "macos")]
+        {
+            let output = std::process::Command::new("ps")
+                .args(["-axo", "pid=,pgid=,stat="])
+                .output()
+                .ok()?;
+            if !output.status.success() {
+                return None;
+            }
+            Some(parse_ps_table(&String::from_utf8_lossy(&output.stdout)))
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            None
+        }
     }
-    #[cfg(not(target_os = "linux"))]
-    {
-        std::process::Command::new("ps")
-            .args(["-o", "stat=", "-p", &pid.to_string()])
-            .output()
-            .ok()
-            .map(|output| {
-                String::from_utf8_lossy(&output.stdout)
-                    .trim()
-                    .starts_with('Z')
-            })
-            .unwrap_or(false)
-    }
+}
+
+pub fn process_is_live(table: &dyn ProcessTable, pid: u32) -> Option<bool> {
+    table.snapshot().map(|entries| {
+        entries
+            .iter()
+            .any(|entry| entry.pid == pid && entry.is_live())
+    })
+}
+
+pub fn group_has_live(table: &dyn ProcessTable, pgid: u32) -> Option<bool> {
+    table.snapshot().map(|entries| {
+        entries
+            .iter()
+            .any(|entry| entry.pgid == pgid && entry.is_live())
+    })
 }
 
 impl ProcessProbe for SystemProcessProbe {
     fn alive(&self, pid: u32) -> bool {
-        let running = std::process::Command::new("kill")
+        if let Some(live) = process_is_live(&SystemProcessTable, pid) {
+            return live;
+        }
+        std::process::Command::new("kill")
             .arg("-0")
             .arg(pid.to_string())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .status()
             .map(|status| status.success())
-            .unwrap_or(false);
-        running && !zombie_process(pid)
+            .unwrap_or(false)
     }
 
     fn start_identity(&self, pid: u32) -> Option<String> {

@@ -510,7 +510,11 @@ fn send_group_signal(pid: u32, signal: &str) {
 }
 
 fn group_alive(pgid: u32) -> bool {
-    let group_exists = Command::new("kill")
+    if let Some(live) = crate::platform::group_has_live(&crate::platform::SystemProcessTable, pgid)
+    {
+        return live;
+    }
+    Command::new("kill")
         .arg("-0")
         .arg("--")
         .arg(format!("-{pgid}"))
@@ -518,47 +522,7 @@ fn group_alive(pgid: u32) -> bool {
         .stderr(Stdio::null())
         .status()
         .map(|status| status.success())
-        .unwrap_or(false);
-    if !group_exists {
-        return false;
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let Ok(entries) = fs::read_dir("/proc") else {
-            return true;
-        };
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let Some(name) = name.to_str() else {
-                continue;
-            };
-            if !name.chars().all(|ch| ch.is_ascii_digit()) {
-                continue;
-            }
-            let Ok(stat) = fs::read_to_string(entry.path().join("stat")) else {
-                continue;
-            };
-            let Some((_, rest)) = stat.rsplit_once(')') else {
-                continue;
-            };
-            let mut fields = rest.split_whitespace();
-            let Some(state) = fields.next() else {
-                continue;
-            };
-            let _ignored = fields.next();
-            let Some(process_group) = fields.next() else {
-                continue;
-            };
-            if process_group.parse::<u32>() == Ok(pgid) && state != "Z" && state != "X" {
-                return true;
-            }
-        }
-        false
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        true
-    }
+        .unwrap_or(false)
 }
 
 fn drain_group(pgid: u32, grace_ms: u64) -> bool {
