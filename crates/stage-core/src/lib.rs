@@ -20,6 +20,7 @@ pub mod lease;
 pub mod lifecycle;
 pub mod mac;
 pub mod mode;
+pub mod observe;
 pub mod profile;
 pub mod redact;
 pub mod registry;

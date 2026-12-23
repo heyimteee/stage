@@ -38,6 +38,49 @@ impl ValidationResult {
     }
 }
 
+enum GlobCheckError {
+    Escape,
+    Invalid,
+}
+
+fn check_confined_glob(pattern: &str) -> Result<(), GlobCheckError> {
+    if pattern.trim().is_empty()
+        || pattern.contains('\0')
+        || pattern.contains('\n')
+        || pattern.contains('\r')
+        || pattern.contains('\\')
+        || pattern.starts_with('/')
+    {
+        return Err(GlobCheckError::Escape);
+    }
+    for component in pattern.split('/') {
+        if component.is_empty() {
+            continue;
+        }
+        if component == "." || component == ".." {
+            return Err(GlobCheckError::Escape);
+        }
+        let Ok(glob) = globset::GlobBuilder::new(component)
+            .literal_separator(true)
+            .build()
+        else {
+            return Err(GlobCheckError::Invalid);
+        };
+        let matcher = glob.compile_matcher();
+        if matcher.is_match(".") || matcher.is_match("..") {
+            return Err(GlobCheckError::Escape);
+        }
+    }
+    if globset::GlobBuilder::new(pattern)
+        .literal_separator(true)
+        .build()
+        .is_err()
+    {
+        return Err(GlobCheckError::Invalid);
+    }
+    Ok(())
+}
+
 struct Validator {
     diagnostics: Vec<Diagnostic>,
 }
@@ -804,22 +847,22 @@ impl Validator {
                         self.schema(item_pointer, "exclude pattern must be a string");
                         continue;
                     };
-                    if pattern.trim().is_empty()
-                        || pattern.contains('\0')
-                        || pattern.contains('\n')
-                        || pattern.starts_with('/')
-                        || pattern.split('/').any(|part| part == "..")
-                    {
-                        self.push(
-                            ErrorCode::ConfigManifestPathEscape,
-                            item_pointer,
-                            format!("invalid exclude pattern '{pattern}'"),
-                        );
-                        continue;
-                    }
-                    if globset::Glob::new(pattern).is_err() {
-                        self.schema(item_pointer, format!("invalid glob pattern '{pattern}'"));
-                        continue;
+                    match check_confined_glob(pattern) {
+                        Err(GlobCheckError::Escape) => {
+                            self.push(
+                                ErrorCode::ConfigManifestPathEscape,
+                                item_pointer,
+                                String::from(
+                                    "exclude pattern must be a relative glob inside the project root",
+                                ),
+                            );
+                            continue;
+                        }
+                        Err(GlobCheckError::Invalid) => {
+                            self.schema(item_pointer, String::from("invalid exclude glob pattern"));
+                            continue;
+                        }
+                        Ok(()) => {}
                     }
                     workspace.exclude.push(pattern.to_owned());
                 }
@@ -1069,22 +1112,22 @@ impl Validator {
                 self.schema(spec_pointer, "artifact path must be a string");
                 continue;
             };
-            if path_text.starts_with('/')
-                || path_text.contains('\0')
-                || path_text.contains('\n')
-                || path_text.split('/').any(|part| part == "..")
-                || path_text.trim().is_empty()
-            {
-                self.push(
-                    ErrorCode::ConfigManifestPathEscape,
-                    spec_pointer,
-                    format!("invalid artifact path '{path_text}'"),
-                );
-                continue;
-            }
-            if globset::Glob::new(path_text).is_err() {
-                self.schema(spec_pointer, format!("invalid artifact glob '{path_text}'"));
-                continue;
+            match check_confined_glob(path_text) {
+                Err(GlobCheckError::Escape) => {
+                    self.push(
+                        ErrorCode::ConfigManifestPathEscape,
+                        spec_pointer,
+                        String::from(
+                            "artifact path must be a relative glob inside the project root",
+                        ),
+                    );
+                    continue;
+                }
+                Err(GlobCheckError::Invalid) => {
+                    self.schema(spec_pointer, String::from("invalid artifact glob"));
+                    continue;
+                }
+                Ok(()) => {}
             }
             let normalized = path_text.strip_prefix("./").unwrap_or(path_text).to_owned();
             artifacts.push(ArtifactSpec {

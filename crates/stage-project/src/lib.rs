@@ -166,16 +166,10 @@ pub fn build_plan(
 
 pub fn lock_plan(
     loaded: &LoadedStagefile,
-    mode: Option<stage_core::mode::ModeId>,
-    profile: Option<String>,
+    options: &PlanOptions,
 ) -> Result<Lockfile, StagefileError> {
     let inputs = plan_inputs(loaded)?;
-    let options = PlanOptions {
-        modes: mode.map(|mode| vec![mode]),
-        profile,
-        ..PlanOptions::default()
-    };
-    let outcome = stage_core::stagefile::build_plan(loaded, &options, &inputs)?;
+    let outcome = stage_core::stagefile::build_plan(loaded, options, &inputs)?;
     if !outcome.errors.is_empty() {
         return Err(StagefileError {
             errors: outcome.errors,

@@ -24,6 +24,14 @@ fn escape_error(pointer: &str, message: String) -> StagefileError {
     )])
 }
 
+fn io_error(pointer: &str, action: &str, error: &std::io::Error) -> StagefileError {
+    StagefileError::from_diagnostics(vec![Diagnostic::new(
+        ErrorCode::HostIoError,
+        pointer,
+        format!("{action}: {error}"),
+    )])
+}
+
 fn digest_tree(root: &Path, relative: &str, pointer: &str) -> Result<String, StagefileError> {
     let target = if relative == "." {
         root.to_path_buf()
@@ -31,37 +39,31 @@ fn digest_tree(root: &Path, relative: &str, pointer: &str) -> Result<String, Sta
         root.join(relative)
     };
     let canon_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-    match std::fs::symlink_metadata(&target) {
+    let metadata = match std::fs::symlink_metadata(&target) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return Ok(sha256_tag(b""));
         }
-        Err(_) => return Ok(sha256_tag(b"")),
-        Ok(metadata) => {
-            if metadata.file_type().is_symlink() {
-                let resolved = std::fs::canonicalize(&target).map_err(|_| {
-                    escape_error(
-                        pointer,
-                        format!("symlink '{relative}' cannot be resolved inside project root"),
-                    )
-                })?;
-                if !resolved.starts_with(&canon_root) {
-                    return Err(escape_error(
-                        pointer,
-                        format!("symlink '{relative}' resolves outside the project root"),
-                    ));
-                }
-            }
+        Err(error) => return Err(io_error(pointer, "cannot inspect pinned input", &error)),
+        Ok(metadata) => metadata,
+    };
+    if metadata.file_type().is_symlink() {
+        let resolved = std::fs::canonicalize(&target)
+            .map_err(|error| io_error(pointer, "cannot resolve symlink inside project", &error))?;
+        if !resolved.starts_with(&canon_root) {
+            return Err(escape_error(
+                pointer,
+                format!("symlink '{relative}' resolves outside the project root"),
+            ));
         }
     }
-    let metadata = std::fs::symlink_metadata(&target)
-        .map_err(|_| escape_error(pointer, format!("cannot inspect '{relative}'")))?;
     if metadata.is_dir() {
         let mut entries = Vec::new();
         collect_tree_entries(&target, &target, &canon_root, pointer, &mut entries)?;
         entries.sort_by(|a, b| a.0.cmp(&b.0));
         let mut hasher = Sha256::new();
         for (relative_path, path) in entries {
-            let bytes = std::fs::read(&path).unwrap_or_default();
+            let bytes = std::fs::read(&path)
+                .map_err(|error| io_error(pointer, "cannot read pinned input", &error))?;
             hasher.update(relative_path.as_bytes());
             hasher.update(b"\0");
             hasher.update(sha256_hex(&bytes).as_bytes());
@@ -74,7 +76,8 @@ fn digest_tree(root: &Path, relative: &str, pointer: &str) -> Result<String, Sta
             .collect();
         Ok(format!("sha256:{digest}"))
     } else {
-        let bytes = std::fs::read(&target).unwrap_or_default();
+        let bytes = std::fs::read(&target)
+            .map_err(|error| io_error(pointer, "cannot read pinned input", &error))?;
         Ok(sha256_tag(&bytes))
     }
 }
@@ -86,19 +89,17 @@ fn collect_tree_entries(
     pointer: &str,
     out: &mut Vec<(String, PathBuf)>,
 ) -> Result<(), StagefileError> {
-    let Ok(read_dir) = std::fs::read_dir(current) else {
-        return Ok(());
-    };
-    for entry in read_dir.flatten() {
+    let read_dir = std::fs::read_dir(current)
+        .map_err(|error| io_error(pointer, "cannot read pinned directory", &error))?;
+    for entry in read_dir {
+        let entry = entry
+            .map_err(|error| io_error(pointer, "cannot read pinned directory entry", &error))?;
         let path = entry.path();
         let metadata = std::fs::symlink_metadata(&path)
-            .map_err(|_| escape_error(pointer, String::from("cannot inspect pinned input")))?;
+            .map_err(|error| io_error(pointer, "cannot inspect pinned input", &error))?;
         if metadata.file_type().is_symlink() {
-            let resolved = std::fs::canonicalize(&path).map_err(|_| {
-                escape_error(
-                    pointer,
-                    String::from("symlink in pinned input cannot be resolved"),
-                )
+            let resolved = std::fs::canonicalize(&path).map_err(|error| {
+                io_error(pointer, "cannot resolve symlink in pinned input", &error)
             })?;
             if !resolved.starts_with(canon_root) {
                 return Err(escape_error(
@@ -201,7 +202,7 @@ pub fn read_lockfile(path: &Path) -> Result<Option<Lockfile>, StagefileError> {
     match std::fs::read_to_string(path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(StagefileError::single(
-            ErrorCode::ConfigPlanStale,
+            ErrorCode::HostIoError,
             "/Stagefile.lock",
             format!("cannot read lockfile: {error}"),
         )),
@@ -217,8 +218,16 @@ pub fn read_lockfile(path: &Path) -> Result<Option<Lockfile>, StagefileError> {
     }
 }
 
-pub fn lockfile_sha256(path: &Path) -> Option<String> {
-    std::fs::read(path).ok().map(|bytes| sha256_tag(&bytes))
+pub fn lockfile_sha256(path: &Path) -> Result<Option<String>, StagefileError> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(sha256_tag(&bytes))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(StagefileError::single(
+            ErrorCode::HostIoError,
+            "/Stagefile.lock",
+            format!("cannot read lockfile: {error}"),
+        )),
+    }
 }
 
 pub fn write_lockfile(path: &Path, lock: &Lockfile) -> Result<(), StagefileError> {
@@ -263,6 +272,10 @@ pub fn write_lockfile(path: &Path, lock: &Lockfile) -> Result<(), StagefileError
         )
     })?;
     if let Err(error) = std::fs::rename(&tmp, path) {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "returns the rename error; failing to clean up the temp file is secondary and cannot displace it"
+        )]
         let _ = std::fs::remove_file(&tmp);
         return Err(StagefileError::single(
             ErrorCode::HostIoError,
@@ -277,7 +290,7 @@ pub fn plan_inputs(loaded: &LoadedStagefile) -> Result<PlanInputs, StagefileErro
     let (files, scripts_required) = collect_files(&loaded.manifest, &loaded.root)?;
     let lock_file = lock_path(&loaded.root);
     let lockfile = read_lockfile(&lock_file)?;
-    let lock_sha256 = lockfile_sha256(&lock_file);
+    let lock_sha256 = lockfile_sha256(&lock_file)?;
     let stage_profile_toggles = stage_profile_toggles(&loaded.manifest, &loaded.root);
     Ok(PlanInputs {
         files,

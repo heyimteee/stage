@@ -21,8 +21,8 @@ use stage_core::composite::{
 };
 use stage_core::doctor::{DoctorCheck, DoctorReport};
 use stage_core::error::{
-    from_legacy_error, AgentAction, CleanupReport, ErrorCode, ErrorEnvelope, EvidenceRef,
-    PartialState, Phase, Remediation, RunContext, StageError,
+    from_legacy_error, CleanupReport, ErrorCode, ErrorEnvelope, EvidenceRef, PartialState, Phase,
+    Remediation, RemediationStep, RunContext, StageError,
 };
 use stage_core::events::{append_event, events_path, read_events, EventCategory};
 use stage_core::evidence::{
@@ -33,6 +33,7 @@ use stage_core::guard::Mode;
 use stage_core::helper::{plan_helper_op, HelperOp};
 use stage_core::lease::{
     acquire as lease_acquire, lease_path, release as lease_release, status as lease_status,
+    LeaseState,
 };
 use stage_core::mode::{self as mode_contract, CapabilityId, HostFacts, ModeId};
 use stage_core::profile::{
@@ -1119,7 +1120,20 @@ fn cli_redactor() -> Redactor {
         .iter()
         .filter_map(|key| std::env::var(key).ok())
         .collect();
-    Redactor::new(homes, users)
+    let mut hosts: Vec<String> = ["HOSTNAME", "HOST"]
+        .iter()
+        .filter_map(|key| std::env::var(key).ok())
+        .filter(|value| !value.trim().is_empty())
+        .collect();
+    for path in ["/etc/hostname", "/proc/sys/kernel/hostname"] {
+        if let Ok(text) = std::fs::read_to_string(path) {
+            let name = text.trim();
+            if !name.is_empty() {
+                hosts.push(name.to_owned());
+            }
+        }
+    }
+    Redactor::new(homes, users).with_hostnames(hosts)
 }
 
 fn redact_envelope_value(redactor: &Redactor, value: Value) -> Value {
@@ -1136,35 +1150,55 @@ fn redact_envelope_value(redactor: &Redactor, value: Value) -> Value {
     scrubbed
 }
 
-fn print_envelope(
-    cli: &Cli,
+fn emit_envelope(
+    json: bool,
     envelope: &ErrorEnvelope,
     human: impl FnOnce(&Value) -> String,
 ) -> i32 {
     let code = i32::from(envelope.exit_code());
     let redactor = cli_redactor();
-    if cli.json {
-        let value = redact_envelope_value(&redactor, envelope.to_json());
+    let value = redact_envelope_value(&redactor, envelope.to_json());
+    if json {
         println!(
             "{}",
             serde_json::to_string_pretty(&value).unwrap_or_default()
         );
     } else if envelope.ok {
-        if let Some(result) = &envelope.result {
-            println!("{}", human(&redactor.scrub_value(result)));
+        if let Some(result) = value.get("result") {
+            println!("{}", human(result));
         }
-    } else if let Some(error) = envelope.primary_error() {
-        eprintln!(
-            "stage: [{}] run {}: {}",
-            error.code,
-            envelope.run_id,
-            redactor.scrub_str(&error.message)
-        );
-        if !error.remediation.summary.is_empty() {
-            eprintln!("  {}", redactor.scrub_str(&error.remediation.summary));
+    } else if let Some(primary) = value
+        .get("errors")
+        .and_then(Value::as_array)
+        .and_then(|errors| errors.first())
+    {
+        if let Some(code) = primary.get("code").and_then(Value::as_str) {
+            eprintln!(
+                "stage: [{}] run {}: {}",
+                code,
+                value.get("run_id").and_then(Value::as_str).unwrap_or("-"),
+                primary.get("message").and_then(Value::as_str).unwrap_or("")
+            );
+        }
+        if let Some(summary) = primary
+            .get("remediation")
+            .and_then(|remediation| remediation.get("summary"))
+            .and_then(Value::as_str)
+        {
+            if !summary.is_empty() {
+                eprintln!("  {summary}");
+            }
         }
     }
     code
+}
+
+fn print_envelope(
+    cli: &Cli,
+    envelope: &ErrorEnvelope,
+    human: impl FnOnce(&Value) -> String,
+) -> i32 {
+    emit_envelope(cli.json, envelope, human)
 }
 
 fn failure_envelope(
@@ -1290,7 +1324,7 @@ fn manifest_file(file: Option<&Path>) -> std::result::Result<LoadedStagefile, St
 }
 
 fn cmd_modes(cli: &Cli, mode: Option<&str>) -> Result<i32> {
-    let report = mode_contract::modes_report(&HostFacts::offline_report());
+    let report = mode_contract::modes_report(&HostFacts::unprobed());
     let report_value = serde_json::to_value(&report).unwrap_or(Value::Null);
     if let Some(mode_text) = mode {
         let mode_id = match parse_mode_arg(mode_text, "/mode") {
@@ -1301,30 +1335,31 @@ fn cmd_modes(cli: &Cli, mode: Option<&str>) -> Result<i32> {
             }
         };
         if let Some(entry) = report.modes.iter().find(|entry| entry.id == mode_id) {
-            if !entry.available {
+            if entry.status != mode_contract::ProbeState::Available {
                 let code = entry
                     .reason_code
                     .unwrap_or(ErrorCode::CapabilityModeUnavailable);
-                let remediation = entry.remediation.clone().unwrap_or_else(|| {
-                    Remediation::new(
-                        format!(
-                            "Resolve why mode {mode_id} is unavailable, then re-run stage modes."
-                        ),
-                        AgentAction::EscalateHuman,
-                    )
-                    .human_required(true)
-                });
-                let mut error = StageError::new(
+                let default_remediation = Remediation::for_code(
+                    code,
+                    format!(
+                        "Mode {mode_id} availability status is {}; resolve it and re-run stage modes.",
+                        entry.status.as_str()
+                    ),
+                )
+                .step(RemediationStep::stage_command(
+                    "modes",
+                    &["stage", "modes", "--json"],
+                ));
+                let remediation = entry.remediation.clone().unwrap_or(default_remediation);
+                let error = StageError::new(
                     code,
                     Phase::Preflight,
-                    entry
-                        .reason
-                        .clone()
-                        .unwrap_or_else(|| format!("mode {mode_id} is unavailable")),
+                    entry.reason.clone().unwrap_or_else(|| {
+                        format!("mode {mode_id} status is {}", entry.status.as_str())
+                    }),
                 )
                 .with_id("e1")
                 .with_remediation(remediation);
-                error.severity = stage_core::error::Severity::Error;
                 let envelope = failure_envelope(
                     "stage.modes",
                     Some(mode_id.to_string()),
@@ -1340,14 +1375,13 @@ fn cmd_modes(cli: &Cli, mode: Option<&str>) -> Result<i32> {
             CleanupReport::not_required(),
         );
         return Ok(print_envelope(cli, &envelope, |value| {
+            let status = value["modes"]
+                .as_array()
+                .and_then(|modes| modes.iter().find(|entry| entry["id"] == mode_id.as_str()))
+                .and_then(|entry| entry["status"].as_str())
+                .unwrap_or("unprobed");
             format!(
-                "mode {} available={} capabilities={}",
-                mode_id,
-                value["modes"]
-                    .as_array()
-                    .and_then(|modes| modes.iter().find(|entry| entry["id"] == mode_id.as_str()))
-                    .map(|entry| entry["available"] == true)
-                    .unwrap_or(false),
+                "mode {mode_id} status={status} capabilities={}",
                 CapabilityId::ALL.len()
             )
         }));
@@ -1365,8 +1399,9 @@ fn cmd_modes(cli: &Cli, mode: Option<&str>) -> Result<i32> {
                     .iter()
                     .map(|entry| {
                         format!(
-                            "{}: available={}{}",
+                            "{}: status={} available={}{}",
                             entry["id"].as_str().unwrap_or("?"),
+                            entry["status"].as_str().unwrap_or("?"),
                             entry["available"] == true,
                             entry["reason_code"]
                                 .as_str()
@@ -1411,6 +1446,123 @@ fn cmd_validate(cli: &Cli, file: Option<&Path>) -> Result<i32> {
     }))
 }
 
+struct PlanRequestFlags<'a> {
+    file: Option<&'a Path>,
+    mode: Option<&'a str>,
+    modes: Option<&'a str>,
+    all: bool,
+    profile: Option<&'a str>,
+}
+
+fn resolve_plan_options(
+    loaded: &LoadedStagefile,
+    flags: &PlanRequestFlags<'_>,
+) -> std::result::Result<PlanOptions, StagefileError> {
+    let selector_count =
+        u8::from(flags.mode.is_some()) + u8::from(flags.modes.is_some()) + u8::from(flags.all);
+    if selector_count > 1 {
+        return Err(StagefileError::single(
+            ErrorCode::ConfigOptionConflict,
+            "/modes",
+            "--mode, --modes and --all are mutually exclusive",
+        ));
+    }
+    let mut overrides: Vec<PlanOverride> = Vec::new();
+    if flags.file.is_some() || std::env::var_os("STAGE_FILE").is_some() {
+        overrides.push(PlanOverride {
+            field: String::from("file"),
+            source: if flags.file.is_some() {
+                OverrideSource::Cli
+            } else {
+                OverrideSource::Env
+            },
+            value: json!(loaded.display_path),
+        });
+    }
+    let mut requested: Option<Vec<ModeId>> = None;
+    let mut modes_source: Option<OverrideSource> = None;
+    if let Some(text) = flags.mode {
+        let parsed = parse_mode_arg(text, "/modes")?;
+        requested = Some(vec![parsed]);
+        modes_source = Some(OverrideSource::Cli);
+    } else if let Some(text) = flags.modes {
+        requested = Some(parse_mode_list(text)?);
+        modes_source = Some(OverrideSource::Cli);
+    } else if flags.all {
+        requested = Some(loaded.manifest.modes.allowed.clone());
+        modes_source = Some(OverrideSource::Cli);
+    } else {
+        let env_mode = std::env::var("STAGE_MODE")
+            .ok()
+            .filter(|value| !value.trim().is_empty());
+        let env_modes = std::env::var("STAGE_MODES")
+            .ok()
+            .filter(|value| !value.trim().is_empty());
+        if env_mode.is_some() && env_modes.is_some() {
+            return Err(StagefileError::single(
+                ErrorCode::ConfigOptionConflict,
+                "/modes",
+                "STAGE_MODE and STAGE_MODES are both set; set only one",
+            ));
+        }
+        if let Some(text) = env_mode {
+            requested = Some(vec![parse_mode_arg(&text, "/modes")?]);
+            modes_source = Some(OverrideSource::Env);
+        } else if let Some(text) = env_modes {
+            requested = Some(parse_mode_list(&text)?);
+            modes_source = Some(OverrideSource::Env);
+        }
+    }
+    if let (Some(modes), Some(source)) = (&requested, modes_source) {
+        overrides.push(PlanOverride {
+            field: String::from("modes"),
+            source,
+            value: json!(modes
+                .iter()
+                .map(|mode| mode.to_string())
+                .collect::<Vec<_>>()),
+        });
+    }
+    let env_profile = std::env::var("STAGE_PROFILE")
+        .ok()
+        .filter(|value| !value.trim().is_empty());
+    let (profile_name, profile_source) = if let Some(name) = flags.profile {
+        (Some(name.trim().to_owned()), Some(OverrideSource::Cli))
+    } else if let Some(name) = env_profile {
+        (Some(name.trim().to_owned()), Some(OverrideSource::Env))
+    } else {
+        (None, None)
+    };
+    if let (Some(name), Some(source)) = (&profile_name, profile_source) {
+        if name.is_empty() {
+            return Err(StagefileError::single(
+                ErrorCode::ConfigOptionConflict,
+                "/profile",
+                "--profile must not be empty",
+            ));
+        }
+        overrides.push(PlanOverride {
+            field: String::from("profile"),
+            source,
+            value: json!(name),
+        });
+    }
+    Ok(PlanOptions {
+        modes: requested,
+        profile: profile_name,
+        overrides,
+        probe: None,
+        frozen: false,
+    })
+}
+
+fn requested_mode_context(options: &PlanOptions) -> Option<String> {
+    match options.modes.as_deref() {
+        Some([mode]) => Some(mode.to_string()),
+        _ => None,
+    }
+}
+
 fn cmd_lock(
     cli: &Cli,
     file: Option<&Path>,
@@ -1424,31 +1576,33 @@ fn cmd_lock(
             return Ok(print_envelope(cli, &envelope, |_| String::new()));
         }
     };
-    let mode_id = match mode {
-        Some(text) => match parse_mode_arg(text, "/modes") {
-            Ok(mode) => Some(mode),
-            Err(error) => {
-                let envelope = stagefile_failure_envelope("stage.lock", None, error);
-                return Ok(print_envelope(cli, &envelope, |_| String::new()));
-            }
+    let options = match resolve_plan_options(
+        &loaded,
+        &PlanRequestFlags {
+            file,
+            mode,
+            modes: None,
+            all: false,
+            profile,
         },
-        None => None,
+    ) {
+        Ok(options) => options,
+        Err(error) => {
+            let envelope = stagefile_failure_envelope("stage.lock", mode.map(str::to_owned), error);
+            return Ok(print_envelope(cli, &envelope, |_| String::new()));
+        }
     };
-    let lock = match stage_project::lock_plan(&loaded, mode_id, profile.map(str::to_owned)) {
+    let mode_context = requested_mode_context(&options);
+    let lock = match stage_project::lock_plan(&loaded, &options) {
         Ok(lock) => lock,
         Err(error) => {
-            let envelope = stagefile_failure_envelope(
-                "stage.lock",
-                mode_id.map(|mode| mode.to_string()),
-                error,
-            );
+            let envelope = stagefile_failure_envelope("stage.lock", mode_context.clone(), error);
             return Ok(print_envelope(cli, &envelope, |_| String::new()));
         }
     };
     let lock_path = stage_project::lock_path(&loaded.root);
     if let Err(error) = stage_project::write_lockfile(&lock_path, &lock) {
-        let envelope =
-            stagefile_failure_envelope("stage.lock", mode_id.map(|mode| mode.to_string()), error);
+        let envelope = stagefile_failure_envelope("stage.lock", mode_context.clone(), error);
         return Ok(print_envelope(cli, &envelope, |_| String::new()));
     }
     let mut result = serde_json::to_value(&lock).unwrap_or(Value::Null);
@@ -1463,7 +1617,7 @@ fn cmd_lock(
         );
     }
     let envelope = ErrorEnvelope::success(
-        deterministic_ctx("stage.lock", mode_id.map(|mode| mode.to_string())),
+        deterministic_ctx("stage.lock", mode_context),
         result,
         CleanupReport::not_required(),
     );
@@ -1497,16 +1651,6 @@ fn cmd_plan(cli: &Cli, args: &PlanArgs<'_>) -> Result<i32> {
         probe,
         frozen,
     } = *args;
-    let selector_count = u8::from(mode.is_some()) + u8::from(modes.is_some()) + u8::from(all);
-    if selector_count > 1 {
-        let error = StagefileError::single(
-            ErrorCode::ConfigOptionConflict,
-            "/modes",
-            "--mode, --modes and --all are mutually exclusive",
-        );
-        let envelope = plan_manifest_failure("stage.plan", None, error);
-        return Ok(print_envelope(cli, &envelope, |_| String::new()));
-    }
     let loaded = match manifest_file(file) {
         Ok(loaded) => loaded,
         Err(error) => {
@@ -1514,124 +1658,31 @@ fn cmd_plan(cli: &Cli, args: &PlanArgs<'_>) -> Result<i32> {
             return Ok(print_envelope(cli, &envelope, |_| String::new()));
         }
     };
-    let mut overrides: Vec<PlanOverride> = Vec::new();
-    if file.is_some() || std::env::var_os("STAGE_FILE").is_some() {
-        overrides.push(PlanOverride {
-            field: String::from("file"),
-            source: if file.is_some() {
-                OverrideSource::Cli
-            } else {
-                OverrideSource::Env
-            },
-            value: json!(loaded.display_path),
-        });
-    }
-    let mut requested: Option<Vec<ModeId>> = None;
-    let mut modes_source: Option<OverrideSource> = None;
-    let mut parse_error: Option<StagefileError> = None;
-    if let Some(text) = mode {
-        match parse_mode_arg(text, "/modes") {
-            Ok(parsed) => {
-                requested = Some(vec![parsed]);
-                modes_source = Some(OverrideSource::Cli);
-            }
-            Err(error) => parse_error = Some(error),
-        }
-    } else if let Some(text) = modes {
-        match parse_mode_list(text) {
-            Ok(parsed) => {
-                requested = Some(parsed);
-                modes_source = Some(OverrideSource::Cli);
-            }
-            Err(error) => parse_error = Some(error),
-        }
-    } else if all {
-        requested = Some(loaded.manifest.modes.allowed.clone());
-        modes_source = Some(OverrideSource::Cli);
-    } else {
-        let env_mode = std::env::var("STAGE_MODE")
-            .ok()
-            .filter(|value| !value.trim().is_empty());
-        let env_modes = std::env::var("STAGE_MODES")
-            .ok()
-            .filter(|value| !value.trim().is_empty());
-        if env_mode.is_some() && env_modes.is_some() {
-            parse_error = Some(StagefileError::single(
-                ErrorCode::ConfigOptionConflict,
-                "/modes",
-                "STAGE_MODE and STAGE_MODES are both set; set only one",
-            ));
-        } else if let Some(text) = env_mode {
-            match parse_mode_arg(&text, "/modes") {
-                Ok(parsed) => {
-                    requested = Some(vec![parsed]);
-                    modes_source = Some(OverrideSource::Env);
-                }
-                Err(error) => parse_error = Some(error),
-            }
-        } else if let Some(text) = env_modes {
-            match parse_mode_list(&text) {
-                Ok(parsed) => {
-                    requested = Some(parsed);
-                    modes_source = Some(OverrideSource::Env);
-                }
-                Err(error) => parse_error = Some(error),
-            }
-        }
-    }
-    if let Some(error) = parse_error {
-        let envelope = plan_manifest_failure("stage.plan", None, error);
-        return Ok(print_envelope(cli, &envelope, |_| String::new()));
-    }
-    if let (Some(modes), Some(source)) = (&requested, modes_source) {
-        overrides.push(PlanOverride {
-            field: String::from("modes"),
-            source,
-            value: json!(modes
-                .iter()
-                .map(|mode| mode.to_string())
-                .collect::<Vec<_>>()),
-        });
-    }
-    let env_profile = std::env::var("STAGE_PROFILE")
-        .ok()
-        .filter(|value| !value.trim().is_empty());
-    let (profile_name, profile_source) = if let Some(name) = profile {
-        (Some(name.trim().to_owned()), Some(OverrideSource::Cli))
-    } else if let Some(name) = env_profile {
-        (Some(name.trim().to_owned()), Some(OverrideSource::Env))
-    } else {
-        (None, None)
-    };
-    if let (Some(name), Some(source)) = (&profile_name, profile_source) {
-        if name.is_empty() {
-            let error = StagefileError::single(
-                ErrorCode::ConfigOptionConflict,
-                "/profile",
-                "--profile must not be empty",
-            );
+    let mut options = match resolve_plan_options(
+        &loaded,
+        &PlanRequestFlags {
+            file,
+            mode,
+            modes,
+            all,
+            profile,
+        },
+    ) {
+        Ok(options) => options,
+        Err(error) => {
             let envelope = plan_manifest_failure("stage.plan", None, error);
             return Ok(print_envelope(cli, &envelope, |_| String::new()));
         }
-        overrides.push(PlanOverride {
-            field: String::from("profile"),
-            source,
-            value: json!(name),
-        });
-    }
-    let options = PlanOptions {
-        modes: requested,
-        profile: profile_name,
-        overrides,
-        probe: probe.then(sip::probe_host_facts),
-        frozen,
     };
+    options.probe = probe.then(sip::probe_host_facts);
+    options.frozen = frozen;
+    let mode_context = requested_mode_context(&options);
     match stage_project::build_plan(&loaded, &options) {
         Ok(outcome) => {
             let mode_context = if outcome.plan.requested.modes.len() == 1 {
                 Some(outcome.plan.requested.modes[0].to_string())
             } else {
-                None
+                mode_context
             };
             let plan_value = serde_json::to_value(&outcome.plan).unwrap_or(Value::Null);
             let envelope = if outcome.errors.is_empty() {
@@ -1936,7 +1987,7 @@ fn cmd_doctor(
                 ));
                 loaded_config = Some(config);
             }
-            Err(_) => checks.push(DoctorCheck::fail(
+            Err(_) => checks.push(DoctorCheck::fail_summary(
                 "config",
                 "config",
                 ErrorCode::ConfigInvalidToml,
@@ -1945,7 +1996,7 @@ fn cmd_doctor(
             )),
         }
     } else if config_path.is_some() {
-        checks.push(DoctorCheck::fail(
+        checks.push(DoctorCheck::fail_summary(
             "config",
             "config",
             ErrorCode::ConfigInvalidToml,
@@ -1953,14 +2004,12 @@ fn cmd_doctor(
             "Pass an existing --config path or omit the flag to use the default host config.",
         ));
     } else {
-        checks.push(DoctorCheck::warn(
+        checks.push(DoctorCheck::warn_summary(
             "config",
             "config",
             Some(ErrorCode::ConfigNotInitialized),
             "host config not initialized; built-in safe defaults apply",
-            Some(String::from(
-                "Run `stage setup` when host runtime configuration is needed.",
-            )),
+            Some("Run `stage setup` when host runtime configuration is needed."),
         ));
     }
 
@@ -1978,7 +2027,7 @@ fn cmd_doctor(
                     "no Stagefile discovered in the current tree",
                 ));
             } else {
-                checks.push(DoctorCheck::fail(
+                checks.push(DoctorCheck::fail_summary(
                     "stagefile",
                     "stagefile",
                     code,
@@ -2004,7 +2053,7 @@ fn cmd_doctor(
                     .first()
                     .map(|error| error.code)
                     .unwrap_or(ErrorCode::ConfigManifestSchemaInvalid);
-                checks.push(DoctorCheck::fail(
+                checks.push(DoctorCheck::fail_summary(
                     "stagefile",
                     "stagefile",
                     code,
@@ -2015,41 +2064,62 @@ fn cmd_doctor(
         },
     }
 
-    let report = mode_contract::modes_report(&HostFacts::offline_report());
+    let modes_report = mode_contract::modes_report(&HostFacts::unprobed());
     if let Some(mode) = parsed_mode {
-        if let Some(entry) = report.modes.iter().find(|entry| entry.id == mode) {
-            if entry.available {
-                checks.push(DoctorCheck::pass(
+        if let Some(entry) = modes_report.modes.iter().find(|entry| entry.id == mode) {
+            match entry.status {
+                mode_contract::ProbeState::Available => checks.push(DoctorCheck::pass(
                     &format!("mode.{mode}"),
                     "mode",
                     format!("mode {mode} is available"),
-                ));
-            } else {
-                let code = entry
-                    .reason_code
-                    .unwrap_or(ErrorCode::CapabilityModeUnavailable);
-                let remediation = entry
-                    .remediation
-                    .as_ref()
-                    .map(|remediation| remediation.summary.clone())
-                    .unwrap_or_else(|| format!("Resolve why mode {mode} is unavailable."));
-                checks.push(DoctorCheck::fail(
-                    &format!("mode.{mode}"),
-                    "mode",
-                    code,
-                    entry
-                        .reason
-                        .clone()
-                        .unwrap_or_else(|| format!("mode {mode} is unavailable")),
-                    remediation,
-                ));
+                )),
+                mode_contract::ProbeState::Unavailable => {
+                    let code = entry
+                        .reason_code
+                        .unwrap_or(ErrorCode::CapabilityModeUnavailable);
+                    let remediation = entry.remediation.clone().unwrap_or_else(|| {
+                        Remediation::for_code(
+                            code,
+                            format!("Resolve why mode {mode} is unavailable."),
+                        )
+                    });
+                    checks.push(DoctorCheck::fail(
+                        &format!("mode.{mode}"),
+                        "mode",
+                        code,
+                        entry
+                            .reason
+                            .clone()
+                            .unwrap_or_else(|| format!("mode {mode} is unavailable")),
+                        remediation,
+                    ));
+                }
+                mode_contract::ProbeState::Unprobed => {
+                    let code = ErrorCode::CapabilityModeUnavailable;
+                    let remediation = Remediation::for_code(
+                        code,
+                        format!("Probe host capabilities for mode {mode} before relying on it."),
+                    )
+                    .step(RemediationStep::stage_command(
+                        "modes",
+                        &["stage", "modes", "--mode", mode.as_str(), "--json"],
+                    ))
+                    .do_not("assume mode availability from offline defaults");
+                    checks.push(DoctorCheck::fail(
+                        &format!("mode.{mode}"),
+                        "mode",
+                        code,
+                        format!("mode {mode} availability is unprobed on this host"),
+                        remediation,
+                    ));
+                }
             }
         }
     } else {
-        let summary = report
+        let summary = modes_report
             .modes
             .iter()
-            .map(|entry| format!("{}={}", entry.id, entry.available))
+            .map(|entry| format!("{}={}", entry.id, entry.status.as_str()))
             .collect::<Vec<_>>()
             .join(" ");
         checks.push(DoctorCheck::pass("modes.contract", "mode", summary));
@@ -2066,23 +2136,219 @@ fn cmd_doctor(
 
     match &loaded_config {
         Some(config) => {
-            if config.socket_path().exists() {
-                checks.push(DoctorCheck::pass(
-                    "daemon.socket",
-                    "daemon",
-                    "daemon socket present",
-                ));
+            let now_unix = now().max(0) as u64;
+            let shadow_enabled = config.shadow.enabled;
+            let shadow_details = json!({
+                "enabled": shadow_enabled,
+                "default_off_safe": !shadow_enabled,
+            });
+            if shadow_enabled {
+                checks.push(
+                    DoctorCheck::warn_summary(
+                        "shadow",
+                        "shadow",
+                        None,
+                        "shadow.enabled is true (opt-in; requires per-run consent)",
+                        None,
+                    )
+                    .with_details(shadow_details),
+                );
             } else {
-                checks.push(DoctorCheck::warn(
-                    "daemon.socket",
-                    "daemon",
-                    Some(ErrorCode::DaemonUnavailable),
-                    "daemon socket not present",
-                    Some(String::from(
-                        "Run `stage setup daemon` when daemon functionality is needed.",
-                    )),
-                ));
+                checks.push(
+                    DoctorCheck::pass("shadow", "shadow", "shadow.enabled is false (safe default)")
+                        .with_details(shadow_details),
+                );
             }
+
+            match lease_status(&lease_path(config), now_unix) {
+                Ok(None) => checks.push(
+                    DoctorCheck::pass("lease", "lease", "no host lease file present").with_details(
+                        json!({
+                            "held": false,
+                            "state": null,
+                            "owner": null,
+                            "reason": null,
+                            "expires_at_unix": null,
+                        }),
+                    ),
+                ),
+                Ok(Some((lease, state))) => {
+                    let state_name = match state {
+                        LeaseState::Active => "active",
+                        LeaseState::Expired => "expired",
+                    };
+                    let held = state == LeaseState::Active;
+                    let details = json!({
+                        "held": held,
+                        "state": state_name,
+                        "owner": lease.owner,
+                        "reason": lease.reason,
+                        "expires_at_unix": lease.expires_at_unix,
+                    });
+                    if held {
+                        checks.push(
+                            DoctorCheck::warn_summary(
+                                "lease",
+                                "lease",
+                                Some(ErrorCode::PolicyLeaseConflict),
+                                "host lease is active",
+                                Some(
+                                    "Wait for the current lease owner to release or expire; never force-release another owner.",
+                                ),
+                            )
+                            .with_details(details),
+                        );
+                    } else {
+                        checks.push(
+                            DoctorCheck::pass("lease", "lease", "host lease is expired")
+                                .with_details(details),
+                        );
+                    }
+                }
+                Err(_) => checks.push(DoctorCheck::fail_summary(
+                    "lease",
+                    "lease",
+                    ErrorCode::ConfigInvalidToml,
+                    "host lease file is malformed",
+                    "Repair or remove only an expired/malformed lease through the documented lease workflow.",
+                )),
+            }
+
+            let registry = registry_path(config);
+            match list_stages(&registry, true) {
+                Ok(stages) => {
+                    let destroyed = stages
+                        .iter()
+                        .filter(|stage| stage.state == StageLifecycleState::Destroyed)
+                        .count();
+                    match check_concurrency_budget(&registry, 16) {
+                        Ok(budget) => {
+                            let details = json!({
+                                "path": "registry",
+                                "count": stages.len(),
+                                "destroyed": destroyed,
+                                "running": stages.iter().filter(|stage| stage.state == StageLifecycleState::Running).count(),
+                                "concurrency_budget_16gb": budget,
+                            });
+                            if budget.ok {
+                                checks.push(
+                                    DoctorCheck::pass(
+                                        "stages",
+                                        "registry",
+                                        "stages registry is within budget",
+                                    )
+                                    .with_details(details),
+                                );
+                            } else {
+                                checks.push(
+                                    DoctorCheck::fail_summary(
+                                        "stages",
+                                        "registry",
+                                        ErrorCode::HostDiskPressure,
+                                        "stages registry exceeds the 16 GB concurrency budget",
+                                        "Stop idle running stages or reduce profile resource budgets.",
+                                    )
+                                    .with_details(details),
+                                );
+                            }
+                        }
+                        Err(_) => checks.push(DoctorCheck::fail_summary(
+                            "stages",
+                            "registry",
+                            ErrorCode::ConfigInvalidToml,
+                            "stages registry budget could not be computed",
+                            "Inspect the stages registry for malformed records.",
+                        )),
+                    }
+                }
+                Err(_) => checks.push(DoctorCheck::fail_summary(
+                    "stages",
+                    "registry",
+                    ErrorCode::ConfigInvalidToml,
+                    "stages registry could not be read",
+                    "Inspect the stages registry file for malformed JSON.",
+                )),
+            }
+
+            match list_requests(&approvals_path(config), None, None, now_unix) {
+                Ok(requests) => {
+                    let pending = requests
+                        .iter()
+                        .filter(|request| request.status == ApprovalStatus::Pending)
+                        .count();
+                    let expired = requests
+                        .iter()
+                        .filter(|request| request.status == ApprovalStatus::Expired)
+                        .count();
+                    let details = json!({
+                        "pending": pending,
+                        "expired": expired,
+                        "total": requests.len(),
+                    });
+                    checks.push(
+                        DoctorCheck::pass("approvals", "approvals", "approvals queue readable")
+                            .with_details(details),
+                    );
+                }
+                Err(_) => checks.push(DoctorCheck::fail_summary(
+                    "approvals",
+                    "approvals",
+                    ErrorCode::ConfigInvalidToml,
+                    "approvals queue could not be read",
+                    "Inspect the approvals queue file for malformed JSON.",
+                )),
+            }
+
+            match list_evidence(config, None, None) {
+                Ok(items) => {
+                    let twin = items
+                        .iter()
+                        .filter(|item| item.kind == EvidenceKind::Twin)
+                        .count();
+                    let shadow = items
+                        .iter()
+                        .filter(|item| item.kind == EvidenceKind::Shadow)
+                        .count();
+                    let composite = items
+                        .iter()
+                        .filter(|item| item.kind == EvidenceKind::Composite)
+                        .count();
+                    let details = json!({
+                        "total": items.len(),
+                        "twin": twin,
+                        "shadow": shadow,
+                        "composite": composite,
+                    });
+                    checks.push(
+                        DoctorCheck::pass("evidence", "evidence", "evidence inventory readable")
+                            .with_details(details),
+                    );
+                }
+                Err(_) => checks.push(DoctorCheck::fail_summary(
+                    "evidence",
+                    "evidence",
+                    ErrorCode::ConfigInvalidToml,
+                    "evidence inventory could not be read",
+                    "Inspect the evidence directory for malformed entries.",
+                )),
+            }
+
+            match read_events(&events_path(config), None, None, None, None) {
+                Ok(events) => {
+                    checks.push(
+                        DoctorCheck::pass("events", "events", "event stream readable")
+                            .with_details(json!({"count": events.len()})),
+                    );
+                }
+                Err(_) => checks.push(DoctorCheck::fail_summary(
+                    "events",
+                    "events",
+                    ErrorCode::ConfigInvalidToml,
+                    "event stream could not be read",
+                    "Inspect the events log for malformed lines.",
+                )),
+            }
+
             let pending_dir = config.evidence_root().join("pending-cleanup");
             let pending = std::fs::read_dir(&pending_dir)
                 .map(|entries| {
@@ -2093,52 +2359,94 @@ fn cmd_doctor(
                 })
                 .unwrap_or(0);
             if pending > 0 {
-                checks.push(DoctorCheck::fail(
-                    "evidence.cleanup",
-                    "evidence",
-                    ErrorCode::CleanupIncomplete,
-                    format!("{pending} pending cleanup marker(s) present"),
-                    "Run `stage recover` and verify residual state before starting new work.",
-                ));
+                checks.push(
+                    DoctorCheck::fail(
+                        "evidence.cleanup",
+                        "evidence",
+                        ErrorCode::CleanupIncomplete,
+                        format!("{pending} pending cleanup marker(s) present"),
+                        Remediation::for_code(
+                            ErrorCode::CleanupIncomplete,
+                            "Run `stage recover` and verify residual state before starting new work.",
+                        )
+                        .step(RemediationStep::stage_command(
+                            "recover",
+                            &["stage", "recover"],
+                        )),
+                    )
+                    .with_details(json!({"pending_cleanup_markers": pending})),
+                );
             } else {
-                checks.push(DoctorCheck::pass(
-                    "evidence.cleanup",
-                    "evidence",
-                    "no pending cleanup markers",
-                ));
+                checks.push(
+                    DoctorCheck::pass("evidence.cleanup", "evidence", "no pending cleanup markers")
+                        .with_details(json!({"pending_cleanup_markers": 0})),
+                );
             }
-            if lease_path(config).is_file() {
-                checks.push(DoctorCheck::warn(
-                    "lease",
-                    "lease",
-                    Some(ErrorCode::PolicyLeaseConflict),
-                    "host lease file is present",
-                    Some(String::from("Inspect the active lease with `stage lease status`; never force-release another owner.")),
-                ));
+
+            let socket_present = config.socket_path().exists();
+            if socket_present {
+                checks.push(
+                    DoctorCheck::pass("daemon_socket", "daemon", "daemon socket present")
+                        .with_details(json!({"present": true})),
+                );
             } else {
-                checks.push(DoctorCheck::pass(
-                    "lease",
-                    "lease",
-                    "no host lease file present",
-                ));
+                checks.push(
+                    DoctorCheck::warn_summary(
+                        "daemon_socket",
+                        "daemon",
+                        Some(ErrorCode::DaemonUnavailable),
+                        "daemon socket not present",
+                        Some("Run `stage setup daemon` when daemon functionality is needed."),
+                    )
+                    .with_details(json!({"present": false})),
+                );
             }
         }
         None => {
-            checks.push(DoctorCheck::not_checked(
-                "daemon.socket",
-                "daemon",
-                "daemon socket not checked without host config",
-            ));
-            checks.push(DoctorCheck::not_checked(
-                "evidence.cleanup",
-                "evidence",
-                "evidence cleanup markers not checked without host config",
-            ));
-            checks.push(DoctorCheck::not_checked(
-                "lease",
-                "lease",
-                "lease state not checked without host config",
-            ));
+            for (id, category, message) in [
+                (
+                    "shadow",
+                    "shadow",
+                    "shadow safety not checked without host config",
+                ),
+                (
+                    "lease",
+                    "lease",
+                    "lease state not checked without host config",
+                ),
+                (
+                    "stages",
+                    "registry",
+                    "stages registry not checked without host config",
+                ),
+                (
+                    "approvals",
+                    "approvals",
+                    "approvals queue not checked without host config",
+                ),
+                (
+                    "evidence",
+                    "evidence",
+                    "evidence inventory not checked without host config",
+                ),
+                (
+                    "events",
+                    "events",
+                    "event stream not checked without host config",
+                ),
+                (
+                    "evidence.cleanup",
+                    "evidence",
+                    "evidence cleanup markers not checked without host config",
+                ),
+                (
+                    "daemon_socket",
+                    "daemon",
+                    "daemon socket not checked without host config",
+                ),
+            ] {
+                checks.push(DoctorCheck::not_checked(id, category, message));
+            }
         }
     }
 
@@ -2739,33 +3047,23 @@ fn main() {
                 error.kind(),
                 ErrorKind::DisplayHelp | ErrorKind::DisplayVersion
             ) {
-                let _ = error.print();
+                if let Err(print_error) = error.print() {
+                    eprintln!("failed to print CLI output: {print_error}");
+                    std::process::exit(1);
+                }
                 std::process::exit(if error.use_stderr() { 2 } else { 0 });
             }
-            if json_requested {
-                let message = error
-                    .to_string()
-                    .lines()
-                    .next()
-                    .unwrap_or("invalid command line")
-                    .to_owned();
-                let stage_error =
-                    StageError::new(ErrorCode::ConfigUsageInvalid, Phase::Parse, message)
-                        .with_id("e1");
-                let envelope = ErrorEnvelope::failure(
-                    RunContext::deterministic("stage.cli"),
-                    vec![stage_error],
-                    CleanupReport::not_required(),
-                    PartialState::none(),
-                );
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&envelope.to_json()).unwrap_or_default()
-                );
-                std::process::exit(i32::from(envelope.exit_code()));
-            }
-            let _ = error.print();
-            std::process::exit(2);
+            let message = error.to_string();
+            let stage_error =
+                StageError::new(ErrorCode::ConfigUsageInvalid, Phase::Parse, message).with_id("e1");
+            let envelope = ErrorEnvelope::failure(
+                RunContext::deterministic("stage.cli"),
+                vec![stage_error],
+                CleanupReport::not_required(),
+                PartialState::none(),
+            );
+            let code = emit_envelope(json_requested, &envelope, |_| String::new());
+            std::process::exit(code);
         }
     };
     let code = match real_main(&cli) {
@@ -2801,25 +3099,7 @@ fn main() {
                 EvidenceRef::default(),
                 result,
             );
-            let redactor = cli_redactor();
-            if cli.json {
-                let value = redact_envelope_value(&redactor, envelope.to_json());
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&value).unwrap_or_default()
-                );
-            } else if let Some(primary) = envelope.primary_error() {
-                eprintln!(
-                    "stage: [{}] run {}: {}",
-                    primary.code,
-                    envelope.run_id,
-                    redactor.scrub_str(&primary.message)
-                );
-                if !primary.remediation.summary.is_empty() {
-                    eprintln!("  {}", redactor.scrub_str(&primary.remediation.summary));
-                }
-            }
-            envelope.exit_code() as i32
+            emit_envelope(cli.json, &envelope, |_| String::new())
         }
     };
     std::process::exit(code);
