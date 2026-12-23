@@ -268,7 +268,7 @@ Area 01 (97 policy refusal, 7 capability/SIP mismatch, 70 cleanup failure, 6 env
 | Trim apply breaks login | No login proof before deadline; boot guard sees `awaiting_login_proof` | Guard restores baseline overrides/defaults via `restore-trim` before next loginwindow; session unusable → `session.tainted`, evidence records rollback |
 | Step/helper/daemon crash mid-apply | Journal state `applying`/partial `applied_steps` | Resume or rollback idempotently; guard restores on boot if uncommitted; `cleanup.incomplete` if unverified |
 | Journal corrupt/disk full | Validation/fsync failure | Fail before first mutation; if corrupt, fail closed to baseline restore of known catalog/Stage-written overrides and alert |
-| `bootout` returns 150 under SIP; label respawns | Per-label exit status + post-probe | Record unsupported under current posture; no retry loop; Twin/Bare capability reflects reality |
+| `bootout` returns 150 under SIP; label respawns | Per-label exit status + post-probe | Record unsupported under current posture; no retry loop; capability result reflects observed host facts |
 | Label renamed/absent after OS update | Precondition probe fails | Refuse/skip with warning; propose catalog re-verification; never guess labels |
 | SIP changes mid-run/posture unknown | Transition/heartbeat probe | Taint, restore trim, block Bare, `host.sip_posture_changed`; no automatic SIP action |
 | TCC seed wrong target/ownership | Path canonicalization + uid/stat checks | Refuse before write; reset only Stage-owned rows; never touch system/console DB |

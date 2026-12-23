@@ -92,7 +92,8 @@ Global flags: `--config PATH` (host config), `--file PATH` (Stagefile), `--profi
 `--idempotency-key KEY`. `--json` wins over `--format`; conflicting flags exit 2.
 
 Command semantics: `init` only scaffolds project files and never mutates the machine. `modes`
-reports mode availability, isolation/SIP/memory metadata and capability ids without side effects.
+reports mode availability, isolation/SIP/memory metadata and capability results (`available`,
+`fidelity`, `mechanism`, `observation_source`, `reason`, `observed`) without side effects.
 `plan` resolves Stagefile + mode + capabilities and prints normalized plan/diffs/refusals, no
 mutation; `lock` writes `Stagefile.lock`; `validate` validates Stagefile offline. `doctor` is
 read-only unless `--fix` for safe user-scope repairs; `--bundle` writes diagnostics, `--deep` runs
@@ -159,7 +160,7 @@ Exit codes are closed by Area 01 §4.3 (same in all modes/commands); no 76 or 13
 | 4 | `environment_failure` legacy capture broken | `viewer.capture_broken` |
 | 5 | `harness_failure` (adapter/setup/internal/evidence integrity) | `test.setup_failed`, `harness.internal_error`, `harness.evidence_schema_invalid` |
 | 6 | `environment_failure` default (daemon/helper/disk/SIP-change/session/auth) | `daemon.unavailable`, `host.disk_pressure`, `session.start_failed`, `session.account_locked` |
-| 7 | `capability_failure` (mode/capability/SIP availability) | `capability.missing`, `capability.mode_unavailable`, `capability.sip_posture_mismatch` |
+| 7 | `capability_failure` (host-fact/fidelity/mode/SIP availability) | `capability.missing`, `capability.mode_unavailable`, `capability.sip_posture_mismatch` |
 | 8 | Reserved; never emitted | — |
 | 9 | `cancelled` with clean cleanup (SIGINT/SIGTERM/cancel) | `cancel.requested`, `cancel.shutdown` |
 | 70 | `cleanup_failure` (overrides primary exit; work verdict preserved) | `cleanup.teardown_failed`, `cleanup.incomplete`, `cleanup.label_restore_failed` |
@@ -263,7 +264,7 @@ prints exact manual Recovery steps and never runs `csrutil` itself. Flow:
 
 Generate shell completions (`stage completions bash|zsh|fish|powershell`) and man pages from the
 same clap definitions; package them and expose `stage man`. Documentation includes quick start,
-generic Stagefile reference (owned by Area 3), mode/capability matrix, Bare Recovery runbook,
+generic Stagefile reference (owned by Area 3), mode/capability-fidelity catalog, Bare Recovery runbook,
 troubleshooting-by-error-code table and migration guide. `examples/` contains only generic
 projects (a minimal `.app` or shell test and a UI-test fixture) with no product-specific names;
 the reference product profile is an optional plugin fixture, not a dependency.

@@ -12,7 +12,8 @@ run profiles, secret references, workspace/artifact paths, lockfile, determinist
 retries, captures). Outcomes:
 
 - One manifest selects any allowed mode (`shadow`, `twin`, `bare`) without mode branches inside
-  tests. Modes differ only in declared memory, isolation, SIP and capability satisfaction.
+  tests. Modes differ only in declared memory, isolation and SIP posture; capability results come
+  from observed host facts and delivered fidelity/mechanism, never a mode lookup.
 - Planning is pure, offline and deterministic on Linux; hashes depend only on normalized
   manifest, lock and schema contracts — never timestamps, hostnames, usernames, env values,
   secrets, or tool patch versions.
@@ -87,7 +88,7 @@ profiles:                       # map name -> profile; name [a-z0-9][a-z0-9_-]{0
     stage_profile:              # optional trim/profile (existing StageProfile)
       preset: lean              # lean | realistic | custom
       file: ./profiles/twin.toml   # optional alternative to preset
-    golden_home: true           # reset home to seeded golden snapshot (twin/bare only)
+    golden_home: true           # reset home to seeded golden snapshot (dedicated account only; never console home)
     permissions: [accessibility, screen_recording]  # TCC seeds (accessibility|screen_recording|input_monitoring|automation); helper/approval
     env:                        # non-secret extra env, profile-scoped
       FEATURE_FLAG: "1"
@@ -165,14 +166,21 @@ routed through helper/approvals when the stage account is non-admin), (d) extra 
 `requires` capabilities. Effective required capabilities for a mode =
 `profile.requires ∪ environment-implied ∪ union(test.requires for selected tests)`.
 
-`config.mode_incompatible_option` refusals: `golden_home: true` or explicit geometry `display` in
-`shadow`; `display: physical` outside `shadow`; non-empty `permissions` in `shadow`; any enabled
-`stage_profile` toggle in `shadow` (console session must not be modified); Bare with a trim
-profile not validated against the Area 06 protected catalog/login-safe record. Twin accepts the
-standard profile catalog with the protected floor but never Bare-only aggressive trim. Capability
-table comes from Area 02 (`CapabilityId`, per-mode satisfaction). Plan emits per-mode `supported`
-plus `missing[] = {capability, reason, remediation}`; any missing capability for a requested mode
-is a plan-time refusal (`capability.missing`, exit 7), so no session is created.
+`config.mode_incompatible_option` refusals are limited to console-safety and isolation conflicts:
+`golden_home: true` or any enabled `stage_profile` toggle in `shadow` (console session must not be
+modified); Bare with a trim profile not validated against the Area 06 protected catalog/login-safe
+record. `display`/`permissions` are capability/fidelity requirements, not mode gates: panel/notch
+facts record mechanism and `native`/`emulated` delivery fidelity (virtual-display or synthesized
+notch geometry is emulated even on a notchless Mac), and `permissions` follow observed isolation
+(dedicated-account seeding yields `native tcc-isolated`; console TCC is shared with the owner and
+never modified, reporting unavailable with a clear reason). Twin accepts the standard profile
+catalog with the protected floor but never Bare-only aggressive trim. Capability table comes from
+Area 02 (one `CapabilityId` catalog with `{available, fidelity, mechanism, observation_source,
+reason, observed}` results). Plan emits per-mode `supported` plus `capabilities` and
+`missing[] = {capability, required_fidelity?, observed_fidelity, mechanism, observation_source,
+reason, remediation}`; any missing capability or unmet native-fidelity requirement for a requested
+mode is a plan-time refusal (`capability.missing`, exit 7), so no session is created and
+emulation never satisfies native fidelity.
 
 ### 4.3 Lockfile and deterministic hashing
 
@@ -208,8 +216,8 @@ is a plan-time refusal (`capability.missing`, exit 7), so no session is created.
 ### 4.4 `stage plan` normalized JSON
 
 `stage plan [--file F] [--mode M | --modes a,b | --all] [--profile P] [--json] [--probe]
-[--frozen]`. Offline by default (static capability matrix + lock); `--probe` queries the daemon
-for live capability facts into a separate `probe` object that does not change `plan_hash`.
+[--frozen]`. Offline by default (static capability catalog + lock); `--probe` queries the daemon
+for live capability facts/results into a separate `probe` object that does not change `plan_hash`.
 
 ```json
 {
@@ -228,8 +236,8 @@ for live capability facts into a separate `probe` object that does not change `p
              "depends_on": [], "requires": ["gui", "clipboard"], "attempts": 2,
              "artifacts": ["reports/"], "on_success": [], "on_failure": ["screenshot"]}],
   "secrets": [{"env": "API_TOKEN", "from": "host-env", "name": "STAGE_API_TOKEN"}],
-  "capabilities": {"shadow": {"supported": false, "missing": [{"capability": "pointer-input", "reason": "capability.missing", "remediation": "declare ax or use twin/bare"}]},
-                   "twin": {"supported": true, "missing": []}},
+  "capabilities": {"shadow": {"supported": true, "missing": []},
+                   "twin": {"supported": false, "missing": [{"capability": "physical-panel", "required_fidelity": "native", "observed_fidelity": "emulated", "mechanism": "virtual display matching built-in panel", "observation_source": "display descriptor probe", "reason": "capability.missing", "remediation": "drop fidelity: native or run where a real built-in panel probe delivers native facts"}]}},
   "matrix": [{"mode": "twin", "supported": true, "tests": [{"name": "settings-flow", "status": "runnable"}]}],
   "refusals": [],
   "warnings": []
@@ -313,8 +321,8 @@ and schema is checked by a test to stay in sync.
 | `config.mode_unknown` / `config.mode_not_allowed` | Bad mode value or not in `allowed` | Validation; list allowed modes |
 | `config.profile_unknown` / `config.profile_invalid` | Missing profile / bad StageProfile | Validation; run `stage profile validate` |
 | `policy.protected_label` | Bare trim disables protected label | Safety; Area 06 remediation |
-| `capability.missing` | Required capability unsupported in mode | Preflight; choose compatible mode |
-| `config.mode_incompatible_option` | e.g. display/reset/permissions in Shadow | Preflight; move test to Twin/Bare |
+| `capability.missing` | Required capability unavailable from observed host facts or native fidelity unmet by delivered mechanism | Preflight; clear reason with `{available,fidelity,mechanism,observation_source}`, accept recorded fidelity or change host fact/requirement; never pass on emulation |
+| `config.mode_incompatible_option` | e.g. golden_home/stage_profile toggles in console session | Preflight; change option or use an isolated account session |
 | `config.secret_missing` / `config.secret_provider_unsupported` | Unresolvable secret ref | Runtime preflight; set/configure provider |
 | `config.dependency_unknown` / `config.dependency_cycle` | Bad DAG | Validation; show edge/cycle |
 | `config.timeout_out_of_range` / `config.retry_policy_invalid` | Schema semantic bounds | Validation |
@@ -330,8 +338,9 @@ at execution time (exit 97 family), and are never converted into plan warnings.
 
 - Invalid manifest: no daemon call, no session, no state change; return all violations sorted by
   JSON pointer plus `plan_hash: null`.
-- Unsupported mode in a matrix: that mode gets `supported: false` with `capability.missing`;
-  other requested modes still plan. `stage test --modes` runs only supported/available modes and
+- Unavailable mode/capability in a matrix: that cell gets `supported: false` with
+  `capability.missing`/`capability.mode_unavailable` and the measured reason/fidelity; other
+  requested modes still plan. `stage test --modes` runs only supported/available modes and
   reports the rest as `unavailable`/`not_run` (never silently omits them); single requested mode
   refusal exits 7 before any `up`/lease/session operation. Primary class exit mapping is Area 01
   (2/7/97; cleanup failure 70; product failure 1).
@@ -364,8 +373,8 @@ New pure module in `crates/stage-core` (Linux-testable, `#![forbid(unsafe_code)]
 | `stagefile/validate.rs` | Semantic checks, path confinement, DAG, profiles, secret refs |
 | `stagefile/canonical.rs` | Canonical JSON, `sha256` manifest/lock/plan digests |
 | `stagefile/lock.rs` | `Stagefile.lock` read/write/verify, file tree digests |
-| `stagefile/plan.rs` | Mode/profile selection, capability resolution, normalized plan + matrix |
-| `stagefile/caps.rs` | Adapter over Area 02 capability table; profile compatibility rules |
+| `stagefile/plan.rs` | Mode/profile selection, capability/fidelity resolution, normalized plan + matrix |
+| `stagefile/caps.rs` | Adapter over Area 02 capability results (`available`, fidelity, mechanism, observation source); profile compatibility rules |
 
 Dependencies to add to `stage-core`: `serde_yaml_ng` (YAML 1.2; reject duplicates/aliases/tags
 pre-normalization), `sha2`, and `globset` (ignore/artifact matching). Reuse `profile.rs`
@@ -395,15 +404,16 @@ parity/fault tests in Sprints 4–5.
 
 Unit (Linux, no Mac/SSH): table-driven schema cases for every error code; YAML duplicate-key,
 alias, tag, multi-doc rejection; path escape/symlink/case-collision tests; DAG ordering/cycle/
-missing dependency; timeout/retry bounds (max 2); profile resolution and Shadow incompatibility
-refusals; protected-label refusal with Area 06 fixture; plan hash stability across YAML comments,
+missing dependency; timeout/retry bounds (max 2); profile resolution and console-safety
+incompatibility refusals plus fidelity-requirement failures; protected-label refusal with Area 06
+fixture; plan hash stability across YAML comments,
 key order, formatting and machine/env changes; plan hash changes on args/timeout/requires/profile/
 lock; lock current/missing/stale/frozen; plan JSON validates against `plan-v1.schema.json`; secret
 references never materialize values in plan/lock/evidence; deterministic error ordering.
 
 Acceptance (macOS lab, generic sample app, no app-specific assumptions): same manifest passes in
 Shadow/Twin/Bare with byte-identical normalized test plans except mode/capability envelope and
-declared capability skips; `capability.missing` produces refusal before any session/lease/account
+recorded fidelity/mechanism/host-fact results; `capability.missing` produces refusal before any session/lease/account
 operation; setup failure skips all tests while teardown runs; teardown runs on timeout, SIGINT
 and daemon-restart and teardown failure yields exit 70 with work result preserved; retry policy
 retries only listed exit codes/timeout and flags flakes; required artifact missing fails attempt;
@@ -434,7 +444,7 @@ execution parity suite green for the generic sample.
 
 ## 9. Risks, resolved decisions and dependencies
 
-- **Dependencies:** Area 02 must publish the closed `CapabilityId` set and per-mode matrix;
+- **Dependencies:** Area 02 must publish the closed `CapabilityId` set and capability result/fidelity model;
   Area 06 must publish the protected-label list and Bare trim validator; Area 04 must guarantee
   supervisor teardown/timeout semantics and workspace mount; Area 09 defines evidence artifact
   layout and redaction. Stagefile cannot finalize capability/mode refusal details before those.

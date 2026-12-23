@@ -12,7 +12,7 @@ Outcomes this area MUST guarantee:
 
 1. One declarative test suite produces identical functional verdicts and evidence structure in
    Shadow, Twin and Bare, differing only in declared mode metadata (memory, isolation, SIP,
-   display class).
+   display class) and recorded per-run capability fidelity/mechanism/host-fact results.
 2. Every lifecycle operation is idempotent, recoverable after process death, and leaves no
    leaked session, process, lease, temporary secret, LaunchAgent label override or socket behind.
 3. Bare can never lock out login: protected login-quorum labels (including
@@ -49,7 +49,9 @@ remote runtime).
 
 - **R-QA-1 (parity):** The same conformance suite and fixture app MUST run in all modes with
   identical case IDs, exit codes, workspace layout, env names and evidence fields. Declared
-  differences MUST live in a single allowlist (`mode_metadata`, `capability_skips`).
+  differences MUST live in a single allowlist (`mode_metadata`, per-capability
+  fidelity/mechanism/observation source, host-fact results); fidelity is a run-delivery property,
+  never a mode lookup.
 - **R-QA-2 (honesty):** Missing/not-run checks MUST be reported as `not_run`, never `pass`. A
   suite or gate with any `fail`, `error` or missing required case MUST exit non-zero.
 - **R-QA-3 (isolation of tests):** Linux tests MUST pass with no SSH, VNC, root or Mac. macOS
@@ -95,7 +97,7 @@ All JSON schemas are versioned (`schema_version: 1`) and validated by golden/sch
     "duration_ms": 120
   }],
   "summary": {"pass": 30, "fail": 0, "skip": 2, "not_run": 0},
-  "declared_differences": ["display.class", "sip.posture", "memory.class"]
+  "declared_differences": ["display.class", "display.fidelity", "sip.posture", "memory.class"]
 }
 ```
 
@@ -162,7 +164,7 @@ Each row has a Linux fake-backend automated test and, where marked, a mac-lab ac
 | F8 | SIP/mode changed mid-run | Toggle SIP posture or mode metadata after start | Each run records start/end capability; mismatch fails closed with `host.sip_posture_changed`; Stage never changes SIP; remediation explains restore | Evidence records both observations; no silent fallback mode |
 | F9 | Interrupted cleanup | SIGINT/SIGTERM/SIGKILL during `down` | Trap triggers once; second attempt idempotent; next `up`/`doctor` reconciles; exit distinguishes test verdict (1) from cleanup failure (70) and clean cancel (9) | Journal proves label/process/lease restoration |
 | F10 | Account lockout / auth failure | Wrong stage credential, auth refused, lockout flag | `up` fails with `session.account_locked`, no retry storm, never touches console account, lease retained/released safely | Remediation names reset path; no queued job executes at next login |
-| F11 | Mode capability mismatch | Request `physical-panel` on Twin/Bare, `pointer-input` in Shadow, `full-sip` on Bare | `capability.missing` (exit 7) before running any test | Zero test execution, zero artifact claims |
+| F11 | Capability/fidelity mismatch | Require `physical-panel`/`hardware-notch` with `fidelity: native` when the delivered mechanism yields emulated, `full-sip` when observed host posture is not full, an operation undeliverable without touching the owner's cursor/focus, or an absent host fact | `capability.missing` (exit 7) with measured `{available,fidelity,mechanism,observation_source,reason,observed}` before running any test; never passes on emulation | Zero test execution, zero artifact claims |
 | F12 | Shadow mid-run interference | Existing lock, watcher violation, call active, hijack | Refusal 97 before any host mutation (local-first) or abort + verdict; lock released in all paths | Shadow verdict records reason; no lingering lock |
 
 ### 5.2 Bare login-quorum safety testing and recovery harness
@@ -246,20 +248,21 @@ Linux CI MUST complete in <15 min; macOS L3 in <60 min; no personal identifiers 
 
 ### 7.2 Cross-mode conformance suite catalog
 
-Same cases in all modes unless marked capability-dependent (skip/fail must be declared):
+Same cases in all modes; host-fact unavailability and emulated delivery fidelity are declared
+results, never mode gates or silent skips:
 
 | Case group | Cases | Parity assertion |
 |---|---|---|
 | Environment contract | common env allowlist (`STAGE_RUN_ID`, workspace, fixture home, tmp, artifacts, driver socket/token path, locale/timezone/layout), no `STAGE_MODE`/Shadow vars in test process, no console secrets | Normalized env identical; mode metadata only in `meta/environment.json` |
 | App lifecycle | launch, foreground-ready signal, exit codes 0/1/42, stdout/stderr capture, crash signal (SIGSEGV), timeout exit 98 | Identical rc/output contract |
 | Artifacts & workspace | file creation, artifact collection paths, permissions, evidence bundle layout | Same schema and relative paths |
-| Driver | screenshot geometry class, click/type/key/scroll (Twin/Bare capability), clipboard, test-scoped notification, AX/window probe, wait | Normalized functional result equal; geometry/display/capability class declared |
-| Permissions/TCC | fixture permission seed, prompt behavior, denial path | Same result or declared `needs_admin`/approval path |
+| Driver | screenshot geometry class, click/type/key/scroll via viewer HID/in-process adapter (native) and AX fallback (emulated for pointer/keyboard/text), clipboard, test-scoped notification, AX/window probe, wait | Normalized functional result equal; geometry/fidelity/mechanism/observation source declared |
+| Permissions/TCC | fixture permission seed, prompt behavior, denial path | Same result or declared `needs_admin`/approval path or console-session reason |
 | Guard/policy | console-home access, `sudo`, protected app, launchctl other domain, name-based kill | Same refusal code 97 (`policy.*`) in all modes |
-| Capability negotiation | `physical-panel`, `full-sip`, `real-cursor`, `pointer-input`, `keyboard-input`, display requirement | `capability.missing` before execution; zero artifacts |
+| Capability negotiation | `physical-panel`/`hardware-notch`/refresh native-fidelity requirements, `full-sip`, absent host facts, undeliverable cursor/focus operation in Shadow | `capability.missing` with required/observed fidelity, mechanism, observation source, reason before execution; zero artifacts; never passes on emulation |
 | Failure & cleanup | failing test, timeout, interrupt, crash leaves no workspace/process leak | No residual processes, files, session |
-| Evidence | verdict schema, `not_run` honesty, composite composition rules | Byte-equal schema keys; declared mode metadata |
-| Shadow-only | target-app `STAGE_SHADOW*` contract env (not test env), hidden-non-activating assertion, preflight refusals | Shadow-only manifest section, not skipped silently |
+| Evidence | verdict schema, `not_run` honesty, composite composition rules, per-op fidelity events | Byte-equal schema keys; declared mode metadata and capability mechanism/fidelity |
+| Shadow-only | target-app `STAGE_SHADOW*` contract env (not test env), in-process input adapter, three coexistence guarantees verified per run by observation, preflight refusals | Shadow-only manifest section, not skipped silently |
 
 ### 7.3 Lifecycle/idempotence/cleanup property tests
 
@@ -275,10 +278,13 @@ backend and a fixed-seed 1k subset on Mac acceptance.
 
 - **Soak:** nightly Linux fake 2 h and release 24 h mixed workload; mac-lab Twin 8 h (release
   24 h) repeated up/test/down; Bare 8 h active + ≥10 login cycles (release ≥50); Shadow bounded
-  2 h with console idle. Invariants: zero leaked stage processes/labels/leases/sockets/overrides;
-  console snapshot diff empty; watchdog clean; daemon RSS/FD/thread growth bounded (<5% or zero
-  monotonic leak over 100 cycles); evidence tree bounded by retention; every cycle emits complete
-  evidence. Any invariant failure fails the soak with the seed/time of first divergence.
+  2 h with the owner active, verifying the three coexistence guarantees (never takes or moves
+  cursor; never takes keyboard focus or changes frontmost/key app; never shows on screen) by
+  observation per run. Invariants: those three guarantees hold every run; zero leaked stage
+  processes/labels/leases/sockets/overrides; console snapshot diff empty; watchdog clean; daemon
+  RSS/FD/thread growth bounded (<5% or zero monotonic leak over 100 cycles); evidence tree bounded
+  by retention; every cycle emits complete evidence. Any invariant failure fails the soak with
+  the seed/time of first divergence.
 - **Flake policy:** correctness gates have zero retry budget; a flaky test is quarantined with an
   issue link and expiry (≤5 working days) and cannot count as passed in a release gate; timing
   metrics require A/A calibration and report distributions, not single samples; all failures
@@ -295,7 +301,7 @@ Sprint 4/5, recorded in `bench.json`):
 
 | Mode | At rest | Active memory | Other budgets |
 |---|---|---|---|
-| Shadow | ≤1 MB logged-in stage footprint (0 GUI session) | +30–100 MB incremental RSS; 0 MB owned graphics memory | hidden/non-activating, frontmost clean, machine state unchanged |
+| Shadow | ≤1 MB logged-in stage footprint (0 GUI session) | +30–100 MB incremental RSS; 0 MB owned graphics memory | never cursor/focus/on-screen (three guarantees verified by observation), frontmost clean, machine state unchanged |
 | Twin | 0 MB logged-in GUI session | ≤2000 MB Lean active (baseline ~1.6–1.8 GB; warn >10% over recorded same-build baseline) | idle CPU ≤5% Lean, ≤10% Realistic; up latency ≤120 s warm; down cleanup ≤90 s |
 | Bare | 0 MB at rest | login-safe target ≤550 MB active (measure first; interim ≤600 MB) | ≥10 login cycles clean; protected labels intact; idle CPU ≤5% |
 

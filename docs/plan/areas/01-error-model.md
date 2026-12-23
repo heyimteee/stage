@@ -72,7 +72,7 @@ Failed cleanup must never appear as `ok: true` or be hidden behind a test result
   steps use argv arrays, never shell strings.
 - **EN-15** Errors are mode-conformant: an identical injected fault yields identical `code`,
   `class`, exit, retry decision, `agent_action` and message template across Shadow, Twin and Bare;
-  only declared capability differences add `capability.*` codes.
+  only observed host-fact or delivered-fidelity/mechanism differences add `capability.*` codes.
 
 ## 4. Contracts and data models
 
@@ -87,7 +87,7 @@ Failed cleanup must never appear as `ok: true` or be hidden behind a test result
 | `product_failure` | App under test failed its own check, crashed or hung | `fail` |
 | `harness_failure` | Stage bug, adapter/runner/driver/fixture fault, protocol/schema violation | `error` |
 | `environment_failure` | Host/daemon/session/viewer/disk/OS/helper/evidence infrastructure | `error` |
-| `capability_failure` | Mode, SIP posture, panel/display, TCC or hardware capability absent | `not_run` |
+| `capability_failure` | Mode/opt-in or SIP prerequisite, panel/display, TCC, delivered fidelity/mechanism or hardware ability absent | `not_run` |
 | `user_error` | Usage, Stagefile/config schema, selector or option error | `not_run` |
 | `policy_refusal` | Guard, policy, approval, lease, protected-label or privilege refusal | `not_run` |
 | `timeout` | Operation, test or job exceeded its deadline | `timeout` |
@@ -271,10 +271,10 @@ or `declared` (manifest opt-in required).
 | `policy.config_scope_violation` / `policy.helper_identity_mismatch` | policy_refusal | 97 | never | Project config attempts host/privileged keys; helper signature/identity mismatch |
 | `policy.helper_op_unapproved` | policy_refusal | 97 | never | Outside helper allowlist or approval invalid |
 | `policy.shadow_disabled` / `policy.consent_missing` | policy_refusal | 97 | never | Shadow off by default or per-run consent absent; Bare operator consent missing/invalidated |
-| `capability.missing` | capability_failure | 7 | never | Generic missing declared capability; `details.missing[]` lists IDs/reasons |
+| `capability.missing` | capability_failure | 7 | never | Generic missing capability or unmet native fidelity; `details.missing[]` lists `{capability, required_fidelity, observed_fidelity, mechanism, observation_source, reason}` |
 | `capability.mode_unavailable` / `capability.sip_posture_mismatch` | capability_failure | 7 | never | Requested mode unsupported on host / Bare requires `custom_without_fs` posture |
 | `capability.login_quorum_required` | capability_failure | 7 | never | Required quorum labels would need disabling |
-| `capability.physical_panel_missing` / `.real_cursor_unavailable` / `.display_geometry_mismatch` / `.hardware_probe_unavailable` | capability_failure | 7 | never | Declared capability not available in mode |
+| `capability.physical_panel_missing` / `.real_cursor_unavailable` / `.display_geometry_mismatch` / `.hardware_probe_unavailable` | capability_failure | 7 | never | Capability unavailable from observed host facts or delivered fidelity/mechanism (never mode lookup); emulation never satisfies native fidelity |
 | `capability.tcc_grant_missing` | capability_failure | 7 | never | Required TCC/permission grant absent; may need approval request |
 | `session.not_up` | environment_failure | 3 | conditional | Stage session absent (legacy stable) |
 | `session.locked` / `session.account_locked` / `session.tainted` | environment_failure | 6 | conditional/never | Locked session, account lockout/auth refusal (never retry storm), viewer-dropped tainted session (reset first) |
@@ -348,11 +348,12 @@ becomes pass. The final envelope is always emitted; evidence-write failure never
 
 - **Mode:** unavailable → `capability.mode_unavailable` (or specific capability code) before host
   access, echoes `mode` and `details.available_modes`; never substitutes. No mode/default →
-  `config.mode_ambiguous`. Missing capability for `requires` (e.g. `physical-panel` in Twin/Bare)
-  → `capability.missing` (7, `not_run`), never a silent Shadow run. Mixed-capability matrices run
-  each usable mode and aggregate per-mode errors; no requested mode is dropped. The matrix JSON
-  keeps independent per-mode results; a missing capability/mode yields exit 7 unless cleanup
-  failure outranks it (70).
+  `config.mode_ambiguous`. Missing host fact or unmet native fidelity for `requires` (e.g.
+  `physical-panel` with `fidelity: native` when the delivered mechanism is a virtual display)
+  → `capability.missing` (7, `not_run`) with clear reason, never passing on emulation or a
+  silent Shadow run. Mixed-capability matrices run each usable mode and aggregate per-mode
+  errors; no requested mode is dropped. The matrix JSON keeps independent per-mode results; a
+  missing capability/mode yields exit 7 unless cleanup failure outranks it (70).
 - **Bare SIP:** missing declared posture → `capability.sip_posture_mismatch` (7),
   `requires_reboot: true`, read-only `csrutil status` probe plus human recoveryOS instruction.
   Stage never runs `csrutil` or edits SIP.
@@ -492,8 +493,10 @@ envelope. RPC failure and MCP `isError` structuredContent carry the same envelop
 assertion, cancel, cleanup failure, policy refusal) in Shadow/Twin/Bare yield identical `code`,
 `class`, exit, retry decision, `agent_action` and message template (only `context.mode` differs).
 Capability cases: Bare without SIP → 7 with no host access; Shadow disabled → 97 before Mac;
-physical-panel in Twin/Bare → 7; no-fallback assertion verifies no session/labels exist after
-refusal; mixed-capability matrix reports per-mode errors without silent skip.
+`physical-panel` `fidelity: native` where only emulation is delivered → 7 with clear reason;
+absent host fact → 7; undeliverable cursor/focus operation in Shadow → 7 with clear reason;
+no-fallback assertion verifies no session/labels exist after refusal; mixed-capability matrix
+reports per-mode errors without silent skip and never passes emulation as native.
 
 **macOS acceptance / fault injection:** protected-label profile → 97 before apply; forced login
 quorum failure → restore guard cleans (`session.login_quorum_failed`, details.restored=true,

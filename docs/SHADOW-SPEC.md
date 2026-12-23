@@ -1,7 +1,8 @@
 # Shadow stage
 
-Shadow runs hidden below the wallpaper in the console user's own session on the physical panel.
-Machine-checked policy, evidence schemas and composite rules live in
+Shadow runs in the console user's own session on the physical panel without taking the owner's
+cursor or keyboard focus and without showing on screen; a below-wallpaper window level is an
+implementation detail, not the contract. Machine-checked policy, evidence schemas and composite rules live in
 `crates/stage-core/src/shadow.rs` and `crates/stage-core/src/composite.rs`.
 
 ## 1. Twin vs Shadow boundary (R10 / R11)
@@ -12,15 +13,17 @@ Machine-checked policy, evidence schemas and composite rules live in
   detection (ADR 0014). It is the default stage and the internal testbed.
 - **Shadow** (`kind: "shadow"`) is the real-panel half, per R10. It runs in the console user's
   own session on the physical panel (real 120 Hz panel, real notch, real GPU/display memory, real
-  Dock/menu bar visibleFrame); its windows stay below the desktop/wallpaper, never activate and
-  never appear in the Dock or frontmost list. It is **not isolated**; the badge is exactly
-  `hidden, not isolated`. It is off by default and requires per-run consent.
+  Dock/menu bar visibleFrame) and satisfies the §1a coexistence guarantees: it never takes or
+  moves the cursor, never takes keyboard focus or changes the frontmost/key app, and never shows
+  on screen. A below-desktop window level is the reference technique, not the contract. It is
+  **not isolated**; the badge is exactly `hidden, not isolated`. It is off by default and
+  requires per-run consent.
 - **R11 composite certification**: neither half certifies a release alone. A release is
   `Certified` only when a Twin evidence verdict and a Shadow evidence verdict both pass for the
   same app commit and binary sha256 inside the age window, with explicit attribution; a missing
   half is `Incomplete`, never `Certified`. The Stage Host's absolute timing/memory checks do not
-  become certification (ADR 0014); Shadow supplies the physical-panel checks Twin cannot
-  reproduce.
+  become certification (ADR 0014); Shadow supplies the real built-in panel checks, while a
+  virtual-display mechanism can only yield emulated panel/notch fidelity.
 
 ## 1a. Coexistence requirement (binding; supersedes conflicting plan text)
 
@@ -32,9 +35,11 @@ performantly:
 2. never take keyboard focus or change the frontmost/key app;
 3. never show up on screen;
 
-while still providing native click, native typing, the real notch, the real built-in panel and
-ProMotion refresh. Each guarantee is verified per run by observation (cursor position, frontmost
-and key app, on-screen window list) and a violation fails the run.
+while still providing click/typing delivery and observed panel, notch and refresh facts with
+recorded fidelity: native in-app dispatch for cooperating apps, Accessibility actions (emulated
+for pointer/keyboard/text) otherwise, and whatever cadence/geometry was actually observed. Each
+guarantee is verified per run by observation (cursor position, frontmost and key app, on-screen
+window list) and a violation fails the run.
 
 Input: an app that honors `STAGE_SHADOW` receives native click and typing in-process through an
 authenticated local adapter (AppKit event dispatch, hit-testing, first responder, text input and
@@ -47,8 +52,11 @@ reason; Shadow never uses system-wide or private per-process event injection.
 The runner sets the contract environment defined by `shadow_contract_env()` in
 `crates/stage-core/src/shadow.rs`; the app/harness under test must:
 
-1. Use a below-desktop window level (below the wallpaper), never activate, never become the
-   frontmost/key app, and not steal focus.
+1. Satisfy the §1a guarantees: never take or move the cursor, never take keyboard focus or
+   become the frontmost/key app, and never show up on screen (a below-desktop window level is the
+   reference technique, not the contract). Accept the authenticated `STAGE_SHADOW` local input
+   adapter for native click/typing in-process (AppKit event dispatch, hit-testing, first
+   responder, text input and IME); without it the app receives Accessibility actions only.
 2. Use an isolated data directory; never read or write the console user's Glance data.
 3. Touch/update the heartbeat path at least once per `heartbeat_timeout_secs`.
 4. Exit immediately on `SIGTERM` (cleanup windows and temporary files).
