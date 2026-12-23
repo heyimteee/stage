@@ -4130,6 +4130,10 @@ fn generated_crash_matrix_covers_compaction_boundaries() {
     let outcome = engine.run_test(&req).unwrap();
     assert!(outcome.envelope.ok, "{:?}", outcome.envelope.errors);
     let boundaries = recorded.lock().unwrap().clone();
+    eprintln!(
+        "compaction crash matrix: scenarios=1 boundaries={}",
+        boundaries.len()
+    );
     for required in [
         "journal.compact_snapshot_published",
         "journal.compact_journal_published",
