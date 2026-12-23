@@ -11,8 +11,8 @@ use super::schema::{
 use super::StagefileError;
 use crate::error::{ErrorClass, ErrorCode, Phase, Remediation, RunContext, StageError};
 use crate::mode::{
-    self, CapabilityFidelity, CapabilityId, CapabilityResult, HostFacts, MissingCapability, ModeId,
-    RequirementSet, CAPABILITY_CATALOG_VERSION,
+    self, CapabilityFidelity, CapabilityId, CapabilityRequirement, CapabilityResult, HostFacts,
+    MissingCapability, ModeId, RequirementSet, CAPABILITY_CATALOG_VERSION,
 };
 use crate::profile::Preset;
 
@@ -110,7 +110,7 @@ pub struct PlanProfile {
     #[serde(default)]
     pub permissions: Vec<PermissionSeed>,
     #[serde(default)]
-    pub requires: Vec<CapabilityId>,
+    pub requires: Vec<CapabilityRequirement>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stage_profile: Option<StageProfileRef>,
     #[serde(default)]
@@ -135,7 +135,7 @@ pub struct PlanTest {
     #[serde(default)]
     pub depends_on: Vec<String>,
     #[serde(default)]
-    pub requires: Vec<CapabilityId>,
+    pub requires: Vec<CapabilityRequirement>,
     pub attempts: u32,
     pub retries: RetrySpec,
     #[serde(default)]
@@ -337,7 +337,7 @@ fn stage_profile_has_toggles(
 }
 
 fn base_requirements(manifest: &NormalizedManifest, profile: &ProfileSpec) -> RequirementSet {
-    let mut requirements = RequirementSet::from_caps(profile.requires.iter().copied());
+    let mut requirements = RequirementSet::from_requirements(profile.requires.iter().cloned());
     requirements.insert(CapabilityId::Locale);
     if manifest.app.is_some() {
         requirements.insert(CapabilityId::AppLaunch);
@@ -351,7 +351,7 @@ fn base_requirements(manifest: &NormalizedManifest, profile: &ProfileSpec) -> Re
         .iter()
         .chain(manifest.hooks.teardown.iter())
     {
-        requirements.extend(hook.requires.iter().copied());
+        requirements.extend_requirements(hook.requires.iter().cloned());
     }
     requirements
 }
@@ -359,7 +359,7 @@ fn base_requirements(manifest: &NormalizedManifest, profile: &ProfileSpec) -> Re
 fn suite_requirements(base: &RequirementSet, tests: &[TestSpec]) -> RequirementSet {
     let mut requirements = base.clone();
     for test in tests {
-        requirements.extend(test.requires.iter().copied());
+        requirements.extend_requirements(test.requires.iter().cloned());
         for selector in test.on_success.iter().chain(test.on_failure.iter()) {
             if *selector == CaptureSelector::ScreenRecording {
                 requirements.insert(CapabilityId::CaptureRecording);
@@ -370,7 +370,7 @@ fn suite_requirements(base: &RequirementSet, tests: &[TestSpec]) -> RequirementS
 }
 
 fn requirement_for_test(test: &TestSpec) -> RequirementSet {
-    let mut set = RequirementSet::from_caps(test.requires.iter().copied());
+    let mut set = RequirementSet::from_requirements(test.requires.iter().cloned());
     for selector in test.on_success.iter().chain(test.on_failure.iter()) {
         if *selector == CaptureSelector::ScreenRecording {
             set.insert(CapabilityId::CaptureRecording);
@@ -1550,6 +1550,82 @@ tests:
     }
 
     #[test]
+    fn native_fidelity_requirement_refuses_emulated_plan_delivery_exit_7() {
+        let yaml = r#"
+version: 1
+name: demo
+modes:
+  allowed: [twin, shadow]
+  default: twin
+tests:
+  - name: notch
+    run: ./tests/a.sh
+    requires:
+      - capability: physical-panel
+        fidelity: native
+"#;
+        let loaded = loaded("native-fidelity", yaml);
+        let inputs = inputs_with_script();
+        let options = PlanOptions {
+            modes: Some(vec![ModeId::Twin]),
+            ..PlanOptions::default()
+        };
+        let first = build_plan(&loaded, &options, &inputs).unwrap();
+        let second = build_plan(&loaded, &options, &inputs).unwrap();
+        assert_eq!(first.plan.plan_hash, second.plan.plan_hash);
+        assert_eq!(first.exit_code(), 7);
+        assert!(first
+            .errors
+            .iter()
+            .all(|error| error.code == ErrorCode::CapabilityMissing));
+        let plan = &first.plan;
+        let missing = &plan.capabilities["twin"].missing;
+        assert_eq!(missing.len(), 1);
+        assert_eq!(missing[0].capability, CapabilityId::PhysicalPanel);
+        assert_eq!(
+            missing[0].required_fidelity,
+            Some(CapabilityFidelity::Native)
+        );
+        assert_eq!(missing[0].observed_fidelity, CapabilityFidelity::Emulated);
+        assert_eq!(missing[0].reason, "capability.missing");
+        assert!(missing[0].remediation.contains("fidelity: native"));
+        assert_eq!(
+            plan.matrix[0].tests[0].status,
+            MatrixTestStatus::NotApplicable
+        );
+        assert_eq!(
+            plan.matrix[0].tests[0].reason.as_deref(),
+            Some("capability.missing")
+        );
+        assert_eq!(
+            plan.tests[0].requires[0].capability,
+            CapabilityId::PhysicalPanel
+        );
+        assert_eq!(
+            plan.tests[0].requires[0].fidelity,
+            Some(CapabilityFidelity::Native)
+        );
+        let plan_value = serde_json::to_value(plan).unwrap();
+        assert_eq!(
+            plan_value["tests"][0]["requires"][0]["capability"],
+            "physical-panel"
+        );
+        assert_eq!(plan_value["tests"][0]["requires"][0]["fidelity"], "native");
+
+        let probed = build_plan(
+            &loaded,
+            &PlanOptions {
+                modes: Some(vec![ModeId::Twin]),
+                probe: Some(HostFacts::unprobed()),
+                ..PlanOptions::default()
+            },
+            &inputs,
+        )
+        .unwrap();
+        assert_eq!(probed.plan.plan_hash, first.plan.plan_hash);
+    }
+
+    #[test]
     fn probe_recomputes_single_mode_metadata_without_changing_plan_hash() {
         let yaml = r#"
 version: 1
@@ -1574,10 +1650,7 @@ tests:
         )
         .unwrap();
         let base_metadata = base.plan.mode_metadata.as_ref().expect("base metadata");
-        assert_eq!(
-            base_metadata.capabilities["physical-panel"].observed,
-            false
-        );
+        assert!(!base_metadata.capabilities["physical-panel"].observed);
         assert_eq!(
             base_metadata.capabilities["physical-panel"].fidelity,
             CapabilityFidelity::None
@@ -1624,10 +1697,7 @@ tests:
         let metadata = probed.plan.mode_metadata.as_ref().expect("probed metadata");
         assert_eq!(metadata.sip.posture, mode::SipPosture::Full);
         assert!(metadata.sip.observed);
-        assert_eq!(
-            metadata.capabilities["physical-panel"].observed,
-            true
-        );
+        assert!(metadata.capabilities["physical-panel"].observed);
         assert_eq!(
             metadata.capabilities["physical-panel"].fidelity,
             CapabilityFidelity::Emulated

@@ -5,8 +5,8 @@ use std::sync::Arc;
 use stage_core::error::{ErrorCode, Phase, StageError};
 use stage_core::evidence_v2::{BackendIdentity, OsFingerprint};
 use stage_core::mode::{
-    self, CapabilityId, EnvironmentMetadata, HostFacts, ModeId, ModeMetadata, ModeObservation,
-    ModePlan, RequirementCheck, RuleViolation,
+    self, EnvironmentMetadata, HostFacts, ModeId, ModeMetadata, ModeObservation, ModePlan,
+    RequirementCheck, RuleViolation,
 };
 use stage_core::observe::Observation;
 use stage_core::stagefile::schema::SecretRef;
@@ -416,15 +416,15 @@ impl PlatformBundle {
 }
 
 pub fn requirements_for_tests(
-    profile_requires: &[CapabilityId],
+    profile_requires: &[stage_core::mode::CapabilityRequirement],
     tests: &[stage_core::stagefile::plan::PlanTest],
     selected: &[String],
 ) -> mode::RequirementSet {
     let mut requirements = mode::RequirementSet::default();
-    requirements.extend(profile_requires.iter().copied());
+    requirements.extend_requirements(profile_requires.iter().cloned());
     for test in tests {
         if selected.is_empty() || selected.iter().any(|name| name == &test.name) {
-            requirements.extend(test.requires.iter().copied());
+            requirements.extend_requirements(test.requires.iter().cloned());
         }
     }
     requirements

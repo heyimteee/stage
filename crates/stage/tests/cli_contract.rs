@@ -162,18 +162,9 @@ fn modes_json_reports_closed_catalog_metadata_availability_and_reasons() {
     assert_eq!(shadow["isolation"]["level"], "console_session");
     assert_eq!(shadow["memory"]["class"], "incremental");
     assert_eq!(shadow["display"]["physical"], true);
-    assert_eq!(
-        shadow["capabilities"]["physical-panel"]["observed"],
-        false
-    );
-    assert_eq!(
-        shadow["capabilities"]["physical-panel"]["fidelity"],
-        "none"
-    );
-    assert_eq!(
-        shadow["capabilities"]["physical-panel"]["available"],
-        false
-    );
+    assert_eq!(shadow["capabilities"]["physical-panel"]["observed"], false);
+    assert_eq!(shadow["capabilities"]["physical-panel"]["fidelity"], "none");
+    assert_eq!(shadow["capabilities"]["physical-panel"]["available"], false);
 
     let twin = modes.iter().find(|mode| mode["id"] == "twin").unwrap();
     assert_eq!(twin["available"], false);
@@ -187,23 +178,17 @@ fn modes_json_reports_closed_catalog_metadata_availability_and_reasons() {
     assert_eq!(twin["capabilities"]["full-sip"]["observed"], false);
     assert_eq!(twin["capabilities"]["full-sip"]["fidelity"], "none");
     assert_eq!(twin["capabilities"]["physical-panel"]["available"], true);
-    assert_eq!(twin["capabilities"]["physical-panel"]["fidelity"], "emulated");
+    assert_eq!(
+        twin["capabilities"]["physical-panel"]["fidelity"],
+        "emulated"
+    );
     assert_eq!(
         twin["capabilities"]["physical-panel"]["mechanism"],
         "virtual display matching built-in panel geometry, scale, 120 Hz and notch safe area"
     );
-    assert_eq!(
-        twin["capabilities"]["external-network"]["available"],
-        false
-    );
-    assert_eq!(
-        twin["capabilities"]["external-network"]["fidelity"],
-        "none"
-    );
-    assert_eq!(
-        twin["capabilities"]["external-network"]["observed"],
-        true
-    );
+    assert_eq!(twin["capabilities"]["external-network"]["available"], false);
+    assert_eq!(twin["capabilities"]["external-network"]["fidelity"], "none");
+    assert_eq!(twin["capabilities"]["external-network"]["observed"], true);
     let capability_entry = &twin["capabilities"]["gui"];
     for key in [
         "available",
@@ -234,7 +219,10 @@ fn modes_json_reports_closed_catalog_metadata_availability_and_reasons() {
         .unwrap_or_default()
         .contains("audio"));
     assert_eq!(bare["capabilities"]["physical-panel"]["available"], true);
-    assert_eq!(bare["capabilities"]["physical-panel"]["fidelity"], "emulated");
+    assert_eq!(
+        bare["capabilities"]["physical-panel"]["fidelity"],
+        "emulated"
+    );
 
     let (code, value, _, _) = run(&root, &["modes", "--mode", "bare", "--json"]);
     assert_eq!(code, 7);

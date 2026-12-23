@@ -513,7 +513,11 @@ fn fake_host_facts(now_unix: u64) -> HostFacts {
         notifications: Observation::observed(true, ObservationSource::Simulated, now_unix),
         locale_support: Observation::observed(true, ObservationSource::Simulated, now_unix),
         loopback_network: Observation::observed(true, ObservationSource::Simulated, now_unix),
-        virtual_display_support: Observation::observed(true, ObservationSource::Simulated, now_unix),
+        virtual_display_support: Observation::observed(
+            true,
+            ObservationSource::Simulated,
+            now_unix,
+        ),
         isolated_account: Observation::observed(true, ObservationSource::Simulated, now_unix),
         tcc: Observation::observed(
             stage_core::mode::TccFacts {
@@ -530,11 +534,7 @@ fn fake_host_facts(now_unix: u64) -> HostFacts {
         facts = facts.with_mode_facts(
             *mode_id,
             ModeFacts {
-                enabled: Observation::observed(
-                    enabled,
-                    ObservationSource::HostConfig,
-                    now_unix,
-                ),
+                enabled: Observation::observed(enabled, ObservationSource::HostConfig, now_unix),
                 consent_valid: Observation::observed(
                     enabled,
                     ObservationSource::HostConfig,

@@ -15,8 +15,8 @@ use crate::error::{
     CleanupReport, CleanupStep, ErrorCode, PartialState, Phase, RunContext, StageError,
 };
 use crate::mode::{
-    self, BuiltinModeContract, CapabilityFidelity, CapabilityId, EnvironmentMetadata, HostFacts,
-    ModeContract, ModeId, ModeMetadata, SipPosture,
+    self, BuiltinModeContract, CapabilityFidelity, CapabilityId, CapabilityRequirement,
+    EnvironmentMetadata, HostFacts, ModeContract, ModeId, ModeMetadata, SipPosture,
 };
 use crate::observe::Observation;
 
@@ -297,7 +297,7 @@ pub struct TestResult {
     pub ended_at: String,
     pub duration_ms: u64,
     #[serde(default)]
-    pub requirements: Vec<CapabilityId>,
+    pub requirements: Vec<CapabilityRequirement>,
     #[serde(default)]
     pub capability_results: Vec<CapabilityResult>,
     #[serde(default)]

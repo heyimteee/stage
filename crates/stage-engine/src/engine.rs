@@ -621,10 +621,14 @@ fn skipped_test_result(
         .requires
         .iter()
         .map(|cap| {
-            let result = observation.capability(*cap).cloned().unwrap_or_else(|| {
-                stage_core::mode::CapabilityResult::unprobed("capability not resolved")
-            });
-            stage_core::evidence_v2::CapabilityResult::from_mode_result(*cap, &result)
+            let capability = cap.capability;
+            let result = observation
+                .capability(capability)
+                .cloned()
+                .unwrap_or_else(|| {
+                    stage_core::mode::CapabilityResult::unprobed("capability not resolved")
+                });
+            stage_core::evidence_v2::CapabilityResult::from_mode_result(capability, &result)
         })
         .collect();
     TestResult {
@@ -2453,13 +2457,17 @@ impl Engine {
                         .requires
                         .iter()
                         .map(|cap| {
-                            let result = observation.capability(*cap).cloned().unwrap_or_else(|| {
-                                stage_core::mode::CapabilityResult::unprobed(
-                                    "capability not resolved",
-                                )
-                            });
+                            let capability = cap.capability;
+                            let result = observation
+                                .capability(capability)
+                                .cloned()
+                                .unwrap_or_else(|| {
+                                    stage_core::mode::CapabilityResult::unprobed(
+                                        "capability not resolved",
+                                    )
+                                });
                             stage_core::evidence_v2::CapabilityResult::from_mode_result(
-                                *cap, &result,
+                                capability, &result,
                             )
                         })
                         .collect();

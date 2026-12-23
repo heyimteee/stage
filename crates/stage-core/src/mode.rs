@@ -1,7 +1,7 @@
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt;
 
 use crate::error::{ErrorCode, Phase, Remediation, RemediationStep, RunContext, StageError};
@@ -102,6 +102,77 @@ impl CapabilityFidelity {
 impl fmt::Display for CapabilityFidelity {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct CapabilityRequirement {
+    pub capability: CapabilityId,
+    pub fidelity: Option<CapabilityFidelity>,
+}
+
+impl CapabilityRequirement {
+    pub fn new(capability: CapabilityId) -> Self {
+        Self {
+            capability,
+            fidelity: None,
+        }
+    }
+
+    pub fn native(capability: CapabilityId) -> Self {
+        Self {
+            capability,
+            fidelity: Some(CapabilityFidelity::Native),
+        }
+    }
+
+    pub fn with_fidelity(capability: CapabilityId, fidelity: CapabilityFidelity) -> Self {
+        Self {
+            capability,
+            fidelity: Some(fidelity),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RawCapabilityRequirement {
+    Id(CapabilityId),
+    Detailed(DetailedCapabilityRequirement),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DetailedCapabilityRequirement {
+    capability: CapabilityId,
+    #[serde(default)]
+    fidelity: Option<CapabilityFidelity>,
+}
+
+impl Serialize for CapabilityRequirement {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self.fidelity {
+            None => serializer.serialize_str(self.capability.as_str()),
+            Some(fidelity) => {
+                use serde::ser::SerializeMap;
+                let mut map = serializer.serialize_map(Some(2))?;
+                map.serialize_entry("capability", &self.capability)?;
+                map.serialize_entry("fidelity", &fidelity)?;
+                map.end()
+            }
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for CapabilityRequirement {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        match RawCapabilityRequirement::deserialize(deserializer)? {
+            RawCapabilityRequirement::Id(capability) => Ok(Self::new(capability)),
+            RawCapabilityRequirement::Detailed(detailed) => Ok(Self {
+                capability: detailed.capability,
+                fidelity: detailed.fidelity,
+            }),
+        }
     }
 }
 
@@ -590,7 +661,10 @@ impl HostFacts {
             || Self::is_observed_from(&self.tcc, sources)
     }
 
-    fn observation_from<T: Clone>(fact: &Observation<T>, sources: &[ObservationSource]) -> Observation<T> {
+    fn observation_from<T: Clone>(
+        fact: &Observation<T>,
+        sources: &[ObservationSource],
+    ) -> Observation<T> {
         match fact {
             Observation::Observed {
                 value,
@@ -670,7 +744,10 @@ pub fn isolation_facts_for(
                 .login_safe_validated
                 .source()
                 .unwrap_or(ObservationSource::HostProbe),
-            mode_facts.login_safe_validated.observed_at_unix().unwrap_or(0),
+            mode_facts
+                .login_safe_validated
+                .observed_at_unix()
+                .unwrap_or(0),
         ),
         None => Observation::unprobed(),
     };
@@ -791,9 +868,13 @@ fn resolve_boolean_fact(
                 CapabilityId::AppLaunch => String::from("LaunchServices/posix_spawn"),
                 CapabilityId::Ax => String::from("AXUIElement query/action/set_value/focus"),
                 CapabilityId::Clipboard => String::from("system pasteboard read/write/clear"),
-                CapabilityId::Notifications => String::from("test-scoped notification delivery/observation"),
+                CapabilityId::Notifications => {
+                    String::from("test-scoped notification delivery/observation")
+                }
                 CapabilityId::Locale => String::from("per-launch locale/timezone/keyboard layout"),
-                CapabilityId::NetworkLoopback => String::from("fixture servers on 127.0.0.1 ephemeral ports"),
+                CapabilityId::NetworkLoopback => {
+                    String::from("fixture servers on 127.0.0.1 ephemeral ports")
+                }
                 _ => native_mechanism.to_owned(),
             };
             CapabilityResult::native(&mechanism, &observed_source(fact))
@@ -843,9 +924,7 @@ fn resolve_input_mechanism(
         };
         return CapabilityResult::native(mechanism, &source);
     }
-    if inputs.app_cooperation == AppCooperation::InAppAdapter
-        && inputs.mechanisms.in_app_adapter
-    {
+    if inputs.app_cooperation == AppCooperation::InAppAdapter && inputs.mechanisms.in_app_adapter {
         if capability == CapabilityId::RealCursor {
             return CapabilityResult::emulated(
                 "app-local pointer position/hover/readback via in-app adapter",
@@ -877,10 +956,9 @@ fn resolve_input_mechanism(
             "non-cooperating app has no non-intrusive input mechanism (Accessibility unavailable)",
             &source,
         ),
-        Some(true) => CapabilityResult::none(
-            "Accessibility delivery mechanism is not declared",
-            &source,
-        ),
+        Some(true) => {
+            CapabilityResult::none("Accessibility delivery mechanism is not declared", &source)
+        }
         None => CapabilityResult::unprobed(
             "Accessibility host fact not probed for non-cooperating app fallback",
         ),
@@ -940,9 +1018,7 @@ pub fn resolve_capability(id: CapabilityId, inputs: &CapabilityInputs) -> Capabi
             ),
             Some(true) => {
                 let source = observed_source(&host.screenshot_capture);
-                if inputs.presentation.viewer_owned()
-                    && inputs.mechanisms.viewer_capture
-                {
+                if inputs.presentation.viewer_owned() && inputs.mechanisms.viewer_capture {
                     CapabilityResult::native(
                         "viewer framebuffer capture of the rendered surface",
                         &source,
@@ -956,10 +1032,7 @@ pub fn resolve_capability(id: CapabilityId, inputs: &CapabilityInputs) -> Capabi
                         "direct capture mechanism is not declared",
                     )
                 } else {
-                    CapabilityResult::none(
-                        "no capture mechanism is declared",
-                        &source,
-                    )
+                    CapabilityResult::none("no capture mechanism is declared", &source)
                 }
             }
         },
@@ -1133,8 +1206,7 @@ pub fn resolve_capability(id: CapabilityId, inputs: &CapabilityInputs) -> Capabi
                             &source,
                         )
                     }
-                } else if facts.owner_approved_grants
-                    && inputs.mechanisms.owner_approved_tcc_setup
+                } else if facts.owner_approved_grants && inputs.mechanisms.owner_approved_tcc_setup
                 {
                     CapabilityResult::native(
                         "owner-approved stage permissions setup grants in the shared session",
@@ -1244,7 +1316,8 @@ pub fn resolve_capability(id: CapabilityId, inputs: &CapabilityInputs) -> Capabi
                 "presentation uses the built-in panel without a virtual display",
                 "presentation_descriptor",
             ),
-            PresentationKind::VirtualDisplay => match host.virtual_display_support.value().copied() {
+            PresentationKind::VirtualDisplay => match host.virtual_display_support.value().copied()
+            {
                 None => CapabilityResult::unprobed("virtual display support not probed"),
                 Some(true) if inputs.mechanisms.virtual_display => CapabilityResult::native(
                     "virtual display created in a session",
@@ -1288,12 +1361,7 @@ pub fn resolve_capability(id: CapabilityId, inputs: &CapabilityInputs) -> Capabi
 pub fn resolve_capabilities(inputs: &CapabilityInputs) -> BTreeMap<String, CapabilityResult> {
     CapabilityId::ALL
         .iter()
-        .map(|id| {
-            (
-                id.as_str().to_owned(),
-                resolve_capability(*id, inputs),
-            )
-        })
+        .map(|id| (id.as_str().to_owned(), resolve_capability(*id, inputs)))
         .collect()
 }
 
@@ -2001,7 +2069,7 @@ pub fn metadata(
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct RequirementSet {
     #[serde(default)]
-    pub capabilities: BTreeSet<CapabilityId>,
+    pub requirements: BTreeMap<CapabilityId, Option<CapabilityFidelity>>,
 }
 
 impl RequirementSet {
@@ -2010,21 +2078,47 @@ impl RequirementSet {
     }
 
     pub fn from_caps<I: IntoIterator<Item = CapabilityId>>(items: I) -> Self {
-        Self {
-            capabilities: items.into_iter().collect(),
+        let mut set = Self::default();
+        for item in items {
+            set.insert(item);
         }
+        set
+    }
+
+    pub fn from_requirements<I: IntoIterator<Item = CapabilityRequirement>>(items: I) -> Self {
+        let mut set = Self::default();
+        for requirement in items {
+            set.insert_requirement(requirement);
+        }
+        set
     }
 
     pub fn insert(&mut self, id: CapabilityId) {
-        self.capabilities.insert(id);
+        self.requirements.entry(id).or_insert(None);
     }
 
-    pub fn extend<I: IntoIterator<Item = CapabilityId>>(&mut self, items: I) {
-        self.capabilities.extend(items);
+    pub fn insert_requirement(&mut self, requirement: CapabilityRequirement) {
+        let entry = self
+            .requirements
+            .entry(requirement.capability)
+            .or_insert(None);
+        if matches!(requirement.fidelity, Some(CapabilityFidelity::Native)) {
+            *entry = Some(CapabilityFidelity::Native);
+        }
+    }
+
+    pub fn extend_requirements<I: IntoIterator<Item = CapabilityRequirement>>(&mut self, items: I) {
+        for requirement in items {
+            self.insert_requirement(requirement);
+        }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.capabilities.is_empty()
+        self.requirements.is_empty()
+    }
+
+    pub fn required_fidelity(&self, capability: CapabilityId) -> Option<CapabilityFidelity> {
+        self.requirements.get(&capability).copied().flatten()
     }
 }
 
@@ -2052,43 +2146,51 @@ pub struct RequirementCheck {
 }
 
 fn capability_remediation(id: CapabilityId) -> String {
+    format!("Resolve the unavailable `{id}` capability on the host/app or remove it from requires.")
+}
+
+fn native_fidelity_remediation(id: CapabilityId) -> String {
     format!(
-        "Resolve the unavailable `{id}` capability on the host/app or remove it from requires."
+        "Drop `fidelity: native` to accept emulated delivery for `{id}`, or run where `{id}` delivers native fidelity."
     )
 }
 
 fn missing_from_result(
     capability: CapabilityId,
+    required_fidelity: Option<CapabilityFidelity>,
     result: &CapabilityResult,
     reason_code: ErrorCode,
     reason: String,
+    remediation: String,
 ) -> MissingCapability {
     MissingCapability {
         capability,
-        required_fidelity: None,
+        required_fidelity,
         observed_fidelity: result.fidelity,
         mechanism: result.mechanism.clone(),
         observation_source: result.observation_source.clone(),
         reason,
         reason_code,
-        remediation: capability_remediation(capability),
+        remediation,
     }
 }
 
 pub fn negotiate(observation: &ModeObservation, requirements: &RequirementSet) -> RequirementCheck {
     let mut missing = Vec::new();
     let mut unprobed = Vec::new();
-    for capability in &requirements.capabilities {
-        let Some(result) = observation.capability(*capability) else {
+    for (capability, required_fidelity) in &requirements.requirements {
+        let capability = *capability;
+        let required_fidelity = *required_fidelity;
+        let Some(result) = observation.capability(capability) else {
             missing.push(MissingCapability {
-                capability: *capability,
-                required_fidelity: None,
+                capability,
+                required_fidelity,
                 observed_fidelity: CapabilityFidelity::None,
                 mechanism: None,
                 observation_source: None,
                 reason: format!("{capability} unavailable"),
                 reason_code: ErrorCode::CapabilityMissing,
-                remediation: capability_remediation(*capability),
+                remediation: capability_remediation(capability),
             });
             continue;
         };
@@ -2097,13 +2199,14 @@ pub fn negotiate(observation: &ModeObservation, requirements: &RequirementSet) -
                 .reason
                 .clone()
                 .unwrap_or_else(|| format!("{capability} host fact not probed"));
-            let entry = missing_from_result(
-                *capability,
+            unprobed.push(missing_from_result(
+                capability,
+                required_fidelity,
                 result,
                 ErrorCode::CapabilityModeUnavailable,
                 reason,
-            );
-            unprobed.push(entry);
+                capability_remediation(capability),
+            ));
             continue;
         }
         if !result.available {
@@ -2112,10 +2215,35 @@ pub fn negotiate(observation: &ModeObservation, requirements: &RequirementSet) -
                 .clone()
                 .unwrap_or_else(|| format!("{capability} is unavailable"));
             missing.push(missing_from_result(
-                *capability,
+                capability,
+                required_fidelity,
                 result,
                 ErrorCode::CapabilityMissing,
                 reason,
+                capability_remediation(capability),
+            ));
+            continue;
+        }
+        if matches!(required_fidelity, Some(CapabilityFidelity::Native))
+            && result.fidelity != CapabilityFidelity::Native
+        {
+            let mechanism = result.mechanism.as_deref().unwrap_or("unknown mechanism");
+            let detail = result
+                .reason
+                .as_deref()
+                .map(|reason| format!(": {reason}"))
+                .unwrap_or_default();
+            let reason = format!(
+                "requires native fidelity but only {} fidelity delivery is available via {mechanism}{detail}",
+                result.fidelity
+            );
+            missing.push(missing_from_result(
+                capability,
+                required_fidelity,
+                result,
+                ErrorCode::CapabilityMissing,
+                reason,
+                native_fidelity_remediation(capability),
             ));
         }
     }
@@ -2364,7 +2492,9 @@ mod tests {
     #[test]
     fn capability_catalog_definition_has_no_mode_list() {
         let source = include_str!("mode.rs");
-        let start = source.find("define_capabilities!(").expect("macro invocation");
+        let start = source
+            .find("define_capabilities!(")
+            .expect("macro invocation");
         let end = start + source[start..].find("\n);").expect("macro terminator");
         let definition = &source[start..end];
         assert!(!definition.contains("modes"));
@@ -2386,7 +2516,8 @@ mod tests {
                 ..ModeFacts::default()
             },
         );
-        let presentation = PresentationDescriptor::virtual_display(DisplayDescriptor::virtual_canonical());
+        let presentation =
+            PresentationDescriptor::virtual_display(DisplayDescriptor::virtual_canonical());
         let mechanisms = DeclaredMechanisms::default();
         let baseline_mode = ModeId::Twin;
         let baseline = resolve_capabilities(&resolution_inputs(
@@ -2416,8 +2547,7 @@ mod tests {
                 );
             }
             assert_eq!(
-                resolved["full-sip"],
-                baseline["full-sip"],
+                resolved["full-sip"], baseline["full-sip"],
                 "full-sip must follow observed host SIP posture only"
             );
         }
@@ -2442,13 +2572,19 @@ mod tests {
             mechanisms,
             AppCooperation::InAppAdapter,
         ));
-        assert_eq!(shadow["isolated-session"].fidelity, CapabilityFidelity::None);
-        assert_eq!(twin["isolated-session"].fidelity, CapabilityFidelity::Native);
+        assert_eq!(
+            shadow["isolated-session"].fidelity,
+            CapabilityFidelity::None
+        );
+        assert_eq!(
+            twin["isolated-session"].fidelity,
+            CapabilityFidelity::Native
+        );
         assert_eq!(twin["tcc-isolated"].fidelity, CapabilityFidelity::Native);
         assert_eq!(shadow["tcc-isolated"].fidelity, CapabilityFidelity::Native);
         assert!(bare["bare-trim"].available);
-        assert_eq!(twin["bare-trim"].available, false);
-        assert_eq!(shadow["bare-trim"].available, false);
+        assert!(!twin["bare-trim"].available);
+        assert!(!shadow["bare-trim"].available);
     }
 
     #[test]
@@ -2499,7 +2635,14 @@ mod tests {
             assert_eq!(entry.reason_code, None);
             let value = serde_json::to_value(&entry.capabilities).unwrap();
             for result in value.as_object().expect("capabilities object").values() {
-                for key in ["available", "fidelity", "mechanism", "observation_source", "reason", "observed"] {
+                for key in [
+                    "available",
+                    "fidelity",
+                    "mechanism",
+                    "observation_source",
+                    "reason",
+                    "observed",
+                ] {
                     assert!(result.get(key).is_some(), "missing {key}: {result}");
                 }
             }
@@ -2519,16 +2662,13 @@ mod tests {
             Some("1800x1169@2x@120")
         );
         assert_eq!(twin.memory.at_rest_mb, Some(0));
-        assert_eq!(twin.capabilities["full-sip"].observed, false);
-        assert_eq!(
-            twin.capabilities["external-network"].available,
-            false
-        );
+        assert!(!twin.capabilities["full-sip"].observed);
+        assert!(!twin.capabilities["external-network"].available);
         assert_eq!(
             twin.capabilities["external-network"].fidelity,
             CapabilityFidelity::None
         );
-        assert_eq!(twin.capabilities["physical-panel"].available, true);
+        assert!(twin.capabilities["physical-panel"].available);
         assert_eq!(
             twin.capabilities["physical-panel"].fidelity,
             CapabilityFidelity::Emulated
@@ -2538,10 +2678,7 @@ mod tests {
             .iter()
             .find(|m| m.id == ModeId::Shadow)
             .unwrap();
-        assert_eq!(
-            shadow.capabilities["physical-panel"].observed,
-            false
-        );
+        assert!(!shadow.capabilities["physical-panel"].observed);
         assert_eq!(
             unprobed
                 .modes
@@ -2608,12 +2745,21 @@ mod tests {
             shadow["pointer-input"].mechanism.as_deref(),
             Some("authenticated in-app adapter pointer dispatch")
         );
-        assert_eq!(shadow["app-foreground"].fidelity, CapabilityFidelity::Emulated);
+        assert_eq!(
+            shadow["app-foreground"].fidelity,
+            CapabilityFidelity::Emulated
+        );
         assert_eq!(shadow["real-cursor"].fidelity, CapabilityFidelity::Emulated);
-        assert_eq!(shadow["isolated-session"].fidelity, CapabilityFidelity::None);
-        assert_eq!(shadow["notifications-dismiss"].fidelity, CapabilityFidelity::Emulated);
+        assert_eq!(
+            shadow["isolated-session"].fidelity,
+            CapabilityFidelity::None
+        );
+        assert_eq!(
+            shadow["notifications-dismiss"].fidelity,
+            CapabilityFidelity::Emulated
+        );
         assert_eq!(shadow["tcc-isolated"].fidelity, CapabilityFidelity::Native);
-        assert_eq!(shadow["physical-panel"].observed, false);
+        assert!(!shadow["physical-panel"].observed);
 
         let non_cooperating = resolution_inputs(
             ModeId::Shadow,
@@ -2628,8 +2774,8 @@ mod tests {
             nc["pointer-input"].mechanism.as_deref(),
             Some("Accessibility action on a non-cooperating app")
         );
-        assert_eq!(nc["app-foreground"].available, false);
-        assert_eq!(nc["real-cursor"].available, false);
+        assert!(!nc["app-foreground"].available);
+        assert!(!nc["real-cursor"].available);
         assert_eq!(nc["tcc-isolated"].fidelity, CapabilityFidelity::Native);
 
         let mut no_ax = host.clone();
@@ -2642,7 +2788,7 @@ mod tests {
             AppCooperation::NonCooperating,
         ));
         assert_eq!(nc_no_ax["pointer-input"].fidelity, CapabilityFidelity::None);
-        assert_eq!(nc_no_ax["pointer-input"].available, false);
+        assert!(!nc_no_ax["pointer-input"].available);
 
         let twin_inputs = resolution_inputs(
             ModeId::Twin,
@@ -2654,9 +2800,18 @@ mod tests {
         let twin = resolve_capabilities(&twin_inputs);
         assert_eq!(twin["pointer-input"].fidelity, CapabilityFidelity::Native);
         assert_eq!(twin["real-cursor"].fidelity, CapabilityFidelity::Native);
-        assert_eq!(twin["physical-panel"].fidelity, CapabilityFidelity::Emulated);
-        assert_eq!(twin["hardware-notch"].fidelity, CapabilityFidelity::Emulated);
-        assert_eq!(twin["isolated-session"].fidelity, CapabilityFidelity::Native);
+        assert_eq!(
+            twin["physical-panel"].fidelity,
+            CapabilityFidelity::Emulated
+        );
+        assert_eq!(
+            twin["hardware-notch"].fidelity,
+            CapabilityFidelity::Emulated
+        );
+        assert_eq!(
+            twin["isolated-session"].fidelity,
+            CapabilityFidelity::Native
+        );
         assert_eq!(twin["tcc-isolated"].fidelity, CapabilityFidelity::Native);
         assert_eq!(twin["bare-trim"].fidelity, CapabilityFidelity::None);
     }
@@ -2680,8 +2835,14 @@ mod tests {
             }),
         });
         let shadow = observe(ModeId::Shadow, &shadow_facts_for_panel(&host));
-        assert_eq!(shadow.capabilities["physical-panel"].fidelity, CapabilityFidelity::Native);
-        assert_eq!(shadow.capabilities["hardware-notch"].fidelity, CapabilityFidelity::Native);
+        assert_eq!(
+            shadow.capabilities["physical-panel"].fidelity,
+            CapabilityFidelity::Native
+        );
+        assert_eq!(
+            shadow.capabilities["hardware-notch"].fidelity,
+            CapabilityFidelity::Native
+        );
         assert_eq!(shadow.display.width_pt, Some(1512));
 
         host.physical_panel = observed(PhysicalPanelFacts {
@@ -2691,8 +2852,14 @@ mod tests {
             display: None,
         });
         let shadow = observe(ModeId::Shadow, &shadow_facts_for_panel(&host));
-        assert_eq!(shadow.capabilities["hardware-notch"].fidelity, CapabilityFidelity::Emulated);
-        assert_eq!(shadow.capabilities["physical-panel"].fidelity, CapabilityFidelity::Native);
+        assert_eq!(
+            shadow.capabilities["hardware-notch"].fidelity,
+            CapabilityFidelity::Emulated
+        );
+        assert_eq!(
+            shadow.capabilities["physical-panel"].fidelity,
+            CapabilityFidelity::Native
+        );
 
         host.physical_panel = observed(PhysicalPanelFacts {
             physical: false,
@@ -2701,10 +2868,16 @@ mod tests {
             display: None,
         });
         let shadow = observe(ModeId::Shadow, &shadow_facts_for_panel(&host));
-        assert_eq!(shadow.capabilities["physical-panel"].fidelity, CapabilityFidelity::Emulated);
-        assert_eq!(shadow.capabilities["physical-panel"].available, true);
+        assert_eq!(
+            shadow.capabilities["physical-panel"].fidelity,
+            CapabilityFidelity::Emulated
+        );
+        assert!(shadow.capabilities["physical-panel"].available);
         let twin = observe(ModeId::Twin, &host);
-        assert_eq!(twin.capabilities["physical-panel"].fidelity, CapabilityFidelity::Emulated);
+        assert_eq!(
+            twin.capabilities["physical-panel"].fidelity,
+            CapabilityFidelity::Emulated
+        );
     }
 
     fn shadow_facts_for_panel(host: &HostFacts) -> HostFacts {
@@ -2748,10 +2921,7 @@ mod tests {
             "{:?}",
             check.unprobed
         );
-        assert_eq!(
-            check.missing[0].observed_fidelity,
-            CapabilityFidelity::None
-        );
+        assert_eq!(check.missing[0].observed_fidelity, CapabilityFidelity::None);
 
         let twin = observe(ModeId::Twin, &facts(SipPosture::CustomWithoutFs));
         let panel = negotiate(
@@ -2759,7 +2929,10 @@ mod tests {
             &RequirementSet::from_caps([CapabilityId::PhysicalPanel]),
         );
         assert!(panel.satisfied);
-        assert_eq!(twin.capabilities["physical-panel"].fidelity, CapabilityFidelity::Emulated);
+        assert_eq!(
+            twin.capabilities["physical-panel"].fidelity,
+            CapabilityFidelity::Emulated
+        );
     }
 
     #[test]
@@ -2927,7 +3100,10 @@ mod tests {
         let missing: Vec<CapabilityId> = check.missing.iter().map(|m| m.capability).collect();
         assert!(missing.contains(&CapabilityId::ExternalNetwork));
         assert!(!missing.contains(&CapabilityId::Gui));
-        assert!(check.unprobed.iter().any(|m| m.capability == CapabilityId::PointerInput));
+        assert!(check
+            .unprobed
+            .iter()
+            .any(|m| m.capability == CapabilityId::PointerInput));
         assert!(check.missing.iter().all(|m| !m.remediation.is_empty()));
 
         let twin = observe(ModeId::Twin, &facts(SipPosture::CustomWithoutFs));
@@ -3028,10 +3204,7 @@ mod tests {
             value["capabilities"]["physical-panel"]["fidelity"],
             "emulated"
         );
-        assert_eq!(
-            value["capabilities"]["bare-trim"]["fidelity"],
-            "native"
-        );
+        assert_eq!(value["capabilities"]["bare-trim"]["fidelity"], "native");
         assert_eq!(
             value["environment"]["workspace"],
             "/Users/Shared/stage/runs/run-20261220T120000Z-a1b2c3d4/workspace"
@@ -3101,6 +3274,54 @@ mod tests {
         let violations = contract.validate_plan(&wrong_plan).unwrap_err();
         assert_eq!(violations[0].code, ErrorCode::ConfigModeNotAllowed);
         assert_eq!(violations[0].path, "/modes");
+    }
+
+    #[test]
+    fn native_fidelity_requirement_never_passes_on_emulated_delivery() {
+        let twin = observe(ModeId::Twin, &facts(SipPosture::CustomWithoutFs));
+        let default_check = negotiate(
+            &twin,
+            &RequirementSet::from_caps([CapabilityId::PhysicalPanel]),
+        );
+        assert!(default_check.satisfied);
+        let native_check = negotiate(
+            &twin,
+            &RequirementSet::from_requirements([CapabilityRequirement::native(
+                CapabilityId::PhysicalPanel,
+            )]),
+        );
+        assert!(!native_check.satisfied);
+        assert!(native_check.unprobed.is_empty());
+        let missing = &native_check.missing[0];
+        assert_eq!(missing.capability, CapabilityId::PhysicalPanel);
+        assert_eq!(missing.required_fidelity, Some(CapabilityFidelity::Native));
+        assert_eq!(missing.observed_fidelity, CapabilityFidelity::Emulated);
+        assert_eq!(
+            missing.mechanism.as_deref(),
+            Some("virtual display matching built-in panel geometry, scale, 120 Hz and notch safe area")
+        );
+        assert_eq!(
+            missing.observation_source.as_deref(),
+            Some("presentation_descriptor")
+        );
+        assert!(missing.reason.contains("native fidelity"));
+        assert!(!missing.remediation.is_empty());
+
+        let mut native_host = host_facts(SipPosture::Full);
+        native_host.physical_panel = observed(PhysicalPanelFacts {
+            physical: true,
+            builtin: true,
+            notch: Some(true),
+            display: None,
+        });
+        let shadow = observe(ModeId::Shadow, &native_host);
+        let native_ok = negotiate(
+            &shadow,
+            &RequirementSet::from_requirements([CapabilityRequirement::native(
+                CapabilityId::PhysicalPanel,
+            )]),
+        );
+        assert!(native_ok.satisfied, "{:?}", native_ok.missing);
     }
 
     #[test]
