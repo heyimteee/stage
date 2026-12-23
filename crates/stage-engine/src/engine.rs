@@ -153,7 +153,7 @@ pub struct RecoveryReport {
     pub recovered_operations: Vec<RecoveredOperation>,
 }
 
-pub type DurableWriteHook = Arc<dyn Fn(&str) + Send + Sync>;
+pub type DurableWriteHook = stage_core::durable::DurableObserver;
 
 #[derive(Clone)]
 pub struct Engine {
@@ -826,21 +826,8 @@ impl Engine {
         self
     }
 
-    fn durable_boundary(&self, boundary: &str) {
-        if let Some(hook) = &self.durable_write_hook {
-            hook(boundary);
-        }
-    }
-
-    fn append_wal(
-        &self,
-        journal: &Journal,
-        entry: &JournalEntry,
-        boundary: &str,
-    ) -> Result<(), StageError> {
-        journal.append_synced(entry)?;
-        self.durable_boundary(boundary);
-        Ok(())
+    fn append_wal(&self, journal: &Journal, entry: &JournalEntry) -> Result<(), StageError> {
+        journal.append_synced(entry)
     }
 
     fn load_runtime(
@@ -928,6 +915,12 @@ impl Engine {
     }
 
     pub fn run_test(&self, request: &TestRunRequest) -> Result<RunOutcome, StageError> {
+        stage_core::durable::with_observer(self.durable_write_hook.clone(), || {
+            self.run_test_inner(request)
+        })
+    }
+
+    fn run_test_inner(&self, request: &TestRunRequest) -> Result<RunOutcome, StageError> {
         self.ensure_local_roots()?;
         let selected = resolve_selection(&request.plan, &request.selection)?;
         if !request.plan.modes.allowed.contains(&request.mode) {
@@ -1319,7 +1312,6 @@ impl Engine {
                     idempotency_key: request.idempotency_key.clone(),
                 },
             ),
-            "journal.op_created",
         ) {
             let release_error = release_all_locks(
                 &workspace_lock,
@@ -1364,7 +1356,6 @@ impl Engine {
                                 error_code: Some(err.code),
                             },
                         ),
-                        "journal.op_completed",
                     ) {
                         err = durable_write_error("journal", journal_err);
                     }
@@ -1478,11 +1469,9 @@ impl Engine {
                         runtime: Some(next.clone()),
                     },
                 ),
-                &format!("journal.transition.{}", event.as_str()),
             )?;
             *runtime = next.clone();
             runtime_store.save(&next)?;
-            self.durable_boundary(&format!("runtime.view.{}", event.as_str()));
             sink.emit(
                 "stage.transitioned",
                 EventCategoryV2::Stage,
@@ -1499,7 +1488,6 @@ impl Engine {
                 None,
             );
             writer.flush_events()?;
-            self.durable_boundary("events.flushed");
             Ok(())
         };
 
@@ -1513,10 +1501,8 @@ impl Engine {
                         phase: name.to_owned(),
                     },
                 ),
-                &format!("journal.phase.{name}"),
             )?;
             writer.flush_events()?;
-            self.durable_boundary("events.flushed");
             Ok(())
         };
 
@@ -3166,7 +3152,6 @@ impl Engine {
                         &op_id,
                         JournalEvent::OutcomePending { outcome: value },
                     ),
-                    "journal.outcome_pending",
                 )
                 .map_err(|err| durable_write_error("journal_outcome_pending", err))
             });
@@ -3211,7 +3196,6 @@ impl Engine {
         match sealed {
             Ok(sealed) => {
                 outcome.bundle_path = Some(sealed.path);
-                self.durable_boundary("bundle.sealed");
                 if pending_recorded {
                     let committed = serde_json::to_value(&outcome)
                         .map_err(|err| {
@@ -3232,13 +3216,11 @@ impl Engine {
                                     &op_id,
                                     JournalEvent::OutcomeCommitted { outcome: value },
                                 ),
-                                "journal.outcome_committed",
                             )
                             .map_err(|err| durable_write_error("journal_outcome_committed", err))
                         });
                     committed?;
                     let _ignored = ledger.materialize_from_journal(&journal);
-                    self.durable_boundary("idempotency.view");
                     let journal_status = if cleanup_ok { "completed" } else { "failed" };
                     let journal_error_code = sorted_errors.first().map(|item| item.code);
                     self.append_wal(
@@ -3251,7 +3233,6 @@ impl Engine {
                                 error_code: journal_error_code,
                             },
                         ),
-                        "journal.op_completed",
                     )
                     .map_err(|err| durable_write_error("journal_op_completed", err))?;
                 }
@@ -3291,7 +3272,6 @@ impl Engine {
                             error_code: Some(ErrorCode::HostEvidenceWriteFailed),
                         },
                     ),
-                    "journal.op_completed",
                 ) {
                     let mut items = outcome.verdict.errors.clone();
                     items.push(durable_write_error("journal_op_completed", err));
@@ -3762,6 +3742,16 @@ impl Engine {
         now_unix: u64,
         stale_staging_secs: u64,
     ) -> Result<RecoveryReport, StageError> {
+        stage_core::durable::with_observer(self.durable_write_hook.clone(), || {
+            self.recover_inner(now_unix, stale_staging_secs)
+        })
+    }
+
+    fn recover_inner(
+        &self,
+        now_unix: u64,
+        stale_staging_secs: u64,
+    ) -> Result<RecoveryReport, StageError> {
         self.ensure_local_roots()?;
         let journal = Journal::new(self.roots.journal_path());
         let host_lease = HostLease::new(self.roots.host_lease_path());
@@ -3859,7 +3849,6 @@ impl Engine {
                         ),
                     ));
                 }
-                self.durable_boundary("recovery.global_sweep");
             }
             Err(err) => return Err(err.clone()),
         }
@@ -3867,10 +3856,8 @@ impl Engine {
             let runtime_path = self.roots.stage_runtime_path(stage)?;
             let store = RuntimeStore::new(runtime_path);
             let _runtime = self.load_runtime(&journal, &store, stage, now_unix)?;
-            self.durable_boundary("runtime.view.repair");
         }
         idempotency_ledger.materialize_from_journal(&journal)?;
-        self.durable_boundary("idempotency.view");
         let recovered_staging = stage_core::evidence_v2::recover_staging(
             &self.roots.evidence_root,
             now_unix,
@@ -3935,7 +3922,6 @@ impl Engine {
                                     &op.op_id,
                                     JournalEvent::OutcomeCommitted { outcome: value },
                                 ),
-                                "journal.outcome_committed",
                             )?;
                             if let Err(err) = self.append_wal(
                                 journal,
@@ -3951,7 +3937,6 @@ impl Engine {
                                             .map(|item| item.code),
                                     },
                                 ),
-                                "journal.op_completed",
                             ) {
                                 errors.push(durable_write_error("recovery_journal", err));
                             }
@@ -4020,11 +4005,9 @@ impl Engine {
                         runtime: Some(snapshot.clone()),
                     },
                 ),
-                &format!("journal.transition.{}", event.as_str()),
             )?;
             *runtime = snapshot.clone();
             store.save(&snapshot)?;
-            self.durable_boundary(&format!("runtime.view.{}", event.as_str()));
             Ok(())
         };
         if from_state != stage_core::lifecycle::StageState::Stopping
@@ -4120,7 +4103,6 @@ impl Engine {
                     }),
                 },
             ),
-            "journal.op_completed",
         ) {
             errors.push(durable_write_error("recovery_journal", err));
         }

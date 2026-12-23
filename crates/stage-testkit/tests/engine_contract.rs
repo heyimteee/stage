@@ -2580,11 +2580,11 @@ fn crash_between_every_durable_write_recovers_and_replays_consistently() {
     let boundaries = recorded.lock().unwrap().clone();
     assert!(boundaries.len() > 10, "{boundaries:?}");
     for required in [
-        "journal.op_created",
-        "journal.outcome_pending",
-        "bundle.sealed",
-        "journal.outcome_committed",
-        "journal.op_completed",
+        "journal.append_synced.op_created",
+        "journal.append_synced.outcome_pending",
+        "evidence.seal_published",
+        "journal.append_synced.outcome_committed",
+        "journal.append_synced.op_completed",
     ] {
         assert!(
             boundaries.iter().any(|boundary| boundary == required),
@@ -2712,7 +2712,7 @@ fn crash_during_cleanup_failure_recovers_failed_retains_lease_and_marker() {
     });
     let roots = EngineRoots::under(&root);
     let hook = Arc::new(|boundary: &str| {
-        if boundary == "journal.phase.execute" {
+        if boundary == "journal.append_synced.phase.execute" {
             std::panic::resume_unwind(Box::new(CrashSignal));
         }
     });
@@ -2747,7 +2747,7 @@ fn recovery_skips_pending_operation_while_host_claim_is_held_live() {
     let run_id = "run-20261220T162100Z-a1b2c3d4";
     let op_id = format!("{run_id}:stage.test");
     let hook = Arc::new(|boundary: &str| {
-        if boundary == "journal.phase.execute" {
+        if boundary == "journal.append_synced.phase.execute" {
             std::panic::resume_unwind(Box::new(CrashSignal));
         }
     });
@@ -2796,7 +2796,7 @@ fn concurrent_recovery_is_serialized_by_claim_and_locks_with_single_winner() {
     let (root, roots, loaded, plan, _counter, platform) = crash_fixture("recover-concurrent", now);
     let run_id = "run-20261220T162200Z-a1b2c3d4";
     let hook = Arc::new(|boundary: &str| {
-        if boundary == "journal.phase.execute" {
+        if boundary == "journal.append_synced.phase.execute" {
             std::panic::resume_unwind(Box::new(CrashSignal));
         }
     });
@@ -2891,7 +2891,7 @@ fn replay_of_pending_uncommitted_outcome_reports_incomplete_without_rerun() {
     let (root, roots, loaded, plan, counter, platform) = crash_fixture("pending-replay", now);
     let run_id = "run-20261220T162400Z-a1b2c3d4";
     let hook = Arc::new(|boundary: &str| {
-        if boundary == "journal.outcome_pending" {
+        if boundary == "journal.append_synced.outcome_pending" {
             std::panic::resume_unwind(Box::new(CrashSignal));
         }
     });
@@ -2964,7 +2964,7 @@ fn recovery_global_sweep_holds_host_claim_and_stage_locks() {
     let now = 1_790_005_700;
     let (root, roots, loaded, plan, _counter, platform) = crash_fixture("recover-sweep-lock", now);
     let crash_hook = Arc::new(|boundary: &str| {
-        if boundary == "journal.phase.execute" {
+        if boundary == "journal.append_synced.phase.execute" {
             std::panic::resume_unwind(Box::new(CrashSignal));
         }
     });
@@ -2982,7 +2982,7 @@ fn recovery_global_sweep_holds_host_claim_and_stage_locks() {
     let observed_hook = observed.clone();
     let hook_roots = roots.clone();
     let recovery_hook = Arc::new(move |boundary: &str| {
-        if boundary == "recovery.global_sweep" {
+        if boundary == "process_ledger.stop_live" {
             let claim = stage_engine::locks::HostLease::new(hook_roots.host_lease_path())
                 .claim_held()
                 .unwrap();
@@ -3055,5 +3055,119 @@ fn writer_create_failure_appends_and_syncs_terminal_journal_outcome() {
     )));
     assert!(journal.pending_operations().unwrap().is_empty());
     assert!(!roots.host_lease_path().exists());
+    let _ignored = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn fault_injection_primitives_observe_failure_and_recovery_boundaries() {
+    use stage_testkit::FakeFaults;
+    use std::sync::Mutex;
+    let now = 1_790_005_900;
+    // Failure path (failing test) still records terminal primitive boundaries.
+    let (root, roots, loaded, plan, _counter, platform) = crash_fixture("fail-boundaries", now);
+    write_script(
+        &root.join("project"),
+        "tests/smoke.sh",
+        "#!/bin/sh\nexit 3\n",
+    );
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let rec = recorded.clone();
+    let engine = Engine::new(roots.clone(), platform.bundle()).with_durable_write_hook(Arc::new(
+        move |boundary: &str| rec.lock().unwrap().push(boundary.to_owned()),
+    ));
+    let outcome = engine
+        .run_test(&request(
+            "run-20261220T163000Z-a1b2c3d4",
+            &loaded,
+            plan,
+            ModeId::Twin,
+        ))
+        .unwrap();
+    assert_eq!(outcome.verdict.result, RunResult::Fail);
+    let observed = recorded.lock().unwrap().clone();
+    for required in [
+        "journal.append_synced.outcome_pending",
+        "evidence.seal_published",
+        "journal.append_synced.outcome_committed",
+        "journal.append_synced.op_completed",
+    ] {
+        assert!(
+            observed.iter().any(|item| item == required),
+            "missing {required} in {observed:?}"
+        );
+    }
+    let _ignored = fs::remove_dir_all(&root);
+
+    // Cleanup failure path records terminal outcome boundaries too.
+    let (root, _project, loaded) = project_with(
+        "cleanup-boundaries",
+        &simple_yaml(""),
+        &[("tests/smoke.sh", SMOKE_PASS)],
+    );
+    let plan = plan_for(&loaded, ModeId::Twin);
+    let platform = FakePlatform::new(now);
+    platform.set_faults(FakeFaults {
+        fail_helper_restore: true,
+        ..FakeFaults::default()
+    });
+    let roots = EngineRoots::under(&root);
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let rec = recorded.clone();
+    let engine = Engine::new(roots.clone(), platform.bundle()).with_durable_write_hook(Arc::new(
+        move |boundary: &str| rec.lock().unwrap().push(boundary.to_owned()),
+    ));
+    let outcome = engine
+        .run_test(&request(
+            "run-20261220T163001Z-a1b2c3d4",
+            &loaded,
+            plan,
+            ModeId::Twin,
+        ))
+        .unwrap();
+    assert_eq!(outcome.envelope.exit_code(), 70);
+    let observed = recorded.lock().unwrap().clone();
+    assert!(observed
+        .iter()
+        .any(|item| item == "journal.append_synced.outcome_pending"));
+    assert!(observed
+        .iter()
+        .any(|item| item == "journal.append_synced.outcome_committed"));
+    let _ignored = fs::remove_dir_all(&root);
+
+    // Crash during recovery: recover again after a second injected crash succeeds.
+    let (root, roots, loaded, plan, _counter, platform) = crash_fixture("recover-crash", now);
+    let first = Arc::new(|boundary: &str| {
+        if boundary == "journal.append_synced.phase.execute" {
+            std::panic::resume_unwind(Box::new(CrashSignal));
+        }
+    });
+    let engine = Engine::new(roots.clone(), platform.bundle()).with_durable_write_hook(first);
+    let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        engine.run_test(&request(
+            "run-20261220T163002Z-a1b2c3d4",
+            &loaded,
+            plan.clone(),
+            ModeId::Twin,
+        ))
+    }));
+    assert!(crashed.is_err());
+    let recovery_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = recovery_calls.clone();
+    let recovery_crash = Arc::new(move |_boundary: &str| {
+        if counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+            std::panic::resume_unwind(Box::new(CrashSignal));
+        }
+    });
+    let recovering =
+        Engine::new(roots.clone(), platform.bundle()).with_durable_write_hook(recovery_crash);
+    let crashed_recovery = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        recovering.recover(now + 1000, 600)
+    }));
+    assert!(crashed_recovery.is_err());
+    let report = Engine::new(roots.clone(), platform.bundle())
+        .recover(now + 1001, 600)
+        .unwrap();
+    assert_eq!(report.recovered_operations.len(), 1);
+    assert!(!platform.snapshot().session_present);
     let _ignored = fs::remove_dir_all(&root);
 }

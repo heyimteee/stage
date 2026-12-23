@@ -140,6 +140,12 @@ pub const RULES: &[Rule] = &[
         matcher: rule_broken_relative_link,
     },
     Rule {
+        id: "durable-writes",
+        description: "production durable state writes must go through centralized durable primitives",
+        include_policy_crate: false,
+        matcher: rule_durable_writes,
+    },
+    Rule {
         id: "simulated-production",
         description: "production crates must not construct simulated observations",
         include_policy_crate: false,
@@ -1088,6 +1094,49 @@ fn rule_hardcoded_product(_repo: &Repo, file: &RepoFile) -> Vec<String> {
 
 fn rule_broken_relative_link(repo: &Repo, file: &RepoFile) -> Vec<String> {
     match_broken_links(&file.path, &file.text, &repo.paths)
+}
+
+fn rule_durable_writes(_repo: &Repo, file: &RepoFile) -> Vec<String> {
+    if !file.path.starts_with("crates/")
+        || !file.path.contains("/src/")
+        || file.path.starts_with("crates/stage-testkit/")
+    {
+        return Vec::new();
+    }
+    const PRIMITIVE_ALLOWLIST: &[&str] = &[
+        "crates/stage-core/src/durable.rs",
+        "crates/stage-core/src/evidence_v2.rs",
+        "crates/stage-core/src/evidence.rs",
+        "crates/stage-core/src/composite.rs",
+        "crates/stage-core/src/events.rs",
+        "crates/stage-core/src/profile.rs",
+        "crates/stage-core/src/approvals.rs",
+        "crates/stage-core/src/registry.rs",
+        "crates/stage-core/src/job.rs",
+        "crates/stage-core/src/lease.rs",
+        "crates/stage-core/src/export.rs",
+        "crates/stage-engine/src/journal.rs",
+        "crates/stage-engine/src/state.rs",
+        "crates/stage-engine/src/locks.rs",
+        "crates/stage-engine/src/supervisor.rs",
+        "crates/stage-engine/src/workspace.rs",
+        "crates/stage-project/src/lock.rs",
+        "crates/stage/src/daemon.rs",
+        "crates/stage/src/main.rs",
+    ];
+    if PRIMITIVE_ALLOWLIST.contains(&file.path.as_str()) {
+        return Vec::new();
+    }
+    [
+        ("fs::write(", "fs::write"),
+        ("std::fs::write(", "std::fs::write"),
+        ("fs::rename(", "fs::rename"),
+        ("std::fs::rename(", "std::fs::rename"),
+        ("File::create(", "File::create"),
+    ]
+    .iter()
+    .filter_map(|(needle, label)| file.text.contains(needle).then(|| String::from(*label)))
+    .collect()
 }
 
 fn rule_simulated_production(_repo: &Repo, file: &RepoFile) -> Vec<String> {

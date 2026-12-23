@@ -211,7 +211,9 @@ impl ProcessLedger {
         file.write_all(line.as_bytes())
             .map_err(|error| ledger_error(format!("write process ledger: {error}")))?;
         file.sync_all()
-            .map_err(|error| ledger_error(format!("sync process ledger: {error}")))
+            .map_err(|error| ledger_error(format!("sync process ledger: {error}")))?;
+        crate::durable::observe("process_ledger.append");
+        Ok(())
     }
 
     pub fn read_all(&self) -> Result<Vec<ProcessLedgerRecord>, StageError> {
@@ -455,6 +457,7 @@ impl ProcessLedger {
                 self.append(&killed)?;
             }
         }
+        crate::durable::observe("process_ledger.stop_live");
         Ok(report)
     }
 }

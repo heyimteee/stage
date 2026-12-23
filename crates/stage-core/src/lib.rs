@@ -8,6 +8,7 @@ pub mod approvals;
 pub mod composite;
 pub mod config;
 pub mod doctor;
+pub mod durable;
 pub mod error;
 pub mod events;
 pub mod evidence;

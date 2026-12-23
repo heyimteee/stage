@@ -9,3 +9,5 @@ pub mod roots;
 pub mod state;
 pub mod supervisor;
 pub mod workspace;
+
+pub use stage_core::durable;

@@ -1051,6 +1051,12 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), StageError> {
         return Err(write_error(format!("replace file atomically: {error}")));
     }
     fsync_dir(parent)?;
+    crate::durable::observe(&format!(
+        "evidence.write_atomic.{}",
+        path.file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| String::from("unknown"))
+    ));
     Ok(())
 }
 
@@ -1317,7 +1323,9 @@ impl BundleWriter {
             .open(&path)
             .map_err(|error| write_error(format!("open events file for sync: {error}")))?;
         file.sync_all()
-            .map_err(|error| write_error(format!("sync run events: {error}")))
+            .map_err(|error| write_error(format!("sync run events: {error}")))?;
+        crate::durable::observe("evidence.events_flush");
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1508,6 +1516,7 @@ impl BundleWriter {
         }
         mark_read_only_tree(&final_path)?;
         fsync_dir(&parent)?;
+        crate::durable::observe("evidence.seal_published");
         Ok(SealedBundle {
             run_id: self.run_id.clone(),
             mode: self.mode,

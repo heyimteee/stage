@@ -307,7 +307,17 @@ impl Journal {
 
     pub fn append_synced(&self, entry: &JournalEntry) -> Result<(), StageError> {
         self.append(entry)?;
-        self.sync()
+        self.sync()?;
+        let kind = match &entry.event {
+            JournalEvent::OpCreated { .. } => String::from("op_created"),
+            JournalEvent::Phase { phase } => format!("phase.{phase}"),
+            JournalEvent::Transition { event, .. } => format!("transition.{}", event.as_str()),
+            JournalEvent::OutcomePending { .. } => String::from("outcome_pending"),
+            JournalEvent::OutcomeCommitted { .. } => String::from("outcome_committed"),
+            JournalEvent::OpCompleted { .. } => String::from("op_completed"),
+        };
+        crate::durable::observe(&format!("journal.append_synced.{kind}"));
+        Ok(())
     }
 
     pub fn replay_stage(
@@ -621,6 +631,7 @@ impl IdempotencyLedger {
             map.insert(record.key.clone(), value);
         }
         self.write_map(&map)?;
+        crate::durable::observe("idempotency.view.materialize");
         Ok(())
     }
 

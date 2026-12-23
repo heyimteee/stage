@@ -120,6 +120,7 @@ impl RuntimeStore {
             return Err(state_error(format!("replace runtime state: {error}")));
         }
         fsync_parent_dir(parent)?;
+        crate::durable::observe("runtime.view.save");
         Ok(())
     }
 }
