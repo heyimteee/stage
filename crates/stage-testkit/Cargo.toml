@@ -11,7 +11,7 @@ workspace = true
 
 [dependencies]
 stage-core = { path = "../stage-core" }
-stage-engine = { path = "../stage-engine" }
+stage-engine = { path = "../stage-engine", features = ["fault-injection"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 

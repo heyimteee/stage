@@ -169,6 +169,7 @@ pub struct RecoveryReport {
     pub errors: Vec<StageError>,
 }
 
+#[cfg(any(test, feature = "fault-injection"))]
 pub type DurableWriteHook = stage_core::durable::DurableObserver;
 
 #[must_use = "operation finalization token must be consumed exactly once"]
@@ -290,50 +291,18 @@ impl Drop for OpFinalizer<'_> {
         if self.consumed {
             return;
         }
-        if stage_core::durable::test_crash_mode() {
-            self.consumed = true;
-            return;
+        #[cfg(any(test, feature = "fault-injection"))]
+        {
+            if stage_core::durable::crashing()
+                || stage_core::durable::take_unconsumed_finalizer_allowed()
+            {
+                return;
+            }
         }
-        let failure = error(
-            ErrorCode::HarnessInternalError,
-            Phase::Report,
-            "operation exited without consuming its terminal outcome finalizer",
+        debug_assert!(
+            self.consumed,
+            "OpFinalizer dropped without consuming its terminal outcome"
         );
-        let cleanup = CleanupVerdict::default();
-        let mut write_error: Option<StageError> = None;
-        if let Err(err) = self.journal.append_synced(&JournalEntry::new(
-            self.clock.now_unix(),
-            &self.op_id,
-            JournalEvent::OutcomeFailed {
-                error: failure.clone(),
-                cleanup: cleanup.clone(),
-            },
-        )) {
-            write_error = Some(err);
-        }
-        if let Err(err) = self.journal.append_synced(&JournalEntry::new(
-            self.clock.now_unix(),
-            &self.op_id,
-            JournalEvent::OpCompleted {
-                status: String::from("failed"),
-                error_code: Some(failure.code),
-            },
-        )) {
-            if write_error.is_none() {
-                write_error = Some(err);
-            }
-        }
-        if let Some(err) = write_error {
-            let marker = self.journal.path().with_file_name("finalizer-error.json");
-            let payload = serde_json::json!({
-                "op_id": self.op_id,
-                "error": err.message,
-                "cleanup": cleanup,
-            });
-            if let Ok(text) = serde_json::to_string_pretty(&payload) {
-                let _ignored = stage_core::evidence_v2::write_atomic(&marker, text.as_bytes());
-            }
-        }
     }
 }
 
@@ -343,7 +312,10 @@ pub struct Engine {
     platform: PlatformBundle,
     artifact_budget: ArtifactBudget,
     max_artifacts: usize,
+    #[cfg(any(test, feature = "fault-injection"))]
     durable_write_hook: Option<DurableWriteHook>,
+    #[cfg(any(test, feature = "fault-injection"))]
+    simulate_unconsumed_finalizer: bool,
 }
 
 fn cleanup_allows_release(verdict: &CleanupVerdict) -> bool {
@@ -967,7 +939,10 @@ impl Engine {
             platform,
             artifact_budget: ArtifactBudget::default(),
             max_artifacts: stage_core::evidence_v2::DEFAULT_MAX_ARTIFACTS,
+            #[cfg(any(test, feature = "fault-injection"))]
             durable_write_hook: None,
+            #[cfg(any(test, feature = "fault-injection"))]
+            simulate_unconsumed_finalizer: false,
         }
     }
 
@@ -981,7 +956,10 @@ impl Engine {
             platform,
             artifact_budget,
             max_artifacts: stage_core::evidence_v2::DEFAULT_MAX_ARTIFACTS,
+            #[cfg(any(test, feature = "fault-injection"))]
             durable_write_hook: None,
+            #[cfg(any(test, feature = "fault-injection"))]
+            simulate_unconsumed_finalizer: false,
         }
     }
 
@@ -998,7 +976,10 @@ impl Engine {
                 bundle_bytes: limits.bundle_bytes,
             },
             max_artifacts: limits.max_artifacts,
+            #[cfg(any(test, feature = "fault-injection"))]
             durable_write_hook: None,
+            #[cfg(any(test, feature = "fault-injection"))]
+            simulate_unconsumed_finalizer: false,
         }
     }
 
@@ -1007,8 +988,15 @@ impl Engine {
         self
     }
 
+    #[cfg(any(test, feature = "fault-injection"))]
     pub fn with_durable_write_hook(mut self, hook: DurableWriteHook) -> Self {
         self.durable_write_hook = Some(hook);
+        self
+    }
+
+    #[cfg(any(test, feature = "fault-injection"))]
+    pub fn with_simulated_unconsumed_finalizer(mut self) -> Self {
+        self.simulate_unconsumed_finalizer = true;
         self
     }
 
@@ -1104,11 +1092,16 @@ impl Engine {
     }
 
     pub fn run_test(&self, request: &TestRunRequest) -> Result<RunOutcome, StageError> {
-        stage_core::durable::with_test_crash_mode(self.durable_write_hook.is_some(), || {
+        #[cfg(any(test, feature = "fault-injection"))]
+        {
             stage_core::durable::with_observer(self.durable_write_hook.clone(), || {
                 self.run_test_inner(request)
             })
-        })
+        }
+        #[cfg(not(any(test, feature = "fault-injection")))]
+        {
+            self.run_test_inner(request)
+        }
     }
 
     fn run_test_inner(&self, request: &TestRunRequest) -> Result<RunOutcome, StageError> {
@@ -1538,6 +1531,15 @@ impl Engine {
             ));
         }
         let finalizer = OpFinalizer::new(&journal, &op_id, clock.clone());
+        #[cfg(any(test, feature = "fault-injection"))]
+        if self.simulate_unconsumed_finalizer {
+            stage_core::durable::allow_unconsumed_finalizer_once();
+            return Err(error(
+                ErrorCode::HarnessInternalError,
+                Phase::Report,
+                "simulated early return before terminal outcome",
+            ));
+        }
         let run_name = if selected_plan_tests.len() == 1 {
             selected_plan_tests[0].name.clone()
         } else {
@@ -3952,11 +3954,16 @@ impl Engine {
         now_unix: u64,
         stale_staging_secs: u64,
     ) -> Result<RecoveryReport, StageError> {
-        stage_core::durable::with_test_crash_mode(self.durable_write_hook.is_some(), || {
+        #[cfg(any(test, feature = "fault-injection"))]
+        {
             stage_core::durable::with_observer(self.durable_write_hook.clone(), || {
                 self.recover_inner(now_unix, stale_staging_secs)
             })
-        })
+        }
+        #[cfg(not(any(test, feature = "fault-injection")))]
+        {
+            self.recover_inner(now_unix, stale_staging_secs)
+        }
     }
 
     fn recover_inner(

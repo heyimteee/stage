@@ -2508,8 +2508,6 @@ tests:
     let _ignored = fs::remove_dir_all(&root);
 }
 
-struct CrashSignal;
-
 fn crash_fixture(
     name: &str,
     now: u64,
@@ -2597,7 +2595,7 @@ fn crash_between_every_durable_write_recovers_and_replays_consistently() {
         let hook = Arc::new(move |_boundary: &str| {
             let call = hook_calls.fetch_add(1, Ordering::SeqCst);
             if call == target {
-                std::panic::resume_unwind(Box::new(CrashSignal));
+                stage_core::durable::inject_crash();
             }
         });
         let crash_engine =
@@ -2708,7 +2706,7 @@ fn crash_during_cleanup_failure_recovers_failed_retains_lease_and_marker() {
     let roots = EngineRoots::under(&root);
     let hook = Arc::new(|boundary: &str| {
         if boundary == "journal.append_synced.phase.execute" {
-            std::panic::resume_unwind(Box::new(CrashSignal));
+            stage_core::durable::inject_crash();
         }
     });
     let engine = Engine::new(roots.clone(), platform.bundle()).with_durable_write_hook(hook);
@@ -2743,7 +2741,7 @@ fn recovery_skips_pending_operation_while_host_claim_is_held_live() {
     let op_id = format!("{run_id}:stage.test");
     let hook = Arc::new(|boundary: &str| {
         if boundary == "journal.append_synced.phase.execute" {
-            std::panic::resume_unwind(Box::new(CrashSignal));
+            stage_core::durable::inject_crash();
         }
     });
     let engine = Engine::new(roots.clone(), platform.bundle()).with_durable_write_hook(hook);
@@ -2792,7 +2790,7 @@ fn concurrent_recovery_is_serialized_by_claim_and_locks_with_single_winner() {
     let run_id = "run-20261220T162200Z-a1b2c3d4";
     let hook = Arc::new(|boundary: &str| {
         if boundary == "journal.append_synced.phase.execute" {
-            std::panic::resume_unwind(Box::new(CrashSignal));
+            stage_core::durable::inject_crash();
         }
     });
     let engine = Engine::new(roots.clone(), platform.bundle()).with_durable_write_hook(hook);
@@ -2887,7 +2885,7 @@ fn replay_of_pending_uncommitted_outcome_reports_incomplete_without_rerun() {
     let run_id = "run-20261220T162400Z-a1b2c3d4";
     let hook = Arc::new(|boundary: &str| {
         if boundary == "journal.append_synced.outcome_pending" {
-            std::panic::resume_unwind(Box::new(CrashSignal));
+            stage_core::durable::inject_crash();
         }
     });
     let engine = Engine::new(roots.clone(), platform.bundle()).with_durable_write_hook(hook);
@@ -2960,7 +2958,7 @@ fn recovery_global_sweep_holds_host_claim_and_stage_locks() {
     let (root, roots, loaded, plan, _counter, platform) = crash_fixture("recover-sweep-lock", now);
     let crash_hook = Arc::new(|boundary: &str| {
         if boundary == "journal.append_synced.phase.execute" {
-            std::panic::resume_unwind(Box::new(CrashSignal));
+            stage_core::durable::inject_crash();
         }
     });
     let engine = Engine::new(roots.clone(), platform.bundle()).with_durable_write_hook(crash_hook);
@@ -3138,7 +3136,7 @@ fn fault_injection_primitives_observe_failure_and_recovery_boundaries() {
     let (root, roots, loaded, plan, _counter, platform) = crash_fixture("recover-crash", now);
     let first = Arc::new(|boundary: &str| {
         if boundary == "journal.append_synced.phase.execute" {
-            std::panic::resume_unwind(Box::new(CrashSignal));
+            stage_core::durable::inject_crash();
         }
     });
     let engine = Engine::new(roots.clone(), platform.bundle()).with_durable_write_hook(first);
@@ -3155,7 +3153,7 @@ fn fault_injection_primitives_observe_failure_and_recovery_boundaries() {
     let counter = recovery_calls.clone();
     let recovery_crash = Arc::new(move |_boundary: &str| {
         if counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
-            std::panic::resume_unwind(Box::new(CrashSignal));
+            stage_core::durable::inject_crash();
         }
     });
     let recovering =
@@ -3193,7 +3191,7 @@ fn recovery_of_sealed_pending_outcome_respects_cleanup_verification() {
         let roots = EngineRoots::under(&root);
         let hook = Arc::new(|boundary: &str| {
             if boundary == "evidence.seal_published" {
-                std::panic::resume_unwind(Box::new(CrashSignal));
+                stage_core::durable::inject_crash();
             }
         });
         let run_id = format!(
@@ -3249,10 +3247,11 @@ enum MatrixScenario {
     RecoveryPendingOutcome,
     RecoverySealedPending,
     CrashDuringRecovery,
+    FinalizerDropped,
 }
 
 impl MatrixScenario {
-    const ALL: [MatrixScenario; 10] = [
+    const ALL: [MatrixScenario; 11] = [
         MatrixScenario::Success,
         MatrixScenario::TestFail,
         MatrixScenario::CleanupFail,
@@ -3263,6 +3262,7 @@ impl MatrixScenario {
         MatrixScenario::RecoveryPendingOutcome,
         MatrixScenario::RecoverySealedPending,
         MatrixScenario::CrashDuringRecovery,
+        MatrixScenario::FinalizerDropped,
     ];
     fn name(self) -> &'static str {
         match self {
@@ -3276,6 +3276,7 @@ impl MatrixScenario {
             MatrixScenario::RecoveryPendingOutcome => "recovery_pending_outcome",
             MatrixScenario::RecoverySealedPending => "recovery_sealed_pending",
             MatrixScenario::CrashDuringRecovery => "crash_during_recovery",
+            MatrixScenario::FinalizerDropped => "finalizer_dropped",
         }
     }
     fn is_recovery(self) -> bool {
@@ -3285,6 +3286,7 @@ impl MatrixScenario {
                 | MatrixScenario::RecoveryPendingOutcome
                 | MatrixScenario::RecoverySealedPending
                 | MatrixScenario::CrashDuringRecovery
+                | MatrixScenario::FinalizerDropped
         )
     }
 }
@@ -3357,7 +3359,35 @@ fn matrix_fixture(scenario: MatrixScenario, now: u64, label: &str) -> MatrixFixt
             outcome.envelope.errors
         );
     }
-    if scenario.is_recovery() {
+    if scenario == MatrixScenario::FinalizerDropped {
+        let engine = Engine::new(fixture.roots.clone(), fixture.platform.bundle())
+            .with_simulated_unconsumed_finalizer();
+        let mut req = request(
+            &fixture.run_id,
+            &fixture.loaded,
+            fixture.plan.clone(),
+            ModeId::Twin,
+        );
+        req.idempotency_key = Some(String::from("matrix-key"));
+        let result = engine.run_test(&req);
+        assert!(
+            result.is_err(),
+            "finalizer drop fixture unexpectedly succeeded"
+        );
+        let entries = Journal::new(fixture.roots.journal_path())
+            .read_all()
+            .unwrap();
+        assert!(entries.iter().any(|entry| matches!(
+            entry.event,
+            stage_engine::journal::JournalEvent::OpCreated { .. }
+        )));
+        assert!(!entries.iter().any(|entry| matches!(
+            entry.event,
+            stage_engine::journal::JournalEvent::OutcomeCommitted { .. }
+                | stage_engine::journal::JournalEvent::OutcomeFailed { .. }
+                | stage_engine::journal::JournalEvent::OpCompleted { .. }
+        )));
+    } else if scenario.is_recovery() {
         let boundary = match scenario {
             MatrixScenario::RecoveryPendingOutcome => "journal.append_synced.outcome_pending",
             MatrixScenario::RecoverySealedPending => "evidence.seal_published",
@@ -3365,7 +3395,7 @@ fn matrix_fixture(scenario: MatrixScenario, now: u64, label: &str) -> MatrixFixt
         };
         let hook = Arc::new(move |observed: &str| {
             if observed == boundary {
-                std::panic::resume_unwind(Box::new(CrashSignal));
+                stage_core::durable::inject_crash();
             }
         });
         let engine = Engine::new(fixture.roots.clone(), fixture.platform.bundle())
@@ -3482,7 +3512,7 @@ fn generated_crash_matrix_covers_every_observed_boundary() {
             let target = index;
             let hook = Arc::new(move |_boundary: &str| {
                 if hook_calls.fetch_add(1, Ordering::SeqCst) == target {
-                    std::panic::resume_unwind(Box::new(CrashSignal));
+                    stage_core::durable::inject_crash();
                 }
             });
             let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -3723,7 +3753,7 @@ fn recovery_report_skips_busy_stage_with_holder_and_errors_on_unreadable_busy_lo
     let run_id = "run-20261220T165000Z-a1b2c3d4";
     let hook = Arc::new(|boundary: &str| {
         if boundary == "journal.append_synced.phase.execute" {
-            std::panic::resume_unwind(Box::new(CrashSignal));
+            stage_core::durable::inject_crash();
         }
     });
     let engine = Engine::new(roots.clone(), platform.bundle()).with_durable_write_hook(hook);
@@ -3759,7 +3789,7 @@ fn recovery_report_skips_busy_stage_with_holder_and_errors_on_unreadable_busy_lo
     let run_id = "run-20261220T165001Z-b1b2c3d4";
     let hook = Arc::new(|boundary: &str| {
         if boundary == "journal.append_synced.phase.execute" {
-            std::panic::resume_unwind(Box::new(CrashSignal));
+            stage_core::durable::inject_crash();
         }
     });
     let engine = Engine::new(roots.clone(), platform.bundle()).with_durable_write_hook(hook);

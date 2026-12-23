@@ -9,6 +9,9 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+fault-injection = ["stage-core/fault-injection"]
+
 [dependencies]
 stage-core = { path = "../stage-core" }
 serde = { version = "1", features = ["derive"] }
