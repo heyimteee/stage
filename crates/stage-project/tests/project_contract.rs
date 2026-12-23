@@ -463,8 +463,11 @@ tests:
     .expect("native fidelity requirement");
     let test = &native.manifest.tests[0];
     assert_eq!(test.requires.len(), 2);
-    assert_eq!(test.requires[0].fidelity, None);
-    assert_eq!(test.requires[1].fidelity, Some(CapabilityFidelity::Native));
+    assert_eq!(test.requires[0].fidelity(), None);
+    assert_eq!(
+        test.requires[1].fidelity(),
+        Some(CapabilityFidelity::Native)
+    );
     let cooperating_yaml = yaml.replace(
         "  executable: My App\n",
         "  executable: My App\n  in_app_adapter: true\n",
@@ -484,20 +487,22 @@ tests:
         .errors
         .iter()
         .any(|e| e.code == ErrorCode::ConfigManifestSchemaInvalid));
-    let bad_fidelity = yaml.replace(
-        "requires: [gui, clipboard]",
-        "requires: [gui, {capability: physical-panel, fidelity: strong}]",
-    );
-    let error = load_source(&bad_fidelity, &root, "Stagefile.yaml").unwrap_err();
-    assert!(error
-        .errors
-        .iter()
-        .any(|e| e.code == ErrorCode::ConfigManifestSchemaInvalid));
-    assert!(error.result.unwrap()["diagnostics"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|d| d["pointer"] == "/tests/0/requires/1/fidelity"));
+    for fidelity in ["strong", "emulated", "none"] {
+        let bad_fidelity = yaml.replace(
+            "requires: [gui, clipboard]",
+            &format!("requires: [gui, {{capability: physical-panel, fidelity: {fidelity}}}]"),
+        );
+        let error = load_source(&bad_fidelity, &root, "Stagefile.yaml").unwrap_err();
+        assert!(error
+            .errors
+            .iter()
+            .any(|e| e.code == ErrorCode::ConfigManifestSchemaInvalid));
+        assert!(error.result.unwrap()["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["pointer"] == "/tests/0/requires/1/fidelity"));
+    }
     let bad_key = yaml.replace(
         "requires: [gui, clipboard]",
         "requires: [{capability: gui, fidelity: native, extra: 1}]",

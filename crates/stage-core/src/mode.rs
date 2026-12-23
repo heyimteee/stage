@@ -113,7 +113,7 @@ impl fmt::Display for CapabilityFidelity {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct CapabilityRequirement {
     pub capability: CapabilityId,
-    pub fidelity: Option<CapabilityFidelity>,
+    fidelity: Option<CapabilityFidelity>,
 }
 
 impl CapabilityRequirement {
@@ -131,11 +131,8 @@ impl CapabilityRequirement {
         }
     }
 
-    pub fn with_fidelity(capability: CapabilityId, fidelity: CapabilityFidelity) -> Self {
-        Self {
-            capability,
-            fidelity: Some(fidelity),
-        }
+    pub fn fidelity(&self) -> Option<CapabilityFidelity> {
+        self.fidelity
     }
 }
 
@@ -173,10 +170,19 @@ impl<'de> Deserialize<'de> for CapabilityRequirement {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         match RawCapabilityRequirement::deserialize(deserializer)? {
             RawCapabilityRequirement::Id(capability) => Ok(Self::new(capability)),
-            RawCapabilityRequirement::Detailed(detailed) => Ok(Self {
-                capability: detailed.capability,
-                fidelity: detailed.fidelity,
-            }),
+            RawCapabilityRequirement::Detailed(detailed) => {
+                if let Some(fidelity) = detailed.fidelity {
+                    if fidelity != CapabilityFidelity::Native {
+                        return Err(D::Error::custom(
+                            "capability requirement fidelity must be native",
+                        ));
+                    }
+                }
+                Ok(Self {
+                    capability: detailed.capability,
+                    fidelity: detailed.fidelity,
+                })
+            }
         }
     }
 }
@@ -1058,11 +1064,7 @@ impl Serialize for CapabilityResult {
                 expected_fidelity: Some(expected.fidelity),
                 mechanism: expected.mechanism.clone(),
                 observation_source: None,
-                reason: expected.reason.clone().or_else(|| {
-                    Some(String::from(
-                        "expected delivery; host observation not probed",
-                    ))
-                }),
+                reason: expected.reason.clone(),
             },
         };
         wire.serialize(serializer)
@@ -1072,6 +1074,16 @@ impl Serialize for CapabilityResult {
 impl<'de> Deserialize<'de> for CapabilityResult {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let wire = CapabilityResultWire::deserialize(deserializer)?;
+        let accepted_observation =
+            |source: ObservationSource| -> Result<ObservationSource, D::Error> {
+                if CAPABILITY_ACCEPTED_SOURCES.contains(&source) {
+                    Ok(source)
+                } else {
+                    Err(D::Error::custom(format!(
+                    "capability result observation_source '{source}' is not an accepted observation source"
+                )))
+                }
+            };
         let state = match wire.status {
             CapabilityStatus::Available => {
                 let Some(fidelity) = wire.fidelity else {
@@ -1079,14 +1091,28 @@ impl<'de> Deserialize<'de> for CapabilityResult {
                         "available capability result requires fidelity",
                     ));
                 };
-                if fidelity == CapabilityFidelity::None {
+                if !matches!(
+                    fidelity,
+                    CapabilityFidelity::Native | CapabilityFidelity::Emulated
+                ) {
                     return Err(D::Error::custom(
                         "available capability result requires native or emulated fidelity",
                     ));
                 }
-                let Some(mechanism) = wire.mechanism else {
+                if wire.expected_fidelity.is_some() {
                     return Err(D::Error::custom(
-                        "available capability result requires mechanism",
+                        "available capability result must not set expected_fidelity",
+                    ));
+                }
+                if wire.reason.is_some() {
+                    return Err(D::Error::custom(
+                        "available capability result must not set reason",
+                    ));
+                }
+                let Some(mechanism) = wire.mechanism.filter(|value| !value.trim().is_empty())
+                else {
+                    return Err(D::Error::custom(
+                        "available capability result requires non-empty mechanism",
                     ));
                 };
                 let Some(observation) = wire.observation_source else {
@@ -1097,13 +1123,23 @@ impl<'de> Deserialize<'de> for CapabilityResult {
                 CapabilityState::Available {
                     fidelity,
                     mechanism,
-                    observation,
+                    observation: accepted_observation(observation)?,
                 }
             }
             CapabilityStatus::Unavailable => {
-                let Some(reason) = wire.reason else {
+                if wire.fidelity.is_some() || wire.expected_fidelity.is_some() {
                     return Err(D::Error::custom(
-                        "unavailable capability result requires reason",
+                        "unavailable capability result must not set fidelity or expected_fidelity",
+                    ));
+                }
+                if wire.mechanism.is_some() {
+                    return Err(D::Error::custom(
+                        "unavailable capability result must not set mechanism",
+                    ));
+                }
+                let Some(reason) = wire.reason.filter(|value| !value.trim().is_empty()) else {
+                    return Err(D::Error::custom(
+                        "unavailable capability result requires non-empty reason",
                     ));
                 };
                 let Some(observation) = wire.observation_source else {
@@ -1113,10 +1149,20 @@ impl<'de> Deserialize<'de> for CapabilityResult {
                 };
                 CapabilityState::Unavailable {
                     reason,
-                    observation,
+                    observation: accepted_observation(observation)?,
                 }
             }
             CapabilityStatus::Unprobed => {
+                if wire.fidelity.is_some() {
+                    return Err(D::Error::custom(
+                        "unprobed capability result must not set fidelity",
+                    ));
+                }
+                if wire.observation_source.is_some() {
+                    return Err(D::Error::custom(
+                        "unprobed capability result must not set observation_source",
+                    ));
+                }
                 let Some(fidelity) = wire.expected_fidelity else {
                     return Err(D::Error::custom(
                         "unprobed capability result requires expected_fidelity",
@@ -2780,7 +2826,7 @@ impl RequirementSet {
             .requirements
             .entry(requirement.capability)
             .or_insert(None);
-        if matches!(requirement.fidelity, Some(CapabilityFidelity::Native)) {
+        if requirement.fidelity == Some(CapabilityFidelity::Native) {
             *entry = Some(CapabilityFidelity::Native);
         }
     }
@@ -4400,6 +4446,176 @@ mod tests {
             requirements: RequirementSet::from_caps([CapabilityId::Gui]),
         };
         assert!(contract.validate_plan(&plan).is_ok());
+    }
+
+    #[test]
+    fn capability_result_deserialization_rejects_inconsistent_status_and_sources() {
+        let valid_available: CapabilityResult = serde_json::from_value(serde_json::json!({
+            "status": "available",
+            "fidelity": "native",
+            "expected_fidelity": null,
+            "mechanism": "Aqua GUI session",
+            "observation_source": "host_probe",
+            "reason": null
+        }))
+        .expect("valid available");
+        assert_eq!(valid_available.status(), CapabilityStatus::Available);
+        let valid_unprobed: CapabilityResult = serde_json::from_value(serde_json::json!({
+            "status": "unprobed",
+            "fidelity": null,
+            "expected_fidelity": "emulated",
+            "mechanism": "virtual display",
+            "observation_source": null,
+            "reason": "host observation not probed"
+        }))
+        .expect("valid unprobed");
+        assert_eq!(valid_unprobed.status(), CapabilityStatus::Unprobed);
+
+        for source in ["evidence", "stagefile", "simulated"] {
+            let bad_available = serde_json::from_value::<CapabilityResult>(serde_json::json!({
+                "status": "available",
+                "fidelity": "native",
+                "expected_fidelity": null,
+                "mechanism": "Aqua GUI session",
+                "observation_source": source,
+                "reason": null
+            }));
+            assert!(bad_available.is_err(), "available accepted source {source}");
+            let bad_unavailable = serde_json::from_value::<CapabilityResult>(serde_json::json!({
+                "status": "unavailable",
+                "fidelity": null,
+                "expected_fidelity": null,
+                "mechanism": null,
+                "observation_source": source,
+                "reason": "host has no Aqua GUI session"
+            }));
+            assert!(
+                bad_unavailable.is_err(),
+                "unavailable accepted source {source}"
+            );
+        }
+        for payload in [
+            serde_json::json!({
+                "status": "available",
+                "fidelity": null,
+                "expected_fidelity": null,
+                "mechanism": "m",
+                "observation_source": "host_probe",
+                "reason": null
+            }),
+            serde_json::json!({
+                "status": "available",
+                "fidelity": "none",
+                "expected_fidelity": null,
+                "mechanism": "m",
+                "observation_source": "host_probe",
+                "reason": null
+            }),
+            serde_json::json!({
+                "status": "available",
+                "fidelity": "native",
+                "expected_fidelity": "native",
+                "mechanism": "m",
+                "observation_source": "host_probe",
+                "reason": null
+            }),
+            serde_json::json!({
+                "status": "available",
+                "fidelity": "native",
+                "expected_fidelity": null,
+                "mechanism": "m",
+                "observation_source": "host_probe",
+                "reason": "should not be set"
+            }),
+            serde_json::json!({
+                "status": "unavailable",
+                "fidelity": "emulated",
+                "expected_fidelity": null,
+                "mechanism": null,
+                "observation_source": "host_probe",
+                "reason": "absent"
+            }),
+            serde_json::json!({
+                "status": "unavailable",
+                "fidelity": null,
+                "expected_fidelity": "emulated",
+                "mechanism": null,
+                "observation_source": "host_probe",
+                "reason": "absent"
+            }),
+            serde_json::json!({
+                "status": "unavailable",
+                "fidelity": null,
+                "expected_fidelity": null,
+                "mechanism": "m",
+                "observation_source": "host_probe",
+                "reason": "absent"
+            }),
+            serde_json::json!({
+                "status": "unavailable",
+                "fidelity": null,
+                "expected_fidelity": null,
+                "mechanism": null,
+                "observation_source": "host_probe",
+                "reason": null
+            }),
+            serde_json::json!({
+                "status": "unprobed",
+                "fidelity": "native",
+                "expected_fidelity": "native",
+                "mechanism": "m",
+                "observation_source": null,
+                "reason": null
+            }),
+            serde_json::json!({
+                "status": "unprobed",
+                "fidelity": null,
+                "expected_fidelity": "native",
+                "mechanism": "m",
+                "observation_source": "host_probe",
+                "reason": null
+            }),
+            serde_json::json!({
+                "status": "unprobed",
+                "fidelity": null,
+                "expected_fidelity": null,
+                "mechanism": "m",
+                "observation_source": null,
+                "reason": null
+            }),
+        ] {
+            assert!(
+                serde_json::from_value::<CapabilityResult>(payload.clone()).is_err(),
+                "accepted invalid payload {payload}"
+            );
+        }
+    }
+
+    #[test]
+    fn capability_requirement_deserialization_accepts_only_native_fidelity() {
+        let plain: CapabilityRequirement =
+            serde_json::from_value(serde_json::json!("gui")).expect("plain requirement");
+        assert_eq!(plain.capability, CapabilityId::Gui);
+        assert_eq!(plain.fidelity(), None);
+        let native: CapabilityRequirement = serde_json::from_value(serde_json::json!({
+            "capability": "physical-panel",
+            "fidelity": "native"
+        }))
+        .expect("native requirement");
+        assert_eq!(native.capability, CapabilityId::PhysicalPanel);
+        assert_eq!(native.fidelity(), Some(CapabilityFidelity::Native));
+        for fidelity in ["emulated", "none", "strong"] {
+            let invalid = serde_json::from_value::<CapabilityRequirement>(serde_json::json!({
+                "capability": "physical-panel",
+                "fidelity": fidelity
+            }));
+            assert!(invalid.is_err(), "accepted requirement fidelity {fidelity}");
+        }
+        let set = RequirementSet::from_requirements([native]);
+        assert_eq!(
+            set.required_fidelity(CapabilityId::PhysicalPanel),
+            Some(CapabilityFidelity::Native)
+        );
     }
 
     #[test]

@@ -958,9 +958,9 @@ pub fn validate_capability_list(
                     }
                     continue;
                 };
-                Some(CapabilityRequirement {
-                    capability,
-                    fidelity,
+                Some(match fidelity {
+                    Some(CapabilityFidelity::Native) => CapabilityRequirement::native(capability),
+                    _ => CapabilityRequirement::new(capability),
                 })
             }
             _ => {

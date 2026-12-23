@@ -1638,7 +1638,7 @@ tests:
             CapabilityId::PhysicalPanel
         );
         assert_eq!(
-            plan.tests[0].requires[0].fidelity,
+            plan.tests[0].requires[0].fidelity(),
             Some(CapabilityFidelity::Native)
         );
         let plan_value = serde_json::to_value(plan).unwrap();

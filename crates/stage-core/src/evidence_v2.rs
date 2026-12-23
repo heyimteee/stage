@@ -15,11 +15,10 @@ use crate::error::{
     CleanupReport, CleanupStep, ErrorCode, PartialState, Phase, RunContext, StageError,
 };
 use crate::mode::{
-    self, BuiltinModeContract, CapabilityFidelity, CapabilityId, CapabilityRequirement,
-    CapabilityStatus, EnvironmentMetadata, HostFacts, ModeContract, ModeId, ModeMetadata,
-    SipPosture,
+    self, BuiltinModeContract, CapabilityId, CapabilityRequirement, EnvironmentMetadata, HostFacts,
+    ModeContract, ModeId, ModeMetadata, SipPosture,
 };
-use crate::observe::{Observation, ObservationSource};
+use crate::observe::Observation;
 
 pub const EVIDENCE_SCHEMA_VERSION: u32 = 2;
 pub const EVIDENCE_KIND_RUN: &str = "run";
@@ -238,29 +237,15 @@ impl RunSummary {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CapabilityResult {
     pub id: CapabilityId,
-    pub status: CapabilityStatus,
-    #[serde(default)]
-    pub fidelity: Option<CapabilityFidelity>,
-    #[serde(default)]
-    pub expected_fidelity: Option<CapabilityFidelity>,
-    #[serde(default)]
-    pub mechanism: Option<String>,
-    #[serde(default)]
-    pub observation_source: Option<ObservationSource>,
-    #[serde(default)]
-    pub reason: Option<String>,
+    #[serde(flatten)]
+    pub result: mode::CapabilityResult,
 }
 
 impl CapabilityResult {
     pub fn from_mode_result(id: CapabilityId, result: &mode::CapabilityResult) -> Self {
         Self {
             id,
-            status: result.status(),
-            fidelity: result.fidelity(),
-            expected_fidelity: result.expected_fidelity(),
-            mechanism: result.mechanism().map(str::to_owned),
-            observation_source: result.observation_source(),
-            reason: result.reason().map(str::to_owned),
+            result: result.clone(),
         }
     }
 }
