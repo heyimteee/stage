@@ -3814,3 +3814,105 @@ fn recovery_report_skips_busy_stage_with_holder_and_errors_on_unreadable_busy_lo
     let _ignored = held.unlock();
     let _ignored = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn recovery_reports_terminal_journal_missing_cleanup_verdict() {
+    let now = 1_790_006_300;
+    let root = temp_root("missing-cleanup-recovery");
+    let roots = EngineRoots::under(&root);
+    fs::create_dir_all(roots.journal_path().parent().unwrap()).unwrap();
+    fs::write(
+        roots.journal_path(),
+        "{\"schema_version\":1,\"ts_unix\":1,\"op_id\":\"op\",\"kind\":\"outcome_committed\",\"outcome\":{}}\n",
+    )
+    .unwrap();
+    let error = Engine::new(roots.clone(), FakePlatform::new(now).bundle())
+        .recover(now + 1000, 600)
+        .unwrap_err();
+    assert!(
+        error.message.contains("cleanup"),
+        "expected cleanup schema error, got: {}",
+        error.message
+    );
+    let _ignored = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn terminal_repair_unverified_cleanup_transitions_idle_and_down_runtime_to_failed() {
+    use stage_core::error::{ErrorCode, Phase, ResidualState, StageError};
+    use stage_core::lifecycle::{StageRuntime, StageState};
+    use stage_engine::journal::CleanupVerdict;
+    use stage_engine::journal::{JournalEntry, JournalEvent};
+    use stage_engine::state::RuntimeStore;
+    let now = 1_790_006_400;
+    for initial in [StageState::Idle, StageState::Down] {
+        let root = temp_root(&format!("terminal-repair-{}", initial.as_str()));
+        let roots = EngineRoots::under(&root);
+        let platform = FakePlatform::new(now);
+        let journal = Journal::new(roots.journal_path());
+        let op_id = "run-terminal:stage.test";
+        let run_id = "run-20261220T170000Z-a1b2c3d4";
+        journal
+            .append_synced(&JournalEntry::new(
+                now,
+                op_id,
+                JournalEvent::OpCreated {
+                    op_kind: String::from("stage.test"),
+                    stage: String::from("demo"),
+                    run_id: String::from(run_id),
+                    mode: ModeId::Twin,
+                    params_hash: String::from("hash"),
+                    idempotency_key: None,
+                },
+            ))
+            .unwrap();
+        journal
+            .append_synced(&JournalEntry::new(
+                now + 1,
+                op_id,
+                JournalEvent::OutcomeFailed {
+                    error: StageError::new(
+                        ErrorCode::CleanupVerificationFailed,
+                        Phase::Cleanup,
+                        "cleanup did not verify",
+                    ),
+                    cleanup: CleanupVerdict::from_residual(ResidualState {
+                        session_present: Some(true),
+                        ..ResidualState::default()
+                    }),
+                },
+            ))
+            .unwrap();
+        let runtime_path = roots.stage_runtime_path("demo").unwrap();
+        let mut runtime = StageRuntime::new("demo", now);
+        runtime.state = initial;
+        RuntimeStore::new(runtime_path.clone())
+            .save(&runtime)
+            .unwrap();
+        let engine = Engine::new(roots.clone(), platform.bundle());
+        let report = engine.recover(now + 1000, 600).unwrap();
+        assert!(report.errors.is_empty(), "{report:?}");
+        let repaired = RuntimeStore::new(runtime_path)
+            .load("demo", now + 1000)
+            .unwrap();
+        assert_eq!(
+            repaired.state,
+            StageState::Failed,
+            "initial {initial:?} must repair to failed"
+        );
+        let entries = journal.read_all().unwrap();
+        assert_eq!(
+            entries
+                .iter()
+                .filter(|entry| matches!(entry.event, JournalEvent::OpCompleted { .. }))
+                .count(),
+            1
+        );
+        assert!(roots.pending_cleanup_path(run_id).unwrap().is_file());
+        let report2 = engine.recover(now + 1001, 600).unwrap();
+        let report3 = engine.recover(now + 1002, 600).unwrap();
+        assert_eq!(report2, report3);
+        assert_eq!(journal.read_all().unwrap(), entries);
+        let _ignored = fs::remove_dir_all(&root);
+    }
+}

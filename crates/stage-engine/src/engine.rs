@@ -3989,10 +3989,20 @@ impl Engine {
         };
         let entries = journal.read_all()?;
         let mut completed_ops: BTreeSet<String> = BTreeSet::new();
+        let mut op_created: BTreeMap<String, (String, String, stage_core::mode::ModeId)> =
+            BTreeMap::new();
         let mut terminal_ops: BTreeMap<String, (String, Option<ErrorCode>, CleanupVerdict)> =
             BTreeMap::new();
         for entry in &entries {
             match &entry.event {
+                JournalEvent::OpCreated {
+                    stage,
+                    run_id,
+                    mode,
+                    ..
+                } => {
+                    op_created.insert(entry.op_id.clone(), (stage.clone(), run_id.clone(), *mode));
+                }
                 JournalEvent::OpCompleted { .. } => {
                     completed_ops.insert(entry.op_id.clone());
                 }
@@ -4025,6 +4035,7 @@ impl Engine {
                     repair_errors.push(durable_write_error("terminal_repair_op_completed", err));
                 }
             }
+            let created = op_created.get(op_id);
             if cleanup_allows_release(cleanup) {
                 if let Some(holder) = host_claim.holder() {
                     if holder.op_id == *op_id {
@@ -4036,9 +4047,9 @@ impl Engine {
                         }
                     }
                 }
-                if let Some(entry) = entries.iter().find(|entry| entry.op_id == *op_id) {
-                    if let JournalEvent::OpCreated { run_id, .. } = &entry.event {
-                        if let Ok(marker) = self.roots.pending_cleanup_path(run_id) {
+                if let Some((_, run_id, _)) = created {
+                    match self.roots.pending_cleanup_path(run_id) {
+                        Ok(marker) => {
                             if let Err(err) = fs::remove_file(&marker) {
                                 if err.kind() != std::io::ErrorKind::NotFound {
                                     repair_errors.push(durable_write_error(
@@ -4052,11 +4063,13 @@ impl Engine {
                                 }
                             }
                         }
+                        Err(err) => repair_errors
+                            .push(durable_write_error("terminal_repair_marker_path", err)),
                     }
                 }
-            } else if let Some(entry) = entries.iter().find(|entry| entry.op_id == *op_id) {
-                if let JournalEvent::OpCreated { run_id, mode, .. } = &entry.event {
-                    if let Ok(marker) = self.roots.pending_cleanup_path(run_id) {
+            } else if let Some((stage, run_id, mode)) = created {
+                match self.roots.pending_cleanup_path(run_id) {
+                    Ok(marker) => {
                         if !marker.exists() {
                             let value = json!({
                                 "schema_version": 1,
@@ -4071,15 +4084,101 @@ impl Engine {
                                     vec![String::from("stage.up"), String::from("stage.test")],
                                 ),
                             });
-                            if let Ok(text) = serde_json::to_string_pretty(&value) {
-                                if let Err(err) =
-                                    stage_core::evidence_v2::write_atomic(&marker, text.as_bytes())
-                                {
-                                    repair_errors
-                                        .push(durable_write_error("terminal_repair_marker", err));
+                            match serde_json::to_string_pretty(&value) {
+                                Ok(text) => {
+                                    if let Err(err) = stage_core::evidence_v2::write_atomic(
+                                        &marker,
+                                        text.as_bytes(),
+                                    ) {
+                                        repair_errors.push(durable_write_error(
+                                            "terminal_repair_marker",
+                                            err,
+                                        ));
+                                    }
                                 }
+                                Err(err) => repair_errors.push(durable_write_error(
+                                    "terminal_repair_marker_serialize",
+                                    error(
+                                        ErrorCode::HostEvidenceWriteFailed,
+                                        Phase::Cleanup,
+                                        format!("serialize terminal repair marker: {err}"),
+                                    ),
+                                )),
                             }
                         }
+                    }
+                    Err(err) => {
+                        repair_errors.push(durable_write_error("terminal_repair_marker_path", err))
+                    }
+                }
+                match self.roots.stage_runtime_path(stage) {
+                    Ok(runtime_path) => {
+                        let store = RuntimeStore::new(runtime_path);
+                        match self.load_runtime(&journal, &store, stage, now_unix, true) {
+                            Ok(runtime) => {
+                                if matches!(
+                                    runtime.state,
+                                    stage_core::lifecycle::StageState::Down
+                                        | stage_core::lifecycle::StageState::Idle
+                                ) {
+                                    let payload = TransitionPayload {
+                                        last_error: Some(RuntimeError {
+                                            code: ErrorCode::CleanupIncomplete,
+                                            step: String::from("recovery"),
+                                            message: String::from(
+                                                "terminal repair retained unverified cleanup",
+                                            ),
+                                            retryable: false,
+                                        }),
+                                        ..TransitionPayload::default()
+                                    };
+                                    let before = runtime.clone();
+                                    match runtime.next_with_payload(
+                                        LifecycleEvent::RecoveryFailed,
+                                        op_id,
+                                        before.epoch,
+                                        now_unix,
+                                        payload,
+                                    ) {
+                                        Ok(next) => {
+                                            let transition_entry = JournalEntry::new(
+                                                now_unix,
+                                                op_id,
+                                                JournalEvent::Transition {
+                                                    from: before.state,
+                                                    to: next.state,
+                                                    event: LifecycleEvent::RecoveryFailed,
+                                                    epoch: next.epoch,
+                                                    runtime: Some(next.clone()),
+                                                },
+                                            );
+                                            if let Err(err) =
+                                                journal.append_synced(&transition_entry)
+                                            {
+                                                repair_errors.push(durable_write_error(
+                                                    "terminal_repair_transition",
+                                                    err,
+                                                ));
+                                            } else if let Err(err) = store.save(&next) {
+                                                repair_errors.push(durable_write_error(
+                                                    "terminal_repair_runtime_save",
+                                                    err,
+                                                ));
+                                            }
+                                        }
+                                        Err(err) => repair_errors.push(durable_write_error(
+                                            "terminal_repair_transition",
+                                            err,
+                                        )),
+                                    }
+                                }
+                            }
+                            Err(err) => repair_errors
+                                .push(durable_write_error("terminal_repair_runtime_load", err)),
+                        }
+                    }
+                    Err(err) => {
+                        repair_errors.push(durable_write_error("terminal_repair_runtime_path", err))
                     }
                 }
             }
@@ -4325,47 +4424,73 @@ impl Engine {
                                         }
                                     }
                                 }
-                                if let Ok(marker) = self.roots.pending_cleanup_path(&op.run_id) {
-                                    if let Err(err) = fs::remove_file(&marker) {
-                                        if err.kind() != std::io::ErrorKind::NotFound {
-                                            errors.push(durable_write_error(
-                                                "recovery_marker_remove",
-                                                error(
-                                                    ErrorCode::HostIoError,
-                                                    Phase::Cleanup,
-                                                    format!("remove pending marker: {err}"),
-                                                ),
-                                            ));
+                                match self.roots.pending_cleanup_path(&op.run_id) {
+                                    Ok(marker) => {
+                                        if let Err(err) = fs::remove_file(&marker) {
+                                            if err.kind() != std::io::ErrorKind::NotFound {
+                                                errors.push(durable_write_error(
+                                                    "recovery_marker_remove",
+                                                    error(
+                                                        ErrorCode::HostIoError,
+                                                        Phase::Cleanup,
+                                                        format!("remove pending marker: {err}"),
+                                                    ),
+                                                ));
+                                            }
                                         }
                                     }
+                                    Err(err) => errors
+                                        .push(durable_write_error("recovery_marker_path", err)),
                                 }
-                            } else if let Ok(marker) = self.roots.pending_cleanup_path(&op.run_id) {
-                                if !marker.exists() {
-                                    let marker_value = json!({
-                                        "schema_version": 1,
-                                        "kind": "pending_cleanup",
-                                        "run_id": op.run_id,
-                                        "mode": op.mode,
-                                        "created_at": format_timestamp(now_unix),
-                                        "errors": [{"code": "cleanup.incomplete", "message": "recovered sealed outcome cleanup was not verified"}],
-                                        "failed_steps": ["recovery"],
-                                        "partial_state": PartialState::present(
-                                            "recovered sealed outcome cleanup was not verified",
-                                            vec![String::from("stage.up"), String::from("stage.test")],
-                                        ),
-                                    });
-                                    if let Ok(text) = serde_json::to_string_pretty(&marker_value) {
-                                        if let Err(err) = stage_core::evidence_v2::write_atomic(
-                                            &marker,
-                                            text.as_bytes(),
-                                        ) {
-                                            errors
-                                                .push(durable_write_error("recovery_marker", err));
+                            } else {
+                                match self.roots.pending_cleanup_path(&op.run_id) {
+                                    Ok(marker) => {
+                                        if !marker.exists() {
+                                            let marker_value = json!({
+                                                "schema_version": 1,
+                                                "kind": "pending_cleanup",
+                                                "run_id": op.run_id,
+                                                "mode": op.mode,
+                                                "created_at": format_timestamp(now_unix),
+                                                "errors": [{"code": "cleanup.incomplete", "message": "recovered sealed outcome cleanup was not verified"}],
+                                                "failed_steps": ["recovery"],
+                                                "partial_state": PartialState::present(
+                                                    "recovered sealed outcome cleanup was not verified",
+                                                    vec![String::from("stage.up"), String::from("stage.test")],
+                                                ),
+                                            });
+                                            match serde_json::to_string_pretty(&marker_value) {
+                                                Ok(text) => {
+                                                    if let Err(err) =
+                                                        stage_core::evidence_v2::write_atomic(
+                                                            &marker,
+                                                            text.as_bytes(),
+                                                        )
+                                                    {
+                                                        errors.push(durable_write_error(
+                                                            "recovery_marker",
+                                                            err,
+                                                        ));
+                                                    }
+                                                }
+                                                Err(err) => errors.push(durable_write_error(
+                                                    "recovery_marker_serialize",
+                                                    error(
+                                                        ErrorCode::HostEvidenceWriteFailed,
+                                                        Phase::Cleanup,
+                                                        format!("serialize recovery marker: {err}"),
+                                                    ),
+                                                )),
+                                            }
                                         }
                                     }
+                                    Err(err) => errors
+                                        .push(durable_write_error("recovery_marker_path", err)),
                                 }
                             }
-                            let _ignored = store.save(&runtime);
+                            if let Err(err) = store.save(&runtime) {
+                                errors.push(durable_write_error("recovery_runtime_save", err));
+                            }
                             let mut actions = vec![String::from("commit_pending_outcome")];
                             if !cleanup_verified {
                                 actions.push(String::from("cleanup_unverified"));
@@ -4599,18 +4724,23 @@ impl Engine {
             errors.push(durable_write_error("recovery_journal", err));
         }
         if cleanup_allows_release(&cleanup_verdict) {
-            if let Ok(marker) = self.roots.pending_cleanup_path(&op.run_id) {
-                if let Err(err) = fs::remove_file(&marker) {
-                    if err.kind() != std::io::ErrorKind::NotFound {
-                        errors.push(durable_write_error(
-                            "recovery_marker_remove",
-                            error(
-                                ErrorCode::HostIoError,
-                                Phase::Cleanup,
-                                format!("remove pending marker: {err}"),
-                            ),
-                        ));
+            match self.roots.pending_cleanup_path(&op.run_id) {
+                Ok(marker) => {
+                    if let Err(err) = fs::remove_file(&marker) {
+                        if err.kind() != std::io::ErrorKind::NotFound {
+                            errors.push(durable_write_error(
+                                "recovery_marker_remove",
+                                error(
+                                    ErrorCode::HostIoError,
+                                    Phase::Cleanup,
+                                    format!("remove pending marker: {err}"),
+                                ),
+                            ));
+                        }
                     }
+                }
+                Err(err) => {
+                    errors.push(durable_write_error("recovery_marker_path", err));
                 }
             }
             if let Some(holder) = host_claim.holder() {
@@ -4621,7 +4751,13 @@ impl Engine {
                 }
             }
         } else {
-            let marker_path = self.roots.pending_cleanup_path(&op.run_id)?;
+            let marker_path = match self.roots.pending_cleanup_path(&op.run_id) {
+                Ok(path) => Some(path),
+                Err(err) => {
+                    errors.push(durable_write_error("recovery_marker_path", err));
+                    None
+                }
+            };
             let marker = json!({
                 "schema_version": 1,
                 "kind": "pending_cleanup",
@@ -4649,7 +4785,7 @@ impl Engine {
                     String::new()
                 }
             };
-            if !marker_text.is_empty() {
+            if let (Some(marker_path), false) = (marker_path, marker_text.is_empty()) {
                 if let Err(err) =
                     stage_core::evidence_v2::write_atomic(&marker_path, marker_text.as_bytes())
                 {

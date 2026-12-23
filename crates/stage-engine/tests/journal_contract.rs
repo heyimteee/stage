@@ -78,3 +78,14 @@ fn journal_read_rejects_oversized_line() {
     assert!(error.message.contains("exceeds"), "{}", error.message);
     cleanup(&root);
 }
+
+#[test]
+fn terminal_outcome_without_cleanup_verdict_is_a_schema_error() {
+    let root = temp_root("missing-cleanup");
+    let path = root.join("journal.jsonl");
+    let line = "{\"schema_version\":1,\"ts_unix\":1,\"op_id\":\"op\",\"kind\":\"outcome_committed\",\"outcome\":{}}\n";
+    fs::write(&path, line).unwrap();
+    let error = Journal::new(&path).read_all().unwrap_err();
+    assert!(error.message.contains("cleanup"), "{}", error.message);
+    cleanup(&root);
+}

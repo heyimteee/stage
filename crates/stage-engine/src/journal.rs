@@ -15,14 +15,8 @@ pub const MAX_JOURNAL_LINE_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CleanupVerdict {
-    #[serde(default = "default_required")]
     pub required: bool,
-    #[serde(default)]
     pub residual: ResidualState,
-}
-
-fn default_required() -> bool {
-    true
 }
 
 impl Default for CleanupVerdict {
@@ -82,12 +76,10 @@ pub enum JournalEvent {
     },
     OutcomeCommitted {
         outcome: Value,
-        #[serde(default)]
         cleanup: CleanupVerdict,
     },
     OutcomeFailed {
         error: StageError,
-        #[serde(default)]
         cleanup: CleanupVerdict,
     },
     OpCompleted {
@@ -216,13 +208,12 @@ fn for_each_journal_entry(
     };
     let mut reader = BufReader::new(file);
     let mut line_number = 0usize;
-    let mut pending_error: Option<StageError> = None;
     loop {
         let mut line = Vec::new();
         let capped =
             crate::line_reader::read_capped_line(&mut reader, MAX_JOURNAL_LINE_BYTES, &mut line)
                 .map_err(|error| journal_error(format!("read journal: {error}")))?;
-        match capped {
+        let complete_line = match capped {
             crate::line_reader::CappedLine::Eof => break,
             crate::line_reader::CappedLine::TooLong => {
                 return Err(journal_error(format!(
@@ -230,14 +221,14 @@ fn for_each_journal_entry(
                     line_number + 1
                 )))
             }
-            crate::line_reader::CappedLine::Line => {}
-        }
+            crate::line_reader::CappedLine::Line => line.last() == Some(&b'\n'),
+        };
         line_number += 1;
         let text = match String::from_utf8(line) {
             Ok(text) => text,
             Err(_) => {
-                if pending_error.is_none() {
-                    pending_error = Some(journal_error(format!(
+                if complete_line {
+                    return Err(journal_error(format!(
                         "journal line {line_number}: invalid UTF-8"
                     )));
                 }
@@ -250,9 +241,6 @@ fn for_each_journal_entry(
         }
         match serde_json::from_str::<JournalEntry>(trimmed) {
             Ok(entry) => {
-                if let Some(error) = pending_error.take() {
-                    return Err(error);
-                }
                 if entry.schema_version != JOURNAL_SCHEMA_VERSION {
                     return Err(journal_error(format!(
                         "journal line {line_number} has unsupported schema version {}",
@@ -262,8 +250,8 @@ fn for_each_journal_entry(
                 handle(entry)?;
             }
             Err(error) => {
-                if pending_error.is_none() {
-                    pending_error = Some(journal_error(format!(
+                if complete_line {
+                    return Err(journal_error(format!(
                         "journal line {line_number}: {error}"
                     )));
                 }
