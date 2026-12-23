@@ -717,12 +717,7 @@ impl RemediationStep {
                     return Err(String::from("human step must not carry executable argv"));
                 }
             }
-            StepKind::Doc | StepKind::InspectEvidence | StepKind::RequestApproval => {
-                if self.kind == StepKind::RequestApproval
-                    && self.instruction.is_none()
-                    && self.detail.is_none()
-                {}
-            }
+            StepKind::Doc | StepKind::InspectEvidence | StepKind::RequestApproval => {}
         }
         Ok(())
     }
@@ -1460,24 +1455,23 @@ impl ErrorEnvelope {
                 .iter()
                 .any(|error| error.class == ErrorClass::CleanupFailure)
         {
+            let cleanup_code = if cleanup.status == CleanupStatus::Failed {
+                cleanup
+                    .steps
+                    .iter()
+                    .find(|step| step.status == CleanupStepStatus::Failed)
+                    .and_then(|step| step.error_code)
+                    .filter(|code| code.class() == ErrorClass::CleanupFailure)
+                    .unwrap_or(ErrorCode::CleanupIncomplete)
+            } else {
+                ErrorCode::CleanupIncomplete
+            };
             let mut cleanup_error = StageError::new(
-                ErrorCode::CleanupIncomplete,
+                cleanup_code,
                 Phase::Cleanup,
                 "cleanup failed or could not be verified",
             )
             .with_severity(Severity::Fatal);
-            if cleanup.status == CleanupStatus::Failed {
-                if let Some(step) = cleanup
-                    .steps
-                    .iter()
-                    .find(|step| step.status == CleanupStepStatus::Failed)
-                {
-                    if let Some(code) = step.error_code {
-                        cleanup_error.code = code;
-                        cleanup_error.class = ErrorClass::CleanupFailure;
-                    }
-                }
-            }
             cleanup_error.enforce_retry();
             fatal_errors.push(cleanup_error);
         }
@@ -2142,6 +2136,30 @@ mod tests {
         let envelope =
             ErrorEnvelope::success(RunContext::new("run-2", "stage.test"), json!({}), unprobed);
         assert!(!envelope.ok);
+        assert_eq!(envelope.exit_code(), 70);
+    }
+
+    #[test]
+    fn failure_with_normalizes_non_cleanup_step_code_to_cleanup_incomplete() {
+        let cleanup = CleanupReport::failed(
+            vec![CleanupStep::failed(
+                "logout",
+                ErrorCode::ConfigInvalidToml,
+                "cleanup step attached a non-cleanup code",
+            )],
+            ResidualState::partial(true, false, false),
+        );
+        let envelope = ErrorEnvelope::failure(
+            RunContext::new("run-cleanup-code", "stage.test"),
+            Vec::new(),
+            cleanup,
+            PartialState::none(),
+        );
+        assert_eq!(envelope.errors.len(), 1);
+        assert_eq!(envelope.errors[0].code, ErrorCode::CleanupIncomplete);
+        assert_eq!(envelope.errors[0].class, envelope.errors[0].code.class());
+        assert_eq!(envelope.errors[0].class, ErrorClass::CleanupFailure);
+        envelope.check_invariants().expect("invariants");
         assert_eq!(envelope.exit_code(), 70);
     }
 

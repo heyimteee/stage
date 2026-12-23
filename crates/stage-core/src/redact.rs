@@ -81,7 +81,7 @@ fn email_re() -> Option<&'static Regex> {
 
 fn generic_user_path_re() -> Option<&'static Regex> {
     static RE: OnceLock<Option<Regex>> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(^|[^A-Za-z0-9._/-])(/(?:Users|home)/([A-Za-z0-9._-]+))").ok())
+    RE.get_or_init(|| Regex::new(r"/(?:Users|home)/([A-Za-z0-9._-]+)").ok())
         .as_ref()
 }
 
@@ -232,16 +232,15 @@ impl Redactor {
         if let Some(path_re) = generic_user_path_re() {
             let mut discovered_users = Vec::new();
             let replaced = path_re.replace_all(&out, |caps: &regex::Captures| {
-                let prefix = &caps[1];
-                let path = &caps[2];
-                let name = &caps[3];
+                let path = &caps[0];
+                let name = &caps[1];
                 if name == "Shared" && path.starts_with("/Users/") {
                     return caps[0].to_owned();
                 }
                 if !name.is_empty() {
                     discovered_users.push(name.to_owned());
                 }
-                format!("{prefix}<HOME>")
+                String::from("<HOME>")
             });
             if replaced != out {
                 let occurrences = out.matches("/Users/").count() + out.matches("/home/").count();
@@ -427,8 +426,8 @@ fn collect_generic_usernames(value: &Value, out: &mut Vec<String>) {
         Value::String(text) => {
             if let Some(re) = generic_user_path_re() {
                 for caps in re.captures_iter(text) {
-                    let path = &caps[2];
-                    let name = &caps[3];
+                    let path = &caps[0];
+                    let name = &caps[1];
                     if !(name == "Shared" && path.starts_with("/Users/")) && !name.is_empty() {
                         out.push(name.to_owned());
                     }
@@ -504,6 +503,47 @@ mod tests {
         assert!(text.contains("<USER>"));
         assert!(text.contains("<STAGE_HOST>"));
         assert!(text.contains("<ID>"));
+    }
+
+    #[test]
+    fn shared_redactor_scrubs_url_embedded_paths_and_derived_bare_accounts() {
+        let url_user = String::from("url-account");
+        let slash_home_user = String::from("slash-home-account");
+        let url_home_user = String::from("url-home-account");
+        let url_path = format!("file:///{}/{}/secret.txt", "Users", url_user);
+        let doubled_home_path = format!("//{}/{}/secret.txt", "home", slash_home_user);
+        let url_home_path = format!("file:///{}/{}/secret.txt", "home", url_home_user);
+        let input = json!({
+            "url_path": url_path,
+            "doubled_home_path": doubled_home_path,
+            "url_home_path": url_home_path,
+            "bare_url_account": format!("reported by {url_user}"),
+            "bare_slash_home_account": format!("reported by {slash_home_user}"),
+            "bare_url_home_account": format!("reported by {url_home_user}"),
+        });
+        let redactor = Redactor::for_single_user("current-user", "/tmp/current-home");
+        let (scrubbed, report) = redactor.scrub_with_report(&input, 7);
+        let text = serde_json::to_string(&scrubbed).expect("serialize");
+        for forbidden in [
+            url_path.as_str(),
+            doubled_home_path.as_str(),
+            url_home_path.as_str(),
+            url_user.as_str(),
+            slash_home_user.as_str(),
+            url_home_user.as_str(),
+        ] {
+            assert!(!text.contains(forbidden), "leaked {forbidden}: {text}");
+        }
+        assert!(text.contains("<HOME>"));
+        assert!(text.contains("<USER>"));
+        assert!(
+            report
+                .counts_by_rule
+                .get("generic_user_path")
+                .copied()
+                .unwrap_or(0)
+                >= 3
+        );
     }
 
     #[test]

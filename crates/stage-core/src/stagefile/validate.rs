@@ -43,6 +43,268 @@ enum GlobCheckError {
     Invalid,
 }
 
+#[derive(Debug, Clone)]
+enum GlobToken {
+    Literal(char),
+    Any,
+    Star,
+    Class {
+        matches_dot: bool,
+        explicit_dot: bool,
+    },
+    Alternates(Vec<Vec<GlobToken>>),
+}
+
+struct ComponentParser {
+    chars: Vec<char>,
+    pos: usize,
+}
+
+impl ComponentParser {
+    fn new(component: &str) -> Self {
+        Self {
+            chars: component.chars().collect(),
+            pos: 0,
+        }
+    }
+
+    fn parse(mut self) -> Option<Vec<GlobToken>> {
+        let tokens = self.parse_sequence(false)?;
+        if self.pos == self.chars.len() {
+            Some(tokens)
+        } else {
+            None
+        }
+    }
+
+    fn parse_sequence(&mut self, in_brace: bool) -> Option<Vec<GlobToken>> {
+        let mut tokens = Vec::new();
+        while let Some(&ch) = self.chars.get(self.pos) {
+            if in_brace && (ch == ',' || ch == '}') {
+                break;
+            }
+            match ch {
+                '*' => {
+                    while self.chars.get(self.pos) == Some(&'*') {
+                        self.pos += 1;
+                    }
+                    tokens.push(GlobToken::Star);
+                }
+                '?' => {
+                    self.pos += 1;
+                    tokens.push(GlobToken::Any);
+                }
+                '[' => tokens.push(self.parse_class()?),
+                '{' => {
+                    self.pos += 1;
+                    let mut branches = Vec::new();
+                    loop {
+                        branches.push(self.parse_sequence(true)?);
+                        match self.chars.get(self.pos) {
+                            Some(',') => self.pos += 1,
+                            Some('}') => {
+                                self.pos += 1;
+                                break;
+                            }
+                            _ => return None,
+                        }
+                    }
+                    tokens.push(GlobToken::Alternates(branches));
+                }
+                other => {
+                    self.pos += 1;
+                    tokens.push(GlobToken::Literal(other));
+                }
+            }
+        }
+        Some(tokens)
+    }
+
+    fn parse_class(&mut self) -> Option<GlobToken> {
+        self.pos += 1;
+        let negated = match self.chars.get(self.pos) {
+            Some('!') | Some('^') => {
+                self.pos += 1;
+                true
+            }
+            _ => false,
+        };
+        let mut ranges: Vec<(char, char)> = Vec::new();
+        let mut first = true;
+        let mut in_range = false;
+        loop {
+            let c = *self.chars.get(self.pos)?;
+            if c == ']' && !first {
+                self.pos += 1;
+                break;
+            }
+            if c == '[' && !in_range && self.chars.get(self.pos + 1) == Some(&':') {
+                if let Some(posix) = self.try_parse_posix() {
+                    ranges.extend_from_slice(posix);
+                    in_range = false;
+                    first = false;
+                    continue;
+                }
+            }
+            self.pos += 1;
+            match c {
+                ']' => ranges.push((']', ']')),
+                '-' if first => ranges.push(('-', '-')),
+                '-' if in_range => {
+                    let last = ranges.last_mut()?;
+                    last.1 = '-';
+                    if last.1 < last.0 {
+                        return None;
+                    }
+                    in_range = false;
+                }
+                '-' => in_range = true,
+                c => {
+                    if in_range {
+                        let last = ranges.last_mut()?;
+                        last.1 = c;
+                        if last.1 < last.0 {
+                            return None;
+                        }
+                    } else {
+                        ranges.push((c, c));
+                    }
+                    in_range = false;
+                }
+            }
+            first = false;
+        }
+        if in_range {
+            ranges.push(('-', '-'));
+        }
+        let contains_dot = ranges
+            .iter()
+            .any(|(start, end)| *start <= '.' && '.' <= *end);
+        let matches_dot = if negated { !contains_dot } else { contains_dot };
+        let explicit_dot = !negated && matches_dot;
+        Some(GlobToken::Class {
+            matches_dot,
+            explicit_dot,
+        })
+    }
+
+    fn try_parse_posix(&mut self) -> Option<&'static [(char, char)]> {
+        let mut idx = self.pos + 2;
+        let mut name = String::new();
+        loop {
+            match self.chars.get(idx).copied() {
+                Some(':') if self.chars.get(idx + 1) == Some(&']') => {
+                    let ranges = posix_class_ranges(&name)?;
+                    self.pos = idx + 2;
+                    return Some(ranges);
+                }
+                Some(c) if c.is_ascii_lowercase() && name.len() < 8 => {
+                    name.push(c);
+                    idx += 1;
+                }
+                _ => return None,
+            }
+        }
+    }
+}
+
+fn posix_class_ranges(name: &str) -> Option<&'static [(char, char)]> {
+    Some(match name {
+        "alnum" => &[('0', '9'), ('A', 'Z'), ('a', 'z')],
+        "alpha" => &[('A', 'Z'), ('a', 'z')],
+        "blank" => &[('\t', '\t'), (' ', ' ')],
+        "cntrl" => &[('\x00', '\x1f'), ('\x7f', '\x7f')],
+        "digit" => &[('0', '9')],
+        "graph" => &[('!', '~')],
+        "lower" => &[('a', 'z')],
+        "print" => &[(' ', '~')],
+        "punct" => &[('!', '/'), (':', '@'), ('[', '`'), ('{', '~')],
+        "space" => &[('\t', '\r'), (' ', ' ')],
+        "upper" => &[('A', 'Z')],
+        "xdigit" => &[('0', '9'), ('A', 'F'), ('a', 'f')],
+        _ => return None,
+    })
+}
+
+fn apply_sequence(tokens: &[GlobToken], start: &[bool; 6]) -> [bool; 6] {
+    let mut states = *start;
+    for token in tokens {
+        states = match token {
+            GlobToken::Literal('.') => {
+                let mut next = [false; 6];
+                for len in 0..2 {
+                    for explicit in 0..2 {
+                        if states[len * 2 + explicit] {
+                            next[(len + 1) * 2 + 1] = true;
+                        }
+                    }
+                }
+                next
+            }
+            GlobToken::Literal(_) => [false; 6],
+            GlobToken::Any
+            | GlobToken::Class {
+                matches_dot: true, ..
+            } => {
+                let explicit_dot = matches!(
+                    token,
+                    GlobToken::Class {
+                        explicit_dot: true,
+                        ..
+                    }
+                );
+                let mut next = [false; 6];
+                for len in 0..2 {
+                    for explicit in 0..2 {
+                        if states[len * 2 + explicit] {
+                            next[(len + 1) * 2 + (explicit | usize::from(explicit_dot))] = true;
+                        }
+                    }
+                }
+                next
+            }
+            GlobToken::Class {
+                matches_dot: false, ..
+            } => [false; 6],
+            GlobToken::Star => {
+                let mut next = [false; 6];
+                for len in 0..=2 {
+                    for explicit in 0..2 {
+                        if states[len * 2 + explicit] {
+                            for target_len in len..=2 {
+                                next[target_len * 2 + explicit] = true;
+                            }
+                        }
+                    }
+                }
+                next
+            }
+            GlobToken::Alternates(branches) => {
+                let mut merged = [false; 6];
+                for branch in branches {
+                    let result = apply_sequence(branch, &states);
+                    for (index, matched) in result.iter().enumerate() {
+                        merged[index] |= *matched;
+                    }
+                }
+                merged
+            }
+        };
+        if !states.iter().any(|matched| *matched) {
+            break;
+        }
+    }
+    states
+}
+
+fn component_matches_dot_component(component: &str) -> Option<bool> {
+    let tokens = ComponentParser::new(component).parse()?;
+    let mut start = [false; 6];
+    start[0] = true;
+    let states = apply_sequence(&tokens, &start);
+    Some(states[3] || states[5])
+}
+
 fn check_confined_glob(pattern: &str) -> Result<(), GlobCheckError> {
     if pattern.trim().is_empty()
         || pattern.contains('\0')
@@ -53,30 +315,22 @@ fn check_confined_glob(pattern: &str) -> Result<(), GlobCheckError> {
     {
         return Err(GlobCheckError::Escape);
     }
-    for component in pattern.split('/') {
-        if component.is_empty() {
-            continue;
-        }
-        if component == "." || component == ".." {
-            return Err(GlobCheckError::Escape);
-        }
-        let Ok(glob) = globset::GlobBuilder::new(component)
-            .literal_separator(true)
-            .build()
-        else {
-            return Err(GlobCheckError::Invalid);
-        };
-        let matcher = glob.compile_matcher();
-        if matcher.is_match(".") || matcher.is_match("..") {
-            return Err(GlobCheckError::Escape);
-        }
-    }
     if globset::GlobBuilder::new(pattern)
         .literal_separator(true)
         .build()
         .is_err()
     {
         return Err(GlobCheckError::Invalid);
+    }
+    for component in pattern.split('/') {
+        if component.is_empty() {
+            continue;
+        }
+        match component_matches_dot_component(component) {
+            Some(true) => return Err(GlobCheckError::Escape),
+            Some(false) => {}
+            None => return Err(GlobCheckError::Invalid),
+        }
     }
     Ok(())
 }
@@ -1603,5 +1857,23 @@ pub fn validate_source(source: &str) -> ValidationResult {
             manifest: None,
             diagnostics: vec![diagnostic],
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compiled_glob_probe_assumption_misclassifies_wildcards() {
+        let matcher = globset::GlobBuilder::new("*")
+            .literal_separator(true)
+            .build()
+            .expect("glob")
+            .compile_matcher();
+        assert!(matcher.is_match("."), "wildcard probe matches dot");
+        assert!(matcher.is_match(".."), "wildcard probe matches dotdot");
+        assert!(check_confined_glob("*").is_ok());
+        assert!(check_confined_glob("**").is_ok());
     }
 }

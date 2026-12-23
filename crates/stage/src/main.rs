@@ -2136,13 +2136,13 @@ fn cmd_doctor(
             let socket_present = config.socket_path().exists();
             if socket_present {
                 checks.push(
-                    DoctorCheck::pass("daemon_socket", "daemon", "daemon socket present")
+                    DoctorCheck::pass("daemon.socket", "daemon", "daemon socket present")
                         .with_details(json!({"present": true})),
                 );
             } else {
                 checks.push(
                     DoctorCheck::warn_summary(
-                        "daemon_socket",
+                        "daemon.socket",
                         "daemon",
                         Some(ErrorCode::DaemonUnavailable),
                         "daemon socket not present",
@@ -2190,7 +2190,7 @@ fn cmd_doctor(
                     "evidence cleanup markers not checked without host config",
                 ),
                 (
-                    "daemon_socket",
+                    "daemon.socket",
                     "daemon",
                     "daemon socket not checked without host config",
                 ),
@@ -2790,7 +2790,6 @@ fn main() {
     let cli = match Cli::try_parse_from(&args) {
         Ok(cli) => cli,
         Err(error) => {
-            let _ = &error;
             use clap::error::ErrorKind;
             if matches!(
                 error.kind(),
