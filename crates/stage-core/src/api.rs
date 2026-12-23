@@ -1,3 +1,4 @@
+#![allow(clippy::result_large_err)]
 //! Shared protocol v2 operation registry, envelopes, limits and schema validation.
 //!
 //! CLI, RPC and MCP all consume these descriptors and envelopes so machines never parse prose.
@@ -211,7 +212,86 @@ impl OperationDescriptor {
     }
 
     pub fn output_schema_value(&self) -> Value {
-        serde_json::from_str(self.output_schema).unwrap_or_else(|_| json!({"type": "object"}))
+        let mut schema = serde_json::from_str::<Value>(self.output_schema)
+            .unwrap_or_else(|_| json!({"type": "object"}));
+        let cap_def = json!({
+            "type": "object",
+            "required": ["status"],
+            "additionalProperties": false,
+            "properties": {
+                "status": {"type": "string", "enum": ["available", "unavailable", "unprobed"]},
+                "fidelity": {"type": ["string", "null"], "enum": ["native", "emulated", null]},
+                "expected_fidelity": {
+                    "type": ["string", "null"],
+                    "enum": ["native", "emulated", "none", null]
+                },
+                "mechanism": {"type": ["string", "null"]},
+                "observation_source": {"type": ["string", "null"]},
+                "reason": {"type": ["string", "null"]}
+            }
+        });
+        let cap_map = json!({
+            "type": "object",
+            "additionalProperties": {"$ref": "#/$defs/capabilityResult"}
+        });
+        if let Some(object) = schema.as_object_mut() {
+            if let Some(defs) = object.get_mut("$defs").and_then(Value::as_object_mut) {
+                defs.insert(String::from("capabilityResult"), cap_def);
+            } else {
+                object.insert(String::from("$defs"), json!({"capabilityResult": cap_def}));
+            }
+            if matches!(
+                self.name,
+                "modes.list" | "tests.run" | "runs.start" | "runs.show" | "runs.wait" | "runs.list"
+            ) {
+                let result_properties = match self.name {
+                    "modes.list" => json!({
+                        "modes": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "capability_results": cap_map.clone(),
+                                    "capabilities": cap_map.clone()
+                                }
+                            }
+                        },
+                        "capability_results": cap_map.clone(),
+                        "capabilities": cap_map.clone()
+                    }),
+                    "tests.run" | "runs.start" | "runs.show" | "runs.wait" | "runs.list" => json!({
+                        "capability_results": cap_map.clone(),
+                        "capabilities": cap_map.clone(),
+                        "runs": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "capability_results": cap_map.clone(),
+                                    "capabilities": cap_map.clone()
+                                }
+                            }
+                        },
+                        "result": {
+                            "type": "object",
+                            "properties": {
+                                "capability_results": cap_map.clone(),
+                                "capabilities": cap_map.clone()
+                            }
+                        }
+                    }),
+                    _ => json!({}),
+                };
+                let properties = object.get_mut("properties").and_then(Value::as_object_mut);
+                if let Some(properties) = properties {
+                    properties.insert(
+                        String::from("result"),
+                        json!({"type": "object", "properties": result_properties}),
+                    );
+                }
+            }
+        }
+        schema
     }
 
     pub fn mcp_input_schema(&self) -> Value {
@@ -1152,6 +1232,7 @@ pub fn schemas() -> BTreeMap<String, u32> {
     map.insert(String::from("plan"), 1);
     map.insert(String::from("run"), 1);
     map.insert(String::from("operation"), 1);
+    map.insert(String::from("capability"), 1);
     map
 }
 

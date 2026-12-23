@@ -520,6 +520,36 @@ fn matrix_host_facts(now_unix: u64) -> HostFacts {
             ObservationSource::HostProbe,
             now_unix,
         ),
+        gui_session: Observation::observed(true, ObservationSource::HostProbe, now_unix),
+        launch_services: Observation::observed(true, ObservationSource::HostProbe, now_unix),
+        screenshot_capture: Observation::observed(true, ObservationSource::HostProbe, now_unix),
+        recording_capture: Observation::observed(true, ObservationSource::HostProbe, now_unix),
+        accessibility: Observation::observed(true, ObservationSource::HostProbe, now_unix),
+        pointer_input: Observation::observed(true, ObservationSource::HostProbe, now_unix),
+        keyboard_input: Observation::observed(true, ObservationSource::HostProbe, now_unix),
+        text_input: Observation::observed(true, ObservationSource::HostProbe, now_unix),
+        cursor_readback: Observation::observed(true, ObservationSource::HostProbe, now_unix),
+        pasteboard: Observation::observed(true, ObservationSource::HostProbe, now_unix),
+        notifications: Observation::observed(true, ObservationSource::HostProbe, now_unix),
+        locale_support: Observation::observed(true, ObservationSource::HostProbe, now_unix),
+        loopback_network: Observation::observed(true, ObservationSource::HostProbe, now_unix),
+        virtual_display_support: Observation::observed(
+            true,
+            ObservationSource::HostProbe,
+            now_unix,
+        ),
+        isolated_account: Observation::observed(true, ObservationSource::HostProbe, now_unix),
+        external_network: Observation::observed(false, ObservationSource::HostProbe, now_unix),
+        audio_output: Observation::observed(false, ObservationSource::HostProbe, now_unix),
+        adapter_handshake: Observation::observed(true, ObservationSource::HostProbe, now_unix),
+        tcc: Observation::observed(
+            stage_core::mode::TccFacts {
+                owner_approved_grants: true,
+                helper_seeding: true,
+            },
+            ObservationSource::HostProbe,
+            now_unix,
+        ),
         ..HostFacts::default()
     };
     for mode_id in ModeId::ALL {

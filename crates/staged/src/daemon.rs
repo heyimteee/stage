@@ -721,9 +721,7 @@ impl DaemonInner {
 
     pub fn emit_event(&self, event: EventV2) -> Result<EventV2, StageError> {
         let now = self.now();
-        self.events
-            .append(event, now)
-            .map_err(|error| event_log_error(error))
+        self.events.append(event, now).map_err(event_log_error)
     }
 
     pub fn last_event_seq(&self) -> u64 {
@@ -743,6 +741,7 @@ impl DaemonInner {
             .with_protocol(PROTOCOL_VERSION, request.id.clone())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn failure_envelope(
         &self,
         op: &str,
@@ -844,6 +843,7 @@ pub fn outcome_status_label(outcome: &RunOutcome) -> (String, String, i32) {
     (status, result.as_str().to_owned(), outcome.verdict.rc)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn run_meta_for(
     run_id: &str,
     operation: &str,

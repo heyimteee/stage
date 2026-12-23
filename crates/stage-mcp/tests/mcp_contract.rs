@@ -1,4 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#![allow(clippy::result_large_err)]
 
 use serde_json::{json, Value};
 use stage_core::mode::ModeId;
@@ -266,6 +267,20 @@ fn mcp_stdio_initialize_tools_pagination_schemas_annotations_and_exclusions() {
         .find(|tool| tool["name"] == "stage_modes")
         .unwrap();
     assert_eq!(modes["annotations"]["readOnlyHint"], true);
+    assert_eq!(
+        modes["outputSchema"]["$defs"]["capabilityResult"]["properties"]["status"]["enum"],
+        json!(["available", "unavailable", "unprobed"])
+    );
+    assert!(modes["outputSchema"]["properties"]["result"]["properties"]
+        ["capability_results"]
+        .is_object());
+    let test_tool = tools
+        .iter()
+        .find(|tool| tool["name"] == "stage_test")
+        .unwrap();
+    assert!(test_tool["outputSchema"]["properties"]["result"]["properties"]
+        ["capability_results"]
+        .is_object());
 
     let invalid = h.call_tool(20, "stage_click", json!({"x": 1}));
     assert_eq!(invalid["error"]["code"], -32602, "{invalid}");

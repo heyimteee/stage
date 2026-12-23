@@ -1,4 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#![allow(clippy::result_large_err)]
 
 use serde_json::{json, Value};
 use stage_core::api::Limits;
@@ -282,6 +283,13 @@ fn managed_tests_run_replays_idempotency_conflicts_fail_closed_and_records_event
     assert_eq!(first["operation"], "tests.run");
     assert_eq!(first["result"]["work_result"], "pass");
     assert_eq!(first["result"]["result"], "pass");
+    assert_eq!(
+        first["result"]["capability_results"]["gui"]["status"],
+        "available"
+    );
+    assert!(first["result"]["capability_results"]["gui"]
+        .get("available")
+        .is_none());
     assert_eq!(first["cleanup"]["verified"], true);
     assert_eq!(fs::read_to_string(&counter).unwrap().lines().count(), 1);
 
@@ -434,13 +442,85 @@ fn managed_tests_run_supports_detach_wait_cancel_timeout_and_matrix() {
     let runs = matrix["result"]["runs"].as_array().unwrap();
     assert_eq!(runs.len(), 3);
     let mut modes = Vec::new();
+    let mut capability_keys: Vec<Vec<String>> = Vec::new();
+    let mut available: Vec<Vec<String>> = Vec::new();
     for run in runs {
         assert_eq!(run["result"], "pass", "{run}");
         modes.push(run["mode"].as_str().unwrap().to_owned());
-        assert!(run["capabilities"].is_object());
+        let caps = run["capabilities"]
+            .as_object()
+            .unwrap_or_else(|| panic!("capabilities missing: {run}"));
+        let mut keys: Vec<String> = caps.keys().cloned().collect();
+        keys.sort();
+        let mut available_caps = Vec::new();
+        for (capability, result) in caps {
+            assert!(
+                result.get("available").is_none(),
+                "capability result must be tri-state without boolean available: {result}"
+            );
+            match result["status"].as_str() {
+                Some("available") => {
+                    let fidelity = result["fidelity"].as_str().unwrap_or("");
+                    assert!(
+                        fidelity == "native" || fidelity == "emulated",
+                        "capability {capability} in mode {} lacks recorded fidelity: {result}",
+                        run["mode"]
+                    );
+                    assert!(
+                        result["mechanism"].as_str().is_some(),
+                        "capability {capability} lacks mechanism: {result}"
+                    );
+                    available_caps.push(capability.clone());
+                }
+                Some("unavailable") => {
+                    assert!(
+                        result["reason"].as_str().is_some(),
+                        "unavailable capability {capability} lacks reason: {result}"
+                    );
+                }
+                other => panic!("unexpected capability status {other:?}: {result}"),
+            }
+        }
+        for required in ["gui", "clipboard"] {
+            assert_eq!(caps[required]["status"], "available", "{run}");
+            assert!(
+                matches!(
+                    caps[required]["fidelity"].as_str(),
+                    Some("native" | "emulated")
+                ),
+                "{run}"
+            );
+        }
+        available_caps.sort();
+        assert_eq!(run["capability_results"], run["capabilities"]);
+        capability_keys.push(keys);
+        available.push(available_caps);
     }
     modes.sort();
     assert_eq!(modes, vec!["bare", "shadow", "twin"]);
+    assert_eq!(capability_keys[0], capability_keys[1]);
+    assert_eq!(capability_keys[1], capability_keys[2]);
+    let isolation_only = [
+        "isolated-session",
+        "tcc-isolated",
+        "full-sip",
+        "bare-trim",
+        "virtual-display",
+    ];
+    for index in 0..available.len() {
+        for other in (index + 1)..available.len() {
+            for capability in available[index].iter().chain(available[other].iter()) {
+                let in_first = available[index].contains(capability);
+                let in_second = available[other].contains(capability);
+                if in_first != in_second {
+                    assert!(
+                        isolation_only.contains(&capability.as_str()),
+                        "non-mode-dependent capability {capability} differed between modes"
+                    );
+                }
+            }
+        }
+    }
     assert_eq!(fs::read_to_string(&counter).unwrap().lines().count(), 3);
 
     let detached = call(
@@ -722,5 +802,224 @@ fn rate_limits_bound_subscriptions_and_input_ops() {
             .as_u64()
             .unwrap()
             >= 1
+    );
+}
+
+#[test]
+fn slow_subscriber_is_disconnected_with_cursor_expired_and_expired_subscribe_fails_closed() {
+    use stage_core::events_v2::EventV2;
+    use stage_core::evidence_v2::EventCategoryV2;
+
+    let h = start_harness_with("slow", &[ModeId::Twin], |config| {
+        config.limits.max_subscriptions = 2;
+        config.limits.max_wait_ms = 5000;
+        config.limits.subscriber_queue_frames = 1;
+        config.event_log.subscriber_queue_frames = 1;
+    });
+    let (mut stream, mut reader) = connect(&h.socket);
+    assert_eq!(hello(&mut stream, &mut reader, 2)["ok"], true);
+    send(
+        &mut stream,
+        &json!({
+            "op": "events.subscribe",
+            "id": "slow",
+            "params": {"since_seq": 0, "wait_ms": 3000, "heartbeat_ms": 3000},
+        }),
+    );
+    assert_eq!(read_line(&mut reader)["type"], "ack");
+    let padding = "x".repeat(512 * 1024);
+    let first = EventV2::new(
+        h.inner().now(),
+        0,
+        "run.started",
+        EventCategoryV2::Run,
+        "large frame one",
+    )
+    .with_data(json!({"padding": padding}));
+    let second = EventV2::new(
+        h.inner().now(),
+        0,
+        "run.finalized",
+        EventCategoryV2::Run,
+        "large frame two",
+    )
+    .with_data(json!({"padding": padding}));
+    let third = EventV2::new(
+        h.inner().now(),
+        0,
+        "run.finalized",
+        EventCategoryV2::Run,
+        "large frame three",
+    )
+    .with_data(json!({"padding": padding}));
+    // The subscriber is not reading yet; bounded queue must overflow without blocking producers.
+    h.inner().events.append(first, h.inner().now()).unwrap();
+    h.inner().events.append(second, h.inner().now()).unwrap();
+    h.inner().events.append(third, h.inner().now()).unwrap();
+    let mut saw_error = false;
+    for _ in 0..4 {
+        let frame = read_line(&mut reader);
+        if frame["type"] == "error" {
+            assert_eq!(frame["errors"][0]["code"], "events.cursor_expired");
+            assert!(frame["retry_after_ms"].as_u64().is_some());
+            saw_error = true;
+            break;
+        }
+    }
+    assert!(
+        saw_error,
+        "slow subscriber was not disconnected with cursor_expired"
+    );
+    drop(stream);
+
+    // Initial cursor below the retained floor is rejected on subscribe.
+    let h2 = start_harness_with("subscribe-expired", &[ModeId::Twin], |config| {
+        config.event_log.max_active_bytes = 600;
+        config.event_log.max_archives = 1;
+    });
+    for index in 0..6 {
+        let response = call(
+            &h2.socket,
+            json!({
+                "op": "approvals.request",
+                "id": format!("approval-{index}"),
+                "owner": "agent-a",
+                "params": {"kind": "helper_action", "summary": format!("request {index} with padding text")},
+            }),
+        );
+        assert_eq!(response["ok"], true);
+    }
+    let (mut stream, mut reader) = connect(&h2.socket);
+    assert_eq!(hello(&mut stream, &mut reader, 2)["ok"], true);
+    send(
+        &mut stream,
+        &json!({
+            "op": "events.subscribe",
+            "id": "expired-sub",
+            "params": {"since_seq": 0, "wait_ms": 100},
+        }),
+    );
+    let frame = read_line(&mut reader);
+    assert_eq!(frame["type"], "error");
+    assert_eq!(frame["errors"][0]["code"], "events.cursor_expired");
+    assert_eq!(
+        frame["errors"][0]["details"]["retained_from_seq"],
+        frame["errors"][0]["details"]["retained_from_seq"]
+    );
+}
+
+#[test]
+fn low_level_runs_start_requires_ready_stage_and_runs_tests_and_exec() {
+    let h = start_harness("lowlevel");
+    let project = h.root.join("project");
+    write_fixture(
+        &project,
+        &[(
+            "tests/smoke.sh",
+            "#!/bin/sh\nset -eu\necho run >> \"$COUNTER_FILE\"\nexit 0\n",
+        )],
+    );
+    let counter = h.root.join("counter.txt");
+    let file = write_stagefile(&project, &counter, false);
+    let not_ready = call(
+        &h.socket,
+        json!({
+            "op": "runs.start",
+            "id": "not-ready",
+            "owner": "agent-a",
+            "params": {"file": file.to_string_lossy(), "test": "smoke", "wait": true},
+        }),
+    );
+    assert_eq!(not_ready["ok"], false, "{not_ready}");
+    assert_eq!(not_ready["errors"][0]["code"], "session.not_up");
+    assert_eq!(not_ready["errors"][0]["class"], "environment_failure");
+
+    let up = call(
+        &h.socket,
+        json!({
+            "op": "stages.up",
+            "id": "up",
+            "owner": "agent-a",
+            "params": {"stage": "demo", "mode": "twin"},
+        }),
+    );
+    assert_eq!(up["ok"], true, "{up}");
+    let started = call(
+        &h.socket,
+        json!({
+            "op": "runs.start",
+            "id": "low",
+            "owner": "agent-a",
+            "params": {
+                "file": file.to_string_lossy(),
+                "stage": "demo",
+                "test": "smoke",
+                "wait": true,
+            },
+        }),
+    );
+    assert_eq!(started["ok"], true, "{started}");
+    assert_eq!(started["result"]["result"], "pass");
+    assert_eq!(started["result"]["tests"][0]["status"], "pass");
+    assert_eq!(fs::read_to_string(&counter).unwrap().lines().count(), 1);
+    let run_id = started["run_id"].as_str().unwrap();
+    let shown = call(
+        &h.socket,
+        json!({"op": "runs.show", "id": "show", "params": {"run_id": run_id}}),
+    );
+    assert_eq!(shown["ok"], true, "{shown}");
+    assert_eq!(shown["result"]["operation"], "runs.start");
+    let exec = call(
+        &h.socket,
+        json!({
+            "op": "runs.start",
+            "id": "low-exec",
+            "owner": "agent-a",
+            "params": {
+                "file": file.to_string_lossy(),
+                "stage": "demo",
+                "exec": {"argv": ["/bin/true"], "name": "noop"},
+                "wait": true,
+            },
+        }),
+    );
+    assert_eq!(exec["ok"], true, "{exec}");
+    assert_eq!(exec["result"]["result"], "pass");
+    let down = call(
+        &h.socket,
+        json!({
+            "op": "stages.down",
+            "id": "down",
+            "owner": "agent-a",
+            "params": {"stage": "demo"},
+        }),
+    );
+    assert_eq!(down["ok"], true, "{down}");
+}
+
+#[test]
+fn oversized_protocol_frame_is_rejected_and_closed_without_mutation() {
+    let h = start_harness_with("frame", &[ModeId::Twin], |config| {
+        config.limits.max_request_bytes = 256;
+    });
+    let (mut stream, mut reader) = connect(&h.socket);
+    assert_eq!(hello(&mut stream, &mut reader, 2)["ok"], true);
+    send(
+        &mut stream,
+        &json!({
+            "op": "stages.up",
+            "id": "big",
+            "owner": "agent-a",
+            "params": {"stage": "demo", "mode": "twin", "padding": "x".repeat(1024)},
+        }),
+    );
+    let response = read_line(&mut reader);
+    assert_eq!(response["ok"], false);
+    assert_eq!(response["errors"][0]["code"], "request.invalid");
+    let mut trailing = String::new();
+    let read = std::io::Read::read_to_string(&mut reader, &mut trailing);
+    assert!(
+        read.is_err() || trailing.is_empty(),
+        "oversized frame must close connection"
     );
 }

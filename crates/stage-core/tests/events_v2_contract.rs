@@ -45,7 +45,7 @@ fn cleanup(root: &Path) {
 fn append_assigns_monotonic_seq_persists_durably_and_replays_with_cursors() {
     let root = temp_root("replay");
     let log = EventLog::new(&root);
-    let events = vec![
+    let events = [
         log.append(event("lease.acquired", EventCategoryV2::Lease, 0), 1000)
             .unwrap(),
         log.append(event("stage.transitioned", EventCategoryV2::Stage, 0), 1001)
@@ -120,7 +120,7 @@ fn rotation_retains_floor_and_rejects_expired_cursors_with_fresh_cursor() {
     for index in 0..8 {
         let mut item = event("test.finished", EventCategoryV2::Run, index);
         item.data = json!({"padding": "x".repeat(80)});
-        log.append(item, 1000 + index as u64).unwrap();
+        log.append(item, 1000 + index).unwrap();
     }
     let archives: Vec<_> = fs::read_dir(&root)
         .unwrap()

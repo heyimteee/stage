@@ -1,3 +1,4 @@
+#![allow(clippy::result_large_err)]
 //! Centralized durable filesystem primitives.
 //!
 //! Production crates must route state, journal, event and evidence mutations through these

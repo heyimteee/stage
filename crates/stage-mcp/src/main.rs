@@ -246,17 +246,14 @@ impl McpServer {
         let idempotency_key = arguments
             .remove("idempotency_key")
             .and_then(|value| value.as_str().map(str::to_owned));
-        if descriptor.name == "tests.run" {
-            if !arguments.contains_key("wait") {
-                arguments.insert(String::from("wait"), json!(false));
-            }
+        if descriptor.name == "tests.run" && !arguments.contains_key("wait") {
+            arguments.insert(String::from("wait"), json!(false));
         }
-        if let Some(client_name) = arguments.remove("client_name") {
-            if self.owner == "mcp" {
-                if let Some(name) = client_name.as_str() {
-                    self.owner = format!("mcp:{name}");
-                }
-            }
+        let client_name = arguments
+            .remove("client_name")
+            .and_then(|value| value.as_str().map(str::to_owned));
+        if let (true, Some(name)) = (self.owner == "mcp", client_name) {
+            self.owner = format!("mcp:{name}");
         }
         let response = self.call_daemon(
             descriptor.name,

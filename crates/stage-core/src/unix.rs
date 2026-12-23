@@ -1,3 +1,4 @@
+#![allow(clippy::result_large_err)]
 //! Safe Unix peer credential helpers.
 
 use std::os::unix::net::UnixStream;
@@ -11,7 +12,7 @@ pub fn peer_uid(stream: &UnixStream) -> Result<u32, StageError> {
         let credentials =
             nix::sys::socket::getsockopt(stream, nix::sys::socket::sockopt::PeerCredentials)
                 .map_err(peer_error)?;
-        return Ok(credentials.uid());
+        Ok(credentials.uid())
     }
     #[cfg(any(
         target_os = "macos",

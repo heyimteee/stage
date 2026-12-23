@@ -25,8 +25,8 @@ use stage_core::stagefile::{
 };
 use stage_core::store;
 use stage_engine::engine::{
-    LifecycleOutcome, LifecycleRequest, LowLevelExec, LowLevelRunOutcome, LowLevelRunRequest,
-    RecoveryReport, TestRunRequest,
+    LifecycleRequest, LowLevelExec, LowLevelRunOutcome, LowLevelRunRequest, RecoveryReport,
+    TestRunRequest,
 };
 use stage_engine::journal::Journal;
 use stage_engine::locks::HostLease;
@@ -354,6 +354,7 @@ fn next_op_id(inner: &DaemonInner, prefix: &str) -> String {
     format!("op-{}-{}-{seq}", prefix, inner.now())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_stage_event(
     inner: &DaemonInner,
     request: &RpcRequest,
@@ -379,6 +380,7 @@ fn emit_stage_event(
     inner.emit_event(event)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_run_event(
     inner: &DaemonInner,
     request: &RpcRequest,
@@ -404,6 +406,88 @@ fn emit_run_event(
         event = event.with_error(error);
     }
     inner.emit_event(event)
+}
+
+fn replay_stored_response(
+    inner: &Arc<DaemonInner>,
+    mut stored: Value,
+    request: &RpcRequest,
+) -> Value {
+    let detached_run_id = {
+        let ok = stored.get("ok").and_then(Value::as_bool) == Some(true);
+        let result = stored.get("result").cloned().unwrap_or(Value::Null);
+        if ok && result.get("state").and_then(Value::as_str) == Some("running") {
+            result
+                .get("run_id")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        } else {
+            None
+        }
+    };
+    if let Some(run_id) = detached_run_id {
+        if let Some(handle) = find_handle(inner, &run_id) {
+            if let Some(finished) = handle.snapshot() {
+                let mut envelope = finished.envelope;
+                envelope = envelope.with_protocol(PROTOCOL_VERSION, request.id.clone());
+                envelope.replayed = Some(true);
+                return api::envelope_json(&envelope);
+            }
+        } else if let Some(view) = persisted_run_view(inner, &run_id) {
+            let state = view
+                .get("state")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            if state != "running" {
+                if let Some(mut envelope) = view.get("envelope").cloned() {
+                    if envelope.get("errors").and_then(Value::as_array).is_some() {
+                        if let Some(object) = envelope.as_object_mut() {
+                            object
+                                .insert(String::from("protocol_version"), json!(PROTOCOL_VERSION));
+                            if let Some(id) = &request.id {
+                                object.insert(String::from("id"), json!(id));
+                            }
+                            object.insert(String::from("replayed"), json!(true));
+                        }
+                        return envelope;
+                    }
+                }
+                let mut error = StageError::new(
+                    ErrorCode::DaemonStateStale,
+                    Phase::Report,
+                    format!(
+                        "reconciled run '{run_id}' ended in state '{state}' after daemon restart; inspect runs.show/events before retrying"
+                    ),
+                );
+                error.details = json!({
+                    "run_id": run_id,
+                    "state": state,
+                    "result": view.get("result"),
+                    "reconciled": true,
+                });
+                let envelope = inner.failure_envelope(
+                    request.op.as_str(),
+                    request,
+                    Some(run_id),
+                    vec![error],
+                    None,
+                    None,
+                    Some(view),
+                );
+                let mut envelope = envelope;
+                envelope.replayed = Some(true);
+                return api::envelope_json(&envelope);
+            }
+        }
+    }
+    if let Some(object) = stored.as_object_mut() {
+        object.insert(String::from("protocol_version"), json!(PROTOCOL_VERSION));
+        if let Some(id) = &request.id {
+            object.insert(String::from("id"), json!(id));
+        }
+        object.insert(String::from("replayed"), json!(true));
+    }
+    stored
 }
 
 pub fn dispatch(inner: &Arc<DaemonInner>, request: &RpcRequest, peer_uid: u32) -> Value {
@@ -510,15 +594,8 @@ pub fn dispatch(inner: &Arc<DaemonInner>, request: &RpcRequest, peer_uid: u32) -
             .idempotency
             .begin(peer_uid, descriptor.name, key, &params_hash, inner.now())
         {
-            Ok(crate::idempotency::IdempotencyStart::Replay(mut stored)) => {
-                if let Some(object) = stored.as_object_mut() {
-                    object.insert(String::from("protocol_version"), json!(PROTOCOL_VERSION));
-                    if let Some(id) = &request.id {
-                        object.insert(String::from("id"), json!(id));
-                    }
-                    object.insert(String::from("replayed"), json!(true));
-                }
-                return stored;
+            Ok(crate::idempotency::IdempotencyStart::Replay(stored)) => {
+                return replay_stored_response(inner, stored, request);
             }
             Ok(crate::idempotency::IdempotencyStart::Execute(begin_token)) => {
                 token = Some(begin_token);
@@ -1302,7 +1379,6 @@ fn handle_stages_down(
         None,
     )?;
     let value = serde_json::to_value(&up).unwrap_or(Value::Null);
-    let _ = LifecycleOutcome::clone(&down);
     Ok(inner.success_envelope("stages.reset", request, None, value))
 }
 
@@ -1359,6 +1435,8 @@ fn resolve_run_timeout(inner: &DaemonInner, params: &Value) -> Result<Option<u64
     }
 }
 
+type RunExecutor = Box<dyn FnOnce(&Arc<RunHandle>) -> Result<FinishedRun, StageError> + Send>;
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_single_run(
     inner: &Arc<DaemonInner>,
@@ -1369,7 +1447,7 @@ fn spawn_single_run(
     timeout_ms: Option<u64>,
     wait: bool,
     selection: Vec<String>,
-    execute: Box<dyn FnOnce(&Arc<RunHandle>) -> Result<FinishedRun, StageError> + Send>,
+    execute: RunExecutor,
     deadline_override: Option<u64>,
 ) -> Result<ErrorEnvelope, StageError> {
     let owner = request.owner.clone().unwrap_or_default();
@@ -1509,6 +1587,20 @@ fn finish_run(
             finished.envelope.result.clone(),
         );
         finished.status = String::from("failed");
+    }
+    if operation == "tests.run" && finished.matrix.is_none() {
+        let capabilities = extract_bundle_capabilities(&finished.bundle_id, inner);
+        if capabilities.is_object() {
+            if let Some(result) = finished
+                .envelope
+                .result
+                .as_mut()
+                .and_then(Value::as_object_mut)
+            {
+                result.insert(String::from("capability_results"), capabilities.clone());
+                result.insert(String::from("capabilities"), capabilities);
+            }
+        }
     }
     finished.envelope.operation = operation.to_owned();
     finished.envelope.run_id = run_id;
@@ -1812,15 +1904,10 @@ fn spawn_matrix_run(
                     any_cleanup_failed = true;
                 }
                 let capabilities = extract_bundle_capabilities(&finished.bundle_id, &worker_inner);
-                let event_type = if finished.envelope.ok {
-                    "run.finalized"
-                } else {
-                    "run.finalized"
-                };
                 let _ignored = emit_run_event(
                     &worker_inner,
                     &worker_request,
-                    event_type,
+                    "run.finalized",
                     &worker_stage,
                     Some(mode.as_str()),
                     child_id,
@@ -1996,6 +2083,7 @@ fn matrix_summary(
         "cleanup": finished.cleanup_status,
         "cleanup_verified": finished.cleanup_verified,
         "bundle_id": finished.bundle_id,
+        "capability_results": capabilities,
         "capabilities": capabilities,
         "envelope": envelope_value,
     })
@@ -2513,9 +2601,9 @@ fn run_view_from_journal(record: &stage_engine::journal::JournalRunRecord) -> Va
     });
     let state = if !record.completed {
         "running"
-    } else if record.failure.is_some() {
-        "failed"
-    } else if envelope_value.get("ok").and_then(Value::as_bool) == Some(false) {
+    } else if record.failure.is_some()
+        || envelope_value.get("ok").and_then(Value::as_bool) == Some(false)
+    {
         "failed"
     } else {
         "completed"
@@ -2854,7 +2942,10 @@ fn handle_input(
         .capability(capability)
         .map(|item| serde_json::to_value(item).unwrap_or(Value::Null))
         .unwrap_or(Value::Null);
-    let available = observation.capability_available(capability);
+    let available = observation
+        .capability(capability)
+        .map(|result| result.status() == stage_core::mode::CapabilityStatus::Available)
+        .unwrap_or(false);
     emit_run_event(
         inner,
         request,
@@ -3173,6 +3264,18 @@ fn handle_evidence_list(
             .and_then(Value::as_str)
             .cmp(&a.get("run_id").and_then(Value::as_str))
     });
+    if let Some(cursor) = request.params.get("cursor").and_then(Value::as_str) {
+        let Some(index) = runs
+            .iter()
+            .position(|item| item.get("run_id").and_then(Value::as_str) == Some(cursor))
+        else {
+            return Err(request_error(
+                ErrorCode::RequestInvalid,
+                format!("unknown evidence cursor '{cursor}'"),
+            ));
+        };
+        runs.drain(..=index);
+    }
     let limit = request
         .params
         .get("limit")
@@ -3182,6 +3285,13 @@ fn handle_evidence_list(
         .min(inner.config.limits.max_page_size);
     let has_more = runs.len() > limit;
     runs.truncate(limit);
+    let next_cursor = if has_more {
+        runs.last()
+            .and_then(|item| item.get("run_id").and_then(Value::as_str))
+            .map(str::to_owned)
+    } else {
+        None
+    };
     Ok(inner.success_envelope(
         "evidence.list",
         request,
@@ -3190,7 +3300,7 @@ fn handle_evidence_list(
             "schema_version": 2,
             "runs": runs,
             "has_more": has_more,
-            "next_cursor": Value::Null,
+            "next_cursor": next_cursor,
         }),
     ))
 }
@@ -3247,7 +3357,10 @@ fn handle_evidence_show(
     let mut contents = serde_json::Map::new();
     for (name, file) in selected {
         if let Ok(text) = fs::read_to_string(path.join(file)) {
-            let value = serde_json::from_str(&text).unwrap_or_else(|_| Value::String(text));
+            let value = match serde_json::from_str(&text) {
+                Ok(parsed) => parsed,
+                Err(_) => Value::String(text),
+            };
             contents.insert(String::from(name), value);
         }
     }

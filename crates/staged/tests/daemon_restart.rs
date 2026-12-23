@@ -1,5 +1,6 @@
 #![cfg(feature = "fake-backend")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#![allow(clippy::result_large_err)]
 
 use serde_json::{json, Value};
 use std::fs;
@@ -99,10 +100,11 @@ fn kill_9_restart_reconciles_persisted_run_without_duplicate_side_effects() {
     fs::write(project.join("fixtures/profile/prefs.txt"), "seed\n").unwrap();
     let counter = root.join("counter.txt");
     let started = root.join("started.txt");
+    let pid_file = root.join("pid.txt");
     let script = project.join("tests/slow.sh");
     fs::write(
         &script,
-        "#!/bin/sh\nset -eu\necho start >> \"$COUNTER_FILE\"\necho started > \"$MARKER_FILE\"\nsleep 5\necho done >> \"$COUNTER_FILE\"\n",
+        "#!/bin/sh\nset -eu\necho $$ > \"$PID_FILE\"\necho start >> \"$COUNTER_FILE\"\necho started > \"$MARKER_FILE\"\nsleep 5\necho done >> \"$COUNTER_FILE\"\n",
     )
     .unwrap();
     fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
@@ -121,13 +123,15 @@ environment:
   env:
     COUNTER_FILE: {}
     MARKER_FILE: {}
+    PID_FILE: {}
 tests:
   - name: slow
     run: ./tests/slow.sh
     timeout: 20s
 "#,
         counter.to_string_lossy(),
-        started.to_string_lossy()
+        started.to_string_lossy(),
+        pid_file.to_string_lossy()
     );
     let stagefile = project.join("Stagefile.yaml");
     fs::write(&stagefile, yaml).unwrap();

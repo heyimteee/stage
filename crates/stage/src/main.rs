@@ -3860,15 +3860,14 @@ fn try_daemon_command(cli: &Cli) -> Result<Option<i32>> {
             }
             _ => Ok(None),
         },
-        Cmd::Lease { action } => match action {
-            LeaseCmd::Status => {
-                let value = client.call("leases.status", json!({}));
-                Ok(Some(print_daemon_response(cli, value, |result| {
-                    serde_json::to_string_pretty(result).unwrap_or_default()
-                })))
-            }
-            _ => Ok(None),
-        },
+        Cmd::Lease {
+            action: LeaseCmd::Status,
+        } => {
+            let value = client.call("leases.status", json!({}));
+            Ok(Some(print_daemon_response(cli, value, |result| {
+                serde_json::to_string_pretty(result).unwrap_or_default()
+            })))
+        }
         _ => Ok(None),
     }
 }

@@ -5206,6 +5206,7 @@ pub struct LifecycleOutcome {
 }
 
 impl Engine {
+    #[allow(clippy::too_many_arguments)]
     fn lifecycle_transition(
         &self,
         journal: &Journal,
@@ -6068,8 +6069,6 @@ impl Engine {
             temp_secrets_removed: Some(true),
             machine_state_drift: Some(drift),
         };
-        let cleanup_ok_before_release = clean && residual.clone().verified_clean() == false;
-        let _ignored = cleanup_ok_before_release;
         let clean_checks = clean
             && residual.session_present == Some(false)
             && residual.viewer_connected == Some(false)
@@ -6548,45 +6547,45 @@ impl Engine {
         let mut cancelled = false;
         let mut failed = false;
         let mut ran_any = false;
-        let plans: Vec<(String, Vec<String>, BTreeMap<String, String>, u64)> =
-            if let Some(exec) = &request.exec {
-                vec![(
-                    exec.name.clone(),
-                    exec.argv.clone(),
-                    BTreeMap::new(),
-                    request.timeout_ms,
-                )]
-            } else {
-                match resolve_selection(&request.plan, &request.selection) {
-                    Ok(selected) => request
-                        .plan
-                        .tests
-                        .iter()
-                        .filter(|test| selected.iter().any(|name| name == &test.name))
-                        .map(|test| {
-                            let mut argv = vec![paths
-                                .workspace
-                                .join(test.run.trim_start_matches("./"))
-                                .to_string_lossy()
-                                .into_owned()];
-                            argv.extend(test.args.clone());
-                            (test.name.clone(), argv, test.env.clone(), test.timeout_ms)
-                        })
-                        .collect(),
-                    Err(err) => {
-                        self.finish_low_level_failure(
-                            &journal,
-                            &store,
-                            &mut runtime,
-                            &request.op_id,
-                            &err,
-                            now_unix,
-                        );
-                        release();
-                        return Err(err);
-                    }
+        type PlannedJob = (String, Vec<String>, BTreeMap<String, String>, u64);
+        let plans: Vec<PlannedJob> = if let Some(exec) = &request.exec {
+            vec![(
+                exec.name.clone(),
+                exec.argv.clone(),
+                BTreeMap::new(),
+                request.timeout_ms,
+            )]
+        } else {
+            match resolve_selection(&request.plan, &request.selection) {
+                Ok(selected) => request
+                    .plan
+                    .tests
+                    .iter()
+                    .filter(|test| selected.iter().any(|name| name == &test.name))
+                    .map(|test| {
+                        let mut argv = vec![paths
+                            .workspace
+                            .join(test.run.trim_start_matches("./"))
+                            .to_string_lossy()
+                            .into_owned()];
+                        argv.extend(test.args.clone());
+                        (test.name.clone(), argv, test.env.clone(), test.timeout_ms)
+                    })
+                    .collect(),
+                Err(err) => {
+                    self.finish_low_level_failure(
+                        &journal,
+                        &store,
+                        &mut runtime,
+                        &request.op_id,
+                        &err,
+                        now_unix,
+                    );
+                    release();
+                    return Err(err);
                 }
-            };
+            }
+        };
         for (name, argv, test_env, timeout_ms) in plans {
             if cancel() {
                 cancelled = true;
@@ -6708,7 +6707,7 @@ impl Engine {
             stage: request.stage.clone(),
             mode,
             result,
-            rc: i32::from(result.exit_code()) as i32,
+            rc: result.exit_code(),
             timed_out,
             cancelled,
             tests,
