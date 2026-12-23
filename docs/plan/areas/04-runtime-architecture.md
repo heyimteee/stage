@@ -78,7 +78,7 @@ mode is independently runnable through the same operations.
 |---|---|---|---|
 | `stage-core` (existing) | pure library | config, manifest/profile types, errors, state enums, lease/lock algorithms, registry, approvals, guard, evidence schemas, RPC DTOs | perform network/process I/O or contain platform calls |
 | `stage-engine` (new crate) | pure orchestration library | operation journal, lifecycle reducer, scheduler/capacity, workspace/fixture lifecycle, cleanup planner, supervisor contract, traits for backends/probes/helpers | call macOS directly; hold global state |
-| `stage-macos` (new crate) | platform backend | account/session provider, launchd/SIP/quorum probes, trim apply/restore, TCC seeding, viewer/input driver over `stage-rfb`, helper client, console read-only probes | touch console user/apps; own lifecycle state |
+| `stage-macos` (new crate) | platform backend | account/session provider, launchd/SIP/quorum probes, trim apply/restore, TCC permission setup/seeding, viewer/input driver over `stage-rfb`, helper client, console read-only probes | touch console user/apps; own lifecycle state |
 | `staged` (new binary crate, replacing in-CLI daemon) | per-user daemon process on the Mac (LaunchAgent) | RPC server, host scheduler, engine host, operation journal owner, spawns/supervises `stage-viewerd` | block on unbounded I/O; hold root |
 | `stage-viewerd` (new binary) | per-stage viewer process on the Mac | owns exactly one RFB/Screen Sharing connection and capture/input, exposes local control socket, re-attachable across daemon restarts | decide logins/logouts or leases |
 | `stage` CLI (existing binary) | local client | argument parsing, thin RPC calls, local pure helpers, exit-code mapping | keep hidden lifecycle state |

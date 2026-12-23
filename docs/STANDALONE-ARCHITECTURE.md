@@ -20,6 +20,12 @@ profiles, a Rune GUI and a privileged helper without weakening the v0 safety rul
 listing/pruning and Shadow/composite composition are testable on Linux with temp directories and
 no Mac SSH. Platform code stays behind the Mac backend.
 
+Distribution/signing: Stage is signed with a local stable self-signed code-signing identity
+created or reused at install (in the owner's login keychain or a Stage-owned keychain) so TCC
+grants persist across Stage updates; there is no Developer ID and no notarization. Upgrade
+re-signs with the same identity, uninstall offers to remove it, and `doctor` reports identity
+presence/validity and grant state.
+
 ## 2. Daemon and socket protocol
 
 The CLI and GUI are both clients of `staged` over a local JSON-lines socket (no network listener by
@@ -77,6 +83,17 @@ changes, privileged helper actions beyond the allowlist). R21 defines a durable 
   nothing. Non-admin stages use this path instead of granting admin rights.
 - Requests are visible in the same daemon event stream as stage lifecycle and evidence, so the GUI
   approvals panel and CLI agree.
+
+Separately, shared-session macOS TCC permissions use an owner-initiated setup step (`stage
+permissions`, onboarding or `stage doctor` remediation) that triggers prompts for Stage's own
+Accessibility, Screen Recording and Input Monitoring (listen-only owner-input detector) and the
+app under test's declared permissions; approvals yield real (`native`) grants. Real runs preflight
+all required grants and never prompt (missing grants refuse before launch with "run the permission
+setup"; a prompt during a run fails the run). Shared-session denied/not-determined `tcc-isolated`
+states are emulated through the in-app adapter for app-handling tests (none for non-cooperating
+apps; OS enforcement requires `fidelity: native`); isolated accounts keep native helper seeding.
+Apps launch via LaunchServices as their own responsible process, and setup warns on ad-hoc-signed
+apps (grants reset each rebuild) recommending a stable signing identity.
 
 ## 5. Profiles and Glance `stage.toml` integration
 

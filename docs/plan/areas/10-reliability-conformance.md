@@ -258,7 +258,7 @@ all, and default requirements accept emulated delivery while `fidelity: native` 
 | App lifecycle | launch, foreground-ready signal, exit codes 0/1/42, stdout/stderr capture, crash signal (SIGSEGV), timeout exit 98 | Identical rc/output contract |
 | Artifacts & workspace | file creation, artifact collection paths, permissions, evidence bundle layout | Same schema and relative paths |
 | Driver / input parity | screenshot geometry class, click/type/key/scroll via viewer HID/in-app adapter (native) and AX fallback (emulated for pointer/keyboard/text), in-app adapter conformance in all modes (cooperating app native click/typing; emulated foreground/real-cursor/test-created dismissal), clipboard, test-scoped notification/dismiss, AX/window probe, wait | Normalized functional result equal; geometry/fidelity/mechanism/observation source declared; non-cooperating apps with no non-intrusive mechanism report `none` with clear reason |
-| Permissions/TCC | fixture permission seed, prompt behavior, denial path | Same result or declared `needs_admin`/approval path or console-session reason |
+| Permissions/TCC | owner-initiated `stage permissions` setup triggers Stage's Accessibility/Screen Recording/Input Monitoring and app declared prompts; real runs preflight all grants, refuse before launch with "run the permission setup", and never prompt (a prompt fails the run); `tcc-isolated`: native owner-approved grants and isolated helper seeding, emulated denied/not-determined via in-app adapter in shared session (app handling only; none non-cooperating app; `fidelity: native` enforcement), LaunchServices responsible process and ad-hoc app signing detection/stable-identity recommendation | Same grant/preflight/result contract and fidelity/mechanism labels across modes; isolated TCC seeding leaves system/console TCC unchanged; no prompt during runs |
 | Guard/policy | console-home access, `sudo`, protected app, launchctl other domain, name-based kill | Same refusal code 97 (`policy.*`) in all modes |
 | Capability negotiation | `physical-panel`/`hardware-notch`/refresh opt-in `fidelity: native` requirements, `full-sip`, absent host facts, non-cooperating app with no non-intrusive mechanism | `capability.missing` with required/observed fidelity, mechanism, observation source, reason before execution; zero artifacts; default accepts emulated delivery, never passes emulation as native |
 | Failure & cleanup | failing test, timeout, interrupt, crash leaves no workspace/process leak | No residual processes, files, session |
@@ -317,14 +317,16 @@ rule). Control-plane RPC p95 <50 ms on Linux; evidence prune/list <1 s for 100 b
   verdict writes, monotonic timestamps, `not_run` honesty, `console_verdict=clean` requires
   samples, composite cannot certify with missing half or age/commit mismatch, corrupt bundles are
   surfaced by `doctor --deep` (fix current silent skip), prune/retention idempotent.
-- **Package lifecycle:** signed/notarized universal package; tests on a clean disposable
-  user/snapshot: install → config init → doctor → smoke run → upgrade from previous version
-  (config/evidence/lease/approval compatibility, idempotent reinstall, helper/guard/daemon
-  upgrade) → uninstall (removes binaries/units/LaunchDaemons/stage accounts pending opt-in,
-  preserves evidence by default; `--purge` removes it) → assert no orphan processes/files/labels
-  and baseline restored. Signature/permission checks (`codesign --verify --strict`,
-  notarization, helper/guard root-only, configs 0600); no Glance-specific dependency or
-  reference-profile label in generic package.
+- **Package lifecycle:** universal package signed with a local stable self-signed code-signing
+  identity created/reused at install (no Developer ID or notarization); tests on a clean
+  disposable user/snapshot: install → config init → permissions → doctor → smoke run → upgrade
+  from previous version (config/evidence/lease/approval compatibility, idempotent reinstall,
+  re-sign with the same identity preserving TCC grants, helper/guard/daemon upgrade) → uninstall
+  (removes binaries/units/LaunchDaemons/stage accounts pending opt-in, preserves evidence by
+  default, offers identity removal; `--purge` removes it) → assert no orphan processes/files/labels
+  and baseline restored. Signature/permission checks (`codesign --verify --strict`, identity
+  presence/validity and grant state reported by `doctor`, helper/guard root-only, configs 0600);
+  no Glance-specific dependency or reference-profile label in generic package.
 - **Security/regression gates:** full R1–R8/guard regression corpus; R23 redaction; protected
   apps/bundles/labels; uid<502; console-home dynamic check; helper fail-closed on non-macOS,
   approvals self/double/expired refusal, lease wrong-owner refusal, socket 0600/no network
@@ -342,7 +344,7 @@ rule). Control-plane RPC p95 <50 ms on Linux; evidence prune/list <1 s for 100 b
 | 3 | Clean install→init→doctor→run→inspect→upgrade→uninstall acceptance on clean test host; Bare recovery flow dry-run/restore test; zero personal identifiers in package/logs |
 | 4 | Real Mac conformance parity matrix green across Shadow/Twin/Bare; capability-mismatch tests; Bare memory measured in login-safe state; evidence schema equality |
 | 5 | Full fault matrix green (Linux + mac-lab); 24 h soak + Bare ≥10 cycles; cleanup property tests; benchmark budgets pass with A/A control; security/protected-label/redaction audit clean; threat-model tests |
-| 6 | Release candidate: signed/notarized clean-machine install/uninstall; upgrade/migration; zero Glance-specific dependencies audit; full conformance + fault subset + soak/bench rerun; all beta findings resolved or explicitly accepted |
+| 6 | Release candidate: local-self-signed clean-machine install/permissions/upgrade/uninstall (same identity re-sign, identity/grant persistence, identity-removal offer); migration; zero Glance-specific dependencies audit; full conformance + fault subset + soak/bench rerun; all beta findings resolved or explicitly accepted |
 
 **Area exit criteria:** conformance suite covers ≥30 catalog cases with 100% pass/declared skip
 in all three modes; 12 fault classes each have automated assertions; property suite 10k cases
@@ -363,8 +365,9 @@ writing; all failure paths recover without manual terminal repair.
   memory measurement, evidence schema parity.
 - **Sprint 5:** full fault-injection matrix, soak, cleanup property tests, benchmarks
   calibrated with A/A, security/redaction/protected-label audit, threat-model verification.
-- **Sprint 6:** packaging/notarization clean-machine acceptance, upgrade/migration, release
-  candidate full gate, zero-Glance-dependency audit.
+- **Sprint 6:** local-self-signed packaging clean-machine acceptance (identity create/reuse/re-sign/
+  removal, TCC grant persistence, permission setup), upgrade/migration, release candidate full
+  gate, zero-Glance-dependency audit.
 
 ## 9. Risks, resolved decisions and dependencies
 

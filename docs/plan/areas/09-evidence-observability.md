@@ -11,8 +11,8 @@ Own:
 
 - The **run evidence bundle** written for every run in every mode (Shadow, Twin, Bare), one schema
   and directory layout, with per-test results distinct from the run result and error/cleanup state.
-- **Provenance and fingerprinting**: immutable input hashes/lockfile identity, app artifact identity,
-  Stage build identity, mode/isolation/SIP/capability/display fingerprints.
+- **Provenance and fingerprinting**: immutable input hashes/lockfile identity, app artifact/code-signing identity,
+  Stage build and local self-signed signing identity, TCC grant state, mode/isolation/SIP/capability/display fingerprints.
 - **Measurements** (memory, processes, timing) with method/unit/quality metadata so values remain
   comparable and "not measured" is never confused with zero/pass.
 - **Atomic, immutable, integrity-checked writes**; artifact capture policy; failure evidence when
@@ -470,7 +470,8 @@ summary; daemon socket/health/log tail; lease state; stage registry/budget/appro
 inventory, permissions, free space, stale staging/partial bundles, orphaned cleanup markers; events
 parse health/seq continuity/retention floor; lockfile/provenance consistency; mode contract and
 capability probes; Bare SIP posture + protected login-quorum profile validation; restore-guard
-state; display probe; helper/install version/signature; recent failed-run summaries.
+state; display probe; Stage local self-signed identity presence/validity and TCC grant state;
+helper/install version/signature; recent failed-run summaries.
 `--offline` performs local checks only and marks Mac checks `not_checked`; `--deep` runs the deeper
 integrity/read-only checks (Area 10). `--bundle OUT` writes a deterministic, redacted
 `.stage-diag.tar.gz` (staged + atomic rename) containing `doctor.json`, `manifest.json` (hashes) and

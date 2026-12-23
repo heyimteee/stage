@@ -320,7 +320,8 @@ info, `tools` capability only), `notifications/initialized`, `ping`, `tools/list
   result envelope; failures return `isError:true` with the same Area 01 error envelope in
   structured content and a text summary. JSON-RPC protocol errors are reserved for bad JSON,
   unknown method/tool (-32601) and schema-invalid params (-32602).
-- `exec`, `apply:true`, `force`, approval decisions and helper/SIP operations are not MCP tools.
+- `exec`, `apply:true`, `force`, permission setup (`stage permissions`), approval decisions and
+  helper/SIP operations are not MCP tools.
   `stage_test` references Stagefile test names; arbitrary scripts are not accepted through MCP
   in v1. Bare runs require an existing valid operator consent recorded through local setup;
   MCP cannot create consent.
@@ -345,7 +346,7 @@ bounded idempotency ledger and event ring. Overload returns `daemon.rate_limited
 | Cursor older than retention | `since_seq < retained_from_seq` | `events.cursor_expired` (exit 6) with current cursor + list snapshot |
 | Duplicate request / lost reply | same idempotency key | replay stored result with `replayed:true`; differing params → `daemon.idempotency_conflict` (2) |
 | Concurrent agents | active lease/stage lock | `policy.lease_conflict`/`daemon.busy` with holder and wait guidance; no force |
-| Mode/capability mismatch | plan/start preflight | `capability.missing`/`config.mode_not_allowed`/`capability.mode_unavailable` before login/apply; details include required/observed fidelity, mechanism, observation source; remediation lists viable options/host facts, never passes on emulation |
+| Mode/capability mismatch | plan/start preflight | `capability.missing`/`capability.tcc_grant_missing`/`config.mode_not_allowed`/`capability.mode_unavailable` before login/apply; details include required/observed fidelity, mechanism, observation source; remediation lists viable options/host facts or "run the permission setup" (`stage permissions`), never passes on emulation |
 | Bare selected but SIP not custom | read-only SIP probe in `doctor`/preflight | `capability.sip_posture_mismatch` (7) or `policy.consent_missing` (97), manual remediation only; never invokes SIP changes |
 | Tainted session / capture broken | viewer/session health | `session.tainted`/`viewer.capture_broken` (exit 6/4); remediation explicit `stages.reset` |
 | Timeout / cancel during cleanup | worker deadline/signal | `timeout.*` (98) / `cancel.*` (9) plus cleanup block; if children/labels/lease remain → `cleanup.incomplete` (70), run not passed |

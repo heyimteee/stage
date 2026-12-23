@@ -255,7 +255,7 @@ or `declared` (manifest opt-in required).
 | `config.manifest_not_found` / `config.manifest_ambiguous` | user_error | 2 | never | No unambiguously discovered Stagefile; list searched roots/candidates |
 | `config.manifest_parse_error` / `config.manifest_schema_invalid` / `config.manifest_version_unsupported` / `config.manifest_path_escape` | user_error | 2 | never | YAML/schema/path/version rejection before any plan or run |
 | `config.mode_not_allowed` / `config.mode_unknown` / `config.mode_ambiguous` | user_error | 2 | never | Mode not in `modes.allowed`, unknown mode value, or no explicit/default mode |
-| `config.mode_incompatible_option` / `config.option_conflict` / `config.usage_invalid` | user_error | 2 | never | Incompatible profile/environment option (e.g. Shadow geometry/TCC), conflicting flags, CLI usage |
+| `config.mode_incompatible_option` / `config.option_conflict` / `config.usage_invalid` | user_error | 2 | never | Incompatible profile/environment option (e.g. golden_home/stage_profile toggles in console session), conflicting flags, CLI usage |
 | `config.stage_not_found` / `config.run_not_found` / `config.not_initialized` | user_error | 2 | never | Unknown stage/run, or project not initialized |
 | `config.profile_unknown` / `config.profile_invalid` / `config.duplicate_test_name` | user_error | 2 | never | Profile resolution/validation, duplicate test slugs |
 | `config.secret_missing` / `config.secret_provider_unsupported` / `config.dependency_unknown` / `config.dependency_cycle` | user_error | 2 | never | Unresolvable secret reference, invalid/cyclic test DAG |
@@ -275,7 +275,7 @@ or `declared` (manifest opt-in required).
 | `capability.mode_unavailable` / `capability.sip_posture_mismatch` | capability_failure | 7 | never | Requested mode unsupported on host / Bare requires `custom_without_fs` posture |
 | `capability.login_quorum_required` | capability_failure | 7 | never | Required quorum labels would need disabling |
 | `capability.physical_panel_missing` / `.real_cursor_unavailable` / `.display_geometry_mismatch` / `.hardware_probe_unavailable` | capability_failure | 7 | never | Capability unavailable from observed host facts or delivered fidelity/mechanism (never mode lookup); emulation never satisfies native fidelity |
-| `capability.tcc_grant_missing` | capability_failure | 7 | never | Required TCC/permission grant absent; may need approval request |
+| `capability.tcc_grant_missing` | capability_failure | 7 | never | Required Stage/app TCC permission not already granted; preflight refuses before launch with remediation "run the permission setup" (`stage permissions`) or isolated-account approval request; prompts during runs fail the run |
 | `session.not_up` | environment_failure | 3 | conditional | Stage session absent (legacy stable) |
 | `session.locked` / `session.account_locked` / `session.tainted` | environment_failure | 6 | conditional/never | Locked session, account lockout/auth refusal (never retry storm), viewer-dropped tainted session (reset first) |
 | `session.login_quorum_failed` | environment_failure | 6 | never | loginwindow aborts (e.g. `SystemUIServerLoginFail`); `details.restored` records whether restore guard cleaned baseline |
@@ -385,10 +385,13 @@ becomes pass. The final envelope is always emitted; evidence-write failure never
   `wait` step only, and a new request after release/expiry. Wrong-owner release →
   `policy.lease_owner_mismatch`. Own-lease cleanup failure → `cleanup.lease_release_failed` (70,
   residual `lease_held: true`). Corrupt lease fails closed with recovery guidance.
-- **Approvals/TCC/helper:** missing grant for driving → `capability.tcc_grant_missing` with
-  `request_approval` step; approval required/denied/expired/self-approval → `policy.*` (97) with
-  `approval_id`. Missing helper → `host.helper_unavailable`; unapproved op → 97; helper failure
-  maps to cleanup/environment codes without exposing argv secrets.
+- **Approvals/TCC/helper:** missing grant for driving → `capability.tcc_grant_missing` (7)
+  before app launch with remediation `run_permission_setup` (`stage permissions`, or onboarding/
+  doctor) in shared sessions or `request_approval` / helper seeding in isolated accounts; a
+  prompt appearing during a run fails the run and is never clicked; approval
+  required/denied/expired/self-approval → `policy.*` (97) with `approval_id`. Missing helper →
+  `host.helper_unavailable`; unapproved op → 97; helper failure maps to cleanup/environment codes
+  without exposing argv secrets.
 
 ### 5.4 Cleanup, partial state and aggregation
 

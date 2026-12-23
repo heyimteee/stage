@@ -167,7 +167,7 @@ state and schemas. Test scripts are executable argv entries run by `stage test`;
 |---|---|
 | `stage-engine` | Mode-neutral lifecycle, manifest/test execution, environment contract, events, evidence, leases, cleanup |
 | `stage-core` | Pure contracts: modes/capabilities, Stagefile/plan, errors/redaction, lifecycle types, RPC/evidence schemas |
-| `stage-macos` | Local macOS backend: session/account providers, capture/input driver, TCC seeding, window/AX/process probes, SIP/doctor capability probes |
+| `stage-macos` | Local macOS backend: session/account providers, capture/input driver, TCC permission setup/seeding, window/AX/process probes, SIP/doctor capability probes |
 | Mode backends | `ShadowBackend`, `TwinBackend`, `BareBackend` implementing Area 04 `ModeBackend` against the Area 02 `ModeContract` capability/negotiation model |
 | Driver | Local run-root Unix-socket `stage-driver`/`stage-driverd`; same commands in every mode: screenshot, click/move/drag, key/type, scroll, clipboard, AX/window inspection, wait, notification |
 | Processes | `staged` (user daemon), `stage-viewerd`, `stage-driverd`, `stage-helper` and `stage-guard` (signed root LaunchDaemons), local `stage` CLI |
@@ -183,6 +183,20 @@ probing and trim profile enforcement. Everything above that is shared.
 - Same app launch, test hooks, timeout, signal handling and cleanup guarantees.
 - Normalized clipboard, notifications, keyboard/input, permissions/TCC, locale and display
   coordinate APIs.
+- Owner-initiated permission setup is a separate mode-neutral step (`stage permissions`, onboarding
+  or `stage doctor` remediation): it triggers macOS prompts for Stage's own permissions
+  (Accessibility for AX actions and frontmost/key observation, Screen Recording for capture, Input
+  Monitoring for the listen-only owner-input detector) and the app under test's declared
+  permissions; owner approvals become real (`native`) grants. Real runs preflight-check every
+  required grant and refuse before launch with remediation "run the permission setup"; a prompt
+  appearing during a run fails the run. `tcc-isolated`: owner-approved grants are native in shared
+  sessions; denied/not-determined states cannot be seeded natively there (not-determined would
+  prompt mid-run) and are emulated through the in-app adapter for app-handling tests (none for
+  non-cooperating apps; OS enforcement requires `fidelity: native`); isolated accounts keep native
+  helper seeding. TCC grants bind to code signatures: the app is launched via LaunchServices as
+  its own responsible process, and setup detects ad-hoc-signed apps (grants reset each rebuild)
+  and recommends a stable signing identity (Apple Development or local self-signed), never hiding
+  it.
 - One capability catalog for every mode; each result is `{available, fidelity: native|emulated|none,
   mechanism, observation_source, reason, observed}` from observed host facts and how the capability
   was delivered (mechanism + host facts + app cooperation; mode contributes only presentation).
@@ -231,7 +245,8 @@ probing and trim profile enforcement. Everything above that is shared.
   interaction.
 
 ### Sprint 3 — Developer onboarding and lifecycle
-- `stage init` templates, setup/doctor workflows, test-account provisioning, daemon/helper
+- `stage init` templates, setup/doctor workflows including owner-initiated `stage permissions`
+  setup and code-signature guidance, test-account provisioning, daemon/helper
   install/update/uninstall, guided Bare Recovery flow and verification.
 - Generic example projects that do not depend on Glance.
 - Exit: clean install -> init -> run -> inspect -> uninstall works for a new user.
@@ -249,8 +264,10 @@ probing and trim profile enforcement. Everything above that is shared.
   documented.
 
 ### Sprint 6 — Packaging, beta and release
-- Signed/notarized universal packaging, installation channels, clean uninstall, generic
-  examples, migration notes from internal Stage, beta feedback loop.
+- Universal packaging signed with a local stable self-signed code-signing identity created/reused
+  at install (grants persist across updates; no Developer ID or notarization), installation
+  channels, clean uninstall (offers to remove the identity), generic examples, migration notes
+  from internal Stage, beta feedback loop.
 - Exit: clean-machine install-to-uninstall acceptance; beta findings resolved; product has
   zero Glance-specific dependencies.
 
@@ -308,7 +325,11 @@ The ten area artifacts were cross-checked and normalized to one contract set:
    login-safe record per build, `restore-trim` safety op, ≥3 CI/≥10 soak cycles;
    target memory ≤550 MB (interim ≤600 MB until measured); human approvals local TTY phrase,
    never MCP/agent self-approved; helper allowlist includes `snapshot-baseline`, `apply-trim`,
-   `restore-trim`, `verify-account`, `verify-golden-home`, `guard-status`, etc.
+   `restore-trim`, `verify-account`, `verify-golden-home`, `guard-status`, etc. Stage is signed
+   with a local stable self-signed code-signing identity created/reused at install (owner's login
+   keychain or Stage-owned keychain) so TCC grants persist across updates; upgrade re-signs with
+   the same identity, uninstall offers to remove it, `doctor` reports identity presence/validity
+   and grant state; no Developer ID or notarization.
 6. **Evidence/API:** evidence v2 canonical layout/verdict/cleanup/partial_state/results; run IDs
    `run-<UTC>-<8hex>`; matrices under `runs/matrix/`; SIP posture enum
    `full|custom_without_fs|custom_other|disabled|unknown`; protocol v2 hello, managed `tests.run`,
@@ -319,7 +340,11 @@ The ten area artifacts were cross-checked and normalized to one contract set:
    false`; Shadow runs with the owner active (no console-idle preflight) and verifies the
    cursor/focus/on-screen guarantees per run, with console pasteboard snapshot/restore and
    test-scoped notifications only (`notifications-dismiss` emulated for test-created banners in
-   the shared session, never dismissing owner banners);
+   the shared session, never dismissing owner banners); permissions use the separate
+   owner-initiated setup step (real runs preflight and never prompt; shared-session denied/
+   not-determined `tcc-isolated` is emulated via the in-app adapter, native enforcement is
+   `fidelity: native`, isolated accounts keep native helper seeding); app TCC requests run via
+   LaunchServices as the app's own responsible process with ad-hoc-signing warnings;
    `restore-trim` pre-approved safety op; `stage-viewerd` re-attach within grace without taint;
    Bare consent operator-only; retention/deps approved; area plans contain no open cross-area
    blockers.

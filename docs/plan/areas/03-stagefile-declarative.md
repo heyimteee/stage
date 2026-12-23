@@ -89,7 +89,7 @@ profiles:                       # map name -> profile; name [a-z0-9][a-z0-9_-]{0
       preset: lean              # lean | realistic | custom
       file: ./profiles/twin.toml   # optional alternative to preset
     golden_home: true           # reset home to seeded golden snapshot (dedicated account only; never console home)
-    permissions: [accessibility, screen_recording]  # TCC seeds (accessibility|screen_recording|input_monitoring|automation); helper/approval
+    permissions: [accessibility, screen_recording]  # declared app permissions (accessibility|screen_recording|input_monitoring|automation); owner-approved `stage permissions` setup or isolated helper seeding
     env:                        # non-secret extra env, profile-scoped
       FEATURE_FLAG: "1"
 
@@ -161,9 +161,9 @@ failed required capture is an error per Area 09).
 
 A run profile bundles: (a) optional `stage_profile` (reuse `stage_core::profile`:
 `validate_profile`, catalog, presets; protected labels rejected with `policy.protected_label`),
-(b) `golden_home` reset policy, (c) `permissions` TCC seeds (canonical service names above;
-routed through helper/approvals when the stage account is non-admin), (d) extra `env`, (e)
-`requires` capabilities. Effective required capabilities for a mode =
+(b) `golden_home` reset policy, (c) `permissions` declared app permissions (canonical service
+names above; granted by owner-approved `stage permissions` setup in a shared session, or seeded
+through helper/approvals in an isolated account), (d) extra `env`, (e) `requires` capabilities. Effective required capabilities for a mode =
 `profile.requires ∪ environment-implied ∪ union(test.requires for selected tests)`.
 
 `config.mode_incompatible_option` refusals are limited to console-safety and isolation conflicts:
@@ -171,9 +171,15 @@ routed through helper/approvals when the stage account is non-admin), (d) extra 
 modified); Bare with a trim profile not validated against the Area 06 protected catalog/login-safe
 record. `display`/`permissions` are capability/fidelity requirements, not mode gates: panel/notch
 facts record mechanism and `native`/`emulated` delivery fidelity (virtual-display or synthesized
-notch geometry is emulated even on a notchless Mac), and `permissions` follow observed isolation
-(dedicated-account seeding yields `native tcc-isolated`; console TCC is shared with the owner and
-never modified, reporting unavailable with a clear reason). Twin accepts the standard profile
+notch geometry is emulated even on a notchless Mac). Permission declarations preflight against
+grants: owner-approved `stage permissions` setup yields native grants in shared sessions (real
+runs never prompt; missing grants refuse before launch with remediation "run the permission
+setup"); shared-session denied/not-determined `tcc-isolated` is emulated through the in-app
+adapter for app-handling tests (none for non-cooperating apps; OS enforcement requires
+`fidelity: native`); isolated accounts keep native helper seeding. TCC grants bind to code
+signatures: the app launches via LaunchServices as its own responsible process, and setup detects
+ad-hoc-signed apps (grants reset each rebuild) and recommends a stable identity, never hiding it.
+Twin accepts the standard profile
 catalog with the protected floor but never Bare-only aggressive trim. Capability table comes from
 Area 02 (one `CapabilityId` catalog with `{available, fidelity, mechanism, observation_source,
 reason, observed}` results). Plan emits per-mode `supported` plus `capabilities` and
@@ -322,6 +328,7 @@ and schema is checked by a test to stay in sync.
 | `config.profile_unknown` / `config.profile_invalid` | Missing profile / bad StageProfile | Validation; run `stage profile validate` |
 | `policy.protected_label` | Bare trim disables protected label | Safety; Area 06 remediation |
 | `capability.missing` | Required capability unavailable from observed host facts or native fidelity unmet by delivered mechanism | Preflight; clear reason with `{available,fidelity,mechanism,observation_source}`, accept recorded fidelity or change host fact/requirement; never pass on emulation |
+| `capability.tcc_grant_missing` | Required Stage/app permission not already granted | Preflight before app launch; remediation "run the permission setup" (`stage permissions`); no prompt during runs |
 | `config.mode_incompatible_option` | e.g. golden_home/stage_profile toggles in console session | Preflight; change option or use an isolated account session |
 | `config.secret_missing` / `config.secret_provider_unsupported` | Unresolvable secret ref | Runtime preflight; set/configure provider |
 | `config.dependency_unknown` / `config.dependency_cycle` | Bad DAG | Validation; show edge/cycle |

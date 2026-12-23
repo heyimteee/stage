@@ -165,7 +165,7 @@ normalized bounds. Screenshot regions use logical points and return pixel dimens
 | Accessibility | `ax.tree`, `ax.query`, `ax.inspect`, `ax.action`, `ax.set_value`, `ax.focus` | opaque `element_ref` (`ax:<run>:<n>`), role/subrole/title/identifier/value/enabled/frame, deterministic pre-order DFS, depth/node caps, `driver.stale_ref` |
 | Wait/assert | `wait.for`, `assert.that` | predicate DSL below; structured `{passed, elapsed_ms, polls, last}` |
 | Notifications | `notifications.post`, `notifications.list`, `notifications.clear`, `notifications.dismiss` | test-scoped post/observe/clear in all modes; arbitrary dismissal (`notifications.dismiss`) requires `notifications-dismiss` (native in the test's own session; emulated for test-created banners in a shared session, never owner banners) |
-| Permissions | `permissions.status` | per-service `accessibility`, `screen_recording`, `input_monitoring`, `automation` states `granted/denied/not_determined/unknown` without prompting |
+| Permissions | `permissions.status` | per-service `accessibility`, `screen_recording`, `input_monitoring`, `automation` states `granted/denied/not_determined/unknown` without prompting; real runs preflight grants and refuse before launch with "run `stage permissions`" remediation |
 | Events | `events.poll` | ordered driver events (`app.launching`, `app.exited`, `permission_missing`, `viewer.capture_broken`, `assert.failed`) |
 
 `wait.for` conditions: `app.running`, `app.frontmost`, `app.exited`, `window.exists`,
@@ -209,8 +209,9 @@ env; test scripts never see it), working dir inside the workspace, activation
 isolated session or emulated via in-app adapter state without taking owner focus, and `none` with
 a clear reason for a non-cooperating app), stdout/stderr files, `requires` (default accepts
 emulated delivery; `fidelity: native` is opt-in) and timeout. Cooperating apps in any presentation
-connect the authenticated local in-app adapter. The agent spawns through
-LaunchServices/`posix_spawn` in the session, records PID + start time + audit token, and observes
+connect the authenticated local in-app adapter. The agent launches the app via LaunchServices as
+its own responsible process (so TCC requests are attributed to the app, never Stage or a terminal)
+and records PID + start time + audit token, and observes
 termination via process wait/NSWorkspace. `exited` exit code 0 is normal; signal/crash
 termination reason yields `crashed` and looks up crash reports under the target account's
 DiagnosticReports (paths/hashes only). Attach verifies uid, bundle id allowlist and lease policy.
@@ -218,13 +219,27 @@ DiagnosticReports (paths/hashes only). Attach verifies uid, bundle id allowlist 
 identity; escalation beyond SIGKILL returns `policy.guard_refused`.
 
 Permissions: before dispatch, ops check `permissions.status` for the initiating binary identity
-(driver agent for HID/capture, target app for AX of its own UI, test runner for AX inspection).
-Isolated-account grants are seeded only via `stage-helper seed-tcc-approval` with R21 approval
+(driver agent for HID/capture, target app for AX of its own UI, test runner for AX inspection)
 using canonical service names `accessibility`, `screen_recording`, `input_monitoring`,
-`automation`; the console presentation never prompts or changes TCC and uses existing console
-grants (so `tcc-isolated` is unavailable with a clear reason). `CGPreflight*`-style probes are
-read-only; `capability.tcc_grant_missing` includes service, requester, and whether an approval
-flow exists.
+`automation`; probes are read-only (`CGPreflight*`-style). Before real runs, a separate
+owner-initiated setup step (`stage permissions`, onboarding, or `stage doctor` remediation)
+triggers the macOS prompts for every permission needed: Stage's own (Accessibility for AX actions
+and frontmost/key observation, Screen Recording for capture, Input Monitoring for the listen-only
+owner-input detector) and the app under test's declared permissions. The owner approves; resulting
+grants are real (`native`). Real runs never show a prompt: preflight checks every required
+permission is already granted and refuses before app launch with `capability.tcc_grant_missing`
+(service, requester, setup flow) and remediation "run the permission setup"; a prompt appearing
+during a run fails the run and is never clicked. Isolated-account grants also keep native seeding
+via `stage-helper seed-tcc-approval` with R21 approval. In a shared session, owner-approved grants
+are native; denied/not-determined states cannot be seeded natively (not-determined would prompt
+mid-run) and are delivered emulated through the in-app adapter (the app reports the test's
+requested permission state to its own code; emulation tests the app's permission handling, not OS
+enforcement, and tests needing enforcement require `fidelity: native`); `none` only for
+non-cooperating apps. TCC grants bind to code signatures: the app under test is launched via
+LaunchServices as its own responsible process (requests are not attributed to Stage or a
+terminal); the setup step detects an ad-hoc-signed app under test (grants reset each rebuild) and
+recommends a stable signing identity (Apple Development or a local self-signed identity), never
+hiding it.
 
 ### 4.6 Capability declarations
 
@@ -252,7 +267,7 @@ cooperation), never a mode lookup; `none` only when no mechanism exists on the h
 | `windows.*`, `wait.for`, `assert.that`, `events.poll`, `session.info`, `permissions.status` | `gui` (with op-subject capability where applicable) | host Aqua session | native: Aqua/display/query APIs |
 | real HID pointer/readback checks | `real-cursor` | host HID pointer/readback | native: real HID pointer/readback in viewer-owned session; emulated: app-local pointer position/hover/readback via in-app adapter, never moving console cursor; none: non-cooperating app with no non-intrusive mechanism (clear reason) |
 | panel / notch / virtual display | `physical-panel`, `hardware-notch`, `virtual-display` | panel/notch geometry can be presented; host supports virtual display | native: real built-in panel/hardware-notch probe; emulated: virtual display or synthesized geometry/safe area (including on a notchless Mac in any presentation); virtual-display none when built-in panel is presented without one |
-| full SIP / isolated session / TCC seeding / Bare trim | `full-sip`, `isolated-session`, `tcc-isolated`, `bare-trim` | observed host SIP posture `full`; dedicated account provisioned; helper TCC seeding; validated trim observed active | native when host fact/mechanism observed; otherwise none with clear reason (console session has owner TCC and no isolation) |
+| full SIP / isolated session / TCC seeding / Bare trim | `full-sip`, `isolated-session`, `tcc-isolated`, `bare-trim` | observed host SIP posture `full`; dedicated account provisioned; owner-approved setup or helper TCC seeding; validated trim observed active | full-sip: native when observed `full`; isolated-session: native dedicated account, none console session; tcc-isolated: native owner-approved grants (shared session) and helper-seeded isolated account, emulated denied/not-determined via in-app adapter in shared session (app handling, not enforcement; `fidelity: native` for enforcement), none non-cooperating app; bare-trim: native when active, none otherwise |
 
 `capabilities.get` returns `{mode, backend, display, capabilities:{id:{available, fidelity,
 mechanism, observation_source, reason, observed}}}` and per-op events record fidelity/mechanism
@@ -305,8 +320,9 @@ interface TestAdapter {
 ## 5. Failure handling and edge cases
 
 - **Capability or permission failure before launch**: no app is spawned; result carries
-  `capability.missing` (or `capability.tcc_grant_missing`), required list and remediation;
-  verdict marks the test not run (never pass).
+  `capability.missing` (or `capability.tcc_grant_missing` with service/requester and remediation
+  "run the permission setup"), required list and remediation; verdict marks the test not run
+  (never pass).
 - **Viewer drop / capture black** (viewer-backed presentation): `viewer.capture_broken` or `session.tainted`;
   driver stops dispatch, releases held state, engine marks session tainted and offers the
   existing reset path. No automatic silent reconnect loop inside a running test.
@@ -321,9 +337,10 @@ interface TestAdapter {
 - **Stuck input on timeout/cancel/disconnect**: `run.close`, socket EOF or sequence cancellation
   releases buttons/keys through the backend's release path; RFB releases with zero mask; AX
   actions are single-shot.
-- **Permission prompt/sheet appears**: driver detects a system-owned modal window in the session
-  and returns `capability.tcc_grant_missing`/`driver.conflict`; it never clicks it. In Shadow, any
-  prompt aborts the run as a contract violation (existing Shadow notification/prompt policy).
+- **Permission prompt/sheet appears**: real runs never prompt (preflight refuses missing grants
+  before launch); if a system-owned prompt/sheet appears during a run, the driver detects it,
+  never clicks it, records `capability.tcc_grant_missing`/`driver.conflict`, and the run fails
+  in every mode (Shadow also treats it as a coexistence contract violation).
 - **Clipboard in Shadow**: write snapshots prior plain-text/limited representations and restores
   on `run.close`; if restore fails, evidence flags it loudly and cleanup reports failure.
 - **Clock/rounding edges**: DST/locale clock changes never affect waits (monotonic); off-display
@@ -361,10 +378,16 @@ evidence placement/redaction; Area 10 owns conformance/fault suites.
 - **Linux integration**: daemon + `FakeDriver` over real Unix socket; token rejection (wrong
   token, wrong peer, bad perms); `capability.missing` exit before launch; timeout/cancel emits
   `run.close`; NDJSON ordering; CLI and adapter round trips; client disconnect releases held state.
-- **macOS acceptance (generic example app, each of Twin/Bare/Shadow)**: launch hidden, window
-  list/get, AX tree/query/action/set, screenshot + region pixel assertion, wait conditions,
-  clipboard read/write rules, test-scoped notifications, crash detection, terminate cleanup (no
-  orphan PID), viewer-drop mid-run, `run.close` after client kill; pointer move/click/drag/scroll,
+- **macOS acceptance (generic example app, each of Twin/Bare/Shadow)**: permission setup triggers
+  all Stage/app prompts, owner-approved grants preflight cleanly, missing grants refuse before
+  launch with "run the permission setup", no prompt appears during runs, shared-session
+  denied/not-determined `tcc-isolated` works emulated via in-app adapter (none for
+  non-cooperating apps; `fidelity: native` enforcement only), isolated accounts keep native
+  helper seeding, and ad-hoc-signed app detection recommends a stable identity; launch hidden,
+  window list/get, AX tree/query/action/set, screenshot + region pixel assertion, wait
+  conditions, clipboard read/write rules, test-scoped notifications, crash detection, terminate
+  cleanup (no orphan PID), viewer-drop mid-run, `run.close` after client kill; pointer
+  move/click/drag/scroll,
   typing and combos, Unicode, foreground, real-cursor and notification dismissal delivered via
   viewer HID/system mechanisms or the mode-neutral in-app adapter (native click/typing; emulated
   foreground/real-cursor/dismissal) and AX fallback/emulated mechanisms on non-cooperating apps
@@ -410,13 +433,16 @@ evidence placement/redaction; Area 10 owns conformance/fault suites.
   `none` with a clear reason, and system-wide or private per-process event injection is never
   used. `input-targeted` is excluded from the v1 capability catalog. Fidelity is recorded per
   operation, not assumed from the mode.
-- **Permission seeding identity**: TCC grants bind to binary identity; each target app and the
-  test runner may need approvals. Over-broad seeding is forbidden; approval UX depends on Areas 6
-  and 8.
-- **Screen Recording on modern macOS**: SCK capture needs permission and may prompt; viewer
-  framebuffer capture avoids it, so direct window-specific capture/recording may be
-  approval-gated or yield a distinct mechanism/fidelity; record it and validate before promising
-  recording parity.
+- **Permission seeding identity**: TCC grants bind to code signatures; the app under test must
+  launch via LaunchServices as its own responsible process, and ad-hoc-signed apps warn because
+  grants reset each rebuild (setup recommends a stable Apple Development or local self-signed
+  identity). Owner-initiated `stage permissions` setup handles shared-session prompts; real runs
+  preflight and never prompt. Over-broad seeding is forbidden; isolated-account approval UX
+  depends on Areas 6 and 8.
+- **Screen Recording on modern macOS**: SCK capture needs permission and prompts only in the
+  owner-initiated permission setup; real runs preflight it and never prompt. Viewer framebuffer
+  capture avoids it, so direct window-specific capture/recording may still need setup or yield a
+  distinct mechanism/fidelity; record it and validate before promising recording parity.
 - **Transport**: local run-root Unix socket (0600 dir/socket, per-run token file, no network/SSH)
   fits the macOS-host-only v1 runtime and Area 4 lifecycle; the token/policy manifest is written
   before launch and the socket removed on cleanup.
