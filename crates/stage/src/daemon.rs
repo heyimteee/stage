@@ -4,11 +4,11 @@
 //! again once the gate flow takes the stage down (fact 21). "want up" is persisted so a daemon
 //! restart does not log a stopped stage back in.
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -37,12 +37,17 @@ fn want_file(cfg: &Config) -> PathBuf {
     expand(&format!("~/.local/state/stage/{}.want", cfg.stage.name))
 }
 
-fn persist_want(cfg: &Config, up: bool) {
-    let f = want_file(cfg);
-    if let Some(d) = f.parent() {
-        let _ = std::fs::create_dir_all(d);
+fn persist_want(cfg: &Config, up: bool) -> Result<()> {
+    persist_want_at(&want_file(cfg), up)
+}
+
+fn persist_want_at(path: &Path, up: bool) -> Result<()> {
+    if let Some(d) = path.parent() {
+        std::fs::create_dir_all(d).with_context(|| format!("create want dir {}", d.display()))?;
     }
-    let _ = std::fs::write(f, if up { "up\n" } else { "down\n" });
+    std::fs::write(path, if up { "up\n" } else { "down\n" })
+        .with_context(|| format!("write want file {}", path.display()))?;
+    Ok(())
 }
 
 fn epoch() -> u64 {
@@ -167,7 +172,9 @@ fn supervisor(cfg: Config, sh: Arc<Shared>) {
             log("disconnected (stage wanted down)");
         } else if alive && last_keepalive.elapsed() >= Duration::from_secs(3) {
             if let Some(v) = lock(&sh.viewer).as_ref() {
-                let _ = v.keepalive();
+                if let Err(error) = v.keepalive() {
+                    log(&format!("keepalive failed: {error}"));
+                }
             }
             last_keepalive = Instant::now();
         }
@@ -278,8 +285,8 @@ fn emit_event(
     actor: Option<&str>,
     detail: Value,
     now_unix: u64,
-) {
-    let _ = append_event(
+) -> Result<()> {
+    append_event(
         &events_path(cfg),
         category,
         stage,
@@ -288,7 +295,8 @@ fn emit_event(
         true,
         detail,
         now_unix,
-    );
+    )?;
+    Ok(())
 }
 
 fn error_reply(error: anyhow::Error) -> Value {
@@ -446,7 +454,7 @@ fn handle(cfg: &Config, sh: &Shared, req: &Value) -> Result<Value> {
                 Some(owner),
                 json!({"lease": &lease, "ttl_mins": ttl_mins}),
                 now_unix,
-            );
+            )?;
             Ok(json!({"ok": true, "path": lease_path(cfg), "lease": lease}))
         }
         "leases.release" => {
@@ -462,7 +470,7 @@ fn handle(cfg: &Config, sh: &Shared, req: &Value) -> Result<Value> {
                 Some(owner),
                 json!({"owner": owner}),
                 now_unix,
-            );
+            )?;
             Ok(json!({"ok": true, "path": lease_path(cfg), "released": true}))
         }
         "approvals.request" => {
@@ -493,7 +501,7 @@ fn handle(cfg: &Config, sh: &Shared, req: &Value) -> Result<Value> {
                 Some(request.requested_by.as_str()),
                 json!({"request": &request}),
                 now_unix,
-            );
+            )?;
             Ok(json!({"ok": true, "request": request}))
         }
         "approvals.approve" | "approvals.deny" => {
@@ -511,7 +519,7 @@ fn handle(cfg: &Config, sh: &Shared, req: &Value) -> Result<Value> {
                 request.decided_by.as_deref(),
                 json!({"request": &request}),
                 now_unix,
-            );
+            )?;
             Ok(json!({"ok": true, "request": request}))
         }
         "approvals.expire" => {
@@ -525,7 +533,7 @@ fn handle(cfg: &Config, sh: &Shared, req: &Value) -> Result<Value> {
                 None,
                 json!({"expired": expired}),
                 now_unix,
-            );
+            )?;
             Ok(json!({"ok": true, "expired": expired}))
         }
         "stages.create" => {
@@ -542,7 +550,7 @@ fn handle(cfg: &Config, sh: &Shared, req: &Value) -> Result<Value> {
                 None,
                 json!({"stage": &stage}),
                 now_unix,
-            );
+            )?;
             Ok(json!({"ok": true, "stage": stage}))
         }
         "stages.clone" => {
@@ -563,7 +571,7 @@ fn handle(cfg: &Config, sh: &Shared, req: &Value) -> Result<Value> {
                 None,
                 json!({"stage": &stage, "source": source}),
                 now_unix,
-            );
+            )?;
             Ok(json!({"ok": true, "stage": stage}))
         }
         "stages.transition" => {
@@ -582,7 +590,7 @@ fn handle(cfg: &Config, sh: &Shared, req: &Value) -> Result<Value> {
                 None,
                 json!({"stage": &stage, "to": target.as_str(), "reason": reason}),
                 now_unix,
-            );
+            )?;
             Ok(json!({"ok": true, "stage": stage}))
         }
         "status" => {
@@ -603,7 +611,7 @@ fn handle(cfg: &Config, sh: &Shared, req: &Value) -> Result<Value> {
         }
         "connect" => {
             sh.want_up.store(true, ordering());
-            persist_want(cfg, true);
+            persist_want(cfg, true)?;
             ensure_connected(cfg, sh)?;
             Ok(json!({"ok": true, "connected": true}))
         }
@@ -618,7 +626,7 @@ fn handle(cfg: &Config, sh: &Shared, req: &Value) -> Result<Value> {
         }
         "disconnect" => {
             sh.want_up.store(false, ordering());
-            persist_want(cfg, false);
+            persist_want(cfg, false)?;
             if let Some(v) = lock(&sh.viewer).take() {
                 v.close();
             }
@@ -736,7 +744,9 @@ fn handle(cfg: &Config, sh: &Shared, req: &Value) -> Result<Value> {
 }
 
 fn serve(cfg: &Config, sh: &Shared, s: UnixStream) {
-    let _ = s.set_read_timeout(Some(Duration::from_secs(30)));
+    if s.set_read_timeout(Some(Duration::from_secs(30))).is_err() {
+        return;
+    }
     let mut w = match s.try_clone() {
         Ok(w) => w,
         Err(_) => return,
@@ -753,6 +763,10 @@ fn serve(cfg: &Config, sh: &Shared, s: UnixStream) {
             "error_code": "error",
         }),
     };
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "the client may disconnect before reading the reply; serve has no error channel"
+    )]
     let _ = w.write_all(format!("{reply}\n").as_bytes());
 }
 
@@ -1057,6 +1071,10 @@ mod tests {
         let err = handle(&cfg, &sh, &json!({"op": "unknown.op"})).expect_err("unknown");
         assert!(err.to_string().contains("stage not up"), "{err}");
 
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "test cleanup of the temporary directory is best-effort and has no error channel"
+        )]
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -1075,7 +1093,9 @@ mod tests {
             while !stop_server.load(AtomicOrdering::SeqCst) {
                 match listener.accept() {
                     Ok((stream, _)) => {
-                        let _ = stream.set_nonblocking(false);
+                        stream
+                            .set_nonblocking(false)
+                            .expect("accepted stream blocking");
                         serve(&cfg_server, &sh_server, stream);
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
@@ -1250,6 +1270,51 @@ mod tests {
 
         stop.store(true, AtomicOrdering::SeqCst);
         server.join().expect("server thread");
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "test cleanup of the temporary directory is best-effort and has no error channel"
+        )]
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn persist_want_reports_write_failure() {
+        let (_, root) = temp_cfg("persist-want");
+        let target = root.join("is-a-directory");
+        std::fs::create_dir_all(&target).expect("dir");
+        let error = persist_want_at(&target, true).expect_err("writing a directory fails");
+        assert!(error.to_string().contains("write want file"), "{error}");
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "test cleanup of the temporary directory is best-effort and has no error channel"
+        )]
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn emit_event_reports_append_failure() {
+        let (mut cfg, root) = temp_cfg("emit-event");
+        let blocker = root.join("not-a-directory");
+        std::fs::write(&blocker, "x").expect("blocker");
+        cfg.stage.evidence = blocker.to_string_lossy().into_owned();
+        let error = emit_event(
+            &cfg,
+            EventCategory::Stage,
+            None,
+            "create",
+            None,
+            json!({}),
+            1,
+        )
+        .expect_err("event append fails");
+        assert!(
+            error.downcast_ref::<stage_core::Error>().is_some(),
+            "{error}"
+        );
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "test cleanup of the temporary directory is best-effort and has no error channel"
+        )]
         let _ = std::fs::remove_dir_all(&root);
     }
 }

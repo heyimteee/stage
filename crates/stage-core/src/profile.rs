@@ -1057,6 +1057,10 @@ mod tests {
         let bad = root.join("profile.yaml");
         std::fs::write(&bad, "name: x").expect("write bad");
         assert!(load_profile(&bad).is_err());
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "test cleanup of the temporary directory is best-effort and has no error channel"
+        )]
         let _ = std::fs::remove_dir_all(&root);
     }
 
