@@ -433,7 +433,12 @@ pub fn requirements_for_tests(
 pub fn missing_capabilities_error(mode: ModeId, check: &RequirementCheck) -> StageError {
     let all: Vec<&mode::MissingCapability> =
         check.missing.iter().chain(check.unprobed.iter()).collect();
-    let code = if check.missing.is_empty() && !check.unprobed.is_empty() {
+    let code = if all
+        .iter()
+        .any(|item| item.reason_code == ErrorCode::HarnessInvariantViolation)
+    {
+        ErrorCode::HarnessInvariantViolation
+    } else if check.missing.is_empty() && !check.unprobed.is_empty() {
         ErrorCode::CapabilityModeUnavailable
     } else {
         ErrorCode::CapabilityMissing

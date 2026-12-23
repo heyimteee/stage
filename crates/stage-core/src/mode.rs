@@ -947,10 +947,6 @@ impl CapabilityResult {
         Self::unprobed(expected)
     }
 
-    pub fn unprobed_expected(fidelity: CapabilityFidelity, mechanism: Option<&str>) -> Self {
-        Self::unprobed(ExpectedDelivery::new(fidelity, mechanism, None))
-    }
-
     pub fn status(&self) -> CapabilityStatus {
         match self.state {
             CapabilityState::Available { .. } => CapabilityStatus::Available,
@@ -2933,9 +2929,13 @@ pub fn negotiate(observation: &ModeObservation, requirements: &RequirementSet) -
                 expected_fidelity: None,
                 mechanism: None,
                 observation_source: None,
-                reason: format!("{capability} unavailable"),
-                reason_code: ErrorCode::CapabilityMissing,
-                remediation: capability_remediation(capability),
+                reason: format!(
+                    "mode observation invariant violated: missing capability result for {capability}"
+                ),
+                reason_code: ErrorCode::HarnessInvariantViolation,
+                remediation: String::from(
+                    "Rebuild the mode observation through the capability resolver before negotiating.",
+                ),
             });
             continue;
         };
@@ -4051,6 +4051,23 @@ mod tests {
             external.missing[0].expected_fidelity,
             Some(CapabilityFidelity::None)
         );
+    }
+
+    #[test]
+    fn negotiation_fails_invariant_when_observation_lacks_capability_result() {
+        let mut observation = observe(ModeId::Twin, &fully_observed_host(SipPosture::Full));
+        observation.capabilities.remove("gui");
+        let check = negotiate(
+            &observation,
+            &RequirementSet::from_caps([CapabilityId::Gui]),
+        );
+        assert!(!check.satisfied);
+        assert_eq!(check.missing.len(), 1);
+        assert_eq!(
+            check.missing[0].reason_code,
+            ErrorCode::HarnessInvariantViolation
+        );
+        assert!(check.missing[0].reason.contains("invariant"));
     }
 
     #[test]

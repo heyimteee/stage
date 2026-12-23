@@ -610,31 +610,40 @@ impl EvidenceSink<'_> {
     }
 }
 
+fn test_capability_results(
+    test: &PlanTest,
+    observation: &ModeObservation,
+) -> Result<Vec<stage_core::evidence_v2::CapabilityResult>, StageError> {
+    test.requires
+        .iter()
+        .map(|cap| {
+            let capability = cap.capability;
+            let result = observation.capability(capability).ok_or_else(|| {
+                error(
+                    ErrorCode::HarnessInvariantViolation,
+                    Phase::Report,
+                    format!(
+                        "mode observation invariant violated: missing capability result for {capability}"
+                    ),
+                )
+            })?;
+            Ok(stage_core::evidence_v2::CapabilityResult::from_mode_result(
+                capability, result,
+            ))
+        })
+        .collect()
+}
+
+#[allow(clippy::result_large_err)]
 fn skipped_test_result(
     test: &PlanTest,
     status: TestStatus,
     reason: &str,
     observation: &ModeObservation,
     now_unix: u64,
-) -> TestResult {
-    let capability_results = test
-        .requires
-        .iter()
-        .map(|cap| {
-            let capability = cap.capability;
-            let result = observation
-                .capability(capability)
-                .cloned()
-                .unwrap_or_else(|| {
-                    stage_core::mode::CapabilityResult::unprobed_expected(
-                        stage_core::mode::CapabilityFidelity::None,
-                        None,
-                    )
-                });
-            stage_core::evidence_v2::CapabilityResult::from_mode_result(capability, &result)
-        })
-        .collect();
-    TestResult {
+) -> Result<TestResult, StageError> {
+    let capability_results = test_capability_results(test, observation)?;
+    Ok(TestResult {
         test_id: test.name.clone(),
         name: test.name.clone(),
         adapter: String::from("shell"),
@@ -653,7 +662,7 @@ fn skipped_test_result(
         artifact_ids: Vec::new(),
         log_refs: Vec::new(),
         skipped_reason: Some(reason.to_owned()),
-    }
+    })
 }
 
 fn derive_work_result(cancelled: bool, errors: &[StageError], tests: &[TestResult]) -> RunResult {
@@ -1976,7 +1985,7 @@ impl Engine {
                     &reason,
                     &observation,
                     clock.now_unix(),
-                ));
+                )?);
             }
         }
 
@@ -2131,7 +2140,7 @@ impl Engine {
                         reason,
                         &observation,
                         clock.now_unix(),
-                    ));
+                    )?);
                 }
             } else {
                 let mut stop_scheduling = false;
@@ -2144,7 +2153,7 @@ impl Engine {
                             "cancel.requested",
                             &observation,
                             clock.now_unix(),
-                        ));
+                        )?);
                         status_by_name.insert(test.name.clone(), TestStatus::NotRun);
                         continue;
                     }
@@ -2155,7 +2164,7 @@ impl Engine {
                             "fail_fast",
                             &observation,
                             clock.now_unix(),
-                        ));
+                        )?);
                         status_by_name.insert(test.name.clone(), TestStatus::NotRun);
                         continue;
                     }
@@ -2172,7 +2181,7 @@ impl Engine {
                             "dependency_failed",
                             &observation,
                             clock.now_unix(),
-                        ));
+                        )?);
                         status_by_name.insert(test.name.clone(), TestStatus::Skipped);
                         continue;
                     }
@@ -2456,25 +2465,7 @@ impl Engine {
                     if flake {
                         degraded.push(format!("test.flaky:{}", test.name));
                     }
-                    let capability_results = test
-                        .requires
-                        .iter()
-                        .map(|cap| {
-                            let capability = cap.capability;
-                            let result = observation
-                                .capability(capability)
-                                .cloned()
-                                .unwrap_or_else(|| {
-                                    stage_core::mode::CapabilityResult::unprobed_expected(
-                                        stage_core::mode::CapabilityFidelity::None,
-                                        None,
-                                    )
-                                });
-                            stage_core::evidence_v2::CapabilityResult::from_mode_result(
-                                capability, &result,
-                            )
-                        })
-                        .collect();
+                    let capability_results = test_capability_results(test, &observation)?;
                     let skipped_reason = match final_status {
                         TestStatus::NotRun => Some(String::from("cancel.requested")),
                         _ => None,
