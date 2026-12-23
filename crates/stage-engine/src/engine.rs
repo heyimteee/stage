@@ -167,6 +167,146 @@ pub struct RecoveryReport {
 
 pub type DurableWriteHook = stage_core::durable::DurableObserver;
 
+#[must_use = "operation finalization token must be consumed exactly once"]
+struct OpFinalizer<'a> {
+    journal: &'a Journal,
+    op_id: String,
+    clock: Arc<dyn Clock>,
+    consumed: bool,
+}
+
+impl<'a> OpFinalizer<'a> {
+    fn new(journal: &'a Journal, op_id: &str, clock: Arc<dyn Clock>) -> Self {
+        Self {
+            journal,
+            op_id: op_id.to_owned(),
+            clock,
+            consumed: false,
+        }
+    }
+    fn commit_failure(mut self, error: &StageError) -> Result<(), StageError> {
+        self.consumed = true;
+        let mut first: Option<StageError> = None;
+        if let Err(err) = self.journal.append_synced(&JournalEntry::new(
+            self.clock.now_unix(),
+            &self.op_id,
+            JournalEvent::OutcomeFailed {
+                error: error.clone(),
+            },
+        )) {
+            first = Some(err);
+        }
+        if let Err(err) = self.journal.append_synced(&JournalEntry::new(
+            self.clock.now_unix(),
+            &self.op_id,
+            JournalEvent::OpCompleted {
+                status: String::from("failed"),
+                error_code: Some(error.code),
+            },
+        )) {
+            if first.is_none() {
+                first = Some(err);
+            }
+        }
+        match first {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
+    fn commit_outcome(
+        mut self,
+        outcome: &RunOutcome,
+        status: &str,
+        error_code: Option<ErrorCode>,
+        fallback_on_commit_error: bool,
+    ) -> Result<(), StageError> {
+        self.consumed = true;
+        let value = serde_json::to_value(outcome).map_err(|err| {
+            durable_write_error(
+                "journal_outcome_committed",
+                error(
+                    ErrorCode::HarnessInternalError,
+                    Phase::Report,
+                    format!("serialize committed outcome: {err}"),
+                ),
+            )
+        })?;
+        match self.journal.append_synced(&JournalEntry::new(
+            self.clock.now_unix(),
+            &self.op_id,
+            JournalEvent::OutcomeCommitted { outcome: value },
+        )) {
+            Ok(()) => self.journal.append_synced(&JournalEntry::new(
+                self.clock.now_unix(),
+                &self.op_id,
+                JournalEvent::OpCompleted {
+                    status: status.to_owned(),
+                    error_code,
+                },
+            )),
+            Err(_err) if fallback_on_commit_error => {
+                let failure = error(
+                    ErrorCode::HostEvidenceWriteFailed,
+                    Phase::Report,
+                    "sealed bundle could not be committed after pending outcome failure",
+                );
+                let _ignored = self.journal.append_synced(&JournalEntry::new(
+                    self.clock.now_unix(),
+                    &self.op_id,
+                    JournalEvent::OutcomeFailed {
+                        error: failure.clone(),
+                    },
+                ));
+                let _ignored = self.journal.append_synced(&JournalEntry::new(
+                    self.clock.now_unix(),
+                    &self.op_id,
+                    JournalEvent::OpCompleted {
+                        status: String::from("failed"),
+                        error_code: Some(failure.code),
+                    },
+                ));
+                Ok(())
+            }
+            Err(err) => Err(err),
+        }
+    }
+    #[allow(dead_code)]
+    fn handoff_recovery(mut self) {
+        self.consumed = true;
+    }
+}
+impl Drop for OpFinalizer<'_> {
+    fn drop(&mut self) {
+        if self.consumed {
+            return;
+        }
+        if std::thread::panicking() {
+            self.consumed = true;
+            return;
+        }
+        let failure = error(
+            ErrorCode::HarnessInternalError,
+            Phase::Report,
+            "operation exited without consuming its terminal outcome finalizer",
+        );
+        let _ignored = self.journal.append_synced(&JournalEntry::new(
+            self.clock.now_unix(),
+            &self.op_id,
+            JournalEvent::OutcomeFailed {
+                error: failure.clone(),
+            },
+        ));
+        let _ignored = self.journal.append_synced(&JournalEntry::new(
+            self.clock.now_unix(),
+            &self.op_id,
+            JournalEvent::OpCompleted {
+                status: String::from("failed"),
+                error_code: Some(failure.code),
+            },
+        ));
+    }
+}
+
 #[derive(Clone)]
 pub struct Engine {
     roots: EngineRoots,
@@ -1361,6 +1501,7 @@ impl Engine {
                 release_error,
             ));
         }
+        let finalizer = OpFinalizer::new(&journal, &op_id, clock.clone());
         let run_name = if selected_plan_tests.len() == 1 {
             selected_plan_tests[0].name.clone()
         } else {
@@ -1382,29 +1523,6 @@ impl Engine {
             match BundleWriter::create(&self.roots.evidence_root, &run_id, mode, &run_record) {
                 Ok(writer) => writer,
                 Err(mut err) => {
-                    if let Err(journal_err) = self.append_wal(
-                        &journal,
-                        &JournalEntry::new(
-                            clock.now_unix(),
-                            &op_id,
-                            JournalEvent::OutcomeFailed { error: err.clone() },
-                        ),
-                    ) {
-                        err = durable_write_error("journal", journal_err);
-                    }
-                    if let Err(journal_err) = self.append_wal(
-                        &journal,
-                        &JournalEntry::new(
-                            clock.now_unix(),
-                            &op_id,
-                            JournalEvent::OpCompleted {
-                                status: String::from("failed"),
-                                error_code: Some(err.code),
-                            },
-                        ),
-                    ) {
-                        err = durable_write_error("journal", journal_err);
-                    }
                     let release_error = release_all_locks(
                         &workspace_lock,
                         &stage_lock,
@@ -1412,6 +1530,9 @@ impl Engine {
                         &lease_owner,
                         &op_id,
                     );
+                    if let Err(journal_err) = finalizer.commit_failure(&err) {
+                        err = durable_write_error("journal", journal_err);
+                    }
                     return Err(merge_release_errors(err, release_error));
                 }
             };
@@ -1563,31 +1684,6 @@ impl Engine {
             now,
         ) {
             let mut terminal_error = durable_write_error("transition", err);
-            if let Err(journal_err) = self.append_wal(
-                &journal,
-                &JournalEntry::new(
-                    now,
-                    &op_id,
-                    JournalEvent::OutcomeFailed {
-                        error: terminal_error.clone(),
-                    },
-                ),
-            ) {
-                terminal_error = durable_write_error("journal", journal_err);
-            }
-            if let Err(journal_err) = self.append_wal(
-                &journal,
-                &JournalEntry::new(
-                    now,
-                    &op_id,
-                    JournalEvent::OpCompleted {
-                        status: String::from("failed"),
-                        error_code: Some(terminal_error.code),
-                    },
-                ),
-            ) {
-                terminal_error = durable_write_error("journal", journal_err);
-            }
             let release_error = release_all_locks(
                 &workspace_lock,
                 &stage_lock,
@@ -1595,6 +1691,9 @@ impl Engine {
                 &lease_owner,
                 &op_id,
             );
+            if let Err(journal_err) = finalizer.commit_failure(&terminal_error) {
+                terminal_error = durable_write_error("journal", journal_err);
+            }
             return Err(merge_release_errors(terminal_error, release_error));
         }
         sink.emit(
@@ -2986,29 +3085,7 @@ impl Engine {
                         ),
                     );
                     cleanup_errors.push(durable_write_error("pending_cleanup_marker", err));
-                    if let Err(journal_err) = self.append_wal(
-                        &journal,
-                        &JournalEntry::new(
-                            clock.now_unix(),
-                            &op_id,
-                            JournalEvent::OutcomeFailed {
-                                error: terminal_error.clone(),
-                            },
-                        ),
-                    ) {
-                        terminal_error = durable_write_error("journal", journal_err);
-                    }
-                    if let Err(journal_err) = self.append_wal(
-                        &journal,
-                        &JournalEntry::new(
-                            clock.now_unix(),
-                            &op_id,
-                            JournalEvent::OpCompleted {
-                                status: String::from("failed"),
-                                error_code: Some(terminal_error.code),
-                            },
-                        ),
-                    ) {
+                    if let Err(journal_err) = finalizer.commit_failure(&terminal_error) {
                         terminal_error = durable_write_error("journal", journal_err);
                     }
                     return Err(terminal_error);
@@ -3294,76 +3371,15 @@ impl Engine {
         match sealed {
             Ok(sealed) => {
                 outcome.bundle_path = Some(sealed.path);
-                let committed = serde_json::to_value(&outcome)
-                    .map_err(|err| {
-                        durable_write_error(
-                            "journal_outcome_committed",
-                            error(
-                                ErrorCode::HarnessInternalError,
-                                Phase::Report,
-                                format!("serialize committed outcome: {err}"),
-                            ),
-                        )
-                    })
-                    .and_then(|value| {
-                        self.append_wal(
-                            &journal,
-                            &JournalEntry::new(
-                                clock.now_unix(),
-                                &op_id,
-                                JournalEvent::OutcomeCommitted { outcome: value },
-                            ),
-                        )
-                        .map_err(|err| durable_write_error("journal_outcome_committed", err))
-                    });
-                match committed {
-                    Ok(()) => {
-                        let _ignored = ledger.materialize_from_journal(&journal);
-                        let journal_status = if cleanup_ok { "completed" } else { "failed" };
-                        let journal_error_code = sorted_errors.first().map(|item| item.code);
-                        self.append_wal(
-                            &journal,
-                            &JournalEntry::new(
-                                clock.now_unix(),
-                                &op_id,
-                                JournalEvent::OpCompleted {
-                                    status: journal_status.to_owned(),
-                                    error_code: journal_error_code,
-                                },
-                            ),
-                        )
-                        .map_err(|err| durable_write_error("journal_op_completed", err))?;
-                    }
-                    Err(err) if pending_recorded => return Err(err),
-                    Err(_) => {
-                        let failure = error(
-                            ErrorCode::HostEvidenceWriteFailed,
-                            Phase::Report,
-                            "sealed bundle could not be committed after pending outcome failure",
-                        );
-                        let _ignored = self.append_wal(
-                            &journal,
-                            &JournalEntry::new(
-                                clock.now_unix(),
-                                &op_id,
-                                JournalEvent::OutcomeFailed {
-                                    error: failure.clone(),
-                                },
-                            ),
-                        );
-                        let _ignored = self.append_wal(
-                            &journal,
-                            &JournalEntry::new(
-                                clock.now_unix(),
-                                &op_id,
-                                JournalEvent::OpCompleted {
-                                    status: String::from("failed"),
-                                    error_code: Some(failure.code),
-                                },
-                            ),
-                        );
-                    }
-                }
+                let journal_status = if cleanup_ok { "completed" } else { "failed" };
+                let journal_error_code = sorted_errors.first().map(|item| item.code);
+                finalizer.commit_outcome(
+                    &outcome,
+                    journal_status,
+                    journal_error_code,
+                    !pending_recorded,
+                )?;
+                let _ignored = ledger.materialize_from_journal(&journal);
             }
             Err(mut seal_err) => {
                 seal_err.phase = Phase::Report;
@@ -3390,63 +3406,14 @@ impl Engine {
                     None,
                     None,
                 );
-                if let Err(err) = serde_json::to_value(&outcome)
-                    .map_err(|err| {
-                        durable_write_error(
-                            "journal_outcome_committed",
-                            error(
-                                ErrorCode::HarnessInternalError,
-                                Phase::Report,
-                                format!("serialize committed failure outcome: {err}"),
-                            ),
-                        )
-                    })
-                    .and_then(|value| {
-                        self.append_wal(
-                            &journal,
-                            &JournalEntry::new(
-                                clock.now_unix(),
-                                &op_id,
-                                JournalEvent::OutcomeCommitted { outcome: value },
-                            ),
-                        )
-                    })
-                {
-                    let mut items = outcome.verdict.errors.clone();
-                    items.push(durable_write_error("journal_outcome_committed", err));
-                    sorted_errors = sort_errors(&redactor, items);
-                    work_result = derive_work_result(cancelled, &sorted_errors, &test_results);
-                    outcome = build_outcome_documents(
-                        &run_id,
-                        mode,
-                        &run_ctx,
-                        &run_record,
-                        work_result,
-                        sorted_errors.clone(),
-                        sorted_warnings.clone(),
-                        &cleanup_report,
-                        &partial_state,
-                        outcome.verdict.checks.clone(),
-                        &test_results,
-                        &degraded,
-                        &mode_metadata,
-                        None,
-                        None,
-                    );
-                }
-                if let Err(err) = self.append_wal(
-                    &journal,
-                    &JournalEntry::new(
-                        clock.now_unix(),
-                        &op_id,
-                        JournalEvent::OpCompleted {
-                            status: String::from("failed"),
-                            error_code: Some(ErrorCode::HostEvidenceWriteFailed),
-                        },
-                    ),
+                if let Err(err) = finalizer.commit_outcome(
+                    &outcome,
+                    "failed",
+                    Some(ErrorCode::HostEvidenceWriteFailed),
+                    false,
                 ) {
                     let mut items = outcome.verdict.errors.clone();
-                    items.push(durable_write_error("journal_op_completed", err));
+                    items.push(durable_write_error("journal_outcome_committed", err));
                     sorted_errors = sort_errors(&redactor, items);
                     work_result = derive_work_result(cancelled, &sorted_errors, &test_results);
                     outcome = build_outcome_documents(
@@ -3939,6 +3906,67 @@ impl Engine {
                 }],
             });
         };
+        let entries = journal.read_all()?;
+        let mut completed_ops: BTreeSet<String> = BTreeSet::new();
+        let mut terminal_ops: BTreeMap<String, (String, Option<ErrorCode>)> = BTreeMap::new();
+        for entry in &entries {
+            match &entry.event {
+                JournalEvent::OpCompleted { .. } => {
+                    completed_ops.insert(entry.op_id.clone());
+                }
+                JournalEvent::OutcomeCommitted { outcome } => {
+                    let cleanup_ok = serde_json::from_value::<RunOutcome>(outcome.clone())
+                        .map(|value| {
+                            value.cleanup.effective_verified() && !value.partial_state.present
+                        })
+                        .unwrap_or(false);
+                    terminal_ops.insert(
+                        entry.op_id.clone(),
+                        (
+                            String::from("completed"),
+                            if cleanup_ok {
+                                None
+                            } else {
+                                Some(ErrorCode::CleanupIncomplete)
+                            },
+                        ),
+                    );
+                }
+                JournalEvent::OutcomeFailed { error } => {
+                    terminal_ops.insert(
+                        entry.op_id.clone(),
+                        (String::from("failed"), Some(error.code)),
+                    );
+                }
+                _ => {}
+            }
+        }
+        for (op_id, (status, error_code)) in &terminal_ops {
+            if !completed_ops.contains(op_id) {
+                let _ignored = journal.append_synced(&JournalEntry::new(
+                    now_unix,
+                    op_id,
+                    JournalEvent::OpCompleted {
+                        status: status.clone(),
+                        error_code: *error_code,
+                    },
+                ));
+            }
+            if *error_code != Some(ErrorCode::CleanupIncomplete) {
+                if let Some(holder) = host_claim.holder() {
+                    if holder.op_id == *op_id {
+                        let _ignored = host_claim.release_holder(&holder.owner, &holder.op_id);
+                    }
+                }
+                if let Some(entry) = entries.iter().find(|entry| entry.op_id == *op_id) {
+                    if let JournalEvent::OpCreated { run_id, .. } = &entry.event {
+                        if let Ok(marker) = self.roots.pending_cleanup_path(run_id) {
+                            let _ignored = fs::remove_file(marker);
+                        }
+                    }
+                }
+            }
+        }
         let pending = journal.pending_operations()?;
         let process_ledger = ProcessLedger::new(self.roots.process_ledger_path());
         let idempotency_ledger = IdempotencyLedger::new(self.roots.idempotency_path());
@@ -4279,6 +4307,7 @@ impl Engine {
         if from_state != stage_core::lifecycle::StageState::Stopping
             && from_state != stage_core::lifecycle::StageState::Down
             && from_state != stage_core::lifecycle::StageState::Idle
+            && from_state != stage_core::lifecycle::StageState::Recovering
         {
             let recover_event = match from_state {
                 stage_core::lifecycle::StageState::Starting
