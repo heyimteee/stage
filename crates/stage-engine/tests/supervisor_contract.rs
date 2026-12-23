@@ -12,12 +12,15 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 fn temp_root(name: &str) -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
+    let seq = COUNTER.fetch_add(1, Ordering::SeqCst);
     let root = std::env::temp_dir().join(format!(
-        "stage-supervisor-{name}-{}-{nanos}",
+        "stage-supervisor-{name}-{}-{nanos}-{seq}",
         std::process::id()
     ));
     fs::create_dir_all(&root).unwrap();
@@ -47,14 +50,14 @@ fn alive(pid: u32) -> bool {
 #[test]
 fn local_supervisor_runs_argv_exactly_captures_exit_and_bounds_timeout() {
     let root = temp_root("exit-timeout");
-    let _ = fs::remove_file(root.join("child.pid"));
+    let _ignored = fs::remove_file(root.join("child.pid"));
     let script = write_script(
         &root,
         "long.sh",
         "#!/bin/sh\nsleep 30 &\necho $! > \"$1\"\nwait\n",
     );
     let pid_file = root.join("child.pid");
-    let _ = fs::remove_file(&pid_file);
+    let _ignored = fs::remove_file(&pid_file);
     let supervisor = LocalSupervisor::new();
     let spec = ProcessSpec {
         argv: vec![
@@ -82,7 +85,7 @@ fn local_supervisor_runs_argv_exactly_captures_exit_and_bounds_timeout() {
     if let Ok(text) = fs::read_to_string(&pid_file) {
         if let Ok(pid) = text.trim().parse::<u32>() {
             thread::sleep(Duration::from_millis(100));
-            let _ = Command::new("kill")
+            let _ignored = Command::new("kill")
                 .arg("-KILL")
                 .arg(format!("-{pid}"))
                 .status();
@@ -116,7 +119,7 @@ fn local_supervisor_runs_argv_exactly_captures_exit_and_bounds_timeout() {
         fs::read_to_string(root.join("exit.stderr")).unwrap(),
         "err\n"
     );
-    let _ = fs::remove_dir_all(&root);
+    let _ignored = fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -148,7 +151,7 @@ fn local_supervisor_cancel_kills_process_group_and_sets_cancelled() {
     assert!(result.cancelled);
     assert!(!result.timed_out);
     assert!(started.elapsed() < Duration::from_secs(5));
-    let _ = fs::remove_dir_all(&root);
+    let _ignored = fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -183,8 +186,11 @@ fn local_supervisor_drains_background_survivors_on_normal_exit() {
         .parse()
         .unwrap();
     thread::sleep(Duration::from_millis(100));
-    assert!(!alive(pid), "background survivor {pid} survived normal exit drain");
-    let _ = fs::remove_dir_all(&root);
+    assert!(
+        !alive(pid),
+        "background survivor {pid} survived normal exit drain"
+    );
+    let _ignored = fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -217,11 +223,19 @@ fn local_supervisor_bounds_head_and_tail_log_capture_with_truncation_marker() {
     let stdout = fs::read(&stdout_path).unwrap();
     let stderr = fs::read(&stderr_path).unwrap();
     let max_captured = 2 * 1024 * 1024 + 128;
-    assert!(stdout.len() <= max_captured, "stdout captured {} bytes", stdout.len());
-    assert!(stderr.len() <= max_captured, "stderr captured {} bytes", stderr.len());
+    assert!(
+        stdout.len() <= max_captured,
+        "stdout captured {} bytes",
+        stdout.len()
+    );
+    assert!(
+        stderr.len() <= max_captured,
+        "stderr captured {} bytes",
+        stderr.len()
+    );
     let stdout_text = String::from_utf8_lossy(&stdout);
     assert!(stdout_text.contains("[truncated "));
     assert!(stdout.starts_with(&vec![b'x'; 1024]));
     assert!(stdout.ends_with(&vec![b'x'; 1024]));
-    let _ = fs::remove_dir_all(&root);
+    let _ignored = fs::remove_dir_all(&root);
 }

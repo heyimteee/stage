@@ -5,8 +5,10 @@ use std::sync::Arc;
 use stage_core::error::{ErrorCode, Phase, StageError};
 use stage_core::evidence_v2::{BackendIdentity, OsFingerprint};
 use stage_core::mode::{
-    self, CapabilityId, HostFacts, ModeId, ModeMetadata, ModeObservation, ModePlan, RuleViolation,
+    self, CapabilityId, EnvironmentMetadata, HostFacts, ModeId, ModeMetadata, ModeObservation,
+    ModePlan, RequirementCheck, RuleViolation,
 };
+use stage_core::observe::Observation;
 use stage_core::stagefile::schema::SecretRef;
 
 use crate::supervisor::ProcessSupervisor;
@@ -289,22 +291,22 @@ pub trait ModeBackend: Send + Sync {
     ) -> Result<TeardownReport, StageError>;
     fn recover(&self, ctx: &OpContext, fault: &FaultInfo) -> Result<RecoveryPlan, StageError>;
     fn verify_clean(&self, ctx: &OpContext) -> Result<CleanVerify, StageError>;
-    fn metadata(&self, ctx: &stage_core::error::RunContext) -> Result<ModeMetadata, StageError>;
+    fn metadata(
+        &self,
+        ctx: &stage_core::error::RunContext,
+        environment: &EnvironmentMetadata,
+    ) -> Result<ModeMetadata, StageError>;
 }
 
 pub trait PlatformInfo: Send + Sync {
     fn backend(&self) -> BackendIdentity;
-    fn os_facts(&self) -> OsFingerprint;
-    fn host_key(&self) -> Option<String>;
+    fn os_facts(&self) -> Observation<OsFingerprint>;
+    fn host_key(&self) -> Observation<String>;
     fn host_facts(&self) -> HostFacts;
 }
 
 pub trait SecretsProvider: Send + Sync {
-    fn resolve(
-        &self,
-        reference: &SecretRef,
-        project_root: &Path,
-    ) -> Result<String, StageError>;
+    fn resolve(&self, reference: &SecretRef, project_root: &Path) -> Result<String, StageError>;
 }
 
 #[derive(Clone)]
@@ -342,14 +344,20 @@ pub fn requirements_for_tests(
     requirements
 }
 
-pub fn missing_capabilities_error(mode: ModeId, missing: &[mode::MissingCapability]) -> StageError {
+pub fn missing_capabilities_error(mode: ModeId, check: &RequirementCheck) -> StageError {
+    let all: Vec<&mode::MissingCapability> =
+        check.missing.iter().chain(check.unprobed.iter()).collect();
+    let code = if check.missing.is_empty() && !check.unprobed.is_empty() {
+        ErrorCode::CapabilityModeUnavailable
+    } else {
+        ErrorCode::CapabilityMissing
+    };
     let mut error = StageError::new(
-        ErrorCode::CapabilityMissing,
+        code,
         Phase::Preflight,
         format!(
             "mode '{mode}' is missing required capabilities: {}",
-            missing
-                .iter()
+            all.iter()
                 .map(|item| item.capability.to_string())
                 .collect::<Vec<_>>()
                 .join(", ")
@@ -357,7 +365,16 @@ pub fn missing_capabilities_error(mode: ModeId, missing: &[mode::MissingCapabili
     );
     error.details = serde_json::json!({
         "mode": mode,
-        "missing": missing
+        "missing": check.missing
+            .iter()
+            .map(|item| serde_json::json!({
+                "capability": item.capability,
+                "reason": item.reason,
+                "reason_code": item.reason_code,
+                "remediation": item.remediation,
+            }))
+            .collect::<Vec<_>>(),
+        "unprobed": check.unprobed
             .iter()
             .map(|item| serde_json::json!({
                 "capability": item.capability,

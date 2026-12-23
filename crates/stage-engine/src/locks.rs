@@ -88,10 +88,7 @@ fn temp_sibling(path: &Path, label: &str) -> PathBuf {
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| String::from("lock"));
-    path.with_file_name(format!(
-        ".{name}.{label}-{}-{nanos}",
-        std::process::id()
-    ))
+    path.with_file_name(format!(".{name}.{label}-{}-{nanos}", std::process::id()))
 }
 
 fn write_holder_atomic(path: &Path, value: &impl Serialize) -> Result<(), StageError> {

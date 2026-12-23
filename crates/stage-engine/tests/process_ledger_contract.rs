@@ -9,24 +9,26 @@ use std::process::Command;
 use std::time::Duration;
 
 fn temp_root(name: &str) -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
+    let seq = COUNTER.fetch_add(1, Ordering::SeqCst);
     let root = std::env::temp_dir().join(format!(
-        "stage-ledger-{name}-{}-{nanos}",
+        "stage-ledger-{name}-{}-{nanos}-{seq}",
         std::process::id()
     ));
     fs::create_dir_all(&root).unwrap();
     root
 }
 
-fn spawn_group_sleeper() -> u32 {
+fn spawn_group_sleeper() -> std::process::Child {
     let mut command = Command::new("sleep");
     command.arg("30");
     command.process_group(0);
-    let child = command.spawn().unwrap();
-    child.id()
+    command.spawn().unwrap()
 }
 
 fn alive(pid: u32) -> bool {
@@ -54,7 +56,8 @@ fn record(pid: u32, pgid: u32, identity: Option<String>, kind: ProcessKind) -> P
 fn ledger_stop_live_kills_verified_process_groups_and_ignores_pid_reuse() {
     let root = temp_root("stop");
     let ledger = ProcessLedger::new(root.join("processes.jsonl"));
-    let pid = spawn_group_sleeper();
+    let mut child = spawn_group_sleeper();
+    let pid = child.id();
     let identity = SystemProcessProbe.start_identity(pid);
     ledger
         .append(&ProcessLedgerRecord {
@@ -68,20 +71,30 @@ fn ledger_stop_live_kills_verified_process_groups_and_ignores_pid_reuse() {
     assert_eq!(live[0].pid, pid);
 
     let reused = {
-        let mut stale = record(999_999, 999_999, Some(String::from("different-identity")), ProcessKind::Job);
+        let mut stale = record(
+            999_999,
+            999_999,
+            Some(String::from("different-identity")),
+            ProcessKind::Job,
+        );
         stale.event = String::from("started");
         stale
     };
     ledger.append(&reused).unwrap();
-    let report = ledger.stop_live(Some(ProcessKind::Job), &SystemProcessProbe, 200).unwrap();
+    let report = ledger
+        .stop_live(Some(ProcessKind::Job), &SystemProcessProbe, 200)
+        .unwrap();
     assert!(report.stopped.contains(&pid), "{report:?}");
     assert!(!report.remaining.contains(&pid));
     std::thread::sleep(Duration::from_millis(100));
     assert!(!alive(pid), "ledger-managed process {pid} survived");
     let still_live = ledger.live_processes(&SystemProcessProbe).unwrap();
-    assert!(still_live.iter().all(|entry| entry.pid != pid && entry.pid != 999_999));
+    assert!(still_live
+        .iter()
+        .all(|entry| entry.pid != pid && entry.pid != 999_999));
 
-    let watchdog = spawn_group_sleeper();
+    let mut watchdog_child = spawn_group_sleeper();
+    let watchdog = watchdog_child.id();
     ledger
         .append(&record(
             watchdog,
@@ -90,17 +103,24 @@ fn ledger_stop_live_kills_verified_process_groups_and_ignores_pid_reuse() {
             ProcessKind::Watchdog,
         ))
         .unwrap();
-    let job_report = ledger.stop_live(Some(ProcessKind::Job), &SystemProcessProbe, 200).unwrap();
+    let job_report = ledger
+        .stop_live(Some(ProcessKind::Job), &SystemProcessProbe, 200)
+        .unwrap();
     assert!(!job_report.stopped.contains(&watchdog));
     assert!(alive(watchdog));
-    let watchdog_report =
-        ledger.stop_live(Some(ProcessKind::Watchdog), &SystemProcessProbe, 200).unwrap();
+    let watchdog_report = ledger
+        .stop_live(Some(ProcessKind::Watchdog), &SystemProcessProbe, 200)
+        .unwrap();
     assert!(watchdog_report.stopped.contains(&watchdog));
     std::thread::sleep(Duration::from_millis(100));
     assert!(!alive(watchdog));
     let entries = ledger.read_all().unwrap();
-    assert!(entries.iter().any(|entry| entry.event == "killed" && entry.pid == pid));
-    let _ = fs::remove_dir_all(&root);
+    assert!(entries
+        .iter()
+        .any(|entry| entry.event == "killed" && entry.pid == pid));
+    drop(child.wait());
+    drop(watchdog_child.wait());
+    let _ignored = fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -109,7 +129,12 @@ fn ledger_records_are_durable_jsonl_and_tolerate_torn_trailing_line() {
     let path = root.join("processes.jsonl");
     let ledger = ProcessLedger::new(&path);
     ledger
-        .append(&record(1234, 1234, Some(String::from("t0")), ProcessKind::Job))
+        .append(&record(
+            1234,
+            1234,
+            Some(String::from("t0")),
+            ProcessKind::Job,
+        ))
         .unwrap();
     let mut text = fs::read_to_string(&path).unwrap();
     assert_eq!(text.lines().count(), 1);
@@ -119,5 +144,5 @@ fn ledger_records_are_durable_jsonl_and_tolerate_torn_trailing_line() {
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].pid, 1234);
     assert!(Path::new(&path).is_file());
-    let _ = fs::remove_dir_all(&root);
+    let _ignored = fs::remove_dir_all(&root);
 }

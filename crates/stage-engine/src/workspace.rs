@@ -204,9 +204,8 @@ pub fn prepare_workspace(
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&paths.root, fs::Permissions::from_mode(0o700)).map_err(|error| {
-            workspace_error(format!("set private run root permissions: {error}"))
-        })?;
+        fs::set_permissions(&paths.root, fs::Permissions::from_mode(0o700))
+            .map_err(|error| workspace_error(format!("private run root permissions: {error}")))?;
     }
     let manifest = &loaded.manifest;
     let excludes = build_exclude_set(&manifest.workspace.exclude)?;

@@ -12,13 +12,15 @@ use stage_core::error::{
     EvidenceRef, PartialState, Phase, ResidualState, RunContext, Severity, StageError,
 };
 use stage_core::evidence_v2::{
-    format_timestamp, ArtifactPrivacy, ArtifactWriteOptions, BackendIdentity, BundleWriter, CaptureDecision,
-    CaptureStatus, CleanupRecord, EventCategoryV2, EvidenceFingerprint, FingerprintExtensions,
-    Provenance, RecoveredStaging, RunEvent, RunRecord, RunResult, RunState,
+    format_timestamp, ArtifactPrivacy, ArtifactWriteOptions, BackendIdentity, BundleWriter,
+    CaptureDecision, CaptureStatus, CleanupRecord, EventCategoryV2, EvidenceFingerprint,
+    FingerprintExtensions, Provenance, RecoveredStaging, RunEvent, RunRecord, RunResult, RunState,
     Selection, TestResult, TestStatus, Verdict,
 };
 use stage_core::lifecycle::{self, LifecycleEvent, RuntimeError, StageRuntime, ViewerRuntime};
-use stage_core::mode::{self, ModeId, ModeMetadata, ModeObservation, ModePlan};
+use stage_core::mode::{
+    self, EnvironmentMetadata, ModeId, ModeMetadata, ModeObservation, ModePlan,
+};
 use stage_core::redact::Redactor;
 use stage_core::stagefile::plan::PlanTest;
 use stage_core::stagefile::schema::CaptureSelector;
@@ -352,7 +354,9 @@ fn resolve_secrets(
             .secrets
             .resolve(reference, &loaded.root)
             .map_err(|mut error| {
-                error.context.insert(String::from("secret"), json!(env_name));
+                error
+                    .context
+                    .insert(String::from("secret"), json!(env_name));
                 error
             })?;
         values.insert(env_name.clone(), value);
@@ -564,10 +568,7 @@ fn build_run_envelope(
     evidence: EvidenceRef,
     result_payload: Value,
 ) -> ErrorEnvelope {
-    if work_result == RunResult::Pass
-        && errors.is_empty()
-        && cleanup.success_ok()
-    {
+    if work_result == RunResult::Pass && errors.is_empty() && cleanup.success_ok() {
         ErrorEnvelope::success_with(
             ctx,
             result_payload,
@@ -771,7 +772,7 @@ impl Engine {
         );
         let check = mode::negotiate(&observation, &requirements);
         if !check.satisfied {
-            return Err(missing_capabilities_error(request.mode, &check.missing));
+            return Err(missing_capabilities_error(request.mode, &check));
         }
         if let Err(violations) = self.platform.mode.check_plan(&ModePlan {
             mode: request.mode,
@@ -831,7 +832,16 @@ impl Engine {
         let run_ctx = RunContext::new(&request.run_id, OP_KIND)
             .with_mode(Some(request.mode.to_string()))
             .with_correlation(request.correlation_id.clone());
-        let mode_metadata = self.platform.mode.metadata(&run_ctx)?;
+        let environment_metadata = EnvironmentMetadata::for_run(
+            &request.run_id,
+            &request.plan.environment.locale,
+            &request.plan.environment.timezone,
+            &request.plan.environment.keyboard_layout,
+        );
+        let mode_metadata = self
+            .platform
+            .mode
+            .metadata(&run_ctx, &environment_metadata)?;
 
         let host_lease = HostLease::new(self.roots.host_lease_path());
         host_lease.acquire(
@@ -846,7 +856,10 @@ impl Engine {
         let stage_lock = match StageLock::new(&self.roots.runtime_root, &request.stage) {
             Ok(lock) => lock,
             Err(err) => {
-                return Err(merge_release_error(err, host_lease.release(&lease_owner, &op_id)));
+                return Err(merge_release_error(
+                    err,
+                    host_lease.release(&lease_owner, &op_id),
+                ));
             }
         };
         if let Err(err) = stage_lock.acquire(
@@ -856,7 +869,10 @@ impl Engine {
             now,
             self.platform.probe.as_ref(),
         ) {
-            return Err(merge_release_error(err, host_lease.release(&lease_owner, &op_id)));
+            return Err(merge_release_error(
+                err,
+                host_lease.release(&lease_owner, &op_id),
+            ));
         }
         let runtime = match runtime_store.load(&request.stage, now) {
             Ok(runtime) => runtime,
@@ -1035,8 +1051,13 @@ impl Engine {
                 idempotency_key: request.idempotency_key.clone(),
             },
         )) {
-            let release_error =
-                release_all_locks(&workspace_lock, &stage_lock, &host_lease, &lease_owner, &op_id);
+            let release_error = release_all_locks(
+                &workspace_lock,
+                &stage_lock,
+                &host_lease,
+                &lease_owner,
+                &op_id,
+            );
             return Err(merge_release_errors(
                 durable_write_error("journal", err),
                 release_error,
@@ -1115,17 +1136,19 @@ impl Engine {
         let paths = RunPaths::new(run_root.clone());
         let ctx = OpContext::new(&op_id, &run_id, &stage, mode, run_root.clone());
 
+        let host_facts = self.platform.info.host_facts();
         let provenance = build_provenance(
             request,
             &selected_plan_tests,
             &secret_values,
             self.platform.info.backend(),
-            observation.sip.observed,
+            host_facts.sip_posture.clone(),
         );
         let fingerprint = build_fingerprint(
             observation.clone(),
             mode_metadata.clone(),
             self.platform.info.as_ref(),
+            host_facts.sip_posture.clone(),
         );
         if let Err(err) = writer.write_provenance(&provenance) {
             work_errors.push(err);
@@ -1209,8 +1232,13 @@ impl Engine {
             &sink,
             now,
         ) {
-            let release_error =
-                release_all_locks(&workspace_lock, &stage_lock, &host_lease, &lease_owner, &op_id);
+            let release_error = release_all_locks(
+                &workspace_lock,
+                &stage_lock,
+                &host_lease,
+                &lease_owner,
+                &op_id,
+            );
             return Err(merge_release_errors(
                 durable_write_error("transition", err),
                 release_error,
@@ -1257,8 +1285,8 @@ impl Engine {
         let mut session_ready = false;
         if workspace_ready {
             if let Err(err) = phase("session", &journal) {
-            work_errors.push(durable_write_error("journal", err));
-        }
+                work_errors.push(durable_write_error("journal", err));
+            }
             let mut start_err: Option<StageError> = None;
             match self.platform.mode.prepare(&ctx) {
                 Ok(_prepared) => {}
@@ -1470,8 +1498,8 @@ impl Engine {
                 ));
             }
             if let Err(err) = phase("execute", &journal) {
-            work_errors.push(durable_write_error("journal", err));
-        }
+                work_errors.push(durable_write_error("journal", err));
+            }
             let cancel = || request.cancel.as_ref().map(|flag| flag()).unwrap_or(false);
             let mut setup_failed = false;
             for (index, hook) in request.plan.hooks.setup.iter().enumerate() {
@@ -1688,10 +1716,7 @@ impl Engine {
                                 if let Err(err) =
                                     crate::workspace::reseed_fixture_home(&request.loaded, &paths)
                                 {
-                                    work_errors.push(durable_write_error(
-                                        "retry_reset_home",
-                                        err,
-                                    ));
+                                    work_errors.push(durable_write_error("retry_reset_home", err));
                                     final_status = TestStatus::Error;
                                     break;
                                 }
@@ -2184,13 +2209,8 @@ impl Engine {
                             cleanup_steps.push(CleanupStep::ok(step_name));
                         }
                         Ok(report) => {
-                            residual.jobs_running = Some(
-                                report
-                                    .remaining
-                                    .iter()
-                                    .map(|pid| pid.to_string())
-                                    .collect(),
-                            );
+                            residual.jobs_running =
+                                Some(report.remaining.iter().map(|pid| pid.to_string()).collect());
                             let detail = format!(
                                 "tracked job processes still alive: {:?}",
                                 report.remaining
@@ -2636,10 +2656,9 @@ impl Engine {
                 Ok(text) => text,
                 Err(err) => String::from("<marker serialization failed>") + &err.to_string(),
             };
-            if let Err(err) = stage_core::evidence_v2::write_atomic(
-                &marker_path,
-                marker_text.as_bytes(),
-            ) {
+            if let Err(err) =
+                stage_core::evidence_v2::write_atomic(&marker_path, marker_text.as_bytes())
+            {
                 cleanup_errors.push(err);
             }
             sink.emit(
@@ -2708,14 +2727,11 @@ impl Engine {
                 error_code: journal_error_code,
             },
         )) {
-            sorted_errors = sort_errors(
-                &redactor,
-                {
-                    let mut items = sorted_errors;
-                    items.push(durable_write_error("journal", err));
-                    items
-                },
-            );
+            sorted_errors = sort_errors(&redactor, {
+                let mut items = sorted_errors;
+                items.push(durable_write_error("journal", err));
+                items
+            });
             work_result = derive_work_result(cancelled, &sorted_errors, &test_results);
         }
         let provisional = build_run_envelope(
@@ -3275,11 +3291,11 @@ impl Engine {
                                     remediation: Some(redactor.scrub_str(&err.message)),
                                 };
                                 if writer.add_capture(decision).is_err() {
-                                        outcome.degraded.push(format!(
-                                            "capture.decision_write_failed:{}",
-                                            sanitize_log_name(&test.name)
-                                        ));
-                                    }
+                                    outcome.degraded.push(format!(
+                                        "capture.decision_write_failed:{}",
+                                        sanitize_log_name(&test.name)
+                                    ));
+                                }
                                 outcome.degraded.push(format!(
                                     "capture.screenshot.failed:{}",
                                     sanitize_log_name(&test.name)
@@ -3300,11 +3316,11 @@ impl Engine {
                             )),
                         };
                         if writer.add_capture(decision).is_err() {
-                                        outcome.degraded.push(format!(
-                                            "capture.decision_write_failed:{}",
-                                            sanitize_log_name(&test.name)
-                                        ));
-                                    }
+                            outcome.degraded.push(format!(
+                                "capture.decision_write_failed:{}",
+                                sanitize_log_name(&test.name)
+                            ));
+                        }
                         outcome.degraded.push(format!(
                             "capture.screenshot.failed:{}",
                             sanitize_log_name(&test.name)
@@ -3323,11 +3339,11 @@ impl Engine {
                         remediation: None,
                     };
                     if writer.add_capture(decision).is_err() {
-                                        outcome.degraded.push(format!(
-                                            "capture.decision_write_failed:{}",
-                                            sanitize_log_name(&test.name)
-                                        ));
-                                    }
+                        outcome.degraded.push(format!(
+                            "capture.decision_write_failed:{}",
+                            sanitize_log_name(&test.name)
+                        ));
+                    }
                 }
                 other => {
                     let decision = CaptureDecision {
@@ -3343,11 +3359,11 @@ impl Engine {
                         )),
                     };
                     if writer.add_capture(decision).is_err() {
-                                        outcome.degraded.push(format!(
-                                            "capture.decision_write_failed:{}",
-                                            sanitize_log_name(&test.name)
-                                        ));
-                                    }
+                        outcome.degraded.push(format!(
+                            "capture.decision_write_failed:{}",
+                            sanitize_log_name(&test.name)
+                        ));
+                    }
                     outcome.degraded.push(format!(
                         "capture.{}.failed:{}",
                         other.as_str(),
@@ -3752,7 +3768,7 @@ fn build_provenance(
     selected_tests: &[PlanTest],
     secrets: &BTreeMap<String, String>,
     backend: BackendIdentity,
-    facts_observed: bool,
+    sip: stage_core::observe::Observation<stage_core::mode::SipPosture>,
 ) -> Provenance {
     let mut provenance = Provenance::new(
         &request.run_id,
@@ -3762,7 +3778,7 @@ fn build_provenance(
         Some(request.profile.clone()),
     );
     provenance.backend = backend;
-    provenance.facts_observed = facts_observed;
+    provenance.sip = sip;
     if request.lockfile_sha256.is_some() {
         provenance.lockfile_version = Some(1);
         provenance.lockfile_sha256 = request.lockfile_sha256.clone();
@@ -3790,13 +3806,12 @@ fn build_provenance(
 }
 
 fn build_fingerprint(
-    observation: ModeObservation,
+    _observation: ModeObservation,
     mode_metadata: ModeMetadata,
     info: &dyn PlatformInfo,
+    sip: stage_core::observe::Observation<stage_core::mode::SipPosture>,
 ) -> EvidenceFingerprint {
     let display_identity = serde_json::to_value(mode_metadata.display).unwrap_or(Value::Null);
-    let sip_posture = observation.sip.posture;
-    let facts_observed = observation.sip.observed;
     EvidenceFingerprint::new(
         mode_metadata,
         FingerprintExtensions {
@@ -3804,8 +3819,7 @@ fn build_fingerprint(
             os: info.os_facts(),
             display_identity,
             host_key: info.host_key(),
-            sip_posture,
-            facts_observed,
+            sip,
         },
     )
 }

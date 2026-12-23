@@ -8,9 +8,10 @@ use std::sync::{Arc, Mutex};
 use stage_core::error::{ErrorCode, Phase, RunContext, StageError};
 use stage_core::evidence_v2::{BackendIdentity, OsFingerprint};
 use stage_core::mode::{
-    BuiltinModeContract, HostFacts, ModeContract, ModeFacts, ModeId, ModeMetadata, ModeObservation,
-    ModePlan, RuleViolation, SipPosture,
+    BuiltinModeContract, EnvironmentMetadata, HostFacts, ModeContract, ModeFacts, ModeId,
+    ModeMetadata, ModeObservation, ModePlan, RuleViolation, SipPosture,
 };
+use stage_core::observe::{Observation, ObservationSource};
 use stage_core::stagefile::schema::SecretRef;
 use stage_engine::platform::{
     AccountProvider, AccountStatus, CaptureRequest, CapturedBytes, CleanVerify, Clock, FaultInfo,
@@ -344,7 +345,7 @@ impl ViewerDriver for FakeViewer {
                     fake_error(
                         ErrorCode::HostIoError,
                         Phase::Viewer,
-                        format!("set fake driver token permissions: {error}"),
+                        format!("fake driver token permissions: {error}"),
                     )
                 },
             )?;
@@ -491,8 +492,41 @@ impl HelperClient for FakeHelper {
     }
 }
 
+fn fake_host_facts(now_unix: u64) -> HostFacts {
+    let mut facts = HostFacts {
+        sip_posture: Observation::observed(
+            SipPosture::Full,
+            ObservationSource::HostProbe,
+            now_unix,
+        ),
+        ..HostFacts::default()
+    };
+    for mode_id in ModeId::ALL {
+        let enabled = *mode_id == ModeId::Twin;
+        facts = facts.with_mode_facts(
+            *mode_id,
+            ModeFacts {
+                enabled: Observation::observed(enabled, ObservationSource::HostProbe, now_unix),
+                consent_valid: Observation::observed(
+                    enabled,
+                    ObservationSource::HostProbe,
+                    now_unix,
+                ),
+                login_safe_validated: Observation::observed(
+                    enabled,
+                    ObservationSource::HostProbe,
+                    now_unix,
+                ),
+            },
+        );
+    }
+    facts
+}
+
 #[derive(Clone)]
-struct FakeInfo;
+struct FakeInfo {
+    inner: Arc<FakeInner>,
+}
 
 impl PlatformInfo for FakeInfo {
     fn backend(&self) -> BackendIdentity {
@@ -502,29 +536,16 @@ impl PlatformInfo for FakeInfo {
         }
     }
 
-    fn os_facts(&self) -> OsFingerprint {
-        OsFingerprint::default()
+    fn os_facts(&self) -> Observation<OsFingerprint> {
+        Observation::unprobed()
     }
 
-    fn host_key(&self) -> Option<String> {
-        None
+    fn host_key(&self) -> Observation<String> {
+        Observation::unprobed()
     }
 
     fn host_facts(&self) -> HostFacts {
-        let mut facts = HostFacts {
-            sip_posture: SipPosture::Full,
-            availability_checked: true,
-            ..HostFacts::default()
-        };
-        facts = facts.with_mode_facts(
-            ModeId::Twin,
-            ModeFacts {
-                enabled: Some(true),
-                consent_valid: Some(true),
-                login_safe_validated: Some(true),
-            },
-        );
-        facts
+        fake_host_facts(self.inner.clock.now_unix())
     }
 }
 
@@ -534,7 +555,11 @@ struct FakeSecrets {
 }
 
 impl SecretsProvider for FakeSecrets {
-    fn resolve(&self, reference: &SecretRef, project_root: &std::path::Path) -> Result<String, StageError> {
+    fn resolve(
+        &self,
+        reference: &SecretRef,
+        project_root: &std::path::Path,
+    ) -> Result<String, StageError> {
         if self.inner.snapshot_state().faults.fail_secret_resolve {
             return Err(fake_error(
                 ErrorCode::ConfigSecretMissing,
@@ -582,23 +607,7 @@ struct FakeModeBackend {
 
 impl FakeModeBackend {
     fn facts(&self) -> HostFacts {
-        let mut facts = HostFacts {
-            sip_posture: SipPosture::Full,
-            availability_checked: true,
-            ..HostFacts::default()
-        };
-        for mode_id in ModeId::ALL {
-            let enabled = *mode_id == self.mode;
-            facts = facts.with_mode_facts(
-                *mode_id,
-                ModeFacts {
-                    enabled: Some(enabled),
-                    consent_valid: Some(enabled),
-                    login_safe_validated: Some(enabled),
-                },
-            );
-        }
-        facts
+        fake_host_facts(self.inner.clock.now_unix())
     }
 }
 
@@ -716,9 +725,13 @@ impl ModeBackend for FakeModeBackend {
         })
     }
 
-    fn metadata(&self, ctx: &RunContext) -> Result<ModeMetadata, StageError> {
+    fn metadata(
+        &self,
+        ctx: &RunContext,
+        environment: &EnvironmentMetadata,
+    ) -> Result<ModeMetadata, StageError> {
         let observation = self.observation();
-        BuiltinModeContract::new(self.mode).metadata(ctx, &observation)
+        BuiltinModeContract::new(self.mode).metadata(ctx, &observation, environment)
     }
 }
 
@@ -790,7 +803,9 @@ impl FakePlatform {
         });
         let processes: Arc<dyn ProcessSupervisor> = Arc::new(LocalSupervisor::new());
         let probe: Arc<dyn ProcessProbe> = Arc::new(stage_engine::platform::SystemProcessProbe);
-        let info: Arc<dyn PlatformInfo> = Arc::new(FakeInfo);
+        let info: Arc<dyn PlatformInfo> = Arc::new(FakeInfo {
+            inner: inner.clone(),
+        });
         let secrets: Arc<dyn SecretsProvider> = Arc::new(FakeSecrets {
             inner: inner.clone(),
         });

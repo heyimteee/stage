@@ -37,7 +37,7 @@ fn temp_root(name: &str) -> PathBuf {
 }
 
 fn cleanup(root: &Path) {
-    let _ = fs::remove_dir_all(root);
+    let _ignored = fs::remove_dir_all(root);
 }
 
 #[test]
@@ -247,7 +247,10 @@ fn concurrent_host_lease_and_stage_lock_acquire_have_single_winner() {
             }
         }));
     }
-    let results: Vec<_> = handles.into_iter().map(|handle| handle.join().unwrap()).collect();
+    let results: Vec<_> = handles
+        .into_iter()
+        .map(|handle| handle.join().unwrap())
+        .collect();
     let winners = results.iter().filter(|result| result.is_ok()).count();
     let conflicts = results
         .iter()
@@ -291,14 +294,16 @@ fn concurrent_host_lease_and_stage_lock_acquire_have_single_winner() {
         }));
     }
     drop(sender);
-    let results: Vec<_> = (0..contenders)
-        .map(|_| receiver.recv().unwrap())
-        .collect();
+    let results: Vec<_> = (0..contenders).map(|_| receiver.recv().unwrap()).collect();
     release.wait();
     for handle in handles {
         handle.join().unwrap();
     }
-    assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1, "{results:?}");
+    assert_eq!(
+        results.iter().filter(|result| result.is_ok()).count(),
+        1,
+        "{results:?}"
+    );
     assert_eq!(
         results
             .iter()

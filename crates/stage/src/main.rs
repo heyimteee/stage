@@ -1730,6 +1730,7 @@ fn backend_unavailable_error(
     error
 }
 
+#[allow(clippy::result_large_err)]
 fn select_backend(
     backend: Option<&str>,
     mode: ModeId,
@@ -1883,8 +1884,7 @@ fn cmd_test(cli: &Cli, args: TestArgs<'_>) -> Result<i32> {
     let platform_bundle = match select_backend(args.backend, mode) {
         Ok(bundle) => bundle,
         Err(error) => {
-            let ctx =
-                RunContext::new(&run_id, "stage.test").with_mode(Some(mode.to_string()));
+            let ctx = RunContext::new(&run_id, "stage.test").with_mode(Some(mode.to_string()));
             let envelope = ErrorEnvelope::failure(
                 ctx,
                 vec![error],

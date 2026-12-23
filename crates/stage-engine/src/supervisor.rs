@@ -145,10 +145,7 @@ impl ProcessLedger {
         Ok(records)
     }
 
-    pub fn live_processes(
-        &self,
-        probe: &dyn ProcessProbe,
-    ) -> Result<Vec<LiveProcess>, StageError> {
+    pub fn live_processes(&self, probe: &dyn ProcessProbe) -> Result<Vec<LiveProcess>, StageError> {
         let records = self.read_all()?;
         let mut active: Vec<ProcessLedgerRecord> = Vec::new();
         for record in records {
@@ -402,7 +399,7 @@ fn terminate_group(child: &mut Child, grace_ms: u64) -> Result<ExitStatus, Stage
         if kill_start.elapsed() >= Duration::from_secs(3) {
             child
                 .kill()
-                .map_err(|error| command_error(format!("kill process: {error}")))?;
+                .map_err(|error| command_error(format!("process termination: {error}")))?;
             return child
                 .wait()
                 .map_err(|error| command_error(format!("reap killed process: {error}")));
@@ -445,9 +442,7 @@ fn capture_stream<R: Read>(
         }
         for byte in chunk {
             if tail.len() == tail_cap {
-                if tail.pop_front().is_none() {
-                    break;
-                }
+                let _evicted = tail.pop_front();
             }
             tail.push_back(*byte);
         }

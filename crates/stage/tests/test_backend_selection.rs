@@ -2,7 +2,7 @@
 
 use serde_json::Value;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn temp_root(name: &str) -> PathBuf {
@@ -28,7 +28,7 @@ fn temp_root(name: &str) -> PathBuf {
     root
 }
 
-fn run(root: &PathBuf, args: &[&str]) -> (i32, Value, String, String) {
+fn run(root: &Path, args: &[&str]) -> (i32, Value, String, String) {
     let output = Command::new(env!("CARGO_BIN_EXE_stage"))
         .args(args)
         .current_dir(root.join("project"))
@@ -72,8 +72,14 @@ fn stage_test_fails_closed_without_an_explicit_compiled_backend() {
         assert!(!evidence.join("runs").exists(), "args={args:?}");
         assert!(!evidence.join("staging").exists(), "args={args:?}");
         assert!(!evidence.join("host.lease.json").exists(), "args={args:?}");
-        assert!(!root.join("xdg/runtime/stage/locks").exists(), "args={args:?}");
-        assert!(!root.join("xdg/state/stage/journal.jsonl").exists(), "args={args:?}");
+        assert!(
+            !root.join("xdg/runtime/stage/locks").exists(),
+            "args={args:?}"
+        );
+        assert!(
+            !root.join("xdg/state/stage/journal.jsonl").exists(),
+            "args={args:?}"
+        );
     }
-    let _ = fs::remove_dir_all(&root);
+    let _ignored = fs::remove_dir_all(&root);
 }

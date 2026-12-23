@@ -13,8 +13,10 @@ use stage_core::evidence_v2::{
     EVIDENCE_SCHEMA_VERSION,
 };
 use stage_core::mode::{
-    BuiltinModeContract, HostFacts, ModeContract, ModeFacts, ModeId, SipPosture,
+    BuiltinModeContract, EnvironmentMetadata, HostFacts, ModeContract, ModeFacts, ModeId,
+    SipPosture,
 };
+use stage_core::observe::{Observation, ObservationSource};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -39,7 +41,7 @@ fn make_writable_tree(path: &Path) {
     {
         use std::os::unix::fs::PermissionsExt;
         let mode = if metadata.is_dir() { 0o700 } else { 0o600 };
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
+        let _ignored = fs::set_permissions(path, fs::Permissions::from_mode(mode));
     }
     if metadata.is_dir() {
         if let Ok(entries) = fs::read_dir(path) {
@@ -52,27 +54,31 @@ fn make_writable_tree(path: &Path) {
 
 fn cleanup(root: &Path) {
     make_writable_tree(root);
-    let _ = fs::remove_dir_all(root);
+    let _ignored = fs::remove_dir_all(root);
 }
 
 fn metadata(run_id: &str) -> stage_core::mode::ModeMetadata {
     let contract = BuiltinModeContract::new(ModeId::Twin);
     let facts = HostFacts {
-        sip_posture: SipPosture::Full,
-        availability_checked: true,
+        sip_posture: Observation::observed(
+            SipPosture::Full,
+            ObservationSource::HostProbe,
+            1_790_000_000,
+        ),
         ..HostFacts::default()
     }
     .with_mode_facts(
         ModeId::Twin,
         ModeFacts {
-            enabled: Some(true),
-            consent_valid: None,
-            login_safe_validated: None,
+            enabled: Observation::observed(true, ObservationSource::HostProbe, 1_790_000_000),
+            consent_valid: Observation::unprobed(),
+            login_safe_validated: Observation::unprobed(),
         },
     );
     let observation = contract.probe(&facts);
     let ctx = RunContext::new(run_id, "stage.test");
-    contract.metadata(&ctx, &observation).unwrap()
+    let environment = EnvironmentMetadata::for_run(run_id, "en_US.UTF-8", "UTC", "US");
+    contract.metadata(&ctx, &observation, &environment).unwrap()
 }
 
 fn run_record(run_id: &str, created_unix: u64) -> RunRecord {
@@ -110,16 +116,27 @@ fn fingerprint(run_id: &str) -> EvidenceFingerprint {
                 kind: String::from("fake"),
                 version: Some(String::from("test")),
             },
-            os: OsFingerprint {
-                name: Some(String::from("linux-fake")),
-                version: Some(String::from("test")),
-                build: Some(String::from("fake")),
-                arch: Some(String::from("x86_64")),
-            },
+            os: Observation::observed(
+                OsFingerprint {
+                    name: Some(String::from("linux-fake")),
+                    version: Some(String::from("test")),
+                    build: Some(String::from("fake")),
+                    arch: Some(String::from("x86_64")),
+                },
+                ObservationSource::HostProbe,
+                1_790_000_000,
+            ),
             display_identity: Value::String(String::from("virtual-display")),
-            host_key: Some(String::from("fake-host-key")),
-            sip_posture: SipPosture::Full,
-            facts_observed: true,
+            host_key: Observation::observed(
+                String::from("fake-host-key"),
+                ObservationSource::HostProbe,
+                1_790_000_000,
+            ),
+            sip: Observation::observed(
+                SipPosture::Full,
+                ObservationSource::HostProbe,
+                1_790_000_000,
+            ),
         },
     )
 }
@@ -684,11 +701,10 @@ fn stale_staging_without_fingerprint_recovers_with_unknown_facts_and_never_guess
         &fs::read_to_string(recovered[0].path.join("fingerprint.json")).unwrap(),
     )
     .unwrap();
-    assert_eq!(fingerprint["extensions"]["sip_posture"], "unknown");
-    assert_eq!(fingerprint["extensions"]["facts_observed"], false);
+    assert_eq!(fingerprint["extensions"]["sip"]["state"], "unprobed");
     assert_eq!(fingerprint["extensions"]["backend"]["kind"], "unknown");
-    assert_eq!(fingerprint["extensions"]["os"]["name"], Value::Null);
-    assert_eq!(fingerprint["extensions"]["host_key"], Value::Null);
+    assert_eq!(fingerprint["extensions"]["os"]["state"], "unprobed");
+    assert_eq!(fingerprint["extensions"]["host_key"]["state"], "unprobed");
     assert_eq!(fingerprint["mode_metadata"]["sip"]["posture"], "unknown");
     assert_eq!(fingerprint["mode_metadata"]["sip"]["observed"], false);
     let provenance: Value = serde_json::from_str(
@@ -696,14 +712,16 @@ fn stale_staging_without_fingerprint_recovers_with_unknown_facts_and_never_guess
     )
     .unwrap();
     assert_eq!(provenance["backend"]["kind"], "unknown");
-    assert_eq!(provenance["facts_observed"], false);
+    assert_eq!(provenance["sip"]["state"], "unprobed");
 
     let missing_mode_id = "run-20261220T153008Z-b1b2c3d4";
     let staging = root.join("staging").join(missing_mode_id);
     fs::create_dir_all(&staging).unwrap();
     fs::write(staging.join("run.json"), "{\"schema_version\":2,").unwrap();
     let not_recovered = recover_staging(&root, u64::MAX / 2, 0).unwrap();
-    assert!(not_recovered.iter().all(|item| item.run_id != missing_mode_id));
+    assert!(not_recovered
+        .iter()
+        .all(|item| item.run_id != missing_mode_id));
     let listed = list_bundles(&root).unwrap();
     assert!(listed.iter().all(|item| item.run_id != missing_mode_id));
     cleanup(&root);

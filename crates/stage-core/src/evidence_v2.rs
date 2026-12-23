@@ -15,9 +15,10 @@ use crate::error::{
     CleanupReport, CleanupStep, ErrorCode, PartialState, Phase, RunContext, StageError,
 };
 use crate::mode::{
-    self, BuiltinModeContract, CapabilityId, HostFacts, ModeContract, ModeId, ModeMetadata,
-    SipPosture,
+    self, BuiltinModeContract, CapabilityId, EnvironmentMetadata, HostFacts, ModeContract, ModeId,
+    ModeMetadata, SipPosture,
 };
+use crate::observe::Observation;
 
 pub const EVIDENCE_SCHEMA_VERSION: u32 = 2;
 pub const EVIDENCE_KIND_RUN: &str = "run";
@@ -554,7 +555,7 @@ pub struct Provenance {
     #[serde(default)]
     pub backend: BackendIdentity,
     #[serde(default)]
-    pub facts_observed: bool,
+    pub sip: Observation<SipPosture>,
     pub invocation: InvocationProvenance,
 }
 
@@ -581,7 +582,7 @@ impl Provenance {
             profile,
             test_hashes: BTreeMap::new(),
             backend: BackendIdentity::unknown(),
-            facts_observed: false,
+            sip: Observation::unprobed(),
             invocation: InvocationProvenance::default(),
         }
     }
@@ -619,13 +620,13 @@ pub struct OsFingerprint {
 pub struct FingerprintExtensions {
     #[serde(default)]
     pub backend: BackendIdentity,
-    pub os: OsFingerprint,
+    #[serde(default)]
+    pub os: Observation<OsFingerprint>,
     pub display_identity: Value,
     #[serde(default)]
-    pub host_key: Option<String>,
-    pub sip_posture: SipPosture,
+    pub host_key: Observation<String>,
     #[serde(default)]
-    pub facts_observed: bool,
+    pub sip: Observation<SipPosture>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -967,7 +968,7 @@ fn ensure_dir(path: &Path) -> Result<(), StageError> {
     {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(path, fs::Permissions::from_mode(0o700))
-            .map_err(|error| write_error(format!("set directory permissions: {error}")))?;
+            .map_err(|error| write_error(format!("directory permissions: {error}")))?;
     }
     Ok(())
 }
@@ -1408,7 +1409,7 @@ fn mark_read_only_tree(root: &Path) -> Result<(), StageError> {
             permissions.set_readonly(true);
         }
         fs::set_permissions(path, permissions)
-            .map_err(|error| write_error(format!("set sealed permissions: {error}")))
+            .map_err(|error| write_error(format!("sealed permissions: {error}")))
     }
     apply(root)
 }
@@ -1740,9 +1741,10 @@ fn recovery_metadata(run_id: &str, mode: ModeId) -> ModeMetadata {
     let facts = HostFacts::unprobed();
     let observation = contract.probe(&facts);
     let ctx = RunContext::new(run_id, "stage.recover");
+    let environment = EnvironmentMetadata::for_run(run_id, "en_US.UTF-8", "UTC", "US");
     contract
-        .metadata(&ctx, &observation)
-        .unwrap_or_else(|_| mode::metadata(&ctx, &observation))
+        .metadata(&ctx, &observation, &environment)
+        .unwrap_or_else(|_| mode::metadata(&ctx, &observation, &environment))
 }
 
 fn file_mtime_unix(path: &Path) -> u64 {
@@ -1823,11 +1825,10 @@ fn recover_one_staging(
                 recovery_metadata(run_id, mode),
                 FingerprintExtensions {
                     backend: BackendIdentity::unknown(),
-                    os: OsFingerprint::default(),
+                    os: Observation::unprobed(),
                     display_identity: Value::String(String::from("unknown")),
-                    host_key: None,
-                    sip_posture: SipPosture::Unknown,
-                    facts_observed: false,
+                    host_key: Observation::unprobed(),
+                    sip: Observation::unprobed(),
                 },
             )
         });
@@ -1950,7 +1951,9 @@ fn recover_one_staging(
     let existing_integrity = staging.join("integrity.json");
     if existing_integrity.exists() {
         fs::remove_file(&existing_integrity).map_err(|error| {
-            write_error(format!("remove previous staging integrity manifest: {error}"))
+            write_error(format!(
+                "remove previous staging integrity manifest: {error}"
+            ))
         })?;
     }
     let integrity = compute_integrity(staging)?;

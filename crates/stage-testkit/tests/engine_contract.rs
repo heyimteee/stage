@@ -1,3 +1,4 @@
+#![allow(clippy::result_large_err)]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use serde_json::Value;
@@ -159,7 +160,7 @@ tests:
         required: true
 "#
     .replace("__SECRET_ENV__", &secret_env);
-    let loaded = load_project(&project, &yaml);
+    let loaded = load_project(&project, yaml.as_ref());
     fs::write(project.join("excluded.txt"), "excluded\n").unwrap();
     fs::create_dir_all(project.join(".git")).unwrap();
     fs::write(project.join(".git/config"), "ignored\n").unwrap();
@@ -288,11 +289,13 @@ tests:
     assert_eq!(snapshot.session_login_count, 1);
     assert!(snapshot.helper_invocations.len() >= 3);
     assert!(!roots.host_lease_path().exists());
-    assert!(stage_engine::locks::StageLock::new(&roots.runtime_root, "demo")
-        .unwrap()
-        .holder()
-        .unwrap()
-        .is_none());
+    assert!(
+        stage_engine::locks::StageLock::new(&roots.runtime_root, "demo")
+            .unwrap()
+            .holder()
+            .unwrap()
+            .is_none()
+    );
     assert!(
         stage_engine::locks::StageLock::workspace(&roots.runtime_root, "demo")
             .unwrap()
@@ -344,7 +347,7 @@ tests:
     assert!(event_types.contains(&String::from("artifact.captured")));
     assert!(event_types.contains(&String::from("run.finalized")));
     assert_eq!(platform.clock().now_unix(), 1_790_000_000);
-    let _ = fs::remove_dir_all(&root);
+    let _ignored = fs::remove_dir_all(&root);
 }
 
 fn project_with(
@@ -356,7 +359,7 @@ fn project_with(
     let project = root.join("project");
     fs::create_dir_all(&project).unwrap();
     copy_fixtures(&project);
-    let loaded = load_project(&project, &yaml);
+    let loaded = load_project(&project, yaml);
     for (relative, body) in scripts {
         write_script(&project, relative, body);
     }
@@ -382,7 +385,7 @@ fn idempotency_replay_returns_recorded_result_without_duplicate_execution_and_re
         "  env:\n    COUNTER_FILE: {}\n",
         counter.to_string_lossy()
     ));
-    let loaded = load_project(&project, &yaml);
+    let loaded = load_project(&project, yaml.as_ref());
     write_script(
         &project,
         "tests/smoke.sh",
@@ -427,7 +430,7 @@ fn idempotency_replay_returns_recorded_result_without_duplicate_execution_and_re
     );
     assert_eq!(error.code.exit(), 2);
     assert_eq!(fs::read_to_string(&counter).unwrap().lines().count(), 1);
-    let _ = fs::remove_dir_all(&root);
+    let _ignored = fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -471,7 +474,7 @@ fn invalid_transitions_and_lease_or_lock_conflicts_fail_before_side_effects() {
         .unwrap();
     assert_eq!(saved.state, stage_core::lifecycle::StageState::Ready);
     assert_eq!(saved.epoch, 3);
-    let _ = fs::remove_dir_all(&root);
+    let _ignored = fs::remove_dir_all(&root);
 
     let (root, _project, loaded) = project_with(
         "lease-conflict",
@@ -513,7 +516,7 @@ fn invalid_transitions_and_lease_or_lock_conflicts_fail_before_side_effects() {
     assert!(!roots.evidence_root.join("staging").exists());
     assert!(roots.host_lease_path().exists());
     lease.release("other:op", "op").unwrap();
-    let _ = fs::remove_dir_all(&root);
+    let _ignored = fs::remove_dir_all(&root);
 
     let (root, _project, loaded) = project_with(
         "stage-lock",
@@ -547,7 +550,7 @@ fn invalid_transitions_and_lease_or_lock_conflicts_fail_before_side_effects() {
     assert!(!roots.evidence_root.join("staging").exists());
     assert!(lock.path().exists());
     lock.release("other:op", "op").unwrap();
-    let _ = fs::remove_dir_all(&root);
+    let _ignored = fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -624,7 +627,7 @@ tests:
     assert!(!snapshot.session_present);
     assert!(!snapshot.viewer_connected);
     assert!(!roots.host_lease_path().exists());
-    let _ = fs::remove_dir_all(&root);
+    let _ignored = fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -707,7 +710,7 @@ tests:
     assert_eq!(persisted.attempts.len(), 2);
     assert!(persisted.flake);
     assert!(!roots.host_lease_path().exists());
-    let _ = fs::remove_dir_all(&root);
+    let _ignored = fs::remove_dir_all(&root);
 }
 
 fn pid_alive(pid: u32) -> bool {
@@ -791,7 +794,7 @@ tests:
     assert!(!platform.snapshot().session_present);
     assert!(!platform.snapshot().viewer_connected);
     assert!(!roots.host_lease_path().exists());
-    let _ = fs::remove_dir_all(&root);
+    let _ignored = fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -872,7 +875,7 @@ tests:
     assert!(!platform.snapshot().session_present);
     assert!(!platform.snapshot().viewer_connected);
     assert!(!roots.host_lease_path().exists());
-    let _ = fs::remove_dir_all(&root);
+    let _ignored = fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -990,7 +993,7 @@ tests:
             assert_eq!(outcome.cleanup.residual.viewer_connected, Some(true));
             assert_eq!(outcome.cleanup.residual.lease_held, Some(true));
         }
-        let _ = fs::remove_dir_all(&root);
+        let _ignored = fs::remove_dir_all(&root);
     }
 }
 
@@ -1055,7 +1058,7 @@ tests:
         .iter()
         .any(|step| step.step == "teardown:broken-teardown"
             && step.status == stage_core::error::CleanupStepStatus::Failed));
-    let _ = fs::remove_dir_all(&root);
+    let _ignored = fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -1217,7 +1220,7 @@ fn recovery_reconciles_nonterminal_journal_ops_staging_and_residual_state_at_eve
         let second = engine.recover(now + 1001, 600).unwrap();
         assert!(second.recovered_staging.is_empty());
         assert!(second.recovered_operations.is_empty());
-        let _ = fs::remove_dir_all(&root);
+        let _ignored = fs::remove_dir_all(&root);
     }
 }
 
@@ -1309,7 +1312,7 @@ fn recovery_cleanup_failure_marks_failed_retains_lease_and_writes_pending_marker
     assert_eq!(report.recovered_staging.len(), 1);
     let verified = verify_bundle(&report.recovered_staging[0].path).unwrap();
     assert_eq!(verified.result, RunResult::Incomplete);
-    let _ = fs::remove_dir_all(&root);
+    let _ignored = fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -1340,10 +1343,11 @@ fn managed_run_records_fake_clock_timestamps_and_evidence_metadata_contracts() {
     assert_eq!(fingerprint["mode_contract_version"], 1);
     assert_eq!(fingerprint["extensions"]["backend"]["kind"], "fake");
     assert!(fingerprint["extensions"]["backend"]["version"].is_string());
-    assert_eq!(fingerprint["extensions"]["os"]["name"], Value::Null);
-    assert_eq!(fingerprint["extensions"]["host_key"], Value::Null);
-    assert_eq!(fingerprint["extensions"]["facts_observed"], true);
-    assert_eq!(fingerprint["extensions"]["sip_posture"], "full");
+    assert_eq!(fingerprint["extensions"]["os"]["state"], "unprobed");
+    assert_eq!(fingerprint["extensions"]["host_key"]["state"], "unprobed");
+    assert_eq!(fingerprint["extensions"]["sip"]["state"], "observed");
+    assert_eq!(fingerprint["extensions"]["sip"]["value"], "full");
+    assert_eq!(fingerprint["extensions"]["sip"]["source"], "host_probe");
     let provenance: Value =
         serde_json::from_str(&fs::read_to_string(bundle_path.join("provenance.json")).unwrap())
             .unwrap();
@@ -1352,7 +1356,8 @@ fn managed_run_records_fake_clock_timestamps_and_evidence_metadata_contracts() {
     assert_eq!(provenance["manifest_sha256"], loaded.manifest_sha256);
     assert_eq!(provenance["plan_hash"], plan_hash_of(&loaded));
     assert_eq!(provenance["backend"]["kind"], "fake");
-    assert_eq!(provenance["facts_observed"], true);
+    assert_eq!(provenance["sip"]["state"], "observed");
+    assert_eq!(provenance["sip"]["value"], "full");
     let snapshot = platform.snapshot();
     assert!(snapshot.account_verified);
     assert!(snapshot.baseline_snapshotted);
@@ -1367,7 +1372,7 @@ fn managed_run_records_fake_clock_timestamps_and_evidence_metadata_contracts() {
         .contains(&stage_engine::platform::HelperOperation::VerifyBaseline));
     assert_eq!(snapshot.session_login_count, 1);
     assert_eq!(snapshot.viewer_start_count, 1);
-    let _ = fs::remove_dir_all(&root);
+    let _ignored = fs::remove_dir_all(&root);
 }
 
 fn plan_hash_of(loaded: &LoadedStagefile) -> String {
@@ -1439,7 +1444,7 @@ tests:
         .load("demo", 1_790_002_200)
         .unwrap();
     assert_eq!(runtime.state, stage_core::lifecycle::StageState::Down);
-    let _ = fs::remove_dir_all(&root);
+    let _ignored = fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -1477,7 +1482,7 @@ fn account_verification_failure_fails_preflight_before_any_side_effects() {
     let snapshot = platform.snapshot();
     assert!(!snapshot.session_present);
     assert!(!snapshot.viewer_connected);
-    let _ = fs::remove_dir_all(&root);
+    let _ignored = fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -1538,7 +1543,7 @@ tests:
         .any(|decision| decision["selector"] == "logs" && decision["status"] == "captured"));
     assert_eq!(platform.snapshot().capture_count, 0);
     assert!(!roots.host_lease_path().exists());
-    let _ = fs::remove_dir_all(&root);
+    let _ignored = fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -1595,7 +1600,7 @@ tests:
     assert!(roots.pending_cleanup_path(run_id).unwrap().is_file());
     assert!(roots.host_lease_path().exists());
     assert_eq!(outcome.cleanup.residual.lease_held, Some(true));
-    let _ = fs::remove_dir_all(&root);
+    let _ignored = fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -1628,7 +1633,7 @@ tests:
     run: ./tests/smoke.sh
     timeout: 10s
 "#;
-    let loaded = load_project(&project, &yaml);
+    let loaded = load_project(&project, yaml);
     write_script(
         &project,
         "tests/smoke.sh",
@@ -1647,7 +1652,7 @@ tests:
     assert_eq!(verified.result, RunResult::Pass);
     assert!(!roots.evidence_root.join("staging").join(run_id).exists());
     assert!(!roots.host_lease_path().exists());
-    let _ = fs::remove_dir_all(&root);
+    let _ignored = fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -1686,7 +1691,10 @@ tests:
     let pid_text = artifact_text(&bundle_path, &manifest, "reports/survivor.pid");
     let pid: u32 = pid_text.trim().parse().unwrap();
     std::thread::sleep(std::time::Duration::from_millis(100));
-    assert!(!pid_alive(pid), "background survivor {pid} survived the run");
+    assert!(
+        !pid_alive(pid),
+        "background survivor {pid} survived the run"
+    );
     let ledger =
         stage_engine::supervisor::ProcessLedger::new(roots.state_root.join("processes.jsonl"));
     let entries = ledger.read_all().unwrap();
@@ -1696,15 +1704,18 @@ tests:
         .live_processes(platform.bundle().probe.as_ref())
         .unwrap()
         .is_empty());
-    let _ = fs::remove_dir_all(&root);
+    let _ignored = fs::remove_dir_all(&root);
 }
 
 #[test]
 fn cleanup_stop_jobs_and_watchdogs_kill_ledger_verified_processes() {
     use stage_engine::supervisor::{ProcessKind, ProcessLedger, ProcessLedgerRecord};
     use std::os::unix::process::CommandExt;
-    let (root, _project, loaded) =
-        project_with("stop-jobs", &simple_yaml(""), &[("tests/smoke.sh", SMOKE_PASS)]);
+    let (root, _project, loaded) = project_with(
+        "stop-jobs",
+        &simple_yaml(""),
+        &[("tests/smoke.sh", SMOKE_PASS)],
+    );
     let plan = plan_for(&loaded, ModeId::Twin);
     let platform = FakePlatform::new(1_790_002_800);
     let roots = EngineRoots::under(&root);
@@ -1720,7 +1731,10 @@ fn cleanup_stop_jobs_and_watchdogs_kill_ledger_verified_processes() {
     };
     let (mut job_child, job_pid) = spawn();
     let (mut watchdog_child, watchdog_pid) = spawn();
-    for (pid, kind) in [(job_pid, ProcessKind::Job), (watchdog_pid, ProcessKind::Watchdog)] {
+    for (pid, kind) in [
+        (job_pid, ProcessKind::Job),
+        (watchdog_pid, ProcessKind::Watchdog),
+    ] {
         ledger
             .append(&ProcessLedgerRecord {
                 schema_version: 1,
@@ -1750,7 +1764,12 @@ fn cleanup_stop_jobs_and_watchdogs_kill_ledger_verified_processes() {
         .iter()
         .map(|step| (step.step.clone(), format!("{:?}", step.status)))
         .collect();
-    assert!(steps.iter().any(|(step, status)| step == "stop_jobs" && status == "Ok"), "{steps:?}");
+    assert!(
+        steps
+            .iter()
+            .any(|(step, status)| step == "stop_jobs" && status == "Ok"),
+        "{steps:?}"
+    );
     assert!(
         steps
             .iter()
@@ -1759,7 +1778,10 @@ fn cleanup_stop_jobs_and_watchdogs_kill_ledger_verified_processes() {
     );
     std::thread::sleep(std::time::Duration::from_millis(100));
     assert!(
-        !stage_testkit::FakePlatform::new(1).bundle().probe.alive(job_pid),
+        !stage_testkit::FakePlatform::new(1)
+            .bundle()
+            .probe
+            .alive(job_pid),
         "ledger job process survived cleanup"
     );
     assert!(
@@ -1769,13 +1791,13 @@ fn cleanup_stop_jobs_and_watchdogs_kill_ledger_verified_processes() {
             .alive(watchdog_pid),
         "ledger watchdog process survived cleanup"
     );
-    let _ = job_child.wait();
-    let _ = watchdog_child.wait();
+    let _ignored = job_child.wait();
+    let _ignored = watchdog_child.wait();
     assert!(ledger
         .live_processes(platform.bundle().probe.as_ref())
         .unwrap()
         .is_empty());
-    let _ = fs::remove_dir_all(&root);
+    let _ignored = fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -1802,16 +1824,12 @@ tests:
         .run_test(&request(run_id, &loaded, plan, ModeId::Twin))
         .unwrap();
     assert!(outcome.envelope.ok, "{:?}", outcome.envelope.errors);
-    assert!(outcome
-        .verdict
-        .warnings
-        .iter()
-        .any(|warning| warning.code == stage_core::error::ErrorCode::EvidenceArtifactBudgetExceeded));
-    assert!(outcome
-        .envelope
-        .warnings
-        .iter()
-        .any(|warning| warning.code == stage_core::error::ErrorCode::EvidenceArtifactBudgetExceeded));
+    assert!(outcome.verdict.warnings.iter().any(
+        |warning| warning.code == stage_core::error::ErrorCode::EvidenceArtifactBudgetExceeded
+    ));
+    assert!(outcome.envelope.warnings.iter().any(
+        |warning| warning.code == stage_core::error::ErrorCode::EvidenceArtifactBudgetExceeded
+    ));
     let bundle_path = outcome.bundle_path.unwrap();
     let logs_dir = bundle_path.join("logs/tests");
     let mut found_marker = false;
@@ -1835,7 +1853,7 @@ tests:
     }
     assert!(checked);
     assert!(found_marker);
-    let _ = fs::remove_dir_all(&root);
+    let _ignored = fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -1866,7 +1884,7 @@ tests:
         required: true
 "#
     .replace("__SECRET_ENV__", &secret_env);
-    let loaded = load_project(&project, &yaml);
+    let loaded = load_project(&project, yaml.as_ref());
     write_script(
         &project,
         "tests/artifacts.sh",
@@ -1921,7 +1939,7 @@ tests:
         );
     }
     assert_eq!(verify_bundle(&bundle_path).unwrap().result, RunResult::Pass);
-    let _ = fs::remove_dir_all(&root);
+    let _ignored = fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -2006,13 +2024,16 @@ tests:
         assert_eq!(artifact["bytes"].as_u64().unwrap(), bytes.len() as u64);
     }
     assert_eq!(verify_bundle(&bundle_path).unwrap().result, RunResult::Pass);
-    let _ = fs::remove_dir_all(&root);
+    let _ignored = fs::remove_dir_all(&root);
 }
 
 #[test]
 fn seal_destination_collision_is_reported_with_matching_verdict_rc() {
-    let (root, _project, loaded) =
-        project_with("seal-fail", &simple_yaml(""), &[("tests/smoke.sh", SMOKE_PASS)]);
+    let (root, _project, loaded) = project_with(
+        "seal-fail",
+        &simple_yaml(""),
+        &[("tests/smoke.sh", SMOKE_PASS)],
+    );
     let plan = plan_for(&loaded, ModeId::Twin);
     let platform = FakePlatform::new(1_790_003_200);
     let roots = EngineRoots::under(&root);
@@ -2025,7 +2046,10 @@ fn seal_destination_collision_is_reported_with_matching_verdict_rc() {
     assert!(!outcome.envelope.ok);
     assert_eq!(outcome.envelope.exit_code(), 6);
     assert_eq!(outcome.verdict.rc, i32::from(outcome.envelope.exit_code()));
-    assert_eq!(outcome.envelope.errors[0].code.as_str(), "host.evidence_write_failed");
+    assert_eq!(
+        outcome.envelope.errors[0].code.as_str(),
+        "host.evidence_write_failed"
+    );
     assert_eq!(
         outcome.verdict.rc,
         i32::from(outcome.envelope.exit_code()),
@@ -2037,12 +2061,14 @@ fn seal_destination_collision_is_reported_with_matching_verdict_rc() {
     assert!(!snapshot.session_present);
     assert!(!snapshot.viewer_connected);
     assert!(!roots.host_lease_path().exists());
-    assert!(stage_engine::locks::StageLock::new(&roots.runtime_root, "demo")
-        .unwrap()
-        .holder()
-        .unwrap()
-        .is_none());
-    let _ = fs::remove_dir_all(&root);
+    assert!(
+        stage_engine::locks::StageLock::new(&roots.runtime_root, "demo")
+            .unwrap()
+            .holder()
+            .unwrap()
+            .is_none()
+    );
+    let _ignored = fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -2057,7 +2083,7 @@ fn journal_write_failure_mid_run_is_recorded_as_harness_error() {
         "  env:\n    JOURNAL_PATH: {}\n",
         journal_path.to_string_lossy()
     ));
-    let loaded = load_project(&project, &yaml);
+    let loaded = load_project(&project, yaml.as_ref());
     write_script(
         &project,
         "tests/smoke.sh",
@@ -2071,10 +2097,14 @@ fn journal_write_failure_mid_run_is_recorded_as_harness_error() {
         .run_test(&request(run_id, &loaded, plan, ModeId::Twin))
         .unwrap();
     assert!(!outcome.envelope.ok);
-    assert!(outcome.envelope.errors.iter().any(|error| {
-        error.code == stage_core::error::ErrorCode::HarnessInternalError
-            || error.code == stage_core::error::ErrorCode::HostEvidenceWriteFailed
-    }), "{:?}", outcome.envelope.errors);
+    assert!(
+        outcome.envelope.errors.iter().any(|error| {
+            error.code == stage_core::error::ErrorCode::HarnessInternalError
+                || error.code == stage_core::error::ErrorCode::HostEvidenceWriteFailed
+        }),
+        "{:?}",
+        outcome.envelope.errors
+    );
     assert_eq!(
         outcome.verdict.rc,
         i32::from(outcome.envelope.exit_code()),
@@ -2084,7 +2114,7 @@ fn journal_write_failure_mid_run_is_recorded_as_harness_error() {
     assert!(!snapshot.session_present);
     assert!(!snapshot.viewer_connected);
     assert!(!roots.host_lease_path().exists());
-    let _ = fs::remove_dir_all(&root);
+    let _ignored = fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -2104,7 +2134,7 @@ fn event_write_failure_is_recorded_not_ignored() {
         "  env:\n    EVENTS_PATH: {}\n",
         events_path.to_string_lossy()
     ));
-    let loaded = load_project(&project, &yaml);
+    let loaded = load_project(&project, yaml.as_ref());
     write_script(
         &project,
         "tests/smoke.sh",
@@ -2123,7 +2153,7 @@ fn event_write_failure_is_recorded_not_ignored() {
         .iter()
         .any(|error| error.code == stage_core::error::ErrorCode::HostEvidenceWriteFailed));
     assert_eq!(outcome.verdict.rc, i32::from(outcome.envelope.exit_code()));
-    let _ = fs::remove_dir_all(&root);
+    let _ignored = fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -2149,7 +2179,10 @@ tests:
     let error = engine
         .run_test(&request(run_id, &loaded, plan, ModeId::Shadow))
         .unwrap_err();
-    assert_eq!(error.code, stage_core::error::ErrorCode::CapabilityModeUnavailable);
+    assert_eq!(
+        error.code,
+        stage_core::error::ErrorCode::CapabilityModeUnavailable
+    );
     assert_eq!(error.code.exit(), 7);
     assert_eq!(error.details["backend"]["kind"], "fake");
     assert_eq!(error.details["requested_mode"], "shadow");
@@ -2159,7 +2192,7 @@ tests:
     let snapshot = platform.snapshot();
     assert!(!snapshot.session_present);
     assert!(!snapshot.viewer_connected);
-    let _ = fs::remove_dir_all(&root);
+    let _ignored = fs::remove_dir_all(&root);
     assert!(FakePlatform::for_mode(ModeId::Shadow, 1).is_err());
 }
 
@@ -2198,8 +2231,11 @@ tests:
     run: ./tests/smoke.sh
     timeout: 10s
 "#
-    .replace("__UNSET_SECRET_ENV__", &format!("STAGE_UNSET_SECRET_{}", std::process::id()));
-    let loaded = load_project(&project, &yaml);
+    .replace(
+        "__UNSET_SECRET_ENV__",
+        &format!("STAGE_UNSET_SECRET_{}", std::process::id()),
+    );
+    let loaded = load_project(&project, yaml.as_ref());
     write_script(
         &project,
         "tests/smoke.sh",
@@ -2224,13 +2260,13 @@ tests:
     let text = all_text_under(&bundle_path);
     assert!(!text.contains("sk-provided-by-platform"));
     assert!(text.contains("<REDACTED>"));
-    let _ = fs::remove_dir_all(&root);
+    let _ignored = fs::remove_dir_all(&root);
 
     let root = temp_root("secret-missing");
     let project = root.join("project");
     fs::create_dir_all(&project).unwrap();
     copy_fixtures(&project);
-    let loaded = load_project(&project, &yaml);
+    let loaded = load_project(&project, yaml.as_ref());
     write_script(&project, "tests/smoke.sh", SMOKE_PASS);
     let plan = plan_for(&loaded, ModeId::Twin);
     let platform = FakePlatform::new(1_790_003_700);
@@ -2249,8 +2285,8 @@ tests:
     assert!(!roots.host_lease_path().exists());
     assert!(!roots.journal_path().exists());
     assert!(!roots.evidence_root.join("staging").exists());
-    let _ = fs::remove_dir_all(&root);
-    let _ = Phase::Preflight;
+    let _ignored = fs::remove_dir_all(&root);
+    let _ignored = Phase::Preflight;
 }
 
 #[test]
@@ -2295,7 +2331,7 @@ tests:
     run: ./tests/smoke.sh
     timeout: 10s
 "#;
-    let loaded = load_project(&project, &yaml);
+    let loaded = load_project(&project, yaml);
     write_script(&project, "tests/smoke.sh", SMOKE_PASS);
     let plan = plan_for(&loaded, ModeId::Twin);
     let platform = FakePlatform::new(1_790_003_800);
@@ -2316,13 +2352,16 @@ tests:
     assert!(!roots.host_lease_path().exists());
     let snapshot = platform.snapshot();
     assert!(!snapshot.session_present);
-    let _ = fs::remove_dir_all(&root);
+    let _ignored = fs::remove_dir_all(&root);
 }
 
 #[test]
 fn concurrent_stage_test_runs_serialize_with_single_winner_and_clean_residuals() {
-    let (root, _project, loaded) =
-        project_with("concurrent-run", &simple_yaml(""), &[("tests/smoke.sh", SMOKE_PASS)]);
+    let (root, _project, loaded) = project_with(
+        "concurrent-run",
+        &simple_yaml(""),
+        &[("tests/smoke.sh", SMOKE_PASS)],
+    );
     let plan = plan_for(&loaded, ModeId::Twin);
     let roots = EngineRoots::under(&root);
     let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
@@ -2345,7 +2384,15 @@ fn concurrent_stage_test_runs_serialize_with_single_winner_and_clean_residuals()
         .map(|handle| handle.join().unwrap())
         .collect();
     let successes = results.iter().filter(|result| result.is_ok()).count();
-    assert_eq!(successes, 1, "{:?}", results.iter().map(|r| r.as_ref().map(|o| &o.envelope.errors)).collect::<Vec<_>>());
+    assert_eq!(
+        successes,
+        1,
+        "{:?}",
+        results
+            .iter()
+            .map(|r| r.as_ref().map(|o| &o.envelope.errors))
+            .collect::<Vec<_>>()
+    );
     let error = results
         .iter()
         .find_map(|result| result.as_ref().err())
@@ -2363,18 +2410,18 @@ fn concurrent_stage_test_runs_serialize_with_single_winner_and_clean_residuals()
     assert_eq!(listed.len(), 1);
     assert!(listed[0].verified);
     assert!(!roots.host_lease_path().exists());
-    assert!(stage_engine::locks::StageLock::new(&roots.runtime_root, "demo")
-        .unwrap()
-        .holder()
-        .unwrap()
-        .is_none());
-    let runtime = stage_engine::state::RuntimeStore::new(
-        roots.stage_runtime_path("demo").unwrap(),
-    )
-    .load("demo", 1_790_003_900)
-    .unwrap();
+    assert!(
+        stage_engine::locks::StageLock::new(&roots.runtime_root, "demo")
+            .unwrap()
+            .holder()
+            .unwrap()
+            .is_none()
+    );
+    let runtime = stage_engine::state::RuntimeStore::new(roots.stage_runtime_path("demo").unwrap())
+        .load("demo", 1_790_003_900)
+        .unwrap();
     assert_eq!(runtime.state, stage_core::lifecycle::StageState::Down);
-    let _ = fs::remove_dir_all(&root);
+    let _ignored = fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -2407,7 +2454,7 @@ tests:
       reset_home: true
 "#
     .replace("__ATTEMPT__", &attempt_file.to_string_lossy());
-    let loaded = load_project(&project, &yaml);
+    let loaded = load_project(&project, yaml.as_ref());
     let script = "#!/bin/sh\nset -eu\nif [ ! -f \"$ATTEMPT_FILE\" ]; then\n  touch \"$ATTEMPT_FILE\"\n  echo mutated > \"$HOME/prefs.txt\"\n  touch \"$HOME/attempted\"\n  exit 75\nfi\ngrep -q '^seed$' \"$HOME/prefs.txt\"\ntest ! -e \"$HOME/attempted\"\nexit 0\n";
     write_script(&project, "tests/retry.sh", script);
     let plan = plan_for(&loaded, ModeId::Twin);
@@ -2425,5 +2472,5 @@ tests:
     assert!(test.flake);
     assert_eq!(platform.snapshot().home_reset_count, 2);
     assert!(!roots.host_lease_path().exists());
-    let _ = fs::remove_dir_all(&root);
+    let _ignored = fs::remove_dir_all(&root);
 }
