@@ -77,13 +77,13 @@ impl<T> Observation<T> {
         }
     }
 
-    pub fn value_from(&self, source: ObservationSource) -> Option<&T> {
+    pub fn value_from(&self, sources: &[ObservationSource]) -> Option<&T> {
         match self {
             Self::Observed {
                 value,
                 source: actual,
                 ..
-            } if *actual == source => Some(value),
+            } if sources.contains(actual) => Some(value),
             _ => None,
         }
     }
@@ -129,10 +129,14 @@ mod tests {
         assert_eq!(observed.source(), Some(ObservationSource::HostConfig));
         assert_eq!(observed.observed_at_unix(), Some(42));
         assert_eq!(
-            observed.value_from(ObservationSource::HostConfig),
+            observed.value_from(&[ObservationSource::HostConfig]),
             Some(&false)
         );
-        assert_eq!(observed.value_from(ObservationSource::HostProbe), None);
+        assert_eq!(
+            observed.value_from(&[ObservationSource::Operator, ObservationSource::HostConfig]),
+            Some(&false)
+        );
+        assert_eq!(observed.value_from(&[ObservationSource::HostProbe]), None);
         let value = serde_json::to_value(&observed).unwrap();
         assert_eq!(value["state"], "observed");
         assert_eq!(value["value"], false);

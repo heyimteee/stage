@@ -374,6 +374,30 @@ fn observation_for(mode: ModeId, facts: &HostFacts) -> mode::ModeObservation {
     mode::observe(mode, facts)
 }
 
+fn mode_metadata_for(
+    requested_modes: &[ModeId],
+    observations: &BTreeMap<ModeId, mode::ModeObservation>,
+    environment: &PlanEnvironment,
+    fallback_facts: &HostFacts,
+) -> Option<mode::ModeMetadata> {
+    if requested_modes.len() != 1 {
+        return None;
+    }
+    let mode = requested_modes[0];
+    let observation = observations
+        .get(&mode)
+        .cloned()
+        .unwrap_or_else(|| observation_for(mode, fallback_facts));
+    let run = RunContext::deterministic("stage.plan");
+    let environment_metadata = mode::EnvironmentMetadata::for_run(
+        &run.run_id,
+        &environment.locale,
+        &environment.timezone,
+        &environment.keyboard_layout,
+    );
+    Some(mode::metadata(&run, &observation, &environment_metadata))
+}
+
 fn map_requirement_missing(
     missing: &[MissingCapability],
     reason_code: ErrorCode,
@@ -584,6 +608,7 @@ fn hash_view(plan: &Plan, files: &BTreeMap<String, String>) -> Value {
         object.remove("refusals");
         object.remove("warnings");
         object.remove("probe");
+        object.remove("mode_metadata");
         if let Some(Value::Array(overrides)) = object.get_mut("overrides") {
             for item in overrides {
                 if let Value::Object(map) = item {
@@ -834,23 +859,12 @@ pub fn build_plan(
         warnings.push(String::from("Stagefile declares no tests"));
     }
 
-    let mode_metadata = if requested_modes.len() == 1 {
-        let mode = requested_modes[0];
-        let observation = observations
-            .get(&mode)
-            .cloned()
-            .unwrap_or_else(|| observation_for(mode, &unprobed_facts));
-        let run = RunContext::deterministic("stage.plan");
-        let environment_metadata = mode::EnvironmentMetadata::for_run(
-            &run.run_id,
-            &environment.locale,
-            &environment.timezone,
-            &environment.keyboard_layout,
-        );
-        Some(mode::metadata(&run, &observation, &environment_metadata))
-    } else {
-        None
-    };
+    let mode_metadata = mode_metadata_for(
+        &requested_modes,
+        &observations,
+        &environment,
+        &unprobed_facts,
+    );
     let mut plan = Plan {
         plan_version: PLAN_VERSION,
         plan_format_version: PLAN_FORMAT_VERSION,
@@ -1016,6 +1030,13 @@ pub fn build_plan(
         if !probe_matrix.is_empty() {
             plan.matrix = probe_matrix;
         }
+        let updated_metadata = mode_metadata_for(
+            &requested_modes,
+            &observations,
+            &plan.environment,
+            probe_facts,
+        );
+        plan.mode_metadata = updated_metadata;
         plan.warnings.sort();
         plan.warnings.dedup();
         plan.probe = Some(mode::probe_json(probe_facts));
@@ -1500,7 +1521,11 @@ tests:
             modes: BTreeMap::from([(
                 ModeId::Shadow,
                 mode::ModeFacts {
-                    enabled: observed(true),
+                    enabled: Observation::observed(
+                        true,
+                        ObservationSource::HostConfig,
+                        1_700_000_000,
+                    ),
                     ..mode::ModeFacts::default()
                 },
             )]),
@@ -1530,6 +1555,101 @@ tests:
             CapabilityId::PhysicalPanel
         );
         assert!(probed.plan.capabilities["shadow"].unprobed.is_empty());
+    }
+
+    #[test]
+    fn probe_recomputes_single_mode_metadata_without_changing_plan_hash() {
+        let yaml = r#"
+version: 1
+name: demo
+modes:
+  allowed: [shadow]
+  default: shadow
+tests:
+  - name: panel
+    run: ./tests/a.sh
+    requires: [physical-panel]
+"#;
+        let loaded = loaded("probe-metadata", yaml);
+        let inputs = inputs_with_script();
+        let base = build_plan(
+            &loaded,
+            &PlanOptions {
+                modes: Some(vec![ModeId::Shadow]),
+                ..PlanOptions::default()
+            },
+            &inputs,
+        )
+        .unwrap();
+        let base_metadata = base.plan.mode_metadata.as_ref().expect("base metadata");
+        assert_eq!(
+            base_metadata.capabilities["physical-panel"].status,
+            mode::ProbeState::Unprobed
+        );
+        let probe_facts = HostFacts {
+            sip_posture: observed(mode::SipPosture::Full),
+            physical_panel: observed(mode::PhysicalPanelFacts {
+                physical: false,
+                builtin: true,
+                notch: Some(false),
+                display: None,
+            }),
+            modes: BTreeMap::from([(
+                ModeId::Shadow,
+                mode::ModeFacts {
+                    enabled: Observation::observed(
+                        true,
+                        ObservationSource::HostConfig,
+                        1_700_000_000,
+                    ),
+                    ..mode::ModeFacts::default()
+                },
+            )]),
+        };
+        let probed = build_plan(
+            &loaded,
+            &PlanOptions {
+                modes: Some(vec![ModeId::Shadow]),
+                probe: Some(probe_facts),
+                ..PlanOptions::default()
+            },
+            &inputs,
+        )
+        .unwrap();
+        assert_eq!(probed.plan.plan_hash, base.plan.plan_hash);
+        assert_eq!(probed.exit_code(), 7);
+        let missing = &probed.plan.capabilities["shadow"].missing;
+        assert_eq!(missing.len(), 1);
+        assert_eq!(missing[0].capability, CapabilityId::PhysicalPanel);
+        assert_eq!(
+            probed.plan.matrix[0].tests[0].status,
+            MatrixTestStatus::NotApplicable
+        );
+        let metadata = probed.plan.mode_metadata.as_ref().expect("probed metadata");
+        assert_eq!(metadata.sip.posture, mode::SipPosture::Full);
+        assert!(metadata.sip.observed);
+        assert_eq!(
+            metadata.capabilities["physical-panel"].status,
+            mode::ProbeState::Unavailable
+        );
+        assert_eq!(
+            metadata.capabilities["physical-panel"].reason_code,
+            Some(ErrorCode::CapabilityPhysicalPanelMissing)
+        );
+        assert_eq!(
+            metadata.capabilities["physical-panel"].status,
+            probed.plan.capabilities["shadow"]
+                .missing
+                .first()
+                .map(|_| mode::ProbeState::Unavailable)
+                .expect("missing capability")
+        );
+        let mut without_metadata = probed.plan.clone();
+        without_metadata.mode_metadata = None;
+        assert_eq!(
+            hash_view(&probed.plan, &inputs.files),
+            hash_view(&without_metadata, &inputs.files)
+        );
     }
 
     #[test]

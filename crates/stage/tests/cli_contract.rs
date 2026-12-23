@@ -848,6 +848,64 @@ tests:
 }
 
 #[test]
+fn doctor_pins_all_v0_check_ids() {
+    let root = temp_root("doctor-v0-ids");
+    let config_path = root.join("stage.toml");
+    fs::write(
+        &config_path,
+        r#"
+[mac]
+ssh_host = "lab-host"
+vnc_host = "192.0.2.10"
+console_user = "console-user"
+[stage]
+name = "demo"
+account = "stage-user"
+uid = 502
+secret_file = "~/.secret"
+shared = "/Users/Shared/demo-lab"
+evidence = "~/evidence"
+[shadow]
+enabled = false
+"#,
+    )
+    .expect("config");
+    let config_text = config_path.to_string_lossy().into_owned();
+    let (code, value, stdout, _) = run_with_env(
+        &root,
+        &["doctor", "--json"],
+        &[("STAGE_CONFIG", &config_text)],
+    );
+    assert_eq!(code, 0, "{stdout}");
+    let ids: Vec<&str> = value["result"]["checks"]
+        .as_array()
+        .expect("checks")
+        .iter()
+        .map(|check| check["id"].as_str().expect("check id"))
+        .collect();
+    assert_eq!(
+        ids,
+        [
+            "approvals",
+            "config",
+            "contract.capability_catalog",
+            "contract.error_catalog",
+            "daemon.socket",
+            "events",
+            "evidence",
+            "evidence.cleanup",
+            "lease",
+            "modes.contract",
+            "platform",
+            "shadow",
+            "stagefile",
+            "stages",
+        ]
+    );
+    cleanup(&root);
+}
+
+#[test]
 fn doctor_folds_v0_readonly_checks_with_details() {
     let root = temp_root("doctor-v0");
     let config_path = root.join("stage.toml");
@@ -919,7 +977,7 @@ enabled = false
     assert_eq!(evidence["details"]["composite"], 0);
     let events = find("events");
     assert_eq!(events["details"]["count"], 0);
-    let daemon = find("daemon_socket");
+    let daemon = find("daemon.socket");
     assert_eq!(daemon["details"]["present"], false);
     assert_eq!(daemon["status"], "warn");
     assert!(!stdout.contains(&root.to_string_lossy().into_owned()));

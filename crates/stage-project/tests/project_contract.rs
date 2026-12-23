@@ -202,6 +202,58 @@ tests:
 }
 
 #[test]
+fn glob_confinement_accepts_ordinary_wildcards_and_rejects_dot_components() {
+    let accept = ["**", "*", "**/*.tmp", "reports/*", ".cache/**"];
+    let accept_exclude = accept
+        .iter()
+        .map(|pattern| format!("\"{pattern}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let valid_exclude = format!(
+        "version: 1\nname: demo\nworkspace:\n  exclude: [{accept_exclude}]\ntests:\n  - name: smoke\n    run: ./tests/a.sh\n"
+    );
+    let report = validate_source(&valid_exclude);
+    assert!(report.valid(), "{:#?}", report.diagnostics);
+    let accept_artifacts = accept
+        .iter()
+        .map(|pattern| format!("      - path: \"{pattern}\"\n"))
+        .collect::<String>();
+    let valid_artifacts = format!(
+        "version: 1\nname: demo\ntests:\n  - name: smoke\n    run: ./tests/a.sh\n    artifacts:\n{accept_artifacts}"
+    );
+    let report = validate_source(&valid_artifacts);
+    assert!(report.valid(), "{:#?}", report.diagnostics);
+
+    for pattern in ["..", "[.][.]/x", "{.,..}/x", "a/../b", ".?", ".*"] {
+        for (surface, yaml) in [
+            (
+                "exclude",
+                format!(
+                    "version: 1\nname: demo\nworkspace:\n  exclude: [\"{pattern}\"]\ntests: []\n"
+                ),
+            ),
+            (
+                "artifact",
+                format!(
+                    "version: 1\nname: demo\ntests:\n  - name: smoke\n    run: ./tests/a.sh\n    artifacts:\n      - path: \"{pattern}\"\n"
+                ),
+            ),
+        ] {
+            let report = validate_source(&yaml);
+            assert!(!report.valid(), "{surface} accepted {pattern}");
+            assert!(
+                report
+                    .diagnostics
+                    .iter()
+                    .any(|diagnostic| diagnostic.code == ErrorCode::ConfigManifestPathEscape),
+                "{surface} {pattern}: {:#?}",
+                report.diagnostics
+            );
+        }
+    }
+}
+
+#[test]
 fn block_scalars_are_opaque_to_alias_tag_and_document_markers() {
     let root = temp_root("block-scalar");
     fs::create_dir_all(root.join("tests")).unwrap();

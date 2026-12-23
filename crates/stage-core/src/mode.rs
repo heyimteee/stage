@@ -7,6 +7,11 @@ use std::fmt;
 use crate::error::{ErrorCode, Phase, Remediation, RemediationStep, RunContext, StageError};
 use crate::observe::{Observation, ObservationSource};
 
+const HOST_PROBE_OBSERVATIONS: &[ObservationSource] = &[ObservationSource::HostProbe];
+const MODE_CONFIG_OBSERVATIONS: &[ObservationSource] =
+    &[ObservationSource::HostConfig, ObservationSource::Operator];
+const MODE_VALIDATION_OBSERVATIONS: &[ObservationSource] = &[ObservationSource::HostProbe];
+
 pub use crate::sip::{parse_sip_status, SIP_CHECK_ARGV, SIP_REQUIREMENT_CUSTOM_WITHOUT_FS};
 
 pub const MODE_CONTRACT_VERSION: u32 = 1;
@@ -277,12 +282,6 @@ impl ProbeState {
             ProbeState::Unavailable => "unavailable",
             ProbeState::Unprobed => "unprobed",
         }
-    }
-}
-
-impl PartialEq<&str> for ProbeState {
-    fn eq(&self, other: &&str) -> bool {
-        self.as_str() == *other
     }
 }
 
@@ -694,11 +693,11 @@ impl HostFacts {
 
     pub fn probed(&self) -> bool {
         self.sip_posture
-            .value_from(ObservationSource::HostProbe)
+            .value_from(HOST_PROBE_OBSERVATIONS)
             .is_some()
             || self
                 .physical_panel
-                .value_from(ObservationSource::HostProbe)
+                .value_from(HOST_PROBE_OBSERVATIONS)
                 .is_some()
     }
 
@@ -858,7 +857,7 @@ fn observe_capability(mode: ModeId, id: CapabilityId, facts: &HostFacts) -> Capa
         ),
         CapabilitySource::FullSip => match facts
             .sip_posture
-            .value_from(ObservationSource::HostProbe)
+            .value_from(HOST_PROBE_OBSERVATIONS)
             .copied()
         {
             None => CapabilityObservation::unprobed(
@@ -892,7 +891,7 @@ fn observe_capability(mode: ModeId, id: CapabilityId, facts: &HostFacts) -> Capa
         },
         CapabilitySource::PhysicalPanel => match facts
             .physical_panel
-            .value_from(ObservationSource::HostProbe)
+            .value_from(HOST_PROBE_OBSERVATIONS)
         {
             Some(panel) if panel.physical && panel.builtin => CapabilityObservation {
                 available: true,
@@ -919,7 +918,7 @@ fn observe_capability(mode: ModeId, id: CapabilityId, facts: &HostFacts) -> Capa
         },
         CapabilitySource::HardwareNotch => match facts
             .physical_panel
-            .value_from(ObservationSource::HostProbe)
+            .value_from(HOST_PROBE_OBSERVATIONS)
         {
             Some(panel) => match panel.notch {
                 Some(true) => CapabilityObservation {
@@ -954,7 +953,7 @@ fn observe_capability(mode: ModeId, id: CapabilityId, facts: &HostFacts) -> Capa
         },
         CapabilitySource::BareTrim => {
             let mode_facts = facts.mode_facts(mode);
-            match mode_facts.login_safe_validated.value().copied() {
+            match mode_facts.login_safe_validated.value_from(MODE_VALIDATION_OBSERVATIONS).copied() {
                 Some(true) => CapabilityObservation {
                     available: true,
                     observed: true,
@@ -1087,7 +1086,7 @@ fn mode_availability(
     let mode_facts = facts.mode_facts(mode);
     let live_sip = facts
         .sip_posture
-        .value_from(ObservationSource::HostProbe)
+        .value_from(HOST_PROBE_OBSERVATIONS)
         .copied();
     if let Some(required) = spec.required_sip {
         if matches!(live_sip, Some(posture) if posture != SipPosture::Unknown && posture != required)
@@ -1127,7 +1126,11 @@ fn mode_availability(
                 mode_unprobed(mode)
             }
         }
-        OptInPolicy::ShadowConfigAndConsent => match mode_facts.enabled.value().copied() {
+        OptInPolicy::ShadowConfigAndConsent => match mode_facts
+            .enabled
+            .value_from(MODE_CONFIG_OBSERVATIONS)
+            .copied()
+        {
             Some(false) => {
                 let remediation = Remediation::for_code(
                     ErrorCode::PolicyShadowDisabled,
@@ -1148,9 +1151,18 @@ fn mode_availability(
             _ => mode_unprobed(mode),
         },
         OptInPolicy::BareOperatorConsent => {
-            let enabled = mode_facts.enabled.value().copied();
-            let consent_valid = mode_facts.consent_valid.value().copied();
-            let login_safe_validated = mode_facts.login_safe_validated.value().copied();
+            let enabled = mode_facts
+                .enabled
+                .value_from(MODE_CONFIG_OBSERVATIONS)
+                .copied();
+            let consent_valid = mode_facts
+                .consent_valid
+                .value_from(MODE_CONFIG_OBSERVATIONS)
+                .copied();
+            let login_safe_validated = mode_facts
+                .login_safe_validated
+                .value_from(MODE_VALIDATION_OBSERVATIONS)
+                .copied();
             if enabled == Some(false) || consent_valid == Some(false) {
                 let remediation = Remediation::for_code(
                     ErrorCode::PolicyConsentMissing,
@@ -1210,7 +1222,7 @@ pub fn observe(mode: ModeId, facts: &HostFacts) -> ModeObservation {
     };
     let sip_posture = facts
         .sip_posture
-        .value_from(ObservationSource::HostProbe)
+        .value_from(HOST_PROBE_OBSERVATIONS)
         .copied()
         .unwrap_or(SipPosture::Unknown);
     let sip_observed = sip_posture != SipPosture::Unknown;
@@ -1231,10 +1243,7 @@ pub fn observe(mode: ModeId, facts: &HostFacts) -> ModeObservation {
     }
     let mut display = spec.display;
     if spec.display.kind == DisplayKind::PhysicalPanel {
-        if let Some(panel) = facts
-            .physical_panel
-            .value_from(ObservationSource::HostProbe)
-        {
+        if let Some(panel) = facts.physical_panel.value_from(HOST_PROBE_OBSERVATIONS) {
             if let Some(observed_display) = &panel.display {
                 display = *observed_display;
             }
@@ -1614,6 +1623,14 @@ mod tests {
         )
     }
 
+    fn config_observed<T>(value: T) -> Observation<T> {
+        Observation::observed(
+            value,
+            crate::observe::ObservationSource::HostConfig,
+            1_700_000_000,
+        )
+    }
+
     fn facts(sip: SipPosture) -> HostFacts {
         HostFacts {
             sip_posture: observed(sip),
@@ -1782,7 +1799,7 @@ mod tests {
         let negative = facts(SipPosture::Full).with_mode_facts(
             ModeId::Shadow,
             ModeFacts {
-                enabled: observed(false),
+                enabled: config_observed(false),
                 ..ModeFacts::default()
             },
         );
@@ -1852,7 +1869,7 @@ mod tests {
         let mut negative_facts = facts(SipPosture::Full).with_mode_facts(
             ModeId::Shadow,
             ModeFacts {
-                enabled: observed(true),
+                enabled: config_observed(true),
                 ..ModeFacts::default()
             },
         );
@@ -1880,7 +1897,7 @@ mod tests {
             modes: BTreeMap::from([(
                 ModeId::Shadow,
                 ModeFacts {
-                    enabled: observed(true),
+                    enabled: config_observed(true),
                     ..ModeFacts::default()
                 },
             )]),
@@ -1932,11 +1949,100 @@ mod tests {
     }
 
     #[test]
+    fn mode_facts_only_accept_their_declared_observation_sources() {
+        let host_full = HostFacts {
+            sip_posture: observed(SipPosture::Full),
+            ..HostFacts::default()
+        };
+        for source in [
+            ObservationSource::Evidence,
+            ObservationSource::Stagefile,
+            ObservationSource::HostProbe,
+        ] {
+            let facts = host_full.clone().with_mode_facts(
+                ModeId::Shadow,
+                ModeFacts {
+                    enabled: Observation::observed(true, source, 1),
+                    ..ModeFacts::default()
+                },
+            );
+            let shadow = observe(ModeId::Shadow, &facts);
+            assert_eq!(
+                shadow.status,
+                ProbeState::Unprobed,
+                "shadow enabled from {source:?}"
+            );
+        }
+        for source in [ObservationSource::HostConfig, ObservationSource::Operator] {
+            let facts = host_full.clone().with_mode_facts(
+                ModeId::Shadow,
+                ModeFacts {
+                    enabled: Observation::observed(true, source, 1),
+                    ..ModeFacts::default()
+                },
+            );
+            assert_eq!(
+                observe(ModeId::Shadow, &facts).status,
+                ProbeState::Available,
+                "shadow enabled from {source:?}"
+            );
+        }
+
+        let mut bare_facts = HostFacts {
+            sip_posture: observed(SipPosture::CustomWithoutFs),
+            ..HostFacts::default()
+        };
+        bare_facts.modes.insert(
+            ModeId::Bare,
+            ModeFacts {
+                enabled: Observation::observed(true, ObservationSource::HostConfig, 1),
+                consent_valid: Observation::observed(true, ObservationSource::Operator, 1),
+                login_safe_validated: Observation::observed(true, ObservationSource::Evidence, 1),
+            },
+        );
+        let bare = observe(ModeId::Bare, &bare_facts);
+        assert_eq!(bare.status, ProbeState::Unprobed);
+        assert_eq!(
+            bare.capability(CapabilityId::BareTrim)
+                .map(|cap| cap.status),
+            Some(ProbeState::Unprobed)
+        );
+        bare_facts
+            .modes
+            .get_mut(&ModeId::Bare)
+            .expect("bare facts")
+            .login_safe_validated = observed(true);
+        let bare = observe(ModeId::Bare, &bare_facts);
+        assert_eq!(bare.status, ProbeState::Available);
+        assert_eq!(
+            bare.capability(CapabilityId::BareTrim)
+                .map(|cap| cap.status),
+            Some(ProbeState::Available)
+        );
+
+        for (enabled_source, consent_source) in [
+            (ObservationSource::Evidence, ObservationSource::Operator),
+            (ObservationSource::HostConfig, ObservationSource::Stagefile),
+            (ObservationSource::Stagefile, ObservationSource::HostConfig),
+        ] {
+            let mut invalid = bare_facts.clone();
+            let mode_facts = invalid.modes.get_mut(&ModeId::Bare).expect("bare facts");
+            mode_facts.enabled = Observation::observed(true, enabled_source, 1);
+            mode_facts.consent_valid = Observation::observed(true, consent_source, 1);
+            assert_eq!(
+                observe(ModeId::Bare, &invalid).status,
+                ProbeState::Unprobed,
+                "enabled={enabled_source:?} consent={consent_source:?}"
+            );
+        }
+    }
+
+    #[test]
     fn negotiation_reports_all_missing_capabilities_without_fallback() {
         let shadow_facts = facts(SipPosture::Full).with_mode_facts(
             ModeId::Shadow,
             ModeFacts {
-                enabled: observed(true),
+                enabled: config_observed(true),
                 ..ModeFacts::default()
             },
         );
@@ -1990,8 +2096,8 @@ mod tests {
         let bare_facts = facts(SipPosture::CustomWithoutFs).with_mode_facts(
             ModeId::Bare,
             ModeFacts {
-                enabled: observed(true),
-                consent_valid: observed(true),
+                enabled: config_observed(true),
+                consent_valid: config_observed(true),
                 login_safe_validated: observed(true),
             },
         );
@@ -2017,8 +2123,8 @@ mod tests {
             &facts(SipPosture::CustomWithoutFs).with_mode_facts(
                 ModeId::Bare,
                 ModeFacts {
-                    enabled: observed(true),
-                    consent_valid: observed(false),
+                    enabled: config_observed(true),
+                    consent_valid: config_observed(false),
                     login_safe_validated: observed(true),
                 },
             ),
@@ -2034,8 +2140,8 @@ mod tests {
             &facts(SipPosture::CustomWithoutFs).with_mode_facts(
                 ModeId::Bare,
                 ModeFacts {
-                    enabled: observed(true),
-                    consent_valid: observed(true),
+                    enabled: config_observed(true),
+                    consent_valid: config_observed(true),
                     login_safe_validated: observed(false),
                 },
             ),
@@ -2054,7 +2160,7 @@ mod tests {
             &facts(SipPosture::Full).with_mode_facts(
                 ModeId::Shadow,
                 ModeFacts {
-                    enabled: observed(true),
+                    enabled: config_observed(true),
                     ..ModeFacts::default()
                 },
             ),
@@ -2070,7 +2176,7 @@ mod tests {
         let probed_facts = facts(SipPosture::Full).with_mode_facts(
             ModeId::Shadow,
             ModeFacts {
-                enabled: observed(true),
+                enabled: config_observed(true),
                 ..ModeFacts::default()
             },
         );
@@ -2103,8 +2209,8 @@ mod tests {
             &facts(SipPosture::CustomWithoutFs).with_mode_facts(
                 ModeId::Bare,
                 ModeFacts {
-                    enabled: observed(true),
-                    consent_valid: observed(true),
+                    enabled: config_observed(true),
+                    consent_valid: config_observed(true),
                     login_safe_validated: observed(true),
                 },
             ),

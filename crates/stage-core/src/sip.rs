@@ -10,7 +10,6 @@ pub fn parse_sip_status(text: &str) -> SipPosture {
     let mut header: Option<&str> = None;
     let mut filesystem: Option<&str> = None;
     let mut extended_disabled = false;
-    let mut recognized_lines = 0usize;
     for raw_line in text.lines() {
         let line = raw_line.trim();
         if line.is_empty() {
@@ -41,7 +40,6 @@ pub fn parse_sip_status(text: &str) -> SipPosture {
         if !known_key {
             return SipPosture::Unknown;
         }
-        recognized_lines += 1;
         if key == "System Integrity Protection status" {
             if header.is_some() || !matches!(value.as_str(), "enabled" | "disabled") {
                 return SipPosture::Unknown;
@@ -73,9 +71,6 @@ pub fn parse_sip_status(text: &str) -> SipPosture {
     let Some(header) = header else {
         return SipPosture::Unknown;
     };
-    if recognized_lines == 0 {
-        return SipPosture::Unknown;
-    }
     if header == "disabled" {
         return SipPosture::Disabled;
     }
