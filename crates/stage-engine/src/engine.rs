@@ -2229,7 +2229,7 @@ impl Engine {
                             ));
                         }
                         Err(err) => {
-                            residual.jobs_running = Some(Vec::new());
+                            residual.jobs_running = None;
                             cleanup_failed = true;
                             safety_ok = false;
                             cleanup_steps.push(CleanupStep::failed(
@@ -2437,7 +2437,12 @@ impl Engine {
                             residual.session_present = Some(!clean.session_absent);
                             residual.viewer_connected = Some(!clean.viewer_absent);
                             residual.labels_restored = Some(clean.baseline_restored);
-                            residual.machine_state_drift = Some(clean.residual.clone());
+                            residual.machine_state_drift =
+                                if clean.clean || !clean.residual.is_empty() {
+                                    Some(clean.residual.clone())
+                                } else {
+                                    None
+                                };
                             if !clean.clean
                                 || !clean.session_absent
                                 || !clean.viewer_absent
@@ -2455,15 +2460,6 @@ impl Engine {
                         Err(err) => {
                             failure = Some((ErrorCode::CleanupVerificationFailed, err.message));
                         }
-                    }
-                    if residual.jobs_running.is_none() {
-                        residual.jobs_running = Some(Vec::new());
-                    }
-                    if residual.temp_secrets_removed.is_none() {
-                        residual.temp_secrets_removed = Some(true);
-                    }
-                    if residual.machine_state_drift.is_none() {
-                        residual.machine_state_drift = Some(Vec::new());
                     }
                     if residual.session_present != Some(false)
                         || residual.viewer_connected != Some(false)
@@ -2551,29 +2547,18 @@ impl Engine {
                 }
             }
         }
-        if residual.session_present.is_none() {
-            residual.session_present = Some(false);
-        }
-        if residual.viewer_connected.is_none() {
-            residual.viewer_connected = Some(false);
-        }
-        if residual.labels_restored.is_none() {
-            residual.labels_restored = Some(true);
-        }
-        if residual.jobs_running.is_none() {
-            residual.jobs_running = Some(Vec::new());
-        }
-        if residual.temp_secrets_removed.is_none() {
-            residual.temp_secrets_removed = Some(true);
-        }
-        if residual.machine_state_drift.is_none() {
-            residual.machine_state_drift = Some(Vec::new());
-        }
         if residual.lease_held.is_none() {
             residual.lease_held = Some(host_lease.exists());
         }
-
-        let mut cleanup_ok = !cleanup_failed && cleanup_errors.is_empty();
+        let cleanup_ok = !cleanup_failed && cleanup_errors.is_empty() && residual.verified_clean();
+        if !cleanup_ok && cleanup_errors.is_empty() {
+            cleanup_failed = true;
+            cleanup_errors.push(cleanup_step_error(
+                "verify_residual",
+                ErrorCode::CleanupVerificationFailed,
+                "residual state was not fully verified",
+            ));
+        }
         if runtime.state == stage_core::lifecycle::StageState::Stopping {
             if cleanup_ok {
                 let transition_result = transition(
@@ -2605,7 +2590,7 @@ impl Engine {
                 push_transition_result(transition_result, &mut cleanup_errors, "transition");
             }
         }
-        cleanup_ok = !cleanup_failed && cleanup_errors.is_empty();
+        let cleanup_ok = !cleanup_failed && cleanup_errors.is_empty() && residual.verified_clean();
         let cleanup_report = if cleanup_ok {
             CleanupReport::clean(cleanup_steps.clone(), residual.clone())
         } else {
@@ -2785,6 +2770,17 @@ impl Engine {
             .to_owned(),
             passed: residual.labels_restored == Some(true),
             detail: None,
+        });
+        checks.push(stage_core::evidence_v2::CheckRecord {
+            id: String::from("residual_verified"),
+            status: if residual.verified_clean() {
+                "pass"
+            } else {
+                "fail"
+            }
+            .to_owned(),
+            passed: residual.verified_clean(),
+            detail: Some(format!("unprobed={}", residual.has_unprobed())),
         });
         sink.emit(
             "run.finalized",

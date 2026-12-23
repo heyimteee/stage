@@ -40,6 +40,7 @@ pub struct FakeFaults {
     pub fail_reset_home: bool,
     pub fail_prepare: bool,
     pub fail_secret_resolve: bool,
+    pub fail_verify_clean: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -705,6 +706,13 @@ impl ModeBackend for FakeModeBackend {
 
     fn verify_clean(&self, _ctx: &OpContext) -> Result<CleanVerify, StageError> {
         self.inner.with_state(|state| {
+            if state.faults.fail_verify_clean {
+                return Err(fake_error(
+                    ErrorCode::CleanupVerificationFailed,
+                    Phase::Cleanup,
+                    "fake residual probe failed",
+                ));
+            }
             let mut residual = Vec::new();
             if state.session_present {
                 residual.push(String::from("session_present"));

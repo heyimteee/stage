@@ -2515,3 +2515,46 @@ fn workspace_source_inside_stage_owned_root_is_refused_without_recursive_copy() 
     assert!(!roots.host_lease_path().exists());
     let _ignored = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn failing_verify_clean_leaves_unknown_residuals_and_never_grades_clean() {
+    use stage_testkit::FakeFaults;
+    let (root, _project, loaded) = project_with(
+        "verify-clean-fail",
+        &simple_yaml(""),
+        &[("tests/smoke.sh", SMOKE_PASS)],
+    );
+    let plan = plan_for(&loaded, ModeId::Twin);
+    let platform = FakePlatform::new(1_790_004_200);
+    platform.set_faults(FakeFaults {
+        fail_verify_clean: true,
+        ..FakeFaults::default()
+    });
+    let roots = EngineRoots::under(&root);
+    let engine = Engine::new(roots.clone(), platform.bundle());
+    let run_id = "run-20261220T160400Z-a1b2c3d4";
+    let outcome = engine
+        .run_test(&request(run_id, &loaded, plan, ModeId::Twin))
+        .unwrap();
+    assert!(!outcome.envelope.ok);
+    assert_eq!(outcome.envelope.exit_code(), 70);
+    assert_eq!(outcome.verdict.result, RunResult::Pass);
+    assert_eq!(outcome.verdict.rc, i32::from(outcome.envelope.exit_code()));
+    assert_eq!(outcome.cleanup.status.as_str(), "failed");
+    assert!(!outcome.cleanup.verified);
+    assert!(!outcome.cleanup.effective_verified());
+    assert!(!outcome.cleanup.residual.verified_clean());
+    assert_eq!(outcome.cleanup.residual.machine_state_drift, None);
+    assert!(outcome.partial_state.present);
+    assert!(roots.pending_cleanup_path(run_id).unwrap().is_file());
+    assert!(roots.host_lease_path().exists());
+    assert!(!outcome
+        .verdict
+        .checks
+        .iter()
+        .any(|check| check.id == "residual_verified" && check.passed));
+    let verified = verify_bundle(&outcome.bundle_path.clone().unwrap()).unwrap();
+    assert_eq!(verified.verdict.rc, i32::from(outcome.envelope.exit_code()));
+    assert_eq!(verified.verdict.cleanup.residual.machine_state_drift, None);
+    let _ignored = fs::remove_dir_all(&root);
+}
