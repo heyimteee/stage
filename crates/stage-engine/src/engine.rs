@@ -620,13 +620,11 @@ fn skipped_test_result(
     let capability_results = test
         .requires
         .iter()
-        .map(|cap| stage_core::evidence_v2::CapabilityResult {
-            id: *cap,
-            status: if observation.capability_available(*cap) {
-                String::from("available")
-            } else {
-                String::from("missing")
-            },
+        .map(|cap| {
+            let result = observation.capability(*cap).cloned().unwrap_or_else(|| {
+                stage_core::mode::CapabilityResult::unprobed("capability not resolved")
+            });
+            stage_core::evidence_v2::CapabilityResult::from_mode_result(*cap, &result)
         })
         .collect();
     TestResult {
@@ -2454,13 +2452,15 @@ impl Engine {
                     let capability_results = test
                         .requires
                         .iter()
-                        .map(|cap| stage_core::evidence_v2::CapabilityResult {
-                            id: *cap,
-                            status: if observation.capability_available(*cap) {
-                                String::from("available")
-                            } else {
-                                String::from("missing")
-                            },
+                        .map(|cap| {
+                            let result = observation.capability(*cap).cloned().unwrap_or_else(|| {
+                                stage_core::mode::CapabilityResult::unprobed(
+                                    "capability not resolved",
+                                )
+                            });
+                            stage_core::evidence_v2::CapabilityResult::from_mode_result(
+                                *cap, &result,
+                            )
                         })
                         .collect();
                     let skipped_reason = match final_status {

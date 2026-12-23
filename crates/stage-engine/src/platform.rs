@@ -455,6 +455,10 @@ pub fn missing_capabilities_error(mode: ModeId, check: &RequirementCheck) -> Sta
             .iter()
             .map(|item| serde_json::json!({
                 "capability": item.capability,
+                "required_fidelity": item.required_fidelity,
+                "observed_fidelity": item.observed_fidelity,
+                "mechanism": item.mechanism,
+                "observation_source": item.observation_source,
                 "reason": item.reason,
                 "reason_code": item.reason_code,
                 "remediation": item.remediation,
@@ -464,6 +468,10 @@ pub fn missing_capabilities_error(mode: ModeId, check: &RequirementCheck) -> Sta
             .iter()
             .map(|item| serde_json::json!({
                 "capability": item.capability,
+                "required_fidelity": item.required_fidelity,
+                "observed_fidelity": item.observed_fidelity,
+                "mechanism": item.mechanism,
+                "observation_source": item.observation_source,
                 "reason": item.reason,
                 "reason_code": item.reason_code,
                 "remediation": item.remediation,

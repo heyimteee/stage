@@ -799,7 +799,7 @@ profiles:
 tests:
   - name: smoke
     run: ./tests/a.sh
-    requires: [pointer-input]
+    requires: [external-network]
 "#,
     )
     .unwrap();

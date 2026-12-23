@@ -11,8 +11,8 @@ use super::schema::{
 use super::StagefileError;
 use crate::error::{ErrorClass, ErrorCode, Phase, Remediation, RunContext, StageError};
 use crate::mode::{
-    self, CapabilityId, HostFacts, MissingCapability, ModeId, RequirementSet,
-    CAPABILITY_CATALOG_VERSION,
+    self, CapabilityFidelity, CapabilityId, CapabilityResult, HostFacts, MissingCapability, ModeId,
+    RequirementSet, CAPABILITY_CATALOG_VERSION,
 };
 use crate::profile::Preset;
 
@@ -155,6 +155,13 @@ pub struct PlanTest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlanMissingCapability {
     pub capability: CapabilityId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required_fidelity: Option<CapabilityFidelity>,
+    pub observed_fidelity: CapabilityFidelity,
+    #[serde(default)]
+    pub mechanism: Option<String>,
+    #[serde(default)]
+    pub observation_source: Option<String>,
     pub reason: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
@@ -168,6 +175,8 @@ pub struct PlanModeCapabilities {
     pub missing: Vec<PlanMissingCapability>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unprobed: Vec<PlanMissingCapability>,
+    #[serde(default)]
+    pub results: BTreeMap<String, CapabilityResult>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -208,7 +217,7 @@ pub struct PlanRefusal {
     pub capability: Option<CapabilityId>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Plan {
     pub plan_version: u32,
     pub plan_format_version: u32,
@@ -406,6 +415,10 @@ fn map_requirement_missing(
         .iter()
         .map(|missing| PlanMissingCapability {
             capability: missing.capability,
+            required_fidelity: missing.required_fidelity,
+            observed_fidelity: missing.observed_fidelity,
+            mechanism: missing.mechanism.clone(),
+            observation_source: missing.observation_source.clone(),
             reason: String::from(reason_code.as_str()),
             detail: Some(missing.reason.clone()),
             remediation: missing.remediation.clone(),
@@ -425,6 +438,7 @@ fn capability_plan_for(
             supported: missing.is_empty(),
             missing,
             unprobed,
+            results: observation.capability_results(),
         },
         check,
     )
@@ -512,6 +526,7 @@ fn incompatible_option_refusals(
     profile: &ProfileSpec,
 ) -> Vec<PlanRefusal> {
     let mut refusals = Vec::new();
+    let _ = manifest;
     if mode == ModeId::Shadow {
         if profile.golden_home {
             push_refusal(
@@ -522,29 +537,6 @@ fn incompatible_option_refusals(
                 Some(mode),
                 None,
             );
-        }
-        if !profile.permissions.is_empty() {
-            push_refusal(
-                &mut refusals,
-                ErrorCode::ConfigModeIncompatibleOption,
-                Some(format!("/profiles/{profile_name}/permissions")),
-                String::from("TCC permission seeding is not allowed in Shadow"),
-                String::from("Remove profile.permissions for Shadow or select Twin/Bare."),
-                Some(mode),
-                None,
-            );
-        }
-        if let Some(display) = &manifest.environment.display {
-            if display != "physical" {
-                push_refusal(
-                    &mut refusals, ErrorCode::ConfigModeIncompatibleOption,
-                    Some(String::from("/environment/display")),
-                    format!("explicit display geometry '{display}' is not allowed in Shadow"),
-                    String::from("Use `display: physical` in Shadow or select Twin/Bare for virtual geometry."),
-                    Some(mode),
-                    None,
-                );
-            }
         }
         if let Some(stage_profile) = &profile.stage_profile {
             if stage_profile_has_toggles(inputs, profile_name, stage_profile) {
@@ -559,16 +551,6 @@ fn incompatible_option_refusals(
                 );
             }
         }
-    } else if manifest.environment.display.as_deref() == Some("physical") {
-        push_refusal(
-            &mut refusals,
-            ErrorCode::ConfigModeIncompatibleOption,
-            Some(String::from("/environment/display")),
-            format!("display: physical is not allowed in {mode} (virtual display only)"),
-            String::from("Use `display: physical` only in Shadow, or omit it for Twin/Bare."),
-            Some(mode),
-            None,
-        );
     }
     refusals
 }
@@ -609,6 +591,7 @@ fn hash_view(plan: &Plan, files: &BTreeMap<String, String>) -> Value {
         object.remove("warnings");
         object.remove("probe");
         object.remove("mode_metadata");
+        object.remove("capabilities");
         if let Some(Value::Array(overrides)) = object.get_mut("overrides") {
             for item in overrides {
                 if let Value::Object(map) = item {
@@ -962,6 +945,7 @@ pub fn build_plan(
                         supported: true,
                         missing: Vec::new(),
                         unprobed: Vec::new(),
+                        results: BTreeMap::new(),
                     });
             for missing in &capability_plan.missing {
                 push_refusal(
@@ -1269,8 +1253,8 @@ tests:
             .iter()
             .filter_map(|refusal| refusal.capability.map(|cap| cap.to_string()))
             .collect();
-        assert!(missing_caps.contains(&String::from("pointer-input")));
         assert!(missing_caps.contains(&String::from("external-network")));
+        assert_eq!(outcome.exit_code(), 7);
     }
 
     #[test]
@@ -1306,7 +1290,11 @@ tests:
             .errors
             .iter()
             .all(|error| error.code == ErrorCode::ConfigModeIncompatibleOption));
-        assert!(outcome.plan.refusals.len() >= 3);
+        assert_eq!(outcome.plan.refusals.len(), 1);
+        assert_eq!(
+            outcome.plan.refusals[0].path.as_deref(),
+            Some("/profiles/default/golden_home")
+        );
         assert!(!outcome.plan.matrix[0].supported);
     }
 
@@ -1457,7 +1445,7 @@ tests:
     on_failure: [screenshot]
   - name: pointer
     run: ./tests/b.sh
-    requires: [pointer-input]
+    requires: [external-network]
   - name: after-pointer
     run: ./tests/b.sh
     depends_on: [pointer]
@@ -1505,11 +1493,10 @@ tests:
         let base = build_plan(&loaded, &base_options, &inputs).unwrap();
         assert_eq!(base.exit_code(), 0, "{:?}", base.errors);
         assert_eq!(base.plan.capabilities["shadow"].missing.len(), 0);
-        assert_eq!(base.plan.capabilities["shadow"].unprobed.len(), 1);
-        assert_eq!(
-            base.plan.capabilities["shadow"].unprobed[0].capability,
-            CapabilityId::PhysicalPanel
-        );
+        assert!(base.plan.capabilities["shadow"]
+            .unprobed
+            .iter()
+            .any(|missing| missing.capability == CapabilityId::PhysicalPanel));
         let probe_facts = HostFacts {
             sip_posture: observed(mode::SipPosture::Full),
             physical_panel: observed(mode::PhysicalPanelFacts {
@@ -1529,6 +1516,7 @@ tests:
                     ..mode::ModeFacts::default()
                 },
             )]),
+            ..HostFacts::default()
         };
         let probed = build_plan(
             &loaded,
@@ -1541,20 +1529,24 @@ tests:
         )
         .unwrap();
         assert_eq!(probed.plan.plan_hash, base.plan.plan_hash);
-        assert_eq!(probed.exit_code(), 7);
-        assert!(probed
-            .errors
-            .iter()
-            .any(|error| error.code == ErrorCode::CapabilityMissing));
+        assert_eq!(probed.exit_code(), 0, "{:?}", probed.errors);
         assert_eq!(
             probed.plan.matrix[0].tests[0].status,
-            MatrixTestStatus::NotApplicable
+            MatrixTestStatus::Runnable
+        );
+        assert!(probed.plan.capabilities["shadow"].missing.is_empty());
+        assert!(!probed.plan.capabilities["shadow"]
+            .unprobed
+            .iter()
+            .any(|missing| missing.capability == CapabilityId::PhysicalPanel));
+        assert_eq!(
+            probed.plan.capabilities["shadow"].results["physical-panel"].fidelity,
+            CapabilityFidelity::Emulated
         );
         assert_eq!(
-            probed.plan.capabilities["shadow"].missing[0].capability,
-            CapabilityId::PhysicalPanel
+            probed.plan.capabilities["shadow"].results["physical-panel"].mechanism.as_deref(),
+            Some("synthesized panel geometry matching built-in size, scale, 120 Hz and notch safe area")
         );
-        assert!(probed.plan.capabilities["shadow"].unprobed.is_empty());
     }
 
     #[test]
@@ -1583,8 +1575,12 @@ tests:
         .unwrap();
         let base_metadata = base.plan.mode_metadata.as_ref().expect("base metadata");
         assert_eq!(
-            base_metadata.capabilities["physical-panel"].status,
-            mode::ProbeState::Unprobed
+            base_metadata.capabilities["physical-panel"].observed,
+            false
+        );
+        assert_eq!(
+            base_metadata.capabilities["physical-panel"].fidelity,
+            CapabilityFidelity::None
         );
         let probe_facts = HostFacts {
             sip_posture: observed(mode::SipPosture::Full),
@@ -1605,6 +1601,7 @@ tests:
                     ..mode::ModeFacts::default()
                 },
             )]),
+            ..HostFacts::default()
         };
         let probed = build_plan(
             &loaded,
@@ -1617,32 +1614,27 @@ tests:
         )
         .unwrap();
         assert_eq!(probed.plan.plan_hash, base.plan.plan_hash);
-        assert_eq!(probed.exit_code(), 7);
+        assert_eq!(probed.exit_code(), 0, "{:?}", probed.errors);
         let missing = &probed.plan.capabilities["shadow"].missing;
-        assert_eq!(missing.len(), 1);
-        assert_eq!(missing[0].capability, CapabilityId::PhysicalPanel);
+        assert!(missing.is_empty());
         assert_eq!(
             probed.plan.matrix[0].tests[0].status,
-            MatrixTestStatus::NotApplicable
+            MatrixTestStatus::Runnable
         );
         let metadata = probed.plan.mode_metadata.as_ref().expect("probed metadata");
         assert_eq!(metadata.sip.posture, mode::SipPosture::Full);
         assert!(metadata.sip.observed);
         assert_eq!(
-            metadata.capabilities["physical-panel"].status,
-            mode::ProbeState::Unavailable
+            metadata.capabilities["physical-panel"].observed,
+            true
         );
         assert_eq!(
-            metadata.capabilities["physical-panel"].reason_code,
-            Some(ErrorCode::CapabilityPhysicalPanelMissing)
+            metadata.capabilities["physical-panel"].fidelity,
+            CapabilityFidelity::Emulated
         );
         assert_eq!(
-            metadata.capabilities["physical-panel"].status,
-            probed.plan.capabilities["shadow"]
-                .missing
-                .first()
-                .map(|_| mode::ProbeState::Unavailable)
-                .expect("missing capability")
+            metadata.capabilities["physical-panel"],
+            probed.plan.capabilities["shadow"].results["physical-panel"]
         );
         let mut without_metadata = probed.plan.clone();
         without_metadata.mode_metadata = None;
