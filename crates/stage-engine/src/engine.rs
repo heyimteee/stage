@@ -30,7 +30,8 @@ use stage_core::stagefile::schema::RetryOn;
 use stage_core::stagefile::LoadedStagefile;
 
 use crate::journal::{
-    CleanupVerdict, IdempotencyLedger, Journal, JournalEntry, JournalEvent, PendingOperation,
+    CleanupVerdict, IdempotencyLedger, Journal, JournalEntry, JournalEvent, JournalLimits,
+    PendingOperation,
 };
 use crate::locks::{ensure_local_filesystem, HostLease, StageLock};
 use crate::platform::{
@@ -312,6 +313,7 @@ pub struct Engine {
     platform: PlatformBundle,
     artifact_budget: ArtifactBudget,
     max_artifacts: usize,
+    journal_limits: JournalLimits,
     #[cfg(any(test, feature = "fault-injection"))]
     durable_write_hook: Option<DurableWriteHook>,
     #[cfg(any(test, feature = "fault-injection"))]
@@ -939,6 +941,7 @@ impl Engine {
             platform,
             artifact_budget: ArtifactBudget::default(),
             max_artifacts: stage_core::evidence_v2::DEFAULT_MAX_ARTIFACTS,
+            journal_limits: JournalLimits::default(),
             #[cfg(any(test, feature = "fault-injection"))]
             durable_write_hook: None,
             #[cfg(any(test, feature = "fault-injection"))]
@@ -956,6 +959,7 @@ impl Engine {
             platform,
             artifact_budget,
             max_artifacts: stage_core::evidence_v2::DEFAULT_MAX_ARTIFACTS,
+            journal_limits: JournalLimits::default(),
             #[cfg(any(test, feature = "fault-injection"))]
             durable_write_hook: None,
             #[cfg(any(test, feature = "fault-injection"))]
@@ -976,6 +980,7 @@ impl Engine {
                 bundle_bytes: limits.bundle_bytes,
             },
             max_artifacts: limits.max_artifacts,
+            journal_limits: JournalLimits::default(),
             #[cfg(any(test, feature = "fault-injection"))]
             durable_write_hook: None,
             #[cfg(any(test, feature = "fault-injection"))]
@@ -986,6 +991,15 @@ impl Engine {
     pub fn with_artifact_count_limit(mut self, max_artifacts: usize) -> Self {
         self.max_artifacts = max_artifacts;
         self
+    }
+
+    pub fn with_journal_limits(mut self, limits: JournalLimits) -> Self {
+        self.journal_limits = limits;
+        self
+    }
+
+    fn journal(&self) -> Journal {
+        Journal::with_limits(self.roots.journal_path(), self.journal_limits)
     }
 
     #[cfg(any(test, feature = "fault-injection"))]
@@ -1126,7 +1140,7 @@ impl Engine {
         }
         let params_hash = params_hash(request, &selected);
         let ledger = IdempotencyLedger::new(self.roots.idempotency_path());
-        let journal = Journal::new(self.roots.journal_path());
+        let journal = self.journal();
         if let Some(key) = request
             .idempotency_key
             .as_deref()
@@ -1492,7 +1506,7 @@ impl Engine {
         let run_id = request.run_id.clone();
         let stage = request.stage.clone();
         let clock = self.platform.clock.clone();
-        let journal = Journal::new(self.roots.journal_path());
+        let journal = self.journal();
         let mut runtime = runtime;
         let now = op_now;
         let selected_plan_tests: Vec<PlanTest> = request
@@ -3972,7 +3986,7 @@ impl Engine {
         stale_staging_secs: u64,
     ) -> Result<RecoveryReport, StageError> {
         self.ensure_local_roots()?;
-        let journal = Journal::new(self.roots.journal_path());
+        let journal = self.journal();
         let host_lease = HostLease::new(self.roots.host_lease_path());
         let Some(host_claim) = host_lease.try_claim()? else {
             let holder = host_lease.status(now_unix).ok().flatten();

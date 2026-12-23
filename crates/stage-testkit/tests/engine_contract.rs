@@ -4069,3 +4069,255 @@ fn recovery_skips_busy_stage_while_other_stages_continue() {
     busy.release("other:op", "busy-demo").unwrap();
     let _ignored = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn generated_crash_matrix_covers_compaction_boundaries() {
+    use stage_engine::journal::{JournalEvent, JournalLimits};
+    use std::sync::Mutex;
+
+    let now = 1_790_007_000;
+    let limits = JournalLimits {
+        max_entries: 6,
+        max_bytes: 64 * 1024,
+        max_idempotency_records: 16,
+        idempotency_ttl_secs: 86_400,
+    };
+    let build = |label: &str| -> (
+        PathBuf,
+        EngineRoots,
+        LoadedStagefile,
+        stage_core::stagefile::Plan,
+        PathBuf,
+        FakePlatform,
+    ) {
+        let root = temp_root(&format!("compaction-{label}"));
+        let project = root.join("project");
+        fs::create_dir_all(&project).unwrap();
+        copy_fixtures(&project);
+        let counter = root.join("counter.txt");
+        let yaml = simple_yaml(&format!(
+            "  env:\n    COUNTER_FILE: {}\n",
+            counter.to_string_lossy()
+        ));
+        let loaded = load_project(&project, &yaml);
+        write_script(
+            &project,
+            "tests/smoke.sh",
+            "#!/bin/sh\nset -eu\necho run >> \"$COUNTER_FILE\"\nexit 0\n",
+        );
+        let plan = plan_for(&loaded, ModeId::Twin);
+        let platform = FakePlatform::new(now);
+        let roots = EngineRoots::under(&root);
+        (root, roots, loaded, plan, counter, platform)
+    };
+    let run_request =
+        |run_id: &str, loaded: &LoadedStagefile, plan: &stage_core::stagefile::Plan| {
+            let mut req = request(run_id, loaded, plan.clone(), ModeId::Twin);
+            req.idempotency_key = Some(String::from("compact-key"));
+            req
+        };
+
+    // Record every durable boundary of a run that crosses multiple compaction thresholds.
+    let (root, roots, loaded, plan, _counter, platform) = build("observe");
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let rec = recorded.clone();
+    let engine = Engine::new(roots.clone(), platform.bundle())
+        .with_journal_limits(limits)
+        .with_durable_write_hook(Arc::new(move |boundary: &str| {
+            rec.lock().unwrap().push(boundary.to_owned());
+        }));
+    let req = run_request("run-20261220T170000Z-a1b2c3d4", &loaded, &plan);
+    let outcome = engine.run_test(&req).unwrap();
+    assert!(outcome.envelope.ok, "{:?}", outcome.envelope.errors);
+    let boundaries = recorded.lock().unwrap().clone();
+    for required in [
+        "journal.compact_snapshot_published",
+        "journal.compact_journal_published",
+        "journal.append_synced.op_created",
+        "journal.append_synced.outcome_committed",
+    ] {
+        assert!(
+            boundaries.iter().any(|boundary| boundary == required),
+            "missing boundary {required} in {boundaries:?}"
+        );
+    }
+    let snapshot = Journal::with_limits(roots.journal_path(), limits)
+        .snapshot()
+        .unwrap()
+        .expect("snapshot written");
+    assert!(snapshot.generation >= 1);
+    let _ignored = fs::remove_dir_all(&root);
+
+    for (index, boundary) in boundaries.iter().enumerate() {
+        let (root, roots, loaded, plan, counter, platform) = build(&format!("crash-{index}"));
+        let calls = Arc::new(AtomicU64::new(0));
+        let hook_calls = calls.clone();
+        let target = index as u64;
+        let hook = Arc::new(move |_boundary: &str| {
+            if hook_calls.fetch_add(1, Ordering::SeqCst) == target {
+                stage_core::durable::inject_crash();
+            }
+        });
+        let crashing = Engine::new(roots.clone(), platform.bundle())
+            .with_journal_limits(limits)
+            .with_durable_write_hook(hook);
+        let run_id = format!("run-20261220T1701{:02}Z-a1b2c3d4", index % 100);
+        let req = run_request(&run_id, &loaded, &plan);
+        let crashed =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crashing.run_test(&req)));
+        assert!(
+            crashed.is_err(),
+            "compaction crash at boundary {index} ({boundary}) did not crash"
+        );
+
+        let recovery = Engine::new(roots.clone(), platform.bundle()).with_journal_limits(limits);
+        let report = recovery
+            .recover(now + 1000, 600)
+            .unwrap_or_else(|err| panic!("recover failed after crash at {boundary}: {err:?}"));
+        assert!(
+            report
+                .recovered_operations
+                .iter()
+                .all(|op| op.errors.is_empty()),
+            "recovery errors after crash at {boundary}: {report:?}"
+        );
+        let journal = Journal::with_limits(roots.journal_path(), limits);
+        let entries_after_first = journal.read_all().unwrap();
+        let snapshot_after_first = journal.snapshot().unwrap();
+        let report2 = recovery.recover(now + 1001, 600).unwrap();
+        let report3 = recovery.recover(now + 1002, 600).unwrap();
+        assert_eq!(
+            report2, report3,
+            "recovery not idempotent after crash at {boundary}"
+        );
+        assert_eq!(
+            journal.read_all().unwrap(),
+            entries_after_first,
+            "journal changed on repeated recovery after crash at {boundary}"
+        );
+        assert_eq!(
+            journal.snapshot().unwrap(),
+            snapshot_after_first,
+            "snapshot changed on repeated recovery after crash at {boundary}"
+        );
+
+        let mut replay_req = request(
+            &format!("{run_id}-replay"),
+            &loaded,
+            plan.clone(),
+            ModeId::Twin,
+        );
+        replay_req.idempotency_key = Some(String::from("compact-key"));
+        let replay = Engine::new(roots.clone(), platform.bundle())
+            .with_journal_limits(limits)
+            .run_test(&replay_req);
+        let journal = Journal::with_limits(roots.journal_path(), limits);
+        let entries = journal.read_all().unwrap();
+        let active_ops: std::collections::BTreeSet<&str> =
+            entries.iter().map(|entry| entry.op_id.as_str()).collect();
+        assert!(
+            active_ops.len() <= 2,
+            "historical completed operations accumulated after crash at {boundary}: {active_ops:?}"
+        );
+        assert!(
+            entries.len() <= 64,
+            "compacted journal grew unbounded after crash at {boundary}: {}",
+            entries.len()
+        );
+        if journal.snapshot().unwrap().is_none() {
+            assert!(
+                entries.len() <= limits.max_entries + 24,
+                "uncompacted journal grew past bounds after crash at {boundary}: {}",
+                entries.len()
+            );
+        }
+        assert!(
+            journal.idempotency_record("compact-key").unwrap().is_some(),
+            "idempotency record lost after crash at {boundary}"
+        );
+        let mut ops = std::collections::BTreeSet::new();
+        for entry in &entries {
+            if matches!(entry.event, JournalEvent::OpCreated { .. }) {
+                ops.insert(entry.op_id.clone());
+            }
+        }
+        for op_id in &ops {
+            let terminal = entries
+                .iter()
+                .filter(|entry| {
+                    entry.op_id == *op_id
+                        && matches!(
+                            entry.event,
+                            JournalEvent::OutcomeCommitted { .. }
+                                | JournalEvent::OutcomeFailed { .. }
+                        )
+                })
+                .count();
+            let completed = entries
+                .iter()
+                .filter(|entry| {
+                    entry.op_id == *op_id && matches!(entry.event, JournalEvent::OpCompleted { .. })
+                })
+                .count();
+            assert_eq!(terminal, 1, "terminal outcome count at {boundary}");
+            assert_eq!(completed, 1, "op completed count at {boundary}");
+        }
+        let lease_after = roots.host_lease_path().exists();
+        let marker_after = roots.pending_cleanup_path(&run_id).unwrap().exists();
+        assert_eq!(
+            lease_after, marker_after,
+            "lease/marker mismatch after crash at {boundary}"
+        );
+        let runtime_path = roots.stage_runtime_path("demo").unwrap();
+        let runtime = stage_engine::state::RuntimeStore::new(runtime_path)
+            .load("demo", now + 1000)
+            .unwrap();
+        if lease_after {
+            assert_eq!(
+                runtime.state,
+                stage_core::lifecycle::StageState::Failed,
+                "unverified cleanup must end failed at {boundary}"
+            );
+        }
+        if let Ok(outcome) = &replay {
+            assert_eq!(outcome.run_id, run_id, "replay run id at {boundary}");
+            let verified_clean = outcome.cleanup.effective_verified();
+            assert_eq!(
+                lease_after, !verified_clean,
+                "lease/cleanup mismatch at {boundary}"
+            );
+            if let Some(path) = &outcome.bundle_path {
+                let verified = verify_bundle(path).unwrap();
+                assert_eq!(verified.verdict.rc, outcome.verdict.rc);
+                let events = fs::read_to_string(path.join("events.ndjson")).unwrap();
+                let finalized = events
+                    .lines()
+                    .filter(|line| {
+                        serde_json::from_str::<Value>(line)
+                            .map(|value| value["type"] == "run.finalized")
+                            .unwrap_or(false)
+                    })
+                    .count();
+                assert_eq!(finalized, 1, "run.finalized count at {boundary}");
+            }
+        } else if let Err(err) = &replay {
+            assert_ne!(
+                err.details["recoverable"], true,
+                "permanent recoverable error at {boundary}: {err:?}"
+            );
+        }
+        if let Ok(text) = fs::read_to_string(&counter) {
+            assert!(
+                text.lines().count() <= 1,
+                "replay re-executed test after crash at {boundary}"
+            );
+        }
+        for summary in stage_core::evidence_v2::list_bundles(&roots.evidence_root).unwrap() {
+            assert!(
+                summary.verified,
+                "unverified bundle left after crash at {boundary}: {summary:?}"
+            );
+        }
+        let _ignored = fs::remove_dir_all(&root);
+    }
+}

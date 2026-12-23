@@ -1200,6 +1200,13 @@ fn durable_primitive_item(file_path: &str, function: &str) -> bool {
         (file_path, function),
         ("crates/stage-core/src/evidence_v2.rs", "write_atomic")
             | ("crates/stage-core/src/evidence_v2.rs", "ensure_dir")
+            | ("crates/stage-core/src/store.rs", "ensure_dir")
+            | ("crates/stage-core/src/store.rs", "set_permissions")
+            | ("crates/stage-core/src/store.rs", "write_atomic")
+            | ("crates/stage-core/src/store.rs", "append_bytes")
+            | ("crates/stage-core/src/store.rs", "sync_file")
+            | ("crates/stage-core/src/store.rs", "remove_file_if_exists")
+            | ("crates/stage-core/src/store.rs", "remove_dir_all_if_exists")
             | ("crates/stage-core/src/evidence_v2.rs", "seal")
             | (
                 "crates/stage-core/src/evidence_v2.rs",

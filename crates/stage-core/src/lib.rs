@@ -29,6 +29,7 @@ pub mod rpc;
 pub mod shadow;
 pub mod sip;
 pub mod stagefile;
+pub mod store;
 
 pub use config::Config;
 
