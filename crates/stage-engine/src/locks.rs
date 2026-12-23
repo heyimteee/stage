@@ -45,41 +45,17 @@ fn io_error(message: impl Into<String>) -> StageError {
     StageError::new(ErrorCode::HostIoError, Phase::Lease, message)
 }
 
-fn is_non_local_filesystem_kind(kind: &str) -> bool {
-    let lower = kind.trim().to_ascii_lowercase();
-    lower.starts_with("nfs")
-        || lower.contains("cifs")
-        || lower.contains("smb")
-        || lower.starts_with("afp")
-        || lower.contains("webdav")
-        || lower.contains("davfs")
-        || lower.contains("sshfs")
-        || lower.contains("rclone")
-        || lower.contains("gluster")
-        || lower.contains("ceph")
-        || lower.contains("lustre")
-        || lower.contains("gpfs")
-        || lower.contains("beegfs")
-        || lower.contains("fuse.s3")
-        || lower.contains("fuse.gcs")
-        || lower.starts_with("9p")
-        || lower.contains("v9fs")
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FilesystemLocality {
+    Local,
+    NonLocal,
 }
 
-pub fn reject_non_local_filesystem(path: &Path, kind: &str) -> Result<(), StageError> {
-    if is_non_local_filesystem_kind(kind) {
-        let mut error = io_error(format!(
-            "filesystem '{kind}' at '{}' is not local; advisory locks require a local filesystem",
-            path.display()
-        ));
-        error.details = serde_json::json!({
-            "reason": "non_local_filesystem",
-            "filesystem": kind,
-            "path": path,
-        });
-        return Err(error);
-    }
-    Ok(())
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MountClassification {
+    pub mount_point: String,
+    pub fs_type: String,
+    pub locality: FilesystemLocality,
 }
 
 fn decode_mount_path(raw: &str) -> String {
@@ -88,75 +64,191 @@ fn decode_mount_path(raw: &str) -> String {
         .replace("\\012", "\n")
 }
 
-#[cfg(target_os = "linux")]
-fn filesystem_kind(path: &Path) -> Result<String, StageError> {
-    let mounts = fs::read_to_string("/proc/mounts")
-        .map_err(|error| io_error(format!("read /proc/mounts: {error}")))?;
-    let target = path.to_string_lossy();
-    let mut best: Option<(usize, String)> = None;
-    for line in mounts.lines() {
-        let mut fields = line.split_whitespace();
-        let Some(_device) = fields.next() else {
-            continue;
-        };
-        let Some(mount_point) = fields.next() else {
-            continue;
-        };
-        let Some(kind) = fields.next() else {
-            continue;
-        };
-        let mount_point = decode_mount_path(mount_point);
-        let is_prefix = target == mount_point
-            || (mount_point == "/" && target.starts_with('/'))
-            || target
-                .strip_prefix(mount_point.as_str())
-                .is_some_and(|rest| rest.starts_with('/'));
-        if is_prefix
-            && best
-                .as_ref()
-                .is_none_or(|(len, _)| mount_point.len() > *len)
-        {
-            best = Some((mount_point.len(), kind.to_ascii_lowercase()));
-        }
+fn path_matches_mount(target: &str, mount_point: &str) -> bool {
+    target == mount_point
+        || (mount_point == "/" && target.starts_with('/'))
+        || target
+            .strip_prefix(mount_point)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn classify_linux_fs_type(fs_type: &str) -> Result<FilesystemLocality, String> {
+    let lower = fs_type.trim().to_ascii_lowercase();
+    let non_local = lower.starts_with("nfs")
+        || lower.starts_with("cifs")
+        || lower.starts_with("smb")
+        || lower.starts_with("fuse.")
+        || lower == "fuse"
+        || lower == "autofs"
+        || lower == "9p"
+        || lower == "ceph"
+        || lower == "davfs"
+        || lower == "afs"
+        || lower == "glusterfs"
+        || lower == "lustre"
+        || lower == "gpfs"
+        || lower == "beegfs"
+        || lower == "v9fs";
+    if non_local {
+        return Ok(FilesystemLocality::NonLocal);
     }
-    match best {
-        Some((_, kind)) => Ok(kind),
-        None => Err(io_error(format!(
-            "no mount entry found for '{}'",
-            path.display()
-        ))),
+    let local = matches!(
+        lower.as_str(),
+        "ext2"
+            | "ext3"
+            | "ext4"
+            | "xfs"
+            | "btrfs"
+            | "zfs"
+            | "tmpfs"
+            | "ramfs"
+            | "overlay"
+            | "squashfs"
+            | "erofs"
+            | "f2fs"
+            | "jfs"
+            | "reiserfs"
+            | "vfat"
+            | "exfat"
+            | "ntfs"
+            | "ntfs3"
+            | "hfs"
+            | "hfsplus"
+            | "apfs"
+            | "devtmpfs"
+            | "devpts"
+            | "proc"
+            | "sysfs"
+            | "cgroup"
+            | "cgroup2"
+            | "mqueue"
+            | "hugetlbfs"
+            | "debugfs"
+            | "tracefs"
+            | "securityfs"
+            | "configfs"
+            | "fusectl"
+            | "pstore"
+            | "efivarfs"
+            | "binfmt_misc"
+            | "nsfs"
+    );
+    if local {
+        Ok(FilesystemLocality::Local)
+    } else {
+        Err(format!(
+            "unknown or unclassified filesystem type '{fs_type}'"
+        ))
     }
 }
 
-#[cfg(not(target_os = "linux"))]
-fn filesystem_kind(path: &Path) -> Result<String, StageError> {
+pub fn classify_linux_mountinfo(
+    mountinfo: &str,
+    path: &str,
+) -> Result<MountClassification, String> {
+    let mut best: Option<(usize, String, String)> = None;
+    for line in mountinfo.lines() {
+        let Some((left, right)) = line.split_once(" - ") else {
+            continue;
+        };
+        let Some(mount_point) = left.split_whitespace().nth(4) else {
+            continue;
+        };
+        let Some(fs_type) = right.split_whitespace().next() else {
+            continue;
+        };
+        let mount_point = decode_mount_path(mount_point);
+        if path_matches_mount(path, &mount_point)
+            && best
+                .as_ref()
+                .is_none_or(|(len, _, _)| mount_point.len() > *len)
+        {
+            best = Some((mount_point.len(), mount_point, fs_type.to_ascii_lowercase()));
+        }
+    }
+    let Some((_, mount_point, fs_type)) = best else {
+        return Err(format!("no mountinfo entry matches '{}'", path));
+    };
+    let locality = classify_linux_fs_type(&fs_type)?;
+    Ok(MountClassification {
+        mount_point,
+        fs_type,
+        locality,
+    })
+}
+
+pub fn classify_macos_mount_table(table: &str, path: &str) -> Result<MountClassification, String> {
+    let mut best: Option<(usize, String, String, bool)> = None;
+    for line in table.lines() {
+        let Some((_source, rest)) = line.split_once(" on ") else {
+            continue;
+        };
+        let Some((mount_point, flags_part)) = rest.rsplit_once(" (") else {
+            continue;
+        };
+        let flags_part = flags_part.trim_end_matches(')');
+        let flags: Vec<&str> = flags_part
+            .split(',')
+            .map(str::trim)
+            .filter(|flag| !flag.is_empty())
+            .collect();
+        if flags.is_empty() {
+            continue;
+        }
+        let mount_point = decode_mount_path(mount_point);
+        if path_matches_mount(path, &mount_point)
+            && best
+                .as_ref()
+                .is_none_or(|(len, _, _, _)| mount_point.len() > *len)
+        {
+            let local = flags.contains(&"local");
+            let fs_type = flags.first().copied().unwrap_or("unknown").to_owned();
+            best = Some((mount_point.len(), mount_point, fs_type, local));
+        }
+    }
+    let Some((_, mount_point, fs_type, local)) = best else {
+        return Err(format!("no mount table entry matches '{}'", path));
+    };
+    Ok(MountClassification {
+        mount_point,
+        fs_type,
+        locality: if local {
+            FilesystemLocality::Local
+        } else {
+            FilesystemLocality::NonLocal
+        },
+    })
+}
+
+fn classify_path_locality(path: &Path) -> Result<MountClassification, StageError> {
+    let target = path.to_string_lossy();
+    #[cfg(target_os = "linux")]
+    let classification = {
+        let mountinfo = fs::read_to_string("/proc/self/mountinfo")
+            .map_err(|error| io_error(format!("read /proc/self/mountinfo: {error}")))?;
+        classify_linux_mountinfo(&mountinfo, &target)
+            .map_err(|message| io_error(format!("classify filesystem: {message}")))
+    };
     #[cfg(target_os = "macos")]
-    let output = std::process::Command::new("stat")
-        .args(["-f", "%T"])
-        .arg(path)
-        .output();
-    #[cfg(not(target_os = "macos"))]
-    return Ok(String::from("local"));
-    #[cfg(target_os = "macos")]
-    {
-        let output = output.map_err(|error| io_error(format!("probe filesystem type: {error}")))?;
+    let classification = {
+        let output = std::process::Command::new("mount")
+            .output()
+            .map_err(|error| io_error(format!("read mount table: {error}")))?;
         if !output.status.success() {
             return Err(io_error(format!(
-                "probe filesystem type: stat exited with {}",
+                "read mount table: mount exited with {}",
                 output.status
             )));
         }
-        let kind = String::from_utf8_lossy(&output.stdout)
-            .trim()
-            .to_ascii_lowercase();
-        if kind.is_empty() {
-            return Err(io_error(format!(
-                "probe filesystem type returned no type for '{}'",
-                path.display()
-            )));
-        }
-        Ok(kind)
-    }
+        let table = String::from_utf8_lossy(&output.stdout);
+        classify_macos_mount_table(&table, &target)
+            .map_err(|message| io_error(format!("classify filesystem: {message}")))
+    };
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let classification: Result<MountClassification, StageError> = Err(io_error(
+        "local filesystem detection is unsupported on this platform; refusing to assume local",
+    ));
+    classification
 }
 
 pub fn ensure_local_filesystem(path: &Path) -> Result<(), StageError> {
@@ -170,8 +262,21 @@ pub fn ensure_local_filesystem(path: &Path) -> Result<(), StageError> {
             existing.display()
         ))
     })?;
-    let kind = filesystem_kind(&canonical)?;
-    reject_non_local_filesystem(&canonical, &kind)
+    let classification = classify_path_locality(&canonical)?;
+    if classification.locality == FilesystemLocality::NonLocal {
+        let mut error = io_error(format!(
+            "filesystem '{}' mounted at '{}' is not local; advisory locks require a local filesystem",
+            classification.fs_type, classification.mount_point
+        ));
+        error.details = serde_json::json!({
+            "reason": "non_local_filesystem",
+            "filesystem": classification.fs_type,
+            "mount_point": classification.mount_point,
+            "path": canonical,
+        });
+        return Err(error);
+    }
+    Ok(())
 }
 
 fn probe_claim_lock(claim_path: &Path) -> Result<bool, StageError> {

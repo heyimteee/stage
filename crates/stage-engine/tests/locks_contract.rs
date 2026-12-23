@@ -348,19 +348,72 @@ fn status_and_holder_probe_live_flock_not_stale_metadata() {
 }
 
 #[test]
-fn non_local_filesystem_kinds_are_refused_with_canonical_error() {
-    use stage_engine::locks::{ensure_local_filesystem, reject_non_local_filesystem};
+fn filesystem_locality_uses_mountinfo_and_mount_flag_fixtures() {
+    use stage_engine::locks::{
+        classify_linux_mountinfo, classify_macos_mount_table, ensure_local_filesystem,
+        FilesystemLocality,
+    };
     let root = temp_root("fs");
     ensure_local_filesystem(&root).unwrap();
-    for kind in ["nfs", "nfs4", "cifs", "smbfs", "afpfs", "fuse.sshfs", "9p"] {
-        let error = reject_non_local_filesystem(&root, kind).unwrap_err();
-        assert_eq!(error.code, ErrorCode::HostIoError, "kind={kind}");
-        assert_eq!(error.phase, stage_core::error::Phase::Lease);
-        assert_eq!(error.details["reason"], "non_local_filesystem");
-        assert_eq!(error.details["filesystem"], kind);
+    let linux = concat!(
+        "36 35 98:0 / / rw,relatime - overlay overlay rw\n",
+        "40 36 0:32 / /tmp rw - tmpfs tmpfs rw\n",
+        "41 36 0:33 / /mnt/share rw - nfs4 server:/share rw\n",
+        "42 36 0:34 / /mnt/cifs rw - cifs //server/share rw\n",
+        "43 36 0:35 / /mnt/fuse rw - fuse.sshfs sshfs rw\n",
+        "44 36 0:36 / /mnt/auto rw - autofs autofs rw\n",
+        "45 36 0:37 / /mnt/smb rw - smb3 //server/share rw\n",
+        "46 36 0:38 / /mnt/my\\040share rw - ext4 /dev/sdb1 rw\n",
+        "47 36 0:39 / /mnt/weird rw - mysteryfs src rw\n"
+    );
+    assert_eq!(
+        classify_linux_mountinfo(linux, "/tmp/run")
+            .unwrap()
+            .locality,
+        FilesystemLocality::Local
+    );
+    assert_eq!(
+        classify_linux_mountinfo(linux, "/mnt/my share/file")
+            .unwrap()
+            .locality,
+        FilesystemLocality::Local
+    );
+    for path in [
+        "/mnt/share/file",
+        "/mnt/cifs/file",
+        "/mnt/fuse/file",
+        "/mnt/auto/x",
+        "/mnt/smb/file",
+    ] {
+        let classification = classify_linux_mountinfo(linux, path)
+            .unwrap_or_else(|err| panic!("classification failed for {path}: {err}"));
+        assert_eq!(
+            classification.locality,
+            FilesystemLocality::NonLocal,
+            "path {path}: {classification:?}"
+        );
     }
-    for kind in ["apfs", "ext4", "tmpfs", "overlay"] {
-        reject_non_local_filesystem(&root, kind).unwrap();
+    assert!(classify_linux_mountinfo(linux, "/mnt/weird/x").is_err());
+    let macos = concat!(
+        "/dev/disk3s1s1 on / (apfs, sealed, local, read-only, journaled)\n",
+        "server:/share on /Volumes/share (nfs, nodev, nosuid, mounted by user)\n",
+        "autofs on /System/Volumes/Data/home (autofs, automounted, nobrowse)\n",
+        "/dev/disk4s1 on /Volumes/USB (exfat, local, nodev, nosuid, noowners)\n"
+    );
+    for (path, expected) in [
+        ("/tmp/file", FilesystemLocality::Local),
+        ("/Volumes/USB/file", FilesystemLocality::Local),
+        ("/Volumes/share/file", FilesystemLocality::NonLocal),
+        (
+            "/System/Volumes/Data/home/user",
+            FilesystemLocality::NonLocal,
+        ),
+    ] {
+        assert_eq!(
+            classify_macos_mount_table(macos, path).unwrap().locality,
+            expected,
+            "path {path}"
+        );
     }
     cleanup(&root);
 }
