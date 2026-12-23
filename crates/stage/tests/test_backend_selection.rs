@@ -1,4 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#![cfg(not(feature = "fake-backend"))]
 
 use serde_json::Value;
 use std::fs;
