@@ -942,6 +942,11 @@ pub fn build_plan(
         }
     }
     if let Some(probe_facts) = &options.probe {
+        plan.refusals.retain(|refusal| {
+            refusal.capability.is_none()
+                && refusal.code != ErrorCode::CapabilityMissing
+                && refusal.code != ErrorCode::CapabilityModeUnavailable
+        });
         let probe_observations = probe_facts;
         for mode in &manifest.modes.allowed {
             let observation = observation_for(*mode, probe_observations, app_cooperation);
@@ -1654,6 +1659,156 @@ tests:
         )
         .unwrap();
         assert_eq!(probed.plan.plan_hash, first.plan.plan_hash);
+    }
+
+    #[test]
+    fn probe_rebuilds_capability_refusals_and_keeps_option_refusals() {
+        let option_yaml = r#"
+version: 1
+name: demo
+modes:
+  allowed: [shadow]
+  default: shadow
+profiles:
+  default:
+    golden_home: true
+tests:
+  - name: pointer
+    run: ./tests/a.sh
+    requires:
+      - capability: pointer-input
+        fidelity: native
+"#;
+        let loaded_option = loaded("probe-refusals", option_yaml);
+        let inputs = inputs_with_script();
+        let base = build_plan(
+            &loaded_option,
+            &PlanOptions {
+                modes: Some(vec![ModeId::Shadow]),
+                ..PlanOptions::default()
+            },
+            &inputs,
+        )
+        .unwrap();
+        assert_eq!(base.exit_code(), 7, "{:?}", base.plan.refusals);
+        assert!(base
+            .plan
+            .refusals
+            .iter()
+            .any(|r| r.code == ErrorCode::ConfigModeIncompatibleOption));
+        assert!(base
+            .plan
+            .refusals
+            .iter()
+            .any(|r| r.code == ErrorCode::CapabilityMissing));
+
+        let probe_facts = HostFacts {
+            pointer_input: observed(true),
+            adapter_handshake: observed(true),
+            modes: BTreeMap::from([(
+                ModeId::Shadow,
+                mode::ModeFacts {
+                    enabled: Observation::observed(
+                        true,
+                        ObservationSource::HostConfig,
+                        1_700_000_000,
+                    ),
+                    ..mode::ModeFacts::default()
+                },
+            )]),
+            ..HostFacts::default()
+        };
+        let probed = build_plan(
+            &loaded_option,
+            &PlanOptions {
+                modes: Some(vec![ModeId::Shadow]),
+                probe: Some(probe_facts),
+                ..PlanOptions::default()
+            },
+            &inputs,
+        )
+        .unwrap();
+        assert_eq!(probed.plan.plan_hash, base.plan.plan_hash);
+        assert_eq!(probed.exit_code(), 2, "{:?}", probed.plan.refusals);
+        assert!(probed
+            .plan
+            .refusals
+            .iter()
+            .any(|r| r.code == ErrorCode::ConfigModeIncompatibleOption));
+        assert!(!probed
+            .plan
+            .refusals
+            .iter()
+            .any(|r| r.code == ErrorCode::CapabilityMissing));
+        assert!(probed.plan.capabilities["shadow"].missing.is_empty());
+        assert_eq!(
+            probed.plan.capabilities["shadow"].results["pointer-input"].fidelity(),
+            Some(CapabilityFidelity::Native)
+        );
+
+        let mismatch_yaml = r#"
+version: 1
+name: demo
+modes:
+  allowed: [shadow]
+  default: shadow
+tests:
+  - name: panel
+    run: ./tests/a.sh
+    requires:
+      - capability: physical-panel
+        fidelity: native
+"#;
+        let loaded_mismatch = loaded("probe-adds-refusal", mismatch_yaml);
+        let clean_base = build_plan(
+            &loaded_mismatch,
+            &PlanOptions {
+                modes: Some(vec![ModeId::Shadow]),
+                ..PlanOptions::default()
+            },
+            &inputs,
+        )
+        .unwrap();
+        assert_eq!(clean_base.exit_code(), 0, "{:?}", clean_base.plan.refusals);
+        assert!(clean_base.plan.refusals.is_empty());
+        let mismatch_probe = HostFacts {
+            physical_panel: observed(mode::PhysicalPanelFacts {
+                physical: false,
+                builtin: true,
+                notch: Some(false),
+                display: None,
+            }),
+            modes: BTreeMap::from([(
+                ModeId::Shadow,
+                mode::ModeFacts {
+                    enabled: Observation::observed(
+                        true,
+                        ObservationSource::HostConfig,
+                        1_700_000_000,
+                    ),
+                    ..mode::ModeFacts::default()
+                },
+            )]),
+            ..HostFacts::default()
+        };
+        let flipped = build_plan(
+            &loaded_mismatch,
+            &PlanOptions {
+                modes: Some(vec![ModeId::Shadow]),
+                probe: Some(mismatch_probe),
+                ..PlanOptions::default()
+            },
+            &inputs,
+        )
+        .unwrap();
+        assert_eq!(flipped.plan.plan_hash, clean_base.plan.plan_hash);
+        assert_eq!(flipped.exit_code(), 7, "{:?}", flipped.plan.refusals);
+        assert!(flipped
+            .plan
+            .refusals
+            .iter()
+            .any(|r| r.code == ErrorCode::CapabilityMissing
+                && r.capability == Some(CapabilityId::PhysicalPanel)));
     }
 
     #[test]
