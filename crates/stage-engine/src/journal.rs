@@ -4,11 +4,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use stage_core::error::{ErrorCode, Phase, ResidualState, StageError};
 use stage_core::lifecycle::{LifecycleEvent, StageRuntime, StageState};
 use stage_core::mode::ModeId;
-use stage_core::store;
+use stage_platform::store;
 
 pub const JOURNAL_SCHEMA_VERSION: u32 = 1;
 pub const JOURNAL_SNAPSHOT_SCHEMA_VERSION: u32 = 1;
@@ -116,6 +117,60 @@ pub enum JournalEvent {
         #[serde(default)]
         error_code: Option<ErrorCode>,
     },
+    MutationIntent {
+        scope: String,
+        key: String,
+        op: String,
+        peer_uid: u32,
+        params_hash: String,
+        #[serde(default)]
+        run_id: Option<String>,
+        #[serde(default)]
+        stage: Option<String>,
+        #[serde(default)]
+        mode: Option<ModeId>,
+    },
+    MutationLinked {
+        scope: String,
+        run_id: String,
+        #[serde(default)]
+        stage: Option<String>,
+        #[serde(default)]
+        mode: Option<ModeId>,
+    },
+    MutationOutcome {
+        scope: String,
+        outcome: Value,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingMutation {
+    pub scope: String,
+    pub key: String,
+    pub op: String,
+    pub op_id: String,
+    pub peer_uid: u32,
+    pub params_hash: String,
+    pub run_id: Option<String>,
+    pub stage: Option<String>,
+    pub mode: Option<ModeId>,
+    pub created_at_unix: u64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum MutationBegin {
+    Execute {
+        scope: String,
+        op_id: String,
+    },
+    Replay(Value),
+    Pending {
+        op_id: String,
+        run_id: Option<String>,
+        stage: Option<String>,
+        mode: Option<ModeId>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -210,11 +265,6 @@ pub struct JournalSnapshot {
 struct RawJournal {
     generation: u64,
     entries: Vec<JournalEntry>,
-}
-
-struct LoadedJournal {
-    snapshot: Option<JournalSnapshot>,
-    active: Vec<JournalEntry>,
 }
 
 fn journal_error(message: impl Into<String>) -> StageError {
@@ -316,6 +366,41 @@ fn collect_idempotency(
                     }
                 }
             }
+            JournalEvent::MutationIntent {
+                scope,
+                op,
+                params_hash,
+                run_id,
+                ..
+            } => {
+                records.insert(
+                    scope.clone(),
+                    IdempotencyAccum {
+                        key: scope.clone(),
+                        op_id: entry.op_id.clone(),
+                        kind: op.clone(),
+                        params_hash: params_hash.clone(),
+                        run_id: run_id.clone().unwrap_or_default(),
+                        pending: Some(serde_json::json!({"state": "in_flight"})),
+                        committed: None,
+                        failed: None,
+                        updated_at_unix: entry.ts_unix,
+                    },
+                );
+            }
+            JournalEvent::MutationLinked { scope, run_id, .. } => {
+                if let Some(item) = records.get_mut(scope) {
+                    item.run_id = run_id.clone();
+                    item.updated_at_unix = item.updated_at_unix.max(entry.ts_unix);
+                }
+            }
+            JournalEvent::MutationOutcome { scope, outcome } => {
+                if let Some(item) = records.get_mut(scope) {
+                    item.pending = None;
+                    item.committed = Some(outcome.clone());
+                    item.updated_at_unix = item.updated_at_unix.max(entry.ts_unix);
+                }
+            }
             JournalEvent::Header { .. }
             | JournalEvent::OpCreated {
                 idempotency_key: None,
@@ -397,6 +482,9 @@ fn apply_run_record(records: &mut BTreeMap<String, JournalRunRecord>, entry: &Jo
                 record.updated_at_unix = record.updated_at_unix.max(entry.ts_unix);
             }
         }
+        JournalEvent::MutationIntent { .. }
+        | JournalEvent::MutationLinked { .. }
+        | JournalEvent::MutationOutcome { .. } => {}
         _ => {}
     }
 }
@@ -621,9 +709,59 @@ fn apply_runtime_transition(
 }
 
 #[derive(Debug, Clone)]
+struct CachedJournal {
+    snapshot: Option<JournalSnapshot>,
+    active: Vec<JournalEntry>,
+    journal_generation: u64,
+}
+
+#[derive(Debug, Default)]
+struct JournalCache {
+    loaded: Option<CachedJournal>,
+    journal_sig: Option<(u64, u128)>,
+    snapshot_sig: Option<(u64, u128)>,
+}
+
+fn file_sig(path: &Path) -> Option<(u64, u128)> {
+    fs::metadata(path).ok().map(|metadata| {
+        let mtime = metadata
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        (metadata.len(), mtime)
+    })
+}
+
+fn ledger_error(code: ErrorCode, message: impl Into<String>) -> StageError {
+    StageError::new(code, Phase::Report, message)
+}
+
 pub struct Journal {
     path: PathBuf,
     limits: JournalLimits,
+    cache: Arc<Mutex<JournalCache>>,
+}
+
+impl std::fmt::Debug for Journal {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Journal")
+            .field("path", &self.path)
+            .field("limits", &self.limits)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Clone for Journal {
+    fn clone(&self) -> Self {
+        Self {
+            path: self.path.clone(),
+            limits: self.limits,
+            cache: self.cache.clone(),
+        }
+    }
 }
 
 impl Journal {
@@ -635,6 +773,7 @@ impl Journal {
         Self {
             path: path.into(),
             limits,
+            cache: Arc::new(Mutex::new(JournalCache::default())),
         }
     }
 
@@ -659,52 +798,141 @@ impl Journal {
         self.path.with_file_name(snapshot_name)
     }
 
-    fn load(&self) -> Result<LoadedJournal, StageError> {
+    fn lock_path(&self) -> PathBuf {
+        let file_name = self
+            .path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| String::from("journal.jsonl"));
+        let lock_name = file_name
+            .strip_suffix(".jsonl")
+            .map(|stem| format!("{stem}.lock"))
+            .unwrap_or_else(|| format!("{file_name}.lock"));
+        self.path.with_file_name(lock_name)
+    }
+
+    fn cache(&self) -> std::sync::MutexGuard<'_, JournalCache> {
+        self.cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn read_disk(&self) -> Result<CachedJournal, StageError> {
         let snapshot = read_snapshot(&self.snapshot_path())?;
         let raw = read_journal_raw(&self.path)?;
         match snapshot {
-            Some(snapshot) if raw.generation < snapshot.generation => Ok(LoadedJournal {
+            Some(snapshot) if raw.generation < snapshot.generation => Ok(CachedJournal {
                 active: snapshot.retained_entries.clone(),
                 snapshot: Some(snapshot),
+                journal_generation: raw.generation,
             }),
-            Some(snapshot) if raw.generation == snapshot.generation => Ok(LoadedJournal {
+            Some(snapshot) if raw.generation == snapshot.generation => Ok(CachedJournal {
                 snapshot: Some(snapshot),
                 active: raw.entries,
+                journal_generation: raw.generation,
             }),
             Some(snapshot) => Err(journal_error(format!(
                 "journal generation {} exceeds snapshot generation {}",
                 raw.generation, snapshot.generation
             ))),
-            None => Ok(LoadedJournal {
+            None => Ok(CachedJournal {
                 snapshot: None,
                 active: raw.entries,
+                journal_generation: raw.generation,
             }),
         }
     }
 
-    fn ensure_journal_generation(&self) -> Result<(), StageError> {
-        let Some(snapshot) = read_snapshot(&self.snapshot_path())? else {
+    fn refresh_unlocked(
+        &self,
+        cache: &mut JournalCache,
+        repair: bool,
+    ) -> Result<CachedJournal, StageError> {
+        let journal_sig = file_sig(&self.path);
+        let snapshot_sig = file_sig(&self.snapshot_path());
+        if let Some(loaded) = &cache.loaded {
+            if cache.journal_sig == journal_sig && cache.snapshot_sig == snapshot_sig {
+                return Ok(loaded.clone());
+            }
+        }
+        if repair {
             repair_journal_tail(&self.path)?;
+        }
+        let loaded = self.read_disk()?;
+        let journal_sig = file_sig(&self.path);
+        let snapshot_sig = file_sig(&self.snapshot_path());
+        cache.loaded = Some(loaded.clone());
+        cache.journal_sig = journal_sig;
+        cache.snapshot_sig = snapshot_sig;
+        Ok(loaded)
+    }
+
+    fn load_cached(&self) -> Result<CachedJournal, StageError> {
+        let journal_sig = file_sig(&self.path);
+        let snapshot_sig = file_sig(&self.snapshot_path());
+        {
+            let cache = self.cache();
+            if let Some(loaded) = &cache.loaded {
+                if cache.journal_sig == journal_sig && cache.snapshot_sig == snapshot_sig {
+                    return Ok(loaded.clone());
+                }
+            }
+        }
+        let _guard = store::lock_shared(&self.lock_path())?;
+        let mut cache = self.cache();
+        self.refresh_unlocked(&mut cache, false)
+    }
+
+    fn write_loaded_into_cache(&self, cache: &mut JournalCache, loaded: CachedJournal) {
+        cache.loaded = Some(loaded);
+        cache.journal_sig = file_sig(&self.path);
+        cache.snapshot_sig = file_sig(&self.snapshot_path());
+    }
+
+    fn ensure_journal_generation_unlocked(
+        &self,
+        cache: &mut JournalCache,
+    ) -> Result<(), StageError> {
+        let loaded = self.refresh_unlocked(cache, true)?;
+        let Some(snapshot) = loaded.snapshot.clone() else {
             return Ok(());
         };
-        let raw = read_journal_raw(&self.path)?;
-        if raw.generation == snapshot.generation {
+        if loaded.journal_generation == snapshot.generation {
             return Ok(());
         }
-        if raw.generation > snapshot.generation {
+        if loaded.journal_generation > snapshot.generation {
             return Err(journal_error(format!(
                 "journal generation {} exceeds snapshot generation {}",
-                raw.generation, snapshot.generation
+                loaded.journal_generation, snapshot.generation
             )));
         }
         let text = encode_journal(snapshot.generation, &snapshot.retained_entries)?;
-        store::write_atomic(&self.path, text.as_bytes(), 0o600)?;
+        store::write_atomic_private(&self.path, text.as_bytes(), 0o600)?;
         crate::durable::observe("journal.generation_repair");
+        let repaired = CachedJournal {
+            active: snapshot.retained_entries.clone(),
+            snapshot: Some(snapshot),
+            journal_generation: loaded.journal_generation.max(1),
+        };
+        let repaired = CachedJournal {
+            journal_generation: repaired
+                .snapshot
+                .as_ref()
+                .map(|item| item.generation)
+                .unwrap_or(0),
+            ..repaired
+        };
+        self.write_loaded_into_cache(cache, repaired);
         Ok(())
     }
 
-    pub fn append(&self, entry: &JournalEntry) -> Result<(), StageError> {
-        self.ensure_journal_generation()?;
+    fn append_unlocked(
+        &self,
+        cache: &mut JournalCache,
+        entry: &JournalEntry,
+    ) -> Result<(), StageError> {
+        self.ensure_journal_generation_unlocked(cache)?;
+        repair_journal_tail(&self.path)?;
         let mut line = serde_json::to_string(entry)
             .map_err(|error| journal_error(format!("serialize journal entry: {error}")))?;
         line.push('\n');
@@ -713,17 +941,21 @@ impl Journal {
                 "journal entry exceeds {MAX_JOURNAL_LINE_BYTES} bytes"
             )));
         }
-        store::append_bytes(&self.path, line.as_bytes(), 0o600)
+        store::append_bytes_private(&self.path, line.as_bytes(), 0o600)?;
+        if let Some(loaded) = &mut cache.loaded {
+            loaded.active.push(entry.clone());
+        }
+        cache.journal_sig = file_sig(&self.path);
+        Ok(())
     }
 
-    pub fn sync(&self) -> Result<(), StageError> {
-        store::sync_file(&self.path)
+    fn sync_unlocked(&self) -> Result<(), StageError> {
+        store::sync_file(&self.path)?;
+        Ok(())
     }
 
-    pub fn append_synced(&self, entry: &JournalEntry) -> Result<(), StageError> {
-        self.append(entry)?;
-        self.sync()?;
-        let kind = match &entry.event {
+    fn journal_entry_kind(entry: &JournalEntry) -> String {
+        match &entry.event {
             JournalEvent::Header { .. } => String::from("header"),
             JournalEvent::OpCreated { .. } => String::from("op_created"),
             JournalEvent::Phase { phase } => format!("phase.{phase}"),
@@ -732,28 +964,76 @@ impl Journal {
             JournalEvent::OutcomeCommitted { .. } => String::from("outcome_committed"),
             JournalEvent::OutcomeFailed { .. } => String::from("outcome_failed"),
             JournalEvent::OpCompleted { .. } => String::from("op_completed"),
-        };
-        crate::durable::observe(&format!("journal.append_synced.{kind}"));
-        self.maybe_compact(entry.ts_unix)
+            JournalEvent::MutationIntent { .. } => String::from("mutation_intent"),
+            JournalEvent::MutationLinked { .. } => String::from("mutation_linked"),
+            JournalEvent::MutationOutcome { .. } => String::from("mutation_outcome"),
+        }
     }
 
-    fn maybe_compact(&self, now_unix: u64) -> Result<(), StageError> {
-        let loaded = self.load()?;
-        let file_len = fs::metadata(&self.path).map(|meta| meta.len()).unwrap_or(0);
+    fn append_synced_unlocked(
+        &self,
+        cache: &mut JournalCache,
+        entry: &JournalEntry,
+    ) -> Result<(), StageError> {
+        self.append_unlocked(cache, entry)?;
+        crate::durable::observe("journal.append");
+        self.sync_unlocked()?;
+        cache.journal_sig = file_sig(&self.path);
+        crate::durable::observe("journal.sync");
+        let kind = Self::journal_entry_kind(entry);
+        crate::durable::observe(&format!("journal.append_synced.{kind}"));
+        self.maybe_compact_unlocked(cache, entry.ts_unix)
+    }
+
+    pub fn append(&self, entry: &JournalEntry) -> Result<(), StageError> {
+        let _guard = store::lock_exclusive(&self.lock_path())?;
+        let mut cache = self.cache();
+        self.append_unlocked(&mut cache, entry)?;
+        crate::durable::observe("journal.append");
+        Ok(())
+    }
+
+    pub fn sync(&self) -> Result<(), StageError> {
+        let _guard = store::lock_exclusive(&self.lock_path())?;
+        self.sync_unlocked()?;
+        crate::durable::observe("journal.sync");
+        Ok(())
+    }
+
+    pub fn append_synced(&self, entry: &JournalEntry) -> Result<(), StageError> {
+        let _guard = store::lock_exclusive(&self.lock_path())?;
+        let mut cache = self.cache();
+        self.append_synced_unlocked(&mut cache, entry)
+    }
+
+    fn maybe_compact_unlocked(
+        &self,
+        cache: &mut JournalCache,
+        now_unix: u64,
+    ) -> Result<(), StageError> {
+        let loaded = self.refresh_unlocked(cache, true)?;
+        let file_len = cache.journal_sig.map(|sig| sig.0).unwrap_or(0);
         if loaded.active.len() <= self.limits.max_entries && file_len <= self.limits.max_bytes {
             return Ok(());
         }
-        self.compact_loaded(loaded, now_unix)
+        self.compact_loaded_unlocked(cache, loaded, now_unix)
     }
 
     /// Compact terminal operations into the journal snapshot and rewrite the active journal.
     /// Idempotency records and latest stage runtimes are retained in the bounded snapshot.
     pub fn compact(&self, now_unix: u64) -> Result<(), StageError> {
-        let loaded = self.load()?;
-        self.compact_loaded(loaded, now_unix)
+        let _guard = store::lock_exclusive(&self.lock_path())?;
+        let mut cache = self.cache();
+        let loaded = self.refresh_unlocked(&mut cache, true)?;
+        self.compact_loaded_unlocked(&mut cache, loaded, now_unix)
     }
 
-    fn compact_loaded(&self, loaded: LoadedJournal, now_unix: u64) -> Result<(), StageError> {
+    fn compact_loaded_unlocked(
+        &self,
+        cache: &mut JournalCache,
+        loaded: CachedJournal,
+        now_unix: u64,
+    ) -> Result<(), StageError> {
         let old_snapshot = loaded.snapshot.clone();
         let mut stages = old_snapshot
             .as_ref()
@@ -795,7 +1075,10 @@ impl Journal {
         }
         let mut completed_ops = BTreeSet::new();
         for entry in &loaded.active {
-            if matches!(entry.event, JournalEvent::OpCompleted { .. }) {
+            if matches!(
+                entry.event,
+                JournalEvent::OpCompleted { .. } | JournalEvent::MutationOutcome { .. }
+            ) {
                 completed_ops.insert(entry.op_id.clone());
             }
         }
@@ -876,11 +1159,17 @@ impl Journal {
         let mut snapshot_text = serde_json::to_string_pretty(&snapshot)
             .map_err(|error| journal_error(format!("serialize journal snapshot: {error}")))?;
         snapshot_text.push('\n');
-        store::write_atomic(&self.snapshot_path(), snapshot_text.as_bytes(), 0o600)?;
+        store::write_atomic_private(&self.snapshot_path(), snapshot_text.as_bytes(), 0o600)?;
         crate::durable::observe("journal.compact_snapshot_published");
         let journal_text = encode_journal(generation, &retained_entries)?;
-        store::write_atomic(&self.path, journal_text.as_bytes(), 0o600)?;
+        store::write_atomic_private(&self.path, journal_text.as_bytes(), 0o600)?;
         crate::durable::observe("journal.compact_journal_published");
+        let updated = CachedJournal {
+            snapshot: Some(snapshot),
+            active: retained_entries,
+            journal_generation: generation,
+        };
+        self.write_loaded_into_cache(cache, updated);
         Ok(())
     }
 
@@ -889,7 +1178,7 @@ impl Journal {
         stage: &str,
         _now_unix: u64,
     ) -> Result<Option<StageRuntime>, StageError> {
-        let loaded = self.load()?;
+        let loaded = self.load_cached()?;
         let mut op_stages: BTreeMap<String, String> = BTreeMap::new();
         let mut latest: Option<StageRuntime> = loaded
             .snapshot
@@ -938,7 +1227,7 @@ impl Journal {
     }
 
     pub fn known_stages(&self) -> Result<Vec<String>, StageError> {
-        let loaded = self.load()?;
+        let loaded = self.load_cached()?;
         let mut stages: BTreeSet<String> = loaded
             .snapshot
             .as_ref()
@@ -953,7 +1242,7 @@ impl Journal {
     }
 
     pub fn pending_outcome(&self, op_id: &str) -> Result<Option<Value>, StageError> {
-        let loaded = self.load()?;
+        let loaded = self.load_cached()?;
         let mut pending = None;
         for entry in &loaded.active {
             if entry.op_id == op_id {
@@ -969,21 +1258,301 @@ impl Journal {
         &self,
         key: &str,
     ) -> Result<Option<JournalIdempotencyRecord>, StageError> {
-        let loaded = self.load()?;
+        let loaded = self.load_cached()?;
+        Ok(Self::lookup_idempotency(&loaded, key))
+    }
+
+    fn lookup_idempotency(loaded: &CachedJournal, key: &str) -> Option<JournalIdempotencyRecord> {
         let active = collect_idempotency(&loaded.active);
         if let Some((record, _)) = active.get(key) {
-            return Ok(Some(record.clone()));
+            return Some(record.clone());
         }
-        Ok(loaded
+        loaded
             .snapshot
+            .as_ref()
             .and_then(|snapshot| snapshot.idempotency.get(key).cloned())
-            .map(|item| item.record))
+            .map(|item| item.record)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    pub fn mutation_begin(
+        &self,
+        scope: &str,
+        key: &str,
+        op: &str,
+        peer_uid: u32,
+        params_hash: &str,
+        now_unix: u64,
+    ) -> Result<MutationBegin, StageError> {
+        let _guard = store::lock_exclusive(&self.lock_path())?;
+        let mut cache = self.cache();
+        let loaded = self.refresh_unlocked(&mut cache, true)?;
+        if let Some(record) = Self::lookup_idempotency(&loaded, scope) {
+            if record.kind != op || record.params_hash != params_hash {
+                let mut error = ledger_error(
+                    ErrorCode::DaemonIdempotencyConflict,
+                    format!(
+                        "idempotency key for operation '{op}' was already used with different parameters"
+                    ),
+                );
+                error.details = serde_json::json!({
+                    "key": scope,
+                    "operation": op,
+                    "existing_operation": record.kind,
+                    "params_hash": params_hash,
+                    "existing_params_hash": record.params_hash,
+                });
+                return Err(error);
+            }
+            if let Some(outcome) = record.committed {
+                return Ok(MutationBegin::Replay(outcome));
+            }
+            if let Some(failed) = record.failed {
+                let mut failure: StageError = serde_json::from_value(failed).map_err(|error| {
+                    journal_error(format!("mutation failure record is corrupt: {error}"))
+                })?;
+                failure.details = serde_json::json!({
+                    "key": scope,
+                    "operation": op,
+                    "status": "failed",
+                    "recoverable": false,
+                });
+                return Err(failure);
+            }
+            let mut run_id = if record.run_id.is_empty() {
+                None
+            } else {
+                Some(record.run_id.clone())
+            };
+            let mut stage = None;
+            let mut mode = None;
+            for entry in &loaded.active {
+                match &entry.event {
+                    JournalEvent::MutationIntent {
+                        scope: entry_scope,
+                        run_id: entry_run,
+                        stage: entry_stage,
+                        mode: entry_mode,
+                        ..
+                    } if entry_scope == scope => {
+                        if let Some(value) = entry_run {
+                            run_id = Some(value.clone());
+                        }
+                        stage = entry_stage.clone();
+                        mode = *entry_mode;
+                    }
+                    JournalEvent::MutationLinked {
+                        scope: entry_scope,
+                        run_id: entry_run,
+                        stage: entry_stage,
+                        mode: entry_mode,
+                    } if entry_scope == scope => {
+                        run_id = Some(entry_run.clone());
+                        if entry_stage.is_some() {
+                            stage = entry_stage.clone();
+                        }
+                        if entry_mode.is_some() {
+                            mode = *entry_mode;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            return Ok(MutationBegin::Pending {
+                op_id: record.op_id,
+                run_id,
+                stage,
+                mode,
+            });
+        }
+        let hash = stage_core::evidence_v2::sha256_hex(scope.as_bytes());
+        let op_id = format!("mut-{}", &hash[..16]);
+        let entry = JournalEntry::new(
+            now_unix,
+            &op_id,
+            JournalEvent::MutationIntent {
+                scope: scope.to_owned(),
+                key: key.to_owned(),
+                op: op.to_owned(),
+                peer_uid,
+                params_hash: params_hash.to_owned(),
+                run_id: None,
+                stage: None,
+                mode: None,
+            },
+        );
+        self.append_synced_unlocked(&mut cache, &entry)?;
+        Ok(MutationBegin::Execute {
+            scope: scope.to_owned(),
+            op_id,
+        })
+    }
+
+    pub fn mutation_link_run(
+        &self,
+        scope: &str,
+        run_id: &str,
+        stage: Option<&str>,
+        mode: Option<ModeId>,
+        now_unix: u64,
+    ) -> Result<(), StageError> {
+        let _guard = store::lock_exclusive(&self.lock_path())?;
+        let mut cache = self.cache();
+        let loaded = self.refresh_unlocked(&mut cache, true)?;
+        let op_id = loaded
+            .active
+            .iter()
+            .find_map(|entry| match &entry.event {
+                JournalEvent::MutationIntent {
+                    scope: entry_scope, ..
+                } if entry_scope == scope => Some(entry.op_id.clone()),
+                _ => None,
+            })
+            .or_else(|| {
+                loaded.snapshot.as_ref().and_then(|snapshot| {
+                    snapshot
+                        .retained_entries
+                        .iter()
+                        .find_map(|entry| match &entry.event {
+                            JournalEvent::MutationIntent {
+                                scope: entry_scope, ..
+                            } if entry_scope == scope => Some(entry.op_id.clone()),
+                            _ => None,
+                        })
+                })
+            })
+            .ok_or_else(|| {
+                ledger_error(
+                    ErrorCode::HarnessInvariantViolation,
+                    format!("mutation intent '{scope}' not found for run link"),
+                )
+            })?;
+        let entry = JournalEntry::new(
+            now_unix,
+            &op_id,
+            JournalEvent::MutationLinked {
+                scope: scope.to_owned(),
+                run_id: run_id.to_owned(),
+                stage: stage.map(str::to_owned),
+                mode,
+            },
+        );
+        self.append_synced_unlocked(&mut cache, &entry)
+    }
+
+    pub fn mutation_complete(
+        &self,
+        scope: &str,
+        outcome: Value,
+        now_unix: u64,
+    ) -> Result<(), StageError> {
+        let _guard = store::lock_exclusive(&self.lock_path())?;
+        let mut cache = self.cache();
+        let loaded = self.refresh_unlocked(&mut cache, true)?;
+        if let Some(record) = Self::lookup_idempotency(&loaded, scope) {
+            if record.committed.is_some() {
+                return Ok(());
+            }
+        }
+        let op_id = loaded
+            .active
+            .iter()
+            .find_map(|entry| match &entry.event {
+                JournalEvent::MutationIntent {
+                    scope: entry_scope, ..
+                } if entry_scope == scope => Some(entry.op_id.clone()),
+                _ => None,
+            })
+            .or_else(|| {
+                loaded.snapshot.as_ref().and_then(|snapshot| {
+                    snapshot
+                        .retained_entries
+                        .iter()
+                        .find_map(|entry| match &entry.event {
+                            JournalEvent::MutationIntent {
+                                scope: entry_scope, ..
+                            } if entry_scope == scope => Some(entry.op_id.clone()),
+                            _ => None,
+                        })
+                })
+            })
+            .ok_or_else(|| {
+                ledger_error(
+                    ErrorCode::HarnessInvariantViolation,
+                    format!("mutation intent '{scope}' not found for completion"),
+                )
+            })?;
+        let entry = JournalEntry::new(
+            now_unix,
+            &op_id,
+            JournalEvent::MutationOutcome {
+                scope: scope.to_owned(),
+                outcome,
+            },
+        );
+        self.append_synced_unlocked(&mut cache, &entry)
+    }
+
+    pub fn pending_mutations(&self) -> Result<Vec<PendingMutation>, StageError> {
+        let loaded = self.load_cached()?;
+        let mut pending: BTreeMap<String, PendingMutation> = BTreeMap::new();
+        for entry in &loaded.active {
+            match &entry.event {
+                JournalEvent::MutationIntent {
+                    scope,
+                    key,
+                    op,
+                    peer_uid,
+                    params_hash,
+                    run_id,
+                    stage,
+                    mode,
+                } => {
+                    pending.insert(
+                        scope.clone(),
+                        PendingMutation {
+                            scope: scope.clone(),
+                            key: key.clone(),
+                            op: op.clone(),
+                            op_id: entry.op_id.clone(),
+                            peer_uid: *peer_uid,
+                            params_hash: params_hash.clone(),
+                            run_id: run_id.clone(),
+                            stage: stage.clone(),
+                            mode: *mode,
+                            created_at_unix: entry.ts_unix,
+                        },
+                    );
+                }
+                JournalEvent::MutationLinked {
+                    scope,
+                    run_id,
+                    stage,
+                    mode,
+                } => {
+                    if let Some(item) = pending.get_mut(scope) {
+                        item.run_id = Some(run_id.clone());
+                        if stage.is_some() {
+                            item.stage = stage.clone();
+                        }
+                        if mode.is_some() {
+                            item.mode = *mode;
+                        }
+                    }
+                }
+                JournalEvent::MutationOutcome { scope, .. } => {
+                    pending.remove(scope);
+                }
+                _ => {}
+            }
+        }
+        Ok(pending.into_values().collect())
     }
 
     pub fn committed_idempotency_records(
         &self,
     ) -> Result<Vec<IdempotencyRecord<Value>>, StageError> {
-        let loaded = self.load()?;
+        let loaded = self.load_cached()?;
         let mut records: BTreeMap<String, IdempotencyRecord<Value>> = BTreeMap::new();
         if let Some(snapshot) = &loaded.snapshot {
             for (key, item) in &snapshot.idempotency {
@@ -1024,15 +1593,15 @@ impl Journal {
     }
 
     pub fn read_all(&self) -> Result<Vec<JournalEntry>, StageError> {
-        Ok(self.load()?.active)
+        Ok(self.load_cached()?.active)
     }
 
     pub fn snapshot(&self) -> Result<Option<JournalSnapshot>, StageError> {
-        read_snapshot(&self.snapshot_path())
+        Ok(self.load_cached()?.snapshot)
     }
 
     pub fn run_records(&self) -> Result<BTreeMap<String, JournalRunRecord>, StageError> {
-        let loaded = self.load()?;
+        let loaded = self.load_cached()?;
         let mut records = loaded
             .snapshot
             .as_ref()
@@ -1056,7 +1625,7 @@ impl Journal {
     }
 
     pub fn pending_operations(&self) -> Result<Vec<PendingOperation>, StageError> {
-        let loaded = self.load()?;
+        let loaded = self.load_cached()?;
         let mut pending: Vec<PendingOperation> = Vec::new();
         for entry in &loaded.active {
             match &entry.event {
@@ -1098,7 +1667,11 @@ impl Journal {
                         op.last_transition = Some((*from, *to, *event, *epoch));
                     }
                 }
-                JournalEvent::Header { .. } | JournalEvent::OutcomePending { .. } => {}
+                JournalEvent::Header { .. }
+                | JournalEvent::OutcomePending { .. }
+                | JournalEvent::MutationIntent { .. }
+                | JournalEvent::MutationLinked { .. }
+                | JournalEvent::MutationOutcome { .. } => {}
                 JournalEvent::OutcomeCommitted { .. }
                 | JournalEvent::OutcomeFailed { .. }
                 | JournalEvent::OpCompleted { .. } => {
@@ -1152,6 +1725,8 @@ impl IdempotencyLedger {
         let mut text = serde_json::to_string_pretty(map)
             .map_err(|error| journal_error(format!("render idempotency ledger: {error}")))?;
         text.push('\n');
-        store::write_atomic(&self.path, text.as_bytes(), 0o600)
+        store::write_atomic_private(&self.path, text.as_bytes(), 0o600)?;
+        crate::durable::observe("idempotency.view.write");
+        Ok(())
     }
 }

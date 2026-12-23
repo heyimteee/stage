@@ -36,8 +36,8 @@ use crate::journal::{
 use crate::locks::{ensure_local_filesystem, HostLease, StageLock};
 use crate::platform::{
     missing_capabilities_error, requirements_for_tests, CaptureRequest, CapturedBytes, Clock,
-    HelperOperation, HelperRequest, OpContext, PlatformBundle, PlatformInfo, PreparedMode,
-    SessionBinding, ViewerBinding,
+    HelperOperation, HelperRequest, InputRequest, OpContext, PlatformBundle, PlatformInfo,
+    PreparedMode, SessionBinding, ViewerBinding,
 };
 use crate::roots::EngineRoots;
 use crate::state::RuntimeStore;
@@ -746,6 +746,7 @@ fn build_run_envelope(
     warnings: Vec<StageError>,
     evidence: EvidenceRef,
     result_payload: Value,
+    backend: &BackendIdentity,
 ) -> ErrorEnvelope {
     if work_result == RunResult::Pass && errors.is_empty() && cleanup.success_ok() {
         ErrorEnvelope::success_with(
@@ -756,6 +757,7 @@ fn build_run_envelope(
             warnings,
             evidence,
         )
+        .with_backend(backend.clone())
     } else {
         let mut final_errors = errors;
         if final_errors.is_empty() {
@@ -784,6 +786,7 @@ fn build_run_envelope(
             evidence,
             Some(result_payload),
         )
+        .with_backend(backend.clone())
     }
 }
 
@@ -804,6 +807,7 @@ fn build_outcome_documents(
     mode_metadata: &ModeMetadata,
     bundle_path: Option<PathBuf>,
     evidence_bundle_id: Option<String>,
+    backend: &BackendIdentity,
 ) -> RunOutcome {
     let evidence = EvidenceRef {
         bundle_id: evidence_bundle_id.clone(),
@@ -818,6 +822,7 @@ fn build_outcome_documents(
         sorted_warnings.clone(),
         evidence.clone(),
         Value::Null,
+        backend,
     );
     let rc = i32::from(provisional.exit_code());
     let payload = json!({
@@ -852,6 +857,7 @@ fn build_outcome_documents(
         sorted_warnings,
         evidence,
         payload,
+        backend,
     );
     let rc = i32::from(envelope.exit_code());
     let mut verdict = Verdict::new(
@@ -3356,6 +3362,7 @@ impl Engine {
             &mode_metadata,
             Some(expected_bundle_path.clone()),
             Some(run_id.clone()),
+            &self.platform.info.backend(),
         );
         let rc = i32::from(outcome.envelope.exit_code());
         sink.emit(
@@ -3395,6 +3402,7 @@ impl Engine {
                 &mode_metadata,
                 Some(expected_bundle_path.clone()),
                 Some(run_id.clone()),
+                &self.platform.info.backend(),
             );
         }
         let pending_result = serde_json::to_value(&outcome)
@@ -3442,6 +3450,7 @@ impl Engine {
                     &mode_metadata,
                     Some(expected_bundle_path.clone()),
                     Some(run_id.clone()),
+                    &self.platform.info.backend(),
                 );
                 false
             }
@@ -3495,6 +3504,7 @@ impl Engine {
                     &mode_metadata,
                     None,
                     None,
+                    &self.platform.info.backend(),
                 );
                 if let Err(err) = finalizer.commit_outcome(
                     &outcome,
@@ -3523,6 +3533,7 @@ impl Engine {
                         &mode_metadata,
                         None,
                         None,
+                        &self.platform.info.backend(),
                     );
                 }
             }
@@ -4335,6 +4346,13 @@ impl Engine {
             }
             if let Some(recovered) = self.recover_operation(&op, &journal, &host_claim, now_unix)? {
                 recovered_operations.push(recovered);
+            }
+        }
+        if let Some(holder) = host_claim.holder() {
+            if !op_created.contains_key(&holder.op_id) {
+                if let Err(err) = host_claim.release_holder(&holder.owner, &holder.op_id) {
+                    repair_errors.push(durable_write_error("recover_orphan_host_lease", err));
+                }
             }
         }
         drop(held_locks);
@@ -6218,7 +6236,7 @@ impl Engine {
         });
         let marker_text =
             serde_json::to_string_pretty(&marker).unwrap_or_else(|_| String::from("{}"));
-        stage_core::store::write_atomic(&marker_path, marker_text.as_bytes(), 0o600)?;
+        stage_platform::store::write_atomic_private(&marker_path, marker_text.as_bytes(), 0o600)?;
         let _ignored = self.append_wal(
             &journal,
             &JournalEntry::new(
@@ -6304,6 +6322,141 @@ impl Engine {
                 selector: selector.to_owned(),
             },
         )
+    }
+
+    /// Deliver one semantic input event through the active mode backend and return an
+    /// engine-issued receipt. The receipt fields are private so callers cannot fabricate
+    /// a successful input result without the backend call.
+    pub fn deliver_input(
+        &self,
+        stage: &str,
+        operation: &str,
+        action: Value,
+    ) -> Result<InputDeliveryReceipt, StageError> {
+        self.ensure_local_roots()?;
+        let runtime = self.lifecycle_status(stage)?;
+        if !matches!(runtime.state, StageState::Ready | StageState::Running) {
+            return Err(error(
+                ErrorCode::SessionNotUp,
+                Phase::Preflight,
+                format!(
+                    "stage '{}' is {}; input requires ready/running",
+                    stage, runtime.state
+                ),
+            ));
+        }
+        let (_, viewer) = Self::lifecycle_bindings(&runtime);
+        let Some(viewer) = viewer else {
+            return Err(error(
+                ErrorCode::ViewerDisconnected,
+                Phase::Preflight,
+                format!("stage '{}' has no connected viewer", stage),
+            ));
+        };
+        let mode = runtime.mode().unwrap_or_else(|| self.platform.mode.mode());
+        let now = self.platform.clock.now_unix();
+        let input_id = format!("input-{now}");
+        let run_root = self.roots.run_root(&input_id)?;
+        let ctx = OpContext::new(input_id.clone(), input_id, stage, mode, run_root);
+        let request = InputRequest {
+            operation: operation.to_owned(),
+            action,
+        };
+        let delivery = self.platform.mode.deliver_input(&ctx, &viewer, &request)?;
+        if delivery.operation != request.operation
+            || delivery.action != request.action
+            || delivery.events == 0
+        {
+            return Err(error(
+                ErrorCode::HarnessInvariantViolation,
+                Phase::Report,
+                format!(
+                    "backend input delivery receipt for '{}' was inconsistent",
+                    request.operation
+                ),
+            ));
+        }
+        Ok(InputDeliveryReceipt {
+            stage: stage.to_owned(),
+            mode,
+            capability: crate::platform::input_capability_for_operation(&delivery.operation),
+            operation: delivery.operation.clone(),
+            action: delivery.action.clone(),
+            mechanism: delivery.mechanism.clone(),
+            observation_source: delivery.observation_source.clone(),
+            events: delivery.events,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct InputDeliveryReceipt {
+    stage: String,
+    mode: ModeId,
+    capability: stage_core::mode::CapabilityId,
+    operation: String,
+    action: Value,
+    mechanism: String,
+    observation_source: String,
+    events: u64,
+}
+
+impl InputDeliveryReceipt {
+    pub fn stage(&self) -> &str {
+        &self.stage
+    }
+
+    pub fn mode(&self) -> ModeId {
+        self.mode
+    }
+
+    pub fn operation(&self) -> &str {
+        &self.operation
+    }
+
+    pub fn action(&self) -> &Value {
+        &self.action
+    }
+
+    pub fn mechanism(&self) -> &str {
+        &self.mechanism
+    }
+
+    pub fn observation_source(&self) -> &str {
+        &self.observation_source
+    }
+
+    pub fn delivered_events(&self) -> u64 {
+        self.events
+    }
+
+    pub fn result_value(&self, capability: &str, capability_result: &Value) -> Value {
+        json!({
+            "schema_version": 1,
+            "operation": self.operation,
+            "action": self.action,
+            "stage": self.stage,
+            "mode": self.mode,
+            "capability": capability,
+            "capability_result": capability_result,
+            "fidelity": capability_result.get("fidelity").cloned().unwrap_or(Value::Null),
+            "mechanism": self.mechanism,
+            "observation_source": self.observation_source,
+            "delivered_events": self.events,
+        })
+    }
+
+    pub fn event_data(&self) -> Value {
+        json!({
+            "operation": self.operation,
+            "mode": self.mode,
+            "action": self.action,
+            "stage": self.stage,
+            "capability": self.capability.as_str(),
+            "mechanism": self.mechanism,
+            "observation_source": self.observation_source,
+            "delivered_events": self.events,
+        })
     }
 }
 

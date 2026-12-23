@@ -348,3 +348,65 @@ fn pending_operation_entries_survive_compaction_until_completed() {
     assert_eq!(open_entries.len(), 2, "pending op entries retained");
     cleanup(&root);
 }
+
+#[test]
+fn journal_backed_mutation_ledger_is_keyed_persistent_and_replayable() {
+    use stage_engine::journal::{JournalEvent, MutationBegin};
+    let root = temp_root("mutation-ledger");
+    let path = root.join("journal.jsonl");
+    let journal = Journal::new(&path);
+    let scope = "mutation:v1:502:tests.run:key-1";
+    let begin = journal
+        .mutation_begin(scope, "key-1", "tests.run", 502, "hash-a", 100)
+        .unwrap();
+    assert!(matches!(begin, MutationBegin::Execute { .. }));
+    let pending = journal.pending_mutations().unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].key, "key-1");
+    assert_eq!(pending[0].scope, scope);
+    let pre = journal
+        .mutation_begin(scope, "key-1", "tests.run", 502, "hash-a", 101)
+        .unwrap();
+    assert!(matches!(pre, MutationBegin::Pending { .. }));
+    let conflict = journal
+        .mutation_begin(scope, "key-1", "tests.run", 502, "hash-b", 102)
+        .unwrap_err();
+    assert_eq!(
+        conflict.code,
+        stage_core::error::ErrorCode::DaemonIdempotencyConflict
+    );
+    let outcome = serde_json::json!({"ok": false, "errors": [{"code": "daemon.state_stale"}]});
+    journal
+        .mutation_complete(scope, outcome.clone(), 103)
+        .unwrap();
+    assert!(journal.pending_mutations().unwrap().is_empty());
+    let reopened = Journal::new(&path);
+    match reopened
+        .mutation_begin(scope, "key-1", "tests.run", 502, "hash-a", 104)
+        .unwrap()
+    {
+        MutationBegin::Replay(stored) => assert_eq!(stored, outcome),
+        other => panic!("expected replay, got {other:?}"),
+    }
+    // Compaction retains the bounded mutation ledger record and replay outcome.
+    for index in 0..8 {
+        reopened
+            .append_synced(&JournalEntry::new(
+                200 + index,
+                format!("op-{index}"),
+                JournalEvent::Phase {
+                    phase: String::from("execute"),
+                },
+            ))
+            .unwrap();
+    }
+    reopened.compact(300).unwrap();
+    match reopened
+        .mutation_begin(scope, "key-1", "tests.run", 502, "hash-a", 301)
+        .unwrap()
+    {
+        MutationBegin::Replay(stored) => assert_eq!(stored, outcome),
+        other => panic!("expected compacted replay, got {other:?}"),
+    }
+    cleanup(&root);
+}

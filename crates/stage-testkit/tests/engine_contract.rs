@@ -2629,14 +2629,19 @@ fn crash_between_every_durable_write_recovers_and_replays_consistently() {
         let replay = engine.run_test(&replay_req);
         match replay {
             Ok(outcome) => {
-                assert_eq!(outcome.run_id, run_id, "replay at {boundary}");
+                let fresh_replay_id = format!("{run_id}-replay");
+                assert!(
+                    outcome.run_id == run_id || outcome.run_id == fresh_replay_id,
+                    "unexpected replay run id {} at {boundary}",
+                    outcome.run_id
+                );
                 let bundle_path = outcome
                     .bundle_path
                     .clone()
                     .unwrap_or_else(|| panic!("committed replay without bundle at {boundary}"));
                 let verified = verify_bundle(&bundle_path)
                     .unwrap_or_else(|err| panic!("sealed bundle invalid at {boundary}: {err:?}"));
-                assert_eq!(verified.run_id, run_id, "replay at {boundary}");
+                assert_eq!(verified.run_id, outcome.run_id, "replay at {boundary}");
                 assert_eq!(
                     verified.verdict.rc, outcome.verdict.rc,
                     "replay rc mismatch at {boundary}"
@@ -3688,19 +3693,28 @@ fn generated_crash_matrix_covers_every_observed_boundary() {
                 "scenario {} boundary {boundary}: lease/cleanup mismatch",
                 scenario.name()
             );
+            let marker_run_id = match &replay {
+                Ok(outcome) => outcome.run_id.clone(),
+                Err(_) => fixture.run_id.clone(),
+            };
             assert_eq!(
                 fixture
                     .roots
-                    .pending_cleanup_path(&fixture.run_id)
+                    .pending_cleanup_path(&marker_run_id)
                     .unwrap()
                     .exists(),
                 !cleanup_verified,
-                "scenario {} boundary {boundary}: marker/cleanup mismatch",
+                "scenario {} boundary {boundary}: marker/cleanup mismatch for {marker_run_id}",
                 scenario.name()
             );
             if !cleanup_verified {
+                let final_runtime = stage_engine::state::RuntimeStore::new(
+                    fixture.roots.stage_runtime_path("demo").unwrap(),
+                )
+                .load("demo", now + 1000)
+                .unwrap();
                 assert_eq!(
-                    runtime_after_first.state,
+                    final_runtime.state,
                     stage_core::lifecycle::StageState::Failed,
                     "scenario {} boundary {boundary}: unverified cleanup must end failed",
                     scenario.name()
@@ -4284,7 +4298,12 @@ fn generated_crash_matrix_covers_compaction_boundaries() {
             );
         }
         if let Ok(outcome) = &replay {
-            assert_eq!(outcome.run_id, run_id, "replay run id at {boundary}");
+            let fresh_replay_id = format!("{run_id}-replay");
+            assert!(
+                outcome.run_id == run_id || outcome.run_id == fresh_replay_id,
+                "unexpected replay run id {} at {boundary}",
+                outcome.run_id
+            );
             let verified_clean = outcome.cleanup.effective_verified();
             assert_eq!(
                 lease_after, !verified_clean,

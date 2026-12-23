@@ -112,6 +112,49 @@ pub struct CapturedBytes {
     pub bytes: Vec<u8>,
 }
 
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct InputRequest {
+    pub operation: String,
+    pub action: serde_json::Value,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct InputDelivery {
+    pub operation: String,
+    pub action: serde_json::Value,
+    pub mechanism: String,
+    pub observation_source: String,
+    pub events: u64,
+}
+
+pub fn input_capability_for_operation(operation: &str) -> stage_core::mode::CapabilityId {
+    match operation {
+        "input.click" | "input.move" | "input.drag" => stage_core::mode::CapabilityId::PointerInput,
+        "input.type" => stage_core::mode::CapabilityId::InputUnicode,
+        "input.key" | "input.combo" => stage_core::mode::CapabilityId::KeyboardInput,
+        _ => stage_core::mode::CapabilityId::PointerInput,
+    }
+}
+
+pub fn unsupported_input_error(request: &InputRequest) -> StageError {
+    let capability = input_capability_for_operation(&request.operation);
+    let mut error = StageError::new(
+        ErrorCode::CapabilityModeUnavailable,
+        Phase::Preflight,
+        format!(
+            "platform backend does not support input operation '{}'",
+            request.operation
+        ),
+    );
+    error.details = serde_json::json!({
+        "operation": request.operation,
+        "capability": capability.as_str(),
+        "reason": "backend_input_unsupported",
+        "remediation": "use a backend that implements input delivery and verify capability_results before retrying",
+    });
+    error
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HelperOperation {
@@ -342,6 +385,14 @@ pub trait ViewerDriver: Send + Sync {
         viewer: &ViewerBinding,
         request: &CaptureRequest,
     ) -> Result<CapturedBytes, StageError>;
+    fn input(
+        &self,
+        _ctx: &OpContext,
+        _viewer: &ViewerBinding,
+        request: &InputRequest,
+    ) -> Result<InputDelivery, StageError> {
+        Err(unsupported_input_error(request))
+    }
     fn stop(&self, ctx: &OpContext, viewer: &ViewerBinding) -> Result<(), StageError>;
     fn verify_absent(&self, ctx: &OpContext) -> Result<bool, StageError>;
 }
@@ -370,6 +421,14 @@ pub trait ModeBackend: Send + Sync {
         ctx: &OpContext,
         session: &SessionBinding,
     ) -> Result<ViewerBinding, StageError>;
+    fn deliver_input(
+        &self,
+        _ctx: &OpContext,
+        _viewer: &ViewerBinding,
+        request: &InputRequest,
+    ) -> Result<InputDelivery, StageError> {
+        Err(unsupported_input_error(request))
+    }
     fn teardown(
         &self,
         ctx: &OpContext,

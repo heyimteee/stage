@@ -15,10 +15,10 @@ use stage_core::observe::{Observation, ObservationSource};
 use stage_core::stagefile::schema::SecretRef;
 use stage_engine::platform::{
     AccountProvider, AccountStatus, CaptureRequest, CapturedBytes, CleanVerify, Clock, FaultInfo,
-    HelperClient, HelperOperation, HelperRequest, HelperResult, ModeBackend, OpContext,
-    PlatformBundle, PlatformInfo, PreparedMode, ProcessProbe, Readiness, RecoveryPlan,
-    SecretsProvider, SessionBinding, SessionProvider, SystemClock, TeardownReport, ViewerBinding,
-    ViewerDriver,
+    HelperClient, HelperOperation, HelperRequest, HelperResult, InputDelivery, InputRequest,
+    ModeBackend, OpContext, PlatformBundle, PlatformInfo, PreparedMode, ProcessProbe, Readiness,
+    RecoveryPlan, SecretsProvider, SessionBinding, SessionProvider, SystemClock, TeardownReport,
+    ViewerBinding, ViewerDriver,
 };
 use stage_engine::supervisor::{LocalSupervisor, ProcessSupervisor};
 
@@ -43,6 +43,14 @@ pub struct FakeFaults {
     pub fail_verify_clean: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FakeInputEvent {
+    pub operation: String,
+    pub action: serde_json::Value,
+}
+
+impl Eq for FakeInputEvent {}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FakeSnapshot {
     pub account_present: bool,
@@ -56,6 +64,7 @@ pub struct FakeSnapshot {
     pub session_login_count: u64,
     pub viewer_start_count: u64,
     pub helper_invocations: Vec<HelperOperation>,
+    pub input_events: Vec<FakeInputEvent>,
 }
 
 #[derive(Debug)]
@@ -73,6 +82,7 @@ struct FakeState {
     viewer_generation: u64,
     viewer_start_count: u64,
     helper_invocations: Vec<HelperOperation>,
+    input_events: Vec<FakeInputEvent>,
     faults: FakeFaults,
 }
 
@@ -92,6 +102,7 @@ impl Default for FakeState {
             viewer_generation: 0,
             viewer_start_count: 0,
             helper_invocations: Vec::new(),
+            input_events: Vec::new(),
             faults: FakeFaults::default(),
         }
     }
@@ -171,6 +182,7 @@ impl FakeInner {
             viewer_generation: guard.viewer_generation,
             viewer_start_count: guard.viewer_start_count,
             helper_invocations: guard.helper_invocations.clone(),
+            input_events: guard.input_events.clone(),
             faults: guard.faults,
         }
     }
@@ -400,6 +412,41 @@ impl ViewerDriver for FakeViewer {
                 media_type: String::from("image/png"),
                 extension: String::from("png"),
                 bytes: b"\x89PNG\r\n\x1a\nfake-capture".to_vec(),
+            })
+        })
+    }
+
+    fn input(
+        &self,
+        _ctx: &OpContext,
+        viewer: &ViewerBinding,
+        request: &InputRequest,
+    ) -> Result<InputDelivery, StageError> {
+        self.inner.with_state(|state| {
+            if state.faults.fail_viewer_ready || !state.viewer_connected {
+                return Err(fake_error(
+                    ErrorCode::ViewerDisconnected,
+                    Phase::Viewer,
+                    "fake viewer is not connected for input delivery",
+                ));
+            }
+            if viewer.generation == 0 {
+                return Err(fake_error(
+                    ErrorCode::ViewerDisconnected,
+                    Phase::Viewer,
+                    "viewer generation is zero",
+                ));
+            }
+            state.input_events.push(FakeInputEvent {
+                operation: request.operation.clone(),
+                action: request.action.clone(),
+            });
+            Ok(InputDelivery {
+                operation: request.operation.clone(),
+                action: request.action.clone(),
+                mechanism: String::from("fake-viewer-delivery"),
+                observation_source: String::from("fake"),
+                events: 1,
             })
         })
     }
@@ -784,6 +831,23 @@ impl ModeBackend for FakeModeBackend {
         self.viewer.start(ctx, session)
     }
 
+    fn deliver_input(
+        &self,
+        ctx: &OpContext,
+        viewer: &ViewerBinding,
+        request: &InputRequest,
+    ) -> Result<InputDelivery, StageError> {
+        let capability = stage_engine::platform::input_capability_for_operation(&request.operation);
+        let observation = self.observation();
+        let Some(result) = observation.capability(capability) else {
+            return Err(stage_engine::platform::unsupported_input_error(request));
+        };
+        if result.status() != stage_core::mode::CapabilityStatus::Available {
+            return Err(stage_engine::platform::unsupported_input_error(request));
+        }
+        self.viewer.input(ctx, viewer, request)
+    }
+
     fn teardown(
         &self,
         ctx: &OpContext,
@@ -1017,6 +1081,7 @@ impl FakePlatform {
             session_login_count: state.session_login_count,
             viewer_start_count: state.viewer_start_count,
             helper_invocations: state.helper_invocations,
+            input_events: state.input_events,
         }
     }
 
