@@ -56,7 +56,6 @@ use stage_core::stagefile::{
 use stage_core::{job, mac, Config};
 
 mod client;
-mod daemon;
 mod sip;
 
 #[derive(Parser)]
@@ -384,7 +383,26 @@ enum Cmd {
     },
     /// Legacy hidden alias for the local staged daemon
     #[command(hide = true)]
-    Daemon,
+    Daemon {
+        /// Explicit platform backend selection (required; fail closed when omitted)
+        #[arg(long)]
+        backend: Option<String>,
+        /// Forwarded: subscription heartbeat interval override in milliseconds
+        #[arg(long)]
+        heartbeat_ms: Option<u64>,
+        /// Forwarded: maximum concurrent subscriptions override
+        #[arg(long)]
+        max_subscriptions: Option<usize>,
+        /// Forwarded: subscriber queue frame bound override
+        #[arg(long)]
+        subscriber_queue: Option<usize>,
+        /// Forwarded: maximum wait_ms bound override
+        #[arg(long)]
+        max_wait_ms: Option<u64>,
+        /// Forwarded: input ops/sec rate limit override
+        #[arg(long)]
+        max_input_ops_per_sec: Option<u32>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -2005,6 +2023,7 @@ fn cmd_test(cli: &Cli, args: TestArgs<'_>) -> Result<i32> {
         let flag = cancel_flag.clone();
         Arc::new(move || flag.load(Ordering::SeqCst))
     };
+    let backend_identity = platform_bundle.info.backend();
     let engine = stage_engine::engine::Engine::new(
         stage_engine::roots::EngineRoots::from_env(),
         platform_bundle,
@@ -2033,7 +2052,8 @@ fn cmd_test(cli: &Cli, args: TestArgs<'_>) -> Result<i32> {
                 vec![error],
                 CleanupReport::not_required(),
                 PartialState::none(),
-            );
+            )
+            .with_backend(backend_identity);
             Ok(print_envelope(cli, &envelope, |_| String::new()))
         }
     }
@@ -3675,7 +3695,7 @@ fn try_daemon_command(cli: &Cli) -> Result<Option<i32>> {
                         .evidence_root
                         .join(relative);
                     if let Ok(bytes) = std::fs::read(&source) {
-                        stage_core::store::write_atomic(out, &bytes, 0o600)
+                        stage_platform::store::write_atomic_user(out, &bytes)
                             .map_err(|error| anyhow!(error.message))?;
                     }
                 }
@@ -3880,23 +3900,70 @@ fn side_owner(cli: &Cli) -> Option<String> {
     cli.owner.clone()
 }
 
-fn run_staged_alias() -> Result<Option<i32>> {
-    let exe = std::env::current_exe()?;
-    let Some(candidate) = exe.parent().map(|dir| dir.join("staged")) else {
-        return Ok(None);
+fn run_staged_alias(cli: &Cli) -> Result<i32> {
+    let Cmd::Daemon {
+        backend,
+        heartbeat_ms,
+        max_subscriptions,
+        subscriber_queue,
+        max_wait_ms,
+        max_input_ops_per_sec,
+    } = &cli.cmd
+    else {
+        bail!("run_staged_alias is only valid for `stage daemon`");
     };
+    let Some(backend) = backend.as_deref().filter(|value| !value.trim().is_empty()) else {
+        bail!(
+            "stage daemon requires explicit --backend (fail closed; no implicit backend selection)"
+        );
+    };
+    let exe = std::env::current_exe()?;
+    let candidate = exe
+        .parent()
+        .map(|dir| dir.join("staged"))
+        .ok_or_else(|| anyhow!("cannot locate sibling staged binary"))?;
     if !candidate.is_file() {
-        return Ok(None);
+        bail!(
+            "staged daemon binary not found at {}; install staged beside stage (no legacy daemon fallback exists)",
+            candidate.display()
+        );
     }
-    let status = std::process::Command::new(&candidate).status()?;
-    Ok(Some(status.code().unwrap_or(5)))
+    let mut command = std::process::Command::new(&candidate);
+    command.args(["--backend", backend]);
+    if let Some(socket) = &cli.socket {
+        command.arg("--socket").arg(socket);
+    }
+    if let Some(value) = heartbeat_ms {
+        command.args(["--heartbeat-ms", &value.to_string()]);
+    }
+    if let Some(value) = max_subscriptions {
+        command.args(["--max-subscriptions", &value.to_string()]);
+    }
+    if let Some(value) = subscriber_queue {
+        command.args(["--subscriber-queue", &value.to_string()]);
+    }
+    if let Some(value) = max_wait_ms {
+        command.args(["--max-wait-ms", &value.to_string()]);
+    }
+    if let Some(value) = max_input_ops_per_sec {
+        command.args(["--max-input-ops-per-sec", &value.to_string()]);
+    }
+    let status = command.status()?;
+    Ok(status.code().unwrap_or(5))
 }
 
 fn real_main(cli: &Cli) -> Result<i32> {
-    if matches!(cli.cmd, Cmd::Daemon) {
-        if let Some(code) = run_staged_alias()? {
-            return Ok(code);
-        }
+    if matches!(cli.cmd, Cmd::Daemon { .. }) {
+        return match run_staged_alias(cli) {
+            Ok(code) => Ok(code),
+            Err(error) => {
+                let message = format!("{error:#}");
+                let stage_error =
+                    StageError::new(ErrorCode::ConfigUsageInvalid, Phase::Parse, message);
+                let envelope = failure_envelope("stage.daemon", None, vec![stage_error], None);
+                Ok(print_envelope(cli, &envelope, |_| String::new()))
+            }
+        };
     }
     if let Some(code) = try_daemon_command(cli)? {
         return Ok(code);
@@ -4570,10 +4637,7 @@ fn real_main(cli: &Cli) -> Result<i32> {
                 1
             })
         }
-        Cmd::Daemon => {
-            daemon::run(cfg)?;
-            Ok(0)
-        }
+        Cmd::Daemon { .. } => bail!("stage daemon alias is handled before command dispatch"),
         Cmd::Runs { .. } => bail!("runs command requires the local daemon"),
         Cmd::Logs { .. } => bail!("logs command requires the local daemon"),
         Cmd::Status { footprint: fp } => {

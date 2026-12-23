@@ -221,6 +221,14 @@ impl McpServer {
                 })
             }
         };
+        if arguments.contains_key("owner") {
+            return Err(RpcError {
+                code: -32602,
+                message: String::from(
+                    "argument 'owner' is derived server-side as mcp:<client> and cannot be supplied",
+                ),
+            });
+        }
         for excluded in ["force", "exec", "apply", "approve", "decision"] {
             if arguments.contains_key(excluded) {
                 return Err(RpcError {
@@ -239,26 +247,42 @@ impl McpServer {
                 message: reason,
             });
         }
-        let owner = arguments
-            .remove("owner")
-            .and_then(|value| value.as_str().map(str::to_owned))
-            .unwrap_or_else(|| self.owner.clone());
         let idempotency_key = arguments
             .remove("idempotency_key")
             .and_then(|value| value.as_str().map(str::to_owned));
         if descriptor.name == "tests.run" && !arguments.contains_key("wait") {
             arguments.insert(String::from("wait"), json!(false));
         }
-        let client_name = arguments
-            .remove("client_name")
-            .and_then(|value| value.as_str().map(str::to_owned));
-        if let (true, Some(name)) = (self.owner == "mcp", client_name) {
-            self.owner = format!("mcp:{name}");
+        let mut params = Value::Object(arguments);
+        if api::manifest_operation(descriptor.name) {
+            let cwd = match std::env::current_dir() {
+                Ok(cwd) => cwd,
+                Err(error) => {
+                    return Err(RpcError {
+                        code: -32602,
+                        message: format!("cannot determine MCP client cwd: {error}"),
+                    })
+                }
+            };
+            let env_file = std::env::var_os("STAGE_FILE")
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from);
+            if let Err(error) = api::attach_manifest_request(
+                descriptor.name,
+                &mut params,
+                &cwd,
+                env_file.as_deref(),
+            ) {
+                return Err(RpcError {
+                    code: -32602,
+                    message: error.message,
+                });
+            }
         }
         let response = self.call_daemon(
             descriptor.name,
-            Value::Object(arguments),
-            Some(&owner),
+            params,
+            Some(&self.owner),
             idempotency_key.as_deref(),
         );
         let ok = response.get("ok").and_then(Value::as_bool) == Some(true);
@@ -306,8 +330,11 @@ impl McpServer {
                     .get("clientInfo")
                     .and_then(|info| info.get("name"))
                     .and_then(Value::as_str)
+                    .filter(|name| !name.trim().is_empty())
                 {
                     self.owner = format!("mcp:{client_name}");
+                } else {
+                    self.owner = String::from("mcp:unknown");
                 }
                 let requested = params
                     .get("protocolVersion")
@@ -493,8 +520,8 @@ fn main() -> ExitCode {
                 return ExitCode::from(2);
             }
             let server = McpServer {
-                socket_path: socket.unwrap_or_else(api::default_socket_path),
-                owner: String::from("mcp"),
+                socket_path: socket.unwrap_or_else(stage_platform::paths::default_socket_path),
+                owner: String::from("mcp:unknown"),
                 page_size: page_size.unwrap_or(DEFAULT_TOOL_PAGE_SIZE).clamp(1, 200),
             };
             match run_stdio(server) {

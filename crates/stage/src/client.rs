@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use stage_core::api;
 use stage_core::error::{
     CleanupReport, ErrorCode, ErrorEnvelope, PartialState, Phase, RunContext, StageError,
 };
@@ -30,8 +31,18 @@ fn unavailable_envelope(op: &str, message: String) -> Value {
     serde_json::to_value(&envelope).unwrap_or(Value::Null)
 }
 
+fn failure_envelope(op: &str, error: StageError) -> Value {
+    let envelope = ErrorEnvelope::failure(
+        RunContext::new("", op),
+        vec![error],
+        CleanupReport::not_required(),
+        PartialState::none(),
+    );
+    serde_json::to_value(&envelope).unwrap_or(Value::Null)
+}
+
 fn default_owner() -> String {
-    let uid = stage_core::unix::current_uid().unwrap_or(0);
+    let uid = stage_platform::unix::current_uid().unwrap_or(0);
     format!("cli:{uid}:{}", std::process::id())
 }
 
@@ -44,7 +55,7 @@ impl DaemonClient {
     pub fn connect(socket_override: Option<&Path>, owner: Option<&str>) -> Option<Self> {
         let socket_path = socket_override
             .map(PathBuf::from)
-            .unwrap_or_else(stage_core::api::default_socket_path);
+            .unwrap_or_else(stage_platform::paths::default_socket_path);
         let probe = UnixStream::connect(&socket_path).ok()?;
         drop(probe);
         Some(Self {
@@ -60,11 +71,51 @@ impl DaemonClient {
     pub fn call_with(
         &self,
         op: &str,
-        params: Value,
+        mut params: Value,
         owner_override: Option<&str>,
         idempotency_key: Option<&str>,
         correlation_id: Option<&str>,
     ) -> Value {
+        if api::manifest_operation(op) || op == "evidence.export" {
+            let cwd = match std::env::current_dir() {
+                Ok(cwd) => cwd,
+                Err(error) => {
+                    return failure_envelope(
+                        op,
+                        StageError::new(
+                            ErrorCode::RequestInvalid,
+                            Phase::Preflight,
+                            format!("cannot determine client cwd: {error}"),
+                        ),
+                    )
+                }
+            };
+            if api::manifest_operation(op) {
+                let env_file = std::env::var_os("STAGE_FILE")
+                    .filter(|value| !value.is_empty())
+                    .map(PathBuf::from);
+                if let Err(error) =
+                    api::attach_manifest_request(op, &mut params, &cwd, env_file.as_deref())
+                {
+                    return failure_envelope(op, error);
+                }
+            }
+            if op == "evidence.export" {
+                if let Some(out) = params.get("out").and_then(Value::as_str).map(PathBuf::from) {
+                    let resolved = if out.is_absolute() {
+                        out
+                    } else {
+                        cwd.join(out)
+                    };
+                    if let Some(object) = params.as_object_mut() {
+                        object.insert(
+                            String::from("out"),
+                            json!(resolved.to_string_lossy().into_owned()),
+                        );
+                    }
+                }
+            }
+        }
         let Ok(mut stream) = UnixStream::connect(&self.socket_path) else {
             return unavailable_envelope(
                 op,

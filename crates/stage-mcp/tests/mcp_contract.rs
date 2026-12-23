@@ -220,8 +220,6 @@ fn mcp_stdio_initialize_tools_pagination_schemas_annotations_and_exclusions() {
         "stage_events",
         "stage_evidence_list",
         "stage_evidence_show",
-        "stage_approvals_list",
-        "stage_approvals_request",
     ] {
         assert!(
             names.contains(&required),
@@ -231,6 +229,8 @@ fn mcp_stdio_initialize_tools_pagination_schemas_annotations_and_exclusions() {
     for excluded in [
         "stage_exec",
         "stage_run",
+        "stage_approvals_list",
+        "stage_approvals_request",
         "stage_approvals_approve",
         "stage_approvals_deny",
         "stage_helper_apply",
@@ -290,6 +290,18 @@ fn mcp_stdio_initialize_tools_pagination_schemas_annotations_and_exclusions() {
     assert_eq!(excluded_call["error"]["code"], -32601, "{excluded_call}");
     let force = h.call_tool(22, "stage_down", json!({"force": true}));
     assert_eq!(force["error"]["code"], -32602, "{force}");
+    let owner = h.call_tool(23, "stage_up", json!({"owner": "spoofed"}));
+    assert_eq!(owner["error"]["code"], -32602, "{owner}");
+    assert!(owner["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("derived server-side"));
+    let approval = h.call_tool(
+        24,
+        "stage_approvals_request",
+        json!({"kind": "helper_action", "summary": "no approvals via MCP"}),
+    );
+    assert_eq!(approval["error"]["code"], -32601, "{approval}");
 }
 
 #[test]
@@ -376,14 +388,9 @@ fn mcp_tools_call_shared_envelopes_managed_run_and_structured_errors() {
         "stage_approvals_request",
         json!({"kind": "helper_action", "summary": "needs human review", "stage": "demo"}),
     );
-    assert_eq!(approval["result"]["isError"], false, "{approval}");
+    assert_eq!(approval["error"]["code"], -32601, "{approval}");
     let list = h.call_tool(9, "stage_approvals_list", json!({}));
-    assert_eq!(list["result"]["isError"], false, "{list}");
-    assert!(list["result"]["structuredContent"]["result"]["approvals"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|item| item["status"] == "pending"));
+    assert_eq!(list["error"]["code"], -32601, "{list}");
 
     let down_error = h.call_tool(10, "stage_down", json!({"stage": "demo"}));
     assert_eq!(down_error["result"]["isError"], false, "{down_error}");

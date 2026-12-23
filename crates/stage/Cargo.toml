@@ -19,6 +19,7 @@ fake-backend = ["dep:stage-testkit", "staged/fake-backend"]
 
 [dependencies]
 stage-core = { path = "../stage-core" }
+stage-platform = { path = "../stage-platform" }
 stage-engine = { path = "../stage-engine" }
 staged = { path = "../staged" }
 stage-project = { path = "../stage-project" }
