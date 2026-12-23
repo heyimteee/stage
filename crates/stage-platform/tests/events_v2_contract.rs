@@ -2,10 +2,10 @@
 
 use serde_json::json;
 use stage_core::error::ErrorCode;
-use stage_core::events_v2::{
+use stage_core::evidence_v2::EventCategoryV2;
+use stage_platform::events_v2::{
     EventFilter, EventLog, EventLogConfig, EventV2, SubscriptionNext, EVENT_SCHEMA_VERSION,
 };
-use stage_core::evidence_v2::EventCategoryV2;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -113,8 +113,7 @@ fn rotation_retains_floor_and_rejects_expired_cursors_with_fresh_cursor() {
     let config = EventLogConfig {
         max_active_bytes: 380,
         max_archives: 1,
-        archive_retention_secs: 3600,
-        subscriber_queue_frames: 2,
+        ..EventLogConfig::default()
     };
     let log = EventLog::with_config(&root, config);
     for index in 0..8 {
@@ -241,5 +240,105 @@ fn subscription_replays_then_streams_live_events_with_heartbeat_end_and_overflow
         }
         _ => panic!("expected bounded queue overflow"),
     }
+    cleanup(&root);
+}
+
+#[test]
+fn malformed_complete_lines_are_errors_not_silently_skipped() {
+    let root = temp_root("malformed");
+    let log = EventLog::new(&root);
+    log.append(event("run.started", EventCategoryV2::Run, 0), 1000)
+        .unwrap();
+    let path = root.join("events.jsonl");
+    let mut text = fs::read_to_string(&path).unwrap();
+    text.push_str("{not valid json}\n");
+    fs::write(&path, text).unwrap();
+    let err = log
+        .read_after(None, &EventFilter::default(), None, 200)
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::DaemonEventLogUnavailable);
+    let err = log
+        .append(event("run.finalized", EventCategoryV2::Run, 0), 1001)
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::DaemonEventLogUnavailable);
+    cleanup(&root);
+}
+
+#[test]
+fn archives_prune_on_age_and_archive_budget_without_losing_floor() {
+    let root = temp_root("retention");
+    let config = EventLogConfig {
+        max_active_bytes: 1,
+        max_archives: 10,
+        archive_retention_secs: 10,
+        subscriber_queue_frames: 2,
+    };
+    let log = EventLog::with_config(&root, config);
+    for index in 0..3 {
+        let mut item = event("test.finished", EventCategoryV2::Run, index);
+        item.ts_unix = 0;
+        item.data = json!({"padding": "x".repeat(80)});
+        log.append(item, 1000 + index).unwrap();
+    }
+    let archives_before = fs::read_dir(&root)
+        .unwrap()
+        .flatten()
+        .filter(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            name.starts_with("events.") && name.contains('-')
+        })
+        .count();
+    assert!(archives_before >= 1, "rotation must create archives");
+    let mut item = event("test.finished", EventCategoryV2::Run, 9);
+    item.ts_unix = 0;
+    item.data = json!({"padding": "y".repeat(80)});
+    log.append(item, 5000).unwrap();
+    let archives_after_age = fs::read_dir(&root)
+        .unwrap()
+        .flatten()
+        .filter(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            name.starts_with("events.") && name.contains('-')
+        })
+        .count();
+    assert_eq!(
+        archives_after_age, 0,
+        "expired archives must be pruned by age"
+    );
+    let expired = log
+        .read_after(Some(0), &EventFilter::default(), None, 200)
+        .unwrap_err();
+    assert_eq!(expired.code, ErrorCode::EventsCursorExpired);
+    cleanup(&root);
+
+    let root = temp_root("retention-bytes");
+    let log = EventLog::with_config(
+        &root,
+        EventLogConfig {
+            max_active_bytes: 1,
+            max_archives: 0,
+            archive_retention_secs: 3600,
+            subscriber_queue_frames: 2,
+        },
+    );
+    for index in 0..5 {
+        let mut item = event("test.finished", EventCategoryV2::Run, index);
+        item.ts_unix = 0;
+        item.data = json!({"padding": "z".repeat(80)});
+        log.append(item, 2000 + index).unwrap();
+    }
+    let archives = fs::read_dir(&root)
+        .unwrap()
+        .flatten()
+        .filter(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            name.starts_with("events.") && name.contains('-')
+        })
+        .count();
+    assert_eq!(archives, 0, "archives beyond max_archives must be pruned");
+    let page = log
+        .read_after(None, &EventFilter::default(), None, 200)
+        .unwrap();
+    assert!(page.retained_from_seq > 1);
     cleanup(&root);
 }

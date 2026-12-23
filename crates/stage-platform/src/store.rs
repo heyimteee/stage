@@ -1,0 +1,359 @@
+#![allow(clippy::result_large_err)]
+//! Centralized durable filesystem primitives for stage-owned private state and user outputs.
+//!
+//! Every mutating primitive calls the durable observation seam exactly once on success so
+//! fault-injection tests can cover each write boundary and policy checks can prove the seam.
+
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use stage_core::durable;
+use stage_core::error::{ErrorCode, Phase, StageError};
+
+fn io_error(context: &str, error: std::io::Error) -> StageError {
+    StageError::new(
+        ErrorCode::HostIoError,
+        Phase::Report,
+        format!("{context}: {error}"),
+    )
+}
+
+fn dir_sync(path: &Path) -> Result<(), StageError> {
+    #[cfg(unix)]
+    {
+        let dir = File::open(path).map_err(|error| io_error("open directory for sync", error))?;
+        dir.sync_all()
+            .map_err(|error| io_error("sync directory", error))?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn set_file_mode(file: &File, mode: u32) -> Result<(), StageError> {
+    use std::os::unix::fs::PermissionsExt;
+    file.set_permissions(fs::Permissions::from_mode(mode))
+        .map_err(|error| io_error("set file permissions", error))
+}
+
+#[cfg(not(unix))]
+fn set_file_mode(_file: &File, _mode: u32) -> Result<(), StageError> {
+    Ok(())
+}
+
+/// Create a stage-owned private directory tree with 0700 on newly created components only.
+/// Existing directories (including user ancestors) are never chmodded.
+pub fn ensure_private_dir(path: &Path) -> Result<(), StageError> {
+    if path.exists() {
+        if !path.is_dir() {
+            return Err(io_error(
+                "ensure private directory",
+                std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    format!("'{}' exists and is not a directory", path.display()),
+                ),
+            ));
+        }
+        return Ok(());
+    }
+    let mut missing: Vec<PathBuf> = Vec::new();
+    let mut current = path.to_path_buf();
+    while !current.exists() {
+        missing.push(current.clone());
+        match current.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => {
+                current = parent.to_path_buf();
+            }
+            _ => break,
+        }
+    }
+    for dir in missing.into_iter().rev() {
+        match fs::create_dir(&dir) {
+            Ok(()) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
+                        .map_err(|error| io_error("set private directory permissions", error))?;
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(io_error("create private directory", error)),
+        }
+    }
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            dir_sync(parent)?;
+        }
+    }
+    durable::observe("store.ensure_private_dir");
+    Ok(())
+}
+
+/// Atomically replace a private state file with `bytes`, ensuring private parents and 0600.
+pub fn write_atomic_private(path: &Path, bytes: &[u8], mode: u32) -> Result<(), StageError> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    ensure_private_dir(parent)?;
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| String::from("file"));
+    let tmp = parent.join(format!(
+        ".{file_name}.tmp-{}-{}",
+        std::process::id(),
+        temp_suffix()
+    ));
+    {
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(mode);
+        }
+        let mut file = options
+            .open(&tmp)
+            .map_err(|error| io_error("create atomic temp file", error))?;
+        file.write_all(bytes)
+            .map_err(|error| io_error("write atomic temp file", error))?;
+        file.sync_all()
+            .map_err(|error| io_error("sync atomic temp file", error))?;
+        set_file_mode(&file, mode)?;
+    }
+    if let Err(error) = fs::rename(&tmp, path) {
+        if let Err(cleanup) = fs::remove_file(&tmp) {
+            if cleanup.kind() != std::io::ErrorKind::NotFound {
+                return Err(io_error(
+                    &format!("replace atomically: {error}; clean temp: {cleanup}"),
+                    error,
+                ));
+            }
+        }
+        return Err(io_error("replace atomically", error));
+    }
+    if !parent.as_os_str().is_empty() {
+        dir_sync(parent)?;
+    }
+    durable::observe("store.write_atomic_private");
+    Ok(())
+}
+
+/// Atomically replace a user-requested output file without chmodding existing user directories.
+pub fn write_atomic_user(path: &Path, bytes: &[u8]) -> Result<(), StageError> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    if !parent.as_os_str().is_empty() && !parent.exists() {
+        fs::create_dir_all(parent).map_err(|error| io_error("create output directory", error))?;
+    }
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| String::from("file"));
+    let tmp = parent.join(format!(
+        ".{file_name}.tmp-{}-{}",
+        std::process::id(),
+        temp_suffix()
+    ));
+    {
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options
+            .open(&tmp)
+            .map_err(|error| io_error("create atomic temp file", error))?;
+        file.write_all(bytes)
+            .map_err(|error| io_error("write atomic temp file", error))?;
+        file.sync_all()
+            .map_err(|error| io_error("sync atomic temp file", error))?;
+        set_file_mode(&file, 0o600)?;
+    }
+    if let Err(error) = fs::rename(&tmp, path) {
+        if let Err(cleanup) = fs::remove_file(&tmp) {
+            if cleanup.kind() != std::io::ErrorKind::NotFound {
+                return Err(io_error(
+                    &format!("replace atomically: {error}; clean temp: {cleanup}"),
+                    error,
+                ));
+            }
+        }
+        return Err(io_error("replace atomically", error));
+    }
+    if !parent.as_os_str().is_empty() {
+        dir_sync(parent)?;
+    }
+    durable::observe("store.write_atomic_user");
+    Ok(())
+}
+
+/// Append bytes to a private append-only file without syncing.
+pub fn append_bytes_private(path: &Path, bytes: &[u8], mode: u32) -> Result<(), StageError> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    ensure_private_dir(parent)?;
+    let mut options = OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(mode);
+    }
+    let mut file = options
+        .open(path)
+        .map_err(|error| io_error("open append file", error))?;
+    file.write_all(bytes)
+        .map_err(|error| io_error("append file", error))?;
+    durable::observe("store.append_bytes_private");
+    Ok(())
+}
+
+/// Sync a file and its parent directory after external appends.
+pub fn sync_file(path: &Path) -> Result<(), StageError> {
+    let file = OpenOptions::new()
+        .append(true)
+        .open(path)
+        .map_err(|error| io_error("open file for sync", error))?;
+    file.sync_all()
+        .map_err(|error| io_error("sync file", error))?;
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            dir_sync(parent)?;
+        }
+    }
+    durable::observe("store.sync_file");
+    Ok(())
+}
+
+/// Remove a file if it exists.
+pub fn remove_file_if_exists(path: &Path) -> Result<(), StageError> {
+    match fs::remove_file(path) {
+        Ok(()) => {
+            if let Some(parent) = path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    dir_sync(parent)?;
+                }
+            }
+            durable::observe("store.remove_file");
+            Ok(())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(io_error("remove file", error)),
+    }
+}
+
+/// Remove a directory tree if it exists.
+pub fn remove_dir_all_if_exists(path: &Path) -> Result<(), StageError> {
+    match fs::remove_dir_all(path) {
+        Ok(()) => {
+            if let Some(parent) = path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    dir_sync(parent)?;
+                }
+            }
+            durable::observe("store.remove_dir_all");
+            Ok(())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(io_error("remove directory tree", error)),
+    }
+}
+
+fn temp_suffix() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    format!("{nanos}-{seq}")
+}
+
+/// Atomically rename a file within the same directory tree without touching parent modes.
+pub fn rename_file(from: &Path, to: &Path) -> Result<(), StageError> {
+    fs::rename(from, to).map_err(|error| io_error("rename file", error))?;
+    if let Some(parent) = to.parent() {
+        if !parent.as_os_str().is_empty() {
+            dir_sync(parent)?;
+        }
+    }
+    durable::observe("store.rename_file");
+    Ok(())
+}
+
+/// Truncate an existing file to an exact byte length and sync it.
+pub fn truncate_file(path: &Path, len: u64) -> Result<(), StageError> {
+    let file = OpenOptions::new()
+        .write(true)
+        .open(path)
+        .map_err(|error| io_error("open file for truncate", error))?;
+    file.set_len(len)
+        .map_err(|error| io_error("truncate file", error))?;
+    file.sync_all()
+        .map_err(|error| io_error("sync truncated file", error))?;
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            dir_sync(parent)?;
+        }
+    }
+    durable::observe("store.truncate_file");
+    Ok(())
+}
+
+pub type LockGuard = nix::fcntl::Flock<File>;
+
+/// Acquire an exclusive advisory lock on `path`, creating a private lock file if needed.
+pub fn lock_exclusive(path: &Path) -> Result<LockGuard, StageError> {
+    let file = open_lock_file(path)?;
+    let lock = nix::fcntl::Flock::lock(file, nix::fcntl::FlockArg::LockExclusive)
+        .map_err(|(_, error)| io_error("acquire exclusive lock", std::io::Error::from(error)))?;
+    durable::observe("store.lock_exclusive");
+    Ok(lock)
+}
+
+/// Try to acquire an exclusive advisory lock without blocking; returns None when held elsewhere.
+pub fn try_lock_exclusive(path: &Path) -> Result<Option<LockGuard>, StageError> {
+    let file = open_lock_file(path)?;
+    match nix::fcntl::Flock::lock(file, nix::fcntl::FlockArg::LockExclusiveNonblock) {
+        Ok(lock) => {
+            durable::observe("store.try_lock_exclusive");
+            Ok(Some(lock))
+        }
+        Err((_file, nix::errno::Errno::EAGAIN)) => Ok(None),
+        Err((_file, error)) => Err(io_error("try exclusive lock", std::io::Error::from(error))),
+    }
+}
+
+/// Acquire a shared advisory lock on `path`, creating a private lock file if needed.
+pub fn lock_shared(path: &Path) -> Result<LockGuard, StageError> {
+    let file = open_lock_file(path)?;
+    let lock = nix::fcntl::Flock::lock(file, nix::fcntl::FlockArg::LockShared)
+        .map_err(|(_, error)| io_error("acquire shared lock", std::io::Error::from(error)))?;
+    durable::observe("store.lock_shared");
+    Ok(lock)
+}
+
+fn open_lock_file(path: &Path) -> Result<File, StageError> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    ensure_private_dir(parent)?;
+    let existed = path.exists();
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options
+        .open(path)
+        .map_err(|error| io_error("open lock file", error))?;
+    if !existed {
+        durable::observe("store.open_lock_file");
+    }
+    Ok(file)
+}

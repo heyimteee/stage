@@ -869,6 +869,38 @@ pub enum EventCategoryV2 {
     System,
 }
 
+impl EventCategoryV2 {
+    pub const ALL: [EventCategoryV2; 9] = [
+        EventCategoryV2::Lease,
+        EventCategoryV2::Stage,
+        EventCategoryV2::Run,
+        EventCategoryV2::Approval,
+        EventCategoryV2::Evidence,
+        EventCategoryV2::Mode,
+        EventCategoryV2::Shadow,
+        EventCategoryV2::Helper,
+        EventCategoryV2::System,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            EventCategoryV2::Lease => "lease",
+            EventCategoryV2::Stage => "stage",
+            EventCategoryV2::Run => "run",
+            EventCategoryV2::Approval => "approval",
+            EventCategoryV2::Evidence => "evidence",
+            EventCategoryV2::Mode => "mode",
+            EventCategoryV2::Shadow => "shadow",
+            EventCategoryV2::Helper => "helper",
+            EventCategoryV2::System => "system",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|item| item.as_str() == name)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RunEvent {
     pub schema_version: u32,
@@ -1031,6 +1063,7 @@ fn ensure_dir(path: &Path) -> Result<(), StageError> {
         fs::set_permissions(path, fs::Permissions::from_mode(0o700))
             .map_err(|error| write_error(format!("directory permissions: {error}")))?;
     }
+    crate::durable::observe("evidence.ensure_dir");
     Ok(())
 }
 

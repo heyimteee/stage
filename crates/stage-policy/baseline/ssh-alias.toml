@@ -34,11 +34,6 @@ pattern = "macbook"
 count = 1
 
 [[finding]]
-path = "crates/stage/src/daemon.rs"
-pattern = "macbook"
-count = 1
-
-[[finding]]
 path = "stage.example.toml"
 pattern = "macbook"
 count = 1

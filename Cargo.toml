@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/stage-rfb",
     "crates/stage-core",
+    "crates/stage-platform",
     "crates/stage-engine",
     "crates/stage-testkit",
     "crates/stage-project",

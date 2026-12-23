@@ -502,7 +502,10 @@ fn create_output(path: &Path) -> Result<File, StageError> {
         fs::create_dir_all(parent)
             .map_err(|error| command_error(format!("create process log directory: {error}")))?;
     }
-    File::create(path).map_err(|error| command_error(format!("create process log file: {error}")))
+    let file = File::create(path)
+        .map_err(|error| command_error(format!("create process log file: {error}")))?;
+    crate::durable::observe("process_ledger.create_output");
+    Ok(file)
 }
 
 fn write_output(path: &Path, bytes: &[u8]) -> Result<(), StageError> {
@@ -510,7 +513,9 @@ fn write_output(path: &Path, bytes: &[u8]) -> Result<(), StageError> {
     file.write_all(bytes)
         .map_err(|error| command_error(format!("write process log: {error}")))?;
     file.flush()
-        .map_err(|error| command_error(format!("flush process log: {error}")))
+        .map_err(|error| command_error(format!("flush process log: {error}")))?;
+    crate::durable::observe("process_ledger.write_output");
+    Ok(())
 }
 
 fn send_group_signal(pid: u32, signal: &str) {

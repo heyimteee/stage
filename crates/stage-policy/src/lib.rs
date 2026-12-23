@@ -1189,50 +1189,59 @@ fn collect_use_aliases(prefix: &str, tree: &syn::UseTree, out: &mut BTreeMap<Str
     }
 }
 
+pub const DURABLE_PRIMITIVES: &[(&str, &str)] = &[
+    ("crates/stage-core/src/evidence_v2.rs", "write_atomic"),
+    ("crates/stage-core/src/evidence_v2.rs", "ensure_dir"),
+    ("crates/stage-core/src/evidence_v2.rs", "seal"),
+    (
+        "crates/stage-core/src/evidence_v2.rs",
+        "recover_one_staging",
+    ),
+    (
+        "crates/stage-core/src/evidence_v2.rs",
+        "mark_read_only_tree",
+    ),
+    ("crates/stage-platform/src/store.rs", "ensure_private_dir"),
+    ("crates/stage-platform/src/store.rs", "write_atomic_private"),
+    ("crates/stage-platform/src/store.rs", "write_atomic_user"),
+    ("crates/stage-platform/src/store.rs", "append_bytes_private"),
+    ("crates/stage-platform/src/store.rs", "sync_file"),
+    (
+        "crates/stage-platform/src/store.rs",
+        "remove_file_if_exists",
+    ),
+    (
+        "crates/stage-platform/src/store.rs",
+        "remove_dir_all_if_exists",
+    ),
+    ("crates/stage-platform/src/store.rs", "rename_file"),
+    ("crates/stage-platform/src/store.rs", "truncate_file"),
+    ("crates/stage-platform/src/store.rs", "lock_exclusive"),
+    ("crates/stage-platform/src/store.rs", "try_lock_exclusive"),
+    ("crates/stage-platform/src/store.rs", "lock_shared"),
+    ("crates/stage-platform/src/store.rs", "open_lock_file"),
+    ("crates/stage-platform/src/unix.rs", "set_file_permissions"),
+    ("crates/stage-engine/src/journal.rs", "append"),
+    ("crates/stage-engine/src/journal.rs", "sync"),
+    ("crates/stage-engine/src/journal.rs", "write_map"),
+    ("crates/stage-engine/src/journal.rs", "repair_journal_tail"),
+    ("crates/stage-engine/src/state.rs", "save"),
+    ("crates/stage-engine/src/locks.rs", "open_private_file"),
+    ("crates/stage-engine/src/locks.rs", "write_holder_atomic"),
+    ("crates/stage-engine/src/locks.rs", "remove_file_if_present"),
+    ("crates/stage-engine/src/locks.rs", "write_lock_holder"),
+    ("crates/stage-engine/src/locks.rs", "clear_lock_file"),
+    (
+        "crates/stage-engine/src/supervisor.rs",
+        "repair_ledger_tail",
+    ),
+    ("crates/stage-engine/src/supervisor.rs", "append"),
+    ("crates/stage-engine/src/supervisor.rs", "create_output"),
+    ("crates/stage-engine/src/supervisor.rs", "write_output"),
+];
+
 fn durable_primitive_item(file_path: &str, function: &str) -> bool {
-    matches!(
-        (file_path, function),
-        ("crates/stage-core/src/evidence_v2.rs", "write_atomic")
-            | ("crates/stage-core/src/evidence_v2.rs", "ensure_dir")
-            | ("crates/stage-core/src/store.rs", "ensure_dir")
-            | ("crates/stage-core/src/store.rs", "set_permissions")
-            | ("crates/stage-core/src/store.rs", "write_atomic")
-            | ("crates/stage-core/src/store.rs", "append_bytes")
-            | ("crates/stage-core/src/store.rs", "sync_file")
-            | ("crates/stage-core/src/store.rs", "remove_file_if_exists")
-            | ("crates/stage-core/src/store.rs", "remove_dir_all_if_exists")
-            | ("crates/stage-core/src/store.rs", "rename_file")
-            | ("crates/stage-core/src/store.rs", "truncate_file")
-            | ("crates/stage-core/src/store.rs", "lock_exclusive")
-            | ("crates/stage-core/src/store.rs", "lock_shared")
-            | ("crates/stage-core/src/store.rs", "open_lock_file")
-            | ("crates/stage-core/src/evidence_v2.rs", "seal")
-            | (
-                "crates/stage-core/src/evidence_v2.rs",
-                "recover_one_staging"
-            )
-            | (
-                "crates/stage-core/src/evidence_v2.rs",
-                "mark_read_only_tree"
-            )
-            | ("crates/stage-engine/src/journal.rs", "append")
-            | ("crates/stage-engine/src/journal.rs", "sync")
-            | ("crates/stage-engine/src/journal.rs", "write_map")
-            | ("crates/stage-engine/src/journal.rs", "repair_journal_tail")
-            | ("crates/stage-engine/src/state.rs", "save")
-            | ("crates/stage-engine/src/locks.rs", "open_private_file")
-            | ("crates/stage-engine/src/locks.rs", "write_holder_atomic")
-            | ("crates/stage-engine/src/locks.rs", "remove_file_if_present")
-            | ("crates/stage-engine/src/locks.rs", "write_lock_holder")
-            | ("crates/stage-engine/src/locks.rs", "clear_lock_file")
-            | (
-                "crates/stage-engine/src/supervisor.rs",
-                "repair_ledger_tail"
-            )
-            | ("crates/stage-engine/src/supervisor.rs", "append")
-            | ("crates/stage-engine/src/supervisor.rs", "create_output")
-            | ("crates/stage-engine/src/supervisor.rs", "write_output")
-    )
+    DURABLE_PRIMITIVES.contains(&(file_path, function))
 }
 
 struct DurableWriteVisitor {

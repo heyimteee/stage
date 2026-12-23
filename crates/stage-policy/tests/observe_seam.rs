@@ -1,0 +1,93 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::collections::BTreeSet;
+use std::path::Path;
+
+use stage_policy::{Repo, DURABLE_PRIMITIVES};
+
+struct ObserveVisitor {
+    found: bool,
+}
+
+impl<'ast> syn::visit::Visit<'ast> for ObserveVisitor {
+    fn visit_expr_call(&mut self, node: &'ast syn::ExprCall) {
+        if let syn::Expr::Path(path) = node.func.as_ref() {
+            let segments: Vec<String> = path
+                .path
+                .segments
+                .iter()
+                .map(|segment| segment.ident.to_string())
+                .collect();
+            if segments.len() >= 2
+                && segments[segments.len() - 2] == "durable"
+                && segments[segments.len() - 1] == "observe"
+            {
+                self.found = true;
+            }
+        }
+        syn::visit::visit_expr_call(self, node);
+    }
+}
+
+fn function_calls_observe(parsed: &syn::File, name: &str) -> bool {
+    struct Finder<'a> {
+        name: &'a str,
+        found: bool,
+    }
+    impl<'ast> syn::visit::Visit<'ast> for Finder<'_> {
+        fn visit_item_fn(&mut self, node: &'ast syn::ItemFn) {
+            if node.sig.ident == self.name {
+                let mut visitor = ObserveVisitor { found: false };
+                syn::visit::Visit::visit_block(&mut visitor, &node.block);
+                if visitor.found {
+                    self.found = true;
+                }
+            }
+            syn::visit::visit_item_fn(self, node);
+        }
+        fn visit_impl_item_fn(&mut self, node: &'ast syn::ImplItemFn) {
+            if node.sig.ident == self.name {
+                let mut visitor = ObserveVisitor { found: false };
+                syn::visit::Visit::visit_block(&mut visitor, &node.block);
+                if visitor.found {
+                    self.found = true;
+                }
+            }
+            syn::visit::visit_impl_item_fn(self, node);
+        }
+    }
+    let mut finder = Finder { name, found: false };
+    syn::visit::Visit::visit_file(&mut finder, parsed);
+    finder.found
+}
+
+#[test]
+fn every_allowlisted_durable_primitive_calls_the_observe_seam() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("crate lives under crates/");
+    let repo = Repo::load_git(root).expect("load tracked files");
+    let mut missing = Vec::new();
+    let mut checked = BTreeSet::new();
+    for (path, function) in DURABLE_PRIMITIVES {
+        assert!(
+            checked.insert((*path, *function)),
+            "duplicate durable primitive ({path}, {function})"
+        );
+        let Some(file) = repo.files.iter().find(|file| file.path == *path) else {
+            missing.push(format!("{path}::{function} (file missing)"));
+            continue;
+        };
+        let parsed =
+            syn::parse_file(&file.text).unwrap_or_else(|error| panic!("parse {path}: {error}"));
+        if !function_calls_observe(&parsed, function) {
+            missing.push(format!("{path}::{function}"));
+        }
+    }
+    assert!(
+        missing.is_empty(),
+        "allowlisted durable primitives without durable::observe seam: {}",
+        missing.join(", ")
+    );
+}
