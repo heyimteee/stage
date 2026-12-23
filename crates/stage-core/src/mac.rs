@@ -16,11 +16,10 @@ pub fn ssh(cfg: &Config, script: &str) -> Result<(i32, String)> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
-    child
-        .stdin
-        .take()
-        .expect("stdin")
-        .write_all(script.as_bytes())?;
+    let Some(mut stdin) = child.stdin.take() else {
+        return Err(Error::Command(String::from("ssh stdin is not piped")));
+    };
+    stdin.write_all(script.as_bytes())?;
     let out = child.wait_with_output()?;
     let mut s = String::from_utf8_lossy(&out.stdout).into_owned();
     for l in String::from_utf8_lossy(&out.stderr).lines() {
@@ -195,11 +194,10 @@ pub fn ssh_timeout(cfg: &Config, script: &str, secs: u64) -> Result<(i32, String
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
-    child
-        .stdin
-        .take()
-        .expect("stdin")
-        .write_all(script.as_bytes())?;
+    let Some(mut stdin) = child.stdin.take() else {
+        return Err(Error::Command(String::from("ssh stdin is not piped")));
+    };
+    stdin.write_all(script.as_bytes())?;
     let out = child.wait_with_output()?;
     let mut s = String::from_utf8_lossy(&out.stdout).into_owned();
     for l in String::from_utf8_lossy(&out.stderr).lines() {

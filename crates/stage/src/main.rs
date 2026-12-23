@@ -1,4 +1,6 @@
 //! `stage`: CLI + viewer daemon for Stage v0 (see docs/SPEC.md).
+#![forbid(unsafe_code)]
+
 use anyhow::{anyhow, bail, Context, Result};
 use clap::{Parser, Subcommand};
 use serde_json::{json, Value};

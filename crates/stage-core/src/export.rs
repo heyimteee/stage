@@ -16,36 +16,41 @@ use crate::{Config, Error, Result};
 
 fn bearer_header_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r"(?i)(authorization\s*[:=]\s*bearer\s+)[A-Za-z0-9._~+/=-]+")
-            .expect("bearer header regex")
-    })
+    static_regex(
+        &RE,
+        r"(?i)(authorization\s*[:=]\s*bearer\s+)[A-Za-z0-9._~+/=-]+",
+    )
 }
 
 fn bearer_any_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]+").expect("bearer regex"))
+    static_regex(&RE, r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]+")
 }
 
 fn sk_secret_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?i)\bsk[-_][A-Za-z0-9._-]{3,}").expect("sk regex"))
+    static_regex(&RE, r"(?i)\bsk[-_][A-Za-z0-9._-]{3,}")
 }
 
 fn secret_kv_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r#"(?i)\b([A-Za-z0-9_-]*(?:password|passwd|secret|token)[A-Za-z0-9_-]*)("?)(\s*[:=]\s*|\s+)("[^"]*"|'[^']*'|[^\s,;}\]]+)"#)
-            .expect("secret key-value regex")
-    })
+    static_regex(
+        &RE,
+        r#"(?i)\b([A-Za-z0-9_-]*(?:password|passwd|secret|token)[A-Za-z0-9_-]*)("?)(\s*[:=]\s*|\s+)("[^"]*"|'[^']*'|[^\s,;}\]]+)"#,
+    )
 }
 
 fn api_key_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r#"(?i)\b(x[-_]?api[-_]?key|api[ _-]?key|apikey)\b("?)(\s*[:=]\s*|\s+)("[^"]*"|'[^']*'|[^\s,;}\]]+)"#)
-            .expect("api key regex")
-    })
+    static_regex(
+        &RE,
+        r#"(?i)\b(x[-_]?api[-_]?key|api[ _-]?key|apikey)\b("?)(\s*[:=]\s*|\s+)("[^"]*"|'[^']*'|[^\s,;}\]]+)"#,
+    )
+}
+
+#[allow(clippy::expect_used)]
+fn static_regex(cell: &'static OnceLock<Regex>, pattern: &str) -> &'static Regex {
+    cell.get_or_init(|| Regex::new(pattern).expect("static redaction regex"))
 }
 
 fn sensitive_key(key: &str) -> bool {

@@ -92,11 +92,10 @@ pub fn run(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
-    child
-        .stdin
-        .take()
-        .expect("stdin")
-        .write_all(format!("{header}{script}").as_bytes())?;
+    let Some(mut stdin) = child.stdin.take() else {
+        return Err(Error::Command(String::from("ssh stdin is not piped")));
+    };
+    stdin.write_all(format!("{header}{script}").as_bytes())?;
     let out = child.wait_with_output()?;
     let mut output = String::from_utf8_lossy(&out.stdout).into_owned();
     let err = String::from_utf8_lossy(&out.stderr);

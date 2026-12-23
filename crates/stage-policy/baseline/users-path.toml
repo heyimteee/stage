@@ -1,0 +1,15 @@
+[[finding]]
+path = "crates/stage-core/src/export.rs"
+pattern = "/Users/alice"
+count = 10
+
+[[finding]]
+path = "crates/stage-core/src/guard.rs"
+pattern = "/Users/alice"
+count = 4
+
+[[finding]]
+path = "crates/stage-core/src/guard.rs"
+pattern = "/Users/bob"
+count = 1
+

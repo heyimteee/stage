@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use stage_core::apply::{compile_apply_plan, compile_provision_plan};
@@ -68,10 +68,14 @@ fn touch(sh: &Shared) {
     }
 }
 
-fn viewer_alive(sh: &Shared) -> bool {
-    sh.viewer
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
         .lock()
-        .unwrap()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn viewer_alive(sh: &Shared) -> bool {
+    lock(&sh.viewer)
         .as_ref()
         .map(|v| v.is_alive())
         .unwrap_or(false)
@@ -83,7 +87,7 @@ fn ensure_connected(cfg: &Config, sh: &Shared) -> Result<()> {
     if viewer_alive(sh) {
         return Ok(());
     }
-    if sh.viewer.lock().unwrap().take().is_some() {
+    if lock(&sh.viewer).take().is_some() {
         sh.reconnects.fetch_add(1, ordering());
     }
     connect(cfg, sh)?;
@@ -119,7 +123,7 @@ fn connect(cfg: &Config, sh: &Shared) -> Result<()> {
     }
     set_state(sh, "capture_ok", json!(nonblack >= BLACK));
     set_state(sh, "last_nonblack", json!(nonblack));
-    *sh.viewer.lock().unwrap() = Some(v);
+    *lock(&sh.viewer) = Some(v);
     log(&format!(
         "connected {w}x{h}, capture nonblack={nonblack:.3}"
     ));
@@ -140,7 +144,7 @@ fn supervisor(cfg: Config, sh: Arc<Shared>) {
         let want = sh.want_up.load(ordering());
         let alive = viewer_alive(&sh);
         if want && !alive && Instant::now() >= next_try {
-            if sh.viewer.lock().unwrap().take().is_some() {
+            if lock(&sh.viewer).take().is_some() {
                 sh.reconnects.fetch_add(1, ordering());
                 log("viewer connection lost; reconnecting (captures may be black until a reset)");
             }
@@ -156,13 +160,13 @@ fn supervisor(cfg: Config, sh: Arc<Shared>) {
                 }
             }
         } else if !want && alive {
-            if let Some(v) = sh.viewer.lock().unwrap().take() {
+            if let Some(v) = lock(&sh.viewer).take() {
                 v.close();
             }
             set_state(&sh, "connected", json!(false));
             log("disconnected (stage wanted down)");
         } else if alive && last_keepalive.elapsed() >= Duration::from_secs(3) {
-            if let Some(v) = sh.viewer.lock().unwrap().as_ref() {
+            if let Some(v) = lock(&sh.viewer).as_ref() {
                 let _ = v.keepalive();
             }
             last_keepalive = Instant::now();
@@ -582,7 +586,7 @@ fn handle(cfg: &Config, sh: &Shared, req: &Value) -> Result<Value> {
             Ok(json!({"ok": true, "stage": stage}))
         }
         "status" => {
-            let st = sh.state.lock().unwrap().clone();
+            let st = lock(&sh.state).clone();
             let idle = sh
                 .last_use
                 .lock()
@@ -606,7 +610,7 @@ fn handle(cfg: &Config, sh: &Shared, req: &Value) -> Result<Value> {
         "release" => {
             // Close the viewer but keep the stage logged in (want_up unchanged). For experiments
             // and for hosts that need the Mac to sleep; the next request reconnects.
-            if let Some(v) = sh.viewer.lock().unwrap().take() {
+            if let Some(v) = lock(&sh.viewer).take() {
                 v.close();
             }
             set_state(sh, "connected", json!(false));
@@ -615,7 +619,7 @@ fn handle(cfg: &Config, sh: &Shared, req: &Value) -> Result<Value> {
         "disconnect" => {
             sh.want_up.store(false, ordering());
             persist_want(cfg, false);
-            if let Some(v) = sh.viewer.lock().unwrap().take() {
+            if let Some(v) = lock(&sh.viewer).take() {
                 v.close();
             }
             set_state(sh, "connected", json!(false));
@@ -626,7 +630,7 @@ fn handle(cfg: &Config, sh: &Shared, req: &Value) -> Result<Value> {
                 return Err(anyhow!("stage not up (run `stage up`)"));
             }
             ensure_connected(cfg, sh)?;
-            let guard = sh.viewer.lock().unwrap();
+            let guard = lock(&sh.viewer);
             let v = guard
                 .as_ref()
                 .filter(|v| v.is_alive())

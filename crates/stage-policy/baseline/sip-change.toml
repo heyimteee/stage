@@ -1,0 +1,45 @@
+[[finding]]
+path = "README.md"
+pattern = "csrutil"
+count = 1
+
+[[finding]]
+path = "docs/plan/GRAND-PLAN.md"
+pattern = "csrutil"
+count = 1
+
+[[finding]]
+path = "docs/plan/SUBAGENT-BRIEF.md"
+pattern = "csrutil"
+count = 1
+
+[[finding]]
+path = "docs/plan/areas/01-error-model.md"
+pattern = "csrutil"
+count = 5
+
+[[finding]]
+path = "docs/plan/areas/02-mode-contract-parity.md"
+pattern = "csrutil"
+count = 5
+
+[[finding]]
+path = "docs/plan/areas/06-security-sip-trim-safety.md"
+pattern = "csrutil"
+count = 3
+
+[[finding]]
+path = "docs/plan/areas/08-cli-onboarding-lifecycle.md"
+pattern = "csrutil"
+count = 3
+
+[[finding]]
+path = "docs/plan/areas/09-evidence-observability.md"
+pattern = "csrutil"
+count = 2
+
+[[finding]]
+path = "docs/plan/areas/10-reliability-conformance.md"
+pattern = "csrutil"
+count = 1
+
