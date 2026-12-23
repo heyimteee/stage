@@ -3388,11 +3388,13 @@ fn matrix_fixture(scenario: MatrixScenario, now: u64, label: &str) -> MatrixFixt
     fixture
 }
 
+type MatrixHook = Arc<dyn Fn(&str) + Send + Sync>;
+
 fn matrix_action(
     scenario: MatrixScenario,
     fixture: &MatrixFixture,
     now: u64,
-    hook: Option<Arc<dyn Fn(&str) + Send + Sync>>,
+    hook: Option<MatrixHook>,
 ) {
     let mut engine = Engine::new(fixture.roots.clone(), fixture.platform.bundle());
     if let Some(hook) = hook {
@@ -3427,6 +3429,27 @@ fn matrix_replay(
     Engine::new(fixture.roots.clone(), fixture.platform.bundle()).run_test(&req)
 }
 
+fn matrix_cleanup(root: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    fn make_writable(path: &Path) {
+        let Ok(metadata) = fs::symlink_metadata(path) else {
+            return;
+        };
+        if metadata.is_dir() {
+            let _ignored = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+            if let Ok(entries) = fs::read_dir(path) {
+                for entry in entries.flatten() {
+                    make_writable(&entry.path());
+                }
+            }
+        } else if metadata.is_file() {
+            let _ignored = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+        }
+    }
+    make_writable(root);
+    let _ignored = fs::remove_dir_all(root);
+}
+
 #[test]
 fn generated_crash_matrix_covers_every_observed_boundary() {
     use std::sync::Mutex;
@@ -3452,7 +3475,7 @@ fn generated_crash_matrix_covers_every_observed_boundary() {
             scenario.name()
         );
         total_boundaries += boundaries.len();
-        let _ignored = fs::remove_dir_all(&fixture.root);
+        matrix_cleanup(&fixture.root);
 
         for (index, boundary) in boundaries.iter().enumerate() {
             let fixture = matrix_fixture(scenario, now, &format!("crash-{index}"));
@@ -3599,7 +3622,7 @@ fn generated_crash_matrix_covers_every_observed_boundary() {
                     );
                 }
             }
-            let _ignored = fs::remove_dir_all(&fixture.root);
+            matrix_cleanup(&fixture.root);
         }
     }
     eprintln!(
