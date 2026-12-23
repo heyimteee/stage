@@ -2764,6 +2764,13 @@ fn recovery_skips_pending_operation_while_host_claim_is_held_live() {
     let recovery = Engine::new(roots.clone(), platform.bundle());
     let report = recovery.recover(now + 1000, 600).unwrap();
     assert!(report.recovered_operations.is_empty(), "{report:?}");
+    let skip = report
+        .skipped
+        .iter()
+        .find(|skip| skip.reason == "host_claim_held")
+        .expect("host claim skip reported");
+    assert_eq!(skip.stage, "*");
+    assert_eq!(skip.holder.as_ref().unwrap()["op_id"], "live-op");
     let snapshot = platform.snapshot();
     assert!(snapshot.session_present);
     assert!(snapshot.viewer_connected);
@@ -3915,4 +3922,83 @@ fn terminal_repair_unverified_cleanup_transitions_idle_and_down_runtime_to_faile
         assert_eq!(journal.read_all().unwrap(), entries);
         let _ignored = fs::remove_dir_all(&root);
     }
+}
+
+#[test]
+fn recovery_skips_workspace_lock_busy_and_sweep_spares_skipped_process() {
+    use stage_engine::supervisor::{ProcessKind, ProcessLedger, ProcessLedgerRecord};
+    use std::os::unix::process::CommandExt;
+    let now = 1_790_005_250;
+    let (root, roots, loaded, plan, _counter, platform) =
+        crash_fixture("recover-workspace-busy", now);
+    let run_id = "run-20261220T162150Z-a1b2c3d4";
+    let hook = Arc::new(|boundary: &str| {
+        if boundary == "journal.append_synced.phase.execute" {
+            stage_core::durable::inject_crash();
+        }
+    });
+    let engine = Engine::new(roots.clone(), platform.bundle()).with_durable_write_hook(hook);
+    let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        engine.run_test(&request(run_id, &loaded, plan.clone(), ModeId::Twin))
+    }));
+    assert!(crashed.is_err());
+    let child = std::process::Command::new("sleep")
+        .arg("30")
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    let identity = platform
+        .bundle()
+        .probe
+        .start_identity(pid)
+        .expect("process start identity");
+    let ledger = ProcessLedger::new(roots.process_ledger_path());
+    ledger
+        .append(&ProcessLedgerRecord {
+            schema_version: 1,
+            ts_unix: now,
+            event: String::from("started"),
+            kind: ProcessKind::Job,
+            pid,
+            pgid: pid,
+            start_identity: Some(identity),
+            argv_hash: String::from("hash"),
+            owner_op: String::from("other-op"),
+            stage: String::from("demo"),
+            run_id: String::from(run_id),
+            outcome: None,
+        })
+        .unwrap();
+    let workspace = stage_engine::locks::StageLock::workspace(&roots.runtime_root, "demo").unwrap();
+    workspace
+        .acquire(
+            "other:op",
+            "workspace-other",
+            4242,
+            now,
+            platform.bundle().probe.as_ref(),
+        )
+        .unwrap();
+    let recovery = Engine::new(roots.clone(), platform.bundle());
+    let report = recovery.recover(now + 1000, 600).unwrap();
+    assert!(report.recovered_operations.is_empty(), "{report:?}");
+    let skip = report
+        .skipped
+        .iter()
+        .find(|skip| skip.reason == "workspace_lock_busy")
+        .expect("workspace lock skip reported");
+    assert_eq!(skip.stage, "demo");
+    assert_eq!(skip.holder.as_ref().unwrap()["op_id"], "workspace-other");
+    assert!(
+        platform.bundle().probe.alive(pid),
+        "sweep must not kill processes of a stage skipped due to a busy workspace lock"
+    );
+    let mut child = child;
+    workspace.release("other:op", "workspace-other").unwrap();
+    let report = recovery.recover(now + 1001, 600).unwrap();
+    assert_eq!(report.recovered_operations.len(), 1, "{report:?}");
+    let _ignored = child.wait();
+    assert!(!platform.bundle().probe.alive(pid));
+    let _ignored = fs::remove_dir_all(&root);
 }
