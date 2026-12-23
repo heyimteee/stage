@@ -3929,13 +3929,8 @@ impl Engine {
         let host_lease = HostLease::new(self.roots.host_lease_path());
         let Some(host_claim) = host_lease.try_claim()? else {
             let holder = host_lease.status(now_unix).ok().flatten();
-            let recovered_staging = stage_core::evidence_v2::recover_staging(
-                &self.roots.evidence_root,
-                now_unix,
-                stale_staging_secs,
-            )?;
             return Ok(RecoveryReport {
-                recovered_staging,
+                recovered_staging: Vec::new(),
                 recovered_operations: Vec::new(),
                 skipped: vec![RecoverySkip {
                     stage: String::from("*"),

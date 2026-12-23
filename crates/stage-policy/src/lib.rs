@@ -1281,8 +1281,8 @@ impl<'ast> syn::visit::Visit<'ast> for DurableWriteVisitor {
         if let syn::Expr::Path(path) = node.func.as_ref() {
             let resolved = self.resolve(&path.path);
             let last = resolved.rsplit("::").next().unwrap_or("");
-            if resolved.starts_with("std::fs::") || resolved.starts_with("fs::") {
-                if matches!(
+            if (resolved.starts_with("std::fs::") || resolved.starts_with("fs::"))
+                && matches!(
                     last,
                     "write"
                         | "create"
@@ -1296,9 +1296,9 @@ impl<'ast> syn::visit::Visit<'ast> for DurableWriteVisitor {
                         | "set_permissions"
                         | "create_dir"
                         | "create_dir_all"
-                ) {
-                    self.record(&format!("std::fs::{last}"));
-                }
+                )
+            {
+                self.record(&format!("std::fs::{last}"));
             }
             if resolved.ends_with("File::create") {
                 self.record("File::create");
@@ -1319,7 +1319,7 @@ impl<'ast> syn::visit::Visit<'ast> for DurableWriteVisitor {
             let receiver_is_open_options = self.expr_contains_open_options_new(&node.receiver)
                 || match node.receiver.as_ref() {
                     syn::Expr::Path(path) => {
-                        path.path.is_ident(&method) == false
+                        !path.path.is_ident(&method)
                             && path
                                 .path
                                 .get_ident()
