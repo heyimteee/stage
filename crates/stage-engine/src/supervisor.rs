@@ -505,9 +505,30 @@ impl ProcessSupervisor for LocalSupervisor {
         }
         let started = Instant::now();
         let started_at = now_unix();
-        let mut child = command
-            .spawn()
-            .map_err(|error| command_error(format!("spawn process '{program}': {error}")))?;
+        let mut spawned: Option<Child> = None;
+        for attempt in 0..20 {
+            match command.spawn() {
+                Ok(child) => {
+                    spawned = Some(child);
+                    break;
+                }
+                Err(error)
+                    if attempt < 19
+                        && (error.kind() == std::io::ErrorKind::ExecutableFileBusy
+                            || error.raw_os_error() == Some(26)) =>
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => {
+                    return Err(command_error(format!("spawn process '{program}': {error}")));
+                }
+            }
+        }
+        let Some(mut child) = spawned else {
+            return Err(command_error(format!(
+                "spawn process '{program}': executable remained busy"
+            )));
+        };
         let pid = child.id();
         let pgid = pid;
         let stdout_pipe = child

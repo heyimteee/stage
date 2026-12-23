@@ -1653,6 +1653,7 @@ pub fn verify_bundle(bundle_dir: &Path) -> Result<VerifiedBundle, StageError> {
     if verdict.mode != run.mode || fingerprint.mode_metadata.mode != run.mode {
         return Err(schema_error("evidence documents disagree on mode"));
     }
+    let mut seen_artifacts = std::collections::BTreeSet::new();
     for artifact in &artifacts.artifacts {
         if !safe_relative(&artifact.path) {
             return Err(integrity_error(format!(
@@ -1660,9 +1661,27 @@ pub fn verify_bundle(bundle_dir: &Path) -> Result<VerifiedBundle, StageError> {
                 artifact.path
             )));
         }
-        if !bundle_dir.join(&artifact.path).is_file() {
+        if !seen_artifacts.insert(artifact.artifact_id.as_str()) {
+            return Err(schema_error(format!(
+                "artifact manifest contains duplicate id '{}'",
+                artifact.artifact_id
+            )));
+        }
+        let artifact_path = bundle_dir.join(&artifact.path);
+        if !artifact_path.is_file() {
             return Err(integrity_error(format!(
                 "artifact '{}' missing from bundle",
+                artifact.path
+            )));
+        }
+        let bytes = fs::read(&artifact_path).map_err(|error| {
+            integrity_error(format!("read artifact '{}': {error}", artifact.path))
+        })?;
+        if u64::try_from(bytes.len()).unwrap_or(u64::MAX) != artifact.bytes
+            || sha256_hex(&bytes) != artifact.sha256
+        {
+            return Err(integrity_error(format!(
+                "artifact '{}' metadata does not match stored bytes",
                 artifact.path
             )));
         }

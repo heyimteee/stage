@@ -801,8 +801,9 @@ impl FakePlatform {
             viewer: viewer.clone(),
             mode: ModeId::Twin,
         });
-        let processes: Arc<dyn ProcessSupervisor> = Arc::new(LocalSupervisor::new());
         let probe: Arc<dyn ProcessProbe> = Arc::new(stage_engine::platform::SystemProcessProbe);
+        let processes: Arc<dyn ProcessSupervisor> =
+            Arc::new(LocalSupervisor::with_probe(probe.clone()));
         let info: Arc<dyn PlatformInfo> = Arc::new(FakeInfo {
             inner: inner.clone(),
         });

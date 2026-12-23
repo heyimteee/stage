@@ -619,6 +619,7 @@ tests:
     assert!(!outcome.partial_state.present);
     let bundle = verify_bundle(&outcome.bundle_path.unwrap()).unwrap();
     assert_eq!(bundle.result, RunResult::Error);
+    assert_eq!(bundle.verdict.rc, i32::from(outcome.envelope.exit_code()));
     let logs = all_text_under(&bundle.path.join("logs"));
     assert!(logs.contains("setup-out"));
     assert!(logs.contains("setup-err"));
@@ -706,6 +707,7 @@ tests:
     assert_eq!(outcome.cleanup.status.as_str(), "clean");
     let bundle = verify_bundle(&outcome.bundle_path.unwrap()).unwrap();
     assert_eq!(bundle.verdict.result, RunResult::Fail);
+    assert_eq!(bundle.verdict.rc, i32::from(outcome.envelope.exit_code()));
     let persisted = &bundle.verdict.tests[0];
     assert_eq!(persisted.attempts.len(), 2);
     assert!(persisted.flake);
@@ -784,6 +786,7 @@ tests:
     let bundle_path = outcome.bundle_path.clone().unwrap();
     let bundle = verify_bundle(&bundle_path).unwrap();
     assert_eq!(bundle.result, RunResult::Fail);
+    assert_eq!(bundle.verdict.rc, i32::from(outcome.envelope.exit_code()));
     let manifest: Value = serde_json::from_str(
         &fs::read_to_string(bundle_path.join("artifacts/manifest.json")).unwrap(),
     )
@@ -863,6 +866,7 @@ tests:
     let bundle_path = outcome.bundle_path.clone().unwrap();
     let verified = verify_bundle(&bundle_path).unwrap();
     assert_eq!(verified.result, RunResult::Cancelled);
+    assert_eq!(verified.verdict.rc, i32::from(outcome.envelope.exit_code()));
     let manifest: Value = serde_json::from_str(
         &fs::read_to_string(bundle_path.join("artifacts/manifest.json")).unwrap(),
     )
@@ -975,6 +979,7 @@ tests:
         assert!(runtime.last_error.is_some());
         let verified = verify_bundle(&outcome.bundle_path.clone().unwrap()).unwrap();
         assert_eq!(verified.result, RunResult::Pass);
+        assert_eq!(verified.verdict.rc, i32::from(outcome.envelope.exit_code()));
         assert_eq!(verified.verdict.cleanup.status.as_str(), "failed");
         assert!(verified.verdict.partial_state.present);
         assert_eq!(verified.verdict.console_verdict, "attention");
@@ -1050,6 +1055,7 @@ tests:
     assert!(snapshot.baseline_restored);
     let verified = verify_bundle(&outcome.bundle_path.clone().unwrap()).unwrap();
     assert_eq!(verified.result, RunResult::Pass);
+    assert_eq!(verified.verdict.rc, i32::from(outcome.envelope.exit_code()));
     assert_eq!(verified.verdict.cleanup.status.as_str(), "failed");
     assert!(verified
         .verdict
@@ -1433,6 +1439,7 @@ tests:
     assert_eq!(outcome.cleanup.status.as_str(), "clean");
     assert!(outcome.cleanup.verified);
     let bundle = verify_bundle(&outcome.bundle_path.unwrap()).unwrap();
+    assert_eq!(bundle.verdict.rc, i32::from(outcome.envelope.exit_code()));
     let logs = all_text_under(&bundle.path.join("logs"));
     assert!(logs.contains("teardown-ran"));
     let snapshot = platform.snapshot();
@@ -2471,6 +2478,40 @@ tests:
     assert_eq!(test.attempts.len(), 2);
     assert!(test.flake);
     assert_eq!(platform.snapshot().home_reset_count, 2);
+    assert!(!roots.host_lease_path().exists());
+    let _ignored = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn workspace_source_inside_stage_owned_root_is_refused_without_recursive_copy() {
+    let root = temp_root("source-inside-root");
+    let project = root.join("runs/project");
+    fs::create_dir_all(&project).unwrap();
+    copy_fixtures(&project);
+    let roots = EngineRoots {
+        state_root: root.join("state"),
+        runtime_root: root.join("runtime"),
+        evidence_root: root.join("evidence"),
+        run_root_base: root.join("runs"),
+    };
+    let loaded = load_project(&project, &simple_yaml(""));
+    write_script(&project, "tests/smoke.sh", SMOKE_PASS);
+    let plan = plan_for(&loaded, ModeId::Twin);
+    let platform = FakePlatform::new(1_790_004_100);
+    let engine = Engine::new(roots.clone(), platform.bundle());
+    let run_id = "run-20261220T160300Z-a1b2c3d4";
+    let outcome = engine
+        .run_test(&request(run_id, &loaded, plan, ModeId::Twin))
+        .unwrap();
+    assert!(!outcome.envelope.ok);
+    assert!(outcome
+        .envelope
+        .errors
+        .iter()
+        .any(|error| error.code == stage_core::error::ErrorCode::HostIoError));
+    assert_eq!(outcome.verdict.rc, i32::from(outcome.envelope.exit_code()));
+    assert_eq!(outcome.cleanup.status.as_str(), "clean");
+    assert!(!roots.run_root(run_id).unwrap().join("workspace").exists());
     assert!(!roots.host_lease_path().exists());
     let _ignored = fs::remove_dir_all(&root);
 }

@@ -170,6 +170,7 @@ fn stage_test_mode_twin_json_runs_managed_lifecycle_seals_evidence_and_redacts()
     assert_eq!(run_id.len(), "run-20261220T153000Z-a1b2c3d4".len());
     assert_eq!(value["result"]["work_result"], "pass");
     assert_eq!(value["result"]["result"], "pass");
+    assert_eq!(value["result"]["rc"], 0);
     assert_eq!(value["result"]["tests"][0]["name"], "smoke");
     assert_eq!(value["result"]["tests"][0]["status"], "pass");
     assert_eq!(value["cleanup"]["status"], "clean");
@@ -303,6 +304,7 @@ fn stage_test_product_failure_timeout_capability_refusal_and_cancel_map_to_contr
     assert_eq!(value["errors"][0]["code"], "test.assertion_failed");
     assert_eq!(value["errors"][0]["class"], "product_failure");
     assert_eq!(value["result"]["work_result"], "fail");
+    assert_eq!(value["result"]["rc"], 1);
     assert_eq!(value["cleanup"]["status"], "clean");
     let bundle_path = env
         .evidence_root()
@@ -335,6 +337,7 @@ tests:
     assert_eq!(value["errors"][0]["code"], "timeout.test");
     assert_eq!(value["errors"][0]["class"], "timeout");
     assert_eq!(value["result"]["work_result"], "fail");
+    assert_eq!(value["result"]["rc"], 98);
     assert_eq!(value["result"]["tests"][0]["status"], "timeout");
     assert_eq!(value["cleanup"]["status"], "clean");
     let bundle_path = env
@@ -434,6 +437,7 @@ tests:
     assert_eq!(value["ok"], false);
     assert_eq!(value["errors"][0]["code"], "cancel.requested");
     assert_eq!(value["result"]["work_result"], "cancelled");
+    assert_eq!(value["result"]["rc"], 9);
     assert_eq!(value["result"]["tests"][0]["status"], "interrupted");
     assert_eq!(value["cleanup"]["status"], "clean");
     let bundle_path = env
