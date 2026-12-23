@@ -140,6 +140,12 @@ pub const RULES: &[Rule] = &[
         matcher: rule_broken_relative_link,
     },
     Rule {
+        id: "simulated-production",
+        description: "production crates must not construct simulated observations",
+        include_policy_crate: false,
+        matcher: rule_simulated_production,
+    },
+    Rule {
         id: "workspace-lints",
         description: "every workspace crate uses [lints] workspace = true",
         include_policy_crate: true,
@@ -1082,6 +1088,25 @@ fn rule_hardcoded_product(_repo: &Repo, file: &RepoFile) -> Vec<String> {
 
 fn rule_broken_relative_link(repo: &Repo, file: &RepoFile) -> Vec<String> {
     match_broken_links(&file.path, &file.text, &repo.paths)
+}
+
+fn rule_simulated_production(_repo: &Repo, file: &RepoFile) -> Vec<String> {
+    if !file.path.starts_with("crates/") || !file.path.contains("/src/") {
+        return Vec::new();
+    }
+    if file.path.starts_with("crates/stage-testkit/") {
+        return Vec::new();
+    }
+    let mut findings = Vec::new();
+    if file.text.contains("observe_simulated") {
+        findings.push(String::from("observe_simulated"));
+    }
+    if file.path != "crates/stage-core/src/observe.rs"
+        && file.text.contains("ObservationSource::Simulated")
+    {
+        findings.push(String::from("ObservationSource::Simulated"));
+    }
+    findings
 }
 
 fn rule_workspace_lints(_repo: &Repo, file: &RepoFile) -> Vec<String> {

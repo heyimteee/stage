@@ -397,7 +397,7 @@ fn filesystem_locality_uses_mountinfo_and_mount_flag_fixtures() {
     let macos = concat!(
         "/dev/disk3s1s1 on / (apfs, sealed, local, read-only, journaled)\n",
         "server:/share on /Volumes/share (nfs, nodev, nosuid, mounted by user)\n",
-        "autofs on /System/Volumes/Data/home (autofs, automounted, nobrowse)\n",
+        "autofs on /System/Volumes/Data/automount (autofs, automounted, nobrowse)\n",
         "/dev/disk4s1 on /Volumes/USB (exfat, local, nodev, nosuid, noowners)\n"
     );
     for (path, expected) in [
@@ -405,7 +405,7 @@ fn filesystem_locality_uses_mountinfo_and_mount_flag_fixtures() {
         ("/Volumes/USB/file", FilesystemLocality::Local),
         ("/Volumes/share/file", FilesystemLocality::NonLocal),
         (
-            "/System/Volumes/Data/home/user",
+            "/System/Volumes/Data/automount/user",
             FilesystemLocality::NonLocal,
         ),
     ] {

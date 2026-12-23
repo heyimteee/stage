@@ -8,7 +8,6 @@ use crate::error::{ErrorCode, Phase, Remediation, RemediationStep, RunContext, S
 use crate::observe::{Observation, ObservationSource};
 
 const HOST_PROBE_OBSERVATIONS: &[ObservationSource] = &[ObservationSource::HostProbe];
-const SIMULATED_OBSERVATIONS: &[ObservationSource] = &[ObservationSource::Simulated];
 const MODE_CONFIG_OBSERVATIONS: &[ObservationSource] =
     &[ObservationSource::HostConfig, ObservationSource::Operator];
 const MODE_VALIDATION_OBSERVATIONS: &[ObservationSource] = &[ObservationSource::HostProbe];
@@ -1225,10 +1224,6 @@ fn mode_availability(
 
 pub fn observe(mode: ModeId, facts: &HostFacts) -> ModeObservation {
     observe_with_sources(mode, facts, HOST_PROBE_OBSERVATIONS)
-}
-
-pub fn observe_simulated(mode: ModeId, facts: &HostFacts) -> ModeObservation {
-    observe_with_sources(mode, facts, SIMULATED_OBSERVATIONS)
 }
 
 fn observe_with_sources(

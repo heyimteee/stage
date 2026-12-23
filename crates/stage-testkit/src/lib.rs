@@ -8,8 +8,10 @@ use std::sync::{Arc, Mutex};
 use stage_core::error::{ErrorCode, Phase, RunContext, StageError};
 use stage_core::evidence_v2::{BackendIdentity, OsFingerprint};
 use stage_core::mode::{
-    BuiltinModeContract, EnvironmentMetadata, HostFacts, ModeContract, ModeFacts, ModeId,
-    ModeMetadata, ModeObservation, ModePlan, RuleViolation, SipPosture,
+    BuiltinModeContract, CapabilityId, CapabilityObservation, CapabilitySource,
+    EnvironmentMetadata, HostFacts, IsolationLevel, IsolationMetadata, ModeContract, ModeFacts,
+    ModeId, ModeMetadata, ModeObservation, ModePlan, ProbeState, RuleViolation, SipObservation,
+    SipPosture,
 };
 use stage_core::observe::{Observation, ObservationSource};
 use stage_core::stagefile::schema::SecretRef;
@@ -612,13 +614,154 @@ impl FakeModeBackend {
     }
 }
 
+fn simulated_observation(mode: ModeId, facts: &HostFacts) -> ModeObservation {
+    let descriptor = stage_core::mode::descriptor(mode);
+    let spec = mode.spec();
+    let simulated = [ObservationSource::Simulated];
+    let sip_posture = facts
+        .sip_posture
+        .value_from(&simulated)
+        .copied()
+        .unwrap_or(SipPosture::Unknown);
+    let sip_observed = sip_posture != SipPosture::Unknown;
+    let sip_satisfied = match spec.required_sip {
+        Some(required) => sip_posture == required,
+        None => true,
+    };
+    let isolation = IsolationMetadata {
+        level: spec.isolation,
+        dedicated_account: spec.isolation == IsolationLevel::DedicatedAccount,
+        separate_session: spec.isolation == IsolationLevel::DedicatedAccount,
+    };
+    let mut capabilities = std::collections::BTreeMap::new();
+    for id in CapabilityId::ALL {
+        let cap_spec = id.spec();
+        let declared = cap_spec.modes.contains(&mode);
+        let observation = if !declared {
+            let detail = match cap_spec.source {
+                CapabilitySource::Never => "unavailable in all modes in v1",
+                CapabilitySource::FullSip => "mode does not accept full SIP",
+                CapabilitySource::PhysicalPanel => "virtual display / not available in mode",
+                _ => "not available in mode",
+            };
+            CapabilityObservation {
+                available: false,
+                observed: false,
+                status: ProbeState::Unavailable,
+                declared,
+                reason_code: Some(ErrorCode::CapabilityMissing),
+                detail: Some(detail.to_owned()),
+                remediation: Some(format!(
+                    "Select a mode that supports `{id}` or remove it from requires."
+                )),
+            }
+        } else {
+            match cap_spec.source {
+                CapabilitySource::Static => CapabilityObservation {
+                    available: true,
+                    observed: true,
+                    status: ProbeState::Available,
+                    declared,
+                    reason_code: None,
+                    detail: None,
+                    remediation: None,
+                },
+                CapabilitySource::Never => CapabilityObservation {
+                    available: false,
+                    observed: false,
+                    status: ProbeState::Unavailable,
+                    declared,
+                    reason_code: Some(ErrorCode::CapabilityMissing),
+                    detail: Some(String::from("unavailable in all modes in v1")),
+                    remediation: Some(String::from(
+                        "Remove this capability from requires; it is unavailable in all modes in v1.",
+                    )),
+                },
+                CapabilitySource::FullSip => match facts.sip_posture.value_from(&simulated).copied()
+                {
+                    Some(SipPosture::Full) => CapabilityObservation {
+                        available: true,
+                        observed: true,
+                        status: ProbeState::Available,
+                        declared,
+                        reason_code: None,
+                        detail: Some(String::from("observed SIP posture full")),
+                        remediation: None,
+                    },
+                    Some(SipPosture::Unknown) | None => CapabilityObservation {
+                        available: false,
+                        observed: false,
+                        status: ProbeState::Unprobed,
+                        declared,
+                        reason_code: Some(ErrorCode::CapabilityModeUnavailable),
+                        detail: Some(String::from("SIP posture not probed")),
+                        remediation: Some(String::from(
+                            "Run a read-only host probe before requiring full-sip.",
+                        )),
+                    },
+                    Some(_) => CapabilityObservation {
+                        available: false,
+                        observed: true,
+                        status: ProbeState::Unavailable,
+                        declared,
+                        reason_code: Some(ErrorCode::CapabilityMissing),
+                        detail: Some(String::from("observed SIP posture is not full")),
+                        remediation: Some(String::from(
+                            "Select a mode that supports `full-sip` or remove it from requires.",
+                        )),
+                    },
+                },
+                CapabilitySource::PhysicalPanel
+                | CapabilitySource::HardwareNotch
+                | CapabilitySource::BareTrim => CapabilityObservation {
+                    available: false,
+                    observed: false,
+                    status: ProbeState::Unprobed,
+                    declared,
+                    reason_code: Some(ErrorCode::CapabilityHardwareProbeUnavailable),
+                    detail: Some(String::from("capability not probed in simulation")),
+                    remediation: None,
+                },
+            }
+        };
+        capabilities.insert(id.as_str().to_owned(), observation);
+    }
+    let available =
+        sip_satisfied && sip_observed && sip_posture == SipPosture::Full && mode == ModeId::Twin;
+    ModeObservation {
+        mode,
+        descriptor: descriptor.clone(),
+        available,
+        status: if available {
+            ProbeState::Available
+        } else {
+            ProbeState::Unprobed
+        },
+        reason_code: None,
+        reason: None,
+        remediation: None,
+        isolation,
+        sip: SipObservation {
+            posture: sip_posture,
+            required: spec.sip_requirement.map(str::to_owned),
+            required_posture: spec.required_sip,
+            observed: sip_observed,
+            satisfied: sip_satisfied,
+        },
+        memory: descriptor.memory,
+        display: descriptor.display,
+        capabilities,
+        warnings: Vec::new(),
+    }
+}
+
 impl ModeBackend for FakeModeBackend {
     fn mode(&self) -> ModeId {
         self.mode
     }
 
     fn observation(&self) -> ModeObservation {
-        stage_core::mode::observe_simulated(self.mode, &self.facts())
+        simulated_observation(self.mode, &self.facts())
     }
 
     fn check_plan(&self, plan: &ModePlan) -> Result<(), Vec<RuleViolation>> {
