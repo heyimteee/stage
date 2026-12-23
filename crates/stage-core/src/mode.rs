@@ -844,7 +844,7 @@ impl CapabilityStatus {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExpectedDelivery {
-    pub fidelity: CapabilityFidelity,
+    pub fidelity: Option<CapabilityFidelity>,
     pub mechanism: Option<String>,
     pub reason: Option<String>,
 }
@@ -852,9 +852,17 @@ pub struct ExpectedDelivery {
 impl ExpectedDelivery {
     fn new(fidelity: CapabilityFidelity, mechanism: Option<&str>, reason: Option<&str>) -> Self {
         Self {
-            fidelity,
+            fidelity: Some(fidelity),
             mechanism: mechanism.map(str::to_owned),
             reason: reason.map(str::to_owned),
+        }
+    }
+
+    fn cooperation_dependent(mechanism: &str, reason: &str) -> Self {
+        Self {
+            fidelity: None,
+            mechanism: Some(mechanism.to_owned()),
+            reason: Some(reason.to_owned()),
         }
     }
 
@@ -964,7 +972,7 @@ impl CapabilityResult {
 
     pub fn expected_fidelity(&self) -> Option<CapabilityFidelity> {
         match &self.state {
-            CapabilityState::Unprobed { expected } => Some(expected.fidelity),
+            CapabilityState::Unprobed { expected } => expected.fidelity,
             _ => None,
         }
     }
@@ -1042,7 +1050,7 @@ impl Serialize for CapabilityResult {
             CapabilityState::Unprobed { expected } => CapabilityResultWire {
                 status: CapabilityStatus::Unprobed,
                 fidelity: None,
-                expected_fidelity: Some(expected.fidelity),
+                expected_fidelity: expected.fidelity,
                 mechanism: expected.mechanism.clone(),
                 observation_source: None,
                 reason: expected.reason.clone(),
@@ -1144,14 +1152,27 @@ impl<'de> Deserialize<'de> for CapabilityResult {
                         "unprobed capability result must not set observation_source",
                     ));
                 }
-                let Some(fidelity) = wire.expected_fidelity else {
+                if wire.expected_fidelity.is_none()
+                    && (wire
+                        .mechanism
+                        .as_deref()
+                        .map(str::trim)
+                        .unwrap_or_default()
+                        .is_empty()
+                        || wire
+                            .reason
+                            .as_deref()
+                            .map(str::trim)
+                            .unwrap_or_default()
+                            .is_empty())
+                {
                     return Err(D::Error::custom(
-                        "unprobed capability result requires expected_fidelity",
+                        "cooperation-dependent unprobed result requires candidate mechanism and reason",
                     ));
-                };
+                }
                 CapabilityState::Unprobed {
                     expected: ExpectedDelivery {
-                        fidelity,
+                        fidelity: wire.expected_fidelity,
                         mechanism: wire.mechanism,
                         reason: wire.reason,
                     },
@@ -1194,6 +1215,13 @@ fn expected_delivery(id: CapabilityId, inputs: &CapabilityInputs) -> ExpectedDel
                 ExpectedDelivery::emulated(
                     "in-app active/key state via in-app adapter",
                     Some("system activation would take focus from the owner's active app"),
+                )
+            } else if inputs.app_cooperation == AppCooperation::Unknown
+                && inputs.mechanisms.in_app_adapter
+            {
+                ExpectedDelivery::cooperation_dependent(
+                    "emulated via in-app adapter if the app cooperates, otherwise none",
+                    "depends on app cooperation (not declared; confirmed at runtime by the adapter handshake): emulated via in-app adapter if the app cooperates, otherwise none",
                 )
             } else {
                 ExpectedDelivery::none(
@@ -1270,6 +1298,17 @@ fn expected_delivery(id: CapabilityId, inputs: &CapabilityInputs) -> ExpectedDel
                         "shared session dismisses only test-created banners and never owner banners",
                     ),
                 )
+            } else if inputs.app_cooperation == AppCooperation::Unknown
+                && inputs.mechanisms.in_app_adapter
+                && inputs.mechanisms.shared_session_dismiss
+                && inputs.mechanisms.test_scoped_notifications
+            {
+                ExpectedDelivery::emulated(
+                    "via in-app adapter if the app cooperates, otherwise shared-session test-created dismissal",
+                    Some(
+                        "depends on app cooperation (not declared; confirmed at runtime by the adapter handshake): emulated in both cases, never owner banners",
+                    ),
+                )
             } else if inputs.mechanisms.shared_session_dismiss
                 && inputs.mechanisms.test_scoped_notifications
             {
@@ -1329,6 +1368,13 @@ fn expected_delivery(id: CapabilityId, inputs: &CapabilityInputs) -> ExpectedDel
                     Some(
                         "shared session cannot seed TCC natively without owner-approved setup; app handling only",
                     ),
+                )
+            } else if inputs.app_cooperation == AppCooperation::Unknown
+                && inputs.mechanisms.in_app_adapter
+            {
+                ExpectedDelivery::cooperation_dependent(
+                    "emulated via in-app adapter if the app cooperates, otherwise none",
+                    "depends on app cooperation (not declared; confirmed at runtime by the adapter handshake): emulated via in-app adapter if the app cooperates, otherwise none",
                 )
             } else {
                 ExpectedDelivery::none(
@@ -1428,6 +1474,37 @@ fn input_delivery(id: CapabilityId, inputs: &CapabilityInputs) -> Option<Expecte
         };
         return Some(ExpectedDelivery::native(mechanism));
     }
+    if inputs.app_cooperation == AppCooperation::Unknown {
+        let reason_prefix = "depends on app cooperation (not declared; confirmed at runtime by the adapter handshake)";
+        if id == CapabilityId::RealCursor {
+            if inputs.mechanisms.in_app_adapter {
+                return Some(ExpectedDelivery::cooperation_dependent(
+                    "emulated via in-app adapter if the app cooperates, otherwise none",
+                    &format!("{reason_prefix}: emulated via in-app adapter if the app cooperates, otherwise none"),
+                ));
+            }
+            return None;
+        }
+        if inputs.mechanisms.in_app_adapter && inputs.mechanisms.ax_actions {
+            return Some(ExpectedDelivery::cooperation_dependent(
+                "native via in-app adapter if the app cooperates, otherwise emulated via Accessibility action",
+                &format!("{reason_prefix}: native via in-app adapter if the app cooperates, otherwise emulated via Accessibility action"),
+            ));
+        }
+        if inputs.mechanisms.in_app_adapter {
+            return Some(ExpectedDelivery::cooperation_dependent(
+                "native via in-app adapter if the app cooperates, otherwise none",
+                &format!("{reason_prefix}: native via in-app adapter if the app cooperates, otherwise none"),
+            ));
+        }
+        if inputs.mechanisms.ax_actions {
+            return Some(ExpectedDelivery::cooperation_dependent(
+                "emulated via Accessibility action if the app does not cooperate, otherwise none",
+                &format!("{reason_prefix}: emulated via Accessibility action if the app does not cooperate, otherwise none"),
+            ));
+        }
+        return None;
+    }
     if id == CapabilityId::RealCursor || !inputs.mechanisms.ax_actions {
         return None;
     }
@@ -1494,10 +1571,10 @@ fn resolve_input_capability(
         return CapabilityResult::unprobed(expected_delivery(id, inputs));
     };
     match delivery.fidelity {
-        CapabilityFidelity::Native => {
+        Some(CapabilityFidelity::Native) => {
             CapabilityResult::available_from(&observed, CapabilityFidelity::Native, mechanism)
         }
-        CapabilityFidelity::Emulated => {
+        Some(CapabilityFidelity::Emulated) => {
             if cooperation == AppCooperation::InAppAdapter && inputs.mechanisms.in_app_adapter {
                 CapabilityResult::available_from(&observed, CapabilityFidelity::Emulated, mechanism)
             } else {
@@ -1513,9 +1590,10 @@ fn resolve_input_capability(
                 }
             }
         }
-        CapabilityFidelity::None => {
+        Some(CapabilityFidelity::None) => {
             CapabilityResult::unavailable_from(&observed, "no non-intrusive input mechanism")
         }
+        None => CapabilityResult::unprobed(expected_delivery(id, inputs)),
     }
 }
 
@@ -1575,14 +1653,20 @@ fn resolve_capability_with_sources(
                         "host has no Aqua GUI session",
                     );
                 }
+                let cooperation = effective_app_cooperation(inputs, accepted_sources);
                 if inputs.presentation.viewer_owned() {
                     CapabilityResult::available_from(
                         &observed,
                         CapabilityFidelity::Native,
                         "real system activation in the app's isolated session",
                     )
-                } else if effective_app_cooperation(inputs, accepted_sources)
-                    == AppCooperation::InAppAdapter
+                } else if cooperation == AppCooperation::Unknown && inputs.mechanisms.in_app_adapter
+                {
+                    CapabilityResult::unprobed(expected_delivery(
+                        CapabilityId::AppForeground,
+                        inputs,
+                    ))
+                } else if cooperation == AppCooperation::InAppAdapter
                     && inputs.mechanisms.in_app_adapter
                 {
                     CapabilityResult::available_from(
@@ -1854,20 +1938,27 @@ fn resolve_capability_with_sources(
                         CapabilityFidelity::Native,
                         "owner-approved stage permissions setup grants in the shared session",
                     )
-                } else if effective_app_cooperation(inputs, accepted_sources)
-                    == AppCooperation::InAppAdapter
-                    && inputs.mechanisms.in_app_adapter
-                {
-                    CapabilityResult::available_from(
-                        &observed,
-                        CapabilityFidelity::Emulated,
-                        "denied/not-determined permission state reported by the in-app adapter",
-                    )
                 } else {
-                    CapabilityResult::unavailable_from(
-                        &observed,
-                        "no owner-approved TCC grants and the app does not honor the in-app adapter contract",
-                    )
+                    let cooperation = effective_app_cooperation(inputs, accepted_sources);
+                    if cooperation == AppCooperation::Unknown && inputs.mechanisms.in_app_adapter {
+                        CapabilityResult::unprobed(expected_delivery(
+                            CapabilityId::TccIsolated,
+                            inputs,
+                        ))
+                    } else if cooperation == AppCooperation::InAppAdapter
+                        && inputs.mechanisms.in_app_adapter
+                    {
+                        CapabilityResult::available_from(
+                            &observed,
+                            CapabilityFidelity::Emulated,
+                            "denied/not-determined permission state reported by the in-app adapter",
+                        )
+                    } else {
+                        CapabilityResult::unavailable_from(
+                            &observed,
+                            "no owner-approved TCC grants and the app does not honor the in-app adapter contract",
+                        )
+                    }
                 }
             }
             None => CapabilityResult::unprobed(expected),
@@ -2869,15 +2960,18 @@ fn missing_from_result(
 }
 
 fn expected_satisfies(
-    expected_fidelity: CapabilityFidelity,
+    expected_fidelity: Option<CapabilityFidelity>,
     required_fidelity: Option<CapabilityFidelity>,
 ) -> bool {
-    match required_fidelity {
-        Some(CapabilityFidelity::Native) => expected_fidelity == CapabilityFidelity::Native,
-        _ => matches!(
-            expected_fidelity,
-            CapabilityFidelity::Native | CapabilityFidelity::Emulated
-        ),
+    match expected_fidelity {
+        None => true,
+        Some(expected_fidelity) => match required_fidelity {
+            Some(CapabilityFidelity::Native) => expected_fidelity == CapabilityFidelity::Native,
+            _ => matches!(
+                expected_fidelity,
+                CapabilityFidelity::Native | CapabilityFidelity::Emulated
+            ),
+        },
     }
 }
 
@@ -2943,9 +3037,10 @@ pub fn negotiate(observation: &ModeObservation, requirements: &RequirementSet) -
                 ));
             }
             CapabilityStatus::Unprobed => {
-                let expected_fidelity = result
-                    .expected_fidelity()
-                    .unwrap_or(CapabilityFidelity::None);
+                let expected_fidelity = match &result.state {
+                    CapabilityState::Unprobed { expected } => expected.fidelity,
+                    _ => None,
+                };
                 if expected_satisfies(expected_fidelity, required_fidelity) {
                     let reason = result
                         .reason()
@@ -2960,9 +3055,12 @@ pub fn negotiate(observation: &ModeObservation, requirements: &RequirementSet) -
                         capability_remediation(capability),
                     ));
                 } else {
+                    let expected_label = expected_fidelity
+                        .map(|fidelity| fidelity.as_str())
+                        .unwrap_or("unknown");
                     let mechanism = result.mechanism().unwrap_or("no declared mechanism");
                     let reason = format!(
-                        "expected delivery for {capability} is {expected_fidelity} via {mechanism}, which can never satisfy the requested requirement"
+                        "expected delivery for {capability} is {expected_label} via {mechanism}, which can never satisfy the requested requirement"
                     );
                     missing.push(missing_from_result(
                         capability,
@@ -3494,7 +3592,9 @@ mod tests {
                 ..ModeFacts::default()
             },
         );
-        let shadow = observe(ModeId::Shadow, &host);
+        let mut shadow_host = host.clone();
+        shadow_host.adapter_handshake = observed(false);
+        let shadow = observe(ModeId::Shadow, &shadow_host);
         assert_eq!(
             shadow.capabilities["physical-panel"].fidelity(),
             Some(CapabilityFidelity::Native)
@@ -3580,6 +3680,7 @@ mod tests {
 
         let mut no_ax = host.clone();
         no_ax.accessibility = observed(false);
+        no_ax.adapter_handshake = observed(false);
         let shadow_no_ax = observe(ModeId::Shadow, &no_ax);
         assert_eq!(
             shadow_no_ax.capabilities["pointer-input"].status(),
@@ -3664,93 +3765,80 @@ mod tests {
     #[test]
     fn console_expected_delivery_matrix_follows_app_cooperation() {
         let console = PresentationDescriptor::console(DisplayDescriptor::physical_unprobed());
-        let cases = [
-            (
-                AppCooperation::InAppAdapter,
-                CapabilityFidelity::Native,
-                CapabilityFidelity::Emulated,
-                CapabilityFidelity::Emulated,
-                "in-app adapter",
-            ),
-            (
-                AppCooperation::NonCooperating,
-                CapabilityFidelity::Emulated,
-                CapabilityFidelity::None,
-                CapabilityFidelity::None,
-                "Accessibility",
-            ),
-            (
-                AppCooperation::Unknown,
-                CapabilityFidelity::Emulated,
-                CapabilityFidelity::None,
-                CapabilityFidelity::None,
-                "Accessibility",
-            ),
-        ];
-        for (cooperation, pointer_fidelity, foreground_fidelity, cursor_fidelity, mechanism_part) in
-            cases
-        {
-            let inputs = resolution_inputs(
+        let expected = |cooperation: AppCooperation, id: &str| {
+            resolve_capabilities(&resolution_inputs(
                 ModeId::Shadow,
                 &HostFacts::unprobed(),
                 console.clone(),
                 DeclaredMechanisms::default(),
                 cooperation,
-            );
-            let results = resolve_capabilities(&inputs);
-            for id in ["pointer-input", "keyboard-input", "input-unicode"] {
-                let result = &results[id];
-                assert_eq!(
-                    result.status(),
-                    CapabilityStatus::Unprobed,
-                    "{cooperation:?} {id}"
-                );
-                assert_eq!(result.fidelity(), None);
-                assert_eq!(
-                    result.expected_fidelity(),
-                    Some(pointer_fidelity),
-                    "{cooperation:?} {id}"
-                );
-                let mechanism = result.mechanism().unwrap_or_default();
-                assert!(
-                    mechanism.contains(mechanism_part),
-                    "{cooperation:?} {id}: {mechanism}"
-                );
-            }
-            for (id, fidelity) in [
-                ("app-foreground", foreground_fidelity),
-                ("real-cursor", cursor_fidelity),
-            ] {
-                let result = &results[id];
-                assert_eq!(
-                    result.status(),
-                    CapabilityStatus::Unprobed,
-                    "{cooperation:?} {id}"
-                );
-                assert_eq!(
-                    result.expected_fidelity(),
-                    Some(fidelity),
-                    "{cooperation:?} {id}"
-                );
-                if fidelity == CapabilityFidelity::Emulated {
-                    assert!(result
-                        .mechanism()
-                        .unwrap_or_default()
-                        .contains("in-app adapter"));
-                }
-            }
-            let dismiss = &results["notifications-dismiss"];
+            ))[id]
+                .clone()
+        };
+        for id in ["pointer-input", "keyboard-input", "input-unicode"] {
+            let unknown = expected(AppCooperation::Unknown, id);
+            assert_eq!(unknown.status(), CapabilityStatus::Unprobed);
+            assert_eq!(unknown.expected_fidelity(), None);
+            let mechanism = unknown.mechanism().unwrap_or_default();
+            assert!(mechanism.contains("in-app adapter"), "{id}: {mechanism}");
+            assert!(mechanism.contains("Accessibility"), "{id}: {mechanism}");
+            assert!(unknown
+                .reason()
+                .unwrap_or_default()
+                .contains("depends on app cooperation"));
+            let noncooperating = expected(AppCooperation::NonCooperating, id);
             assert_eq!(
-                dismiss.status(),
-                CapabilityStatus::Unprobed,
-                "{cooperation:?}"
+                noncooperating.expected_fidelity(),
+                Some(CapabilityFidelity::Emulated)
             );
+            assert!(noncooperating
+                .mechanism()
+                .unwrap_or_default()
+                .contains("Accessibility"));
+            let cooperating = expected(AppCooperation::InAppAdapter, id);
             assert_eq!(
-                dismiss.expected_fidelity(),
-                Some(CapabilityFidelity::Emulated),
-                "{cooperation:?}"
+                cooperating.expected_fidelity(),
+                Some(CapabilityFidelity::Native)
+            );
+            assert!(cooperating
+                .mechanism()
+                .unwrap_or_default()
+                .contains("in-app adapter"));
+        }
+        for id in ["app-foreground", "real-cursor"] {
+            let unknown = expected(AppCooperation::Unknown, id);
+            assert_eq!(unknown.status(), CapabilityStatus::Unprobed);
+            assert_eq!(unknown.expected_fidelity(), None);
+            let mechanism = unknown.mechanism().unwrap_or_default();
+            assert!(mechanism.contains("in-app adapter"), "{id}: {mechanism}");
+            assert!(mechanism.contains("none"), "{id}: {mechanism}");
+            assert!(unknown
+                .reason()
+                .unwrap_or_default()
+                .contains("depends on app cooperation"));
+            let noncooperating = expected(AppCooperation::NonCooperating, id);
+            assert_eq!(
+                noncooperating.expected_fidelity(),
+                Some(CapabilityFidelity::None)
+            );
+            let cooperating = expected(AppCooperation::InAppAdapter, id);
+            assert_eq!(
+                cooperating.expected_fidelity(),
+                Some(CapabilityFidelity::Emulated)
             );
         }
+        let dismiss_coop = expected(AppCooperation::InAppAdapter, "notifications-dismiss");
+        let dismiss_unknown = expected(AppCooperation::Unknown, "notifications-dismiss");
+        let dismiss_none = expected(AppCooperation::NonCooperating, "notifications-dismiss");
+        assert_ne!(dismiss_coop.mechanism(), dismiss_none.mechanism());
+        assert!(dismiss_unknown
+            .mechanism()
+            .unwrap_or_default()
+            .contains("in-app adapter"));
+        assert!(dismiss_unknown
+            .mechanism()
+            .unwrap_or_default()
+            .contains("shared"));
     }
 
     #[test]
@@ -3864,7 +3952,7 @@ mod tests {
         let rejected = resolve_capabilities(&resolution_inputs(
             ModeId::Shadow,
             &handshake_host,
-            console,
+            console.clone(),
             DeclaredMechanisms::default(),
             AppCooperation::InAppAdapter,
         ));
@@ -3875,6 +3963,26 @@ mod tests {
         assert_eq!(
             rejected["real-cursor"].status(),
             CapabilityStatus::Unavailable
+        );
+
+        let unknown_no_handshake = resolve_capabilities(&resolution_inputs(
+            ModeId::Shadow,
+            &host,
+            console,
+            DeclaredMechanisms::default(),
+            AppCooperation::Unknown,
+        ));
+        assert_eq!(
+            unknown_no_handshake["pointer-input"].status(),
+            CapabilityStatus::Unprobed
+        );
+        assert_eq!(
+            unknown_no_handshake["pointer-input"].expected_fidelity(),
+            None
+        );
+        assert_eq!(
+            unknown_no_handshake["app-foreground"].status(),
+            CapabilityStatus::Unprobed
         );
     }
 

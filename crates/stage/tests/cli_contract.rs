@@ -354,16 +354,24 @@ tests:
     let shadow = modes.iter().find(|mode| mode["id"] == "shadow").unwrap();
     assert_eq!(
         shadow["capabilities"]["pointer-input"]["expected_fidelity"],
-        "emulated"
+        Value::Null
     );
+    assert!(shadow["capabilities"]["pointer-input"]["mechanism"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("Accessibility"));
     assert_eq!(
         shadow["capabilities"]["app-foreground"]["expected_fidelity"],
-        "none"
+        Value::Null
     );
     assert_eq!(
         shadow["capabilities"]["real-cursor"]["expected_fidelity"],
-        "none"
+        Value::Null
     );
+    assert!(shadow["capabilities"]["pointer-input"]["reason"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("depends on app cooperation"));
     cleanup(&root);
 }
 
@@ -632,11 +640,17 @@ tests:
     );
     assert_eq!(
         plan["capabilities"]["shadow"]["results"]["pointer-input"]["expected_fidelity"],
-        "emulated"
+        Value::Null
     );
     assert_eq!(
         plan["capabilities"]["shadow"]["results"]["pointer-input"]["fidelity"],
         Value::Null
+    );
+    assert!(
+        plan["capabilities"]["shadow"]["results"]["pointer-input"]["mechanism"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("in-app adapter")
     );
     assert_eq!(plan["matrix"][0]["tests"][0]["status"], "not_applicable");
     assert_eq!(
