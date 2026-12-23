@@ -427,7 +427,7 @@ fn filesystem_locality_uses_mountinfo_and_mount_flag_fixtures() {
 }
 
 #[test]
-fn child_spawned_while_holding_locks_does_not_keep_lock_after_release() {
+fn child_inheriting_locked_fd_does_not_keep_lock_after_release() {
     let root = temp_root("child-dup");
     let probe = Probe::default();
     let host_path = root.join("host.lease.json");
@@ -437,8 +437,16 @@ fn child_spawned_while_holding_locks_does_not_keep_lock_after_release() {
         .unwrap();
     let lock = StageLock::new(&root, "demo").unwrap();
     lock.acquire("op-1", "op-1", 1000, 100, &probe).unwrap();
-    let mut child = std::process::Command::new("sleep")
+    let lease_fd = lease.claim_handle().expect("lease claim handle");
+    let lock_fd = lock.held_handle().expect("stage lock handle");
+    let mut lease_child = std::process::Command::new("sleep")
         .arg("30")
+        .stdin(std::process::Stdio::from(lease_fd))
+        .spawn()
+        .unwrap();
+    let mut lock_child = std::process::Command::new("sleep")
+        .arg("30")
+        .stdin(std::process::Stdio::from(lock_fd))
         .spawn()
         .unwrap();
     lease.release("alpha:op-1", "op-1").unwrap();
@@ -446,15 +454,19 @@ fn child_spawned_while_holding_locks_does_not_keep_lock_after_release() {
     let renewed = HostLease::new(&host_path);
     renewed
         .acquire("alpha:op-2", "op-2", "alpha", "stage.test", 60, 101, &probe)
-        .expect("released host lease must be immediately reacquirable while child runs");
+        .expect(
+            "released host lease must be immediately reacquirable while child holds inherited fd",
+        );
     let relocked = StageLock::new(&root, "demo").unwrap();
-    relocked
-        .acquire("op-2", "op-2", 1001, 101, &probe)
-        .expect("released stage lock must be immediately reacquirable while child runs");
+    relocked.acquire("op-2", "op-2", 1001, 101, &probe).expect(
+        "released stage lock must be immediately reacquirable while child holds inherited fd",
+    );
     relocked.release("op-2", "op-2").unwrap();
     renewed.release("alpha:op-2", "op-2").unwrap();
-    let _ignored = child.kill();
-    let _ignored = child.wait();
+    let _ignored = lease_child.kill();
+    let _ignored = lease_child.wait();
+    let _ignored = lock_child.kill();
+    let _ignored = lock_child.wait();
     cleanup(&root);
 }
 

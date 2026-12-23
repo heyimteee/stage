@@ -3415,7 +3415,6 @@ fn matrix_action(
 }
 
 fn matrix_replay(
-    scenario: MatrixScenario,
     fixture: &MatrixFixture,
 ) -> Result<stage_engine::engine::RunOutcome, stage_core::error::StageError> {
     let mut req = request(
@@ -3425,7 +3424,6 @@ fn matrix_replay(
         ModeId::Twin,
     );
     req.idempotency_key = Some(String::from("matrix-key"));
-    let _ = scenario;
     Engine::new(fixture.roots.clone(), fixture.platform.bundle()).run_test(&req)
 }
 
@@ -3495,7 +3493,8 @@ fn generated_crash_matrix_covers_every_observed_boundary() {
                 "scenario {} boundary {index} ({boundary}) did not crash",
                 scenario.name()
             );
-            let report = Engine::new(fixture.roots.clone(), fixture.platform.bundle())
+            let recovery_engine = Engine::new(fixture.roots.clone(), fixture.platform.bundle());
+            let report = recovery_engine
                 .recover(now + 1000, 600)
                 .unwrap_or_else(|err| {
                     panic!(
@@ -3503,7 +3502,60 @@ fn generated_crash_matrix_covers_every_observed_boundary() {
                         scenario.name()
                     )
                 });
-            let replay = matrix_replay(scenario, &fixture);
+            let journal_after_first = Journal::new(fixture.roots.journal_path())
+                .read_all()
+                .unwrap();
+            let lease_after_first = fixture.roots.host_lease_path().exists();
+            let marker_after_first = fixture
+                .roots
+                .pending_cleanup_path(&fixture.run_id)
+                .unwrap()
+                .exists();
+            let runtime_path = fixture.roots.stage_runtime_path("demo").unwrap();
+            let runtime_after_first = stage_engine::state::RuntimeStore::new(runtime_path.clone())
+                .load("demo", now + 1000)
+                .unwrap();
+            let report2 = recovery_engine.recover(now + 1001, 600).unwrap();
+            let report3 = recovery_engine.recover(now + 1002, 600).unwrap();
+            assert_eq!(
+                report2,
+                report3,
+                "scenario {} boundary {boundary}: recovery report not idempotent",
+                scenario.name()
+            );
+            assert_eq!(
+                Journal::new(fixture.roots.journal_path())
+                    .read_all()
+                    .unwrap(),
+                journal_after_first,
+                "scenario {} boundary {boundary}: journal changed on repeated recovery",
+                scenario.name()
+            );
+            assert_eq!(
+                fixture.roots.host_lease_path().exists(),
+                lease_after_first,
+                "scenario {} boundary {boundary}: lease changed on repeated recovery",
+                scenario.name()
+            );
+            assert_eq!(
+                fixture
+                    .roots
+                    .pending_cleanup_path(&fixture.run_id)
+                    .unwrap()
+                    .exists(),
+                marker_after_first,
+                "scenario {} boundary {boundary}: marker changed on repeated recovery",
+                scenario.name()
+            );
+            assert_eq!(
+                stage_engine::state::RuntimeStore::new(runtime_path)
+                    .load("demo", now + 1000)
+                    .unwrap(),
+                runtime_after_first,
+                "scenario {} boundary {boundary}: runtime changed on repeated recovery",
+                scenario.name()
+            );
+            let replay = matrix_replay(&fixture);
             let journal = Journal::new(fixture.roots.journal_path());
             let entries = journal.read_all().unwrap();
             let mut ops = std::collections::BTreeSet::new();
@@ -3565,12 +3617,33 @@ fn generated_crash_matrix_covers_every_observed_boundary() {
             }
             let cleanup_verified = match &replay {
                 Ok(outcome) => outcome.cleanup.effective_verified(),
-                Err(_) => report
-                    .recovered_operations
-                    .iter()
-                    .find(|op| op.run_id == fixture.run_id)
-                    .map(|op| op.cleanup_verified)
-                    .unwrap_or(true),
+                Err(_) => {
+                    let verdict = entries.iter().rev().find_map(|entry| {
+                        if entry.op_id != format!("{}:stage.test", fixture.run_id) {
+                            return None;
+                        }
+                        match &entry.event {
+                            stage_engine::journal::JournalEvent::OutcomeCommitted {
+                                cleanup,
+                                ..
+                            }
+                            | stage_engine::journal::JournalEvent::OutcomeFailed {
+                                cleanup, ..
+                            } => Some(cleanup.clone()),
+                            _ => None,
+                        }
+                    });
+                    verdict
+                        .map(|value| value.verified_clean())
+                        .unwrap_or_else(|| {
+                            report
+                                .recovered_operations
+                                .iter()
+                                .find(|op| op.run_id == fixture.run_id)
+                                .map(|op| op.cleanup_verified)
+                                .unwrap_or(true)
+                        })
+                }
             };
             assert_eq!(
                 fixture.roots.host_lease_path().exists(),
@@ -3588,6 +3661,14 @@ fn generated_crash_matrix_covers_every_observed_boundary() {
                 "scenario {} boundary {boundary}: marker/cleanup mismatch",
                 scenario.name()
             );
+            if !cleanup_verified {
+                assert_eq!(
+                    runtime_after_first.state,
+                    stage_core::lifecycle::StageState::Failed,
+                    "scenario {} boundary {boundary}: unverified cleanup must end failed",
+                    scenario.name()
+                );
+            }
             for summary in
                 stage_core::evidence_v2::list_bundles(&fixture.roots.evidence_root).unwrap()
             {
@@ -3631,4 +3712,75 @@ fn generated_crash_matrix_covers_every_observed_boundary() {
         total_boundaries,
         started.elapsed()
     );
+}
+
+#[test]
+fn recovery_report_skips_busy_stage_with_holder_and_errors_on_unreadable_busy_lock() {
+    use std::fs::OpenOptions;
+    let now = 1_790_006_200;
+    let (root, roots, loaded, plan, _counter, platform) =
+        crash_fixture("recovery-skip-report", now);
+    let run_id = "run-20261220T165000Z-a1b2c3d4";
+    let hook = Arc::new(|boundary: &str| {
+        if boundary == "journal.append_synced.phase.execute" {
+            std::panic::resume_unwind(Box::new(CrashSignal));
+        }
+    });
+    let engine = Engine::new(roots.clone(), platform.bundle()).with_durable_write_hook(hook);
+    let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        engine.run_test(&request(run_id, &loaded, plan, ModeId::Twin))
+    }));
+    assert!(crashed.is_err());
+    let busy = stage_engine::locks::StageLock::new(&roots.runtime_root, "demo").unwrap();
+    busy.acquire(
+        "other:op",
+        "other-op",
+        4242,
+        now,
+        platform.bundle().probe.as_ref(),
+    )
+    .unwrap();
+    let report = Engine::new(roots.clone(), platform.bundle())
+        .recover(now + 1000, 600)
+        .unwrap();
+    assert!(report.recovered_operations.is_empty(), "{report:?}");
+    assert_eq!(report.skipped.len(), 1, "{report:?}");
+    assert_eq!(report.skipped[0].stage, "demo");
+    assert_eq!(report.skipped[0].reason, "stage_lock_busy");
+    assert_eq!(
+        report.skipped[0].holder.as_ref().unwrap()["op_id"],
+        "other-op"
+    );
+    busy.release("other:op", "other-op").unwrap();
+    let _ignored = fs::remove_dir_all(&root);
+
+    let (root, roots, loaded, plan, _counter, platform) =
+        crash_fixture("recovery-skip-unreadable", now);
+    let run_id = "run-20261220T165001Z-b1b2c3d4";
+    let hook = Arc::new(|boundary: &str| {
+        if boundary == "journal.append_synced.phase.execute" {
+            std::panic::resume_unwind(Box::new(CrashSignal));
+        }
+    });
+    let engine = Engine::new(roots.clone(), platform.bundle()).with_durable_write_hook(hook);
+    let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        engine.run_test(&request(run_id, &loaded, plan, ModeId::Twin))
+    }));
+    assert!(crashed.is_err());
+    let lock = stage_engine::locks::StageLock::new(&roots.runtime_root, "demo").unwrap();
+    fs::create_dir_all(lock.path().parent().unwrap()).unwrap();
+    let held = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(lock.path())
+        .unwrap();
+    held.try_lock().unwrap();
+    let error = Engine::new(roots.clone(), platform.bundle())
+        .recover(now + 1000, 600)
+        .unwrap_err();
+    assert_eq!(error.code, stage_core::error::ErrorCode::DaemonBusy);
+    let _ignored = held.unlock();
+    let _ignored = fs::remove_dir_all(&root);
 }
