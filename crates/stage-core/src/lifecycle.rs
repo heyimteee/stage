@@ -4,6 +4,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
 
 use crate::error::{ErrorCode, Phase, StageError};
+use crate::mode::ModeId;
 
 pub const STAGE_RUNTIME_SCHEMA_VERSION: u32 = 1;
 
@@ -430,6 +431,8 @@ pub struct StageRuntime {
     #[serde(default)]
     pub bare_guard: Option<BareGuardRuntime>,
     #[serde(default)]
+    mode: Option<ModeId>,
+    #[serde(default)]
     last_error: Option<RuntimeError>,
     pub updated_at_unix: u64,
 }
@@ -439,6 +442,7 @@ pub struct TransitionPayload {
     pub session_login_epoch: Option<u64>,
     pub viewer: Option<ViewerRuntime>,
     pub last_error: Option<RuntimeError>,
+    pub mode: Option<ModeId>,
 }
 
 impl StageRuntime {
@@ -454,6 +458,7 @@ impl StageRuntime {
             profile_hash: None,
             sip_posture: None,
             bare_guard: None,
+            mode: None,
             last_error: None,
             updated_at_unix: now_unix,
         }
@@ -469,6 +474,10 @@ impl StageRuntime {
 
     pub fn last_error(&self) -> Option<&RuntimeError> {
         self.last_error.as_ref()
+    }
+
+    pub fn mode(&self) -> Option<ModeId> {
+        self.mode
     }
 
     pub fn next(
@@ -534,7 +543,7 @@ impl StageRuntime {
         next.state = next_state;
         next.epoch = self.epoch.saturating_add(1);
         next.active_op = match next_state {
-            Idle | DownState | Failed => None,
+            Idle | DownState | Failed | ReadyState => None,
             _ => Some(op_id.to_owned()),
         };
         next.updated_at_unix = now_unix;
@@ -546,6 +555,9 @@ impl StageRuntime {
         }
         if let Some(last_error) = payload.last_error {
             next.last_error = Some(last_error);
+        }
+        if let Some(mode) = payload.mode {
+            next.mode = Some(mode);
         }
         Ok(next)
     }

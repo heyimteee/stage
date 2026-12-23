@@ -1327,6 +1327,12 @@ impl PartialEq<&str> for LegacyErrorHint {
 pub struct ErrorEnvelope {
     pub schema_version: u32,
     pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol_version: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replayed: Option<bool>,
     pub run_id: String,
     #[serde(default)]
     pub parent_run_id: Option<String>,
@@ -1410,6 +1416,9 @@ impl ErrorEnvelope {
         Self {
             schema_version: ENVELOPE_SCHEMA_VERSION,
             ok: true,
+            protocol_version: None,
+            id: None,
+            replayed: None,
             run_id: ctx.run_id,
             parent_run_id: ctx.parent_run_id,
             correlation_id: ctx.correlation_id,
@@ -1427,6 +1436,17 @@ impl ErrorEnvelope {
             error: None,
             error_code: None,
         }
+    }
+
+    pub fn with_protocol(mut self, protocol_version: u64, id: Option<String>) -> Self {
+        self.protocol_version = Some(protocol_version);
+        self.id = id;
+        self
+    }
+
+    pub fn with_replayed(mut self, replayed: bool) -> Self {
+        self.replayed = Some(replayed);
+        self
     }
 
     pub fn failure(
@@ -1547,6 +1567,9 @@ impl ErrorEnvelope {
         Self {
             schema_version: ENVELOPE_SCHEMA_VERSION,
             ok: false,
+            protocol_version: None,
+            id: None,
+            replayed: None,
             run_id: ctx.run_id,
             parent_run_id: ctx.parent_run_id,
             correlation_id: ctx.correlation_id,

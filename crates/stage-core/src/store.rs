@@ -203,3 +203,63 @@ fn temp_suffix() -> String {
         .unwrap_or(0);
     format!("{nanos}-{seq}")
 }
+
+/// Atomically rename a file within the same directory tree.
+pub fn rename_file(from: &Path, to: &Path) -> Result<(), StageError> {
+    if let Some(parent) = to.parent() {
+        if !parent.as_os_str().is_empty() {
+            ensure_dir(parent, 0o700)?;
+        }
+    }
+    fs::rename(from, to).map_err(|error| io_error("rename file", error))?;
+    if let Some(parent) = to.parent() {
+        if !parent.as_os_str().is_empty() {
+            dir_sync(parent)?;
+        }
+    }
+    Ok(())
+}
+
+/// Truncate an existing file to an exact byte length and sync it.
+pub fn truncate_file(path: &Path, len: u64) -> Result<(), StageError> {
+    let file = OpenOptions::new()
+        .write(true)
+        .open(path)
+        .map_err(|error| io_error("open file for truncate", error))?;
+    file.set_len(len)
+        .map_err(|error| io_error("truncate file", error))?;
+    file.sync_all()
+        .map_err(|error| io_error("sync truncated file", error))?;
+    Ok(())
+}
+
+/// Acquire an exclusive advisory lock on `path`, creating a private lock file if needed.
+pub fn lock_exclusive(path: &Path) -> Result<nix::fcntl::Flock<File>, StageError> {
+    let file = open_lock_file(path)?;
+    nix::fcntl::Flock::lock(file, nix::fcntl::FlockArg::LockExclusive)
+        .map_err(|(_, error)| io_error("acquire exclusive lock", std::io::Error::from(error)))
+}
+
+/// Acquire a shared advisory lock on `path`, creating a private lock file if needed.
+pub fn lock_shared(path: &Path) -> Result<nix::fcntl::Flock<File>, StageError> {
+    let file = open_lock_file(path)?;
+    nix::fcntl::Flock::lock(file, nix::fcntl::FlockArg::LockShared)
+        .map_err(|(_, error)| io_error("acquire shared lock", std::io::Error::from(error)))
+}
+
+fn open_lock_file(path: &Path) -> Result<File, StageError> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    ensure_dir(parent, 0o700)?;
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options
+        .open(path)
+        .map_err(|error| io_error("open lock file", error))?;
+    set_mode(&file, 0o600)?;
+    Ok(file)
+}

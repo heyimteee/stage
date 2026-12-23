@@ -3,6 +3,7 @@
 //! stage account only through the shared jobs folder and the in-stage runner.
 #![forbid(unsafe_code)]
 
+pub mod api;
 pub mod apply;
 pub mod approvals;
 pub mod composite;
@@ -11,6 +12,7 @@ pub mod doctor;
 pub mod durable;
 pub mod error;
 pub mod events;
+pub mod events_v2;
 pub mod evidence;
 pub mod evidence_v2;
 pub mod export;
@@ -30,6 +32,7 @@ pub mod shadow;
 pub mod sip;
 pub mod stagefile;
 pub mod store;
+pub mod unix;
 
 pub use config::Config;
 

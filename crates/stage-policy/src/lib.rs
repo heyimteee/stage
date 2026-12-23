@@ -1201,6 +1201,11 @@ fn durable_primitive_item(file_path: &str, function: &str) -> bool {
             | ("crates/stage-core/src/store.rs", "sync_file")
             | ("crates/stage-core/src/store.rs", "remove_file_if_exists")
             | ("crates/stage-core/src/store.rs", "remove_dir_all_if_exists")
+            | ("crates/stage-core/src/store.rs", "rename_file")
+            | ("crates/stage-core/src/store.rs", "truncate_file")
+            | ("crates/stage-core/src/store.rs", "lock_exclusive")
+            | ("crates/stage-core/src/store.rs", "lock_shared")
+            | ("crates/stage-core/src/store.rs", "open_lock_file")
             | ("crates/stage-core/src/evidence_v2.rs", "seal")
             | (
                 "crates/stage-core/src/evidence_v2.rs",

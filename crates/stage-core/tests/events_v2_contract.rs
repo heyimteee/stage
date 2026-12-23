@@ -1,0 +1,245 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use serde_json::json;
+use stage_core::error::ErrorCode;
+use stage_core::events_v2::{
+    EventFilter, EventLog, EventLogConfig, EventV2, SubscriptionNext, EVENT_SCHEMA_VERSION,
+};
+use stage_core::evidence_v2::EventCategoryV2;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+fn temp_root(name: &str) -> PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!(
+        "stage-events-v2-{name}-{}-{nanos}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&root).unwrap();
+    root
+}
+
+fn event(event_type: &str, category: EventCategoryV2, seq: u64) -> EventV2 {
+    let mut item = EventV2::new(
+        100 + seq,
+        seq,
+        event_type,
+        category,
+        format!("{event_type} event"),
+    );
+    item.stage = Some(String::from("demo"));
+    item.run_id = Some(String::from("run-test"));
+    item.data = json!({"seq_hint": seq});
+    item
+}
+
+fn cleanup(root: &Path) {
+    let _ignored = fs::remove_dir_all(root);
+}
+
+#[test]
+fn append_assigns_monotonic_seq_persists_durably_and_replays_with_cursors() {
+    let root = temp_root("replay");
+    let log = EventLog::new(&root);
+    let events = vec![
+        log.append(event("lease.acquired", EventCategoryV2::Lease, 0), 1000)
+            .unwrap(),
+        log.append(event("stage.transitioned", EventCategoryV2::Stage, 0), 1001)
+            .unwrap(),
+        log.append(event("run.started", EventCategoryV2::Run, 0), 1002)
+            .unwrap(),
+        log.append(event("run.finalized", EventCategoryV2::Run, 0), 1003)
+            .unwrap(),
+    ];
+    let seqs: Vec<u64> = events.iter().map(|item| item.seq).collect();
+    assert_eq!(seqs, vec![1, 2, 3, 4]);
+    assert_eq!(events[0].schema_version, EVENT_SCHEMA_VERSION);
+    let all = log
+        .read_after(None, &EventFilter::default(), None, 200)
+        .unwrap();
+    assert_eq!(all.events.len(), 4);
+    assert_eq!(all.retained_from_seq, 1);
+    let page = log
+        .read_after(Some(1), &EventFilter::default(), Some(2), 200)
+        .unwrap();
+    assert_eq!(
+        page.events.iter().map(|e| e.seq).collect::<Vec<_>>(),
+        vec![2, 3]
+    );
+    assert!(page.has_more);
+    assert_eq!(page.next_seq, 3);
+    let run_only = log
+        .read_after(
+            None,
+            &EventFilter {
+                run_id: Some(String::from("run-test")),
+                ..EventFilter::default()
+            },
+            None,
+            200,
+        )
+        .unwrap();
+    assert_eq!(run_only.events.len(), 4);
+    let stage_only = log
+        .read_after(
+            Some(1),
+            &EventFilter {
+                category: Some(EventCategoryV2::Stage),
+                ..EventFilter::default()
+            },
+            None,
+            200,
+        )
+        .unwrap();
+    assert_eq!(stage_only.events.len(), 1);
+    assert_eq!(stage_only.events[0].seq, 2);
+    assert_eq!(
+        fs::read_to_string(root.join("events.jsonl"))
+            .unwrap()
+            .lines()
+            .count(),
+        4
+    );
+    cleanup(&root);
+}
+
+#[test]
+fn rotation_retains_floor_and_rejects_expired_cursors_with_fresh_cursor() {
+    let root = temp_root("rotation");
+    let config = EventLogConfig {
+        max_active_bytes: 380,
+        max_archives: 1,
+        archive_retention_secs: 3600,
+        subscriber_queue_frames: 2,
+    };
+    let log = EventLog::with_config(&root, config);
+    for index in 0..8 {
+        let mut item = event("test.finished", EventCategoryV2::Run, index);
+        item.data = json!({"padding": "x".repeat(80)});
+        log.append(item, 1000 + index as u64).unwrap();
+    }
+    let archives: Vec<_> = fs::read_dir(&root)
+        .unwrap()
+        .flatten()
+        .filter(|entry| {
+            entry.file_name().to_string_lossy().starts_with("events.")
+                && entry.file_name().to_string_lossy().contains('-')
+        })
+        .collect();
+    assert_eq!(archives.len(), 1);
+    let page = log
+        .read_after(None, &EventFilter::default(), None, 200)
+        .unwrap();
+    assert!(page.retained_from_seq > 1);
+    assert!(page
+        .events
+        .iter()
+        .all(|item| item.seq >= page.retained_from_seq));
+    let expired = log
+        .read_after(Some(1), &EventFilter::default(), None, 200)
+        .unwrap_err();
+    assert_eq!(expired.code, ErrorCode::EventsCursorExpired);
+    assert_eq!(expired.details["retained_from_seq"], page.retained_from_seq);
+    assert!(expired.details["fresh_cursor"].as_u64().is_some());
+    let resumed = log
+        .read_after(
+            Some(page.retained_from_seq.saturating_sub(1)),
+            &EventFilter::default(),
+            None,
+            200,
+        )
+        .unwrap();
+    assert_eq!(
+        resumed.events.first().map(|e| e.seq),
+        Some(page.retained_from_seq)
+    );
+    cleanup(&root);
+}
+
+#[test]
+fn torn_tail_is_preserved_and_recovered_with_marker() {
+    let root = temp_root("torn");
+    let log = EventLog::new(&root);
+    log.append(event("stage.transitioned", EventCategoryV2::Stage, 0), 1000)
+        .unwrap();
+    let path = root.join("events.jsonl");
+    let mut text = fs::read_to_string(&path).unwrap();
+    text.push_str("{\"schema_version\":2,\"seq\":2,\"partial\":");
+    fs::write(&path, &text).unwrap();
+    let next = log
+        .append(event("run.started", EventCategoryV2::Run, 0), 2000)
+        .unwrap();
+    assert!(next.seq >= 3);
+    let corrupt = fs::read_dir(&root)
+        .unwrap()
+        .flatten()
+        .find(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("events.corrupt-")
+        })
+        .expect("corrupt tail preserved");
+    assert_eq!(
+        fs::read_to_string(corrupt.path()).unwrap(),
+        "{\"schema_version\":2,\"seq\":2,\"partial\":"
+    );
+    let events = log
+        .read_after(None, &EventFilter::default(), None, 200)
+        .unwrap();
+    assert!(events
+        .events
+        .iter()
+        .any(|item| item.event_type == "events.recovered"));
+    assert!(events
+        .events
+        .iter()
+        .any(|item| item.event_type == "run.started"));
+    cleanup(&root);
+}
+
+#[test]
+fn subscription_replays_then_streams_live_events_with_heartbeat_end_and_overflow() {
+    let root = temp_root("subscribe");
+    let log = EventLog::with_config(
+        &root,
+        EventLogConfig {
+            subscriber_queue_frames: 1,
+            ..EventLogConfig::default()
+        },
+    );
+    log.append(event("run.started", EventCategoryV2::Run, 0), 1000)
+        .unwrap();
+    let mut subscription = log.subscribe(Some(0), EventFilter::default()).unwrap();
+    assert_eq!(subscription.ack_value()["type"], "ack");
+    assert_eq!(subscription.ack_value()["next_seq"], 0);
+    match subscription.next(Duration::from_millis(10)) {
+        SubscriptionNext::Timeout => {}
+        _ => panic!("expected timeout before replay poll"),
+    }
+    let replayed = log
+        .read_after(Some(0), &EventFilter::default(), Some(1), 200)
+        .unwrap();
+    assert_eq!(replayed.events[0].seq, 1);
+    log.append(event("run.finalized", EventCategoryV2::Run, 0), 1001)
+        .unwrap();
+    match subscription.next(Duration::from_millis(50)) {
+        SubscriptionNext::Event(item) => assert_eq!(item.seq, 2),
+        _ => panic!("expected live event"),
+    }
+    log.append(event("run.started", EventCategoryV2::Run, 0), 1002)
+        .unwrap();
+    log.append(event("run.finalized", EventCategoryV2::Run, 0), 1003)
+        .unwrap();
+    match subscription.next(Duration::from_millis(50)) {
+        SubscriptionNext::Overflow(error) => {
+            assert_eq!(error.code, ErrorCode::EventsCursorExpired);
+        }
+        _ => panic!("expected bounded queue overflow"),
+    }
+    cleanup(&root);
+}
