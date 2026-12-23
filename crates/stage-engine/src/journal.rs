@@ -155,7 +155,9 @@ fn repair_journal_tail(path: &Path) -> Result<(), StageError> {
             .map_err(|error| journal_error(format!("truncate torn journal tail: {error}")))?;
     }
     file.sync_all()
-        .map_err(|error| journal_error(format!("sync repaired journal: {error}")))
+        .map_err(|error| journal_error(format!("sync repaired journal: {error}")))?;
+    crate::durable::observe("journal.tail_repair");
+    Ok(())
 }
 
 fn for_each_journal_entry(

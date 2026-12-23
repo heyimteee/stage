@@ -2148,6 +2148,7 @@ fn recover_one_staging(
             "publish recovered staging bundle: {error}"
         )));
     }
+    crate::durable::observe("evidence.recover_rename");
     mark_read_only_tree(&destination)?;
     fsync_dir(&destination_dir)?;
     if let Some(parent) = destination_dir.parent() {

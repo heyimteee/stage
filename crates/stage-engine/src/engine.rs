@@ -150,9 +150,19 @@ pub struct RecoveredOperation {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RecoverySkip {
+    pub stage: String,
+    pub reason: String,
+    #[serde(default)]
+    pub holder: Option<Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RecoveryReport {
     pub recovered_staging: Vec<RecoveredStaging>,
     pub recovered_operations: Vec<RecoveredOperation>,
+    #[serde(default)]
+    pub skipped: Vec<RecoverySkip>,
 }
 
 pub type DurableWriteHook = stage_core::durable::DurableObserver;
@@ -1552,6 +1562,32 @@ impl Engine {
             &sink,
             now,
         ) {
+            let mut terminal_error = durable_write_error("transition", err);
+            if let Err(journal_err) = self.append_wal(
+                &journal,
+                &JournalEntry::new(
+                    now,
+                    &op_id,
+                    JournalEvent::OutcomeFailed {
+                        error: terminal_error.clone(),
+                    },
+                ),
+            ) {
+                terminal_error = durable_write_error("journal", journal_err);
+            }
+            if let Err(journal_err) = self.append_wal(
+                &journal,
+                &JournalEntry::new(
+                    now,
+                    &op_id,
+                    JournalEvent::OpCompleted {
+                        status: String::from("failed"),
+                        error_code: Some(terminal_error.code),
+                    },
+                ),
+            ) {
+                terminal_error = durable_write_error("journal", journal_err);
+            }
             let release_error = release_all_locks(
                 &workspace_lock,
                 &stage_lock,
@@ -1559,10 +1595,7 @@ impl Engine {
                 &lease_owner,
                 &op_id,
             );
-            return Err(merge_release_errors(
-                durable_write_error("transition", err),
-                release_error,
-            ));
+            return Err(merge_release_errors(terminal_error, release_error));
         }
         sink.emit(
             "run.started",
@@ -2944,15 +2977,41 @@ impl Engine {
             let marker_path = match self.roots.pending_cleanup_path(&run_id) {
                 Ok(path) => path,
                 Err(err) => {
-                    cleanup_errors.push(durable_write_error("pending_cleanup_marker", err));
-                    return Err(durable_write_error(
+                    let mut terminal_error = durable_write_error(
                         "pending_cleanup_marker",
                         error(
                             ErrorCode::HostIoError,
                             Phase::Cleanup,
                             "invalid pending cleanup marker path",
                         ),
-                    ));
+                    );
+                    cleanup_errors.push(durable_write_error("pending_cleanup_marker", err));
+                    if let Err(journal_err) = self.append_wal(
+                        &journal,
+                        &JournalEntry::new(
+                            clock.now_unix(),
+                            &op_id,
+                            JournalEvent::OutcomeFailed {
+                                error: terminal_error.clone(),
+                            },
+                        ),
+                    ) {
+                        terminal_error = durable_write_error("journal", journal_err);
+                    }
+                    if let Err(journal_err) = self.append_wal(
+                        &journal,
+                        &JournalEntry::new(
+                            clock.now_unix(),
+                            &op_id,
+                            JournalEvent::OpCompleted {
+                                status: String::from("failed"),
+                                error_code: Some(terminal_error.code),
+                            },
+                        ),
+                    ) {
+                        terminal_error = durable_write_error("journal", journal_err);
+                    }
+                    return Err(terminal_error);
                 }
             };
             let marker = redactor.scrub_text_values(&json!({
@@ -3235,45 +3294,75 @@ impl Engine {
         match sealed {
             Ok(sealed) => {
                 outcome.bundle_path = Some(sealed.path);
-                if pending_recorded {
-                    let committed = serde_json::to_value(&outcome)
-                        .map_err(|err| {
-                            durable_write_error(
-                                "journal_outcome_committed",
-                                error(
-                                    ErrorCode::HarnessInternalError,
-                                    Phase::Report,
-                                    format!("serialize committed outcome: {err}"),
-                                ),
-                            )
-                        })
-                        .and_then(|value| {
-                            self.append_wal(
-                                &journal,
-                                &JournalEntry::new(
-                                    clock.now_unix(),
-                                    &op_id,
-                                    JournalEvent::OutcomeCommitted { outcome: value },
-                                ),
-                            )
-                            .map_err(|err| durable_write_error("journal_outcome_committed", err))
-                        });
-                    committed?;
-                    let _ignored = ledger.materialize_from_journal(&journal);
-                    let journal_status = if cleanup_ok { "completed" } else { "failed" };
-                    let journal_error_code = sorted_errors.first().map(|item| item.code);
-                    self.append_wal(
-                        &journal,
-                        &JournalEntry::new(
-                            clock.now_unix(),
-                            &op_id,
-                            JournalEvent::OpCompleted {
-                                status: journal_status.to_owned(),
-                                error_code: journal_error_code,
-                            },
-                        ),
-                    )
-                    .map_err(|err| durable_write_error("journal_op_completed", err))?;
+                let committed = serde_json::to_value(&outcome)
+                    .map_err(|err| {
+                        durable_write_error(
+                            "journal_outcome_committed",
+                            error(
+                                ErrorCode::HarnessInternalError,
+                                Phase::Report,
+                                format!("serialize committed outcome: {err}"),
+                            ),
+                        )
+                    })
+                    .and_then(|value| {
+                        self.append_wal(
+                            &journal,
+                            &JournalEntry::new(
+                                clock.now_unix(),
+                                &op_id,
+                                JournalEvent::OutcomeCommitted { outcome: value },
+                            ),
+                        )
+                        .map_err(|err| durable_write_error("journal_outcome_committed", err))
+                    });
+                match committed {
+                    Ok(()) => {
+                        let _ignored = ledger.materialize_from_journal(&journal);
+                        let journal_status = if cleanup_ok { "completed" } else { "failed" };
+                        let journal_error_code = sorted_errors.first().map(|item| item.code);
+                        self.append_wal(
+                            &journal,
+                            &JournalEntry::new(
+                                clock.now_unix(),
+                                &op_id,
+                                JournalEvent::OpCompleted {
+                                    status: journal_status.to_owned(),
+                                    error_code: journal_error_code,
+                                },
+                            ),
+                        )
+                        .map_err(|err| durable_write_error("journal_op_completed", err))?;
+                    }
+                    Err(err) if pending_recorded => return Err(err),
+                    Err(_) => {
+                        let failure = error(
+                            ErrorCode::HostEvidenceWriteFailed,
+                            Phase::Report,
+                            "sealed bundle could not be committed after pending outcome failure",
+                        );
+                        let _ignored = self.append_wal(
+                            &journal,
+                            &JournalEntry::new(
+                                clock.now_unix(),
+                                &op_id,
+                                JournalEvent::OutcomeFailed {
+                                    error: failure.clone(),
+                                },
+                            ),
+                        );
+                        let _ignored = self.append_wal(
+                            &journal,
+                            &JournalEntry::new(
+                                clock.now_unix(),
+                                &op_id,
+                                JournalEvent::OpCompleted {
+                                    status: String::from("failed"),
+                                    error_code: Some(failure.code),
+                                },
+                            ),
+                        );
+                    }
                 }
             }
             Err(mut seal_err) => {
@@ -3839,9 +3928,20 @@ impl Engine {
         let journal = Journal::new(self.roots.journal_path());
         let host_lease = HostLease::new(self.roots.host_lease_path());
         let Some(host_claim) = host_lease.try_claim()? else {
+            let holder = host_lease.status(now_unix).ok().flatten();
+            let recovered_staging = stage_core::evidence_v2::recover_staging(
+                &self.roots.evidence_root,
+                now_unix,
+                stale_staging_secs,
+            )?;
             return Ok(RecoveryReport {
-                recovered_staging: Vec::new(),
+                recovered_staging,
                 recovered_operations: Vec::new(),
+                skipped: vec![RecoverySkip {
+                    stage: String::from("*"),
+                    reason: String::from("host_claim_held"),
+                    holder: holder.and_then(|item| serde_json::to_value(item).ok()),
+                }],
             });
         };
         let pending = journal.pending_operations()?;
@@ -3861,9 +3961,12 @@ impl Engine {
         }
         let recovery_owner = format!("recovery:{}", std::process::id());
         let mut held_locks = Vec::new();
+        let mut skipped: Vec<RecoverySkip> = Vec::new();
+        let mut skipped_stages: BTreeSet<String> = BTreeSet::new();
         for stage in &stages {
             let slot = format!("recovery:{stage}");
             let stage_lock = StageLock::new(&self.roots.runtime_root, stage)?;
+            let lock_holder = stage_lock.holder().ok().flatten();
             match stage_lock.acquire(
                 &recovery_owner,
                 &slot,
@@ -3880,14 +3983,21 @@ impl Engine {
                             | ErrorCode::PolicyLeaseOwnerMismatch
                     ) =>
                 {
-                    return Ok(RecoveryReport {
-                        recovered_staging: Vec::new(),
-                        recovered_operations: Vec::new(),
+                    let Some(holder) = lock_holder else {
+                        return Err(err);
+                    };
+                    skipped.push(RecoverySkip {
+                        stage: stage.clone(),
+                        reason: String::from("stage_lock_busy"),
+                        holder: serde_json::to_value(holder).ok(),
                     });
+                    skipped_stages.insert(stage.clone());
+                    continue;
                 }
                 Err(err) => return Err(err),
             }
             let workspace_lock = StageLock::workspace(&self.roots.runtime_root, stage)?;
+            let workspace_holder = workspace_lock.holder().ok().flatten();
             match workspace_lock.acquire(
                 &recovery_owner,
                 &slot,
@@ -3904,10 +4014,17 @@ impl Engine {
                             | ErrorCode::PolicyLeaseOwnerMismatch
                     ) =>
                 {
-                    return Ok(RecoveryReport {
-                        recovered_staging: Vec::new(),
-                        recovered_operations: Vec::new(),
+                    let Some(holder) = workspace_holder else {
+                        return Err(err);
+                    };
+                    skipped.push(RecoverySkip {
+                        stage: stage.clone(),
+                        reason: String::from("workspace_lock_busy"),
+                        holder: serde_json::to_value(holder).ok(),
                     });
+                    skipped_stages.insert(stage.clone());
+                    held_locks.push(stage_lock);
+                    continue;
                 }
                 Err(err) => return Err(err),
             }
@@ -3935,7 +4052,10 @@ impl Engine {
             }
             Err(err) => return Err(err.clone()),
         }
-        for stage in &stages {
+        for stage in stages
+            .iter()
+            .filter(|stage| !skipped_stages.contains(*stage))
+        {
             let runtime_path = self.roots.stage_runtime_path(stage)?;
             let store = RuntimeStore::new(runtime_path);
             let _runtime = self.load_runtime(&journal, &store, stage, now_unix, true)?;
@@ -3948,6 +4068,9 @@ impl Engine {
         )?;
         let mut recovered_operations = Vec::new();
         for op in pending {
+            if skipped_stages.contains(&op.stage) {
+                continue;
+            }
             if let Some(recovered) = self.recover_operation(&op, &journal, &host_claim, now_unix)? {
                 recovered_operations.push(recovered);
             }
@@ -3956,6 +4079,7 @@ impl Engine {
         Ok(RecoveryReport {
             recovered_staging,
             recovered_operations,
+            skipped,
         })
     }
 
@@ -4051,8 +4175,42 @@ impl Engine {
                                     }
                                 }
                                 if let Ok(marker) = self.roots.pending_cleanup_path(&op.run_id) {
-                                    if marker.exists() {
-                                        let _ignored = fs::remove_file(&marker);
+                                    if let Err(err) = fs::remove_file(&marker) {
+                                        if err.kind() != std::io::ErrorKind::NotFound {
+                                            errors.push(durable_write_error(
+                                                "recovery_marker_remove",
+                                                error(
+                                                    ErrorCode::HostIoError,
+                                                    Phase::Cleanup,
+                                                    format!("remove pending marker: {err}"),
+                                                ),
+                                            ));
+                                        }
+                                    }
+                                }
+                            } else if let Ok(marker) = self.roots.pending_cleanup_path(&op.run_id) {
+                                if !marker.exists() {
+                                    let marker_value = json!({
+                                        "schema_version": 1,
+                                        "kind": "pending_cleanup",
+                                        "run_id": op.run_id,
+                                        "mode": op.mode,
+                                        "created_at": format_timestamp(now_unix),
+                                        "errors": [{"code": "cleanup.incomplete", "message": "recovered sealed outcome cleanup was not verified"}],
+                                        "failed_steps": ["recovery"],
+                                        "partial_state": PartialState::present(
+                                            "recovered sealed outcome cleanup was not verified",
+                                            vec![String::from("stage.up"), String::from("stage.test")],
+                                        ),
+                                    });
+                                    if let Ok(text) = serde_json::to_string_pretty(&marker_value) {
+                                        if let Err(err) = stage_core::evidence_v2::write_atomic(
+                                            &marker,
+                                            text.as_bytes(),
+                                        ) {
+                                            errors
+                                                .push(durable_write_error("recovery_marker", err));
+                                        }
                                     }
                                 }
                             }
@@ -4262,8 +4420,17 @@ impl Engine {
         }
         if cleanup_verified {
             if let Ok(marker) = self.roots.pending_cleanup_path(&op.run_id) {
-                if marker.exists() {
-                    let _ignored = fs::remove_file(&marker);
+                if let Err(err) = fs::remove_file(&marker) {
+                    if err.kind() != std::io::ErrorKind::NotFound {
+                        errors.push(durable_write_error(
+                            "recovery_marker_remove",
+                            error(
+                                ErrorCode::HostIoError,
+                                Phase::Cleanup,
+                                format!("remove pending marker: {err}"),
+                            ),
+                        ));
+                    }
                 }
             }
             if let Some(holder) = host_claim.holder() {

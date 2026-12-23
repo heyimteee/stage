@@ -134,7 +134,9 @@ fn repair_ledger_tail(path: &Path) -> Result<(), StageError> {
             .map_err(|error| ledger_error(format!("truncate torn process ledger tail: {error}")))?;
     }
     file.sync_all()
-        .map_err(|error| ledger_error(format!("sync repaired process ledger: {error}")))
+        .map_err(|error| ledger_error(format!("sync repaired process ledger: {error}")))?;
+    crate::durable::observe("process_ledger.tail_repair");
+    Ok(())
 }
 
 fn now_unix() -> u64 {
