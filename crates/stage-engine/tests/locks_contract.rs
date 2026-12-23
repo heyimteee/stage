@@ -316,3 +316,51 @@ fn concurrent_host_lease_and_stage_lock_acquire_have_single_winner() {
     assert!(lock.holder().unwrap().is_none());
     cleanup(&root);
 }
+
+#[test]
+fn status_and_holder_probe_live_flock_not_stale_metadata() {
+    let root = temp_root("stale-probe");
+    let host_path = root.join("host.lease.json");
+    let lease = HostLease::new(&host_path);
+    let probe = Probe::default();
+    lease
+        .acquire("alpha:op-1", "op-1", "alpha", "stage.test", 60, 100, &probe)
+        .unwrap();
+    assert!(lease.status(100).unwrap().is_some());
+    // Simulate a crashed process: metadata remains, kernel claim is gone.
+    let metadata = fs::read_to_string(&host_path).unwrap();
+    drop(lease);
+    fs::write(&host_path, &metadata).unwrap();
+    let crashed = HostLease::new(&host_path);
+    assert!(crashed.status(100).unwrap().is_none());
+    assert!(!crashed.claim_held().unwrap());
+
+    let lock = StageLock::new(&root, "demo").unwrap();
+    let held = lock.acquire("op-1", "op-1", 4242, 100, &probe).unwrap();
+    assert_eq!(lock.holder().unwrap().unwrap().op_id, held.op_id);
+    let lock_path = lock.path().to_path_buf();
+    let lock_text = fs::read_to_string(&lock_path).unwrap();
+    drop(lock);
+    fs::write(&lock_path, lock_text).unwrap();
+    let crashed_lock = StageLock::new(&root, "demo").unwrap();
+    assert!(crashed_lock.holder().unwrap().is_none());
+    cleanup(&root);
+}
+
+#[test]
+fn non_local_filesystem_kinds_are_refused_with_canonical_error() {
+    use stage_engine::locks::{ensure_local_filesystem, reject_non_local_filesystem};
+    let root = temp_root("fs");
+    ensure_local_filesystem(&root).unwrap();
+    for kind in ["nfs", "nfs4", "cifs", "smbfs", "afpfs", "fuse.sshfs", "9p"] {
+        let error = reject_non_local_filesystem(&root, kind).unwrap_err();
+        assert_eq!(error.code, ErrorCode::HostIoError, "kind={kind}");
+        assert_eq!(error.phase, stage_core::error::Phase::Lease);
+        assert_eq!(error.details["reason"], "non_local_filesystem");
+        assert_eq!(error.details["filesystem"], kind);
+    }
+    for kind in ["apfs", "ext4", "tmpfs", "overlay"] {
+        reject_non_local_filesystem(&root, kind).unwrap();
+    }
+    cleanup(&root);
+}

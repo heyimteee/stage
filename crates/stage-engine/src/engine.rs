@@ -28,7 +28,7 @@ use stage_core::stagefile::schema::RetryOn;
 use stage_core::stagefile::LoadedStagefile;
 
 use crate::journal::{IdempotencyLedger, Journal, JournalEntry, JournalEvent, PendingOperation};
-use crate::locks::{HostLease, StageLock};
+use crate::locks::{ensure_local_filesystem, HostLease, StageLock};
 use crate::platform::{
     missing_capabilities_error, requirements_for_tests, Clock, HelperOperation, HelperRequest,
     OpContext, PlatformBundle, PlatformInfo, SessionBinding, ViewerBinding,
@@ -795,11 +795,23 @@ impl Engine {
         &self.roots
     }
 
+    fn ensure_local_roots(&self) -> Result<(), StageError> {
+        for root in [
+            &self.roots.runtime_root,
+            &self.roots.evidence_root,
+            &self.roots.state_root,
+        ] {
+            ensure_local_filesystem(root)?;
+        }
+        Ok(())
+    }
+
     pub fn platform(&self) -> &PlatformBundle {
         &self.platform
     }
 
     pub fn run_test(&self, request: &TestRunRequest) -> Result<RunOutcome, StageError> {
+        self.ensure_local_roots()?;
         let selected = resolve_selection(&request.plan, &request.selection)?;
         if !request.plan.modes.allowed.contains(&request.mode) {
             return Err(error(
@@ -3466,6 +3478,7 @@ impl Engine {
         now_unix: u64,
         stale_staging_secs: u64,
     ) -> Result<RecoveryReport, StageError> {
+        self.ensure_local_roots()?;
         let recovered_staging = stage_core::evidence_v2::recover_staging(
             &self.roots.evidence_root,
             now_unix,

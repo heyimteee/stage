@@ -45,6 +45,153 @@ fn io_error(message: impl Into<String>) -> StageError {
     StageError::new(ErrorCode::HostIoError, Phase::Lease, message)
 }
 
+fn is_non_local_filesystem_kind(kind: &str) -> bool {
+    let lower = kind.trim().to_ascii_lowercase();
+    lower.starts_with("nfs")
+        || lower.contains("cifs")
+        || lower.contains("smb")
+        || lower.starts_with("afp")
+        || lower.contains("webdav")
+        || lower.contains("davfs")
+        || lower.contains("sshfs")
+        || lower.contains("rclone")
+        || lower.contains("gluster")
+        || lower.contains("ceph")
+        || lower.contains("lustre")
+        || lower.contains("gpfs")
+        || lower.contains("beegfs")
+        || lower.contains("fuse.s3")
+        || lower.contains("fuse.gcs")
+        || lower.starts_with("9p")
+        || lower.contains("v9fs")
+}
+
+pub fn reject_non_local_filesystem(path: &Path, kind: &str) -> Result<(), StageError> {
+    if is_non_local_filesystem_kind(kind) {
+        let mut error = io_error(format!(
+            "filesystem '{kind}' at '{}' is not local; advisory locks require a local filesystem",
+            path.display()
+        ));
+        error.details = serde_json::json!({
+            "reason": "non_local_filesystem",
+            "filesystem": kind,
+            "path": path,
+        });
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn decode_mount_path(raw: &str) -> String {
+    raw.replace("\\040", " ")
+        .replace("\\011", "\t")
+        .replace("\\012", "\n")
+}
+
+#[cfg(target_os = "linux")]
+fn filesystem_kind(path: &Path) -> Result<String, StageError> {
+    let mounts = fs::read_to_string("/proc/mounts")
+        .map_err(|error| io_error(format!("read /proc/mounts: {error}")))?;
+    let target = path.to_string_lossy();
+    let mut best: Option<(usize, String)> = None;
+    for line in mounts.lines() {
+        let mut fields = line.split_whitespace();
+        let Some(_device) = fields.next() else {
+            continue;
+        };
+        let Some(mount_point) = fields.next() else {
+            continue;
+        };
+        let Some(kind) = fields.next() else {
+            continue;
+        };
+        let mount_point = decode_mount_path(mount_point);
+        let is_prefix = target == mount_point
+            || (mount_point == "/" && target.starts_with('/'))
+            || target
+                .strip_prefix(mount_point.as_str())
+                .is_some_and(|rest| rest.starts_with('/'));
+        if is_prefix
+            && best
+                .as_ref()
+                .is_none_or(|(len, _)| mount_point.len() > *len)
+        {
+            best = Some((mount_point.len(), kind.to_ascii_lowercase()));
+        }
+    }
+    match best {
+        Some((_, kind)) => Ok(kind),
+        None => Err(io_error(format!(
+            "no mount entry found for '{}'",
+            path.display()
+        ))),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn filesystem_kind(path: &Path) -> Result<String, StageError> {
+    #[cfg(target_os = "macos")]
+    let output = std::process::Command::new("stat")
+        .args(["-f", "%T"])
+        .arg(path)
+        .output();
+    #[cfg(not(target_os = "macos"))]
+    return Ok(String::from("local"));
+    #[cfg(target_os = "macos")]
+    {
+        let output = output.map_err(|error| io_error(format!("probe filesystem type: {error}")))?;
+        if !output.status.success() {
+            return Err(io_error(format!(
+                "probe filesystem type: stat exited with {}",
+                output.status
+            )));
+        }
+        let kind = String::from_utf8_lossy(&output.stdout)
+            .trim()
+            .to_ascii_lowercase();
+        if kind.is_empty() {
+            return Err(io_error(format!(
+                "probe filesystem type returned no type for '{}'",
+                path.display()
+            )));
+        }
+        Ok(kind)
+    }
+}
+
+pub fn ensure_local_filesystem(path: &Path) -> Result<(), StageError> {
+    let existing = path
+        .ancestors()
+        .find(|candidate| candidate.exists())
+        .ok_or_else(|| io_error(format!("no existing ancestor for '{}'", path.display())))?;
+    let canonical = existing.canonicalize().map_err(|error| {
+        io_error(format!(
+            "canonicalize '{}' for filesystem check: {error}",
+            existing.display()
+        ))
+    })?;
+    let kind = filesystem_kind(&canonical)?;
+    reject_non_local_filesystem(&canonical, &kind)
+}
+
+fn probe_claim_lock(claim_path: &Path) -> Result<bool, StageError> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true);
+    let file = match options.open(claim_path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(io_error(format!("open lock claim for probe: {error}"))),
+    };
+    match file.try_lock() {
+        Ok(()) => {
+            let _ignored = file.unlock();
+            Ok(false)
+        }
+        Err(TryLockError::WouldBlock) => Ok(true),
+        Err(TryLockError::Error(error)) => Err(io_error(format!("probe lock claim: {error}"))),
+    }
+}
+
 fn read_holder_lenient(path: &Path) -> Option<LeaseHolder> {
     let text = fs::read_to_string(path).ok()?;
     serde_json::from_str::<LeaseHolder>(&text).ok()
@@ -232,28 +379,17 @@ impl HostLease {
     }
 
     pub fn status(&self, _now_unix: u64) -> Result<Option<LeaseHolder>, StageError> {
+        if !self.path.is_file() {
+            return Ok(None);
+        }
+        if !probe_claim_lock(&self.claim_path())? {
+            return Ok(None);
+        }
         Ok(read_holder_lenient(&self.path))
     }
 
     pub fn claim_held(&self) -> Result<bool, StageError> {
-        let claim_path = self.claim_path();
-        let mut options = OpenOptions::new();
-        options.read(true).write(true);
-        let file = match options.open(&claim_path) {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-            Err(error) => return Err(io_error(format!("open host lease claim: {error}"))),
-        };
-        match file.try_lock() {
-            Ok(()) => {
-                let _ignored = file.unlock();
-                Ok(false)
-            }
-            Err(TryLockError::WouldBlock) => Ok(true),
-            Err(TryLockError::Error(error)) => {
-                Err(io_error(format!("probe host lease claim: {error}")))
-            }
-        }
+        probe_claim_lock(&self.claim_path())
     }
 
     pub fn try_claim(&self) -> Result<Option<HostClaimGuard>, StageError> {
@@ -301,6 +437,7 @@ impl HostLease {
                 "lease reason must not be empty",
             ));
         }
+        ensure_local_filesystem(&self.path)?;
         let mut guard = self
             .claim
             .lock()
@@ -512,7 +649,27 @@ impl StageLock {
         if let Some((_, holder)) = guard.as_ref() {
             return Ok(Some(holder.clone()));
         }
-        Ok(read_lock_holder_lenient(&self.path))
+        drop(guard);
+        if !self.path.is_file() {
+            return Ok(None);
+        }
+        let mut options = OpenOptions::new();
+        options.read(true).write(true);
+        let file = match options.open(&self.path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(io_error(format!("open stage lock for probe: {error}"))),
+        };
+        match file.try_lock() {
+            Ok(()) => {
+                let _ignored = file.unlock();
+                Ok(None)
+            }
+            Err(TryLockError::WouldBlock) => Ok(read_lock_holder_lenient(&self.path)),
+            Err(TryLockError::Error(error)) => {
+                Err(io_error(format!("probe stage lock claim: {error}")))
+            }
+        }
     }
 
     pub fn acquire(
@@ -523,6 +680,7 @@ impl StageLock {
         now_unix: u64,
         _probe: &dyn ProcessProbe,
     ) -> Result<LockHolder, StageError> {
+        ensure_local_filesystem(&self.path)?;
         let mut guard = self
             .held
             .lock()
