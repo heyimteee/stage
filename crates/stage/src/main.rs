@@ -312,6 +312,22 @@ enum Cmd {
         #[arg(long)]
         profile: Option<String>,
     },
+    /// Run a managed test lifecycle through a mode backend and seal evidence v2
+    Test {
+        #[arg(short = 'f', long)]
+        file: Option<PathBuf>,
+        #[arg(long)]
+        mode: Option<String>,
+        #[arg(long)]
+        profile: Option<String>,
+        #[arg(long)]
+        idempotency_key: Option<String>,
+        /// Platform backend selection (explicit; fake requires the dev fake-backend feature)
+        #[arg(long)]
+        backend: Option<String>,
+        /// Optional test names to run (defaults to all tests in plan order)
+        tests: Vec<String>,
+    },
     /// Run the viewer daemon in the foreground
     Daemon,
 }
@@ -1687,6 +1703,240 @@ fn cmd_plan(cli: &Cli, args: &PlanArgs<'_>) -> Result<i32> {
     }
 }
 
+struct TestArgs<'a> {
+    file: Option<&'a Path>,
+    mode: Option<&'a str>,
+    profile: Option<&'a str>,
+    idempotency_key: Option<&'a str>,
+    backend: Option<&'a str>,
+    tests: &'a [String],
+}
+
+fn backend_unavailable_error(
+    message: impl Into<String>,
+    mode: Option<ModeId>,
+    backend: Option<&str>,
+) -> StageError {
+    let mut error = StageError::new(
+        ErrorCode::CapabilityModeUnavailable,
+        Phase::Preflight,
+        message,
+    );
+    error.details = json!({
+        "mode": mode,
+        "backend": backend,
+        "available_backends": if cfg!(feature = "fake-backend") { vec!["fake"] } else { Vec::<&str>::new() },
+    });
+    error
+}
+
+#[allow(clippy::result_large_err)]
+fn select_backend(
+    backend: Option<&str>,
+    mode: ModeId,
+) -> std::result::Result<stage_engine::platform::PlatformBundle, StageError> {
+    match backend {
+        Some("fake") => {
+            #[cfg(feature = "fake-backend")]
+            {
+                if mode != ModeId::Twin {
+                    return Err(backend_unavailable_error(
+                        "fake backend supports only the twin mode and never other modes",
+                        Some(mode),
+                        Some("fake"),
+                    ));
+                }
+                Ok(stage_testkit::FakePlatform::with_system_clock().bundle())
+            }
+            #[cfg(not(feature = "fake-backend"))]
+            {
+                Err(backend_unavailable_error(
+                    "fake backend is not compiled into this build; it requires the dev cargo feature 'fake-backend'",
+                    Some(mode),
+                    Some("fake"),
+                ))
+            }
+        }
+        Some(other) => Err(backend_unavailable_error(
+            format!("unknown or unavailable platform backend '{other}'"),
+            Some(mode),
+            Some(other),
+        )),
+        None => Err(backend_unavailable_error(
+            "no platform backend is available for this build; Stage fails closed rather than selecting a backend implicitly",
+            Some(mode),
+            None,
+        )),
+    }
+}
+
+fn format_test_human(value: &Value) -> String {
+    format!(
+        "test run {} mode={} result={} cleanup={} bundle={}",
+        value["run_id"].as_str().unwrap_or("-"),
+        value["mode"].as_str().unwrap_or("-"),
+        value["work_result"].as_str().unwrap_or("-"),
+        value["cleanup"]["status"].as_str().unwrap_or("-"),
+        value["evidence"]["bundle_id"].as_str().unwrap_or("-"),
+    )
+}
+
+fn cmd_test(cli: &Cli, args: TestArgs<'_>) -> Result<i32> {
+    let parsed_mode = match args.mode {
+        Some(text) => match parse_mode_arg(text, "/modes") {
+            Ok(mode) => Some(mode),
+            Err(error) => {
+                let envelope = plan_manifest_failure("stage.test", None, error);
+                return Ok(print_envelope(cli, &envelope, |_| String::new()));
+            }
+        },
+        None => None,
+    };
+    let loaded = match manifest_file(args.file) {
+        Ok(loaded) => loaded,
+        Err(error) => {
+            let envelope = plan_manifest_failure(
+                "stage.test",
+                parsed_mode.map(|mode| mode.to_string()),
+                error,
+            );
+            return Ok(print_envelope(cli, &envelope, |_| String::new()));
+        }
+    };
+    let mut overrides = Vec::new();
+    if args.file.is_some() || std::env::var_os("STAGE_FILE").is_some() {
+        overrides.push(PlanOverride {
+            field: String::from("file"),
+            source: if args.file.is_some() {
+                OverrideSource::Cli
+            } else {
+                OverrideSource::Env
+            },
+            value: json!(loaded.display_path),
+        });
+    }
+    if let Some(mode) = parsed_mode {
+        overrides.push(PlanOverride {
+            field: String::from("modes"),
+            source: OverrideSource::Cli,
+            value: json!([mode.to_string()]),
+        });
+    }
+    if let Some(profile) = args.profile {
+        overrides.push(PlanOverride {
+            field: String::from("profile"),
+            source: OverrideSource::Cli,
+            value: json!(profile),
+        });
+    }
+    let options = PlanOptions {
+        modes: parsed_mode.map(|mode| vec![mode]),
+        profile: args.profile.map(str::to_owned),
+        overrides,
+        ..PlanOptions::default()
+    };
+    let outcome = match stage_project::build_plan(&loaded, &options) {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            let envelope = plan_manifest_failure(
+                "stage.test",
+                parsed_mode.map(|mode| mode.to_string()),
+                error,
+            );
+            return Ok(print_envelope(cli, &envelope, |_| String::new()));
+        }
+    };
+    if !outcome.errors.is_empty() {
+        let mode_context = if outcome.plan.requested.modes.len() == 1 {
+            Some(outcome.plan.requested.modes[0].to_string())
+        } else {
+            parsed_mode.map(|mode| mode.to_string())
+        };
+        let plan_value = serde_json::to_value(&outcome.plan).unwrap_or(Value::Null);
+        let envelope =
+            failure_envelope("stage.test", mode_context, outcome.errors, Some(plan_value));
+        return Ok(print_envelope(cli, &envelope, |_| String::new()));
+    }
+    let plan = outcome.plan;
+    let mode = match parsed_mode {
+        Some(mode) => mode,
+        None if plan.requested.modes.len() == 1 => plan.requested.modes[0],
+        None => {
+            let stage_error = StageError::new(
+                ErrorCode::ConfigModeAmbiguous,
+                Phase::Plan,
+                "plan requested multiple modes; pass --mode for stage test",
+            );
+            let envelope = failure_envelope("stage.test", None, vec![stage_error], None);
+            return Ok(print_envelope(cli, &envelope, |_| String::new()));
+        }
+    };
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let run_id =
+        stage_core::evidence_v2::new_run_id(now_unix, &format!("{}-{nanos}", std::process::id()));
+    let platform_bundle = match select_backend(args.backend, mode) {
+        Ok(bundle) => bundle,
+        Err(error) => {
+            let ctx = RunContext::new(&run_id, "stage.test").with_mode(Some(mode.to_string()));
+            let envelope = ErrorEnvelope::failure(
+                ctx,
+                vec![error],
+                CleanupReport::not_required(),
+                PartialState::none(),
+            );
+            return Ok(print_envelope(cli, &envelope, |_| String::new()));
+        }
+    };
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    signal_hook::flag::register(signal_hook::consts::SIGINT, cancel_flag.clone())
+        .map_err(|error| anyhow!("install SIGINT handler: {error}"))?;
+    signal_hook::flag::register(signal_hook::consts::SIGTERM, cancel_flag.clone())
+        .map_err(|error| anyhow!("install SIGTERM handler: {error}"))?;
+    let cancel_closure = {
+        let flag = cancel_flag.clone();
+        Arc::new(move || flag.load(Ordering::SeqCst))
+    };
+    let engine = stage_engine::engine::Engine::new(
+        stage_engine::roots::EngineRoots::from_env(),
+        platform_bundle,
+    );
+    let request = stage_engine::engine::TestRunRequest {
+        run_id: run_id.clone(),
+        stage: loaded.manifest.name.clone(),
+        mode,
+        owner: format!("cli:{}", std::process::id()),
+        correlation_id: None,
+        idempotency_key: args.idempotency_key.map(str::to_owned),
+        loaded: loaded.clone(),
+        plan: plan.clone(),
+        profile: plan.requested.profile.clone(),
+        selection: args.tests.to_vec(),
+        lockfile_sha256: plan.lock.sha256.clone(),
+        lease_ttl_secs: 3600,
+        cancel: Some(cancel_closure),
+    };
+    match engine.run_test(&request) {
+        Ok(outcome) => Ok(print_envelope(cli, &outcome.envelope, format_test_human)),
+        Err(error) => {
+            let ctx = RunContext::new(&run_id, "stage.test").with_mode(Some(mode.to_string()));
+            let envelope = ErrorEnvelope::failure(
+                ctx,
+                vec![error],
+                CleanupReport::not_required(),
+                PartialState::none(),
+            );
+            Ok(print_envelope(cli, &envelope, |_| String::new()))
+        }
+    }
+}
+
 fn cmd_doctor(
     cli: &Cli,
     config_path: Option<&Path>,
@@ -2319,6 +2569,10 @@ fn expand_includes(f: &std::path::Path, depth: u32) -> Result<String> {
     Ok(out)
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "production wait and retry polling backoff"
+)]
 fn wait_runner(cfg: &Config, secs: u64) -> Result<()> {
     let start = Instant::now();
     loop {
@@ -2343,6 +2597,10 @@ fn stage_locked(cfg: &Config) -> Result<bool> {
 }
 
 /// Unlock the stage if it is locked; verified afterwards.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "production wait and retry polling backoff"
+)]
 fn ensure_unlocked(cfg: &Config) -> Result<bool> {
     if !stage_locked(cfg)? {
         return Ok(false);
@@ -2360,6 +2618,10 @@ fn ensure_unlocked(cfg: &Config) -> Result<bool> {
 /// Privacy prompts ("X would like to control this Mac") in the stage's foreground change which
 /// app owns the menu bar and disturb focus-sensitive tests. Deny every queued one (they cascade
 /// 29 pt apart; Deny sits at +413,+149 pt from the dialog's origin) and report how many.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "production wait and retry polling backoff"
+)]
 fn clear_prompts(cfg: &Config) -> Result<u32> {
     let mut denied = 0;
     for _ in 0..60 {
@@ -2448,6 +2710,10 @@ fn stage_login_epoch(cfg: &Config) -> Result<Option<u64>> {
 /// Dismiss the system alerts a stage login re-posts ("App Background Activity", "Extensions
 /// Added": they persist even under Do Not Disturb; SPEC fact 19): hover the top alert and click its
 /// close button, which sits at the same place for each next alert. Verified by the window list.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "production wait and retry polling backoff"
+)]
 fn clear_notifications(cfg: &Config) -> Result<u32> {
     let mut dismissed = 0;
     for _ in 0..25 {
@@ -2505,6 +2771,10 @@ fn restore_front(cfg: &Config) -> Result<()> {
     Ok(())
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "production wait and retry polling backoff"
+)]
 fn cmd_up(cfg: &Config) -> Result<Value> {
     let tag = stage_core::stamp();
     let state_before = machine_state(cfg)?;
@@ -2723,6 +2993,10 @@ pub fn running_jobs(cfg: &Config) -> Result<Vec<String>> {
         .collect())
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "production wait and retry polling backoff"
+)]
 fn cmd_down(cfg: &Config, force: bool) -> Result<Value> {
     if !force {
         let jobs = running_jobs(cfg)?;
@@ -2779,6 +3053,7 @@ fn command_operation(cmd: &Cmd) -> &'static str {
         Cmd::Plan { .. } => "stage.plan",
         Cmd::Validate { .. } => "stage.validate",
         Cmd::Lock { .. } => "stage.lock",
+        Cmd::Test { .. } => "stage.test",
         Cmd::Doctor { .. } => "stage.doctor",
         _ => "stage",
     }
@@ -2874,6 +3149,27 @@ fn real_main(cli: &Cli) -> Result<i32> {
     {
         return cmd_lock(cli, file.as_deref(), mode.as_deref(), profile.as_deref());
     }
+    if let Cmd::Test {
+        file,
+        mode,
+        profile,
+        idempotency_key,
+        backend,
+        tests,
+    } = &cli.cmd
+    {
+        return cmd_test(
+            cli,
+            TestArgs {
+                file: file.as_deref(),
+                mode: mode.as_deref(),
+                profile: profile.as_deref(),
+                idempotency_key: idempotency_key.as_deref(),
+                backend: backend.as_deref(),
+                tests,
+            },
+        );
+    }
     if let Cmd::Plan {
         file,
         mode,
@@ -2905,6 +3201,7 @@ fn real_main(cli: &Cli) -> Result<i32> {
         Cmd::Plan { .. } => bail!("plan command must be handled before loading config"),
         Cmd::Validate { .. } => bail!("validate command must be handled before loading config"),
         Cmd::Lock { .. } => bail!("lock command must be handled before loading config"),
+        Cmd::Test { .. } => bail!("test command must be handled before loading config"),
         Cmd::Evidence { action } => match action {
             EvidenceCmd::List { kind, limit } => {
                 let filter = match kind.as_str() {

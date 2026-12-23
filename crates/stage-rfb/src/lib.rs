@@ -898,6 +898,10 @@ impl Viewer {
     }
 
     /// Move, wait 150 ms, button 1 down, wait 80 ms, button up.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "RFB input gesture pacing requires inter-event timing"
+    )]
     pub fn click(&self, x: u16, y: u16) -> Result<(), Error> {
         self.pointer(x, y, 0)?;
         thread::sleep(Duration::from_millis(150));
@@ -908,6 +912,10 @@ impl Viewer {
 
     /// Button 1 down at (x1,y1), `steps` interpolated moves with button 1
     /// held (~16 ms apart), then button up at (x2,y2).
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "RFB input gesture pacing requires inter-event timing"
+    )]
     pub fn drag(&self, x1: u16, y1: u16, x2: u16, y2: u16, steps: u32) -> Result<(), Error> {
         let steps = steps.max(1);
         self.pointer(x1, y1, 1)?;
@@ -921,6 +929,10 @@ impl Viewer {
     }
 
     /// Press and release a keysym with 30 ms gaps.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "RFB input gesture pacing requires inter-event timing"
+    )]
     pub fn key(&self, keysym: u32) -> Result<(), Error> {
         self.send_key(true, keysym)?;
         thread::sleep(Duration::from_millis(30));
@@ -930,6 +942,10 @@ impl Viewer {
     }
 
     /// Type ASCII text; shifted characters are wrapped in Shift_L down/up.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "RFB input gesture pacing requires inter-event timing"
+    )]
     pub fn type_text(&self, text: &str) -> Result<(), Error> {
         if !text.is_ascii() {
             return Err(Error::Protocol("type_text expects ASCII text".to_string()));
@@ -950,6 +966,10 @@ impl Viewer {
 
     /// E.g. "Command+space", "Command+Shift+4", "Control+a": hold the
     /// modifiers (in order), tap the last key, release modifiers reversed.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "RFB input gesture pacing requires inter-event timing"
+    )]
     pub fn combo(&self, spec: &str) -> Result<(), Error> {
         let parts: Vec<&str> = spec.split('+').map(str::trim).collect();
         if parts.is_empty() || parts.iter().any(|p| p.is_empty()) {

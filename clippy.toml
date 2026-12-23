@@ -1,3 +1,7 @@
 allow-unwrap-in-tests = true
 allow-expect-in-tests = true
 allow-panic-in-tests = true
+
+disallowed-methods = [
+    { path = "std::thread::sleep", reason = "do not use wall-clock sleeps; synchronize on observable events. Genuine production backoff/polling or process-liveness tests need a narrow #[expect(clippy::disallowed_methods, reason = \"...\")]." },
+]

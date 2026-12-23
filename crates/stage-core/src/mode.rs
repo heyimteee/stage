@@ -828,7 +828,12 @@ fn capability_remediation(mode: ModeId, id: CapabilityId) -> String {
     }
 }
 
-fn observe_capability(mode: ModeId, id: CapabilityId, facts: &HostFacts) -> CapabilityObservation {
+fn observe_capability(
+    mode: ModeId,
+    id: CapabilityId,
+    facts: &HostFacts,
+    probe_sources: &[ObservationSource],
+) -> CapabilityObservation {
     let spec = id.spec();
     let declared = spec.modes.contains(&mode);
     if !declared {
@@ -857,7 +862,7 @@ fn observe_capability(mode: ModeId, id: CapabilityId, facts: &HostFacts) -> Capa
         ),
         CapabilitySource::FullSip => match facts
             .sip_posture
-            .value_from(HOST_PROBE_OBSERVATIONS)
+            .value_from(probe_sources)
             .copied()
         {
             None => CapabilityObservation::unprobed(
@@ -891,7 +896,7 @@ fn observe_capability(mode: ModeId, id: CapabilityId, facts: &HostFacts) -> Capa
         },
         CapabilitySource::PhysicalPanel => match facts
             .physical_panel
-            .value_from(HOST_PROBE_OBSERVATIONS)
+            .value_from(probe_sources)
         {
             Some(panel) if panel.physical && panel.builtin => CapabilityObservation {
                 available: true,
@@ -918,7 +923,7 @@ fn observe_capability(mode: ModeId, id: CapabilityId, facts: &HostFacts) -> Capa
         },
         CapabilitySource::HardwareNotch => match facts
             .physical_panel
-            .value_from(HOST_PROBE_OBSERVATIONS)
+            .value_from(probe_sources)
         {
             Some(panel) => match panel.notch {
                 Some(true) => CapabilityObservation {
@@ -1073,10 +1078,16 @@ fn mode_unprobed(
     )
 }
 
+fn facts_probed(facts: &HostFacts, sources: &[ObservationSource]) -> bool {
+    facts.sip_posture.value_from(sources).is_some()
+        || facts.physical_panel.value_from(sources).is_some()
+}
+
 fn mode_availability(
     mode: ModeId,
     spec: &ModeSpec,
     facts: &HostFacts,
+    probe_sources: &[ObservationSource],
 ) -> (
     ProbeState,
     Option<ErrorCode>,
@@ -1084,10 +1095,7 @@ fn mode_availability(
     Option<Remediation>,
 ) {
     let mode_facts = facts.mode_facts(mode);
-    let live_sip = facts
-        .sip_posture
-        .value_from(HOST_PROBE_OBSERVATIONS)
-        .copied();
+    let live_sip = facts.sip_posture.value_from(probe_sources).copied();
     if let Some(required) = spec.required_sip {
         if matches!(live_sip, Some(posture) if posture != SipPosture::Unknown && posture != required)
         {
@@ -1120,7 +1128,7 @@ fn mode_availability(
     }
     match spec.opt_in {
         OptInPolicy::None => {
-            if facts.probed() {
+            if facts_probed(facts, probe_sources) {
                 (ProbeState::Available, None, None, None)
             } else {
                 mode_unprobed(mode)
@@ -1147,7 +1155,9 @@ fn mode_availability(
                     remediation,
                 )
             }
-            Some(true) if facts.probed() => (ProbeState::Available, None, None, None),
+            Some(true) if facts_probed(facts, probe_sources) => {
+                (ProbeState::Available, None, None, None)
+            }
             _ => mode_unprobed(mode),
         },
         OptInPolicy::BareOperatorConsent => {
@@ -1202,7 +1212,7 @@ fn mode_availability(
             } else if enabled == Some(true)
                 && consent_valid == Some(true)
                 && login_safe_validated == Some(true)
-                && facts.probed()
+                && facts_probed(facts, probe_sources)
             {
                 (ProbeState::Available, None, None, None)
             } else {
@@ -1213,6 +1223,14 @@ fn mode_availability(
 }
 
 pub fn observe(mode: ModeId, facts: &HostFacts) -> ModeObservation {
+    observe_with_sources(mode, facts, HOST_PROBE_OBSERVATIONS)
+}
+
+fn observe_with_sources(
+    mode: ModeId,
+    facts: &HostFacts,
+    probe_sources: &[ObservationSource],
+) -> ModeObservation {
     let descriptor = descriptor(mode);
     let spec = mode.spec();
     let isolation = IsolationMetadata {
@@ -1222,7 +1240,7 @@ pub fn observe(mode: ModeId, facts: &HostFacts) -> ModeObservation {
     };
     let sip_posture = facts
         .sip_posture
-        .value_from(HOST_PROBE_OBSERVATIONS)
+        .value_from(probe_sources)
         .copied()
         .unwrap_or(SipPosture::Unknown);
     let sip_observed = sip_posture != SipPosture::Unknown;
@@ -1239,18 +1257,22 @@ pub fn observe(mode: ModeId, facts: &HostFacts) -> ModeObservation {
     };
     let mut capabilities = BTreeMap::new();
     for id in CapabilityId::ALL {
-        capabilities.insert(id.as_str().to_owned(), observe_capability(mode, *id, facts));
+        capabilities.insert(
+            id.as_str().to_owned(),
+            observe_capability(mode, *id, facts, probe_sources),
+        );
     }
     let mut display = spec.display;
     if spec.display.kind == DisplayKind::PhysicalPanel {
-        if let Some(panel) = facts.physical_panel.value_from(HOST_PROBE_OBSERVATIONS) {
+        if let Some(panel) = facts.physical_panel.value_from(probe_sources) {
             if let Some(observed_display) = &panel.display {
                 display = *observed_display;
             }
         }
     }
     let mut warnings = Vec::new();
-    let (status, reason_code, reason, remediation) = mode_availability(mode, spec, facts);
+    let (status, reason_code, reason, remediation) =
+        mode_availability(mode, spec, facts, probe_sources);
     let available = status == ProbeState::Available;
     if spec.required_sip.is_none() && sip_posture == SipPosture::Unknown {
         warnings.push(String::from(

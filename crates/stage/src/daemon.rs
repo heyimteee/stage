@@ -100,6 +100,10 @@ fn ensure_connected(cfg: &Config, sh: &Shared) -> Result<()> {
     Ok(())
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "production daemon retry and wait polling backoff"
+)]
 fn connect(cfg: &Config, sh: &Shared) -> Result<()> {
     let creds = Credentials {
         user: cfg.stage.account.clone(),
@@ -135,6 +139,10 @@ fn connect(cfg: &Config, sh: &Shared) -> Result<()> {
     Ok(())
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "production daemon retry and wait polling backoff"
+)]
 fn supervisor(cfg: Config, sh: Arc<Shared>) {
     // The viewer stays connected for as long as the stage is up. A dropped viewer leaves the stage
     // session's display unpresented: visible-tier apps then behave as if nothing were visible, a
@@ -311,6 +319,10 @@ fn error_reply(error: anyhow::Error) -> Value {
     })
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "production daemon retry and wait polling backoff"
+)]
 fn handle(cfg: &Config, sh: &Shared, req: &Value) -> Result<Value> {
     let op = req["op"].as_str().unwrap_or("");
     match op {
@@ -1079,6 +1091,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "production daemon retry and wait polling backoff"
+    )]
     fn write_control_plane_ops_round_trip_and_refusal_over_unix_socket() {
         let (cfg, root) = temp_cfg("write-e2e");
         let sh = shared();

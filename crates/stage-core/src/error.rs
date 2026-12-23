@@ -970,6 +970,17 @@ pub enum CleanupStatus {
     Failed,
 }
 
+impl CleanupStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CleanupStatus::NotRequired => "not_required",
+            CleanupStatus::Clean => "clean",
+            CleanupStatus::Degraded => "degraded",
+            CleanupStatus::Failed => "failed",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CleanupStepStatus {
@@ -1046,6 +1057,22 @@ impl ResidualState {
             || self.machine_state_drift.is_none()
     }
 
+    pub fn verified_clean(&self) -> bool {
+        self.session_present == Some(false)
+            && self.viewer_connected == Some(false)
+            && self.lease_held == Some(false)
+            && self
+                .jobs_running
+                .as_ref()
+                .is_some_and(std::vec::Vec::is_empty)
+            && self.labels_restored == Some(true)
+            && self.temp_secrets_removed == Some(true)
+            && self
+                .machine_state_drift
+                .as_ref()
+                .is_some_and(std::vec::Vec::is_empty)
+    }
+
     pub fn clean() -> Self {
         Self {
             session_present: Some(false),
@@ -1100,20 +1127,22 @@ impl CleanupReport {
     }
 
     pub fn clean(steps: Vec<CleanupStep>, residual: ResidualState) -> Self {
+        let verified = residual.verified_clean();
         Self {
             required: true,
             status: CleanupStatus::Clean,
-            verified: true,
+            verified,
             steps,
             residual,
         }
     }
 
     pub fn degraded(steps: Vec<CleanupStep>, residual: ResidualState) -> Self {
+        let verified = residual.verified_clean();
         Self {
             required: true,
             status: CleanupStatus::Degraded,
-            verified: true,
+            verified,
             steps,
             residual,
         }
@@ -1135,9 +1164,8 @@ impl CleanupReport {
         }
         self.verified
             && self.status != CleanupStatus::Failed
-            && self.residual.session_present.is_some()
-            && self.residual.lease_held.is_some()
-            && self.residual.labels_restored.is_some()
+            && !self.residual.has_unprobed()
+            && self.residual.verified_clean()
             && !self
                 .steps
                 .iter()
