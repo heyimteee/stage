@@ -40,6 +40,11 @@ count = 1
 
 [[finding]]
 path = "crates/stage-core/src/events.rs"
+pattern = "File::write_all"
+count = 1
+
+[[finding]]
+path = "crates/stage-core/src/events.rs"
 pattern = "OpenOptions::append"
 count = 1
 
@@ -219,17 +224,7 @@ pattern = "std::fs::remove_file"
 count = 1
 
 [[finding]]
-path = "crates/stage-engine/src/journal.rs"
-pattern = "File::set_len"
-count = 1
-
-[[finding]]
-path = "crates/stage-engine/src/journal.rs"
-pattern = "File::write"
-count = 1
-
-[[finding]]
-path = "crates/stage-engine/src/journal.rs"
+path = "crates/stage-engine/src/locks.rs"
 pattern = "OpenOptions::write"
 count = 1
 

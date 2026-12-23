@@ -1212,6 +1212,7 @@ fn durable_primitive_item(file_path: &str, function: &str) -> bool {
             | ("crates/stage-engine/src/journal.rs", "append")
             | ("crates/stage-engine/src/journal.rs", "sync")
             | ("crates/stage-engine/src/journal.rs", "write_map")
+            | ("crates/stage-engine/src/journal.rs", "repair_journal_tail")
             | ("crates/stage-engine/src/state.rs", "save")
             | ("crates/stage-engine/src/locks.rs", "open_private_file")
             | ("crates/stage-engine/src/locks.rs", "write_holder_atomic")
@@ -1260,7 +1261,11 @@ impl DurableWriteVisitor {
                 if let Some(prefix) = self.glob_imports.iter().find(|prefix| {
                     matches!(
                         prefix.as_str(),
-                        "std::fs" | "std::fs::File" | "std::fs::OpenOptions" | "tokio::fs"
+                        "std::fs"
+                            | "std::fs::File"
+                            | "std::fs::OpenOptions"
+                            | "tokio::fs"
+                            | "std::io"
                     )
                 }) {
                     parts = format!("{prefix}::{first}")
@@ -1268,6 +1273,36 @@ impl DurableWriteVisitor {
                         .map(str::to_owned)
                         .collect();
                 }
+            } else if self.glob_imports.contains("std::fs")
+                && matches!(
+                    first.as_str(),
+                    "File"
+                        | "OpenOptions"
+                        | "write"
+                        | "create"
+                        | "rename"
+                        | "remove_file"
+                        | "remove_dir"
+                        | "remove_dir_all"
+                        | "copy"
+                        | "hard_link"
+                        | "symlink"
+                        | "set_permissions"
+                        | "create_dir"
+                        | "create_dir_all"
+                )
+            {
+                let rest = parts.join("::");
+                parts = format!("std::fs::{rest}")
+                    .split("::")
+                    .map(str::to_owned)
+                    .collect();
+            } else if self.glob_imports.contains("std::io") && first == "Write" {
+                let rest = parts.join("::");
+                parts = format!("std::io::{rest}")
+                    .split("::")
+                    .map(str::to_owned)
+                    .collect();
             }
         }
         parts.join("::")
@@ -1281,31 +1316,149 @@ impl DurableWriteVisitor {
         self.findings.insert(pattern.to_owned());
     }
 
-    fn expr_contains_open_options_new(&self, expr: &syn::Expr) -> bool {
+    fn expr_is_open_options_builder(&self, expr: &syn::Expr) -> bool {
         match expr {
+            syn::Expr::Path(path) => path
+                .path
+                .get_ident()
+                .map(|ident| self.open_options_vars.contains(&ident.to_string()))
+                .unwrap_or(false),
             syn::Expr::Call(call) => match call.func.as_ref() {
-                syn::Expr::Path(path) => self.resolve(&path.path).ends_with("OpenOptions::new"),
+                syn::Expr::Path(path) => {
+                    let resolved = self.resolve(&path.path);
+                    resolved.ends_with("OpenOptions::new") || resolved.ends_with("File::options")
+                }
                 _ => false,
             },
-            syn::Expr::MethodCall(method) => self.expr_contains_open_options_new(&method.receiver),
+            syn::Expr::MethodCall(method) => {
+                let name = method.method.to_string();
+                matches!(
+                    name.as_str(),
+                    "read"
+                        | "write"
+                        | "append"
+                        | "truncate"
+                        | "create"
+                        | "create_new"
+                        | "mode"
+                        | "custom_flags"
+                ) && self.expr_is_open_options_builder(&method.receiver)
+            }
+            syn::Expr::Reference(reference) => self.expr_is_open_options_builder(&reference.expr),
+            syn::Expr::Try(try_expr) => self.expr_is_open_options_builder(&try_expr.expr),
+            syn::Expr::Group(group) => self.expr_is_open_options_builder(&group.expr),
+            syn::Expr::Paren(paren) => self.expr_is_open_options_builder(&paren.expr),
             _ => false,
         }
     }
 
-    fn expr_contains_file_constructor(&self, expr: &syn::Expr) -> bool {
+    fn expr_is_file_value(&self, expr: &syn::Expr) -> bool {
         match expr {
+            syn::Expr::Path(path) => path
+                .path
+                .get_ident()
+                .map(|ident| self.file_vars.contains(&ident.to_string()))
+                .unwrap_or(false),
             syn::Expr::Call(call) => match call.func.as_ref() {
                 syn::Expr::Path(path) => {
                     let resolved = self.resolve(&path.path);
-                    resolved.ends_with("File::create")
+                    resolved.ends_with("File::open")
+                        || resolved.ends_with("File::create")
                         || resolved.ends_with("File::options")
-                        || resolved.ends_with("File::open")
-                        || resolved.ends_with("OpenOptions::new")
                 }
                 _ => false,
             },
-            syn::Expr::MethodCall(method) => self.expr_contains_file_constructor(&method.receiver),
+            syn::Expr::MethodCall(method) => {
+                let name = method.method.to_string();
+                match name.as_str() {
+                    "open" => self.expr_is_open_options_builder(&method.receiver),
+                    "unwrap" | "expect" | "try_clone" => self.expr_is_file_value(&method.receiver),
+                    _ => false,
+                }
+            }
+            syn::Expr::Match(match_expr) => {
+                self.expr_is_file_value(&match_expr.expr)
+                    || match_expr
+                        .arms
+                        .iter()
+                        .any(|arm| self.expr_is_file_value(&arm.body))
+            }
+            syn::Expr::Block(block) => block
+                .block
+                .stmts
+                .last()
+                .map(|statement| match statement {
+                    syn::Stmt::Expr(expr, _) => self.expr_is_file_value(expr),
+                    _ => false,
+                })
+                .unwrap_or(false),
+            syn::Expr::Try(try_expr) => self.expr_is_file_value(&try_expr.expr),
+            syn::Expr::Reference(reference) => self.expr_is_file_value(&reference.expr),
+            syn::Expr::Unary(unary) => self.expr_is_file_value(&unary.expr),
+            syn::Expr::Group(group) => self.expr_is_file_value(&group.expr),
+            syn::Expr::Paren(paren) => self.expr_is_file_value(&paren.expr),
             _ => false,
+        }
+    }
+
+    fn expr_is_file_derived(&self, expr: &syn::Expr) -> bool {
+        self.expr_is_file_value(expr) || self.expr_is_open_options_builder(expr)
+    }
+
+    fn type_is_file_or_open_options(&self, ty: &syn::Type) -> (bool, bool) {
+        match ty {
+            syn::Type::Reference(reference) => self.type_is_file_or_open_options(&reference.elem),
+            syn::Type::Group(group) => self.type_is_file_or_open_options(&group.elem),
+            syn::Type::Paren(paren) => self.type_is_file_or_open_options(&paren.elem),
+            syn::Type::Path(path) => {
+                let resolved = self.resolve(&path.path);
+                let is_file = resolved == "File" || resolved.ends_with("::File");
+                let is_open_options =
+                    resolved == "OpenOptions" || resolved.ends_with("::OpenOptions");
+                (is_file, is_open_options)
+            }
+            _ => (false, false),
+        }
+    }
+
+    fn register_typed_pattern(&mut self, pat: &syn::Pat, ty: &syn::Type) {
+        let (is_file, is_open_options) = self.type_is_file_or_open_options(ty);
+        let name = match pat {
+            syn::Pat::Ident(ident) => Some(ident.ident.to_string()),
+            syn::Pat::Type(typed) => match typed.pat.as_ref() {
+                syn::Pat::Ident(ident) => Some(ident.ident.to_string()),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(name) = name {
+            if is_file {
+                self.file_vars.insert(name);
+            } else if is_open_options {
+                self.open_options_vars.insert(name);
+            }
+        }
+    }
+
+    fn register_local_binding(&mut self, pat: &syn::Pat, init: Option<&syn::Expr>) {
+        if let syn::Pat::Type(typed) = pat {
+            self.register_typed_pattern(&typed.pat, &typed.ty);
+        }
+        let name = match pat {
+            syn::Pat::Ident(ident) => Some(ident.ident.to_string()),
+            syn::Pat::Type(typed) => match typed.pat.as_ref() {
+                syn::Pat::Ident(ident) => Some(ident.ident.to_string()),
+                _ => None,
+            },
+            _ => None,
+        };
+        let Some(name) = name else { return };
+        let Some(init) = init else { return };
+        if self.expr_is_open_options_builder(init) {
+            self.open_options_vars.insert(name.clone());
+        }
+        if self.expr_is_file_value(init) {
+            self.file_vars.insert(name);
         }
     }
 }
@@ -1321,6 +1474,11 @@ impl<'ast> syn::visit::Visit<'ast> for DurableWriteVisitor {
         self.function.push(node.sig.ident.to_string());
         self.open_options_vars.clear();
         self.file_vars.clear();
+        for input in &node.sig.inputs {
+            if let syn::FnArg::Typed(pat_type) = input {
+                self.register_typed_pattern(&pat_type.pat, &pat_type.ty);
+            }
+        }
         syn::visit::visit_item_fn(self, node);
         self.function.pop();
         self.open_options_vars.clear();
@@ -1331,6 +1489,11 @@ impl<'ast> syn::visit::Visit<'ast> for DurableWriteVisitor {
         self.function.push(node.sig.ident.to_string());
         self.open_options_vars.clear();
         self.file_vars.clear();
+        for input in &node.sig.inputs {
+            if let syn::FnArg::Typed(pat_type) = input {
+                self.register_typed_pattern(&pat_type.pat, &pat_type.ty);
+            }
+        }
         syn::visit::visit_impl_item_fn(self, node);
         self.function.pop();
         self.open_options_vars.clear();
@@ -1338,16 +1501,8 @@ impl<'ast> syn::visit::Visit<'ast> for DurableWriteVisitor {
     }
 
     fn visit_local(&mut self, node: &'ast syn::Local) {
-        if let syn::Pat::Ident(pat) = &node.pat {
-            if let Some(init) = &node.init {
-                if self.expr_contains_open_options_new(&init.expr) {
-                    self.open_options_vars.insert(pat.ident.to_string());
-                }
-                if self.expr_contains_file_constructor(&init.expr) {
-                    self.file_vars.insert(pat.ident.to_string());
-                }
-            }
-        }
+        let init = node.init.as_ref().map(|init| init.expr.as_ref());
+        self.register_local_binding(&node.pat, init);
         syn::visit::visit_local(self, node);
     }
 
@@ -1399,50 +1554,32 @@ impl<'ast> syn::visit::Visit<'ast> for DurableWriteVisitor {
             if resolved.ends_with("File::options") {
                 self.record("File::options");
             }
+            if matches!(last, "write" | "write_all" | "write_fmt")
+                && resolved.ends_with(&format!("Write::{last}"))
+                && node
+                    .args
+                    .first()
+                    .is_some_and(|arg| self.expr_is_file_derived(arg))
+            {
+                self.record(&format!("std::io::Write::{last}"));
+            }
         }
         syn::visit::visit_expr_call(self, node);
     }
 
     fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
         let method = node.method.to_string();
-        if method == "set_len" {
-            self.record("File::set_len");
-        }
-        if matches!(method.as_str(), "write" | "write_all" | "set_len") {
-            let receiver_is_file = match node.receiver.as_ref() {
-                syn::Expr::Path(path) => path
-                    .path
-                    .get_ident()
-                    .map(|ident| {
-                        let name = ident.to_string();
-                        self.file_vars.contains(&name) || self.open_options_vars.contains(&name)
-                    })
-                    .unwrap_or(false),
-                _ => {
-                    self.expr_contains_file_constructor(&node.receiver)
-                        || self.expr_contains_open_options_new(&node.receiver)
-                }
-            };
-            if receiver_is_file {
-                self.record(&format!("File::{method}"));
-            }
+        let receiver_is_open_options = self.expr_is_open_options_builder(&node.receiver);
+        let receiver_is_file = self.expr_is_file_value(&node.receiver);
+        if matches!(method.as_str(), "write" | "write_all" | "set_len") && receiver_is_file {
+            self.record(&format!("File::{method}"));
         }
         if matches!(
             method.as_str(),
             "write" | "append" | "create" | "create_new" | "truncate"
-        ) {
-            let receiver_is_open_options = self.expr_contains_open_options_new(&node.receiver)
-                || match node.receiver.as_ref() {
-                    syn::Expr::Path(path) => path
-                        .path
-                        .get_ident()
-                        .map(|ident| self.open_options_vars.contains(&ident.to_string()))
-                        .unwrap_or(false),
-                    _ => false,
-                };
-            if receiver_is_open_options {
-                self.record(&format!("OpenOptions::{method}"));
-            }
+        ) && receiver_is_open_options
+        {
+            self.record(&format!("OpenOptions::{method}"));
         }
         syn::visit::visit_expr_method_call(self, node);
     }
@@ -1454,6 +1591,35 @@ impl<'ast> syn::visit::Visit<'ast> for DurableWriteVisitor {
             .last()
             .map(|segment| segment.ident.to_string())
             .unwrap_or_default();
+        let durable_module = self.file_path.starts_with("crates/stage-engine/src/")
+            || self.file_path == "crates/stage-core/src/evidence_v2.rs";
+        if matches!(name.as_str(), "write" | "writeln") {
+            let parsed = syn::parse::Parser::parse2(
+                syn::punctuated::Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated,
+                node.tokens.clone(),
+            );
+            match parsed {
+                Ok(expressions) => {
+                    if expressions
+                        .first()
+                        .is_some_and(|first| self.expr_is_file_derived(first))
+                    {
+                        self.record(if name == "write" {
+                            "write!"
+                        } else {
+                            "writeln!"
+                        });
+                    }
+                }
+                Err(_) => {
+                    if durable_module {
+                        self.record("macro-unparsed");
+                    }
+                }
+            }
+            syn::visit::visit_macro(self, node);
+            return;
+        }
         let known = matches!(
             name.as_str(),
             "json"
@@ -1462,8 +1628,6 @@ impl<'ast> syn::visit::Visit<'ast> for DurableWriteVisitor {
                 | "matches"
                 | "println"
                 | "eprintln"
-                | "write"
-                | "writeln"
                 | "assert"
                 | "assert_eq"
                 | "assert_ne"
@@ -1479,8 +1643,6 @@ impl<'ast> syn::visit::Visit<'ast> for DurableWriteVisitor {
                 | "todo"
                 | "unimplemented"
         );
-        let durable_module = self.file_path.starts_with("crates/stage-engine/src/")
-            || self.file_path == "crates/stage-core/src/evidence_v2.rs";
         if !known && durable_module {
             self.record("macro-unparsed");
         }
@@ -1542,7 +1704,19 @@ fn strip_rust_code(line: &str, in_block_comment: &mut bool) -> String {
             continue;
         }
         if ch == '\'' {
-            in_char = true;
+            if next == Some('\\') {
+                in_char = true;
+                index += 1;
+                continue;
+            }
+            if let Some(third) = chars.get(index + 2).copied() {
+                if third == '\'' {
+                    in_char = true;
+                    index += 1;
+                    continue;
+                }
+            }
+            out.push(ch);
             index += 1;
             continue;
         }
@@ -2156,6 +2330,17 @@ mod durable_policy_tests2 {
             findings("fn x(){ custom_macro!(std::fs::write(\"a\", b\"x\")); }")
                 .contains(&String::from("macro-unparsed"))
         );
+        assert!(findings("use std::fs::File; use std::io::Write; fn x(){ let mut f = File::create(\"a\").unwrap(); write!(f, \"x\").unwrap(); }").contains(&String::from("write!")));
+        assert!(findings("use std::fs::OpenOptions; use std::io::Write; fn x(){ let mut f = OpenOptions::new().write(true).open(\"a\").unwrap(); writeln!(f, \"x\").unwrap(); }").contains(&String::from("writeln!")));
+        assert!(findings("use std::fs::File; use std::io::Write; fn x(){ let mut f = File::create(\"a\").unwrap(); std::io::Write::write_all(&mut f, b\"x\").unwrap(); }").contains(&String::from("std::io::Write::write_all")));
+        assert!(findings("use std::fs::File; fn x(){ let mut f = File::open(\"a\").unwrap(); let _ = std::io::Write::write(&mut f, b\"x\"); }").contains(&String::from("std::io::Write::write")));
+        let opts = findings("use std::fs::OpenOptions; fn x(){ let _ = OpenOptions::new().read(true).write(true).open(\"a\"); }");
+        assert!(
+            opts.contains(&String::from("OpenOptions::write")),
+            "{opts:?}"
+        );
+        assert!(!opts.contains(&String::from("File::write")), "{opts:?}");
+        assert!(findings("fn x(){ use std::io::Write as W; let mut f = std::fs::File::create(\"a\").unwrap(); W::write_all(&mut f, b\"x\").unwrap(); }").contains(&String::from("std::io::Write::write_all")));
     }
 }
 
