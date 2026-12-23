@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use stage_core::error::{ErrorCode, Phase, StageError};
@@ -41,6 +41,9 @@ pub enum JournalEvent {
     },
     OutcomeCommitted {
         outcome: Value,
+    },
+    OutcomeFailed {
+        error: StageError,
     },
     OpCompleted {
         status: String,
@@ -92,6 +95,7 @@ pub struct JournalIdempotencyRecord {
     pub run_id: String,
     pub pending: Option<Value>,
     pub committed: Option<Value>,
+    pub failed: Option<Value>,
 }
 
 fn journal_error(message: impl Into<String>) -> StageError {
@@ -154,40 +158,6 @@ fn repair_journal_tail(path: &Path) -> Result<(), StageError> {
         .map_err(|error| journal_error(format!("sync repaired journal: {error}")))
 }
 
-enum CappedLine {
-    Eof,
-    Line,
-    TooLong,
-}
-
-fn read_capped_line(
-    reader: &mut impl BufRead,
-    max_bytes: usize,
-    output: &mut Vec<u8>,
-) -> std::io::Result<CappedLine> {
-    output.clear();
-    loop {
-        let available = reader.fill_buf()?;
-        if available.is_empty() {
-            return Ok(if output.is_empty() {
-                CappedLine::Eof
-            } else {
-                CappedLine::Line
-            });
-        }
-        let newline = available.iter().position(|byte| *byte == b'\n');
-        let take = newline.map_or(available.len(), |index| index + 1);
-        if output.len().saturating_add(take) > max_bytes {
-            return Ok(CappedLine::TooLong);
-        }
-        output.extend_from_slice(&available[..take]);
-        reader.consume(take);
-        if newline.is_some() {
-            return Ok(CappedLine::Line);
-        }
-    }
-}
-
 fn for_each_journal_entry(
     path: &Path,
     mut handle: impl FnMut(JournalEntry) -> Result<(), StageError>,
@@ -202,17 +172,18 @@ fn for_each_journal_entry(
     let mut pending_error: Option<StageError> = None;
     loop {
         let mut line = Vec::new();
-        let capped = read_capped_line(&mut reader, MAX_JOURNAL_LINE_BYTES, &mut line)
-            .map_err(|error| journal_error(format!("read journal: {error}")))?;
+        let capped =
+            crate::line_reader::read_capped_line(&mut reader, MAX_JOURNAL_LINE_BYTES, &mut line)
+                .map_err(|error| journal_error(format!("read journal: {error}")))?;
         match capped {
-            CappedLine::Eof => break,
-            CappedLine::TooLong => {
+            crate::line_reader::CappedLine::Eof => break,
+            crate::line_reader::CappedLine::TooLong => {
                 return Err(journal_error(format!(
                     "journal line {} exceeds {MAX_JOURNAL_LINE_BYTES} bytes",
                     line_number + 1
                 )))
             }
-            CappedLine::Line => {}
+            crate::line_reader::CappedLine::Line => {}
         }
         line_number += 1;
         let text = match String::from_utf8(line) {
@@ -280,6 +251,11 @@ impl Journal {
         let mut line = serde_json::to_string(entry)
             .map_err(|error| journal_error(format!("serialize journal entry: {error}")))?;
         line.push('\n');
+        if line.len() > MAX_JOURNAL_LINE_BYTES {
+            return Err(journal_error(format!(
+                "journal entry exceeds {MAX_JOURNAL_LINE_BYTES} bytes"
+            )));
+        }
         let mut options = OpenOptions::new();
         options.create(true).append(true);
         #[cfg(unix)]
@@ -308,12 +284,22 @@ impl Journal {
     pub fn append_synced(&self, entry: &JournalEntry) -> Result<(), StageError> {
         self.append(entry)?;
         self.sync()?;
+        if let Some(parent) = self.path.parent() {
+            if !parent.as_os_str().is_empty() {
+                let dir = fs::File::open(parent).map_err(|error| {
+                    journal_error(format!("open journal directory for sync: {error}"))
+                })?;
+                dir.sync_all()
+                    .map_err(|error| journal_error(format!("sync journal directory: {error}")))?;
+            }
+        }
         let kind = match &entry.event {
             JournalEvent::OpCreated { .. } => String::from("op_created"),
             JournalEvent::Phase { phase } => format!("phase.{phase}"),
             JournalEvent::Transition { event, .. } => format!("transition.{}", event.as_str()),
             JournalEvent::OutcomePending { .. } => String::from("outcome_pending"),
             JournalEvent::OutcomeCommitted { .. } => String::from("outcome_committed"),
+            JournalEvent::OutcomeFailed { .. } => String::from("outcome_failed"),
             JournalEvent::OpCompleted { .. } => String::from("op_completed"),
         };
         crate::durable::observe(&format!("journal.append_synced.{kind}"));
@@ -397,6 +383,7 @@ impl Journal {
         let mut target_op: Option<String> = None;
         let mut pending: Option<Value> = None;
         let mut committed: Option<Value> = None;
+        let mut failed: Option<Value> = None;
         for_each_journal_entry(&self.path, |entry| {
             match &entry.event {
                 JournalEvent::OpCreated {
@@ -429,6 +416,11 @@ impl Journal {
                 {
                     committed = Some(outcome.clone());
                 }
+                JournalEvent::OutcomeFailed { error }
+                    if target_op.as_deref() == Some(entry.op_id.as_str()) =>
+                {
+                    failed = Some(serde_json::to_value(error).unwrap_or(Value::Null));
+                }
                 _ => {}
             }
             Ok(())
@@ -447,6 +439,7 @@ impl Journal {
             run_id,
             pending,
             committed,
+            failed,
         }))
     }
 
@@ -546,7 +539,9 @@ impl Journal {
                     }
                 }
                 JournalEvent::OutcomePending { .. } => {}
-                JournalEvent::OutcomeCommitted { .. } | JournalEvent::OpCompleted { .. } => {
+                JournalEvent::OutcomeCommitted { .. }
+                | JournalEvent::OutcomeFailed { .. }
+                | JournalEvent::OpCompleted { .. } => {
                     pending.retain(|op| op.op_id != entry.op_id);
                 }
             }
@@ -581,47 +576,6 @@ impl IdempotencyLedger {
         &self.path
     }
 
-    fn read_map(&self) -> Result<BTreeMap<String, Value>, StageError> {
-        const MAX_IDEMPOTENCY_LEDGER_BYTES: u64 = 16 * 1024 * 1024;
-        if let Ok(metadata) = fs::metadata(&self.path) {
-            if metadata.len() > MAX_IDEMPOTENCY_LEDGER_BYTES {
-                return Err(journal_error(format!(
-                    "idempotency ledger exceeds {MAX_IDEMPOTENCY_LEDGER_BYTES} bytes"
-                )));
-            }
-        }
-        match fs::read_to_string(&self.path) {
-            Ok(text) => serde_json::from_str(&text).map_err(|error| {
-                StageError::new(
-                    ErrorCode::DaemonStateStale,
-                    Phase::Preflight,
-                    format!("idempotency ledger is corrupt: {error}"),
-                )
-            }),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
-            Err(error) => Err(journal_error(format!("read idempotency ledger: {error}"))),
-        }
-    }
-
-    pub fn lookup<T: serde::de::DeserializeOwned>(
-        &self,
-        key: &str,
-    ) -> Result<Option<IdempotencyRecord<T>>, StageError> {
-        let map = self.read_map()?;
-        let Some(value) = map.get(key) else {
-            return Ok(None);
-        };
-        serde_json::from_value::<IdempotencyRecord<T>>(value.clone())
-            .map(Some)
-            .map_err(|error| {
-                StageError::new(
-                    ErrorCode::DaemonStateStale,
-                    Phase::Preflight,
-                    format!("idempotency record for key is corrupt: {error}"),
-                )
-            })
-    }
-
     pub fn materialize_from_journal(&self, journal: &Journal) -> Result<(), StageError> {
         let records = journal.committed_idempotency_records()?;
         let mut map = BTreeMap::new();
@@ -649,84 +603,6 @@ impl IdempotencyLedger {
         let tmp = self
             .path
             .with_file_name(format!(".idempotency.tmp-{}", std::process::id()));
-        {
-            let mut options = OpenOptions::new();
-            options.write(true).create(true).truncate(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
-            }
-            let mut file = options
-                .open(&tmp)
-                .map_err(|error| journal_error(format!("create idempotency temp: {error}")))?;
-            file.write_all(text.as_bytes())
-                .map_err(|error| journal_error(format!("write idempotency ledger: {error}")))?;
-            file.sync_all()
-                .map_err(|error| journal_error(format!("sync idempotency ledger: {error}")))?;
-        }
-        if let Err(error) = fs::rename(&tmp, &self.path) {
-            if let Err(cleanup_error) = fs::remove_file(&tmp) {
-                if cleanup_error.kind() != std::io::ErrorKind::NotFound {
-                    return Err(journal_error(format!(
-                        "publish idempotency ledger: {error}; clean temp: {cleanup_error}"
-                    )));
-                }
-            }
-            return Err(journal_error(format!(
-                "publish idempotency ledger: {error}"
-            )));
-        }
-        if let Some(parent) = self.path.parent() {
-            if !parent.as_os_str().is_empty() {
-                let dir = fs::File::open(parent).map_err(|error| {
-                    journal_error(format!("open idempotency directory for sync: {error}"))
-                })?;
-                dir.sync_all().map_err(|error| {
-                    journal_error(format!("sync idempotency directory: {error}"))
-                })?;
-            }
-        }
-        Ok(())
-    }
-
-    pub fn record<T: Serialize>(
-        &self,
-        key: &str,
-        op_id: &str,
-        kind: &str,
-        params_hash: &str,
-        now_unix: u64,
-        outcome: &T,
-    ) -> Result<(), StageError> {
-        let mut map = self.read_map()?;
-        let record = IdempotencyRecord {
-            schema_version: IDEMPOTENCY_SCHEMA_VERSION,
-            key: key.to_owned(),
-            op_id: op_id.to_owned(),
-            kind: kind.to_owned(),
-            params_hash: params_hash.to_owned(),
-            completed_at_unix: now_unix,
-            outcome,
-        };
-        let value = serde_json::to_value(&record)
-            .map_err(|error| journal_error(format!("serialize idempotency record: {error}")))?;
-        map.insert(key.to_owned(), value);
-        if let Some(parent) = self.path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent).map_err(|error| {
-                    journal_error(format!("create idempotency directory: {error}"))
-                })?;
-            }
-        }
-        let mut text = serde_json::to_string_pretty(&map)
-            .map_err(|error| journal_error(format!("render idempotency ledger: {error}")))?;
-        text.push('\n');
-        let tmp = self.path.with_file_name(format!(
-            ".idempotency.tmp-{}-{}",
-            std::process::id(),
-            now_unix
-        ));
         {
             let mut options = OpenOptions::new();
             options.write(true).create(true).truncate(true);

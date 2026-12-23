@@ -838,15 +838,18 @@ impl Engine {
         store: &RuntimeStore,
         stage: &str,
         now: u64,
+        repair: bool,
     ) -> Result<StageRuntime, StageError> {
         match journal.replay_stage(stage, now)? {
             Some(runtime) => {
-                let stale_view = match store.load(stage, now) {
-                    Ok(view) => view != runtime,
-                    Err(_) => true,
-                };
-                if stale_view {
-                    store.save(&runtime)?;
+                if repair {
+                    let stale_view = match store.load(stage, now) {
+                        Ok(view) => view != runtime,
+                        Err(_) => true,
+                    };
+                    if stale_view {
+                        store.save(&runtime)?;
+                    }
                 }
                 Ok(runtime)
             }
@@ -966,6 +969,22 @@ impl Engine {
                     });
                     return Err(conflict);
                 }
+                if let Some(failed) = record.failed.clone() {
+                    let mut failure: StageError =
+                        serde_json::from_value(failed).map_err(|err| {
+                            Self::unverifiable_replay_error(
+                                &record,
+                                &format!("failed outcome is unreadable: {err}"),
+                            )
+                        })?;
+                    failure.details = json!({
+                        "key": record.key,
+                        "op_id": record.op_id,
+                        "status": "failed",
+                        "recoverable": false,
+                    });
+                    return Err(failure);
+                }
                 if let Some(committed) = record.committed.clone() {
                     let outcome: RunOutcome = serde_json::from_value(committed).map_err(|err| {
                         Self::unverifiable_replay_error(
@@ -974,9 +993,13 @@ impl Engine {
                         )
                     })?;
                     let Some(bundle_path) = outcome.bundle_path.as_ref() else {
+                        if !outcome.envelope.ok {
+                            let _ignored = ledger.materialize_from_journal(&journal);
+                            return Ok(outcome);
+                        }
                         return Err(Self::unverifiable_replay_error(
                             &record,
-                            "committed outcome has no sealed bundle",
+                            "committed success outcome has no sealed bundle",
                         ));
                     };
                     match stage_core::evidence_v2::verify_bundle(bundle_path) {
@@ -1061,7 +1084,8 @@ impl Engine {
         let now = self.platform.clock.now_unix();
         let runtime_path = self.roots.stage_runtime_path(&request.stage)?;
         let runtime_store = RuntimeStore::new(runtime_path);
-        let precheck_runtime = self.load_runtime(&journal, &runtime_store, &request.stage, now)?;
+        let precheck_runtime =
+            self.load_runtime(&journal, &runtime_store, &request.stage, now, false)?;
         if let Some(active) = precheck_runtime.active_op.as_deref() {
             let mut busy = error(
                 ErrorCode::DaemonBusy,
@@ -1135,7 +1159,7 @@ impl Engine {
                 host_lease.release(&lease_owner, &op_id),
             ));
         }
-        let runtime = match self.load_runtime(&journal, &runtime_store, &request.stage, now) {
+        let runtime = match self.load_runtime(&journal, &runtime_store, &request.stage, now, true) {
             Ok(runtime) => runtime,
             Err(err) => {
                 let mut release_error: Option<StageError> = None;
@@ -1348,6 +1372,16 @@ impl Engine {
             match BundleWriter::create(&self.roots.evidence_root, &run_id, mode, &run_record) {
                 Ok(writer) => writer,
                 Err(mut err) => {
+                    if let Err(journal_err) = self.append_wal(
+                        &journal,
+                        &JournalEntry::new(
+                            clock.now_unix(),
+                            &op_id,
+                            JournalEvent::OutcomeFailed { error: err.clone() },
+                        ),
+                    ) {
+                        err = durable_write_error("journal", journal_err);
+                    }
                     if let Err(journal_err) = self.append_wal(
                         &journal,
                         &JournalEntry::new(
@@ -3267,6 +3301,50 @@ impl Engine {
                     None,
                     None,
                 );
+                if let Err(err) = serde_json::to_value(&outcome)
+                    .map_err(|err| {
+                        durable_write_error(
+                            "journal_outcome_committed",
+                            error(
+                                ErrorCode::HarnessInternalError,
+                                Phase::Report,
+                                format!("serialize committed failure outcome: {err}"),
+                            ),
+                        )
+                    })
+                    .and_then(|value| {
+                        self.append_wal(
+                            &journal,
+                            &JournalEntry::new(
+                                clock.now_unix(),
+                                &op_id,
+                                JournalEvent::OutcomeCommitted { outcome: value },
+                            ),
+                        )
+                    })
+                {
+                    let mut items = outcome.verdict.errors.clone();
+                    items.push(durable_write_error("journal_outcome_committed", err));
+                    sorted_errors = sort_errors(&redactor, items);
+                    work_result = derive_work_result(cancelled, &sorted_errors, &test_results);
+                    outcome = build_outcome_documents(
+                        &run_id,
+                        mode,
+                        &run_ctx,
+                        &run_record,
+                        work_result,
+                        sorted_errors.clone(),
+                        sorted_warnings.clone(),
+                        &cleanup_report,
+                        &partial_state,
+                        outcome.verdict.checks.clone(),
+                        &test_results,
+                        &degraded,
+                        &mode_metadata,
+                        None,
+                        None,
+                    );
+                }
                 if let Err(err) = self.append_wal(
                     &journal,
                     &JournalEntry::new(
@@ -3860,7 +3938,7 @@ impl Engine {
         for stage in &stages {
             let runtime_path = self.roots.stage_runtime_path(stage)?;
             let store = RuntimeStore::new(runtime_path);
-            let _runtime = self.load_runtime(&journal, &store, stage, now_unix)?;
+            let _runtime = self.load_runtime(&journal, &store, stage, now_unix, true)?;
         }
         idempotency_ledger.materialize_from_journal(&journal)?;
         let recovered_staging = stage_core::evidence_v2::recover_staging(
@@ -3898,11 +3976,15 @@ impl Engine {
         }
         let runtime_path = self.roots.stage_runtime_path(&op.stage)?;
         let store = RuntimeStore::new(runtime_path);
-        let mut runtime = self.load_runtime(journal, &store, &op.stage, now_unix)?;
+        let mut runtime = self.load_runtime(journal, &store, &op.stage, now_unix, true)?;
         let from_state = runtime.state;
         let run_root = self.roots.run_root(&op.run_id)?;
         let ctx = OpContext::new(&op.op_id, &op.run_id, &op.stage, op.mode, run_root);
+        let mut pending_uncommitted = false;
+        let mut had_pending_outcome = false;
         if let Some(pending_value) = journal.pending_outcome(&op.op_id)? {
+            pending_uncommitted = true;
+            had_pending_outcome = true;
             if let Ok(mut pending_outcome) = serde_json::from_value::<RunOutcome>(pending_value) {
                 if let Some(bundle_path) = pending_outcome.bundle_path.clone() {
                     if let Ok(verified) = stage_core::evidence_v2::verify_bundle(&bundle_path) {
@@ -3910,6 +3992,8 @@ impl Engine {
                             && verified.verdict == pending_outcome.verdict
                         {
                             pending_outcome.bundle_path = Some(verified.path.clone());
+                            let cleanup_verified = pending_outcome.cleanup.effective_verified()
+                                && !pending_outcome.partial_state.present;
                             let value = serde_json::to_value(&pending_outcome).map_err(|err| {
                                 durable_write_error(
                                     "recovery_outcome_commit",
@@ -3934,38 +4018,61 @@ impl Engine {
                                     now_unix,
                                     &op.op_id,
                                     JournalEvent::OpCompleted {
-                                        status: String::from("completed"),
-                                        error_code: pending_outcome
-                                            .envelope
-                                            .errors
-                                            .first()
-                                            .map(|item| item.code),
+                                        status: if cleanup_verified {
+                                            String::from("completed")
+                                        } else {
+                                            String::from("failed")
+                                        },
+                                        error_code: if cleanup_verified {
+                                            pending_outcome
+                                                .envelope
+                                                .errors
+                                                .first()
+                                                .map(|item| item.code)
+                                        } else {
+                                            Some(ErrorCode::CleanupIncomplete)
+                                        },
                                     },
                                 ),
                             ) {
                                 errors.push(durable_write_error("recovery_journal", err));
                             }
-                            if let Some(holder) = host_claim.holder() {
-                                if holder.op_id == op.op_id {
-                                    if let Err(err) =
-                                        host_claim.release_holder(&holder.owner, &holder.op_id)
-                                    {
-                                        errors.push(durable_write_error(
-                                            "recovery_release_host_lease",
-                                            err,
-                                        ));
+                            if cleanup_verified {
+                                if let Some(holder) = host_claim.holder() {
+                                    if holder.op_id == op.op_id {
+                                        if let Err(err) =
+                                            host_claim.release_holder(&holder.owner, &holder.op_id)
+                                        {
+                                            errors.push(durable_write_error(
+                                                "recovery_release_host_lease",
+                                                err,
+                                            ));
+                                        }
+                                    }
+                                }
+                                if let Ok(marker) = self.roots.pending_cleanup_path(&op.run_id) {
+                                    if marker.exists() {
+                                        let _ignored = fs::remove_file(&marker);
                                     }
                                 }
                             }
                             let _ignored = store.save(&runtime);
+                            let mut actions = vec![String::from("commit_pending_outcome")];
+                            if !cleanup_verified {
+                                actions.push(String::from("cleanup_unverified"));
+                            }
                             return Ok(Some(RecoveredOperation {
                                 op_id: op.op_id.clone(),
                                 stage: op.stage.clone(),
                                 run_id: op.run_id.clone(),
                                 from_state: from_state.as_str().to_owned(),
-                                to_state: runtime.state.as_str().to_owned(),
-                                cleanup_verified: true,
-                                actions: vec![String::from("commit_pending_outcome")],
+                                to_state: if cleanup_verified {
+                                    runtime.state.as_str().to_owned()
+                                } else {
+                                    String::from("failed")
+                                },
+                                cleanup_verified,
+                                actions,
                                 errors,
                             }));
                         }
@@ -4107,18 +4214,43 @@ impl Engine {
             }
             runtime.state
         };
+        if pending_uncommitted || !had_pending_outcome {
+            let failure_code = if pending_uncommitted {
+                ErrorCode::HostEvidenceWriteFailed
+            } else {
+                ErrorCode::DaemonStateStale
+            };
+            if let Err(err) = self.append_wal(
+                journal,
+                &JournalEntry::new(
+                    now_unix,
+                    &op.op_id,
+                    JournalEvent::OutcomeFailed {
+                        error: error(
+                            failure_code,
+                            Phase::Report,
+                            "run interrupted before sealed evidence outcome commit",
+                        ),
+                    },
+                ),
+            ) {
+                errors.push(durable_write_error("recovery_journal", err));
+            }
+        }
         if let Err(err) = self.append_wal(
             journal,
             &JournalEntry::new(
                 now_unix,
                 &op.op_id,
                 JournalEvent::OpCompleted {
-                    status: if cleanup_verified {
+                    status: if cleanup_verified && !pending_uncommitted && had_pending_outcome {
                         String::from("recovered")
                     } else {
                         String::from("failed")
                     },
-                    error_code: Some(if cleanup_verified {
+                    error_code: Some(if pending_uncommitted {
+                        ErrorCode::HostEvidenceWriteFailed
+                    } else if !had_pending_outcome || cleanup_verified {
                         ErrorCode::DaemonStateStale
                     } else {
                         ErrorCode::CleanupIncomplete
@@ -4129,6 +4261,11 @@ impl Engine {
             errors.push(durable_write_error("recovery_journal", err));
         }
         if cleanup_verified {
+            if let Ok(marker) = self.roots.pending_cleanup_path(&op.run_id) {
+                if marker.exists() {
+                    let _ignored = fs::remove_file(&marker);
+                }
+            }
             if let Some(holder) = host_claim.holder() {
                 if holder.op_id == op.op_id {
                     if let Err(err) = host_claim.release_holder(&holder.owner, &holder.op_id) {
@@ -4174,7 +4311,7 @@ impl Engine {
             }
         }
         let _ignored = self
-            .load_runtime(journal, &store, &op.stage, now_unix)
+            .load_runtime(journal, &store, &op.stage, now_unix, true)
             .is_ok();
         Ok(Some(RecoveredOperation {
             op_id: op.op_id.clone(),

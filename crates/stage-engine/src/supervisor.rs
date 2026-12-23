@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::Arc;
@@ -144,40 +144,6 @@ fn now_unix() -> u64 {
         .unwrap_or(0)
 }
 
-enum CappedLedgerLine {
-    Eof,
-    Line,
-    TooLong,
-}
-
-fn read_capped_ledger_line(
-    reader: &mut impl BufRead,
-    max_bytes: usize,
-    output: &mut Vec<u8>,
-) -> std::io::Result<CappedLedgerLine> {
-    output.clear();
-    loop {
-        let available = reader.fill_buf()?;
-        if available.is_empty() {
-            return Ok(if output.is_empty() {
-                CappedLedgerLine::Eof
-            } else {
-                CappedLedgerLine::Line
-            });
-        }
-        let newline = available.iter().position(|byte| *byte == b'\n');
-        let take = newline.map_or(available.len(), |index| index + 1);
-        if output.len().saturating_add(take) > max_bytes {
-            return Ok(CappedLedgerLine::TooLong);
-        }
-        output.extend_from_slice(&available[..take]);
-        reader.consume(take);
-        if newline.is_some() {
-            return Ok(CappedLedgerLine::Line);
-        }
-    }
-}
-
 impl ProcessLedger {
     pub fn new(path: impl Into<PathBuf>) -> Self {
         Self { path: path.into() }
@@ -198,6 +164,11 @@ impl ProcessLedger {
         let mut line = serde_json::to_string(record)
             .map_err(|error| ledger_error(format!("serialize ledger record: {error}")))?;
         line.push('\n');
+        if line.len() > MAX_LEDGER_LINE_BYTES {
+            return Err(ledger_error(format!(
+                "process ledger entry exceeds {MAX_LEDGER_LINE_BYTES} bytes"
+            )));
+        }
         let mut options = OpenOptions::new();
         options.create(true).append(true);
         #[cfg(unix)]
@@ -228,17 +199,18 @@ impl ProcessLedger {
         let mut pending_error: Option<StageError> = None;
         loop {
             let mut line = Vec::new();
-            let capped = read_capped_ledger_line(&mut reader, MAX_LEDGER_LINE_BYTES, &mut line)
-                .map_err(|error| ledger_error(format!("read process ledger: {error}")))?;
+            let capped =
+                crate::line_reader::read_capped_line(&mut reader, MAX_LEDGER_LINE_BYTES, &mut line)
+                    .map_err(|error| ledger_error(format!("read process ledger: {error}")))?;
             match capped {
-                CappedLedgerLine::Eof => break,
-                CappedLedgerLine::TooLong => {
+                crate::line_reader::CappedLine::Eof => break,
+                crate::line_reader::CappedLine::TooLong => {
                     return Err(ledger_error(format!(
                         "process ledger line {} exceeds {MAX_LEDGER_LINE_BYTES} bytes",
                         line_number + 1
                     )))
                 }
-                CappedLedgerLine::Line => {}
+                crate::line_reader::CappedLine::Line => {}
             }
             line_number += 1;
             let text = match String::from_utf8(line) {

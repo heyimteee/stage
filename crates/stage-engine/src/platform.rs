@@ -186,7 +186,7 @@ pub struct ProcessEntry {
 
 impl ProcessEntry {
     pub fn is_live(&self) -> bool {
-        self.state != 'Z' && self.state != 'X'
+        self.state != 'Z' && self.state != 'X' && self.state != 'z' && self.state != 'x'
     }
 }
 

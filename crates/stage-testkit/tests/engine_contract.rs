@@ -2385,17 +2385,11 @@ fn uncommitted_seal_failure_is_reported_as_incomplete_on_replay() {
     assert_eq!(first.envelope.evidence.bundle_id, None);
     let mut replay_req = request("run-20261220T160601Z-b1b2c3d4", &loaded, plan, ModeId::Twin);
     replay_req.idempotency_key = Some(String::from("h1-seal-fail"));
-    let error = engine.run_test(&replay_req).unwrap_err();
-    assert!(
-        matches!(
-            error.code,
-            stage_core::error::ErrorCode::DaemonStateStale
-                | stage_core::error::ErrorCode::HarnessEvidenceIntegrityFailed
-        ),
-        "{error:?}"
-    );
-    assert_eq!(error.details["status"], "incomplete");
-    assert_eq!(error.details["recoverable"], true);
+    let replay = engine.run_test(&replay_req).unwrap();
+    assert_eq!(replay, first);
+    assert_eq!(replay.run_id, run_id);
+    assert!(replay.bundle_path.is_none());
+    assert!(!replay.envelope.ok);
     let _ignored = fs::remove_dir_all(&root);
 }
 
@@ -2674,11 +2668,12 @@ fn crash_between_every_durable_write_recovers_and_replays_consistently() {
                         err.code,
                         stage_core::error::ErrorCode::DaemonStateStale
                             | stage_core::error::ErrorCode::HarnessEvidenceIntegrityFailed
+                            | stage_core::error::ErrorCode::HostEvidenceWriteFailed
                     ),
                     "unexpected replay error at {boundary}: {err:?}"
                 );
-                assert_eq!(err.details["status"], "incomplete", "at {boundary}");
-                assert_eq!(err.details["recoverable"], true, "at {boundary}");
+                assert_eq!(err.details["status"], "failed", "at {boundary}");
+                assert_eq!(err.details["recoverable"], false, "at {boundary}");
             }
         }
         assert!(
@@ -3040,9 +3035,9 @@ fn writer_create_failure_appends_and_syncs_terminal_journal_outcome() {
     let run_id = "run-20261220T162700Z-a1b2c3d4";
     fs::create_dir_all(roots.evidence_root.join("staging").join(run_id)).unwrap();
     let engine = Engine::new(roots.clone(), platform.bundle());
-    let error = engine
-        .run_test(&request(run_id, &loaded, plan, ModeId::Twin))
-        .unwrap_err();
+    let mut req = request(run_id, &loaded, plan.clone(), ModeId::Twin);
+    req.idempotency_key = Some(String::from("writer-create-key"));
+    let error = engine.run_test(&req).unwrap_err();
     assert_eq!(
         error.code,
         stage_core::error::ErrorCode::HostEvidenceWriteFailed
@@ -3055,6 +3050,11 @@ fn writer_create_failure_appends_and_syncs_terminal_journal_outcome() {
     )));
     assert!(journal.pending_operations().unwrap().is_empty());
     assert!(!roots.host_lease_path().exists());
+    let mut replay = request("run-20261220T162701Z-b1b2c3d4", &loaded, plan, ModeId::Twin);
+    replay.idempotency_key = Some(String::from("writer-create-key"));
+    let replay_error = engine.run_test(&replay).unwrap_err();
+    assert_eq!(replay_error.details["status"], "failed");
+    assert_eq!(replay_error.details["recoverable"], false);
     let _ignored = fs::remove_dir_all(&root);
 }
 
@@ -3170,4 +3170,69 @@ fn fault_injection_primitives_observe_failure_and_recovery_boundaries() {
     assert_eq!(report.recovered_operations.len(), 1);
     assert!(!platform.snapshot().session_present);
     let _ignored = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn recovery_of_sealed_pending_outcome_respects_cleanup_verification() {
+    use stage_testkit::FakeFaults;
+    let now = 1_790_006_000;
+    for (name, fail_cleanup, expect_clean) in [
+        ("pending-clean", false, true),
+        ("pending-dirty", true, false),
+    ] {
+        let (root, _project, loaded) =
+            project_with(name, &simple_yaml(""), &[("tests/smoke.sh", SMOKE_PASS)]);
+        let plan = plan_for(&loaded, ModeId::Twin);
+        let platform = FakePlatform::new(now);
+        if fail_cleanup {
+            platform.set_faults(FakeFaults {
+                fail_helper_restore: true,
+                ..FakeFaults::default()
+            });
+        }
+        let roots = EngineRoots::under(&root);
+        let hook = Arc::new(|boundary: &str| {
+            if boundary == "evidence.seal_published" {
+                std::panic::resume_unwind(Box::new(CrashSignal));
+            }
+        });
+        let run_id = format!(
+            "run-20261220T163100Z-a1b2c3d{}",
+            if fail_cleanup { 5 } else { 4 }
+        );
+        let engine = Engine::new(roots.clone(), platform.bundle()).with_durable_write_hook(hook);
+        let mut req = request(&run_id, &loaded, plan.clone(), ModeId::Twin);
+        req.idempotency_key = Some(String::from("sealed-pending-key"));
+        let crashed =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| engine.run_test(&req)));
+        assert!(crashed.is_err(), "{name}");
+        let report = Engine::new(roots.clone(), platform.bundle())
+            .recover(now + 1000, 600)
+            .unwrap();
+        assert_eq!(report.recovered_operations.len(), 1, "{name}");
+        let op = &report.recovered_operations[0];
+        assert_eq!(op.cleanup_verified, expect_clean, "{name}: {op:?}");
+        let marker = roots.pending_cleanup_path(&run_id).unwrap();
+        if expect_clean {
+            assert!(!roots.host_lease_path().exists(), "{name}");
+            assert!(!marker.exists(), "{name}");
+        } else {
+            assert!(roots.host_lease_path().exists(), "{name}");
+            assert!(marker.exists(), "{name}");
+            assert_eq!(op.to_state, "failed");
+        }
+        let mut replay = request(&format!("{run_id}-replay"), &loaded, plan, ModeId::Twin);
+        replay.idempotency_key = Some(String::from("sealed-pending-key"));
+        let outcome = Engine::new(roots.clone(), platform.bundle())
+            .run_test(&replay)
+            .unwrap();
+        assert_eq!(outcome.run_id, run_id);
+        if expect_clean {
+            assert!(outcome.envelope.ok, "{name}: {:?}", outcome.envelope.errors);
+        } else {
+            assert!(!outcome.envelope.ok);
+            assert_eq!(outcome.envelope.exit_code(), 70);
+        }
+        let _ignored = fs::remove_dir_all(&root);
+    }
 }

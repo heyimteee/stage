@@ -1135,7 +1135,8 @@ fn rule_durable_writes(_repo: &Repo, file: &RepoFile) -> Vec<String> {
         ("File::create(", "File::create"),
     ]
     .iter()
-    .filter_map(|(needle, label)| file.text.contains(needle).then(|| String::from(*label)))
+    .filter(|(needle, _)| file.text.contains(needle))
+    .map(|(_, label)| String::from(*label))
     .collect()
 }
 

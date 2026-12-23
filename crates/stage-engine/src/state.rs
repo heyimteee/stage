@@ -81,6 +81,11 @@ impl RuntimeStore {
         let parent = self.path.parent().unwrap_or_else(|| Path::new("."));
         fs::create_dir_all(parent)
             .map_err(|error| state_error(format!("create state directory: {error}")))?;
+        if let Some(grandparent) = parent.parent() {
+            if grandparent.exists() {
+                fsync_parent_dir(grandparent)?;
+            }
+        }
         let mut text = serde_json::to_string_pretty(runtime)
             .map_err(|error| state_error(format!("serialize runtime state: {error}")))?;
         text.push('\n');
