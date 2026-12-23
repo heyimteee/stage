@@ -5,13 +5,54 @@ use std::fs::{self, OpenOptions};
 use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-use stage_core::error::{ErrorCode, Phase, StageError};
+use stage_core::error::{ErrorCode, Phase, ResidualState, StageError};
 use stage_core::lifecycle::{LifecycleEvent, StageRuntime, StageState};
 use stage_core::mode::ModeId;
 
 pub const JOURNAL_SCHEMA_VERSION: u32 = 1;
 pub const IDEMPOTENCY_SCHEMA_VERSION: u32 = 1;
 pub const MAX_JOURNAL_LINE_BYTES: usize = 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CleanupVerdict {
+    #[serde(default = "default_required")]
+    pub required: bool,
+    #[serde(default)]
+    pub residual: ResidualState,
+}
+
+fn default_required() -> bool {
+    true
+}
+
+impl Default for CleanupVerdict {
+    fn default() -> Self {
+        Self {
+            required: true,
+            residual: ResidualState::default(),
+        }
+    }
+}
+
+impl CleanupVerdict {
+    pub fn not_required() -> Self {
+        Self {
+            required: false,
+            residual: ResidualState::default(),
+        }
+    }
+
+    pub fn from_residual(residual: ResidualState) -> Self {
+        Self {
+            required: true,
+            residual,
+        }
+    }
+
+    pub fn verified_clean(&self) -> bool {
+        !self.required || self.residual.verified_clean()
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -41,9 +82,13 @@ pub enum JournalEvent {
     },
     OutcomeCommitted {
         outcome: Value,
+        #[serde(default)]
+        cleanup: CleanupVerdict,
     },
     OutcomeFailed {
         error: StageError,
+        #[serde(default)]
+        cleanup: CleanupVerdict,
     },
     OpCompleted {
         status: String,
@@ -413,12 +458,12 @@ impl Journal {
                 {
                     pending = Some(outcome.clone());
                 }
-                JournalEvent::OutcomeCommitted { outcome }
+                JournalEvent::OutcomeCommitted { outcome, .. }
                     if target_op.as_deref() == Some(entry.op_id.as_str()) =>
                 {
                     committed = Some(outcome.clone());
                 }
-                JournalEvent::OutcomeFailed { error }
+                JournalEvent::OutcomeFailed { error, .. }
                     if target_op.as_deref() == Some(entry.op_id.as_str()) =>
                 {
                     failed = Some(serde_json::to_value(error).unwrap_or(Value::Null));
@@ -463,7 +508,7 @@ impl Journal {
                 } => {
                     created.insert(entry.op_id, (key, op_kind, params_hash, run_id, stage));
                 }
-                JournalEvent::OutcomeCommitted { outcome } => {
+                JournalEvent::OutcomeCommitted { outcome, .. } => {
                     let Some((key, kind, params_hash, _run_id, _stage)) =
                         created.get(&entry.op_id).cloned()
                     else {

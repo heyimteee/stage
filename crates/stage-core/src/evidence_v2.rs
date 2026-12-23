@@ -1576,7 +1576,9 @@ fn mark_read_only_tree(root: &Path) -> Result<(), StageError> {
         fs::set_permissions(path, permissions)
             .map_err(|error| write_error(format!("sealed permissions: {error}")))
     }
-    apply(root)
+    apply(root)?;
+    crate::durable::observe("evidence.chmod_tree");
+    Ok(())
 }
 
 fn collect_relative_files(root: &Path) -> Result<Vec<String>, StageError> {

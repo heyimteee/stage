@@ -329,6 +329,16 @@ pub const TRANSITIONS: &[TransitionRule] = &[
         to: Stopping,
     },
     TransitionRule {
+        from: DownState,
+        event: RecoveryFailed,
+        to: Failed,
+    },
+    TransitionRule {
+        from: Idle,
+        event: RecoveryFailed,
+        to: Failed,
+    },
+    TransitionRule {
         from: Recovering,
         event: RecoveryCompleteNoSession,
         to: DownState,

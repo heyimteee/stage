@@ -527,6 +527,14 @@ impl HostLease {
         self.path.is_file()
     }
 
+    #[doc(hidden)]
+    pub fn claim_handle(&self) -> Option<File> {
+        self.claim
+            .lock()
+            .ok()
+            .and_then(|guard| guard.as_ref().and_then(|file| file.try_clone().ok()))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn acquire(
         &self,
@@ -768,6 +776,14 @@ impl StageLock {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    #[doc(hidden)]
+    pub fn held_handle(&self) -> Option<File> {
+        self.held
+            .lock()
+            .ok()
+            .and_then(|guard| guard.as_ref().and_then(|(file, _)| file.try_clone().ok()))
     }
 
     pub fn holder(&self) -> Result<Option<LockHolder>, StageError> {
