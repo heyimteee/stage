@@ -74,10 +74,14 @@ full SIP. Do not leave experimental overrides or a lowered SIP configuration in 
 | Twin | Dedicated hidden Aqua account/session | Any recognized posture reported; allowed on `custom_without_fs` with `full-sip` observed false | 0 MB at rest; ~1.6-1.8 GB active | Virtual display | Isolated functional/regression runs, secure default |
 | Bare | Dedicated hidden Aqua account/session with validated aggressive trim | Required `csrutil enable --without fs` (`custom_without_fs`), verified read-only | Target ≤550 MB active (interim ≤600 MB; login-safe measurement required before availability) | Virtual display | Low-memory isolated local runs, explicit operator opt-in |
 
-Behavioral contract is identical for all three. Capability-specific tests declare requirements
-such as `physical-panel`, `pointer-input`, `ax`, `clipboard` or `full-sip`; selecting an
-incompatible mode returns `capability.missing` instead of silently changing behavior. v1 runtime
-is macOS-host-only/local (Linux is dev/CI for core/fake tests only).
+Stage gives tests a real macOS: native performance and every native feature of the host (native
+click and typing, the real notch, the built-in panel, ProMotion, capture, clipboard, notifications).
+Modes differ only in isolation level and SIP posture; they never differ in what a test can do. Every
+mode provides the full Stage feature set, and in every mode the owner keeps using the Mac
+undisturbed. A capability may be unavailable only because of an observed host fact (for example a
+Mac without a notch), never because of the selected mode. This principle supersedes any
+mode-specific capability difference elsewhere in the plan. v1 runtime is macOS-host-only/local
+(Linux is dev/CI for core/fake tests only).
 
 ## 5. Declarative Stagefile
 
