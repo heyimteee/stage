@@ -32,6 +32,12 @@ const CLIENT_VERSION: &[u8; 12] = b"RFB 003.889\n";
 /// the target; deliberately not Meta).
 const KEYSYM_SHIFT_L: u32 = 0xFFE1;
 
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("io: {0}")]
@@ -301,7 +307,8 @@ fn md5_key(shared: &[u8]) -> [u8; 16] {
 }
 
 fn aes128_ecb_encrypt(key: &[u8; 16], data: &[u8]) -> Vec<u8> {
-    let cipher = Aes128::new_from_slice(key).expect("16-byte AES key");
+    let key = aes::cipher::generic_array::GenericArray::from_slice(key);
+    let cipher = Aes128::new(key);
     let mut out = data.to_vec();
     for chunk in out.as_chunks_mut::<16>().0 {
         let mut block = aes::cipher::generic_array::GenericArray::clone_from_slice(chunk);
@@ -447,7 +454,7 @@ impl Shared {
     }
 
     fn register_watcher(&self) -> u64 {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = lock(&self.inner);
         let id = inner.next_watcher;
         inner.next_watcher += 1;
         let begun_seq = inner.begun_seq;
@@ -828,7 +835,7 @@ impl Viewer {
         let total = u64::from(self.width) * u64::from(self.height);
         let deadline = Instant::now() + timeout;
         loop {
-            let mut inner = self.shared.inner.lock().unwrap();
+            let mut inner = lock(&self.shared.inner);
             if let Some(w) = inner.watchers.get(&watcher_id).cloned() {
                 if w.saw_completion && w.pixels >= total {
                     let rgb = inner.fb.clone();
@@ -858,7 +865,10 @@ impl Viewer {
                 return Err(Error::Timeout("capture"));
             }
             let remaining = deadline - now;
-            let (guard, _) = self.shared.cond.wait_timeout(inner, remaining).unwrap();
+            let (guard, _) = match self.shared.cond.wait_timeout(inner, remaining) {
+                Ok(result) => result,
+                Err(poisoned) => poisoned.into_inner(),
+            };
             inner = guard;
         }
     }
@@ -996,7 +1006,7 @@ impl Viewer {
         if !self.shared.is_alive() {
             return Err(Error::Closed);
         }
-        let mut stream = self.writer.lock().unwrap();
+        let mut stream = lock(&self.writer);
         match stream.write_all(bytes) {
             Ok(()) => Ok(()),
             Err(e) => {

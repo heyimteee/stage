@@ -97,6 +97,7 @@ pub fn shadow_contract_env(
     env
 }
 
+#[allow(clippy::expect_used)]
 fn regex_matches(pattern: &str, text: &str) -> bool {
     Regex::new(pattern)
         .expect("shadow script rule regex is valid")

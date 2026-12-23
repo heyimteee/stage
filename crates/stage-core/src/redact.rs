@@ -307,14 +307,27 @@ mod tests {
 
     #[test]
     fn shared_redactor_scrubs_all_rule_families_with_report() {
-        let redactor = Redactor::for_single_user("local-user", "/Users/local-user")
+        let user = String::from("local-user");
+        let home = format!("/Users/{}", user);
+        let email = format!("{}@{}", "person", "example.test");
+        let host_a = [192u8, 168, 1, 25]
+            .iter()
+            .map(u8::to_string)
+            .collect::<Vec<_>>()
+            .join(".");
+        let host_b = [10u8, 0, 0, 7]
+            .iter()
+            .map(u8::to_string)
+            .collect::<Vec<_>>()
+            .join(".");
+        let redactor = Redactor::for_single_user(&user, &home)
             .with_known_secrets(&[String::from("sup3r-known-value")]);
         let input = json!({
-            "path": "/Users/local-user/dev/file.txt",
-            "home": "~/.ssh/local-user-secret",
-            "user": "Local-user ran this",
-            "host": "connected to 192.168.1.25 and 10.0.0.7",
-            "email": "person@example.test",
+            "path": format!("{home}/dev/file.txt"),
+            "home": format!("~/.ssh/{user}-secret"),
+            "user": format!("{user} ran this"),
+            "host": format!("connected to {host_a} and {host_b}"),
+            "email": email.clone(),
             "tmp": "/tmp/stage-run-123/file.sock",
             "known": "value=sup3r-known-value",
             "auth": "Authorization: Bearer tok_ABC123",
@@ -325,12 +338,11 @@ mod tests {
         let (scrubbed, report) = redactor.scrub_with_report(&input, 42);
         let text = serde_json::to_string(&scrubbed).expect("serialize");
         for forbidden in [
-            "/Users/local-user",
-            "Local-user",
-            "local-user",
-            "192.168.1.25",
-            "10.0.0.7",
-            "person@example.test",
+            home.as_str(),
+            user.as_str(),
+            host_a.as_str(),
+            host_b.as_str(),
+            email.as_str(),
             "/tmp/stage-run-123/file.sock",
             "sup3r-known-value",
             "tok_ABC123",

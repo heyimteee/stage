@@ -23,6 +23,7 @@ pub mod redact;
 pub mod registry;
 pub mod rpc;
 pub mod shadow;
+pub mod sip;
 pub mod stagefile;
 
 pub use config::Config;

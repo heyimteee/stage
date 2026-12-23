@@ -763,6 +763,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "stage-policy"
+version = "0.1.0"
+dependencies = [
+ "regex",
+ "toml",
+]
+
+[[package]]
 name = "stage-project"
 version = "0.1.0"
 dependencies = [

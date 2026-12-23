@@ -18,6 +18,7 @@ struct Rule {
     why: &'static str,
 }
 
+#[allow(clippy::expect_used)]
 fn rules(list: &[(&str, &'static str)]) -> Vec<Rule> {
     list.iter()
         .map(|(p, why)| Rule {

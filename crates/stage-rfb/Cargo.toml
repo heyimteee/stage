@@ -5,6 +5,9 @@ edition = "2021"
 license = "UNLICENSED"
 publish = false
 
+[lints]
+workspace = true
+
 [dependencies]
 aes = "0.8"
 md-5 = "0.10"

@@ -186,7 +186,7 @@ impl Validator {
                     code,
                     pointer,
                     format!(
-                        "timeout {text} must be between {}s and 6h",
+                        "configured timeout {text} must be between {}s and 6h",
                         MIN_TIMEOUT_MS / 1000
                     ),
                 );

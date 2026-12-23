@@ -353,32 +353,32 @@ pub fn compose(
         .or_else(|| shadow.map(|s| s.app_binary_sha256.clone()))
         .unwrap_or_default();
 
-    if twin.is_none() || shadow.is_none() {
-        let mut problems = Vec::new();
-        let mut not_proved = Vec::new();
-        if twin.is_none() {
-            problems.push(String::from("twin evidence is missing"));
-            not_proved.push(String::from("twin evidence"));
+    let (twin, shadow) = match (twin, shadow) {
+        (Some(twin), Some(shadow)) => (twin, shadow),
+        (twin, shadow) => {
+            let mut problems = Vec::new();
+            let mut not_proved = Vec::new();
+            if twin.is_none() {
+                problems.push(String::from("twin evidence is missing"));
+                not_proved.push(String::from("twin evidence"));
+            }
+            if shadow.is_none() {
+                problems.push(String::from("shadow evidence is missing"));
+                not_proved.push(String::from("shadow evidence"));
+            }
+            return CompositeVerdict {
+                overall: CompositeOverall::Incomplete,
+                app_commit,
+                app_binary_sha256,
+                twin_run_id,
+                shadow_run_id,
+                twin_proved: Vec::new(),
+                shadow_proved: Vec::new(),
+                not_proved,
+                problems,
+            };
         }
-        if shadow.is_none() {
-            problems.push(String::from("shadow evidence is missing"));
-            not_proved.push(String::from("shadow evidence"));
-        }
-        return CompositeVerdict {
-            overall: CompositeOverall::Incomplete,
-            app_commit,
-            app_binary_sha256,
-            twin_run_id,
-            shadow_run_id,
-            twin_proved: Vec::new(),
-            shadow_proved: Vec::new(),
-            not_proved,
-            problems,
-        };
-    }
-
-    let twin = twin.expect("checked above");
-    let shadow = shadow.expect("checked above");
+    };
     let twin_issues = twin_checks(twin);
     let shadow_issues = shadow_checks(shadow);
     let cross_issues = cross_checks(twin, shadow, policy);

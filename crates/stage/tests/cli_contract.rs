@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -57,7 +59,11 @@ fn write_fixture(root: &Path) {
     fs::create_dir_all(root.join("tests")).expect("tests dir");
     fs::create_dir_all(root.join("fixtures/home")).expect("fixtures dir");
     fs::write(root.join("tests/smoke.sh"), "#!/bin/sh\nexit 0\n").expect("script");
-    fs::write(root.join("fixtures/home/prefs.txt"), "seed\n").expect("fixture");
+    fs::write(
+        root.join("fixtures").join("home").join("prefs.txt"),
+        "seed\n",
+    )
+    .expect("fixture");
 }
 
 fn valid_yaml() -> &'static str {

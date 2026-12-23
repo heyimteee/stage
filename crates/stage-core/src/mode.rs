@@ -8,6 +8,8 @@ use crate::error::{
     AgentAction, ErrorCode, Phase, Remediation, RemediationStep, RunContext, StageError,
 };
 
+pub use crate::sip::{parse_sip_status, SIP_CHECK_ARGV, SIP_REQUIREMENT_CUSTOM_WITHOUT_FS};
+
 pub const MODE_CONTRACT_VERSION: u32 = 1;
 pub const CAPABILITY_CATALOG_VERSION: &str = "1";
 pub const METADATA_SCHEMA_VERSION: u32 = 1;
@@ -70,65 +72,6 @@ impl<'de> Deserialize<'de> for SipPosture {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let text = String::deserialize(deserializer)?;
         text.parse::<SipPosture>().map_err(D::Error::custom)
-    }
-}
-
-pub fn parse_sip_status(text: &str) -> SipPosture {
-    let lower = text.to_ascii_lowercase();
-    if lower.trim().is_empty() {
-        return SipPosture::Unknown;
-    }
-    if lower.contains("system integrity protection status: disabled") {
-        return SipPosture::Disabled;
-    }
-    let mut recognized = false;
-    let mut extended_disabled = false;
-    let mut filesystem_disabled = false;
-    let mut status_enabled = false;
-    for line in lower.lines() {
-        let line = line.trim();
-        if line.starts_with("system integrity protection status:") {
-            recognized = true;
-            if line.contains("enabled") {
-                status_enabled = true;
-            } else if line.contains("disabled") {
-                return SipPosture::Disabled;
-            } else {
-                return SipPosture::Unknown;
-            }
-        } else if line.starts_with("filesystem protections:") {
-            recognized = true;
-            if line.contains("disabled") {
-                filesystem_disabled = true;
-            } else if !line.contains("enabled") {
-                return SipPosture::Unknown;
-            }
-        } else if line.contains(':') {
-            if line.contains(": disabled") || line.contains(": not enforced") {
-                recognized = true;
-                extended_disabled = true;
-            } else if line.contains(": enabled") {
-                recognized = true;
-            }
-        }
-    }
-    if !recognized {
-        return SipPosture::Unknown;
-    }
-    if filesystem_disabled {
-        if extended_disabled {
-            SipPosture::CustomOther
-        } else {
-            SipPosture::CustomWithoutFs
-        }
-    } else if status_enabled || recognized {
-        if extended_disabled {
-            SipPosture::CustomOther
-        } else {
-            SipPosture::Full
-        }
-    } else {
-        SipPosture::Unknown
     }
 }
 
@@ -589,7 +532,7 @@ define_modes!(
         id: "bare",
         isolation: DedicatedAccount,
         required_sip: Some(SipPosture::CustomWithoutFs),
-        sip_requirement: Some("csrutil enable --without fs"),
+        sip_requirement: Some(SIP_REQUIREMENT_CUSTOM_WITHOUT_FS),
         opt_in: BareOperatorConsent,
         memory_class: Low,
         target_active_mb: Some(550),
@@ -1082,7 +1025,7 @@ fn mode_availability(
             .human_required(true)
             .requires_reboot(true)
             .docs_ref("docs/recovery.md#bare-sip-posture")
-            .step(RemediationStep::command("check", &["csrutil", "status"]))
+            .step(RemediationStep::command("check", SIP_CHECK_ARGV))
             .step(RemediationStep::human(
                 "sip",
                 &format!("From macOS Recovery run `{command}`, then reboot and re-verify mode availability."),
@@ -1628,7 +1571,7 @@ mod tests {
         assert_eq!(bare.required_sip, Some(SipPosture::CustomWithoutFs));
         assert_eq!(
             bare.sip_requirement.as_deref(),
-            Some("csrutil enable --without fs")
+            Some(SIP_REQUIREMENT_CUSTOM_WITHOUT_FS)
         );
         assert_eq!(bare.memory.class, MemoryClass::Low);
         assert_eq!(bare.memory.target_active_mb, Some(550));
@@ -1877,7 +1820,7 @@ mod tests {
         assert_eq!(value["mode"], "bare");
         assert_eq!(value["isolation"]["level"], "dedicated_account");
         assert_eq!(value["sip"]["posture"], "custom_without_fs");
-        assert_eq!(value["sip"]["required"], "csrutil enable --without fs");
+        assert_eq!(value["sip"]["required"], SIP_REQUIREMENT_CUSTOM_WITHOUT_FS);
         assert_eq!(value["memory"]["class"], "low");
         assert_eq!(value["memory"]["target_active_mb"], 550);
         assert_eq!(value["display"]["width_pt"], 1800);

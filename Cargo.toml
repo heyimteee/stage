@@ -1,9 +1,30 @@
 [workspace]
 resolver = "2"
-members = ["crates/stage-rfb", "crates/stage-core", "crates/stage-project", "crates/stage", "crates/stage-input", "crates/stage-helper"]
+members = [
+    "crates/stage-rfb",
+    "crates/stage-core",
+    "crates/stage-project",
+    "crates/stage",
+    "crates/stage-input",
+    "crates/stage-helper",
+    "crates/stage-policy",
+]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
 license = "UNLICENSED"
 publish = false
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+unreachable = "deny"
+undocumented_unsafe_blocks = "deny"

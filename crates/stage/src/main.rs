@@ -1,4 +1,6 @@
 //! `stage`: CLI + viewer daemon for Stage v0 (see docs/SPEC.md).
+#![forbid(unsafe_code)]
+
 use anyhow::{anyhow, bail, Context, Result};
 use clap::{Parser, Subcommand};
 use serde_json::{json, Value};
@@ -53,6 +55,7 @@ use stage_core::stagefile::{
 use stage_core::{job, mac, Config};
 
 mod daemon;
+mod sip;
 
 #[derive(Parser)]
 #[command(
@@ -1457,24 +1460,6 @@ fn cmd_lock(
     }))
 }
 
-fn probe_host_facts() -> HostFacts {
-    #[allow(unused_mut)]
-    let mut facts = HostFacts::offline_report();
-    #[cfg(target_os = "macos")]
-    {
-        if let Ok(output) = std::process::Command::new("/usr/bin/csrutil")
-            .arg("status")
-            .output()
-        {
-            if output.status.success() {
-                let text = String::from_utf8_lossy(&output.stdout);
-                facts.sip_posture = mode_contract::parse_sip_status(&text);
-            }
-        }
-    }
-    facts
-}
-
 struct PlanArgs<'a> {
     file: Option<&'a Path>,
     mode: Option<&'a str>,
@@ -1621,7 +1606,7 @@ fn cmd_plan(cli: &Cli, args: &PlanArgs<'_>) -> Result<i32> {
         modes: requested,
         profile: profile_name,
         overrides,
-        probe: probe.then(probe_host_facts),
+        probe: probe.then(sip::probe_host_facts),
         frozen,
     };
     match stage_project::build_plan(&loaded, &options) {

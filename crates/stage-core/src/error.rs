@@ -1936,16 +1936,16 @@ mod tests {
             .human_required(true)
             .requires_reboot(true)
             .docs_ref("docs/recovery.md#bare-sip-posture")
-            .step(RemediationStep::command("check", &["csrutil", "status"]))
+            .step(RemediationStep::command("check", crate::sip::SIP_CHECK_ARGV))
             .step(RemediationStep::human(
                 "sip",
-                "From recoveryOS run `csrutil enable --without fs`, then reboot.",
+                crate::sip::SIP_RECOVERY_INSTRUCTION,
             ))
             .step(
                 RemediationStep::stage_command("retry", &["stage", "plan", "--mode", "bare"])
                     .with_after("sip"),
             )
-            .do_not("run csrutil through Stage")
+            .do_not(crate::sip::SIP_DO_NOT_RUN_THROUGH_STAGE)
             .do_not("substitute Twin or Shadow silently"),
         );
         let envelope = ErrorEnvelope::failure(
@@ -2027,14 +2027,14 @@ mod tests {
 
     #[test]
     fn remediation_validation_forbids_shell_strings_and_mutating_commands() {
-        let mut step = RemediationStep::command("x", &["csrutil", "status"]);
+        let mut step = RemediationStep::command("x", crate::sip::SIP_CHECK_ARGV);
         assert!(step.validate().is_ok());
         step.mutates = Some(true);
         assert!(step.validate().is_err());
         let mut shell = RemediationStep::command("s", &["sh", "-c", "rm -rf x"]);
         shell.instruction = Some(String::from("rm -rf x"));
         assert!(shell.validate().is_err());
-        let human = RemediationStep::human("h", "Run `csrutil enable --without fs` from Recovery.");
+        let human = RemediationStep::human("h", crate::sip::SIP_RECOVERY_INSTRUCTION);
         assert!(human.validate().is_ok());
         let mut too_many = Remediation::new("s", AgentAction::Stop);
         for index in 0..6 {

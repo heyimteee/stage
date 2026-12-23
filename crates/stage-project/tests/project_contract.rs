@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use serde_json::Value;
 use stage_core::error::ErrorCode;
 use stage_core::mode::{HostFacts, ModeId, SipPosture};
@@ -383,7 +385,11 @@ fn collect_files_hashes_scripts_fixture_tree_and_missing_is_stable() {
     fs::create_dir_all(root.join("tests")).unwrap();
     fs::create_dir_all(root.join("fixtures/home")).unwrap();
     fs::write(root.join("tests/a.sh"), "#!/bin/sh\nexit 0\n").unwrap();
-    fs::write(root.join("fixtures/home/prefs.txt"), "seed\n").unwrap();
+    fs::write(
+        root.join("fixtures").join("home").join("prefs.txt"),
+        "seed\n",
+    )
+    .unwrap();
     let yaml = r#"
 version: 1
 name: demo
@@ -417,7 +423,11 @@ fn lockfile_roundtrip_status_and_frozen_probe_plan_hashes() {
     fs::create_dir_all(root.join("tests")).unwrap();
     fs::create_dir_all(root.join("fixtures/home")).unwrap();
     fs::write(root.join("tests/a.sh"), "#!/bin/sh\nexit 0\n").unwrap();
-    fs::write(root.join("fixtures/home/prefs.txt"), "seed\n").unwrap();
+    fs::write(
+        root.join("fixtures").join("home").join("prefs.txt"),
+        "seed\n",
+    )
+    .unwrap();
     let manifest_path = root.join("Stagefile.yaml");
     fs::write(
         &manifest_path,
