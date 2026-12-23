@@ -299,6 +299,75 @@ fn modes_json_reports_closed_catalog_metadata_availability_and_reasons() {
 }
 
 #[test]
+fn modes_json_sources_app_cooperation_from_manifest_and_probes_read_only() {
+    let root = temp_root("modes-coop");
+    fs::create_dir_all(root.join("App.app")).expect("bundle");
+    fs::create_dir_all(root.join("tests")).expect("tests");
+    fs::write(root.join("tests/smoke.sh"), "#!/bin/sh\nexit 0\n").expect("script");
+    fs::write(
+        root.join("Stagefile.yaml"),
+        r#"
+version: 1
+name: demo
+app:
+  bundle: ./App.app
+  in_app_adapter: true
+tests:
+  - name: smoke
+    run: ./tests/smoke.sh
+"#,
+    )
+    .expect("manifest");
+    let (code, value, _, _) = run(&root, &["modes", "--json"]);
+    assert_eq!(code, 0);
+    let modes = value["result"]["modes"].as_array().expect("modes");
+    let shadow = modes.iter().find(|mode| mode["id"] == "shadow").unwrap();
+    assert_eq!(
+        shadow["capabilities"]["pointer-input"]["status"],
+        "unprobed"
+    );
+    assert_eq!(
+        shadow["capabilities"]["pointer-input"]["expected_fidelity"],
+        "native"
+    );
+    assert_eq!(
+        shadow["capabilities"]["app-foreground"]["expected_fidelity"],
+        "emulated"
+    );
+    assert_eq!(
+        shadow["capabilities"]["real-cursor"]["expected_fidelity"],
+        "emulated"
+    );
+
+    fs::remove_file(root.join("Stagefile.yaml")).expect("remove manifest");
+    let (code, value, _, _) = run(&root, &["modes", "--json"]);
+    assert_eq!(code, 0);
+    assert_eq!(value["result"]["probed"], false);
+    let modes = value["result"]["modes"].as_array().expect("modes");
+    for mode in modes {
+        for (_, capability) in mode["capabilities"].as_object().expect("capabilities") {
+            assert_eq!(capability["status"], "unprobed", "{capability}");
+            assert_eq!(capability["fidelity"], Value::Null);
+            assert_eq!(capability["observation_source"], Value::Null);
+        }
+    }
+    let shadow = modes.iter().find(|mode| mode["id"] == "shadow").unwrap();
+    assert_eq!(
+        shadow["capabilities"]["pointer-input"]["expected_fidelity"],
+        "emulated"
+    );
+    assert_eq!(
+        shadow["capabilities"]["app-foreground"]["expected_fidelity"],
+        "none"
+    );
+    assert_eq!(
+        shadow["capabilities"]["real-cursor"]["expected_fidelity"],
+        "none"
+    );
+    cleanup(&root);
+}
+
+#[test]
 fn validate_and_plan_invalid_manifest_report_all_diagnostics_sorted_in_envelope_exit_2() {
     let root = temp_root("invalid");
     fs::write(
@@ -682,9 +751,18 @@ fn doctor_json_is_deterministic_read_only_and_redacted() {
     assert!(checks
         .iter()
         .any(|check| check["id"] == "contract.error_catalog" && check["status"] == "pass"));
-    assert!(checks
+    let modes_check = checks
         .iter()
-        .any(|check| check["id"] == "mode.bare" || check["id"] == "modes.contract"));
+        .find(|check| check["id"] == "modes.contract")
+        .expect("modes.contract");
+    for (_, mode_caps) in modes_check["details"]["capabilities"]
+        .as_object()
+        .expect("capability summary")
+    {
+        for (_, capability) in mode_caps.as_object().expect("mode capabilities") {
+            assert_eq!(capability["status"], "unprobed", "{capability}");
+        }
+    }
     let after: Vec<_> = fs::read_dir(&root)
         .unwrap()
         .flat_map(|entry| entry.ok())

@@ -35,7 +35,7 @@ use stage_core::lease::{
     acquire as lease_acquire, lease_path, release as lease_release, status as lease_status,
     LeaseState,
 };
-use stage_core::mode::{self as mode_contract, CapabilityId, HostFacts, ModeId};
+use stage_core::mode::{self as mode_contract, CapabilityId, ModeId};
 use stage_core::profile::{
     builtin_catalog, diff_profiles, load_profile, preset_profile, save_profile, validate_profile,
     Preset, StageKind,
@@ -1332,8 +1332,8 @@ fn discovered_app_cooperation() -> mode_contract::AppCooperation {
 }
 
 fn cmd_modes(cli: &Cli, mode: Option<&str>) -> Result<i32> {
-    let report =
-        mode_contract::modes_report_with(&HostFacts::unprobed(), discovered_app_cooperation());
+    let probe_facts = sip::probe_host_facts();
+    let report = mode_contract::modes_report_with(&probe_facts, discovered_app_cooperation());
     let report_value = serde_json::to_value(&report).unwrap_or(Value::Null);
     if let Some(mode_text) = mode {
         let mode_id = match parse_mode_arg(mode_text, "/mode") {
@@ -2073,7 +2073,8 @@ fn cmd_doctor(
         },
     }
 
-    let modes_report = mode_contract::modes_report(&HostFacts::unprobed());
+    let probe_facts = sip::probe_host_facts();
+    let modes_report = mode_contract::modes_report_with(&probe_facts, discovered_app_cooperation());
     if let Some(mode) = parsed_mode {
         if let Some(entry) = modes_report.modes.iter().find(|entry| entry.id == mode) {
             match entry.status {
