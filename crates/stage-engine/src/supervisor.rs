@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::Arc;
@@ -17,6 +17,7 @@ use crate::platform::{ProcessProbe, SystemProcessProbe};
 pub const PROCESS_LEDGER_SCHEMA_VERSION: u32 = 1;
 pub const MAX_LOG_HEAD_BYTES: usize = 1024 * 1024;
 pub const MAX_LOG_TAIL_BYTES: usize = 1024 * 1024;
+pub const MAX_LEDGER_LINE_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -86,24 +87,50 @@ fn repair_ledger_tail(path: &Path) -> Result<(), StageError> {
             )))
         }
     };
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)
-        .map_err(|error| ledger_error(format!("read process ledger for repair: {error}")))?;
-    if bytes.is_empty() || bytes.last() == Some(&b'\n') {
+    let len = file
+        .metadata()
+        .map_err(|error| ledger_error(format!("stat process ledger for repair: {error}")))?
+        .len();
+    if len == 0 {
         return Ok(());
     }
-    let boundary = bytes
-        .iter()
-        .rposition(|byte| *byte == b'\n')
-        .map_or(0, |index| index + 1);
-    let tail = &bytes[boundary..];
+    file.seek(SeekFrom::End(-1))
+        .map_err(|error| ledger_error(format!("seek process ledger tail: {error}")))?;
+    let mut last = [0u8; 1];
+    file.read_exact(&mut last)
+        .map_err(|error| ledger_error(format!("read process ledger tail: {error}")))?;
+    if last[0] == b'\n' {
+        return Ok(());
+    }
+    let scan_len = len.min(MAX_LEDGER_LINE_BYTES as u64 + 1);
+    let start = len - scan_len;
+    file.seek(SeekFrom::Start(start))
+        .map_err(|error| ledger_error(format!("seek process ledger repair window: {error}")))?;
+    let mut window = Vec::new();
+    window
+        .try_reserve_exact(scan_len as usize)
+        .map_err(|error| ledger_error(format!("reserve process ledger repair buffer: {error}")))?;
+    window.resize(scan_len as usize, 0);
+    file.read_exact(&mut window)
+        .map_err(|error| ledger_error(format!("read process ledger repair window: {error}")))?;
+    let boundary = match window.iter().rposition(|byte| *byte == b'\n') {
+        Some(index) => start + index as u64 + 1,
+        None if len <= MAX_LEDGER_LINE_BYTES as u64 => 0,
+        None => {
+            return Err(ledger_error(format!(
+                "process ledger trailing line exceeds {MAX_LEDGER_LINE_BYTES} bytes"
+            )))
+        }
+    };
+    let tail_start = usize::try_from(boundary - start).unwrap_or(window.len());
+    let tail = &window[tail_start..];
     if serde_json::from_slice::<ProcessLedgerRecord>(tail).is_ok() {
         file.seek(SeekFrom::End(0))
             .map_err(|error| ledger_error(format!("seek process ledger for repair: {error}")))?;
         file.write_all(b"\n")
             .map_err(|error| ledger_error(format!("terminate process ledger line: {error}")))?;
     } else {
-        file.set_len(boundary as u64)
+        file.set_len(boundary)
             .map_err(|error| ledger_error(format!("truncate torn process ledger tail: {error}")))?;
     }
     file.sync_all()
@@ -154,26 +181,57 @@ impl ProcessLedger {
     }
 
     pub fn read_all(&self) -> Result<Vec<ProcessLedgerRecord>, StageError> {
-        let text = match fs::read_to_string(&self.path) {
-            Ok(text) => text,
+        let file = match fs::File::open(&self.path) {
+            Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(error) => return Err(ledger_error(format!("read process ledger: {error}"))),
         };
-        let lines: Vec<&str> = text
-            .lines()
-            .map(str::trim)
-            .filter(|line| !line.is_empty())
-            .collect();
+        let mut reader = BufReader::new(file);
         let mut records = Vec::new();
-        for (index, line) in lines.iter().enumerate() {
-            match serde_json::from_str::<ProcessLedgerRecord>(line) {
-                Ok(record) => records.push(record),
-                Err(_) if index + 1 == lines.len() => break,
+        let mut line_number = 0usize;
+        let mut pending_error: Option<StageError> = None;
+        loop {
+            let mut line = Vec::new();
+            let read = reader
+                .read_until(b'\n', &mut line)
+                .map_err(|error| ledger_error(format!("read process ledger: {error}")))?;
+            if read == 0 {
+                break;
+            }
+            line_number += 1;
+            if line.len() > MAX_LEDGER_LINE_BYTES {
+                return Err(ledger_error(format!(
+                    "process ledger line {line_number} exceeds {MAX_LEDGER_LINE_BYTES} bytes"
+                )));
+            }
+            let text = match String::from_utf8(line) {
+                Ok(text) => text,
+                Err(_) => {
+                    if pending_error.is_none() {
+                        pending_error = Some(ledger_error(format!(
+                            "process ledger line {line_number}: invalid UTF-8"
+                        )));
+                    }
+                    continue;
+                }
+            };
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            match serde_json::from_str::<ProcessLedgerRecord>(trimmed) {
+                Ok(record) => {
+                    if let Some(error) = pending_error.take() {
+                        return Err(error);
+                    }
+                    records.push(record);
+                }
                 Err(error) => {
-                    return Err(ledger_error(format!(
-                        "process ledger line {}: {error}",
-                        index + 1
-                    )))
+                    if pending_error.is_none() {
+                        pending_error = Some(ledger_error(format!(
+                            "process ledger line {line_number}: {error}"
+                        )));
+                    }
                 }
             }
         }
@@ -182,6 +240,14 @@ impl ProcessLedger {
 
     pub fn live_processes(&self, probe: &dyn ProcessProbe) -> Result<Vec<LiveProcess>, StageError> {
         let records = self.read_all()?;
+        self.live_processes_from_records(&records, probe)
+    }
+
+    pub fn live_processes_from_records(
+        &self,
+        records: &[ProcessLedgerRecord],
+        probe: &dyn ProcessProbe,
+    ) -> Result<Vec<LiveProcess>, StageError> {
         let mut active: Vec<ProcessLedgerRecord> = Vec::new();
         for record in records {
             match record.event.as_str() {
@@ -192,7 +258,7 @@ impl ProcessLedger {
                             && entry.owner_op == record.owner_op
                             && entry.run_id == record.run_id)
                     });
-                    active.push(record);
+                    active.push(record.clone());
                 }
                 "finished" | "killed" => {
                     active.retain(|entry| {
@@ -253,6 +319,28 @@ impl ProcessLedger {
         self.stop_live_filtered(kind, Some((owner_op, stage)), probe, grace_ms)
     }
 
+    pub fn stop_live_records(
+        &self,
+        records: &[ProcessLedgerRecord],
+        kind: Option<ProcessKind>,
+        probe: &dyn ProcessProbe,
+        grace_ms: u64,
+    ) -> Result<StopReport, StageError> {
+        self.stop_live_with_records(records, kind, None, probe, grace_ms)
+    }
+
+    pub fn stop_live_owned_records(
+        &self,
+        records: &[ProcessLedgerRecord],
+        kind: Option<ProcessKind>,
+        owner_op: &str,
+        stage: &str,
+        probe: &dyn ProcessProbe,
+        grace_ms: u64,
+    ) -> Result<StopReport, StageError> {
+        self.stop_live_with_records(records, kind, Some((owner_op, stage)), probe, grace_ms)
+    }
+
     fn stop_live_filtered(
         &self,
         kind: Option<ProcessKind>,
@@ -260,7 +348,19 @@ impl ProcessLedger {
         probe: &dyn ProcessProbe,
         grace_ms: u64,
     ) -> Result<StopReport, StageError> {
-        let live = self.live_processes(probe)?;
+        let records = self.read_all()?;
+        self.stop_live_with_records(&records, kind, scope, probe, grace_ms)
+    }
+
+    fn stop_live_with_records(
+        &self,
+        records: &[ProcessLedgerRecord],
+        kind: Option<ProcessKind>,
+        scope: Option<(&str, &str)>,
+        probe: &dyn ProcessProbe,
+        grace_ms: u64,
+    ) -> Result<StopReport, StageError> {
+        let live = self.live_processes_from_records(records, probe)?;
         let mut report = StopReport::default();
         for entry in live {
             if let Some(filter) = kind {

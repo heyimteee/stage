@@ -9,6 +9,21 @@ fn state_error(message: impl Into<String>) -> StageError {
     StageError::new(ErrorCode::HostIoError, Phase::Preflight, message)
 }
 
+fn fsync_parent_dir(parent: &Path) -> Result<(), StageError> {
+    #[cfg(unix)]
+    {
+        let dir = fs::File::open(parent)
+            .map_err(|error| state_error(format!("open state directory for sync: {error}")))?;
+        dir.sync_all()
+            .map_err(|error| state_error(format!("sync state directory: {error}")))?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _path = parent;
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone)]
 pub struct RuntimeStore {
     path: PathBuf,
@@ -104,6 +119,7 @@ impl RuntimeStore {
             }
             return Err(state_error(format!("replace runtime state: {error}")));
         }
+        fsync_parent_dir(parent)?;
         Ok(())
     }
 }

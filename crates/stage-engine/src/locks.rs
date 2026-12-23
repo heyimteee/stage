@@ -273,6 +273,17 @@ fn write_holder_atomic(path: &Path, value: &impl Serialize) -> Result<(), StageE
         }
         return Err(io_error(format!("publish lock file atomically: {error}")));
     }
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            #[cfg(unix)]
+            {
+                let dir = fs::File::open(parent)
+                    .map_err(|error| io_error(format!("open lock directory for sync: {error}")))?;
+                dir.sync_all()
+                    .map_err(|error| io_error(format!("sync lock directory: {error}")))?;
+            }
+        }
+    }
     Ok(())
 }
 

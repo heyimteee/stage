@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use stage_core::error::{ErrorCode, Phase, StageError};
@@ -11,6 +11,7 @@ use stage_core::mode::ModeId;
 
 pub const JOURNAL_SCHEMA_VERSION: u32 = 1;
 pub const IDEMPOTENCY_SCHEMA_VERSION: u32 = 1;
+pub const MAX_JOURNAL_LINE_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -84,28 +85,120 @@ fn repair_journal_tail(path: &Path) -> Result<(), StageError> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(journal_error(format!("open journal for repair: {error}"))),
     };
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)
-        .map_err(|error| journal_error(format!("read journal for repair: {error}")))?;
-    if bytes.is_empty() || bytes.last() == Some(&b'\n') {
+    let len = file
+        .metadata()
+        .map_err(|error| journal_error(format!("stat journal for repair: {error}")))?
+        .len();
+    if len == 0 {
         return Ok(());
     }
-    let boundary = bytes
-        .iter()
-        .rposition(|byte| *byte == b'\n')
-        .map_or(0, |index| index + 1);
-    let tail = &bytes[boundary..];
+    file.seek(SeekFrom::End(-1))
+        .map_err(|error| journal_error(format!("seek journal tail: {error}")))?;
+    let mut last = [0u8; 1];
+    file.read_exact(&mut last)
+        .map_err(|error| journal_error(format!("read journal tail: {error}")))?;
+    if last[0] == b'\n' {
+        return Ok(());
+    }
+    let scan_len = len.min(MAX_JOURNAL_LINE_BYTES as u64 + 1);
+    let start = len - scan_len;
+    file.seek(SeekFrom::Start(start))
+        .map_err(|error| journal_error(format!("seek journal repair window: {error}")))?;
+    let mut window = Vec::new();
+    window
+        .try_reserve_exact(scan_len as usize)
+        .map_err(|error| journal_error(format!("reserve journal repair buffer: {error}")))?;
+    window.resize(scan_len as usize, 0);
+    file.read_exact(&mut window)
+        .map_err(|error| journal_error(format!("read journal repair window: {error}")))?;
+    let boundary = match window.iter().rposition(|byte| *byte == b'\n') {
+        Some(index) => start + index as u64 + 1,
+        None if len <= MAX_JOURNAL_LINE_BYTES as u64 => 0,
+        None => {
+            return Err(journal_error(format!(
+                "journal trailing line exceeds {MAX_JOURNAL_LINE_BYTES} bytes"
+            )))
+        }
+    };
+    let tail_start = usize::try_from(boundary - start).unwrap_or(window.len());
+    let tail = &window[tail_start..];
     if serde_json::from_slice::<JournalEntry>(tail).is_ok() {
         file.seek(SeekFrom::End(0))
             .map_err(|error| journal_error(format!("seek journal for repair: {error}")))?;
         file.write_all(b"\n")
             .map_err(|error| journal_error(format!("terminate journal line: {error}")))?;
     } else {
-        file.set_len(boundary as u64)
+        file.set_len(boundary)
             .map_err(|error| journal_error(format!("truncate torn journal tail: {error}")))?;
     }
     file.sync_all()
         .map_err(|error| journal_error(format!("sync repaired journal: {error}")))
+}
+
+fn for_each_journal_entry(
+    path: &Path,
+    mut handle: impl FnMut(JournalEntry) -> Result<(), StageError>,
+) -> Result<(), StageError> {
+    let file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(journal_error(format!("read journal: {error}"))),
+    };
+    let mut reader = BufReader::new(file);
+    let mut line_number = 0usize;
+    let mut pending_error: Option<StageError> = None;
+    loop {
+        let mut line = Vec::new();
+        let read = reader
+            .read_until(b'\n', &mut line)
+            .map_err(|error| journal_error(format!("read journal: {error}")))?;
+        if read == 0 {
+            break;
+        }
+        line_number += 1;
+        if line.len() > MAX_JOURNAL_LINE_BYTES {
+            return Err(journal_error(format!(
+                "journal line {line_number} exceeds {MAX_JOURNAL_LINE_BYTES} bytes"
+            )));
+        }
+        let text = match String::from_utf8(line) {
+            Ok(text) => text,
+            Err(_) => {
+                if pending_error.is_none() {
+                    pending_error = Some(journal_error(format!(
+                        "journal line {line_number}: invalid UTF-8"
+                    )));
+                }
+                continue;
+            }
+        };
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match serde_json::from_str::<JournalEntry>(trimmed) {
+            Ok(entry) => {
+                if let Some(error) = pending_error.take() {
+                    return Err(error);
+                }
+                if entry.schema_version != JOURNAL_SCHEMA_VERSION {
+                    return Err(journal_error(format!(
+                        "journal line {line_number} has unsupported schema version {}",
+                        entry.schema_version
+                    )));
+                }
+                handle(entry)?;
+            }
+            Err(error) => {
+                if pending_error.is_none() {
+                    pending_error = Some(journal_error(format!(
+                        "journal line {line_number}: {error}"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone)]
@@ -159,43 +252,17 @@ impl Journal {
     }
 
     pub fn read_all(&self) -> Result<Vec<JournalEntry>, StageError> {
-        let text = match fs::read_to_string(&self.path) {
-            Ok(text) => text,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(error) => return Err(journal_error(format!("read journal: {error}"))),
-        };
-        let lines: Vec<&str> = text
-            .lines()
-            .filter(|line| !line.trim().is_empty())
-            .collect();
         let mut entries = Vec::new();
-        for (index, line) in lines.iter().enumerate() {
-            let entry: JournalEntry = match serde_json::from_str(line) {
-                Ok(entry) => entry,
-                Err(_) if index + 1 == lines.len() => break,
-                Err(error) => {
-                    return Err(journal_error(format!(
-                        "journal line {}: {error}",
-                        index + 1
-                    )))
-                }
-            };
-            if entry.schema_version != JOURNAL_SCHEMA_VERSION {
-                return Err(journal_error(format!(
-                    "journal line {} has unsupported schema version {}",
-                    index + 1,
-                    entry.schema_version
-                )));
-            }
+        for_each_journal_entry(&self.path, |entry| {
             entries.push(entry);
-        }
+            Ok(())
+        })?;
         Ok(entries)
     }
 
     pub fn pending_operations(&self) -> Result<Vec<PendingOperation>, StageError> {
-        let entries = self.read_all()?;
         let mut pending: Vec<PendingOperation> = Vec::new();
-        for entry in entries {
+        for_each_journal_entry(&self.path, |entry| {
             match entry.event {
                 JournalEvent::OpCreated {
                     op_kind,
@@ -238,7 +305,8 @@ impl Journal {
                     pending.retain(|op| op.op_id != entry.op_id);
                 }
             }
-        }
+            Ok(())
+        })?;
         Ok(pending)
     }
 }
@@ -269,6 +337,14 @@ impl IdempotencyLedger {
     }
 
     fn read_map(&self) -> Result<BTreeMap<String, Value>, StageError> {
+        const MAX_IDEMPOTENCY_LEDGER_BYTES: u64 = 16 * 1024 * 1024;
+        if let Ok(metadata) = fs::metadata(&self.path) {
+            if metadata.len() > MAX_IDEMPOTENCY_LEDGER_BYTES {
+                return Err(journal_error(format!(
+                    "idempotency ledger exceeds {MAX_IDEMPOTENCY_LEDGER_BYTES} bytes"
+                )));
+            }
+        }
         match fs::read_to_string(&self.path) {
             Ok(text) => serde_json::from_str(&text).map_err(|error| {
                 StageError::new(
@@ -365,6 +441,16 @@ impl IdempotencyLedger {
             return Err(journal_error(format!(
                 "publish idempotency ledger: {error}"
             )));
+        }
+        if let Some(parent) = self.path.parent() {
+            if !parent.as_os_str().is_empty() {
+                let dir = fs::File::open(parent).map_err(|error| {
+                    journal_error(format!("open idempotency directory for sync: {error}"))
+                })?;
+                dir.sync_all().map_err(|error| {
+                    journal_error(format!("sync idempotency directory: {error}"))
+                })?;
+            }
         }
         Ok(())
     }

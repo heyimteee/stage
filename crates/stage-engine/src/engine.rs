@@ -2337,18 +2337,24 @@ impl Engine {
         let mut cleanup_failed = teardown_failed;
         let mut safety_ok = true;
         let mut release_host_lease = false;
+        let cleanup_ledger = ProcessLedger::new(self.roots.process_ledger_path());
+        let cleanup_ledger_records = cleanup_ledger.read_all();
         for step_kind in CLEANUP_ORDER {
             let step_name = step_kind.as_str();
             match step_kind {
                 CleanupStepKind::StopJobs => {
-                    let ledger = ProcessLedger::new(self.roots.process_ledger_path());
-                    match ledger.stop_live_owned(
-                        Some(ProcessKind::Job),
-                        &op_id,
-                        &stage,
-                        self.platform.probe.as_ref(),
-                        500,
-                    ) {
+                    let ledger_result = match &cleanup_ledger_records {
+                        Ok(records) => cleanup_ledger.stop_live_owned_records(
+                            records,
+                            Some(ProcessKind::Job),
+                            &op_id,
+                            &stage,
+                            self.platform.probe.as_ref(),
+                            500,
+                        ),
+                        Err(err) => Err(err.clone()),
+                    };
+                    match ledger_result {
                         Ok(report) if report.remaining.is_empty() => {
                             residual.jobs_running = Some(Vec::new());
                             cleanup_steps.push(CleanupStep::ok(step_name));
@@ -2506,14 +2512,18 @@ impl Engine {
                     }
                 }
                 CleanupStepKind::StopWatchdogs => {
-                    let ledger = ProcessLedger::new(self.roots.process_ledger_path());
-                    match ledger.stop_live_owned(
-                        Some(ProcessKind::Watchdog),
-                        &op_id,
-                        &stage,
-                        self.platform.probe.as_ref(),
-                        500,
-                    ) {
+                    let ledger_result = match &cleanup_ledger_records {
+                        Ok(records) => cleanup_ledger.stop_live_owned_records(
+                            records,
+                            Some(ProcessKind::Watchdog),
+                            &op_id,
+                            &stage,
+                            self.platform.probe.as_ref(),
+                            500,
+                        ),
+                        Err(err) => Err(err.clone()),
+                    };
+                    match ledger_result {
                         Ok(report) if report.remaining.is_empty() => {
                             cleanup_steps.push(CleanupStep::ok(step_name));
                         }

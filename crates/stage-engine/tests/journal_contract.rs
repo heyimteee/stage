@@ -62,3 +62,19 @@ fn journal_reads_tolerate_torn_tail_and_append_repairs_it() {
     }
     cleanup(&root);
 }
+
+#[test]
+fn journal_read_rejects_oversized_line() {
+    let root = temp_root("oversized");
+    let path = root.join("journal.jsonl");
+    let mut text = String::from(
+        "{\"schema_version\":1,\"ts_unix\":1,\"op_id\":\"op\",\"kind\":\"phase\",\"phase\":\"",
+    );
+    text.push_str(&"a".repeat(stage_engine::journal::MAX_JOURNAL_LINE_BYTES + 16));
+    text.push_str("\"}\n");
+    fs::write(&path, text).unwrap();
+    let error = Journal::new(&path).read_all().unwrap_err();
+    assert_eq!(error.code, stage_core::error::ErrorCode::HostIoError);
+    assert!(error.message.contains("exceeds"), "{}", error.message);
+    cleanup(&root);
+}

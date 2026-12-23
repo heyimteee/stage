@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 
 use crate::error::{
@@ -53,6 +53,27 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect()
+}
+
+fn stream_file_sha256(path: &Path) -> std::io::Result<(u64, String)> {
+    let mut file = fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+        total = total.saturating_add(read as u64);
+    }
+    let digest = hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    Ok((total, digest))
 }
 
 pub fn format_timestamp(unix: u64) -> String {
@@ -1029,6 +1050,7 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), StageError> {
         }
         return Err(write_error(format!("replace file atomically: {error}")));
     }
+    fsync_dir(parent)?;
     Ok(())
 }
 
@@ -1502,6 +1524,7 @@ fn sync_bundle_files(dir: &Path) -> Result<(), StageError> {
             .map_err(|error| write_error(format!("stat bundle entry: {error}")))?;
         if metadata.is_dir() {
             sync_bundle_files(&path)?;
+            fsync_dir(&path)?;
         } else if metadata.is_file() {
             let file = fs::File::open(&path)
                 .map_err(|error| write_error(format!("open bundle file for sync: {error}")))?;
@@ -1604,12 +1627,12 @@ fn compute_integrity(staging_dir: &Path) -> Result<IntegrityManifest, StageError
             )));
         }
         let path = staging_dir.join(&relative);
-        let bytes = fs::read(&path)
+        let (bytes, sha256) = stream_file_sha256(&path)
             .map_err(|error| integrity_error(format!("read bundle file: {error}")))?;
         entries.push(IntegrityEntry {
             path: relative,
-            bytes: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
-            sha256: sha256_hex(&bytes),
+            bytes,
+            sha256,
         });
     }
     entries.sort_by(|a, b| a.path.cmp(&b.path));
@@ -1702,17 +1725,17 @@ pub fn verify_bundle(bundle_dir: &Path) -> Result<VerifiedBundle, StageError> {
             ))
             .with_details(serde_json::json!({"path": entry.path})));
         }
-        let bytes = fs::read(&path).map_err(|error| {
+        let (bytes, sha256) = stream_file_sha256(&path).map_err(|error| {
             integrity_error(format!("read bundle file '{}': {error}", entry.path))
                 .with_details(serde_json::json!({"path": entry.path}))
         })?;
-        if u64::try_from(bytes.len()).unwrap_or(u64::MAX) != entry.bytes {
+        if bytes != entry.bytes {
             return Err(
                 integrity_error(format!("bundle file '{}' size mismatch", entry.path))
                     .with_details(serde_json::json!({"path": entry.path})),
             );
         }
-        if sha256_hex(&bytes) != entry.sha256 {
+        if sha256 != entry.sha256 {
             return Err(
                 integrity_error(format!("bundle file '{}' hash mismatch", entry.path))
                     .with_details(serde_json::json!({"path": entry.path})),
@@ -1804,12 +1827,10 @@ pub fn verify_bundle(bundle_dir: &Path) -> Result<VerifiedBundle, StageError> {
                 artifact.path
             )));
         }
-        let bytes = fs::read(&artifact_path).map_err(|error| {
+        let (bytes, sha256) = stream_file_sha256(&artifact_path).map_err(|error| {
             integrity_error(format!("read artifact '{}': {error}", artifact.path))
         })?;
-        if u64::try_from(bytes.len()).unwrap_or(u64::MAX) != artifact.bytes
-            || sha256_hex(&bytes) != artifact.sha256
-        {
+        if bytes != artifact.bytes || sha256 != artifact.sha256 {
             return Err(integrity_error(format!(
                 "artifact '{}' metadata does not match stored bytes",
                 artifact.path
@@ -2107,6 +2128,8 @@ fn recover_one_staging(
     }
     let integrity = compute_integrity(staging)?;
     write_json_atomic(&existing_integrity, &integrity)?;
+    sync_bundle_files(staging)?;
+    fsync_dir(staging)?;
     ensure_dir(&destination_dir)?;
     if let Err(error) = fs::rename(staging, &destination) {
         return Err(write_error(format!(
@@ -2115,6 +2138,14 @@ fn recover_one_staging(
     }
     mark_read_only_tree(&destination)?;
     fsync_dir(&destination_dir)?;
+    if let Some(parent) = destination_dir.parent() {
+        fsync_dir(parent)?;
+    }
+    if let Some(staging_parent) = staging.parent() {
+        if staging_parent.exists() {
+            fsync_dir(staging_parent)?;
+        }
+    }
     Ok(Some(RecoveredStaging {
         run_id: run_id.to_owned(),
         mode,
