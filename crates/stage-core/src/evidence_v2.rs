@@ -15,8 +15,8 @@ use crate::error::{
     CleanupReport, CleanupStep, ErrorCode, PartialState, Phase, RunContext, StageError,
 };
 use crate::mode::{
-    self, BuiltinModeContract, CapabilityId, EnvironmentMetadata, HostFacts, ModeContract, ModeId,
-    ModeMetadata, SipPosture,
+    self, BuiltinModeContract, CapabilityId, CapabilityRequirement, EnvironmentMetadata, HostFacts,
+    ModeContract, ModeId, ModeMetadata, SipPosture,
 };
 use crate::observe::Observation;
 
@@ -237,7 +237,17 @@ impl RunSummary {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CapabilityResult {
     pub id: CapabilityId,
-    pub status: String,
+    #[serde(flatten)]
+    pub result: mode::CapabilityResult,
+}
+
+impl CapabilityResult {
+    pub fn from_mode_result(id: CapabilityId, result: &mode::CapabilityResult) -> Self {
+        Self {
+            id,
+            result: result.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -275,7 +285,7 @@ pub struct TestResult {
     pub ended_at: String,
     pub duration_ms: u64,
     #[serde(default)]
-    pub requirements: Vec<CapabilityId>,
+    pub requirements: Vec<CapabilityRequirement>,
     #[serde(default)]
     pub capability_results: Vec<CapabilityResult>,
     #[serde(default)]
@@ -650,7 +660,7 @@ pub struct FingerprintExtensions {
     pub sip: Observation<SipPosture>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EvidenceFingerprint {
     pub schema_version: u32,
     pub kind: String,

@@ -359,7 +359,9 @@ tests:
   - name: panel
     run: ./tests/panel.sh
     timeout: 10s
-    requires: [physical-panel]
+    requires:
+      - capability: physical-panel
+        fidelity: native
 "#,
     );
     env.write_script("tests/panel.sh", "#!/bin/sh\nexit 0\n");

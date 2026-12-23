@@ -35,7 +35,7 @@ use stage_core::lease::{
     acquire as lease_acquire, lease_path, release as lease_release, status as lease_status,
     LeaseState,
 };
-use stage_core::mode::{self as mode_contract, CapabilityId, HostFacts, ModeId};
+use stage_core::mode::{self as mode_contract, CapabilityId, ModeId};
 use stage_core::profile::{
     builtin_catalog, diff_profiles, load_profile, preset_profile, save_profile, validate_profile,
     Preset, StageKind,
@@ -1415,8 +1415,17 @@ fn manifest_file(file: Option<&Path>) -> std::result::Result<LoadedStagefile, St
     stage_project::load_discovered(discovered)
 }
 
+fn discovered_app_cooperation() -> mode_contract::AppCooperation {
+    discover_manifest(None)
+        .ok()
+        .and_then(|discovered| stage_project::load_discovered(discovered).ok())
+        .and_then(|loaded| loaded.manifest.app.map(|app| app.cooperation))
+        .unwrap_or(mode_contract::AppCooperation::Unknown)
+}
+
 fn cmd_modes(cli: &Cli, mode: Option<&str>) -> Result<i32> {
-    let report = mode_contract::modes_report(&HostFacts::unprobed());
+    let probe_facts = sip::probe_host_facts();
+    let report = mode_contract::modes_report_with(&probe_facts, discovered_app_cooperation());
     let report_value = serde_json::to_value(&report).unwrap_or(Value::Null);
     if let Some(mode_text) = mode {
         let mode_id = match parse_mode_arg(mode_text, "/mode") {
@@ -2156,15 +2165,24 @@ fn cmd_doctor(
         },
     }
 
-    let modes_report = mode_contract::modes_report(&HostFacts::unprobed());
+    let probe_facts = sip::probe_host_facts();
+    let modes_report = mode_contract::modes_report_with(&probe_facts, discovered_app_cooperation());
     if let Some(mode) = parsed_mode {
         if let Some(entry) = modes_report.modes.iter().find(|entry| entry.id == mode) {
             match entry.status {
-                mode_contract::ProbeState::Available => checks.push(DoctorCheck::pass(
-                    &format!("mode.{mode}"),
-                    "mode",
-                    format!("mode {mode} is available"),
-                )),
+                mode_contract::ProbeState::Available => checks.push(
+                    DoctorCheck::pass(
+                        &format!("mode.{mode}"),
+                        "mode",
+                        format!("mode {mode} is available"),
+                    )
+                    .with_details(serde_json::json!({
+                        "mode": mode,
+                        "status": entry.status.as_str(),
+                        "available": entry.available,
+                        "capabilities": entry.capabilities,
+                    })),
+                ),
                 mode_contract::ProbeState::Unavailable => {
                     let code = entry
                         .reason_code
@@ -2175,16 +2193,24 @@ fn cmd_doctor(
                             format!("Resolve why mode {mode} is unavailable."),
                         )
                     });
-                    checks.push(DoctorCheck::fail(
-                        &format!("mode.{mode}"),
-                        "mode",
-                        code,
-                        entry
-                            .reason
-                            .clone()
-                            .unwrap_or_else(|| format!("mode {mode} is unavailable")),
-                        remediation,
-                    ));
+                    checks.push(
+                        DoctorCheck::fail(
+                            &format!("mode.{mode}"),
+                            "mode",
+                            code,
+                            entry
+                                .reason
+                                .clone()
+                                .unwrap_or_else(|| format!("mode {mode} is unavailable")),
+                            remediation,
+                        )
+                        .with_details(serde_json::json!({
+                            "mode": mode,
+                            "status": entry.status.as_str(),
+                            "available": entry.available,
+                            "capabilities": entry.capabilities,
+                        })),
+                    );
                 }
                 mode_contract::ProbeState::Unprobed => {
                     let code = ErrorCode::CapabilityModeUnavailable;
@@ -2197,13 +2223,21 @@ fn cmd_doctor(
                         &["stage", "modes", "--mode", mode.as_str(), "--json"],
                     ))
                     .do_not("assume mode availability from offline defaults");
-                    checks.push(DoctorCheck::fail(
-                        &format!("mode.{mode}"),
-                        "mode",
-                        code,
-                        format!("mode {mode} availability is unprobed on this host"),
-                        remediation,
-                    ));
+                    checks.push(
+                        DoctorCheck::fail(
+                            &format!("mode.{mode}"),
+                            "mode",
+                            code,
+                            format!("mode {mode} availability is unprobed on this host"),
+                            remediation,
+                        )
+                        .with_details(serde_json::json!({
+                            "mode": mode,
+                            "status": entry.status.as_str(),
+                            "available": entry.available,
+                            "capabilities": entry.capabilities,
+                        })),
+                    );
                 }
             }
         }
@@ -2214,7 +2248,15 @@ fn cmd_doctor(
             .map(|entry| format!("{}={}", entry.id, entry.status.as_str()))
             .collect::<Vec<_>>()
             .join(" ");
-        checks.push(DoctorCheck::pass("modes.contract", "mode", summary));
+        let capability_summary: serde_json::Map<String, Value> = modes_report
+            .modes
+            .iter()
+            .map(|entry| (entry.id.to_string(), serde_json::json!(entry.capabilities)))
+            .collect();
+        checks.push(
+            DoctorCheck::pass("modes.contract", "mode", summary)
+                .with_details(serde_json::json!({"capabilities": capability_summary})),
+        );
     }
 
     #[cfg(target_os = "macos")]

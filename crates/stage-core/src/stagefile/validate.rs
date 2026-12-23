@@ -13,7 +13,7 @@ use super::schema::{
     StageProfileRef, TestSpec, WorkspaceSpec, DEFAULT_HOOK_TIMEOUT_MS, DEFAULT_TEST_TIMEOUT_MS,
     MAX_RETRIES, MAX_RETRY_BACKOFF_MS, MAX_TIMEOUT_MS, MIN_TIMEOUT_MS, STAGEFILE_SCHEMA_VERSION,
 };
-use crate::mode::ModeId;
+use crate::mode::{AppCooperation, ModeId};
 
 pub struct ValidationResult {
     pub manifest: Option<NormalizedManifest>,
@@ -759,6 +759,9 @@ impl Validator {
                 "launch_args",
                 "install",
                 "expected_sha256",
+                "cooperation",
+                "in_app_adapter",
+                "adapter",
             ],
             false,
         );
@@ -836,6 +839,45 @@ impl Validator {
                 })
             }
         };
+        let mut cooperation = AppCooperation::Unknown;
+        if let Some(value) = object.get("cooperation") {
+            let p = pointer_join(pointer, "cooperation");
+            match value.as_str().and_then(AppCooperation::from_str_name) {
+                Some(parsed) => cooperation = parsed,
+                None => self.schema(
+                    p,
+                    "app.cooperation must be unknown, non_cooperating or in_app_adapter",
+                ),
+            }
+        }
+        if let Some(value) = object.get("in_app_adapter") {
+            let p = pointer_join(pointer, "in_app_adapter");
+            match value {
+                Value::Bool(true) => cooperation = AppCooperation::InAppAdapter,
+                Value::Bool(false) => cooperation = AppCooperation::NonCooperating,
+                Value::String(text) => match AppCooperation::from_str_name(text) {
+                    Some(parsed) => cooperation = parsed,
+                    None => self.schema(
+                        p,
+                        "app.in_app_adapter must be a boolean or cooperation name",
+                    ),
+                },
+                _ => self.schema(
+                    p,
+                    "app.in_app_adapter must be a boolean or cooperation name",
+                ),
+            }
+        }
+        if let Some(value) = object.get("adapter") {
+            let p = pointer_join(pointer, "adapter");
+            match value.as_str().and_then(AppCooperation::from_str_name) {
+                Some(parsed) => cooperation = parsed,
+                None => self.schema(
+                    p,
+                    "app.adapter must be unknown, none, non_cooperating or in_app_adapter",
+                ),
+            }
+        }
         Some(AppSpec {
             bundle,
             bundle_id,
@@ -843,6 +885,7 @@ impl Validator {
             launch_args,
             install,
             expected_sha256,
+            cooperation,
         })
     }
 

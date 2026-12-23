@@ -197,8 +197,8 @@ probing and trim profile enforcement. Everything above that is shared.
   its own responsible process, and setup detects ad-hoc-signed apps (grants reset each rebuild)
   and recommends a stable signing identity (Apple Development or local self-signed), never hiding
   it.
-- One capability catalog for every mode; each result is `{available, fidelity: native|emulated|none,
-  mechanism, observation_source, reason, observed}` from observed host facts and how the capability
+- One capability catalog for every mode; each result is `{status: available|unavailable|unprobed,
+  fidelity, expected_fidelity, mechanism, observation_source, reason}` from observed host facts and how the capability
   was delivered (mechanism + host facts + app cooperation; mode contributes only presentation).
   Fidelity is never looked up from the mode; `none` means no mechanism exists on the host/app at
   all. Default requirements accept emulated delivery (labelled); `fidelity: native` is opt-in and
@@ -287,7 +287,7 @@ The ten area artifacts were cross-checked and normalized to one contract set:
    `notifications-dismiss`, `locale`, `network-loopback`, `external-network`, `audio-output`,
    `isolated-session`, `tcc-isolated`, `full-sip`, `physical-panel`, `hardware-notch`,
    `virtual-display`, `bare-trim`). One capability model applies to all modes: each result is
-   `{available, fidelity: native|emulated|none, mechanism, observation_source, reason, observed}`
+   `{status: available|unavailable|unprobed, fidelity, expected_fidelity, mechanism, observation_source, reason}`
    from observed host facts and how the capability was actually delivered (mechanism + host facts
    + app cooperation; the mode contributes only its presentation). Fidelity is never a property
    or lookup of the mode; any mode can yield either label, recorded per capability in evidence

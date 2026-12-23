@@ -11,9 +11,11 @@ use super::schema::{
 use super::StagefileError;
 use crate::error::{ErrorClass, ErrorCode, Phase, Remediation, RunContext, StageError};
 use crate::mode::{
-    self, CapabilityId, HostFacts, MissingCapability, ModeId, RequirementSet,
+    self, CapabilityFidelity, CapabilityId, CapabilityRequirement, CapabilityResult,
+    CapabilityStatus, HostFacts, MissingCapability, ModeId, RequirementSet,
     CAPABILITY_CATALOG_VERSION,
 };
+use crate::observe::ObservationSource;
 use crate::profile::Preset;
 
 pub const PLAN_VERSION: u32 = 1;
@@ -110,7 +112,7 @@ pub struct PlanProfile {
     #[serde(default)]
     pub permissions: Vec<PermissionSeed>,
     #[serde(default)]
-    pub requires: Vec<CapabilityId>,
+    pub requires: Vec<CapabilityRequirement>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stage_profile: Option<StageProfileRef>,
     #[serde(default)]
@@ -135,7 +137,7 @@ pub struct PlanTest {
     #[serde(default)]
     pub depends_on: Vec<String>,
     #[serde(default)]
-    pub requires: Vec<CapabilityId>,
+    pub requires: Vec<CapabilityRequirement>,
     pub attempts: u32,
     pub retries: RetrySpec,
     #[serde(default)]
@@ -155,6 +157,17 @@ pub struct PlanTest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlanMissingCapability {
     pub capability: CapabilityId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required_fidelity: Option<CapabilityFidelity>,
+    pub status: CapabilityStatus,
+    #[serde(default)]
+    pub observed_fidelity: Option<CapabilityFidelity>,
+    #[serde(default)]
+    pub expected_fidelity: Option<CapabilityFidelity>,
+    #[serde(default)]
+    pub mechanism: Option<String>,
+    #[serde(default)]
+    pub observation_source: Option<ObservationSource>,
     pub reason: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
@@ -168,6 +181,8 @@ pub struct PlanModeCapabilities {
     pub missing: Vec<PlanMissingCapability>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unprobed: Vec<PlanMissingCapability>,
+    #[serde(default)]
+    pub results: BTreeMap<String, CapabilityResult>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -208,7 +223,7 @@ pub struct PlanRefusal {
     pub capability: Option<CapabilityId>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Plan {
     pub plan_version: u32,
     pub plan_format_version: u32,
@@ -328,7 +343,7 @@ fn stage_profile_has_toggles(
 }
 
 fn base_requirements(manifest: &NormalizedManifest, profile: &ProfileSpec) -> RequirementSet {
-    let mut requirements = RequirementSet::from_caps(profile.requires.iter().copied());
+    let mut requirements = RequirementSet::from_requirements(profile.requires.iter().cloned());
     requirements.insert(CapabilityId::Locale);
     if manifest.app.is_some() {
         requirements.insert(CapabilityId::AppLaunch);
@@ -342,7 +357,7 @@ fn base_requirements(manifest: &NormalizedManifest, profile: &ProfileSpec) -> Re
         .iter()
         .chain(manifest.hooks.teardown.iter())
     {
-        requirements.extend(hook.requires.iter().copied());
+        requirements.extend_requirements(hook.requires.iter().cloned());
     }
     requirements
 }
@@ -350,7 +365,7 @@ fn base_requirements(manifest: &NormalizedManifest, profile: &ProfileSpec) -> Re
 fn suite_requirements(base: &RequirementSet, tests: &[TestSpec]) -> RequirementSet {
     let mut requirements = base.clone();
     for test in tests {
-        requirements.extend(test.requires.iter().copied());
+        requirements.extend_requirements(test.requires.iter().cloned());
         for selector in test.on_success.iter().chain(test.on_failure.iter()) {
             if *selector == CaptureSelector::ScreenRecording {
                 requirements.insert(CapabilityId::CaptureRecording);
@@ -361,7 +376,7 @@ fn suite_requirements(base: &RequirementSet, tests: &[TestSpec]) -> RequirementS
 }
 
 fn requirement_for_test(test: &TestSpec) -> RequirementSet {
-    let mut set = RequirementSet::from_caps(test.requires.iter().copied());
+    let mut set = RequirementSet::from_requirements(test.requires.iter().cloned());
     for selector in test.on_success.iter().chain(test.on_failure.iter()) {
         if *selector == CaptureSelector::ScreenRecording {
             set.insert(CapabilityId::CaptureRecording);
@@ -370,8 +385,17 @@ fn requirement_for_test(test: &TestSpec) -> RequirementSet {
     set
 }
 
-fn observation_for(mode: ModeId, facts: &HostFacts) -> mode::ModeObservation {
-    mode::observe(mode, facts)
+fn observation_for(
+    mode: ModeId,
+    facts: &HostFacts,
+    app_cooperation: mode::AppCooperation,
+) -> mode::ModeObservation {
+    mode::observe_with_app_cooperation(
+        mode,
+        facts,
+        &[crate::observe::ObservationSource::HostProbe],
+        app_cooperation,
+    )
 }
 
 fn mode_metadata_for(
@@ -379,6 +403,7 @@ fn mode_metadata_for(
     observations: &BTreeMap<ModeId, mode::ModeObservation>,
     environment: &PlanEnvironment,
     fallback_facts: &HostFacts,
+    app_cooperation: mode::AppCooperation,
 ) -> Option<mode::ModeMetadata> {
     if requested_modes.len() != 1 {
         return None;
@@ -387,7 +412,7 @@ fn mode_metadata_for(
     let observation = observations
         .get(&mode)
         .cloned()
-        .unwrap_or_else(|| observation_for(mode, fallback_facts));
+        .unwrap_or_else(|| observation_for(mode, fallback_facts, app_cooperation));
     let run = RunContext::deterministic("stage.plan");
     let environment_metadata = mode::EnvironmentMetadata::for_run(
         &run.run_id,
@@ -406,6 +431,12 @@ fn map_requirement_missing(
         .iter()
         .map(|missing| PlanMissingCapability {
             capability: missing.capability,
+            required_fidelity: missing.required_fidelity,
+            status: missing.status,
+            observed_fidelity: missing.observed_fidelity,
+            expected_fidelity: missing.expected_fidelity,
+            mechanism: missing.mechanism.clone(),
+            observation_source: missing.observation_source,
             reason: String::from(reason_code.as_str()),
             detail: Some(missing.reason.clone()),
             remediation: missing.remediation.clone(),
@@ -425,6 +456,7 @@ fn capability_plan_for(
             supported: missing.is_empty(),
             missing,
             unprobed,
+            results: observation.capability_results(),
         },
         check,
     )
@@ -505,7 +537,6 @@ fn push_refusal(
 }
 
 fn incompatible_option_refusals(
-    manifest: &NormalizedManifest,
     inputs: &PlanInputs,
     mode: ModeId,
     profile_name: &str,
@@ -523,29 +554,6 @@ fn incompatible_option_refusals(
                 None,
             );
         }
-        if !profile.permissions.is_empty() {
-            push_refusal(
-                &mut refusals,
-                ErrorCode::ConfigModeIncompatibleOption,
-                Some(format!("/profiles/{profile_name}/permissions")),
-                String::from("TCC permission seeding is not allowed in Shadow"),
-                String::from("Remove profile.permissions for Shadow or select Twin/Bare."),
-                Some(mode),
-                None,
-            );
-        }
-        if let Some(display) = &manifest.environment.display {
-            if display != "physical" {
-                push_refusal(
-                    &mut refusals, ErrorCode::ConfigModeIncompatibleOption,
-                    Some(String::from("/environment/display")),
-                    format!("explicit display geometry '{display}' is not allowed in Shadow"),
-                    String::from("Use `display: physical` in Shadow or select Twin/Bare for virtual geometry."),
-                    Some(mode),
-                    None,
-                );
-            }
-        }
         if let Some(stage_profile) = &profile.stage_profile {
             if stage_profile_has_toggles(inputs, profile_name, stage_profile) {
                 push_refusal(
@@ -559,16 +567,6 @@ fn incompatible_option_refusals(
                 );
             }
         }
-    } else if manifest.environment.display.as_deref() == Some("physical") {
-        push_refusal(
-            &mut refusals,
-            ErrorCode::ConfigModeIncompatibleOption,
-            Some(String::from("/environment/display")),
-            format!("display: physical is not allowed in {mode} (virtual display only)"),
-            String::from("Use `display: physical` only in Shadow, or omit it for Twin/Bare."),
-            Some(mode),
-            None,
-        );
     }
     refusals
 }
@@ -609,6 +607,7 @@ fn hash_view(plan: &Plan, files: &BTreeMap<String, String>) -> Value {
         object.remove("warnings");
         object.remove("probe");
         object.remove("mode_metadata");
+        object.remove("capabilities");
         if let Some(Value::Array(overrides)) = object.get_mut("overrides") {
             for item in overrides {
                 if let Value::Object(map) = item {
@@ -747,12 +746,17 @@ pub fn build_plan(
         .collect();
 
     let unprobed_facts = HostFacts::unprobed();
+    let app_cooperation = manifest
+        .app
+        .as_ref()
+        .map(|app| app.cooperation)
+        .unwrap_or(mode::AppCooperation::Unknown);
     let base_req = base_requirements(manifest, profile_spec);
     let suite_req = suite_requirements(&base_req, &manifest.tests);
     let mut capabilities = BTreeMap::new();
     let mut observations = BTreeMap::new();
     for mode in &manifest.modes.allowed {
-        let observation = observation_for(*mode, &unprobed_facts);
+        let observation = observation_for(*mode, &unprobed_facts, app_cooperation);
         let (capability_plan, _) = capability_plan_for(&observation, &suite_req);
         capabilities.insert(mode.to_string(), capability_plan);
         observations.insert(*mode, observation);
@@ -798,7 +802,7 @@ pub fn build_plan(
             continue;
         }
         let option_refusals =
-            incompatible_option_refusals(manifest, inputs, *mode, &profile_name, profile_spec);
+            incompatible_option_refusals(inputs, *mode, &profile_name, profile_spec);
         let blocked_by_option = !option_refusals.is_empty();
         if blocked_by_option {
             refusals.extend(option_refusals.clone());
@@ -806,7 +810,7 @@ pub fn build_plan(
         let observation = observations
             .get(mode)
             .cloned()
-            .unwrap_or_else(|| observation_for(*mode, &unprobed_facts));
+            .unwrap_or_else(|| observation_for(*mode, &unprobed_facts, app_cooperation));
         let (capability_plan, check) = capability_plan_for(&observation, &suite_req);
         if !capability_plan.supported {
             for missing in &check.missing {
@@ -864,6 +868,7 @@ pub fn build_plan(
         &observations,
         &environment,
         &unprobed_facts,
+        app_cooperation,
     );
     let mut plan = Plan {
         plan_version: PLAN_VERSION,
@@ -935,9 +940,14 @@ pub fn build_plan(
         }
     }
     if let Some(probe_facts) = &options.probe {
+        plan.refusals.retain(|refusal| {
+            refusal.capability.is_none()
+                && refusal.code != ErrorCode::CapabilityMissing
+                && refusal.code != ErrorCode::CapabilityModeUnavailable
+        });
         let probe_observations = probe_facts;
         for mode in &manifest.modes.allowed {
-            let observation = observation_for(*mode, probe_observations);
+            let observation = observation_for(*mode, probe_observations, app_cooperation);
             let (capability_plan, _) = capability_plan_for(&observation, &suite_req);
             plan.capabilities.insert(mode.to_string(), capability_plan);
             observations.insert(*mode, observation);
@@ -950,9 +960,9 @@ pub fn build_plan(
             let observation = observations
                 .get(mode)
                 .cloned()
-                .unwrap_or_else(|| observation_for(*mode, probe_observations));
+                .unwrap_or_else(|| observation_for(*mode, probe_observations, app_cooperation));
             let option_refusals =
-                incompatible_option_refusals(manifest, inputs, *mode, &profile_name, profile_spec);
+                incompatible_option_refusals(inputs, *mode, &profile_name, profile_spec);
             let blocked_by_option = !option_refusals.is_empty();
             let capability_plan =
                 plan.capabilities
@@ -962,6 +972,7 @@ pub fn build_plan(
                         supported: true,
                         missing: Vec::new(),
                         unprobed: Vec::new(),
+                        results: BTreeMap::new(),
                     });
             for missing in &capability_plan.missing {
                 push_refusal(
@@ -1035,6 +1046,7 @@ pub fn build_plan(
             &observations,
             &plan.environment,
             probe_facts,
+            app_cooperation,
         );
         plan.mode_metadata = updated_metadata;
         plan.warnings.sort();
@@ -1269,8 +1281,8 @@ tests:
             .iter()
             .filter_map(|refusal| refusal.capability.map(|cap| cap.to_string()))
             .collect();
-        assert!(missing_caps.contains(&String::from("pointer-input")));
         assert!(missing_caps.contains(&String::from("external-network")));
+        assert_eq!(outcome.exit_code(), 7);
     }
 
     #[test]
@@ -1306,7 +1318,11 @@ tests:
             .errors
             .iter()
             .all(|error| error.code == ErrorCode::ConfigModeIncompatibleOption));
-        assert!(outcome.plan.refusals.len() >= 3);
+        assert_eq!(outcome.plan.refusals.len(), 1);
+        assert_eq!(
+            outcome.plan.refusals[0].path.as_deref(),
+            Some("/profiles/default/golden_home")
+        );
         assert!(!outcome.plan.matrix[0].supported);
     }
 
@@ -1457,7 +1473,7 @@ tests:
     on_failure: [screenshot]
   - name: pointer
     run: ./tests/b.sh
-    requires: [pointer-input]
+    requires: [external-network]
   - name: after-pointer
     run: ./tests/b.sh
     depends_on: [pointer]
@@ -1505,11 +1521,10 @@ tests:
         let base = build_plan(&loaded, &base_options, &inputs).unwrap();
         assert_eq!(base.exit_code(), 0, "{:?}", base.errors);
         assert_eq!(base.plan.capabilities["shadow"].missing.len(), 0);
-        assert_eq!(base.plan.capabilities["shadow"].unprobed.len(), 1);
-        assert_eq!(
-            base.plan.capabilities["shadow"].unprobed[0].capability,
-            CapabilityId::PhysicalPanel
-        );
+        assert!(base.plan.capabilities["shadow"]
+            .unprobed
+            .iter()
+            .any(|missing| missing.capability == CapabilityId::PhysicalPanel));
         let probe_facts = HostFacts {
             sip_posture: observed(mode::SipPosture::Full),
             physical_panel: observed(mode::PhysicalPanelFacts {
@@ -1529,6 +1544,7 @@ tests:
                     ..mode::ModeFacts::default()
                 },
             )]),
+            ..HostFacts::default()
         };
         let probed = build_plan(
             &loaded,
@@ -1541,20 +1557,256 @@ tests:
         )
         .unwrap();
         assert_eq!(probed.plan.plan_hash, base.plan.plan_hash);
-        assert_eq!(probed.exit_code(), 7);
-        assert!(probed
-            .errors
-            .iter()
-            .any(|error| error.code == ErrorCode::CapabilityMissing));
+        assert_eq!(probed.exit_code(), 0, "{:?}", probed.errors);
         assert_eq!(
             probed.plan.matrix[0].tests[0].status,
+            MatrixTestStatus::Runnable
+        );
+        assert!(probed.plan.capabilities["shadow"].missing.is_empty());
+        assert!(!probed.plan.capabilities["shadow"]
+            .unprobed
+            .iter()
+            .any(|missing| missing.capability == CapabilityId::PhysicalPanel));
+        assert_eq!(
+            probed.plan.capabilities["shadow"].results["physical-panel"].fidelity(),
+            Some(CapabilityFidelity::Emulated)
+        );
+        assert_eq!(
+            probed.plan.capabilities["shadow"].results["physical-panel"].mechanism(),
+            Some("synthesized panel geometry matching built-in size, scale, 120 Hz and notch safe area")
+        );
+    }
+
+    #[test]
+    fn native_fidelity_requirement_refuses_emulated_plan_delivery_exit_7() {
+        let yaml = r#"
+version: 1
+name: demo
+modes:
+  allowed: [twin, shadow]
+  default: twin
+tests:
+  - name: notch
+    run: ./tests/a.sh
+    requires:
+      - capability: physical-panel
+        fidelity: native
+"#;
+        let loaded = loaded("native-fidelity", yaml);
+        let inputs = inputs_with_script();
+        let options = PlanOptions {
+            modes: Some(vec![ModeId::Twin]),
+            ..PlanOptions::default()
+        };
+        let first = build_plan(&loaded, &options, &inputs).unwrap();
+        let second = build_plan(&loaded, &options, &inputs).unwrap();
+        assert_eq!(first.plan.plan_hash, second.plan.plan_hash);
+        assert_eq!(first.exit_code(), 7);
+        assert!(first
+            .errors
+            .iter()
+            .all(|error| error.code == ErrorCode::CapabilityMissing));
+        let plan = &first.plan;
+        let missing = &plan.capabilities["twin"].missing;
+        assert_eq!(missing.len(), 1);
+        assert_eq!(missing[0].capability, CapabilityId::PhysicalPanel);
+        assert_eq!(
+            missing[0].required_fidelity,
+            Some(CapabilityFidelity::Native)
+        );
+        assert_eq!(missing[0].status, CapabilityStatus::Unprobed);
+        assert_eq!(missing[0].observed_fidelity, None);
+        assert_eq!(
+            missing[0].expected_fidelity,
+            Some(CapabilityFidelity::Emulated)
+        );
+        assert_eq!(missing[0].observation_source, None);
+        assert_eq!(missing[0].reason, "capability.missing");
+        assert!(missing[0].remediation.contains("fidelity: native"));
+        assert_eq!(
+            plan.matrix[0].tests[0].status,
             MatrixTestStatus::NotApplicable
         );
         assert_eq!(
-            probed.plan.capabilities["shadow"].missing[0].capability,
+            plan.matrix[0].tests[0].reason.as_deref(),
+            Some("capability.missing")
+        );
+        assert_eq!(
+            plan.tests[0].requires[0].capability,
             CapabilityId::PhysicalPanel
         );
-        assert!(probed.plan.capabilities["shadow"].unprobed.is_empty());
+        assert_eq!(
+            plan.tests[0].requires[0].fidelity(),
+            Some(CapabilityFidelity::Native)
+        );
+        let plan_value = serde_json::to_value(plan).unwrap();
+        assert_eq!(
+            plan_value["tests"][0]["requires"][0]["capability"],
+            "physical-panel"
+        );
+        assert_eq!(plan_value["tests"][0]["requires"][0]["fidelity"], "native");
+
+        let probed = build_plan(
+            &loaded,
+            &PlanOptions {
+                modes: Some(vec![ModeId::Twin]),
+                probe: Some(HostFacts::unprobed()),
+                ..PlanOptions::default()
+            },
+            &inputs,
+        )
+        .unwrap();
+        assert_eq!(probed.plan.plan_hash, first.plan.plan_hash);
+    }
+
+    #[test]
+    fn probe_rebuilds_capability_refusals_and_keeps_option_refusals() {
+        let option_yaml = r#"
+version: 1
+name: demo
+modes:
+  allowed: [shadow]
+  default: shadow
+profiles:
+  default:
+    golden_home: true
+tests:
+  - name: pointer
+    run: ./tests/a.sh
+    requires:
+      - capability: pointer-input
+        fidelity: native
+"#;
+        let loaded_option = loaded("probe-refusals", option_yaml);
+        let inputs = inputs_with_script();
+        let base = build_plan(
+            &loaded_option,
+            &PlanOptions {
+                modes: Some(vec![ModeId::Shadow]),
+                ..PlanOptions::default()
+            },
+            &inputs,
+        )
+        .unwrap();
+        assert_eq!(base.exit_code(), 7, "{:?}", base.plan.refusals);
+        assert!(base
+            .plan
+            .refusals
+            .iter()
+            .any(|r| r.code == ErrorCode::ConfigModeIncompatibleOption));
+        assert!(base
+            .plan
+            .refusals
+            .iter()
+            .any(|r| r.code == ErrorCode::CapabilityMissing));
+
+        let probe_facts = HostFacts {
+            pointer_input: observed(true),
+            adapter_handshake: observed(true),
+            modes: BTreeMap::from([(
+                ModeId::Shadow,
+                mode::ModeFacts {
+                    enabled: Observation::observed(
+                        true,
+                        ObservationSource::HostConfig,
+                        1_700_000_000,
+                    ),
+                    ..mode::ModeFacts::default()
+                },
+            )]),
+            ..HostFacts::default()
+        };
+        let probed = build_plan(
+            &loaded_option,
+            &PlanOptions {
+                modes: Some(vec![ModeId::Shadow]),
+                probe: Some(probe_facts),
+                ..PlanOptions::default()
+            },
+            &inputs,
+        )
+        .unwrap();
+        assert_eq!(probed.plan.plan_hash, base.plan.plan_hash);
+        assert_eq!(probed.exit_code(), 2, "{:?}", probed.plan.refusals);
+        assert!(probed
+            .plan
+            .refusals
+            .iter()
+            .any(|r| r.code == ErrorCode::ConfigModeIncompatibleOption));
+        assert!(!probed
+            .plan
+            .refusals
+            .iter()
+            .any(|r| r.code == ErrorCode::CapabilityMissing));
+        assert!(probed.plan.capabilities["shadow"].missing.is_empty());
+        assert_eq!(
+            probed.plan.capabilities["shadow"].results["pointer-input"].fidelity(),
+            Some(CapabilityFidelity::Native)
+        );
+
+        let mismatch_yaml = r#"
+version: 1
+name: demo
+modes:
+  allowed: [shadow]
+  default: shadow
+tests:
+  - name: panel
+    run: ./tests/a.sh
+    requires:
+      - capability: physical-panel
+        fidelity: native
+"#;
+        let loaded_mismatch = loaded("probe-adds-refusal", mismatch_yaml);
+        let clean_base = build_plan(
+            &loaded_mismatch,
+            &PlanOptions {
+                modes: Some(vec![ModeId::Shadow]),
+                ..PlanOptions::default()
+            },
+            &inputs,
+        )
+        .unwrap();
+        assert_eq!(clean_base.exit_code(), 0, "{:?}", clean_base.plan.refusals);
+        assert!(clean_base.plan.refusals.is_empty());
+        let mismatch_probe = HostFacts {
+            physical_panel: observed(mode::PhysicalPanelFacts {
+                physical: false,
+                builtin: true,
+                notch: Some(false),
+                display: None,
+            }),
+            modes: BTreeMap::from([(
+                ModeId::Shadow,
+                mode::ModeFacts {
+                    enabled: Observation::observed(
+                        true,
+                        ObservationSource::HostConfig,
+                        1_700_000_000,
+                    ),
+                    ..mode::ModeFacts::default()
+                },
+            )]),
+            ..HostFacts::default()
+        };
+        let flipped = build_plan(
+            &loaded_mismatch,
+            &PlanOptions {
+                modes: Some(vec![ModeId::Shadow]),
+                probe: Some(mismatch_probe),
+                ..PlanOptions::default()
+            },
+            &inputs,
+        )
+        .unwrap();
+        assert_eq!(flipped.plan.plan_hash, clean_base.plan.plan_hash);
+        assert_eq!(flipped.exit_code(), 7, "{:?}", flipped.plan.refusals);
+        assert!(flipped
+            .plan
+            .refusals
+            .iter()
+            .any(|r| r.code == ErrorCode::CapabilityMissing
+                && r.capability == Some(CapabilityId::PhysicalPanel)));
     }
 
     #[test]
@@ -1583,8 +1835,16 @@ tests:
         .unwrap();
         let base_metadata = base.plan.mode_metadata.as_ref().expect("base metadata");
         assert_eq!(
-            base_metadata.capabilities["physical-panel"].status,
-            mode::ProbeState::Unprobed
+            base_metadata.capabilities["physical-panel"].status(),
+            CapabilityStatus::Unprobed
+        );
+        assert_eq!(
+            base_metadata.capabilities["physical-panel"].expected_fidelity(),
+            Some(CapabilityFidelity::Native)
+        );
+        assert_eq!(
+            base_metadata.capabilities["physical-panel"].fidelity(),
+            None
         );
         let probe_facts = HostFacts {
             sip_posture: observed(mode::SipPosture::Full),
@@ -1605,6 +1865,7 @@ tests:
                     ..mode::ModeFacts::default()
                 },
             )]),
+            ..HostFacts::default()
         };
         let probed = build_plan(
             &loaded,
@@ -1617,32 +1878,27 @@ tests:
         )
         .unwrap();
         assert_eq!(probed.plan.plan_hash, base.plan.plan_hash);
-        assert_eq!(probed.exit_code(), 7);
+        assert_eq!(probed.exit_code(), 0, "{:?}", probed.errors);
         let missing = &probed.plan.capabilities["shadow"].missing;
-        assert_eq!(missing.len(), 1);
-        assert_eq!(missing[0].capability, CapabilityId::PhysicalPanel);
+        assert!(missing.is_empty());
         assert_eq!(
             probed.plan.matrix[0].tests[0].status,
-            MatrixTestStatus::NotApplicable
+            MatrixTestStatus::Runnable
         );
         let metadata = probed.plan.mode_metadata.as_ref().expect("probed metadata");
         assert_eq!(metadata.sip.posture, mode::SipPosture::Full);
         assert!(metadata.sip.observed);
         assert_eq!(
-            metadata.capabilities["physical-panel"].status,
-            mode::ProbeState::Unavailable
+            metadata.capabilities["physical-panel"].status(),
+            CapabilityStatus::Available
         );
         assert_eq!(
-            metadata.capabilities["physical-panel"].reason_code,
-            Some(ErrorCode::CapabilityPhysicalPanelMissing)
+            metadata.capabilities["physical-panel"].fidelity(),
+            Some(CapabilityFidelity::Emulated)
         );
         assert_eq!(
-            metadata.capabilities["physical-panel"].status,
-            probed.plan.capabilities["shadow"]
-                .missing
-                .first()
-                .map(|_| mode::ProbeState::Unavailable)
-                .expect("missing capability")
+            metadata.capabilities["physical-panel"],
+            probed.plan.capabilities["shadow"].results["physical-panel"]
         );
         let mut without_metadata = probed.plan.clone();
         without_metadata.mode_metadata = None;

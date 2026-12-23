@@ -166,6 +166,26 @@ fn modes_json_reports_closed_catalog_metadata_availability_and_reasons() {
         shadow["capabilities"]["physical-panel"]["status"],
         "unprobed"
     );
+    assert_eq!(
+        shadow["capabilities"]["physical-panel"]["fidelity"],
+        Value::Null
+    );
+    assert_eq!(
+        shadow["capabilities"]["physical-panel"]["expected_fidelity"],
+        "native"
+    );
+    assert_eq!(
+        shadow["capabilities"]["physical-panel"]["observation_source"],
+        Value::Null
+    );
+    assert_eq!(
+        shadow["capabilities"]["virtual-display"]["status"],
+        "unprobed"
+    );
+    assert_eq!(
+        shadow["capabilities"]["virtual-display"]["expected_fidelity"],
+        "none"
+    );
 
     let twin = modes.iter().find(|mode| mode["id"] == "twin").unwrap();
     assert_eq!(twin["available"], false);
@@ -178,9 +198,64 @@ fn modes_json_reports_closed_catalog_metadata_availability_and_reasons() {
     assert_eq!(twin["memory"]["at_rest_mb"], 0);
     assert_eq!(twin["capabilities"]["full-sip"]["status"], "unprobed");
     assert_eq!(
-        twin["capabilities"]["external-network"]["status"],
-        "unavailable"
+        twin["capabilities"]["full-sip"]["expected_fidelity"],
+        "native"
     );
+    assert_eq!(twin["capabilities"]["physical-panel"]["status"], "unprobed");
+    assert_eq!(
+        twin["capabilities"]["physical-panel"]["fidelity"],
+        Value::Null
+    );
+    assert_eq!(
+        twin["capabilities"]["physical-panel"]["expected_fidelity"],
+        "emulated"
+    );
+    assert_eq!(
+        twin["capabilities"]["physical-panel"]["mechanism"],
+        "virtual display matching built-in panel geometry, scale, 120 Hz and notch safe area"
+    );
+    assert_eq!(
+        twin["capabilities"]["physical-panel"]["observation_source"],
+        Value::Null
+    );
+    assert!(twin["capabilities"]["physical-panel"]["reason"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("expected"));
+    assert_eq!(
+        twin["capabilities"]["virtual-display"]["status"],
+        "unprobed"
+    );
+    assert_eq!(
+        twin["capabilities"]["virtual-display"]["expected_fidelity"],
+        "native"
+    );
+    assert_eq!(
+        twin["capabilities"]["external-network"]["status"],
+        "unprobed"
+    );
+    assert_eq!(
+        twin["capabilities"]["external-network"]["expected_fidelity"],
+        "none"
+    );
+    let capability_entry = &twin["capabilities"]["gui"];
+    for key in [
+        "status",
+        "fidelity",
+        "expected_fidelity",
+        "mechanism",
+        "observation_source",
+        "reason",
+    ] {
+        assert!(
+            capability_entry.get(key).is_some(),
+            "missing capability result key {key}: {capability_entry}"
+        );
+    }
+    assert!(capability_entry.get("available").is_none());
+    assert!(capability_entry.get("observed").is_none());
+    assert_eq!(capability_entry["status"], "unprobed");
+    assert_eq!(capability_entry["expected_fidelity"], "native");
 
     let bare = modes.iter().find(|mode| mode["id"] == "bare").unwrap();
     assert_eq!(bare["available"], false);
@@ -189,11 +264,21 @@ fn modes_json_reports_closed_catalog_metadata_availability_and_reasons() {
     assert_eq!(bare["memory"]["class"], "low");
     assert_eq!(bare["memory"]["target_active_mb"], 550);
     assert_eq!(bare["memory"]["measurement"], "not_measured");
+    assert_eq!(bare["capabilities"]["audio-output"]["status"], "unprobed");
     assert_eq!(
-        bare["capabilities"]["audio-output"]["reason_code"],
-        "capability.missing"
+        bare["capabilities"]["audio-output"]["expected_fidelity"],
+        "none"
     );
-    assert_eq!(bare["capabilities"]["physical-panel"]["available"], false);
+    assert_eq!(bare["capabilities"]["physical-panel"]["status"], "unprobed");
+    assert_eq!(
+        bare["capabilities"]["physical-panel"]["expected_fidelity"],
+        "emulated"
+    );
+    for mode in modes {
+        for (_, capability) in mode["capabilities"].as_object().expect("capabilities") {
+            assert_eq!(capability["status"], "unprobed", "{capability}");
+        }
+    }
 
     let (code, value, _, _) = run(&root, &["modes", "--mode", "bare", "--json"]);
     assert_eq!(code, 7);
@@ -210,6 +295,75 @@ fn modes_json_reports_closed_catalog_metadata_availability_and_reasons() {
 
     let stdout_text = stdout;
     assert!(!stdout_text.contains(&root.to_string_lossy().into_owned()));
+    cleanup(&root);
+}
+
+#[test]
+fn modes_json_sources_app_cooperation_from_manifest_and_probes_read_only() {
+    let root = temp_root("modes-coop");
+    fs::create_dir_all(root.join("App.app")).expect("bundle");
+    fs::create_dir_all(root.join("tests")).expect("tests");
+    fs::write(root.join("tests/smoke.sh"), "#!/bin/sh\nexit 0\n").expect("script");
+    fs::write(
+        root.join("Stagefile.yaml"),
+        r#"
+version: 1
+name: demo
+app:
+  bundle: ./App.app
+  in_app_adapter: true
+tests:
+  - name: smoke
+    run: ./tests/smoke.sh
+"#,
+    )
+    .expect("manifest");
+    let (code, value, _, _) = run(&root, &["modes", "--json"]);
+    assert_eq!(code, 0);
+    let modes = value["result"]["modes"].as_array().expect("modes");
+    let shadow = modes.iter().find(|mode| mode["id"] == "shadow").unwrap();
+    assert_eq!(
+        shadow["capabilities"]["pointer-input"]["status"],
+        "unprobed"
+    );
+    assert_eq!(
+        shadow["capabilities"]["pointer-input"]["expected_fidelity"],
+        "native"
+    );
+    assert_eq!(
+        shadow["capabilities"]["app-foreground"]["expected_fidelity"],
+        "emulated"
+    );
+    assert_eq!(
+        shadow["capabilities"]["real-cursor"]["expected_fidelity"],
+        "emulated"
+    );
+
+    fs::remove_file(root.join("Stagefile.yaml")).expect("remove manifest");
+    let (code, value, _, _) = run(&root, &["modes", "--json"]);
+    assert_eq!(code, 0);
+    assert_eq!(value["result"]["probed"], false);
+    let modes = value["result"]["modes"].as_array().expect("modes");
+    for mode in modes {
+        for (_, capability) in mode["capabilities"].as_object().expect("capabilities") {
+            assert_eq!(capability["status"], "unprobed", "{capability}");
+            assert_eq!(capability["fidelity"], Value::Null);
+            assert_eq!(capability["observation_source"], Value::Null);
+        }
+    }
+    let shadow = modes.iter().find(|mode| mode["id"] == "shadow").unwrap();
+    assert_eq!(
+        shadow["capabilities"]["pointer-input"]["expected_fidelity"],
+        "emulated"
+    );
+    assert_eq!(
+        shadow["capabilities"]["app-foreground"]["expected_fidelity"],
+        "none"
+    );
+    assert_eq!(
+        shadow["capabilities"]["real-cursor"]["expected_fidelity"],
+        "none"
+    );
     cleanup(&root);
 }
 
@@ -463,7 +617,27 @@ tests:
         .as_array()
         .unwrap()
         .iter()
-        .any(|refusal| refusal["capability"] == "pointer-input"));
+        .any(|refusal| refusal["capability"] == "external-network"));
+    assert_eq!(
+        plan["capabilities"]["shadow"]["results"]["external-network"]["status"],
+        "unprobed"
+    );
+    assert_eq!(
+        plan["capabilities"]["shadow"]["results"]["external-network"]["expected_fidelity"],
+        "none"
+    );
+    assert_eq!(
+        plan["capabilities"]["shadow"]["results"]["pointer-input"]["status"],
+        "unprobed"
+    );
+    assert_eq!(
+        plan["capabilities"]["shadow"]["results"]["pointer-input"]["expected_fidelity"],
+        "emulated"
+    );
+    assert_eq!(
+        plan["capabilities"]["shadow"]["results"]["pointer-input"]["fidelity"],
+        Value::Null
+    );
     assert_eq!(plan["matrix"][0]["tests"][0]["status"], "not_applicable");
     assert_eq!(
         plan["matrix"][0]["tests"][0]["reason"],
@@ -499,7 +673,12 @@ tests:
         .unwrap()
         .iter()
         .all(|error| error["code"] == "config.mode_incompatible_option"));
-    assert!(value["result"]["refusals"].as_array().unwrap().len() >= 4);
+    let refusals = value["result"]["refusals"].as_array().unwrap();
+    assert!(refusals.len() >= 2);
+    assert!(refusals
+        .iter()
+        .all(|refusal| refusal["path"] != "/profiles/default/permissions"
+            && refusal["path"] != "/environment/display"));
 
     fs::write(
         root.join("Stagefile.yaml"),
@@ -572,9 +751,18 @@ fn doctor_json_is_deterministic_read_only_and_redacted() {
     assert!(checks
         .iter()
         .any(|check| check["id"] == "contract.error_catalog" && check["status"] == "pass"));
-    assert!(checks
+    let modes_check = checks
         .iter()
-        .any(|check| check["id"] == "mode.bare" || check["id"] == "modes.contract"));
+        .find(|check| check["id"] == "modes.contract")
+        .expect("modes.contract");
+    for (_, mode_caps) in modes_check["details"]["capabilities"]
+        .as_object()
+        .expect("capability summary")
+    {
+        for (_, capability) in mode_caps.as_object().expect("mode capabilities") {
+            assert_eq!(capability["status"], "unprobed", "{capability}");
+        }
+    }
     let after: Vec<_> = fs::read_dir(&root)
         .unwrap()
         .flat_map(|entry| entry.ok())

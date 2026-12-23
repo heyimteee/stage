@@ -7,7 +7,9 @@ use std::fmt;
 use std::str::FromStr;
 
 use crate::error::{ErrorCode, Phase, Remediation, StageError};
-use crate::mode::{CapabilityId, ModeId};
+use crate::mode::{
+    AppCooperation, CapabilityFidelity, CapabilityId, CapabilityRequirement, ModeId,
+};
 use crate::profile::Preset;
 
 pub const STAGEFILE_SCHEMA_VERSION: u32 = 1;
@@ -114,6 +116,8 @@ pub struct AppSpec {
     pub install: AppInstall,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "AppCooperation::is_unknown")]
+    pub cooperation: AppCooperation,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -170,7 +174,7 @@ pub struct StageProfileRef {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct ProfileSpec {
     #[serde(default)]
-    pub requires: Vec<CapabilityId>,
+    pub requires: Vec<CapabilityRequirement>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stage_profile: Option<StageProfileRef>,
     #[serde(default)]
@@ -248,7 +252,7 @@ pub struct HookSpec {
     pub args: Vec<String>,
     pub timeout_ms: u64,
     #[serde(default)]
-    pub requires: Vec<CapabilityId>,
+    pub requires: Vec<CapabilityRequirement>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -385,7 +389,7 @@ pub struct TestSpec {
     pub args: Vec<String>,
     pub timeout_ms: u64,
     #[serde(default)]
-    pub requires: Vec<CapabilityId>,
+    pub requires: Vec<CapabilityRequirement>,
     #[serde(default)]
     pub depends_on: Vec<String>,
     #[serde(default)]
@@ -874,43 +878,111 @@ pub fn validate_capability_list(
     value: &Value,
     pointer: &str,
     diagnostics: &mut Vec<Diagnostic>,
-) -> Option<Vec<CapabilityId>> {
+) -> Option<Vec<CapabilityRequirement>> {
     let Some(array) = value.as_array() else {
         diagnostics.push(Diagnostic::new(
             ErrorCode::ConfigManifestSchemaInvalid,
             pointer,
-            "expected a list of capability IDs",
+            "expected a list of capability IDs or {capability, fidelity} requirements",
         ));
         return None;
     };
     let mut out = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
     for (index, item) in array.iter().enumerate() {
-        let Some(text) = item.as_str() else {
-            diagnostics.push(Diagnostic::new(
-                ErrorCode::ConfigManifestSchemaInvalid,
-                pointer_index(pointer, index),
-                "capability ID must be a string",
-            ));
-            continue;
-        };
-        match text.parse::<CapabilityId>() {
-            Ok(id) => {
-                if !seen.insert(id) {
+        let item_pointer = pointer_index(pointer, index);
+        let requirement = match item {
+            Value::String(text) => match text.parse::<CapabilityId>() {
+                Ok(id) => Some(CapabilityRequirement::new(id)),
+                Err(_) => {
                     diagnostics.push(Diagnostic::new(
                         ErrorCode::ConfigManifestSchemaInvalid,
-                        pointer_index(pointer, index),
-                        format!("duplicate capability ID '{text}'"),
+                        item_pointer.clone(),
+                        format!("unknown capability ID '{text}'"),
                     ));
-                } else {
-                    out.push(id);
+                    None
                 }
+            },
+            Value::Object(object) => {
+                let mut capability: Option<CapabilityId> = None;
+                let mut fidelity: Option<CapabilityFidelity> = None;
+                for (key, value) in object {
+                    let key_pointer = pointer_join(&item_pointer, key);
+                    match key.as_str() {
+                        "capability" => match value.as_str() {
+                            Some(text) => match text.parse::<CapabilityId>() {
+                                Ok(id) => capability = Some(id),
+                                Err(_) => diagnostics.push(Diagnostic::new(
+                                    ErrorCode::ConfigManifestSchemaInvalid,
+                                    key_pointer,
+                                    format!("unknown capability ID '{text}'"),
+                                )),
+                            },
+                            None => diagnostics.push(Diagnostic::new(
+                                ErrorCode::ConfigManifestSchemaInvalid,
+                                key_pointer,
+                                "capability requirement capability must be a string",
+                            )),
+                        },
+                        "fidelity" => match value.as_str() {
+                            Some("native") => {
+                                fidelity = Some(CapabilityFidelity::Native);
+                            }
+                            Some(other) => diagnostics.push(Diagnostic::new(
+                                ErrorCode::ConfigManifestSchemaInvalid,
+                                key_pointer,
+                                format!(
+                                    "unknown or unsupported capability fidelity '{other}' (expected native)"
+                                ),
+                            )),
+                            None => diagnostics.push(Diagnostic::new(
+                                ErrorCode::ConfigManifestSchemaInvalid,
+                                key_pointer,
+                                "capability requirement fidelity must be a string",
+                            )),
+                        },
+                        other => diagnostics.push(Diagnostic::new(
+                            ErrorCode::ConfigManifestSchemaInvalid,
+                            key_pointer,
+                            format!("unknown capability requirement key '{other}'"),
+                        )),
+                    }
+                }
+                let Some(capability) = capability else {
+                    if !object.contains_key("capability") {
+                        diagnostics.push(Diagnostic::new(
+                            ErrorCode::ConfigManifestSchemaInvalid,
+                            pointer_join(&item_pointer, "capability"),
+                            "capability requirement requires `capability`",
+                        ));
+                    }
+                    continue;
+                };
+                Some(match fidelity {
+                    Some(CapabilityFidelity::Native) => CapabilityRequirement::native(capability),
+                    _ => CapabilityRequirement::new(capability),
+                })
             }
-            Err(_) => diagnostics.push(Diagnostic::new(
+            _ => {
+                diagnostics.push(Diagnostic::new(
+                    ErrorCode::ConfigManifestSchemaInvalid,
+                    item_pointer.clone(),
+                    "capability requirement must be a string or {capability, fidelity} map",
+                ));
+                None
+            }
+        };
+        let Some(requirement) = requirement else {
+            continue;
+        };
+        if !seen.insert(requirement.capability) {
+            diagnostics.push(Diagnostic::new(
                 ErrorCode::ConfigManifestSchemaInvalid,
-                pointer_index(pointer, index),
-                format!("unknown capability ID '{text}'"),
-            )),
+                item_pointer,
+                format!("duplicate capability ID '{}'", requirement.capability),
+            ));
+        } else {
+            out.push(requirement);
         }
     }
     Some(out)

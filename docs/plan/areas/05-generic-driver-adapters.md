@@ -14,8 +14,8 @@ apps** (plus test harnesses that embed them) identically in Shadow, Twin and Bar
   presentations (panel/notch/refresh fidelity recorded per run from mechanism and observation,
   never looked up from the mode);
 - input, capture, clipboard, window, Accessibility (AX), notification, lifecycle and permission
-  primitives with one capability catalog reporting `{available, fidelity, mechanism,
-  observation_source, reason, observed}` from observed host facts and how each capability was
+  primitives with one capability catalog reporting `{status, fidelity, expected_fidelity,
+  mechanism, observation_source, reason}` from observed host facts and how each capability was
   delivered;
 - deterministic wait/assertion primitives and machine-readable driver events;
 - test-adapter API: shell tests first, optional XCTest/UI-test, pytest and webview adapters;
@@ -116,7 +116,7 @@ Failure: `{"v":1,"id":"c17","ok":false,"error":{"schema_version":1,"code":"capab
 "remediation":{"summary":"Add the in-app adapter contract to the app, drop the native-fidelity requirement to accept emulated AX delivery, or run in a session whose viewer owns the cursor.",
   "agent_action":"stop","human_required":false,"steps":[],"do_not":["switch modes silently","move the console cursor"]},
 "context":{"mode":"shadow","operation":"pointer.click"},
-"details":{"required":{"capability":"pointer-input","fidelity":"native"},"available":["ax","capture-screenshot"],"observed":{"available":true,"fidelity":"emulated","mechanism":"Accessibility action","observation_source":"driver dispatch","reason":"app does not honor the in-app adapter contract","observed":true}}}}`.
+"details":{"required":{"capability":"pointer-input","fidelity":"native"},"available":["ax","capture-screenshot"],"observed":{"status":"available","fidelity":"emulated","expected_fidelity":null,"mechanism":"Accessibility action","observation_source":"driver dispatch","reason":null}}}}`.
 Codes are Area 01 dotted catalog codes: `capability.missing`,
 `capability.tcc_grant_missing`, `driver.not_found`, `driver.stale_ref`,
 `driver.invalid_argument`, `driver.conflict`, `policy.guard_refused`, `session.not_up`,
@@ -247,7 +247,7 @@ Every mode publishes results from the one closed Area 02 capability catalog; tes
 `requires` (capability ID, default accepting emulated delivery; or `{capability, fidelity: native}`
 opt-in). Validation runs at plan time and again when the driver socket starts. Every driver op
 maps to the canonical capability IDs (no op-level or underscore names). Each result is
-`{available, fidelity, mechanism, observation_source, reason, observed}` where fidelity reflects
+`{status, fidelity, expected_fidelity, mechanism, observation_source, reason}` where fidelity reflects
 how the operation was actually delivered in the run (mechanism + observed host facts + app
 cooperation), never a mode lookup; `none` only when no mechanism exists on the host/app at all:
 
@@ -269,8 +269,8 @@ cooperation), never a mode lookup; `none` only when no mechanism exists on the h
 | panel / notch / virtual display | `physical-panel`, `hardware-notch`, `virtual-display` | panel/notch geometry can be presented; host supports virtual display | native: real built-in panel/hardware-notch probe; emulated: virtual display or synthesized geometry/safe area (including on a notchless Mac in any presentation); virtual-display none when built-in panel is presented without one |
 | full SIP / isolated session / TCC seeding / Bare trim | `full-sip`, `isolated-session`, `tcc-isolated`, `bare-trim` | observed host SIP posture `full`; dedicated account provisioned; owner-approved setup or helper TCC seeding; validated trim observed active | full-sip: native when observed `full`; isolated-session: native dedicated account, none console session; tcc-isolated: native owner-approved grants (shared session) and helper-seeded isolated account, emulated denied/not-determined via in-app adapter in shared session (app handling, not enforcement; `fidelity: native` for enforcement), none non-cooperating app; bare-trim: native when active, none otherwise |
 
-`capabilities.get` returns `{mode, backend, display, capabilities:{id:{available, fidelity,
-mechanism, observation_source, reason, observed}}}` and per-op events record fidelity/mechanism
+`capabilities.get` returns `{mode, backend, display, capabilities:{id:{status, fidelity,
+expected_fidelity, mechanism, observation_source, reason}}}` and per-op events record fidelity/mechanism
 when it varies within a run. Tests whose requirements match observed host facts and delivered
 fidelity/mechanism run unchanged across all three modes; pointer/keyboard/text ops use viewer HID
 or in-app adapter dispatch (native) where available and AX (emulated) otherwise; foreground,
