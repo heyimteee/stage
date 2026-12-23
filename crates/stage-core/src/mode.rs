@@ -4,9 +4,8 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use crate::error::{
-    AgentAction, ErrorCode, Phase, Remediation, RemediationStep, RunContext, StageError,
-};
+use crate::error::{ErrorCode, Phase, Remediation, RemediationStep, RunContext, StageError};
+use crate::observe::{Observation, ObservationSource};
 
 pub use crate::sip::{parse_sip_status, SIP_CHECK_ARGV, SIP_REQUIREMENT_CUSTOM_WITHOUT_FS};
 
@@ -260,6 +259,30 @@ impl<'de> Deserialize<'de> for OptInPolicy {
             "bare_operator_consent" => Ok(OptInPolicy::BareOperatorConsent),
             other => Err(D::Error::custom(format!("unknown opt-in policy '{other}'"))),
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProbeState {
+    Available,
+    Unavailable,
+    Unprobed,
+}
+
+impl ProbeState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ProbeState::Available => "available",
+            ProbeState::Unavailable => "unavailable",
+            ProbeState::Unprobed => "unprobed",
+        }
+    }
+}
+
+impl PartialEq<&str> for ProbeState {
+    fn eq(&self, other: &&str) -> bool {
+        self.as_str() == *other
     }
 }
 
@@ -647,33 +670,21 @@ pub struct PhysicalPanelFacts {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct ModeFacts {
     #[serde(default)]
-    pub enabled: Option<bool>,
+    pub enabled: Observation<bool>,
     #[serde(default)]
-    pub consent_valid: Option<bool>,
+    pub consent_valid: Observation<bool>,
     #[serde(default)]
-    pub login_safe_validated: Option<bool>,
+    pub login_safe_validated: Observation<bool>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct HostFacts {
-    pub sip_posture: SipPosture,
     #[serde(default)]
-    pub physical_panel: Option<PhysicalPanelFacts>,
+    pub sip_posture: Observation<SipPosture>,
+    #[serde(default)]
+    pub physical_panel: Observation<PhysicalPanelFacts>,
     #[serde(default)]
     pub modes: BTreeMap<ModeId, ModeFacts>,
-    #[serde(default)]
-    pub availability_checked: bool,
-}
-
-impl Default for HostFacts {
-    fn default() -> Self {
-        Self {
-            sip_posture: SipPosture::Unknown,
-            physical_panel: None,
-            modes: BTreeMap::new(),
-            availability_checked: false,
-        }
-    }
 }
 
 impl HostFacts {
@@ -681,24 +692,14 @@ impl HostFacts {
         Self::default()
     }
 
-    pub fn offline_report() -> Self {
-        let mut modes = BTreeMap::new();
-        for mode in ModeId::ALL {
-            modes.insert(
-                *mode,
-                ModeFacts {
-                    enabled: Some(false),
-                    consent_valid: Some(false),
-                    login_safe_validated: Some(false),
-                },
-            );
-        }
-        Self {
-            sip_posture: SipPosture::Unknown,
-            physical_panel: None,
-            modes,
-            availability_checked: true,
-        }
+    pub fn probed(&self) -> bool {
+        self.sip_posture
+            .value_from(ObservationSource::HostProbe)
+            .is_some()
+            || self
+                .physical_panel
+                .value_from(ObservationSource::HostProbe)
+                .is_some()
     }
 
     pub fn with_mode_facts(mut self, mode: ModeId, facts: ModeFacts) -> Self {
@@ -715,6 +716,7 @@ impl HostFacts {
 pub struct CapabilityObservation {
     pub available: bool,
     pub observed: bool,
+    pub status: ProbeState,
     #[serde(default)]
     pub declared: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -730,6 +732,7 @@ impl CapabilityObservation {
         Self {
             available: true,
             observed: true,
+            status: ProbeState::Available,
             declared,
             reason_code: None,
             detail: None,
@@ -747,8 +750,26 @@ impl CapabilityObservation {
         Self {
             available: false,
             observed,
+            status: ProbeState::Unavailable,
             declared,
             reason_code: Some(reason_code),
+            detail: Some(detail.to_owned()),
+            remediation: Some(remediation.to_owned()),
+        }
+    }
+
+    fn unprobed(
+        declared: bool,
+        reason_code: Option<ErrorCode>,
+        detail: &str,
+        remediation: &str,
+    ) -> Self {
+        Self {
+            available: false,
+            observed: false,
+            status: ProbeState::Unprobed,
+            declared,
+            reason_code,
             detail: Some(detail.to_owned()),
             remediation: Some(remediation.to_owned()),
         }
@@ -759,6 +780,7 @@ impl CapabilityObservation {
 pub struct CapabilityMetadata {
     pub available: bool,
     pub observed: bool,
+    pub status: ProbeState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason_code: Option<ErrorCode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -772,6 +794,24 @@ pub struct EnvironmentMetadata {
     pub locale: String,
     pub timezone: String,
     pub keyboard_layout: String,
+}
+
+impl EnvironmentMetadata {
+    pub fn for_run(
+        run_id: &str,
+        locale: impl Into<String>,
+        timezone: impl Into<String>,
+        keyboard_layout: impl Into<String>,
+    ) -> Self {
+        let prefix = format!("/Users/Shared/stage/runs/{run_id}");
+        Self {
+            workspace: format!("{prefix}/workspace"),
+            artifacts: format!("{prefix}/artifacts"),
+            locale: locale.into(),
+            timezone: timezone.into(),
+            keyboard_layout: keyboard_layout.into(),
+        }
+    }
 }
 
 fn capability_remediation(mode: ModeId, id: CapabilityId) -> String {
@@ -816,31 +856,48 @@ fn observe_capability(mode: ModeId, id: CapabilityId, facts: &HostFacts) -> Capa
             "unavailable in all modes in v1",
             &capability_remediation(mode, id),
         ),
-        CapabilitySource::FullSip => {
-            let observed = facts.sip_posture != SipPosture::Unknown;
-            if facts.sip_posture == SipPosture::Full {
-                CapabilityObservation {
-                    available: true,
-                    observed,
-                    declared,
-                    reason_code: None,
-                    detail: Some(String::from("observed SIP posture full")),
-                    remediation: None,
-                }
-            } else {
-                CapabilityObservation::unavailable(
-                    declared,
-                    observed,
-                    ErrorCode::CapabilityMissing,
-                    &format!("observed SIP posture is {}", facts.sip_posture),
-                    &capability_remediation(mode, id),
-                )
-            }
-        }
-        CapabilitySource::PhysicalPanel => match &facts.physical_panel {
+        CapabilitySource::FullSip => match facts
+            .sip_posture
+            .value_from(ObservationSource::HostProbe)
+            .copied()
+        {
+            None => CapabilityObservation::unprobed(
+                declared,
+                None,
+                "SIP posture not probed",
+                "Run a read-only host probe before requiring full-sip.",
+            ),
+            Some(SipPosture::Unknown) => CapabilityObservation::unprobed(
+                declared,
+                None,
+                "SIP posture observed but unknown",
+                "Re-run a read-only host probe that parses a known SIP posture before requiring full-sip.",
+            ),
+            Some(SipPosture::Full) => CapabilityObservation {
+                available: true,
+                observed: true,
+                status: ProbeState::Available,
+                declared,
+                reason_code: None,
+                detail: Some(String::from("observed SIP posture full")),
+                remediation: None,
+            },
+            Some(other) => CapabilityObservation::unavailable(
+                declared,
+                true,
+                ErrorCode::CapabilityMissing,
+                &format!("observed SIP posture is {other}"),
+                &capability_remediation(mode, id),
+            ),
+        },
+        CapabilitySource::PhysicalPanel => match facts
+            .physical_panel
+            .value_from(ObservationSource::HostProbe)
+        {
             Some(panel) if panel.physical && panel.builtin => CapabilityObservation {
                 available: true,
                 observed: true,
+                status: ProbeState::Available,
                 declared,
                 reason_code: None,
                 detail: Some(String::from("built-in physical panel observed")),
@@ -853,27 +910,22 @@ fn observe_capability(mode: ModeId, id: CapabilityId, facts: &HostFacts) -> Capa
                 "probe did not observe a built-in physical panel",
                 &capability_remediation(mode, id),
             ),
-            None if !facts.availability_checked => CapabilityObservation {
-                available: true,
-                observed: false,
+            None => CapabilityObservation::unprobed(
                 declared,
-                reason_code: None,
-                detail: Some(String::from("pending live panel probe")),
-                remediation: None,
-            },
-            None => CapabilityObservation::unavailable(
-                declared,
-                false,
-                ErrorCode::CapabilityHardwareProbeUnavailable,
+                Some(ErrorCode::CapabilityHardwareProbeUnavailable),
                 "physical panel not probed",
                 "Run a read-only panel probe on the macOS host before requiring physical-panel.",
             ),
         },
-        CapabilitySource::HardwareNotch => match &facts.physical_panel {
+        CapabilitySource::HardwareNotch => match facts
+            .physical_panel
+            .value_from(ObservationSource::HostProbe)
+        {
             Some(panel) => match panel.notch {
                 Some(true) => CapabilityObservation {
                     available: true,
                     observed: true,
+                    status: ProbeState::Available,
                     declared,
                     reason_code: None,
                     detail: Some(String::from("hardware notch observed")),
@@ -886,36 +938,27 @@ fn observe_capability(mode: ModeId, id: CapabilityId, facts: &HostFacts) -> Capa
                     "panel has no hardware notch",
                     &capability_remediation(mode, id),
                 ),
-                None => CapabilityObservation::unavailable(
+                None => CapabilityObservation::unprobed(
                     declared,
-                    false,
-                    ErrorCode::CapabilityHardwareProbeUnavailable,
+                    Some(ErrorCode::CapabilityHardwareProbeUnavailable),
                     "notch geometry not probed",
                     "Run a read-only panel probe before requiring hardware-notch.",
                 ),
             },
-            None if !facts.availability_checked => CapabilityObservation {
-                available: true,
-                observed: false,
+            None => CapabilityObservation::unprobed(
                 declared,
-                reason_code: None,
-                detail: Some(String::from("pending live notch probe")),
-                remediation: None,
-            },
-            None => CapabilityObservation::unavailable(
-                declared,
-                false,
-                ErrorCode::CapabilityHardwareProbeUnavailable,
+                Some(ErrorCode::CapabilityHardwareProbeUnavailable),
                 "hardware notch not probed",
                 "Run a read-only panel probe before requiring hardware-notch.",
             ),
         },
         CapabilitySource::BareTrim => {
             let mode_facts = facts.mode_facts(mode);
-            match mode_facts.login_safe_validated {
+            match mode_facts.login_safe_validated.value().copied() {
                 Some(true) => CapabilityObservation {
                     available: true,
                     observed: true,
+                    status: ProbeState::Available,
                     declared,
                     reason_code: None,
                     detail: Some(String::from("validated login-safe Bare trim profile")),
@@ -928,10 +971,9 @@ fn observe_capability(mode: ModeId, id: CapabilityId, facts: &HostFacts) -> Capa
                     "login-safe validation record missing for this build",
                     "Run the login-safe validation flow before using this capability.",
                 ),
-                None => CapabilityObservation::unavailable(
+                None => CapabilityObservation::unprobed(
                     declared,
-                    false,
-                    ErrorCode::CapabilityModeUnavailable,
+                    Some(ErrorCode::CapabilityModeUnavailable),
                     "login-safe validation not observed",
                     "Run the login-safe validation flow before using this capability.",
                 ),
@@ -945,6 +987,7 @@ pub struct ModeObservation {
     pub mode: ModeId,
     pub descriptor: ModeDescriptor,
     pub available: bool,
+    pub status: ProbeState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason_code: Option<ErrorCode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -987,6 +1030,7 @@ impl ModeObservation {
                     CapabilityMetadata {
                         available: observation.available,
                         observed: observation.observed,
+                        status: observation.status,
                         reason_code: observation.reason_code,
                         detail: observation.detail.clone(),
                     },
@@ -1000,29 +1044,61 @@ fn mode_unavailable(
     code: ErrorCode,
     reason: String,
     remediation: Remediation,
-) -> (bool, Option<ErrorCode>, Option<String>, Option<Remediation>) {
-    (false, Some(code), Some(reason), Some(remediation))
+) -> (
+    ProbeState,
+    Option<ErrorCode>,
+    Option<String>,
+    Option<Remediation>,
+) {
+    (
+        ProbeState::Unavailable,
+        Some(code),
+        Some(reason),
+        Some(remediation),
+    )
+}
+
+fn mode_unprobed(
+    mode: ModeId,
+) -> (
+    ProbeState,
+    Option<ErrorCode>,
+    Option<String>,
+    Option<Remediation>,
+) {
+    (
+        ProbeState::Unprobed,
+        None,
+        Some(format!("mode {mode} availability not probed")),
+        None,
+    )
 }
 
 fn mode_availability(
     mode: ModeId,
     spec: &ModeSpec,
     facts: &HostFacts,
-) -> (bool, Option<ErrorCode>, Option<String>, Option<Remediation>) {
-    if !facts.availability_checked {
-        return (true, None, None, None);
-    }
+) -> (
+    ProbeState,
+    Option<ErrorCode>,
+    Option<String>,
+    Option<Remediation>,
+) {
     let mode_facts = facts.mode_facts(mode);
+    let live_sip = facts
+        .sip_posture
+        .value_from(ObservationSource::HostProbe)
+        .copied();
     if let Some(required) = spec.required_sip {
-        if facts.sip_posture != required {
+        if matches!(live_sip, Some(posture) if posture != SipPosture::Unknown && posture != required)
+        {
             let command = spec
                 .sip_requirement
                 .unwrap_or("configure the required SIP posture");
-            let remediation = Remediation::new(
+            let remediation = Remediation::for_code(
+                ErrorCode::CapabilitySipPostureMismatch,
                 "After explicit operator disclosure, manually set the required SIP posture from RecoveryOS, reboot, and re-verify.",
-                AgentAction::EscalateHuman,
             )
-            .human_required(true)
             .requires_reboot(true)
             .docs_ref("docs/recovery.md#bare-sip-posture")
             .step(RemediationStep::command("check", SIP_CHECK_ARGV))
@@ -1038,22 +1114,25 @@ fn mode_availability(
             .do_not("substitute another mode silently");
             return mode_unavailable(
                 ErrorCode::CapabilitySipPostureMismatch,
-                format!("mode {mode} requires SIP posture {}", required),
+                format!("mode {mode} requires SIP posture {required}"),
                 remediation,
             );
         }
     }
     match spec.opt_in {
-        OptInPolicy::None => (true, None, None, None),
-        OptInPolicy::ShadowConfigAndConsent => {
-            if mode_facts.enabled == Some(true) {
-                (true, None, None, None)
+        OptInPolicy::None => {
+            if facts.probed() {
+                (ProbeState::Available, None, None, None)
             } else {
-                let remediation = Remediation::new(
+                mode_unprobed(mode)
+            }
+        }
+        OptInPolicy::ShadowConfigAndConsent => match mode_facts.enabled.value().copied() {
+            Some(false) => {
+                let remediation = Remediation::for_code(
+                    ErrorCode::PolicyShadowDisabled,
                     format!("Enable mode {mode} in user-scope host config with explicit per-run consent."),
-                    AgentAction::EscalateHuman,
                 )
-                .human_required(true)
                 .step(RemediationStep::human(
                     "enable-mode",
                     &format!("Enable mode {mode} in the user host config, or select another allowed mode."),
@@ -1065,14 +1144,18 @@ fn mode_availability(
                     remediation,
                 )
             }
-        }
+            Some(true) if facts.probed() => (ProbeState::Available, None, None, None),
+            _ => mode_unprobed(mode),
+        },
         OptInPolicy::BareOperatorConsent => {
-            if mode_facts.enabled == Some(false) || mode_facts.consent_valid != Some(true) {
-                let remediation = Remediation::new(
+            let enabled = mode_facts.enabled.value().copied();
+            let consent_valid = mode_facts.consent_valid.value().copied();
+            let login_safe_validated = mode_facts.login_safe_validated.value().copied();
+            if enabled == Some(false) || consent_valid == Some(false) {
+                let remediation = Remediation::for_code(
+                    ErrorCode::PolicyConsentMissing,
                     format!("Complete the operator-driven consent flow for mode {mode} on a local TTY."),
-                    AgentAction::EscalateHuman,
                 )
-                .human_required(true)
                 .step(RemediationStep::stage_command(
                     "disclose",
                     &["stage", "setup", mode.as_str(), "--dry-run", "--json"],
@@ -1087,12 +1170,11 @@ fn mode_availability(
                     format!("mode {mode} requires explicit operator consent and opt-in for this host/build"),
                     remediation,
                 )
-            } else if mode_facts.login_safe_validated != Some(true) {
-                let remediation = Remediation::new(
+            } else if login_safe_validated == Some(false) {
+                let remediation = Remediation::for_code(
+                    ErrorCode::CapabilityModeUnavailable,
                     format!("Validate mode {mode} with repeated fresh-login cycles before use."),
-                    AgentAction::EscalateHuman,
                 )
-                .human_required(true)
                 .step(RemediationStep::stage_command(
                     "verify",
                     &["stage", "setup", mode.as_str(), "--verify", "--json"],
@@ -1103,8 +1185,16 @@ fn mode_availability(
                     format!("mode {mode} requires a validated safety record for this build"),
                     remediation,
                 )
+            } else if live_sip.is_none() || live_sip == Some(SipPosture::Unknown) {
+                mode_unprobed(mode)
+            } else if enabled == Some(true)
+                && consent_valid == Some(true)
+                && login_safe_validated == Some(true)
+                && facts.probed()
+            {
+                (ProbeState::Available, None, None, None)
             } else {
-                (true, None, None, None)
+                mode_unprobed(mode)
             }
         }
     }
@@ -1118,13 +1208,18 @@ pub fn observe(mode: ModeId, facts: &HostFacts) -> ModeObservation {
         dedicated_account: spec.isolation == IsolationLevel::DedicatedAccount,
         separate_session: spec.isolation == IsolationLevel::DedicatedAccount,
     };
-    let sip_observed = facts.sip_posture != SipPosture::Unknown;
+    let sip_posture = facts
+        .sip_posture
+        .value_from(ObservationSource::HostProbe)
+        .copied()
+        .unwrap_or(SipPosture::Unknown);
+    let sip_observed = sip_posture != SipPosture::Unknown;
     let sip_satisfied = match spec.required_sip {
-        Some(required) => facts.sip_posture == required,
+        Some(required) => sip_posture == required,
         None => true,
     };
     let sip = SipObservation {
-        posture: facts.sip_posture,
+        posture: sip_posture,
         required: spec.sip_requirement.map(str::to_owned),
         required_posture: spec.required_sip,
         observed: sip_observed,
@@ -1136,23 +1231,28 @@ pub fn observe(mode: ModeId, facts: &HostFacts) -> ModeObservation {
     }
     let mut display = spec.display;
     if spec.display.kind == DisplayKind::PhysicalPanel {
-        if let Some(panel) = &facts.physical_panel {
+        if let Some(panel) = facts
+            .physical_panel
+            .value_from(ObservationSource::HostProbe)
+        {
             if let Some(observed_display) = &panel.display {
                 display = *observed_display;
             }
         }
     }
     let mut warnings = Vec::new();
-    let (available, reason_code, reason, remediation) = mode_availability(mode, spec, facts);
-    if spec.required_sip.is_none() && facts.sip_posture == SipPosture::Unknown {
+    let (status, reason_code, reason, remediation) = mode_availability(mode, spec, facts);
+    let available = status == ProbeState::Available;
+    if spec.required_sip.is_none() && sip_posture == SipPosture::Unknown {
         warnings.push(String::from(
-            "SIP posture not observed; full-sip capability is unavailable until probed.",
+            "SIP posture not probed; full-sip capability is unprobed.",
         ));
     }
     ModeObservation {
         mode,
         descriptor,
         available,
+        status,
         reason_code,
         reason,
         remediation,
@@ -1181,6 +1281,7 @@ pub struct ModeReportEntry {
     pub display: DisplayDescriptor,
     pub opt_in: OptInPolicy,
     pub available: bool,
+    pub status: ProbeState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason_code: Option<ErrorCode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1197,6 +1298,7 @@ pub struct ModesReport {
     pub schema_version: u32,
     pub mode_contract_version: u32,
     pub capability_catalog_version: String,
+    pub probed: bool,
     pub capabilities: Vec<CapabilityCatalogEntry>,
     pub modes: Vec<ModeReportEntry>,
 }
@@ -1217,6 +1319,7 @@ pub fn modes_report(facts: &HostFacts) -> ModesReport {
                 display: observation.display,
                 opt_in: descriptor.opt_in,
                 available: observation.available,
+                status: observation.status,
                 reason_code: observation.reason_code,
                 reason: observation.reason,
                 remediation: observation.remediation,
@@ -1230,6 +1333,7 @@ pub fn modes_report(facts: &HostFacts) -> ModesReport {
         schema_version: METADATA_SCHEMA_VERSION,
         mode_contract_version: MODE_CONTRACT_VERSION,
         capability_catalog_version: String::from(CAPABILITY_CATALOG_VERSION),
+        probed: facts.probed(),
         capabilities: capability_catalog(),
         modes,
     }
@@ -1249,8 +1353,11 @@ pub struct ModeMetadata {
     pub warnings: Vec<String>,
 }
 
-pub fn metadata(run: &RunContext, observation: &ModeObservation) -> ModeMetadata {
-    let prefix = format!("/Users/Shared/stage/runs/{}", run.run_id);
+pub fn metadata(
+    run: &RunContext,
+    observation: &ModeObservation,
+    environment: &EnvironmentMetadata,
+) -> ModeMetadata {
     ModeMetadata {
         schema_version: METADATA_SCHEMA_VERSION,
         mode: observation.mode,
@@ -1260,13 +1367,7 @@ pub fn metadata(run: &RunContext, observation: &ModeObservation) -> ModeMetadata
         memory: observation.memory.clone(),
         display: observation.display,
         capabilities: observation.capability_metadata(),
-        environment: EnvironmentMetadata {
-            workspace: format!("{prefix}/workspace"),
-            artifacts: format!("{prefix}/artifacts"),
-            locale: String::from("en_US.UTF-8"),
-            timezone: String::from("UTC"),
-            keyboard_layout: String::from("US"),
-        },
+        environment: environment.clone(),
         warnings: observation.warnings.clone(),
     }
 }
@@ -1313,44 +1414,51 @@ pub struct MissingCapability {
 pub struct RequirementCheck {
     pub satisfied: bool,
     pub missing: Vec<MissingCapability>,
+    #[serde(default)]
+    pub unprobed: Vec<MissingCapability>,
 }
 
 pub fn negotiate(observation: &ModeObservation, requirements: &RequirementSet) -> RequirementCheck {
     let mut missing = Vec::new();
+    let mut unprobed = Vec::new();
     for capability in &requirements.capabilities {
-        if observation.capability_available(*capability) {
-            continue;
-        }
-        let (reason, reason_code, remediation) = observation
-            .capability(*capability)
-            .map(|obs| {
-                (
-                    obs.detail.clone().unwrap_or_else(|| {
-                        format!("{capability} unavailable in {}", observation.mode)
-                    }),
-                    obs.reason_code.unwrap_or(ErrorCode::CapabilityMissing),
-                    obs.remediation
-                        .clone()
-                        .unwrap_or_else(|| capability_remediation(observation.mode, *capability)),
-                )
-            })
-            .unwrap_or_else(|| {
-                (
-                    format!("{capability} unavailable in {}", observation.mode),
-                    ErrorCode::CapabilityMissing,
-                    capability_remediation(observation.mode, *capability),
-                )
+        let Some(obs) = observation.capability(*capability) else {
+            missing.push(MissingCapability {
+                capability: *capability,
+                reason: format!("{capability} unavailable in {}", observation.mode),
+                reason_code: ErrorCode::CapabilityMissing,
+                remediation: capability_remediation(observation.mode, *capability),
             });
-        missing.push(MissingCapability {
+            continue;
+        };
+        let entry = MissingCapability {
             capability: *capability,
-            reason,
-            reason_code,
-            remediation,
-        });
+            reason: obs
+                .detail
+                .clone()
+                .unwrap_or_else(|| format!("{capability} unavailable in {}", observation.mode)),
+            reason_code: obs
+                .reason_code
+                .unwrap_or(if obs.status == ProbeState::Unprobed {
+                    ErrorCode::CapabilityModeUnavailable
+                } else {
+                    ErrorCode::CapabilityMissing
+                }),
+            remediation: obs
+                .remediation
+                .clone()
+                .unwrap_or_else(|| capability_remediation(observation.mode, *capability)),
+        };
+        match obs.status {
+            ProbeState::Available => {}
+            ProbeState::Unavailable => missing.push(entry),
+            ProbeState::Unprobed => unprobed.push(entry),
+        }
     }
     RequirementCheck {
-        satisfied: missing.is_empty(),
+        satisfied: missing.is_empty() && unprobed.is_empty(),
         missing,
+        unprobed,
     }
 }
 
@@ -1378,6 +1486,7 @@ pub trait ModeContract {
         &self,
         run: &RunContext,
         obs: &ModeObservation,
+        environment: &EnvironmentMetadata,
     ) -> std::result::Result<ModeMetadata, StageError>;
 }
 
@@ -1417,7 +1526,28 @@ impl ModeContract for BuiltinModeContract {
                 remediation: format!("Plan with {} or use the matching mode contract.", self.mode),
             }]);
         }
-        let _ = &plan.requirements;
+        let unsupported: Vec<CapabilityId> = plan
+            .requirements
+            .capabilities
+            .iter()
+            .copied()
+            .filter(|capability| !capability.spec().modes.contains(&self.mode))
+            .collect();
+        if !unsupported.is_empty() {
+            let names = unsupported
+                .iter()
+                .map(|capability| capability.to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(vec![RuleViolation {
+                code: ErrorCode::CapabilityMissing,
+                path: String::from("/requirements"),
+                message: format!("mode {} does not support requirements: {names}", self.mode),
+                remediation: String::from(
+                    "Remove unsupported requirements or select a mode that supports them.",
+                ),
+            }]);
+        }
         Ok(())
     }
 
@@ -1426,6 +1556,7 @@ impl ModeContract for BuiltinModeContract {
         &self,
         run: &RunContext,
         obs: &ModeObservation,
+        environment: &EnvironmentMetadata,
     ) -> std::result::Result<ModeMetadata, StageError> {
         if obs.mode != self.mode {
             let error = StageError::new(
@@ -1439,7 +1570,7 @@ impl ModeContract for BuiltinModeContract {
             .with_id("e1");
             return Err(error);
         }
-        Ok(metadata(run, obs))
+        Ok(metadata(run, obs, environment))
     }
 }
 
@@ -1452,6 +1583,7 @@ pub fn probe_json(facts: &HostFacts) -> Value {
             serde_json::json!({
                 "mode": mode,
                 "available": obs.available,
+                "status": obs.status,
                 "reason_code": obs.reason_code,
                 "reason": obs.reason,
                 "sip": obs.sip,
@@ -1461,8 +1593,9 @@ pub fn probe_json(facts: &HostFacts) -> Value {
         })
         .collect();
     serde_json::json!({
-        "probed": facts.availability_checked,
+        "probed": facts.probed(),
         "sip_posture": facts.sip_posture,
+        "physical_panel": facts.physical_panel,
         "modes": modes,
     })
 }
@@ -1473,10 +1606,17 @@ mod tests {
     use crate::error::ErrorClass;
     use serde_json::Value;
 
+    fn observed<T>(value: T) -> Observation<T> {
+        Observation::observed(
+            value,
+            crate::observe::ObservationSource::HostProbe,
+            1_700_000_000,
+        )
+    }
+
     fn facts(sip: SipPosture) -> HostFacts {
         HostFacts {
-            sip_posture: sip,
-            availability_checked: true,
+            sip_posture: observed(sip),
             ..HostFacts::default()
         }
     }
@@ -1585,43 +1725,91 @@ mod tests {
     }
 
     #[test]
-    fn modes_report_has_catalog_metadata_availability_and_reasons() {
-        let report = modes_report(&HostFacts::offline_report());
-        assert_eq!(report.schema_version, 1);
-        assert_eq!(report.capabilities.len(), 24);
-        assert_eq!(report.modes.len(), 3);
-        let shadow = report
+    fn modes_report_distinguishes_unprobed_from_probed_negative() {
+        let unprobed = modes_report(&HostFacts::unprobed());
+        assert_eq!(unprobed.schema_version, 1);
+        assert_eq!(unprobed.capabilities.len(), 24);
+        assert_eq!(unprobed.modes.len(), 3);
+        assert!(!unprobed.probed);
+        for entry in &unprobed.modes {
+            assert_eq!(entry.status, ProbeState::Unprobed);
+            assert!(!entry.available);
+            assert_eq!(entry.reason_code, None);
+        }
+        let twin = unprobed
             .modes
             .iter()
-            .find(|m| m.id == ModeId::Shadow)
+            .find(|m| m.id == ModeId::Twin)
             .unwrap();
-        assert!(!shadow.available);
-        assert_eq!(shadow.reason_code, Some(ErrorCode::PolicyShadowDisabled));
-        assert!(shadow.remediation.is_some());
-        assert_eq!(shadow.isolation.level, IsolationLevel::ConsoleSession);
-
-        let twin = report.modes.iter().find(|m| m.id == ModeId::Twin).unwrap();
-        assert!(twin.available);
         assert_eq!(
             twin.display.resolution().as_deref(),
             Some("1800x1169@2x@120")
         );
         assert_eq!(twin.memory.at_rest_mb, Some(0));
+        assert_eq!(twin.capabilities["full-sip"].status, ProbeState::Unprobed);
+        assert_eq!(
+            twin.capabilities["external-network"].status,
+            ProbeState::Unavailable
+        );
+        assert_eq!(
+            twin.capabilities["external-network"].reason_code,
+            Some(ErrorCode::CapabilityMissing)
+        );
+        assert_eq!(
+            twin.capabilities["external-network"].status,
+            ProbeState::Unavailable
+        );
+        let shadow = unprobed
+            .modes
+            .iter()
+            .find(|m| m.id == ModeId::Shadow)
+            .unwrap();
+        assert_eq!(
+            shadow.capabilities["physical-panel"].status,
+            ProbeState::Unprobed
+        );
+        assert_eq!(
+            unprobed
+                .modes
+                .iter()
+                .find(|m| m.id == ModeId::Bare)
+                .unwrap()
+                .memory
+                .target_active_mb,
+            Some(550)
+        );
 
+        let negative = facts(SipPosture::Full).with_mode_facts(
+            ModeId::Shadow,
+            ModeFacts {
+                enabled: observed(false),
+                ..ModeFacts::default()
+            },
+        );
+        let report = modes_report(&negative);
+        assert!(report.probed);
+        let shadow = report
+            .modes
+            .iter()
+            .find(|m| m.id == ModeId::Shadow)
+            .unwrap();
+        assert_eq!(shadow.status, ProbeState::Unavailable);
+        assert_eq!(shadow.reason_code, Some(ErrorCode::PolicyShadowDisabled));
+        assert!(shadow.remediation.is_some());
+        let twin = report.modes.iter().find(|m| m.id == ModeId::Twin).unwrap();
+        assert_eq!(twin.status, ProbeState::Available);
+        assert!(twin.available);
         let bare = report.modes.iter().find(|m| m.id == ModeId::Bare).unwrap();
-        assert!(!bare.available);
+        assert_eq!(bare.status, ProbeState::Unavailable);
         assert_eq!(
             bare.reason_code,
             Some(ErrorCode::CapabilitySipPostureMismatch)
         );
-        assert_eq!(bare.memory.target_active_mb, Some(550));
-        assert_eq!(bare.memory.measurement, "not_measured");
         let value = serde_json::to_value(&report).unwrap();
         assert_eq!(
-            value["modes"][0]["capabilities"]["pointer-input"]["available"],
-            false
+            value["modes"][0]["capabilities"]["ax"]["status"],
+            "available"
         );
-        assert_eq!(value["modes"][0]["capabilities"]["ax"]["available"], true);
         assert_eq!(
             value["modes"][2]["capabilities"]["audio-output"]["reason_code"],
             "capability.missing"
@@ -1634,11 +1822,121 @@ mod tests {
     }
 
     #[test]
+    fn negotiation_separates_unprobed_from_missing_and_refuses_definite_gaps() {
+        let unprobed = observe(ModeId::Shadow, &HostFacts::unprobed());
+        assert_eq!(unprobed.status, ProbeState::Unprobed);
+        let check = negotiate(
+            &unprobed,
+            &RequirementSet::from_caps([
+                CapabilityId::PointerInput,
+                CapabilityId::FullSip,
+                CapabilityId::PhysicalPanel,
+            ]),
+        );
+        assert!(!check.satisfied);
+        assert_eq!(check.missing.len(), 1);
+        assert_eq!(check.missing[0].capability, CapabilityId::PointerInput);
+        let unprobed_caps: Vec<CapabilityId> =
+            check.unprobed.iter().map(|m| m.capability).collect();
+        assert!(unprobed_caps.contains(&CapabilityId::FullSip));
+        assert!(unprobed_caps.contains(&CapabilityId::PhysicalPanel));
+        assert!(
+            check
+                .unprobed
+                .iter()
+                .all(|m| m.reason_code != ErrorCode::CapabilityMissing),
+            "{:?}",
+            check.unprobed
+        );
+
+        let mut negative_facts = facts(SipPosture::Full).with_mode_facts(
+            ModeId::Shadow,
+            ModeFacts {
+                enabled: observed(true),
+                ..ModeFacts::default()
+            },
+        );
+        negative_facts.physical_panel = observed(PhysicalPanelFacts {
+            physical: false,
+            builtin: true,
+            notch: Some(false),
+            display: None,
+        });
+        let negative = observe(ModeId::Shadow, &negative_facts);
+        let definite = negotiate(
+            &negative,
+            &RequirementSet::from_caps([CapabilityId::PhysicalPanel]),
+        );
+        assert_eq!(definite.missing.len(), 1);
+        assert!(definite.unprobed.is_empty());
+    }
+
+    #[test]
+    fn host_facts_cannot_claim_probed_without_a_host_observation() {
+        let unprobed = HostFacts::default();
+        assert!(!unprobed.probed());
+        assert!(unprobed.sip_posture.is_unprobed());
+        let config_only = HostFacts {
+            modes: BTreeMap::from([(
+                ModeId::Shadow,
+                ModeFacts {
+                    enabled: observed(true),
+                    ..ModeFacts::default()
+                },
+            )]),
+            ..HostFacts::default()
+        };
+        assert!(!config_only.probed());
+        assert_eq!(
+            observe(ModeId::Shadow, &config_only).status,
+            ProbeState::Unprobed
+        );
+        let host_observed = HostFacts {
+            sip_posture: observed(SipPosture::Full),
+            ..HostFacts::default()
+        };
+        assert!(host_observed.probed());
+        assert_eq!(
+            observe(ModeId::Twin, &host_observed).status,
+            ProbeState::Available
+        );
+        let serialized = serde_json::to_value(&host_observed).unwrap();
+        assert_eq!(serialized["sip_posture"]["state"], "observed");
+        assert_eq!(serialized["sip_posture"]["value"], "full");
+        assert_eq!(serialized["sip_posture"]["source"], "host_probe");
+        assert_eq!(serialized["physical_panel"]["state"], "unprobed");
+
+        let recovered_only = HostFacts {
+            sip_posture: Observation::observed(
+                SipPosture::Full,
+                ObservationSource::Evidence,
+                1_700_000_000,
+            ),
+            ..HostFacts::default()
+        };
+        assert!(!recovered_only.probed());
+        let twin = observe(ModeId::Twin, &recovered_only);
+        assert_eq!(twin.status, ProbeState::Unprobed);
+        assert_eq!(twin.sip.posture, SipPosture::Unknown);
+        assert!(!twin.sip.observed);
+        assert_eq!(
+            twin.capability(CapabilityId::FullSip).map(|cap| cap.status),
+            Some(ProbeState::Unprobed)
+        );
+        let serialized = serde_json::to_value(&recovered_only).unwrap();
+        assert_eq!(serialized["sip_posture"]["source"], "evidence");
+        let probe = probe_json(&recovered_only);
+        assert_eq!(probe["probed"], false);
+        assert_eq!(probe["sip_posture"]["source"], "evidence");
+        assert_eq!(probe["modes"][1]["status"], "unprobed");
+    }
+
+    #[test]
     fn negotiation_reports_all_missing_capabilities_without_fallback() {
         let shadow_facts = facts(SipPosture::Full).with_mode_facts(
             ModeId::Shadow,
             ModeFacts {
-                enabled: Some(true),
+                enabled: observed(true),
                 ..ModeFacts::default()
             },
         );
@@ -1692,9 +1990,9 @@ mod tests {
         let bare_facts = facts(SipPosture::CustomWithoutFs).with_mode_facts(
             ModeId::Bare,
             ModeFacts {
-                enabled: Some(true),
-                consent_valid: Some(true),
-                login_safe_validated: Some(true),
+                enabled: observed(true),
+                consent_valid: observed(true),
+                login_safe_validated: observed(true),
             },
         );
         let bare = observe(ModeId::Bare, &bare_facts);
@@ -1719,9 +2017,9 @@ mod tests {
             &facts(SipPosture::CustomWithoutFs).with_mode_facts(
                 ModeId::Bare,
                 ModeFacts {
-                    enabled: Some(true),
-                    consent_valid: Some(false),
-                    login_safe_validated: Some(true),
+                    enabled: observed(true),
+                    consent_valid: observed(false),
+                    login_safe_validated: observed(true),
                 },
             ),
         );
@@ -1736,9 +2034,9 @@ mod tests {
             &facts(SipPosture::CustomWithoutFs).with_mode_facts(
                 ModeId::Bare,
                 ModeFacts {
-                    enabled: Some(true),
-                    consent_valid: Some(true),
-                    login_safe_validated: Some(false),
+                    enabled: observed(true),
+                    consent_valid: observed(true),
+                    login_safe_validated: observed(false),
                 },
             ),
         );
@@ -1756,7 +2054,7 @@ mod tests {
             &facts(SipPosture::Full).with_mode_facts(
                 ModeId::Shadow,
                 ModeFacts {
-                    enabled: Some(true),
+                    enabled: observed(true),
                     ..ModeFacts::default()
                 },
             ),
@@ -1772,12 +2070,12 @@ mod tests {
         let probed_facts = facts(SipPosture::Full).with_mode_facts(
             ModeId::Shadow,
             ModeFacts {
-                enabled: Some(true),
+                enabled: observed(true),
                 ..ModeFacts::default()
             },
         );
         let mut probed_facts = probed_facts;
-        probed_facts.physical_panel = Some(PhysicalPanelFacts {
+        probed_facts.physical_panel = observed(PhysicalPanelFacts {
             physical: true,
             builtin: true,
             notch: Some(true),
@@ -1805,15 +2103,17 @@ mod tests {
             &facts(SipPosture::CustomWithoutFs).with_mode_facts(
                 ModeId::Bare,
                 ModeFacts {
-                    enabled: Some(true),
-                    consent_valid: Some(true),
-                    login_safe_validated: Some(true),
+                    enabled: observed(true),
+                    consent_valid: observed(true),
+                    login_safe_validated: observed(true),
                 },
             ),
         );
         let run = RunContext::new("run-20261220T120000Z-a1b2c3d4", "stage.plan");
+        let environment =
+            EnvironmentMetadata::for_run(&run.run_id, "fr_FR.UTF-8", "Asia/Jakarta", "FR");
         let meta = BuiltinModeContract::new(ModeId::Bare)
-            .metadata(&run, &observation)
+            .metadata(&run, &observation, &environment)
             .expect("metadata");
         let value = serde_json::to_value(&meta).unwrap();
         assert_eq!(value["schema_version"], 1);
@@ -1834,14 +2134,19 @@ mod tests {
             value["environment"]["workspace"],
             "/Users/Shared/stage/runs/run-20261220T120000Z-a1b2c3d4/workspace"
         );
+        assert_eq!(value["environment"]["locale"], "fr_FR.UTF-8");
+        assert_eq!(value["environment"]["timezone"], "Asia/Jakarta");
+        assert_eq!(value["environment"]["keyboard_layout"], "FR");
         let text = serde_json::to_string(&value).unwrap();
         assert!(!text.contains("console-user"));
     }
 
     #[test]
-    fn sip_parser_handles_closed_postures() {
+    fn sip_parser_requires_header_known_keys_and_known_values() {
         assert_eq!(
-            parse_sip_status("System Integrity Protection status: enabled.\n"),
+            parse_sip_status(
+                "System Integrity Protection status: enabled.\nFilesystem Protections: enabled.\n"
+            ),
             SipPosture::Full
         );
         assert_eq!(
@@ -1860,8 +2165,40 @@ mod tests {
             parse_sip_status("System Integrity Protection status: disabled.\n"),
             SipPosture::Disabled
         );
-        assert_eq!(parse_sip_status(""), SipPosture::Unknown);
-        assert_eq!(parse_sip_status("garbage"), SipPosture::Unknown);
+        for malformed in [
+            "",
+            "garbage",
+            "System Integrity Protection status: enabled.\n",
+            "Filesystem Protections: enabled\n",
+            "System Integrity Protection status: enabled.\nUnknown Key: enabled\nFilesystem Protections: enabled\n",
+            "System Integrity Protection status: maybe\nFilesystem Protections: enabled\n",
+            "System Integrity Protection status: enabled\nFilesystem Protections: maybe\n",
+            "System Integrity Protection status: enabled\nnot a key value line\n",
+            "System Integrity Protection status: enabled\nSystem Integrity Protection status: enabled\nFilesystem Protections: enabled\n",
+        ] {
+            assert_eq!(parse_sip_status(malformed), SipPosture::Unknown, "{malformed:?}");
+        }
+    }
+
+    #[test]
+    fn validate_plan_rejects_unsupported_requirements_for_the_mode() {
+        let contract = BuiltinModeContract::new(ModeId::Twin);
+        let ok_plan = ModePlan {
+            mode: ModeId::Twin,
+            requirements: RequirementSet::from_caps([CapabilityId::PointerInput]),
+        };
+        assert!(contract.validate_plan(&ok_plan).is_ok());
+        let bad_plan = ModePlan {
+            mode: ModeId::Twin,
+            requirements: RequirementSet::from_caps([
+                CapabilityId::PointerInput,
+                CapabilityId::PhysicalPanel,
+            ]),
+        };
+        let violations = contract.validate_plan(&bad_plan).unwrap_err();
+        assert_eq!(violations[0].code, ErrorCode::CapabilityMissing);
+        assert_eq!(violations[0].path, "/requirements");
+        assert!(violations[0].message.contains("physical-panel"));
     }
 
     #[test]

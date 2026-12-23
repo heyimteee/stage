@@ -32,7 +32,7 @@ impl CheckStatus {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DoctorCheck {
     pub id: String,
     pub category: String,
@@ -41,7 +41,9 @@ pub struct DoctorCheck {
     pub code: Option<ErrorCode>,
     pub message: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub remediation: Option<String>,
+    pub remediation: Option<Remediation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<Value>,
     #[serde(default)]
     pub retryable: bool,
     #[serde(default)]
@@ -49,17 +51,22 @@ pub struct DoctorCheck {
 }
 
 impl DoctorCheck {
-    pub fn pass(id: &str, category: &str, message: impl Into<String>) -> Self {
+    fn base(id: &str, category: &str, status: CheckStatus, message: String) -> Self {
         Self {
             id: id.to_owned(),
             category: category.to_owned(),
-            status: CheckStatus::Pass,
+            status,
             code: None,
-            message: message.into(),
+            message,
             remediation: None,
+            details: None,
             retryable: false,
             duration_ms: 0,
         }
+    }
+
+    pub fn pass(id: &str, category: &str, message: impl Into<String>) -> Self {
+        Self::base(id, category, CheckStatus::Pass, message.into())
     }
 
     pub fn warn(
@@ -67,18 +74,26 @@ impl DoctorCheck {
         category: &str,
         code: Option<ErrorCode>,
         message: impl Into<String>,
-        remediation: Option<String>,
+        remediation: Option<Remediation>,
     ) -> Self {
-        Self {
-            id: id.to_owned(),
-            category: category.to_owned(),
-            status: CheckStatus::Warn,
-            code,
-            message: message.into(),
-            remediation,
-            retryable: false,
-            duration_ms: 0,
-        }
+        let mut check = Self::base(id, category, CheckStatus::Warn, message.into());
+        check.code = code;
+        check.remediation = remediation;
+        check
+    }
+
+    pub fn warn_summary(
+        id: &str,
+        category: &str,
+        code: Option<ErrorCode>,
+        message: impl Into<String>,
+        summary: Option<&str>,
+    ) -> Self {
+        let remediation = summary.map(|summary| {
+            let code = code.unwrap_or(ErrorCode::HarnessInternalError);
+            Remediation::for_code(code, summary)
+        });
+        Self::warn(id, category, code, message, remediation)
     }
 
     pub fn fail(
@@ -86,48 +101,45 @@ impl DoctorCheck {
         category: &str,
         code: ErrorCode,
         message: impl Into<String>,
-        remediation: impl Into<String>,
+        remediation: Remediation,
     ) -> Self {
-        Self {
-            id: id.to_owned(),
-            category: category.to_owned(),
-            status: CheckStatus::Fail,
-            code: Some(code),
-            message: message.into(),
-            remediation: Some(remediation.into()),
-            retryable: false,
-            duration_ms: 0,
-        }
+        let mut check = Self::base(id, category, CheckStatus::Fail, message.into());
+        check.code = Some(code);
+        check.remediation = Some(remediation);
+        check
+    }
+
+    pub fn fail_summary(
+        id: &str,
+        category: &str,
+        code: ErrorCode,
+        message: impl Into<String>,
+        summary: impl Into<String>,
+    ) -> Self {
+        Self::fail(
+            id,
+            category,
+            code,
+            message,
+            Remediation::for_code(code, summary),
+        )
     }
 
     pub fn not_checked(id: &str, category: &str, message: impl Into<String>) -> Self {
-        Self {
-            id: id.to_owned(),
-            category: category.to_owned(),
-            status: CheckStatus::NotChecked,
-            code: None,
-            message: message.into(),
-            remediation: None,
-            retryable: false,
-            duration_ms: 0,
-        }
+        Self::base(id, category, CheckStatus::NotChecked, message.into())
     }
 
     pub fn not_run(id: &str, category: &str, message: impl Into<String>) -> Self {
-        Self {
-            id: id.to_owned(),
-            category: category.to_owned(),
-            status: CheckStatus::NotRun,
-            code: None,
-            message: message.into(),
-            remediation: None,
-            retryable: false,
-            duration_ms: 0,
-        }
+        Self::base(id, category, CheckStatus::NotRun, message.into())
+    }
+
+    pub fn with_details(mut self, details: Value) -> Self {
+        self.details = Some(details);
+        self
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DoctorReport {
     pub schema_version: u32,
     pub kind: String,
@@ -176,15 +188,12 @@ impl DoctorReport {
                 let remediation = check
                     .remediation
                     .clone()
-                    .unwrap_or_else(|| String::from("Resolve the failing doctor check."));
+                    .unwrap_or_else(|| Remediation::for_code(code, check.message.clone()));
                 let mut error = StageError::new(code, Phase::Report, check.message.clone())
                     .with_id(format!("e{}", index + 1))
                     .with_ts(ts_unix_ms)
                     .with_details(json!({"check": check.id, "category": check.category}))
-                    .with_remediation(Remediation::new(
-                        remediation,
-                        crate::error::AgentAction::FixAndRetry,
-                    ));
+                    .with_remediation(remediation);
                 error.severity = if error.class == crate::error::ErrorClass::CleanupFailure {
                     Severity::Fatal
                 } else {
@@ -201,9 +210,14 @@ impl DoctorReport {
             .enumerate()
             .map(|(index, check)| {
                 let code = check.code.unwrap_or(ErrorCode::HarnessInternalError);
+                let remediation = check
+                    .remediation
+                    .clone()
+                    .unwrap_or_else(|| Remediation::for_code(code, check.message.clone()));
                 StageError::new(code, Phase::Preflight, check.message.clone())
                     .with_id(format!("w{}", index + 1))
                     .with_ts(ts_unix_ms)
+                    .with_remediation(remediation)
                     .warning()
                     .with_details(json!({"check": check.id, "category": check.category}))
             })
@@ -228,6 +242,7 @@ impl DoctorReport {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::RemediationStep;
 
     #[test]
     fn doctor_report_is_deterministic_sorted_and_exit_follows_highest_class() {
@@ -235,14 +250,14 @@ mod tests {
             true,
             None,
             vec![
-                DoctorCheck::fail(
+                DoctorCheck::fail_summary(
                     "z.config",
                     "config",
                     ErrorCode::ConfigInvalidToml,
                     "bad config",
                     "fix config",
                 ),
-                DoctorCheck::fail(
+                DoctorCheck::fail_summary(
                     "a.cleanup",
                     "cleanup",
                     ErrorCode::CleanupIncomplete,
@@ -283,17 +298,40 @@ mod tests {
         let warning_errors = warning_only.warning_errors(0);
         assert_eq!(warning_errors[0].severity, Severity::Warning);
         assert!(!warning_errors[0].retryable);
+        let remediation = Remediation::for_code(
+            ErrorCode::CapabilityModeUnavailable,
+            "probe host capabilities",
+        )
+        .step(RemediationStep::human("probe", "run the platform probe"));
         let capability = DoctorReport::new(
             true,
             Some(ModeId::Bare),
             vec![DoctorCheck::fail(
                 "mode.bare",
                 "mode",
-                ErrorCode::CapabilitySipPostureMismatch,
-                "wrong SIP",
-                "manual Recovery step",
+                ErrorCode::CapabilityModeUnavailable,
+                "mode unprobed",
+                remediation.clone(),
             )],
         );
         assert_eq!(capability.exit_code(), 7);
+        let errors = capability.failing_errors(0);
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].class, crate::error::ErrorClass::CapabilityFailure);
+        assert_eq!(errors[0].remediation, remediation);
+        assert_eq!(
+            errors[0].remediation.agent_action,
+            crate::error::AgentAction::EscalateHuman
+        );
+        assert!(errors[0].remediation.human_required);
+        let value = capability.to_value();
+        assert_eq!(
+            value["checks"][0]["remediation"]["agent_action"],
+            "escalate_human"
+        );
+        assert_eq!(
+            value["checks"][0]["remediation"]["steps"][0]["kind"],
+            "human"
+        );
     }
 }

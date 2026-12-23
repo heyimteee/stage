@@ -72,6 +72,29 @@ define_error_classes!(
     CleanupFailure => ("cleanup_failure", 1, 70, false, Never),
 );
 
+impl ErrorClass {
+    pub fn agent_action(self) -> AgentAction {
+        match self {
+            ErrorClass::ProductFailure => AgentAction::InspectEvidence,
+            ErrorClass::UserError => AgentAction::FixAndRetry,
+            ErrorClass::PolicyRefusal | ErrorClass::CapabilityFailure => AgentAction::EscalateHuman,
+            ErrorClass::Timeout => AgentAction::RetryAfterBackoff,
+            ErrorClass::Cancelled => AgentAction::Stop,
+            ErrorClass::CleanupFailure => AgentAction::RunRecovery,
+            ErrorClass::EnvironmentFailure | ErrorClass::HarnessFailure => {
+                AgentAction::EscalateHuman
+            }
+        }
+    }
+
+    pub fn human_required_by_default(self) -> bool {
+        matches!(
+            self,
+            ErrorClass::PolicyRefusal | ErrorClass::CapabilityFailure | ErrorClass::CleanupFailure
+        )
+    }
+}
+
 impl fmt::Display for ErrorClass {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
@@ -737,6 +760,11 @@ impl Remediation {
         }
     }
 
+    pub fn for_code(code: ErrorCode, summary: impl Into<String>) -> Self {
+        let class = code.class();
+        Self::new(summary, class.agent_action()).human_required(class.human_required_by_default())
+    }
+
     pub fn human_required(mut self, value: bool) -> Self {
         self.human_required = value;
         self
@@ -934,22 +962,8 @@ impl StageError {
     }
 }
 
-fn default_remediation(code: ErrorCode, class: ErrorClass, message: &str) -> Remediation {
-    let (action, human) = match class {
-        ErrorClass::ProductFailure => (AgentAction::InspectEvidence, false),
-        ErrorClass::UserError => (AgentAction::FixAndRetry, false),
-        ErrorClass::PolicyRefusal | ErrorClass::CapabilityFailure => {
-            (AgentAction::EscalateHuman, true)
-        }
-        ErrorClass::Timeout => (AgentAction::RetryAfterBackoff, false),
-        ErrorClass::Cancelled => (AgentAction::Stop, false),
-        ErrorClass::CleanupFailure => (AgentAction::RunRecovery, true),
-        ErrorClass::EnvironmentFailure | ErrorClass::HarnessFailure => {
-            (AgentAction::EscalateHuman, false)
-        }
-    };
-    let summary = format!("Resolve `{}`: {message}", code.as_str());
-    Remediation::new(summary, action).human_required(human)
+fn default_remediation(code: ErrorCode, _class: ErrorClass, message: &str) -> Remediation {
+    Remediation::for_code(code, format!("Resolve `{}`: {message}", code.as_str()))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1339,7 +1353,7 @@ impl ErrorEnvelope {
         warnings: Vec<StageError>,
         evidence: EvidenceRef,
     ) -> Self {
-        let warnings: Vec<StageError> = warnings
+        let mut warnings: Vec<StageError> = warnings
             .into_iter()
             .map(|mut warning| {
                 warning.severity = Severity::Warning;
@@ -1348,6 +1362,10 @@ impl ErrorEnvelope {
                 warning
             })
             .collect();
+        warnings.sort_by(|a, b| a.sort_key().cmp(&b.sort_key()));
+        for (index, warning) in warnings.iter_mut().enumerate() {
+            warning.id = format!("w{}", index + 1);
+        }
         if !cleanup.success_ok() {
             return Self::failure_with(
                 ctx,
@@ -1586,9 +1604,34 @@ impl ErrorEnvelope {
             if sorted != self.errors {
                 return Err(String::from("errors[] must be deterministically sorted"));
             }
+            let primary = &self.errors[0];
+            let expected_hint = if primary.class == ErrorClass::PolicyRefusal {
+                LegacyErrorHint::Refused
+            } else {
+                LegacyErrorHint::Error
+            };
+            if self.error_code != Some(expected_hint) {
+                return Err(String::from(
+                    "legacy error_code hint must match the primary error class",
+                ));
+            }
+            if self.error.as_deref() != Some(primary.message.as_str()) {
+                return Err(String::from(
+                    "legacy error alias must match the primary error message",
+                ));
+            }
+            let mut ids = std::collections::BTreeSet::new();
             for error in &self.errors {
                 if error.severity == Severity::Warning {
                     return Err(String::from("warnings must not live in errors[]"));
+                }
+                if error.class != error.code.class() {
+                    return Err(String::from(
+                        "error class must match the catalog class for its code",
+                    ));
+                }
+                if !ids.insert(error.id.as_str()) {
+                    return Err(String::from("error ids must be unique"));
                 }
                 if !error.retry.is_consistent() {
                     return Err(String::from("inconsistent retry decision"));
@@ -1606,13 +1649,23 @@ impl ErrorEnvelope {
                 }
                 error.remediation.validate()?;
             }
-            for warning in &self.warnings {
-                if warning.severity != Severity::Warning {
-                    return Err(String::from("warnings[] entries must be warning severity"));
-                }
-                if warning.retry.eligible || warning.retryable {
-                    return Err(String::from("warnings must not be retryable"));
-                }
+        }
+        let mut sorted_warnings = self.warnings.clone();
+        sorted_warnings.sort_by(|a, b| a.sort_key().cmp(&b.sort_key()));
+        if sorted_warnings != self.warnings {
+            return Err(String::from("warnings[] must be deterministically sorted"));
+        }
+        for warning in &self.warnings {
+            if warning.severity != Severity::Warning {
+                return Err(String::from("warnings[] entries must be warning severity"));
+            }
+            if warning.class != warning.code.class() {
+                return Err(String::from(
+                    "warning class must match the catalog class for its code",
+                ));
+            }
+            if warning.retry.eligible || warning.retryable {
+                return Err(String::from("warnings must not be retryable"));
             }
         }
         Ok(())
@@ -1875,6 +1928,73 @@ mod tests {
         );
         success.check_invariants().expect("success invariants");
         assert_eq!(success.exit_code(), 0);
+    }
+
+    #[test]
+    fn envelope_invariants_enforce_catalog_class_hints_and_sorted_warnings() {
+        let warning_a =
+            StageError::new(ErrorCode::HarnessInternalError, Phase::Report, "warning a").warning();
+        let warning_b = StageError::new(
+            ErrorCode::EvidenceArtifactBudgetExceeded,
+            Phase::Artifact,
+            "warning b",
+        )
+        .warning();
+        let success = ErrorEnvelope::success_with(
+            RunContext::new("run-1", "stage.doctor"),
+            json!({"ok": true}),
+            CleanupReport::not_required(),
+            PartialState::none(),
+            vec![warning_a, warning_b],
+            EvidenceRef::default(),
+        );
+        success.check_invariants().expect("sorted warnings");
+        assert!(success.warnings[0].sort_key() <= success.warnings[1].sort_key());
+        assert_eq!(success.warnings[0].id, "w1");
+        assert_eq!(success.warnings[1].id, "w2");
+
+        let mut unsorted = success.clone();
+        unsorted.warnings.reverse();
+        assert!(unsorted.check_invariants().is_err());
+
+        let mut bad_class = ErrorEnvelope::failure(
+            RunContext::new("run-1", "stage.test"),
+            vec![StageError::new(
+                ErrorCode::CapabilityMissing,
+                Phase::Preflight,
+                "missing",
+            )],
+            CleanupReport::not_required(),
+            PartialState::none(),
+        );
+        bad_class.errors[0].class = ErrorClass::HarnessFailure;
+        assert!(bad_class.check_invariants().is_err());
+
+        let mut bad_hint = ErrorEnvelope::failure(
+            RunContext::new("run-1", "stage.test"),
+            vec![StageError::new(
+                ErrorCode::ConfigPlanStale,
+                Phase::Plan,
+                "stale",
+            )],
+            CleanupReport::not_required(),
+            PartialState::none(),
+        );
+        bad_hint.error_code = Some(LegacyErrorHint::Refused);
+        assert!(bad_hint.check_invariants().is_err());
+
+        let mut bad_alias = ErrorEnvelope::failure(
+            RunContext::new("run-1", "stage.test"),
+            vec![StageError::new(
+                ErrorCode::ConfigPlanStale,
+                Phase::Plan,
+                "stale",
+            )],
+            CleanupReport::not_required(),
+            PartialState::none(),
+        );
+        bad_alias.error = Some(String::from("different"));
+        assert!(bad_alias.check_invariants().is_err());
     }
 
     #[test]

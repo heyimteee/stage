@@ -17,6 +17,7 @@ pub struct RedactionReport {
 pub struct Redactor {
     home_paths: Vec<String>,
     user_res: Vec<Regex>,
+    host_res: Vec<Regex>,
     known_secrets: Vec<String>,
 }
 
@@ -78,6 +79,26 @@ fn email_re() -> Option<&'static Regex> {
         .as_ref()
 }
 
+fn generic_user_path_re() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(^|[^A-Za-z0-9._/-])(/(?:Users|home)/([A-Za-z0-9._-]+))").ok())
+        .as_ref()
+}
+
+fn local_hostname_re() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)\b[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.local\b").ok())
+        .as_ref()
+}
+
+fn external_id_re() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)\b(?:sess|session|chat|conv|window|win)[-_][A-Za-z0-9._-]{3,}\b").ok()
+    })
+    .as_ref()
+}
+
 fn sensitive_key(key: &str) -> bool {
     let lower = key.to_ascii_lowercase();
     [
@@ -104,7 +125,20 @@ impl Redactor {
             .collect();
         homes.sort_by_key(|path| std::cmp::Reverse(path.len()));
         homes.dedup();
-        let user_res = users
+        let mut all_users: Vec<String> = users;
+        for home in &homes {
+            for prefix in ["/Users/", "/home/"] {
+                if let Some(name) = home.strip_prefix(prefix) {
+                    let name = name.split('/').next().unwrap_or("");
+                    if !name.is_empty() && name != "Shared" {
+                        all_users.push(name.to_owned());
+                    }
+                }
+            }
+        }
+        all_users.sort();
+        all_users.dedup();
+        let user_res = all_users
             .into_iter()
             .map(|user| user.trim().to_owned())
             .filter(|user| !user.is_empty())
@@ -113,6 +147,7 @@ impl Redactor {
         Self {
             home_paths: homes,
             user_res,
+            host_res: Vec::new(),
             known_secrets: Vec::new(),
         }
     }
@@ -132,6 +167,21 @@ impl Redactor {
         Self::new(homes, vec![user.to_owned()])
     }
 
+    pub fn with_hostnames(mut self, hosts: Vec<String>) -> Self {
+        let mut hosts: Vec<String> = hosts
+            .into_iter()
+            .map(|host| host.trim().to_owned())
+            .filter(|host| !host.is_empty())
+            .collect();
+        hosts.sort();
+        hosts.dedup();
+        self.host_res = hosts
+            .into_iter()
+            .filter_map(|host| Regex::new(&format!(r"(?i)\b{}\b", regex::escape(&host))).ok())
+            .collect();
+        self
+    }
+
     pub fn with_known_secrets(mut self, secrets: &[String]) -> Self {
         self.known_secrets = secrets
             .iter()
@@ -144,10 +194,25 @@ impl Redactor {
     }
 
     pub fn scrub_str(&self, text: &str) -> String {
-        self.scrub_str_counted(text).0
+        self.scrub_str_counted_with_extra(text, &[]).0
     }
 
-    fn scrub_str_counted(&self, text: &str) -> (String, BTreeMap<String, u64>) {
+    fn extra_user_res_for_value(&self, value: &Value) -> Vec<Regex> {
+        let mut names = Vec::new();
+        collect_generic_usernames(value, &mut names);
+        names.sort();
+        names.dedup();
+        names
+            .into_iter()
+            .filter_map(|name| Regex::new(&format!(r"(?i)\b{}\b", regex::escape(&name))).ok())
+            .collect()
+    }
+
+    fn scrub_str_counted_with_extra(
+        &self,
+        text: &str,
+        extra_users: &[Regex],
+    ) -> (String, BTreeMap<String, u64>) {
         let mut counts = BTreeMap::new();
         let mut out = text.to_owned();
         for secret in &self.known_secrets {
@@ -162,6 +227,36 @@ impl Redactor {
                 let occurrences = out.matches(home).count() as u64;
                 out = out.replace(home, "<HOME>");
                 *counts.entry(String::from("home_path")).or_insert(0) += occurrences;
+            }
+        }
+        if let Some(path_re) = generic_user_path_re() {
+            let mut discovered_users = Vec::new();
+            let replaced = path_re.replace_all(&out, |caps: &regex::Captures| {
+                let prefix = &caps[1];
+                let path = &caps[2];
+                let name = &caps[3];
+                if name == "Shared" && path.starts_with("/Users/") {
+                    return caps[0].to_owned();
+                }
+                if !name.is_empty() {
+                    discovered_users.push(name.to_owned());
+                }
+                format!("{prefix}<HOME>")
+            });
+            if replaced != out {
+                let occurrences = out.matches("/Users/").count() + out.matches("/home/").count();
+                out = replaced.into_owned();
+                *counts.entry(String::from("generic_user_path")).or_insert(0) +=
+                    occurrences.max(1) as u64;
+            }
+            for name in discovered_users {
+                if let Ok(re) = Regex::new(&format!(r"(?i)\b{}\b", regex::escape(&name))) {
+                    if re.is_match(&out) {
+                        let found = re.find_iter(&out).count() as u64;
+                        out = re.replace_all(&out, "<USER>").into_owned();
+                        *counts.entry(String::from("user")).or_insert(0) += found;
+                    }
+                }
             }
         }
         if let Some(temp) = temp_path_re() {
@@ -185,7 +280,28 @@ impl Redactor {
                 *counts.entry(String::from("email")).or_insert(0) += occurrences;
             }
         }
-        for user in &self.user_res {
+        for host_re in &self.host_res {
+            if host_re.is_match(&out) {
+                let occurrences = host_re.find_iter(&out).count() as u64;
+                out = host_re.replace_all(&out, "<STAGE_HOST>").into_owned();
+                *counts.entry(String::from("hostname")).or_insert(0) += occurrences;
+            }
+        }
+        if let Some(host_re) = local_hostname_re() {
+            if host_re.is_match(&out) {
+                let occurrences = host_re.find_iter(&out).count() as u64;
+                out = host_re.replace_all(&out, "<STAGE_HOST>").into_owned();
+                *counts.entry(String::from("hostname")).or_insert(0) += occurrences;
+            }
+        }
+        if let Some(id_re) = external_id_re() {
+            if id_re.is_match(&out) {
+                let occurrences = id_re.find_iter(&out).count() as u64;
+                out = id_re.replace_all(&out, "<ID>").into_owned();
+                *counts.entry(String::from("external_id")).or_insert(0) += occurrences;
+            }
+        }
+        for user in self.user_res.iter().chain(extra_users.iter()) {
             if user.is_match(&out) {
                 let occurrences = user.find_iter(&out).count() as u64;
                 out = user.replace_all(&out, "<USER>").into_owned();
@@ -217,10 +333,19 @@ impl Redactor {
     }
 
     fn scrub_value_counted(&self, value: &Value) -> (Value, BTreeMap<String, u64>) {
+        let extra_users = self.extra_user_res_for_value(value);
+        self.scrub_value_counted_with_extra(value, &extra_users)
+    }
+
+    fn scrub_value_counted_with_extra(
+        &self,
+        value: &Value,
+        extra_users: &[Regex],
+    ) -> (Value, BTreeMap<String, u64>) {
         let mut counts = BTreeMap::new();
         let result = match value {
             Value::String(text) => {
-                let (out, local) = self.scrub_str_counted(text);
+                let (out, local) = self.scrub_str_counted_with_extra(text, extra_users);
                 merge_counts(&mut counts, local);
                 Value::String(out)
             }
@@ -228,7 +353,7 @@ impl Redactor {
                 items
                     .iter()
                     .map(|item| {
-                        let (out, local) = self.scrub_value_counted(item);
+                        let (out, local) = self.scrub_value_counted_with_extra(item, extra_users);
                         merge_counts(&mut counts, local);
                         out
                     })
@@ -241,7 +366,8 @@ impl Redactor {
                         *counts.entry(String::from("sensitive_field")).or_insert(0) += 1;
                         out.insert(key.clone(), Value::String(String::from("<REDACTED>")));
                     } else {
-                        let (scrubbed, local) = self.scrub_value_counted(item);
+                        let (scrubbed, local) =
+                            self.scrub_value_counted_with_extra(item, extra_users);
                         merge_counts(&mut counts, local);
                         out.insert(key.clone(), scrubbed);
                     }
@@ -254,18 +380,28 @@ impl Redactor {
     }
 
     pub fn scrub_text_values(&self, value: &Value) -> Value {
+        let extra_users = self.extra_user_res_for_value(value);
+        self.scrub_text_values_with_extra(value, &extra_users)
+    }
+
+    fn scrub_text_values_with_extra(&self, value: &Value, extra_users: &[Regex]) -> Value {
         match value {
-            Value::String(text) => Value::String(self.scrub_str(text)),
+            Value::String(text) => {
+                Value::String(self.scrub_str_counted_with_extra(text, extra_users).0)
+            }
             Value::Array(items) => Value::Array(
                 items
                     .iter()
-                    .map(|item| self.scrub_text_values(item))
+                    .map(|item| self.scrub_text_values_with_extra(item, extra_users))
                     .collect(),
             ),
             Value::Object(object) => {
                 let mut out = Map::new();
                 for (key, item) in object {
-                    out.insert(key.clone(), self.scrub_text_values(item));
+                    out.insert(
+                        key.clone(),
+                        self.scrub_text_values_with_extra(item, extra_users),
+                    );
                 }
                 Value::Object(out)
             }
@@ -283,6 +419,33 @@ impl Redactor {
                 counts_by_rule,
             },
         )
+    }
+}
+
+fn collect_generic_usernames(value: &Value, out: &mut Vec<String>) {
+    match value {
+        Value::String(text) => {
+            if let Some(re) = generic_user_path_re() {
+                for caps in re.captures_iter(text) {
+                    let path = &caps[2];
+                    let name = &caps[3];
+                    if !(name == "Shared" && path.starts_with("/Users/")) && !name.is_empty() {
+                        out.push(name.to_owned());
+                    }
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_generic_usernames(item, out);
+            }
+        }
+        Value::Object(object) => {
+            for item in object.values() {
+                collect_generic_usernames(item, out);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -304,6 +467,44 @@ pub fn redact_str(text: &str, console_user: &str, home_dir: &str) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn shared_redactor_scrubs_foreign_paths_accounts_hosts_and_external_ids() {
+        let foreign_user_path = format!("/{}/{}/secret.txt", "Users", "foreign-user");
+        let foreign_home_path = format!("/{}/{}/secret.txt", "home", "foreign-user");
+        let shared_path = format!("/{}/Shared/stage/runs/run-1/workspace", "Users");
+        let session_id = format!("{}_{}", "session", "abc123456");
+        let window_id = format!("{}-{}", "window", "987654321");
+        let host = String::from("build-host-01");
+        let input = json!({
+            "foreign_user": foreign_user_path,
+            "bare_account": format!("account {} ran this", "foreign-user"),
+            "foreign_home": foreign_home_path,
+            "shared": shared_path,
+            "host": format!("connected to {host}"),
+            "session": session_id,
+            "window": window_id,
+        });
+        let redactor = Redactor::for_single_user("current-user", "/tmp/current-home")
+            .with_hostnames(vec![host.clone()]);
+        let scrubbed = redactor.scrub_value(&input);
+        let text = serde_json::to_string(&scrubbed).expect("serialize");
+        for forbidden in [
+            foreign_user_path.as_str(),
+            foreign_home_path.as_str(),
+            "foreign-user",
+            host.as_str(),
+            session_id.as_str(),
+            window_id.as_str(),
+        ] {
+            assert!(!text.contains(forbidden), "leaked {forbidden}: {text}");
+        }
+        assert_eq!(scrubbed["shared"], shared_path);
+        assert!(text.contains("<HOME>"));
+        assert!(text.contains("<USER>"));
+        assert!(text.contains("<STAGE_HOST>"));
+        assert!(text.contains("<ID>"));
+    }
 
     #[test]
     fn shared_redactor_scrubs_all_rule_families_with_report() {

@@ -3,6 +3,7 @@
 use serde_json::Value;
 use stage_core::error::ErrorCode;
 use stage_core::mode::{HostFacts, ModeId, SipPosture};
+use stage_core::observe::{Observation, ObservationSource};
 use stage_core::stagefile::lock::LockStatus;
 use stage_core::stagefile::{validate_source, PlanOptions, StagefileError};
 use stage_project::{
@@ -142,6 +143,137 @@ tests:
 }
 
 #[test]
+fn glob_patterns_whose_components_can_match_dot_or_dotdot_are_rejected() {
+    let valid = r#"
+version: 1
+name: demo
+workspace:
+  exclude: [.git, ".stage", "*.xcuserstate"]
+tests:
+  - name: smoke
+    run: ./tests/a.sh
+    artifacts:
+      - path: reports/
+      - path: screenshots/*.png
+"#;
+    assert!(validate_source(valid).valid());
+    for (label, pattern) in [
+        ("exclude bracket dotdot", "[.][.]/secret"),
+        ("exclude bracket dot", "[.]/secret"),
+        ("exclude brace alternatives", "{.,..}/secret"),
+        ("exclude nested bracket dotdot", "a/[.][.]/secret"),
+    ] {
+        let yaml =
+            format!("version: 1\nname: demo\nworkspace:\n  exclude: [\"{pattern}\"]\ntests: []\n");
+        let report = validate_source(&yaml);
+        assert!(!report.valid(), "exclude accepted {label}: {pattern}");
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|d| d.code == ErrorCode::ConfigManifestPathEscape),
+            "{label}: {:#?}",
+            report.diagnostics
+        );
+    }
+    for (label, pattern) in [
+        ("artifact bracket dotdot", "[.][.]/secret"),
+        ("artifact bracket dot", "[.]/secret"),
+        ("artifact brace alternatives", "{..,reports}/secret"),
+    ] {
+        let yaml = format!(
+            "version: 1\nname: demo\ntests:\n  - name: smoke\n    run: ./tests/a.sh\n    artifacts:\n      - path: \"{pattern}\"\n"
+        );
+        let report = validate_source(&yaml);
+        assert!(!report.valid(), "artifact accepted {label}: {pattern}");
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|d| d.code == ErrorCode::ConfigManifestPathEscape),
+            "{label}: {:#?}",
+            report.diagnostics
+        );
+    }
+}
+
+#[test]
+fn block_scalars_are_opaque_to_alias_tag_and_document_markers() {
+    let root = temp_root("block-scalar");
+    fs::create_dir_all(root.join("tests")).unwrap();
+    fs::write(root.join("tests/a.sh"), "#!/bin/sh\n").unwrap();
+    let yaml = r#"
+version: 1
+name: demo
+description: |-
+  literal text with *alias-like !tag-like &anchor-like tokens
+  ---
+  nested: [still, "literal * text"]
+workspace:
+  source: .
+  exclude:
+    - "*.tmp"
+tests:
+  - name: smoke
+    run: ./tests/a.sh
+    args:
+      - |+
+        line one
+        !not-a-tag *not-an-alias
+        ---
+      - >-
+        folded text with & and * and ! and ---
+      - |2
+        explicitly indented block
+"#;
+    let report = validate_source(yaml);
+    assert!(
+        report.valid(),
+        "block scalar rejected: {:#?}",
+        report.diagnostics_sorted()
+    );
+    cleanup(&root);
+}
+
+#[test]
+fn aliases_tags_and_second_documents_still_fail_outside_block_scalars() {
+    for (label, yaml, needle) in [
+        (
+            "alias",
+            "version: 1\nname: demo\nx-base: &a value\nx-copy: *a\ntests: []\n",
+            "alias",
+        ),
+        (
+            "anchor",
+            "version: 1\nname: demo\nx-base: &a value\ntests: []\n",
+            "anchor",
+        ),
+        (
+            "tag",
+            "version: 1\nname: demo\nx-tagged: !custom value\ntests: []\n",
+            "tag",
+        ),
+        (
+            "second-document",
+            "version: 1\nname: demo\ntests: []\n---\nversion: 1\nname: second\ntests: []\n",
+            "document",
+        ),
+    ] {
+        let report = validate_source(yaml);
+        assert!(!report.valid(), "{label}");
+        assert_eq!(
+            report.diagnostics[0].code,
+            ErrorCode::ConfigManifestParseError
+        );
+        let message = report.diagnostics[0].message.to_ascii_lowercase();
+        assert!(
+            message.contains(needle),
+            "{label}: message {message:?} did not mention {needle}"
+        );
+    }
+}
+
+#[test]
 fn validates_full_feature_stagefile_and_rejects_unknown_capability() {
     let root = temp_root("full");
     fs::create_dir_all(root.join("tests")).unwrap();
@@ -264,6 +396,20 @@ tests:
         .iter()
         .any(|d| d["pointer"] == "/tests/0/requires/1"));
     cleanup(&root);
+}
+
+#[test]
+fn validation_diagnostic_reports_reason_without_echoing_absolute_input_path() {
+    let foreign = format!("/{}/{}/secret.sh", "Users", "foreign-reviewer");
+    let yaml = format!("version: 1\nname: demo\ntests:\n  - name: smoke\n    run: {foreign}\n");
+    let report = validate_source(&yaml);
+    assert!(!report.valid());
+    let diagnostic = &report.diagnostics[0];
+    assert_eq!(diagnostic.code, ErrorCode::ConfigManifestPathEscape);
+    assert_eq!(diagnostic.pointer, "/tests/0/run");
+    assert!(!diagnostic.message.contains(&foreign));
+    assert!(!diagnostic.message.contains("foreign-reviewer"));
+    assert!(diagnostic.message.contains("absolute"));
 }
 
 #[test]
@@ -418,6 +564,46 @@ tests:
 }
 
 #[test]
+fn collect_files_propagates_io_errors_instead_of_empty_hashes() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = temp_root("io-errors");
+    fs::create_dir_all(root.join("tests")).unwrap();
+    fs::create_dir_all(root.join("fixtures").join("home")).unwrap();
+    fs::write(root.join("tests/a.sh"), "#!/bin/sh\n").unwrap();
+    fs::write(
+        root.join("fixtures").join("home").join("prefs.txt"),
+        "seed\n",
+    )
+    .unwrap();
+    let yaml = r#"
+version: 1
+name: demo
+environment:
+  fixture_home: ./fixtures/home
+tests:
+  - name: smoke
+    run: ./tests/a.sh
+"#;
+    let loaded = load_source(yaml, &root, "Stagefile.yaml").unwrap();
+    let script = root.join("tests/a.sh");
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::read(&script).is_err() {
+        let error = collect_files(&loaded.manifest, &root).unwrap_err();
+        assert_eq!(error.errors[0].code, ErrorCode::HostIoError);
+    }
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o644)).unwrap();
+
+    let fixture = root.join("fixtures").join("home");
+    fs::set_permissions(&fixture, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::read_dir(&fixture).is_err() {
+        let error = collect_files(&loaded.manifest, &root).unwrap_err();
+        assert_eq!(error.errors[0].code, ErrorCode::HostIoError);
+    }
+    fs::set_permissions(&fixture, fs::Permissions::from_mode(0o755)).unwrap();
+    cleanup(&root);
+}
+
+#[test]
 fn lockfile_roundtrip_status_and_frozen_probe_plan_hashes() {
     let root = temp_root("lockplan");
     fs::create_dir_all(root.join("tests")).unwrap();
@@ -460,7 +646,14 @@ tests:
         .unwrap()
         .contains(&root.to_string_lossy().into_owned()));
 
-    let lock = lock_plan(&loaded, Some(ModeId::Twin), None).unwrap();
+    let lock = lock_plan(
+        &loaded,
+        &PlanOptions {
+            modes: Some(vec![ModeId::Twin]),
+            ..PlanOptions::default()
+        },
+    )
+    .unwrap();
     let path = lock_path(&root);
     write_lockfile(&path, &lock).unwrap();
     let read = read_lockfile(&path).unwrap().unwrap();
@@ -488,8 +681,11 @@ tests:
             modes: Some(vec![ModeId::Twin]),
             frozen: true,
             probe: Some(HostFacts {
-                sip_posture: SipPosture::Full,
-                availability_checked: true,
+                sip_posture: Observation::observed(
+                    SipPosture::Full,
+                    ObservationSource::HostProbe,
+                    1,
+                ),
                 ..HostFacts::default()
             }),
             ..PlanOptions::default()

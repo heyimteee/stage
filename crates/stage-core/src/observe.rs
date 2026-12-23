@@ -1,0 +1,144 @@
+use serde::{Deserialize, Serialize};
+use std::fmt;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ObservationSource {
+    HostProbe,
+    HostConfig,
+    Stagefile,
+    Evidence,
+    Operator,
+}
+
+impl ObservationSource {
+    pub const ALL: [ObservationSource; 5] = [
+        ObservationSource::HostProbe,
+        ObservationSource::HostConfig,
+        ObservationSource::Stagefile,
+        ObservationSource::Evidence,
+        ObservationSource::Operator,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ObservationSource::HostProbe => "host_probe",
+            ObservationSource::HostConfig => "host_config",
+            ObservationSource::Stagefile => "stagefile",
+            ObservationSource::Evidence => "evidence",
+            ObservationSource::Operator => "operator",
+        }
+    }
+}
+
+impl fmt::Display for ObservationSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum Observation<T> {
+    Observed {
+        value: T,
+        source: ObservationSource,
+        observed_at_unix: u64,
+    },
+    #[default]
+    Unprobed,
+}
+
+impl<T> Observation<T> {
+    pub fn observed(value: T, source: ObservationSource, observed_at_unix: u64) -> Self {
+        Self::Observed {
+            value,
+            source,
+            observed_at_unix,
+        }
+    }
+
+    pub const fn unprobed() -> Self {
+        Self::Unprobed
+    }
+
+    pub const fn is_observed(&self) -> bool {
+        matches!(self, Self::Observed { .. })
+    }
+
+    pub const fn is_unprobed(&self) -> bool {
+        matches!(self, Self::Unprobed)
+    }
+
+    pub fn value(&self) -> Option<&T> {
+        match self {
+            Self::Observed { value, .. } => Some(value),
+            Self::Unprobed => None,
+        }
+    }
+
+    pub fn value_from(&self, source: ObservationSource) -> Option<&T> {
+        match self {
+            Self::Observed {
+                value,
+                source: actual,
+                ..
+            } if *actual == source => Some(value),
+            _ => None,
+        }
+    }
+
+    pub const fn source(&self) -> Option<ObservationSource> {
+        match self {
+            Self::Observed { source, .. } => Some(*source),
+            Self::Unprobed => None,
+        }
+    }
+
+    pub const fn observed_at_unix(&self) -> Option<u64> {
+        match self {
+            Self::Observed {
+                observed_at_unix, ..
+            } => Some(*observed_at_unix),
+            Self::Unprobed => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn observation_keeps_unprobed_distinct_from_observed_values_and_serializes_provenance() {
+        let unprobed: Observation<bool> = Observation::default();
+        assert!(unprobed.is_unprobed());
+        assert!(!unprobed.is_observed());
+        assert_eq!(unprobed.value(), None);
+        assert_eq!(unprobed.source(), None);
+        assert_eq!(unprobed.observed_at_unix(), None);
+        assert_eq!(
+            serde_json::to_value(&unprobed).unwrap(),
+            serde_json::json!({"state": "unprobed"})
+        );
+
+        let observed = Observation::observed(false, ObservationSource::HostConfig, 42);
+        assert!(observed.is_observed());
+        assert!(!observed.is_unprobed());
+        assert_eq!(observed.value(), Some(&false));
+        assert_eq!(observed.source(), Some(ObservationSource::HostConfig));
+        assert_eq!(observed.observed_at_unix(), Some(42));
+        assert_eq!(
+            observed.value_from(ObservationSource::HostConfig),
+            Some(&false)
+        );
+        assert_eq!(observed.value_from(ObservationSource::HostProbe), None);
+        let value = serde_json::to_value(&observed).unwrap();
+        assert_eq!(value["state"], "observed");
+        assert_eq!(value["value"], false);
+        assert_eq!(value["source"], "host_config");
+        assert_eq!(value["observed_at_unix"], 42);
+        let roundtrip: Observation<bool> = serde_json::from_value(value).unwrap();
+        assert_eq!(roundtrip, observed);
+    }
+}

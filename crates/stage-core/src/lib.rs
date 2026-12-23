@@ -18,6 +18,7 @@ pub mod job;
 pub mod lease;
 pub mod mac;
 pub mod mode;
+pub mod observe;
 pub mod profile;
 pub mod redact;
 pub mod registry;

@@ -31,9 +31,10 @@ fn cleanup(root: &Path) {
     let _ = fs::remove_dir_all(root);
 }
 
-fn run(root: &Path, args: &[&str]) -> (i32, Value, String, String) {
+fn run_with_env(root: &Path, args: &[&str], envs: &[(&str, &str)]) -> (i32, Value, String, String) {
     let config_missing = root.join("no-config.toml");
-    let output = Command::new(binary())
+    let mut command = Command::new(binary());
+    command
         .args(args)
         .current_dir(root)
         .env("HOME", root)
@@ -45,14 +46,20 @@ fn run(root: &Path, args: &[&str]) -> (i32, Value, String, String) {
         .env_remove("STAGE_FILE")
         .env_remove("STAGE_MODE")
         .env_remove("STAGE_MODES")
-        .env_remove("STAGE_PROFILE")
-        .output()
-        .expect("run stage");
+        .env_remove("STAGE_PROFILE");
+    for (key, value) in envs {
+        command.env(key, value);
+    }
+    let output = command.output().expect("run stage");
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     let json = serde_json::from_str::<Value>(stdout.trim())
         .unwrap_or_else(|error| panic!("stdout is not JSON ({error}): {stdout}\nstderr: {stderr}"));
     (output.status.code().unwrap_or(-1), json, stdout, stderr)
+}
+
+fn run(root: &Path, args: &[&str]) -> (i32, Value, String, String) {
+    run_with_env(root, args, &[])
 }
 
 fn write_fixture(root: &Path) {
@@ -107,6 +114,7 @@ fn modes_json_reports_closed_catalog_metadata_availability_and_reasons() {
     let result = &value["result"];
     assert_eq!(result["schema_version"], 1);
     assert_eq!(result["capability_catalog_version"], "1");
+    assert_eq!(result["probed"], false);
     let capabilities = result["capabilities"].as_array().expect("capabilities");
     let ids: Vec<&str> = capabilities
         .iter()
@@ -145,24 +153,35 @@ fn modes_json_reports_closed_catalog_metadata_availability_and_reasons() {
     assert_eq!(modes.len(), 3);
     let shadow = modes.iter().find(|mode| mode["id"] == "shadow").unwrap();
     assert_eq!(shadow["available"], false);
-    assert_eq!(shadow["reason_code"], "policy.shadow_disabled");
+    assert_eq!(shadow["status"], "unprobed");
+    assert_eq!(shadow["reason_code"], Value::Null);
     assert_eq!(shadow["isolation"]["level"], "console_session");
     assert_eq!(shadow["memory"]["class"], "incremental");
     assert_eq!(shadow["display"]["physical"], true);
-    assert!(shadow["remediation"]["steps"].as_array().is_some());
+    assert_eq!(
+        shadow["capabilities"]["physical-panel"]["status"],
+        "unprobed"
+    );
 
     let twin = modes.iter().find(|mode| mode["id"] == "twin").unwrap();
-    assert_eq!(twin["available"], true);
+    assert_eq!(twin["available"], false);
+    assert_eq!(twin["status"], "unprobed");
     assert_eq!(twin["isolation"]["level"], "dedicated_account");
     assert_eq!(twin["display"]["width_pt"], 1800);
     assert_eq!(twin["display"]["height_pt"], 1169);
     assert_eq!(twin["display"]["backing_scale"], 2);
     assert_eq!(twin["display"]["refresh_hz"], 120);
     assert_eq!(twin["memory"]["at_rest_mb"], 0);
+    assert_eq!(twin["capabilities"]["full-sip"]["status"], "unprobed");
+    assert_eq!(
+        twin["capabilities"]["external-network"]["status"],
+        "unavailable"
+    );
 
     let bare = modes.iter().find(|mode| mode["id"] == "bare").unwrap();
     assert_eq!(bare["available"], false);
-    assert_eq!(bare["reason_code"], "capability.sip_posture_mismatch");
+    assert_eq!(bare["status"], "unprobed");
+    assert_eq!(bare["reason_code"], Value::Null);
     assert_eq!(bare["memory"]["class"], "low");
     assert_eq!(bare["memory"]["target_active_mb"], 550);
     assert_eq!(bare["memory"]["measurement"], "not_measured");
@@ -175,16 +194,15 @@ fn modes_json_reports_closed_catalog_metadata_availability_and_reasons() {
     let (code, value, _, _) = run(&root, &["modes", "--mode", "bare", "--json"]);
     assert_eq!(code, 7);
     assert_eq!(value["ok"], false);
-    assert_eq!(
-        value["errors"][0]["code"],
-        "capability.sip_posture_mismatch"
-    );
+    assert_eq!(value["errors"][0]["code"], "capability.mode_unavailable");
+    assert_eq!(value["errors"][0]["class"], "capability_failure");
+    assert_eq!(value["result"]["modes"][2]["status"], "unprobed");
     assert_eq!(value["error_code"], "error");
 
     let (code, value, _, _) = run(&root, &["modes", "--mode", "shadow", "--json"]);
-    assert_eq!(code, 97);
-    assert_eq!(value["error_code"], "refused");
-    assert_eq!(value["errors"][0]["code"], "policy.shadow_disabled");
+    assert_eq!(code, 7);
+    assert_eq!(value["errors"][0]["code"], "capability.mode_unavailable");
+    assert_eq!(value["result"]["modes"][0]["status"], "unprobed");
 
     let stdout_text = stdout;
     assert!(!stdout_text.contains(&root.to_string_lossy().into_owned()));
@@ -372,7 +390,8 @@ fn plan_lock_frozen_probe_and_hashing_are_deterministic() {
     let (code, probed, _, _) = run(&root, &["plan", "--json", "--probe"]);
     assert_eq!(code, 0);
     assert_eq!(probed["result"]["plan_hash"], hash);
-    assert_eq!(probed["result"]["probe"]["probed"], true);
+    assert_eq!(probed["result"]["probe"]["probed"], false);
+    assert_eq!(probed["result"]["probe"]["modes"][2]["status"], "unprobed");
 
     fs::write(root.join("tests/smoke.sh"), "#!/bin/sh\necho changed\n").expect("change script");
     let (code, stale, _, _) = run(&root, &["plan", "--json", "--frozen"]);
@@ -495,11 +514,10 @@ tests:
     let (code, base, _, _) = run(&root, &["plan", "--mode", "bare", "--json"]);
     assert_eq!(code, 0);
     let (code, probed, _, _) = run(&root, &["plan", "--mode", "bare", "--probe", "--json"]);
-    assert_eq!(code, 7);
-    assert_eq!(
-        probed["errors"][0]["code"],
-        "capability.sip_posture_mismatch"
-    );
+    assert_eq!(code, 0, "{probed}");
+    assert_eq!(probed["result"]["probe"]["probed"], false);
+    assert_eq!(probed["result"]["probe"]["modes"][2]["status"], "unprobed");
+    assert!(probed.get("errors").is_none());
     assert_eq!(probed["result"]["plan_hash"], base["result"]["plan_hash"]);
 
     let (code, value, _, _) = run(&root, &["plan", "--mode", "nope", "--json"]);
@@ -566,16 +584,23 @@ fn doctor_json_is_deterministic_read_only_and_redacted() {
     let (code, value, _, _) = run(&root, &["doctor", "--mode", "bare", "--json"]);
     assert_eq!(code, 7);
     assert_eq!(value["ok"], false);
-    assert!(value["errors"]
+    let error = &value["errors"][0];
+    assert_eq!(error["code"], "capability.mode_unavailable");
+    assert_eq!(error["class"], "capability_failure");
+    assert_eq!(error["retryable"], false);
+    assert_eq!(error["remediation"]["agent_action"], "escalate_human");
+    assert_eq!(error["remediation"]["human_required"], true);
+    assert!(!error["remediation"]["steps"].as_array().unwrap().is_empty());
+    let check = value["result"]["checks"]
         .as_array()
         .unwrap()
         .iter()
-        .any(|error| error["code"] == "capability.sip_posture_mismatch"));
-    assert!(value["result"]["checks"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|check| check["id"] == "mode.bare" && check["status"] == "fail"));
+        .find(|check| check["id"] == "mode.bare")
+        .expect("mode.bare check");
+    assert_eq!(check["status"], "fail");
+    assert_eq!(check["code"], "capability.mode_unavailable");
+    assert_eq!(check["remediation"]["agent_action"], "escalate_human");
+    assert_eq!(check["remediation"]["steps"], error["remediation"]["steps"]);
     cleanup(&root);
 }
 
@@ -632,6 +657,144 @@ fn validate_and_plan_accept_explicit_file_path() {
 }
 
 #[test]
+fn lock_then_frozen_plan_agrees_for_every_override_kind() {
+    let yaml = r#"
+version: 1
+name: demo
+modes:
+  allowed: [shadow, twin, bare]
+  default: twin
+profiles:
+  default:
+    golden_home: false
+  alt:
+    golden_home: false
+environment:
+  locale: en_US.UTF-8
+  timezone: UTC
+  keyboard_layout: US
+tests:
+  - name: smoke
+    run: ./tests/smoke.sh
+"#;
+    type Case<'a> = (&'a str, Vec<&'a str>, Vec<(&'a str, &'a str)>);
+    let cases: Vec<Case<'_>> = vec![
+        (
+            "mode_flag",
+            vec!["lock", "--mode", "bare", "--json"],
+            vec![],
+        ),
+        (
+            "mode_env_stage_mode",
+            vec!["lock", "--json"],
+            vec![("STAGE_MODE", "bare")],
+        ),
+        (
+            "mode_env_stage_modes",
+            vec!["lock", "--json"],
+            vec![("STAGE_MODES", "twin,bare")],
+        ),
+        (
+            "profile_flag",
+            vec!["lock", "--profile", "alt", "--json"],
+            vec![],
+        ),
+        (
+            "profile_env",
+            vec!["lock", "--json"],
+            vec![("STAGE_PROFILE", "alt")],
+        ),
+        (
+            "file_flag",
+            vec!["lock", "--file", "Custom.yaml", "--json"],
+            vec![],
+        ),
+        (
+            "file_env",
+            vec!["lock", "--json"],
+            vec![("STAGE_FILE", "Custom.yaml")],
+        ),
+    ];
+    for (name, lock_args, envs) in cases {
+        let root = temp_root(&format!("override-{name}"));
+        fs::create_dir_all(root.join("tests")).expect("tests");
+        fs::write(root.join("tests/smoke.sh"), "#!/bin/sh\nexit 0\n").expect("script");
+        fs::write(root.join("Stagefile.yaml"), yaml).expect("manifest");
+        fs::write(root.join("Custom.yaml"), yaml).expect("custom manifest");
+        let (code, lock_value, stdout, stderr) = run_with_env(&root, &lock_args, &envs);
+        assert_eq!(code, 0, "lock {name}: {stdout} {stderr}");
+        assert_eq!(lock_value["ok"], true, "lock {name}");
+        let mut plan_args = vec!["plan"];
+        let lock_args_tail: Vec<&str> = lock_args.iter().skip(1).copied().collect();
+        for arg in &lock_args_tail {
+            if *arg == "--json" {
+                continue;
+            }
+            plan_args.push(arg);
+        }
+        plan_args.extend(["--frozen", "--json"]);
+        let (code, plan_value, stdout, stderr) = run_with_env(&root, &plan_args, &envs);
+        assert_eq!(code, 0, "frozen plan {name}: {stdout} {stderr}");
+        assert_eq!(plan_value["ok"], true, "frozen plan {name}");
+        assert_eq!(
+            plan_value["result"]["plan_hash"], lock_value["result"]["plan_hash"],
+            "hash mismatch for {name}"
+        );
+        cleanup(&root);
+    }
+}
+
+#[test]
+fn json_parse_error_redacts_foreign_path_argument() {
+    let root = temp_root("parse-redact");
+    let foreign = format!("/{}/{}/secret.yaml", "Users", "foreign-reviewer");
+    let output = Command::new(binary())
+        .args(["--json", "validate", &foreign])
+        .current_dir(&root)
+        .env("HOME", &root)
+        .env("STAGE_CONFIG", root.join("no-config.toml"))
+        .output()
+        .expect("run stage");
+    assert_eq!(output.status.code(), Some(2));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let value: Value = serde_json::from_str(stdout.trim()).expect("json");
+    assert_eq!(value["ok"], false);
+    assert_eq!(value["errors"][0]["code"], "config.usage_invalid");
+    assert!(!stdout.contains(&foreign), "raw path leaked: {stdout}");
+    assert!(
+        !stdout.contains("foreign-reviewer"),
+        "raw account leaked: {stdout}"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !stderr.contains(&foreign),
+        "raw path leaked to stderr: {stderr}"
+    );
+    cleanup(&root);
+}
+
+#[test]
+fn validate_diagnostics_do_not_echo_foreign_absolute_path() {
+    let root = temp_root("diag-redact");
+    let foreign = format!("/{}/{}/secret.sh", "Users", "foreign-reviewer");
+    fs::write(
+        root.join("Stagefile.yaml"),
+        format!("version: 1\nname: demo\ntests:\n  - name: smoke\n    run: {foreign}\n"),
+    )
+    .expect("manifest");
+    let (code, value, stdout, _) = run(&root, &["validate", "--json"]);
+    assert_eq!(code, 2);
+    assert_eq!(value["errors"][0]["code"], "config.manifest_path_escape");
+    assert_eq!(value["errors"][0]["details"]["pointer"], "/tests/0/run");
+    let message = value["errors"][0]["message"].as_str().expect("message");
+    assert!(!message.contains(&foreign));
+    assert!(!message.contains("foreign-reviewer"));
+    assert!(!stdout.contains(&foreign));
+    assert!(!stdout.contains("foreign-reviewer"));
+    cleanup(&root);
+}
+
+#[test]
 fn usage_errors_with_json_use_canonical_envelope_and_exit_2() {
     let root = temp_root("usage");
     let output = Command::new(binary())
@@ -648,6 +811,114 @@ fn usage_errors_with_json_use_canonical_envelope_and_exit_2() {
     assert_eq!(value["errors"][0]["code"], "config.usage_invalid");
     assert_eq!(value["errors"][0]["class"], "user_error");
     assert_eq!(value["errors"][0]["phase"], "parse");
+    cleanup(&root);
+}
+
+#[test]
+fn plan_mode_metadata_uses_non_default_manifest_environment() {
+    let root = temp_root("meta-env");
+    write_fixture(&root);
+    fs::write(
+        root.join("Stagefile.yaml"),
+        r#"
+version: 1
+name: demo
+environment:
+  locale: fr_FR.UTF-8
+  timezone: Asia/Jakarta
+  keyboard_layout: FR
+tests:
+  - name: smoke
+    run: ./tests/smoke.sh
+"#,
+    )
+    .expect("manifest");
+    let (code, value, _, _) = run(&root, &["plan", "--mode", "twin", "--json"]);
+    assert_eq!(code, 0, "{value}");
+    assert_eq!(value["result"]["environment"]["locale"], "fr_FR.UTF-8");
+    let metadata = &value["result"]["mode_metadata"];
+    assert_eq!(metadata["environment"]["locale"], "fr_FR.UTF-8");
+    assert_eq!(metadata["environment"]["timezone"], "Asia/Jakarta");
+    assert_eq!(metadata["environment"]["keyboard_layout"], "FR");
+    cleanup(&root);
+}
+
+#[test]
+fn doctor_folds_v0_readonly_checks_with_details() {
+    let root = temp_root("doctor-v0");
+    let config_path = root.join("stage.toml");
+    let evidence_root = root.join("evidence");
+    fs::create_dir_all(&evidence_root).expect("evidence root");
+    fs::write(
+        &config_path,
+        format!(
+            r#"
+[mac]
+ssh_host = "lab-host"
+vnc_host = "192.0.2.10"
+console_user = "console-user"
+[stage]
+name = "demo"
+account = "stage-user"
+uid = 502
+secret_file = "~/.secret"
+shared = "/Users/Shared/demo-lab"
+evidence = "{}"
+[shadow]
+enabled = false
+"#,
+            evidence_root.display()
+        ),
+    )
+    .expect("config");
+    fs::write(
+        evidence_root.join("mac.lease.json"),
+        r#"{"owner":"agent-a","reason":"doctor test","acquired_at_unix":1,"expires_at_unix":4102444800}"#,
+    )
+    .expect("lease");
+    let config_text = config_path.to_string_lossy().into_owned();
+    let (code, value, stdout, _) = run_with_env(
+        &root,
+        &["doctor", "--json"],
+        &[("STAGE_CONFIG", &config_text)],
+    );
+    assert_eq!(code, 0, "{stdout}");
+    assert_eq!(value["ok"], true);
+    let checks = value["result"]["checks"].as_array().expect("checks");
+    let find = |id: &str| {
+        checks
+            .iter()
+            .find(|check| check["id"] == id)
+            .unwrap_or_else(|| panic!("missing check {id}"))
+    };
+    let shadow = find("shadow");
+    assert_eq!(shadow["status"], "pass");
+    assert_eq!(shadow["details"]["enabled"], false);
+    assert_eq!(shadow["details"]["default_off_safe"], true);
+    let lease = find("lease");
+    assert_eq!(lease["details"]["held"], true);
+    assert_eq!(lease["details"]["state"], "active");
+    assert_eq!(lease["details"]["owner"], "agent-a");
+    assert_eq!(lease["details"]["reason"], "doctor test");
+    assert_eq!(lease["details"]["expires_at_unix"], 4102444800i64);
+    let stages = find("stages");
+    assert_eq!(stages["details"]["count"], 0);
+    assert_eq!(stages["details"]["destroyed"], 0);
+    assert!(stages["details"]["concurrency_budget_16gb"].is_object());
+    let approvals = find("approvals");
+    assert_eq!(approvals["details"]["total"], 0);
+    assert_eq!(approvals["details"]["pending"], 0);
+    let evidence = find("evidence");
+    assert_eq!(evidence["details"]["total"], 0);
+    assert_eq!(evidence["details"]["twin"], 0);
+    assert_eq!(evidence["details"]["shadow"], 0);
+    assert_eq!(evidence["details"]["composite"], 0);
+    let events = find("events");
+    assert_eq!(events["details"]["count"], 0);
+    let daemon = find("daemon_socket");
+    assert_eq!(daemon["details"]["present"], false);
+    assert_eq!(daemon["status"], "warn");
+    assert!(!stdout.contains(&root.to_string_lossy().into_owned()));
     cleanup(&root);
 }
 

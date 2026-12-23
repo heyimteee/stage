@@ -9,7 +9,7 @@ use super::schema::{
     PermissionSeed, ProfileSpec, RetrySpec, SecretRef, StageProfileRef, TestSpec,
 };
 use super::StagefileError;
-use crate::error::{AgentAction, ErrorClass, ErrorCode, Phase, Remediation, StageError};
+use crate::error::{ErrorClass, ErrorCode, Phase, Remediation, RunContext, StageError};
 use crate::mode::{
     self, CapabilityId, HostFacts, MissingCapability, ModeId, RequirementSet,
     CAPABILITY_CATALOG_VERSION,
@@ -166,6 +166,8 @@ pub struct PlanModeCapabilities {
     pub supported: bool,
     #[serde(default)]
     pub missing: Vec<PlanMissingCapability>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unprobed: Vec<PlanMissingCapability>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -236,6 +238,8 @@ pub struct Plan {
     pub refusals: Vec<PlanRefusal>,
     #[serde(default)]
     pub warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode_metadata: Option<crate::mode::ModeMetadata>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub probe: Option<Value>,
 }
@@ -370,25 +374,33 @@ fn observation_for(mode: ModeId, facts: &HostFacts) -> mode::ModeObservation {
     mode::observe(mode, facts)
 }
 
+fn map_requirement_missing(
+    missing: &[MissingCapability],
+    reason_code: ErrorCode,
+) -> Vec<PlanMissingCapability> {
+    missing
+        .iter()
+        .map(|missing| PlanMissingCapability {
+            capability: missing.capability,
+            reason: String::from(reason_code.as_str()),
+            detail: Some(missing.reason.clone()),
+            remediation: missing.remediation.clone(),
+        })
+        .collect()
+}
+
 fn capability_plan_for(
     observation: &mode::ModeObservation,
     requirements: &RequirementSet,
 ) -> (PlanModeCapabilities, mode::RequirementCheck) {
     let check = mode::negotiate(observation, requirements);
-    let missing = check
-        .missing
-        .iter()
-        .map(|missing: &MissingCapability| PlanMissingCapability {
-            capability: missing.capability,
-            reason: String::from(ErrorCode::CapabilityMissing.as_str()),
-            detail: Some(missing.reason.clone()),
-            remediation: missing.remediation.clone(),
-        })
-        .collect::<Vec<_>>();
+    let missing = map_requirement_missing(&check.missing, ErrorCode::CapabilityMissing);
+    let unprobed = map_requirement_missing(&check.unprobed, ErrorCode::CapabilityModeUnavailable);
     (
         PlanModeCapabilities {
             supported: missing.is_empty(),
             missing,
+            unprobed,
         },
         check,
     )
@@ -410,7 +422,7 @@ fn matrix_for_mode(
         let test = &tests[index];
         let mut status = MatrixTestStatus::Runnable;
         let mut reason: Option<String> = None;
-        if !base_check.satisfied || mode_blocked_by_option {
+        if !base_check.missing.is_empty() || mode_blocked_by_option {
             status = MatrixTestStatus::NotApplicable;
             reason = Some(if mode_blocked_by_option {
                 String::from(ErrorCode::ConfigModeIncompatibleOption.as_str())
@@ -419,7 +431,7 @@ fn matrix_for_mode(
             });
         } else {
             let test_check = mode::negotiate(observation, &requirement_for_test(test));
-            if !test_check.satisfied {
+            if !test_check.missing.is_empty() {
                 status = MatrixTestStatus::NotApplicable;
                 reason = Some(String::from(ErrorCode::CapabilityMissing.as_str()));
             } else {
@@ -443,7 +455,7 @@ fn matrix_for_mode(
     }
     MatrixEntry {
         mode,
-        supported: suite_supported && !mode_blocked_by_option && base_check.satisfied,
+        supported: suite_supported && !mode_blocked_by_option && base_check.missing.is_empty(),
         tests: entries,
     }
 }
@@ -600,9 +612,7 @@ fn hash_view(plan: &Plan, files: &BTreeMap<String, String>) -> Value {
 }
 
 fn refusal_to_stage_error(refusal: &PlanRefusal, id: usize, ts_unix_ms: u64) -> StageError {
-    let phase = if refusal.code == ErrorCode::ConfigUsageInvalid
-        || refusal.code.class() == ErrorClass::UserError
-    {
+    let phase = if refusal.code.class() == ErrorClass::UserError {
         Phase::Plan
     } else {
         Phase::Preflight
@@ -620,25 +630,15 @@ fn refusal_to_stage_error(refusal: &PlanRefusal, id: usize, ts_unix_ms: u64) -> 
     if let Some(path) = &refusal.path {
         details.insert(String::from("pointer"), Value::String(path.clone()));
     }
-    let action = if refusal.code.class() == ErrorClass::UserError {
-        AgentAction::FixAndRetry
-    } else {
-        AgentAction::EscalateHuman
-    };
-    let mut error = StageError::new(refusal.code, phase, refusal.message.clone())
+    let mut remediation = Remediation::for_code(refusal.code, refusal.remediation.clone());
+    if refusal.code.class() != ErrorClass::UserError {
+        remediation = remediation.do_not("silently substitute another mode");
+    }
+    StageError::new(refusal.code, phase, refusal.message.clone())
         .with_id(format!("e{id}"))
         .with_ts(ts_unix_ms)
         .with_details(Value::Object(details))
-        .with_remediation(Remediation::new(refusal.remediation.clone(), action));
-    if refusal.code.class() != ErrorClass::UserError {
-        let remediation = error
-            .remediation
-            .clone()
-            .human_required(true)
-            .do_not("silently substitute another mode");
-        error = error.with_remediation(remediation);
-    }
-    error
+        .with_remediation(remediation)
 }
 
 pub fn build_plan(
@@ -736,7 +736,6 @@ pub fn build_plan(
     let mut refusals: Vec<PlanRefusal> = Vec::new();
     let mut warnings = Vec::new();
     let mut matrix = Vec::new();
-    let mut blocked_modes = BTreeSet::new();
 
     for mode in &requested_modes {
         if !manifest.modes.allowed.contains(mode) {
@@ -777,7 +776,6 @@ pub fn build_plan(
             incompatible_option_refusals(manifest, inputs, *mode, &profile_name, profile_spec);
         let blocked_by_option = !option_refusals.is_empty();
         if blocked_by_option {
-            blocked_modes.insert(*mode);
             refusals.extend(option_refusals.clone());
         }
         let observation = observations
@@ -811,26 +809,6 @@ pub fn build_plan(
             &base_req,
         );
         matrix.push(entry);
-
-        let test_missing = manifest.tests.iter().enumerate().find_map(|(index, test)| {
-            let check = mode::negotiate(&observation, &requirement_for_test(test));
-            (!check.satisfied).then(|| (index, check.missing[0].capability))
-        });
-        if let Some((index, capability)) = test_missing {
-            if !capability_plan.capability_missing(&capability) {
-                push_refusal(
-                    &mut refusals, ErrorCode::CapabilityMissing,
-                    Some(format!("/tests/{index}/requires")),
-                    format!(
-                        "mode '{mode}' is missing required capability '{capability}' for test '{}'",
-                        manifest.tests[index].name
-                    ),
-                    format!("Select a mode that supports `{capability}` or remove it from test requires."),
-                    Some(*mode),
-                    Some(capability),
-                );
-            }
-        }
     }
 
     if !profile_spec.golden_home {
@@ -856,6 +834,23 @@ pub fn build_plan(
         warnings.push(String::from("Stagefile declares no tests"));
     }
 
+    let mode_metadata = if requested_modes.len() == 1 {
+        let mode = requested_modes[0];
+        let observation = observations
+            .get(&mode)
+            .cloned()
+            .unwrap_or_else(|| observation_for(mode, &unprobed_facts));
+        let run = RunContext::deterministic("stage.plan");
+        let environment_metadata = mode::EnvironmentMetadata::for_run(
+            &run.run_id,
+            &environment.locale,
+            &environment.timezone,
+            &environment.keyboard_layout,
+        );
+        Some(mode::metadata(&run, &observation, &environment_metadata))
+    } else {
+        None
+    };
     let mut plan = Plan {
         plan_version: PLAN_VERSION,
         plan_format_version: PLAN_FORMAT_VERSION,
@@ -887,6 +882,7 @@ pub fn build_plan(
         matrix,
         refusals,
         warnings,
+        mode_metadata,
         probe: None,
     };
     let hash = sha256_json(&hash_view(&plan, &inputs.files));
@@ -926,37 +922,109 @@ pub fn build_plan(
     }
     if let Some(probe_facts) = &options.probe {
         let probe_observations = probe_facts;
+        for mode in &manifest.modes.allowed {
+            let observation = observation_for(*mode, probe_observations);
+            let (capability_plan, _) = capability_plan_for(&observation, &suite_req);
+            plan.capabilities.insert(mode.to_string(), capability_plan);
+            observations.insert(*mode, observation);
+        }
+        let mut probe_matrix = Vec::new();
         for mode in &requested_modes {
             if !manifest.modes.allowed.contains(mode) {
                 continue;
             }
-            let observation = observation_for(*mode, probe_observations);
-            if !observation.available {
-                if let (Some(code), Some(reason)) =
-                    (observation.reason_code, observation.reason.as_deref())
-                {
-                    let remediation = observation
-                        .remediation
-                        .clone()
-                        .map(|rem| rem.summary)
-                        .unwrap_or_else(|| String::from("Resolve the mode availability issue."));
-                    push_refusal(
-                        &mut plan.refusals,
-                        code,
-                        None,
-                        format!("mode '{mode}' is unavailable: {reason}"),
-                        remediation,
-                        Some(*mode),
-                        None,
-                    );
-                }
+            let observation = observations
+                .get(mode)
+                .cloned()
+                .unwrap_or_else(|| observation_for(*mode, probe_observations));
+            let option_refusals =
+                incompatible_option_refusals(manifest, inputs, *mode, &profile_name, profile_spec);
+            let blocked_by_option = !option_refusals.is_empty();
+            let capability_plan =
+                plan.capabilities
+                    .get(&mode.to_string())
+                    .cloned()
+                    .unwrap_or(PlanModeCapabilities {
+                        supported: true,
+                        missing: Vec::new(),
+                        unprobed: Vec::new(),
+                    });
+            for missing in &capability_plan.missing {
+                push_refusal(
+                    &mut plan.refusals,
+                    ErrorCode::CapabilityMissing,
+                    None,
+                    format!(
+                        "mode '{mode}' is missing required capability '{}': {}",
+                        missing.capability,
+                        missing.detail.as_deref().unwrap_or("unavailable")
+                    ),
+                    missing.remediation.clone(),
+                    Some(*mode),
+                    Some(missing.capability),
+                );
             }
+            for unprobed in &capability_plan.unprobed {
+                plan.warnings.push(format!(
+                    "capability '{}' is unprobed in mode '{mode}'",
+                    unprobed.capability
+                ));
+            }
+            if observation.status == mode::ProbeState::Unavailable {
+                let code = observation
+                    .reason_code
+                    .unwrap_or(ErrorCode::CapabilityModeUnavailable);
+                let reason = observation
+                    .reason
+                    .clone()
+                    .unwrap_or_else(|| format!("mode '{mode}' is unavailable"));
+                let remediation = observation
+                    .remediation
+                    .clone()
+                    .map(|rem| rem.summary)
+                    .unwrap_or_else(|| String::from("Resolve the mode availability issue."));
+                push_refusal(
+                    &mut plan.refusals,
+                    code,
+                    None,
+                    format!("mode '{mode}' is unavailable: {reason}"),
+                    remediation,
+                    Some(*mode),
+                    None,
+                );
+            } else if observation.status == mode::ProbeState::Unprobed {
+                plan.warnings.push(format!(
+                    "mode '{mode}' availability is unprobed: {}",
+                    observation
+                        .reason
+                        .as_deref()
+                        .unwrap_or("host probe required")
+                ));
+            }
+            let entry = matrix_for_mode(
+                *mode,
+                &observation,
+                capability_plan.supported,
+                blocked_by_option,
+                &test_order,
+                &manifest.tests,
+                &base_req,
+            );
+            probe_matrix.push(entry);
             plan.warnings.extend(observation.warnings);
+        }
+        if !probe_matrix.is_empty() {
+            plan.matrix = probe_matrix;
         }
         plan.warnings.sort();
         plan.warnings.dedup();
         plan.probe = Some(mode::probe_json(probe_facts));
     } else {
+        plan.warnings.extend(
+            observations
+                .values()
+                .flat_map(|observation| observation.warnings.clone()),
+        );
         plan.warnings.sort();
         plan.warnings.dedup();
     }
@@ -976,6 +1044,7 @@ pub fn build_plan(
                 b.message.as_str(),
             ))
     });
+    plan.refusals.dedup();
     let mut errors: Vec<StageError> = plan
         .refusals
         .iter()
@@ -986,20 +1055,7 @@ pub fn build_plan(
     for (index, error) in errors.iter_mut().enumerate() {
         error.id = format!("e{}", index + 1);
     }
-    let _ = blocked_modes;
     Ok(PlanOutcome { plan, errors })
-}
-
-trait CapabilityPlanExt {
-    fn capability_missing(&self, capability: &CapabilityId) -> bool;
-}
-
-impl CapabilityPlanExt for PlanModeCapabilities {
-    fn capability_missing(&self, capability: &CapabilityId) -> bool {
-        self.missing
-            .iter()
-            .any(|missing| missing.capability == *capability)
-    }
 }
 
 #[cfg(test)]
@@ -1007,12 +1063,17 @@ mod tests {
     use super::*;
     use crate::error::ErrorCode;
     use crate::mode;
+    use crate::observe::{Observation, ObservationSource};
     use crate::stagefile::lock::build_lockfile;
     use crate::stagefile::schema::RetryOn;
     use crate::stagefile::{load_source, LoadedStagefile};
     use serde_json::json;
     use std::collections::BTreeMap;
     use std::path::Path;
+
+    fn observed<T>(value: T) -> Observation<T> {
+        Observation::observed(value, ObservationSource::HostProbe, 1_700_000_000)
+    }
 
     fn loaded(name: &str, yaml: &str) -> LoadedStagefile {
         load_source(yaml, Path::new("/project"), "Stagefile.yaml").expect(name)
@@ -1265,8 +1326,7 @@ tests:
                 modes: Some(vec![ModeId::Twin]),
                 frozen: true,
                 probe: Some(HostFacts {
-                    sip_posture: mode::SipPosture::Full,
-                    availability_checked: true,
+                    sip_posture: observed(mode::SipPosture::Full),
                     ..HostFacts::default()
                 }),
                 ..PlanOptions::default()
@@ -1309,8 +1369,7 @@ tests:
             &PlanOptions {
                 modes: Some(vec![ModeId::Bare]),
                 probe: Some(HostFacts {
-                    sip_posture: mode::SipPosture::Full,
-                    availability_checked: true,
+                    sip_posture: observed(mode::SipPosture::Full),
                     ..HostFacts::default()
                 }),
                 ..PlanOptions::default()
@@ -1401,6 +1460,146 @@ tests:
         assert_eq!(matrix.tests[0].status, MatrixTestStatus::Runnable);
         assert_eq!(matrix.tests[1].status, MatrixTestStatus::NotApplicable);
         assert_eq!(matrix.tests[2].status, MatrixTestStatus::DependencySkipped);
+    }
+
+    #[test]
+    fn probe_observations_drive_negotiation_without_changing_plan_hash() {
+        let yaml = r#"
+version: 1
+name: demo
+modes:
+  allowed: [shadow, twin]
+  default: twin
+tests:
+  - name: panel
+    run: ./tests/a.sh
+    requires: [physical-panel]
+"#;
+        let loaded = loaded("probe-negotiation", yaml);
+        let inputs = inputs_with_script();
+        let base_options = PlanOptions {
+            modes: Some(vec![ModeId::Shadow]),
+            ..PlanOptions::default()
+        };
+        let base = build_plan(&loaded, &base_options, &inputs).unwrap();
+        assert_eq!(base.exit_code(), 0, "{:?}", base.errors);
+        assert_eq!(base.plan.capabilities["shadow"].missing.len(), 0);
+        assert_eq!(base.plan.capabilities["shadow"].unprobed.len(), 1);
+        assert_eq!(
+            base.plan.capabilities["shadow"].unprobed[0].capability,
+            CapabilityId::PhysicalPanel
+        );
+        let probe_facts = HostFacts {
+            sip_posture: observed(mode::SipPosture::Full),
+            physical_panel: observed(mode::PhysicalPanelFacts {
+                physical: false,
+                builtin: true,
+                notch: Some(false),
+                display: None,
+            }),
+            modes: BTreeMap::from([(
+                ModeId::Shadow,
+                mode::ModeFacts {
+                    enabled: observed(true),
+                    ..mode::ModeFacts::default()
+                },
+            )]),
+        };
+        let probed = build_plan(
+            &loaded,
+            &PlanOptions {
+                modes: Some(vec![ModeId::Shadow]),
+                probe: Some(probe_facts),
+                ..PlanOptions::default()
+            },
+            &inputs,
+        )
+        .unwrap();
+        assert_eq!(probed.plan.plan_hash, base.plan.plan_hash);
+        assert_eq!(probed.exit_code(), 7);
+        assert!(probed
+            .errors
+            .iter()
+            .any(|error| error.code == ErrorCode::CapabilityMissing));
+        assert_eq!(
+            probed.plan.matrix[0].tests[0].status,
+            MatrixTestStatus::NotApplicable
+        );
+        assert_eq!(
+            probed.plan.capabilities["shadow"].missing[0].capability,
+            CapabilityId::PhysicalPanel
+        );
+        assert!(probed.plan.capabilities["shadow"].unprobed.is_empty());
+    }
+
+    #[test]
+    fn unprobed_probe_facts_stay_honest_unprobed_and_keep_hash() {
+        let loaded = loaded("probe-unprobed", &minimal_yaml(""));
+        let inputs = inputs_with_script();
+        let base = build_plan(
+            &loaded,
+            &PlanOptions {
+                modes: Some(vec![ModeId::Bare]),
+                ..PlanOptions::default()
+            },
+            &inputs,
+        )
+        .unwrap();
+        let probed = build_plan(
+            &loaded,
+            &PlanOptions {
+                modes: Some(vec![ModeId::Bare]),
+                probe: Some(HostFacts::unprobed()),
+                ..PlanOptions::default()
+            },
+            &inputs,
+        )
+        .unwrap();
+        assert_eq!(probed.plan.plan_hash, base.plan.plan_hash);
+        assert_eq!(probed.exit_code(), 0, "{:?}", probed.errors);
+        assert!(probed.errors.is_empty());
+        let probe = probed.plan.probe.as_ref().unwrap();
+        assert_eq!(probe["probed"], false);
+        assert_eq!(probe["sip_posture"]["state"], "unprobed");
+        assert_eq!(probe["modes"][2]["status"], "unprobed");
+        assert!(probed
+            .plan
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("unprobed")));
+    }
+
+    #[test]
+    fn plan_metadata_uses_non_default_environment_values() {
+        let yaml = r#"
+version: 1
+name: demo
+environment:
+  locale: fr_FR.UTF-8
+  timezone: Asia/Jakarta
+  keyboard_layout: FR
+tests:
+  - name: smoke
+    run: ./tests/a.sh
+"#;
+        let loaded = loaded("metadata-env", yaml);
+        let outcome = build_plan(
+            &loaded,
+            &PlanOptions {
+                modes: Some(vec![ModeId::Twin]),
+                ..PlanOptions::default()
+            },
+            &inputs_with_script(),
+        )
+        .unwrap();
+        assert_eq!(outcome.exit_code(), 0);
+        assert_eq!(outcome.plan.environment.locale, "fr_FR.UTF-8");
+        assert_eq!(outcome.plan.environment.timezone, "Asia/Jakarta");
+        assert_eq!(outcome.plan.environment.keyboard_layout, "FR");
+        let metadata = outcome.plan.mode_metadata.as_ref().expect("mode metadata");
+        assert_eq!(metadata.environment.locale, "fr_FR.UTF-8");
+        assert_eq!(metadata.environment.timezone, "Asia/Jakarta");
+        assert_eq!(metadata.environment.keyboard_layout, "FR");
     }
 
     #[test]

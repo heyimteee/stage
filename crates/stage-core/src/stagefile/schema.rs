@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::str::FromStr;
 
-use crate::error::{AgentAction, ErrorCode, Phase, Remediation, StageError};
+use crate::error::{ErrorCode, Phase, Remediation, StageError};
 use crate::mode::{CapabilityId, ModeId};
 use crate::profile::Preset;
 
@@ -41,12 +41,12 @@ impl Diagnostic {
         } else {
             Phase::Validate
         };
-        let remediation = Remediation::new(
+        let remediation = Remediation::for_code(
+            self.code,
             format!(
                 "Fix the Stagefile field at {} and rerun validation.",
                 self.pointer
             ),
-            AgentAction::FixAndRetry,
         )
         .do_not("weaken schema validation or silently ignore unknown fields");
         StageError::new(
@@ -476,6 +476,22 @@ pub fn parse_duration_ms(text: &str) -> Result<u64, String> {
         .ok_or_else(|| format!("duration out of range '{text}'"))
 }
 
+fn is_block_scalar_header_token(token: &str) -> bool {
+    let Some(rest) = token.strip_prefix('|').or_else(|| token.strip_prefix('>')) else {
+        return false;
+    };
+    let mut sign = false;
+    let mut digit = false;
+    for ch in rest.chars() {
+        match ch {
+            '+' | '-' if !sign => sign = true,
+            '1'..='9' if !digit => digit = true,
+            _ => return false,
+        }
+    }
+    true
+}
+
 pub fn pre_scan_yaml(source: &str) -> Result<(), String> {
     if source.len() > STAGEFILE_MAX_BYTES {
         return Err(format!(
@@ -484,15 +500,15 @@ pub fn pre_scan_yaml(source: &str) -> Result<(), String> {
         ));
     }
     let mut document_markers = 0usize;
-    let mut block_indent: Option<usize> = None;
+    let mut block_parent_indent: Option<usize> = None;
     for (line_no, raw_line) in source.lines().enumerate() {
         let trimmed_start = raw_line.trim_start();
         let indent = raw_line.len() - trimmed_start.len();
-        if let Some(block) = block_indent {
-            if trimmed_start.is_empty() || indent > block {
+        if let Some(parent_indent) = block_parent_indent {
+            if trimmed_start.is_empty() || indent > parent_indent {
                 continue;
             }
-            block_indent = None;
+            block_parent_indent = None;
         }
         if trimmed_start == "---" || trimmed_start.starts_with("--- ") {
             document_markers += 1;
@@ -511,6 +527,7 @@ pub fn pre_scan_yaml(source: &str) -> Result<(), String> {
         let mut escaped = false;
         let mut token_start = true;
         let mut i = 0usize;
+        let mut comment_index = raw_line.len();
         while i < chars.len() {
             let c = chars[i];
             if in_single {
@@ -536,7 +553,14 @@ pub fn pre_scan_yaml(source: &str) -> Result<(), String> {
                 continue;
             }
             match c {
-                '#' if token_start || i == 0 || chars[i - 1].is_whitespace() => break,
+                '#' if token_start || i == 0 || chars[i - 1].is_whitespace() => {
+                    comment_index = raw_line
+                        .char_indices()
+                        .nth(i)
+                        .map(|(byte, _)| byte)
+                        .unwrap_or(raw_line.len());
+                    break;
+                }
                 '\'' => {
                     in_single = true;
                     token_start = false;
@@ -545,11 +569,11 @@ pub fn pre_scan_yaml(source: &str) -> Result<(), String> {
                     in_double = true;
                     token_start = false;
                 }
-                '!' | '&' | '*' if token_start => {
+                '&' | '*' if token_start => {
                     let next = chars.get(i + 1).copied().unwrap_or(' ');
                     if !next.is_whitespace() && next != ',' && next != ']' && next != '}' {
                         return Err(format!(
-                            "YAML anchors, aliases and custom tags are not allowed (line {})",
+                            "YAML anchors and aliases are not allowed (line {})",
                             line_no + 1
                         ));
                     }
@@ -563,14 +587,11 @@ pub fn pre_scan_yaml(source: &str) -> Result<(), String> {
             }
             i += 1;
         }
-        let code = trimmed_start.trim_end();
-        if (code.ends_with("|") || code.ends_with('>'))
-            && (code.contains(": |")
-                || code.contains(": >")
-                || code.contains("- |")
-                || code.contains("- >"))
-        {
-            block_indent = Some(indent);
+        let code = raw_line[..comment_index].trim_end();
+        if let Some(token) = code.split_whitespace().last() {
+            if is_block_scalar_header_token(token) {
+                block_parent_indent = Some(indent);
+            }
         }
     }
     Ok(())
@@ -775,7 +796,7 @@ pub fn validate_relative_path(path: &str, pointer: &str) -> (Option<String>, Opt
             Some(Diagnostic::new(
                 ErrorCode::ConfigManifestPathEscape,
                 pointer,
-                format!("invalid relative path '{path}': {message}"),
+                message,
             )),
         ),
     }
