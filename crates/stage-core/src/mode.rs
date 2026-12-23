@@ -3912,9 +3912,11 @@ mod tests {
                 CapabilityStatus::Unavailable,
             ),
         ] {
-            let mut mechanisms = DeclaredMechanisms::default();
-            mechanisms.virtual_display = virtual_display;
-            mechanisms.synthesized_notch_geometry = synthesized_notch;
+            let mechanisms = DeclaredMechanisms {
+                virtual_display,
+                synthesized_notch_geometry: synthesized_notch,
+                ..DeclaredMechanisms::default()
+            };
             let unprobed = resolve_capabilities(&resolution_inputs(
                 ModeId::Twin,
                 &HostFacts::unprobed(),
