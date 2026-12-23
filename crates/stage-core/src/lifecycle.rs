@@ -410,9 +410,9 @@ pub struct StageRuntime {
     pub epoch: u64,
     pub active_op: Option<String>,
     #[serde(default)]
-    pub session: SessionRuntime,
+    session: SessionRuntime,
     #[serde(default)]
-    pub viewer: ViewerRuntime,
+    viewer: ViewerRuntime,
     #[serde(default)]
     pub profile_hash: Option<String>,
     #[serde(default)]
@@ -420,8 +420,15 @@ pub struct StageRuntime {
     #[serde(default)]
     pub bare_guard: Option<BareGuardRuntime>,
     #[serde(default)]
-    pub last_error: Option<RuntimeError>,
+    last_error: Option<RuntimeError>,
     pub updated_at_unix: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TransitionPayload {
+    pub session_login_epoch: Option<u64>,
+    pub viewer: Option<ViewerRuntime>,
+    pub last_error: Option<RuntimeError>,
 }
 
 impl StageRuntime {
@@ -442,12 +449,41 @@ impl StageRuntime {
         }
     }
 
+    pub fn session(&self) -> &SessionRuntime {
+        &self.session
+    }
+
+    pub fn viewer(&self) -> &ViewerRuntime {
+        &self.viewer
+    }
+
+    pub fn last_error(&self) -> Option<&RuntimeError> {
+        self.last_error.as_ref()
+    }
+
     pub fn next(
         &self,
         event: LifecycleEvent,
         op_id: &str,
         expected_epoch: u64,
         now_unix: u64,
+    ) -> std::result::Result<StageRuntime, StageError> {
+        self.next_with_payload(
+            event,
+            op_id,
+            expected_epoch,
+            now_unix,
+            TransitionPayload::default(),
+        )
+    }
+
+    pub fn next_with_payload(
+        &self,
+        event: LifecycleEvent,
+        op_id: &str,
+        expected_epoch: u64,
+        now_unix: u64,
+        payload: TransitionPayload,
     ) -> std::result::Result<StageRuntime, StageError> {
         if self.epoch != expected_epoch {
             let mut error = StageError::new(
@@ -492,6 +528,15 @@ impl StageRuntime {
             _ => Some(op_id.to_owned()),
         };
         next.updated_at_unix = now_unix;
+        if let Some(epoch) = payload.session_login_epoch {
+            next.session.login_epoch = Some(epoch);
+        }
+        if let Some(viewer) = payload.viewer {
+            next.viewer = viewer;
+        }
+        if let Some(last_error) = payload.last_error {
+            next.last_error = Some(last_error);
+        }
         Ok(next)
     }
 }

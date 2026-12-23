@@ -17,7 +17,9 @@ use stage_core::evidence_v2::{
     EvidenceFingerprint, FingerprintExtensions, Provenance, RecoveredStaging, RunEvent, RunRecord,
     RunResult, RunState, Selection, TestResult, TestStatus, Verdict,
 };
-use stage_core::lifecycle::{self, LifecycleEvent, RuntimeError, StageRuntime, ViewerRuntime};
+use stage_core::lifecycle::{
+    self, LifecycleEvent, RuntimeError, StageRuntime, TransitionPayload, ViewerRuntime,
+};
 use stage_core::mode::{
     self, EnvironmentMetadata, ModeId, ModeMetadata, ModeObservation, ModePlan,
 };
@@ -1427,6 +1429,7 @@ impl Engine {
             work_errors.push(err);
         }
 
+        let pending_payload = RefCell::new(TransitionPayload::default());
         let transition = |runtime: &mut StageRuntime,
                           event: LifecycleEvent,
                           journal: &Journal,
@@ -1455,7 +1458,8 @@ impl Engine {
                 });
                 return Err(stale);
             }
-            let next = runtime.next(event, &op_id, expected_epoch, now)?;
+            let payload = pending_payload.replace(TransitionPayload::default());
+            let next = runtime.next_with_payload(event, &op_id, expected_epoch, now, payload)?;
             self.append_wal(
                 journal,
                 &JournalEntry::new(
@@ -1620,7 +1624,8 @@ impl Engine {
                     },
                 ) {
                     Ok(binding) => {
-                        runtime.session.login_epoch = Some(binding.login_epoch);
+                        pending_payload.borrow_mut().session_login_epoch =
+                            Some(binding.login_epoch);
                         session = Some(binding);
                         sink.emit(
                             "session.started",
@@ -1628,7 +1633,7 @@ impl Engine {
                             "session acquired",
                             true,
                             None,
-                            json!({"login_epoch": runtime.session.login_epoch}),
+                            json!({"login_epoch": pending_payload.borrow().session_login_epoch}),
                             None,
                         );
                     }
@@ -1639,12 +1644,12 @@ impl Engine {
                 if let Some(binding) = session.as_ref() {
                     match self.platform.mode.start_viewer(&ctx, binding) {
                         Ok(viewer_binding) => {
-                            runtime.viewer = ViewerRuntime {
+                            pending_payload.borrow_mut().viewer = Some(ViewerRuntime {
                                 generation: viewer_binding.generation,
                                 owner_pid: Some(viewer_binding.owner_pid),
                                 connected_since: Some(viewer_binding.connected_since),
                                 capture_ok: true,
-                            };
+                            });
                             viewer = Some(viewer_binding);
                         }
                         Err(err) => start_err = Some(err),
@@ -1701,7 +1706,7 @@ impl Engine {
             }
             if let Some(err) = start_err {
                 work_errors.push(err);
-                runtime.last_error = Some(RuntimeError {
+                pending_payload.borrow_mut().last_error = Some(RuntimeError {
                     code: work_errors
                         .last()
                         .map(|item| item.code)
@@ -1729,7 +1734,7 @@ impl Engine {
                 push_transition_result(transition_result, &mut work_errors, "transition");
             }
         } else {
-            runtime.last_error = Some(RuntimeError {
+            pending_payload.borrow_mut().last_error = Some(RuntimeError {
                 code: ErrorCode::HostIoError,
                 step: String::from("workspace"),
                 message: String::from("run workspace preparation failed"),
@@ -2868,7 +2873,7 @@ impl Engine {
                 push_transition_result(transition_result, &mut cleanup_errors, "transition");
             } else {
                 if let Some(first) = cleanup_errors.first() {
-                    runtime.last_error = Some(RuntimeError {
+                    pending_payload.borrow_mut().last_error = Some(RuntimeError {
                         code: first.code,
                         step: String::from("cleanup"),
                         message: first.message.clone(),
@@ -3987,10 +3992,11 @@ impl Engine {
         let append_runtime = |runtime: &mut StageRuntime,
                               event: LifecycleEvent,
                               store: &RuntimeStore,
-                              now: u64|
+                              now: u64,
+                              payload: TransitionPayload|
          -> Result<(), StageError> {
             let before = runtime.clone();
-            let next = runtime.next(event, &op.op_id, before.epoch, now)?;
+            let next = runtime.next_with_payload(event, &op.op_id, before.epoch, now, payload)?;
             let snapshot = next.clone();
             self.append_wal(
                 journal,
@@ -4022,7 +4028,13 @@ impl Engine {
                 stage_core::lifecycle::StageState::Failed => LifecycleEvent::Recover,
                 _ => LifecycleEvent::Recover,
             };
-            append_runtime(&mut runtime, recover_event, &store, now_unix)?;
+            append_runtime(
+                &mut runtime,
+                recover_event,
+                &store,
+                now_unix,
+                TransitionPayload::default(),
+            )?;
         }
         let final_state = if matches!(
             from_state,
@@ -4036,19 +4048,23 @@ impl Engine {
                     LifecycleEvent::CleanupVerified,
                     &store,
                     now_unix,
+                    TransitionPayload::default(),
                 )?;
             } else {
-                runtime.last_error = Some(RuntimeError {
-                    code: ErrorCode::CleanupIncomplete,
-                    step: String::from("recovery"),
-                    message: String::from("recovery cleanup did not verify residual state"),
-                    retryable: false,
-                });
                 append_runtime(
                     &mut runtime,
                     LifecycleEvent::CleanupFailed,
                     &store,
                     now_unix,
+                    TransitionPayload {
+                        last_error: Some(RuntimeError {
+                            code: ErrorCode::CleanupIncomplete,
+                            step: String::from("recovery"),
+                            message: String::from("recovery cleanup did not verify residual state"),
+                            retryable: false,
+                        }),
+                        ..TransitionPayload::default()
+                    },
                 )?;
             }
             runtime.state
@@ -4058,21 +4074,26 @@ impl Engine {
                 LifecycleEvent::RecoveryCompleteNoSession,
                 &store,
                 now_unix,
+                TransitionPayload::default(),
             )?;
             runtime.state
         } else {
-            runtime.last_error = Some(RuntimeError {
-                code: ErrorCode::CleanupIncomplete,
-                step: String::from("recovery"),
-                message: String::from("recovery cleanup did not verify residual state"),
-                retryable: false,
-            });
+            let payload = TransitionPayload {
+                last_error: Some(RuntimeError {
+                    code: ErrorCode::CleanupIncomplete,
+                    step: String::from("recovery"),
+                    message: String::from("recovery cleanup did not verify residual state"),
+                    retryable: false,
+                }),
+                ..TransitionPayload::default()
+            };
             if runtime
-                .next(
+                .next_with_payload(
                     LifecycleEvent::RecoveryFailed,
                     &op.op_id,
                     runtime.epoch,
                     now_unix,
+                    payload.clone(),
                 )
                 .is_ok()
             {
@@ -4081,6 +4102,7 @@ impl Engine {
                     LifecycleEvent::RecoveryFailed,
                     &store,
                     now_unix,
+                    payload,
                 )?;
             }
             runtime.state

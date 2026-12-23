@@ -973,7 +973,7 @@ tests:
                 .load("demo", 1_790_000_900)
                 .unwrap();
         assert_eq!(runtime.state, stage_core::lifecycle::StageState::Failed);
-        assert!(runtime.last_error.is_some());
+        assert!(runtime.last_error().is_some());
         let verified = verify_bundle(&outcome.bundle_path.clone().unwrap()).unwrap();
         assert_eq!(verified.result, RunResult::Pass);
         assert_eq!(verified.verdict.rc, i32::from(outcome.envelope.exit_code()));

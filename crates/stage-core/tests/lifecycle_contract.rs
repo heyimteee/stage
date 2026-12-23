@@ -215,7 +215,7 @@ fn runtime_reducer_persists_state_epoch_guards_and_clears_active_op_when_down() 
     assert_eq!(runtime.epoch, 0);
     assert_eq!(runtime.active_op, None);
     assert_eq!(
-        runtime.viewer,
+        *runtime.viewer(),
         ViewerRuntime {
             generation: 0,
             owner_pid: None,
