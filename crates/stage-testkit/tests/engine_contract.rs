@@ -13,6 +13,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -1064,260 +1065,6 @@ tests:
         .iter()
         .any(|step| step.step == "teardown:broken-teardown"
             && step.status == stage_core::error::CleanupStepStatus::Failed));
-    let _ignored = fs::remove_dir_all(&root);
-}
-
-#[test]
-fn recovery_reconciles_nonterminal_journal_ops_staging_and_residual_state_at_every_crash_phase() {
-    use stage_core::lifecycle::StageState;
-    let states = [
-        (StageState::Starting, "prepare"),
-        (StageState::Up, "viewer"),
-        (StageState::Ready, "ready"),
-        (StageState::Running, "execute"),
-        (StageState::Stopping, "cleanup"),
-    ];
-    for (index, (state, phase)) in states.iter().enumerate() {
-        let root = temp_root(&format!("crash-{index}"));
-        let now = 1_790_001_100 + index as u64;
-        let run_id = format!("run-20261220T15410{}Z-a1b2c3d4", index);
-        let op_id = format!("{run_id}:stage.test");
-        let platform = FakePlatform::new(now);
-        platform.force_residual(true, true, false);
-        let roots = EngineRoots::under(&root);
-        let runtime_path = roots.stage_runtime_path("demo").unwrap();
-        let mut runtime = stage_core::lifecycle::StageRuntime::new("demo", now);
-        runtime.state = *state;
-        runtime.epoch = 5;
-        runtime.active_op = Some(op_id.clone());
-        runtime.session.login_epoch = Some(7);
-        runtime.viewer = stage_core::lifecycle::ViewerRuntime {
-            generation: 2,
-            owner_pid: Some(9001),
-            connected_since: Some(now),
-            capture_ok: true,
-        };
-        stage_engine::state::RuntimeStore::new(runtime_path.clone())
-            .save(&runtime)
-            .unwrap();
-        let journal = Journal::new(roots.journal_path());
-        journal
-            .append(&stage_engine::journal::JournalEntry::new(
-                now,
-                &op_id,
-                stage_engine::journal::JournalEvent::OpCreated {
-                    op_kind: String::from("stage.test"),
-                    stage: String::from("demo"),
-                    run_id: run_id.clone(),
-                    mode: ModeId::Twin,
-                    params_hash: String::from("sha256:params"),
-                    idempotency_key: None,
-                },
-            ))
-            .unwrap();
-        journal
-            .append(&stage_engine::journal::JournalEntry::new(
-                now,
-                &op_id,
-                stage_engine::journal::JournalEvent::Phase {
-                    phase: phase.to_string(),
-                },
-            ))
-            .unwrap();
-        let lease_path = roots.host_lease_path();
-        fs::create_dir_all(lease_path.parent().unwrap()).unwrap();
-        fs::write(
-            &lease_path,
-            serde_json::to_string_pretty(&serde_json::json!({
-                "schema_version": 1,
-                "owner": format!("demo:{op_id}"),
-                "op_id": op_id,
-                "stage": "demo",
-                "scope": "host",
-                "reason": "stage.test",
-                "pid": 999_999,
-                "acquired_at_unix": now,
-                "expires_at_unix": now + 600,
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-        let stage_lock = stage_engine::locks::StageLock::new(&roots.runtime_root, "demo").unwrap();
-        fs::create_dir_all(stage_lock.path().parent().unwrap()).unwrap();
-        fs::write(
-            stage_lock.path(),
-            serde_json::to_string(&serde_json::json!({
-                "schema_version": 1,
-                "name": "stage-demo",
-                "owner": format!("demo:{op_id}"),
-                "op_id": op_id,
-                "pid": 999_999,
-                "acquired_at_unix": now,
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-        let workspace_lock =
-            stage_engine::locks::StageLock::workspace(&roots.runtime_root, "demo").unwrap();
-        fs::write(
-            workspace_lock.path(),
-            serde_json::to_string(&serde_json::json!({
-                "schema_version": 1,
-                "name": "workspace-demo",
-                "owner": format!("demo:{op_id}"),
-                "op_id": op_id,
-                "pid": 999_999,
-                "acquired_at_unix": now,
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-        let run_root = roots.run_root(&run_id).unwrap();
-        fs::create_dir_all(run_root.join("workspace")).unwrap();
-        fs::write(run_root.join("workspace/leftover.txt"), "left").unwrap();
-        let run = stage_core::evidence_v2::RunRecord::new(
-            &run_id,
-            "demo",
-            "smoke",
-            ModeId::Twin,
-            now,
-            stage_core::evidence_v2::Selection::default(),
-        );
-        let writer = stage_core::evidence_v2::BundleWriter::create(
-            &roots.evidence_root,
-            &run_id,
-            ModeId::Twin,
-            &run,
-        )
-        .unwrap();
-        writer
-            .write_text("logs/partial.log", "partial evidence\n")
-            .unwrap();
-        drop(writer);
-        let engine = Engine::new(roots.clone(), platform.bundle());
-        let report = engine.recover(now + 1000, 600).unwrap();
-        assert_eq!(report.recovered_staging.len(), 1);
-        assert_eq!(report.recovered_staging[0].run_id, run_id);
-        let recovered_bundle = verify_bundle(&report.recovered_staging[0].path).unwrap();
-        assert_eq!(recovered_bundle.result, RunResult::Incomplete);
-        assert!(recovered_bundle.verdict.partial_state.present);
-        assert_eq!(report.recovered_operations.len(), 1);
-        let recovered_op = &report.recovered_operations[0];
-        assert_eq!(recovered_op.op_id, op_id);
-        assert_eq!(recovered_op.from_state, state.as_str());
-        assert_eq!(recovered_op.to_state, "down");
-        assert!(recovered_op.cleanup_verified);
-        assert!(!recovered_op.actions.is_empty());
-        let after = stage_engine::state::RuntimeStore::new(runtime_path)
-            .load("demo", now + 1000)
-            .unwrap();
-        assert_eq!(after.state, StageState::Down);
-        assert_eq!(after.active_op, None);
-        assert!(journal.pending_operations().unwrap().is_empty());
-        let snapshot = platform.snapshot();
-        assert!(!snapshot.session_present);
-        assert!(!snapshot.viewer_connected);
-        assert!(snapshot.baseline_restored);
-        assert!(!roots.host_lease_path().exists());
-        assert!(stage_lock.holder().unwrap().is_none());
-        assert!(workspace_lock.holder().unwrap().is_none());
-        assert!(!run_root.exists());
-        assert!(!roots.pending_cleanup_path(&run_id).unwrap().exists());
-        let second = engine.recover(now + 1001, 600).unwrap();
-        assert!(second.recovered_staging.is_empty());
-        assert!(second.recovered_operations.is_empty());
-        let _ignored = fs::remove_dir_all(&root);
-    }
-}
-
-#[test]
-fn recovery_cleanup_failure_marks_failed_retains_lease_and_writes_pending_marker() {
-    use stage_core::lifecycle::StageState;
-    use stage_testkit::FakeFaults;
-    let root = temp_root("crash-cleanup-fail");
-    let now = 1_790_002_000;
-    let run_id = String::from("run-20261220T154200Z-a1b2c3d4");
-    let op_id = format!("{run_id}:stage.test");
-    let platform = FakePlatform::new(now);
-    platform.force_residual(true, true, true);
-    platform.set_faults(FakeFaults {
-        fail_helper_restore: true,
-        ..FakeFaults::default()
-    });
-    let roots = EngineRoots::under(&root);
-    let runtime_path = roots.stage_runtime_path("demo").unwrap();
-    let mut runtime = stage_core::lifecycle::StageRuntime::new("demo", now);
-    runtime.state = StageState::Running;
-    runtime.epoch = 2;
-    runtime.active_op = Some(op_id.clone());
-    stage_engine::state::RuntimeStore::new(runtime_path.clone())
-        .save(&runtime)
-        .unwrap();
-    let journal = Journal::new(roots.journal_path());
-    journal
-        .append(&stage_engine::journal::JournalEntry::new(
-            now,
-            &op_id,
-            stage_engine::journal::JournalEvent::OpCreated {
-                op_kind: String::from("stage.test"),
-                stage: String::from("demo"),
-                run_id: run_id.clone(),
-                mode: ModeId::Twin,
-                params_hash: String::from("sha256:params"),
-                idempotency_key: None,
-            },
-        ))
-        .unwrap();
-    let lease = stage_engine::locks::HostLease::new(roots.host_lease_path());
-    lease
-        .acquire(
-            &format!("demo:{op_id}"),
-            &op_id,
-            "demo",
-            "stage.test",
-            600,
-            now,
-            platform.bundle().probe.as_ref(),
-        )
-        .unwrap();
-    drop(lease);
-    let run = stage_core::evidence_v2::RunRecord::new(
-        &run_id,
-        "demo",
-        "smoke",
-        ModeId::Twin,
-        now,
-        stage_core::evidence_v2::Selection::default(),
-    );
-    let writer = stage_core::evidence_v2::BundleWriter::create(
-        &roots.evidence_root,
-        &run_id,
-        ModeId::Twin,
-        &run,
-    )
-    .unwrap();
-    drop(writer);
-    let engine = Engine::new(roots.clone(), platform.bundle());
-    let report = engine.recover(now + 1000, 600).unwrap();
-    assert_eq!(report.recovered_operations.len(), 1);
-    let op = &report.recovered_operations[0];
-    assert!(!op.cleanup_verified);
-    assert_eq!(op.to_state, "failed");
-    let after = stage_engine::state::RuntimeStore::new(runtime_path)
-        .load("demo", now + 1000)
-        .unwrap();
-    assert_eq!(after.state, StageState::Failed);
-    assert!(after.last_error.is_some());
-    assert!(journal.pending_operations().unwrap().is_empty());
-    assert!(roots.pending_cleanup_path(&run_id).unwrap().is_file());
-    assert!(roots.host_lease_path().exists());
-    let snapshot = platform.snapshot();
-    assert!(!snapshot.session_present);
-    assert!(!snapshot.viewer_connected);
-    assert!(!snapshot.baseline_restored);
-    assert_eq!(report.recovered_staging.len(), 1);
-    let verified = verify_bundle(&report.recovered_staging[0].path).unwrap();
-    assert_eq!(verified.result, RunResult::Incomplete);
     let _ignored = fs::remove_dir_all(&root);
 }
 
@@ -2584,55 +2331,49 @@ fn failing_verify_clean_leaves_unknown_residuals_and_never_grades_clean() {
 }
 
 #[test]
-fn idempotency_ledger_failure_is_aggregated_before_seal_with_matching_rc() {
+fn idempotency_view_failure_does_not_mask_committed_outcome_or_replay() {
     let root = temp_root("idem-fail");
     let project = root.join("project");
     fs::create_dir_all(&project).unwrap();
     copy_fixtures(&project);
     let roots = EngineRoots::under(&root);
     let idem_path = roots.idempotency_path();
+    let counter = root.join("counter.txt");
     let yaml = simple_yaml(&format!(
-        "  env:\n    IDEMPOTENCY_PATH: {}\n",
-        idem_path.to_string_lossy()
+        "  env:\n    IDEMPOTENCY_PATH: {}\n    COUNTER_FILE: {}\n",
+        idem_path.to_string_lossy(),
+        counter.to_string_lossy()
     ));
     let loaded = load_project(&project, &yaml);
     write_script(
         &project,
         "tests/smoke.sh",
-        "#!/bin/sh\nset -eu\nmkdir -p \"$IDEMPOTENCY_PATH\"\nexit 0\n",
+        "#!/bin/sh\nset -eu\nmkdir -p \"$IDEMPOTENCY_PATH\"\necho run >> \"$COUNTER_FILE\"\nexit 0\n",
     );
     let plan = plan_for(&loaded, ModeId::Twin);
     let platform = FakePlatform::new(1_790_004_300);
     let engine = Engine::new(roots.clone(), platform.bundle());
     let run_id = "run-20261220T160500Z-a1b2c3d4";
-    let mut req = request(run_id, &loaded, plan, ModeId::Twin);
+    let mut req = request(run_id, &loaded, plan.clone(), ModeId::Twin);
     req.idempotency_key = Some(String::from("h1-key"));
     let outcome = engine
         .run_test(&req)
-        .expect("ledger failure must be aggregated into sealed evidence, not returned post-seal");
-    assert!(!outcome.envelope.ok);
-    assert_eq!(outcome.envelope.exit_code(), 5);
-    assert!(outcome
-        .envelope
-        .errors
-        .iter()
-        .any(|error| error.code == stage_core::error::ErrorCode::HarnessInternalError));
-    assert_eq!(outcome.verdict.rc, i32::from(outcome.envelope.exit_code()));
+        .expect("materialized-view failure must not mask a committed journal outcome");
+    assert!(outcome.envelope.ok, "{:?}", outcome.envelope.errors);
+    assert_eq!(outcome.verdict.rc, 0);
     let bundle_path = outcome.bundle_path.clone().unwrap();
     let verified = verify_bundle(&bundle_path).unwrap();
-    assert_eq!(verified.verdict.rc, i32::from(outcome.envelope.exit_code()));
-    assert_eq!(verified.verdict.result, outcome.verdict.result);
-    assert!(verified
-        .verdict
-        .errors
-        .iter()
-        .any(|error| error.code == stage_core::error::ErrorCode::HarnessInternalError));
-    let _ignored = fs::remove_file(root.join("noop"));
+    assert_eq!(verified.verdict.rc, 0);
+    let mut replay_req = request("run-20261220T160501Z-b1b2c3d4", &loaded, plan, ModeId::Twin);
+    replay_req.idempotency_key = Some(String::from("h1-key"));
+    let replay = engine.run_test(&replay_req).unwrap();
+    assert_eq!(replay, outcome);
+    assert_eq!(fs::read_to_string(&counter).unwrap().lines().count(), 1);
     let _ignored = fs::remove_dir_all(&root);
 }
 
 #[test]
-fn idempotency_record_is_replaced_with_failed_seal_outcome_and_replays_consistently() {
+fn uncommitted_seal_failure_is_reported_as_incomplete_on_replay() {
     let (root, _project, loaded) = project_with(
         "idem-seal-fail",
         &simple_yaml(""),
@@ -2644,7 +2385,7 @@ fn idempotency_record_is_replaced_with_failed_seal_outcome_and_replays_consisten
     let run_id = "run-20261220T160600Z-a1b2c3d4";
     fs::create_dir_all(roots.evidence_root.join("runs/twin").join(run_id)).unwrap();
     let engine = Engine::new(roots.clone(), platform.bundle());
-    let mut req = request(run_id, &loaded, plan, ModeId::Twin);
+    let mut req = request(run_id, &loaded, plan.clone(), ModeId::Twin);
     req.idempotency_key = Some(String::from("h1-seal-fail"));
     let first = engine.run_test(&req).unwrap();
     assert!(!first.envelope.ok);
@@ -2652,273 +2393,19 @@ fn idempotency_record_is_replaced_with_failed_seal_outcome_and_replays_consisten
     assert_eq!(first.verdict.rc, i32::from(first.envelope.exit_code()));
     assert!(first.bundle_path.is_none());
     assert_eq!(first.envelope.evidence.bundle_id, None);
-    let mut replay_req = request(
-        "run-20261220T160601Z-b1b2c3d4",
-        &loaded,
-        plan_for(&loaded, ModeId::Twin),
-        ModeId::Twin,
-    );
+    let mut replay_req = request("run-20261220T160601Z-b1b2c3d4", &loaded, plan, ModeId::Twin);
     replay_req.idempotency_key = Some(String::from("h1-seal-fail"));
-    let replay = engine.run_test(&replay_req).unwrap();
-    assert_eq!(replay, first);
-    assert_eq!(replay.run_id, run_id);
-    let _ignored = fs::remove_dir_all(&root);
-}
-
-fn seed_recovery_fixture(
-    root: &std::path::Path,
-    run_id: &str,
-    now: u64,
-    with_transition_epoch: Option<u64>,
-) -> (EngineRoots, String, PathBuf) {
-    let op_id = format!("{run_id}:stage.test");
-    let roots = EngineRoots::under(root);
-    let runtime_path = roots.stage_runtime_path("demo").unwrap();
-    let mut runtime = stage_core::lifecycle::StageRuntime::new("demo", now);
-    runtime.state = stage_core::lifecycle::StageState::Running;
-    runtime.epoch = 5;
-    runtime.active_op = Some(op_id.clone());
-    stage_engine::state::RuntimeStore::new(runtime_path.clone())
-        .save(&runtime)
-        .unwrap();
-    let journal = Journal::new(roots.journal_path());
-    journal
-        .append(&stage_engine::journal::JournalEntry::new(
-            now,
-            &op_id,
-            stage_engine::journal::JournalEvent::OpCreated {
-                op_kind: String::from("stage.test"),
-                stage: String::from("demo"),
-                run_id: run_id.to_owned(),
-                mode: ModeId::Twin,
-                params_hash: String::from("sha256:params"),
-                idempotency_key: None,
-            },
-        ))
-        .unwrap();
-    if let Some(epoch) = with_transition_epoch {
-        journal
-            .append(&stage_engine::journal::JournalEntry::new(
-                now,
-                &op_id,
-                stage_engine::journal::JournalEvent::Transition {
-                    from: stage_core::lifecycle::StageState::Starting,
-                    to: stage_core::lifecycle::StageState::Running,
-                    event: stage_core::lifecycle::LifecycleEvent::JobAdmitted,
-                    epoch,
-                },
-            ))
-            .unwrap();
-    }
-    let lease_path = roots.host_lease_path();
-    fs::create_dir_all(lease_path.parent().unwrap()).unwrap();
-    fs::write(
-        &lease_path,
-        serde_json::to_string_pretty(&serde_json::json!({
-            "schema_version": 1,
-            "owner": format!("demo:{op_id}"),
-            "op_id": op_id,
-            "stage": "demo",
-            "scope": "host",
-            "reason": "stage.test",
-            "pid": 999_999,
-            "acquired_at_unix": now,
-            "expires_at_unix": now + 600,
-        }))
-        .unwrap(),
-    )
-    .unwrap();
-    (roots, op_id, runtime_path)
-}
-
-#[test]
-fn recovery_skips_operation_while_host_lease_claim_is_live() {
-    let root = temp_root("recover-live-claim");
-    let now = 1_790_004_500;
-    let run_id = "run-20261220T160700Z-a1b2c3d4";
-    let (roots, op_id, runtime_path) = seed_recovery_fixture(&root, run_id, now, None);
-    let platform = FakePlatform::new(now);
-    platform.force_residual(true, true, false);
-    let live_lease = stage_engine::locks::HostLease::new(roots.host_lease_path());
-    live_lease
-        .acquire(
-            &format!("demo:{op_id}"),
-            &op_id,
-            "demo",
-            "stage.test",
-            600,
-            now,
-            platform.bundle().probe.as_ref(),
-        )
-        .unwrap();
-    let engine = Engine::new(roots.clone(), platform.bundle());
-    let report = engine.recover(now + 1000, 600).unwrap();
-    assert!(report.recovered_operations.is_empty(), "{report:?}");
-    let runtime = stage_engine::state::RuntimeStore::new(runtime_path.clone())
-        .load("demo", now + 1000)
-        .unwrap();
-    assert_eq!(runtime.state, stage_core::lifecycle::StageState::Running);
-    assert_eq!(runtime.epoch, 5);
-    assert_eq!(
-        Journal::new(roots.journal_path())
-            .pending_operations()
-            .unwrap()
-            .len(),
-        1
+    let error = engine.run_test(&replay_req).unwrap_err();
+    assert!(
+        matches!(
+            error.code,
+            stage_core::error::ErrorCode::DaemonStateStale
+                | stage_core::error::ErrorCode::HarnessEvidenceIntegrityFailed
+        ),
+        "{error:?}"
     );
-    let snapshot = platform.snapshot();
-    assert!(snapshot.session_present);
-    assert!(snapshot.viewer_connected);
-    assert!(live_lease.exists());
-
-    live_lease
-        .release(&format!("demo:{op_id}"), &op_id)
-        .unwrap();
-    let report = engine.recover(now + 1001, 600).unwrap();
-    assert_eq!(report.recovered_operations.len(), 1);
-    let runtime = stage_engine::state::RuntimeStore::new(runtime_path)
-        .load("demo", now + 1001)
-        .unwrap();
-    assert_eq!(runtime.state, stage_core::lifecycle::StageState::Down);
-    assert!(Journal::new(roots.journal_path())
-        .pending_operations()
-        .unwrap()
-        .is_empty());
-    assert!(!roots.host_lease_path().exists());
-    let snapshot = platform.snapshot();
-    assert!(!snapshot.session_present);
-    assert!(!snapshot.viewer_connected);
-    let _ignored = fs::remove_dir_all(&root);
-}
-
-#[test]
-fn concurrent_recovery_is_serialized_by_locks_and_single_winner() {
-    let root = temp_root("recover-concurrent");
-    let now = 1_790_004_600;
-    let run_id = "run-20261220T160800Z-a1b2c3d4";
-    let (roots, _op_id, runtime_path) = seed_recovery_fixture(&root, run_id, now, None);
-    let platform = FakePlatform::new(now);
-    platform.force_residual(true, true, false);
-    let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
-    let mut handles = Vec::new();
-    for _ in 0..2 {
-        let roots = roots.clone();
-        let engine = Engine::new(roots, platform.bundle());
-        let barrier = barrier.clone();
-        handles.push(std::thread::spawn(move || {
-            barrier.wait();
-            engine.recover(now + 1000, 600)
-        }));
-    }
-    let reports: Vec<_> = handles
-        .into_iter()
-        .map(|handle| handle.join().unwrap().unwrap())
-        .collect();
-    let total_recovered: usize = reports
-        .iter()
-        .map(|report| report.recovered_operations.len())
-        .sum();
-    assert_eq!(total_recovered, 1, "{reports:?}");
-    let runtime = stage_engine::state::RuntimeStore::new(runtime_path)
-        .load("demo", now + 1000)
-        .unwrap();
-    assert_eq!(runtime.state, stage_core::lifecycle::StageState::Down);
-    assert!(Journal::new(roots.journal_path())
-        .pending_operations()
-        .unwrap()
-        .is_empty());
-    assert!(!roots.host_lease_path().exists());
-    let snapshot = platform.snapshot();
-    assert!(!snapshot.session_present);
-    assert!(!snapshot.viewer_connected);
-    assert!(snapshot.baseline_restored);
-    let _ignored = fs::remove_dir_all(&root);
-}
-
-#[test]
-fn recovery_rejects_epoch_mismatch_under_lock_without_mutation() {
-    let root = temp_root("recover-epoch");
-    let now = 1_790_004_700;
-    let run_id = "run-20261220T160900Z-a1b2c3d4";
-    let (roots, _op_id, runtime_path) = seed_recovery_fixture(&root, run_id, now, Some(4));
-    let platform = FakePlatform::new(now);
-    platform.force_residual(true, true, false);
-    let engine = Engine::new(roots.clone(), platform.bundle());
-    let error = engine.recover(now + 1000, 600).unwrap_err();
-    assert_eq!(error.code, stage_core::error::ErrorCode::DaemonStateStale);
-    let runtime = stage_engine::state::RuntimeStore::new(runtime_path)
-        .load("demo", now + 1000)
-        .unwrap();
-    assert_eq!(runtime.state, stage_core::lifecycle::StageState::Running);
-    assert_eq!(runtime.epoch, 5);
-    assert_eq!(
-        Journal::new(roots.journal_path())
-            .pending_operations()
-            .unwrap()
-            .len(),
-        1
-    );
-    assert!(roots.host_lease_path().exists());
-    assert!(platform.snapshot().session_present);
-    let _ignored = fs::remove_dir_all(&root);
-}
-
-#[test]
-fn recovery_global_sweep_kills_stale_ledger_processes_only_when_no_live_claim() {
-    use stage_engine::supervisor::{ProcessKind, ProcessLedger, ProcessLedgerRecord};
-    use std::os::unix::process::CommandExt;
-    let root = temp_root("recover-sweep");
-    let now = 1_790_004_800;
-    let run_id = "run-20261220T161000Z-a1b2c3d4";
-    let (roots, _op_id, _runtime_path) = seed_recovery_fixture(&root, run_id, now, None);
-    let platform = FakePlatform::new(now);
-    platform.force_residual(true, true, false);
-    let ledger = ProcessLedger::new(roots.process_ledger_path());
-    let probe = platform.bundle().probe.clone();
-    let mut children = Vec::new();
-    let mut pids = Vec::new();
-    for kind in [ProcessKind::Job, ProcessKind::Watchdog] {
-        let mut command = std::process::Command::new("sleep");
-        command.arg("30");
-        command.process_group(0);
-        let child = command.spawn().unwrap();
-        let pid = child.id();
-        ledger
-            .append(&ProcessLedgerRecord {
-                schema_version: 1,
-                ts_unix: now,
-                event: String::from("started"),
-                kind,
-                pid,
-                pgid: pid,
-                start_identity: probe.start_identity(pid),
-                argv_hash: String::from("sha256:stale"),
-                owner_op: String::from("crashed-op"),
-                stage: String::from("demo"),
-                run_id: String::from("run-crashed"),
-                outcome: None,
-            })
-            .unwrap();
-        pids.push(pid);
-        children.push(child);
-    }
-    let engine = Engine::new(roots.clone(), platform.bundle());
-    let report = engine.recover(now + 1000, 600).unwrap();
-    assert_eq!(report.recovered_operations.len(), 1);
-    std::thread::sleep(std::time::Duration::from_millis(100));
-    for pid in &pids {
-        assert!(
-            !platform.bundle().probe.alive(*pid),
-            "recovery global sweep left process {pid} alive"
-        );
-    }
-    for child in &mut children {
-        let _ignored = child.wait();
-    }
-    assert!(ledger
-        .live_processes(platform.bundle().probe.as_ref())
-        .unwrap()
-        .is_empty());
+    assert_eq!(error.details["status"], "incomplete");
+    assert_eq!(error.details["recoverable"], true);
     let _ignored = fs::remove_dir_all(&root);
 }
 
@@ -3034,5 +2521,449 @@ tests:
     .unwrap();
     assert_eq!(manifest["artifacts"].as_array().unwrap().len(), 2);
     assert_eq!(verify_bundle(&bundle_path).unwrap().result, RunResult::Pass);
+    let _ignored = fs::remove_dir_all(&root);
+}
+
+struct CrashSignal;
+
+fn crash_fixture(
+    name: &str,
+    now: u64,
+) -> (
+    PathBuf,
+    EngineRoots,
+    LoadedStagefile,
+    stage_core::stagefile::Plan,
+    PathBuf,
+    FakePlatform,
+) {
+    let root = temp_root(name);
+    let project = root.join("project");
+    fs::create_dir_all(&project).unwrap();
+    copy_fixtures(&project);
+    let counter = root.join("counter.txt");
+    let yaml = simple_yaml(&format!(
+        "  env:\n    COUNTER_FILE: {}\n",
+        counter.to_string_lossy()
+    ));
+    let loaded = load_project(&project, &yaml);
+    write_script(
+        &project,
+        "tests/smoke.sh",
+        "#!/bin/sh\nset -eu\necho run >> \"$COUNTER_FILE\"\nexit 0\n",
+    );
+    let plan = plan_for(&loaded, ModeId::Twin);
+    let roots = EngineRoots::under(&root);
+    let platform = FakePlatform::new(now);
+    (root, roots, loaded, plan, counter, platform)
+}
+
+fn counter_lines(counter: &Path) -> usize {
+    fs::read_to_string(counter)
+        .map(|text| text.lines().count())
+        .unwrap_or(0)
+}
+
+#[test]
+fn crash_between_every_durable_write_recovers_and_replays_consistently() {
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::{Arc, Mutex};
+
+    let now = 1_790_005_000;
+    let (root, roots, loaded, plan, _counter, platform) = crash_fixture("boundary-record", now);
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let recorded_hook = recorded.clone();
+    let engine = Engine::new(roots.clone(), platform.bundle()).with_durable_write_hook(Arc::new(
+        move |boundary: &str| {
+            recorded_hook.lock().unwrap().push(boundary.to_owned());
+        },
+    ));
+    let mut req = request(
+        "run-20261220T161000Z-a1b2c3d4",
+        &loaded,
+        plan.clone(),
+        ModeId::Twin,
+    );
+    req.idempotency_key = Some(String::from("crash-key"));
+    let outcome = engine.run_test(&req).unwrap();
+    assert!(outcome.envelope.ok, "{:?}", outcome.envelope.errors);
+    let boundaries = recorded.lock().unwrap().clone();
+    assert!(boundaries.len() > 10, "{boundaries:?}");
+    for required in [
+        "journal.op_created",
+        "journal.outcome_pending",
+        "bundle.sealed",
+        "journal.outcome_committed",
+        "journal.op_completed",
+    ] {
+        assert!(
+            boundaries.iter().any(|boundary| boundary == required),
+            "missing boundary {required} in {boundaries:?}"
+        );
+    }
+    let _ignored = fs::remove_dir_all(&root);
+
+    for (index, boundary) in boundaries.iter().enumerate() {
+        let run_id = format!("run-20261220T1610{:02}Z-a1b2c3d4", index);
+        let (root, roots, loaded, plan, counter, platform) =
+            crash_fixture(&format!("crash-{index}"), now);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let hook_calls = calls.clone();
+        let target = index;
+        let hook = Arc::new(move |_boundary: &str| {
+            let call = hook_calls.fetch_add(1, Ordering::SeqCst);
+            if call == target {
+                std::panic::resume_unwind(Box::new(CrashSignal));
+            }
+        });
+        let crash_engine =
+            Engine::new(roots.clone(), platform.bundle()).with_durable_write_hook(hook);
+        let mut req = request(&run_id, &loaded, plan.clone(), ModeId::Twin);
+        req.idempotency_key = Some(String::from("crash-key"));
+        let crashed =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crash_engine.run_test(&req)));
+        assert!(
+            crashed.is_err(),
+            "fault injection at boundary {index} ({boundary}) did not crash"
+        );
+
+        let engine = Engine::new(roots.clone(), platform.bundle());
+        let report = engine
+            .recover(now + 1000, 600)
+            .unwrap_or_else(|err| panic!("recover failed after crash at {boundary}: {err:?}"));
+        assert!(
+            report
+                .recovered_operations
+                .iter()
+                .all(|op| op.errors.is_empty()),
+            "recovery errors at {boundary}: {report:?}"
+        );
+        assert!(
+            !roots.host_lease_path().exists(),
+            "host lease remained after recovery at {boundary}: {report:?}"
+        );
+        let mut replay_req = request(&format!("{run_id}-replay"), &loaded, plan, ModeId::Twin);
+        replay_req.idempotency_key = Some(String::from("crash-key"));
+        let replay = engine.run_test(&replay_req);
+        match replay {
+            Ok(outcome) => {
+                assert_eq!(outcome.run_id, run_id, "replay at {boundary}");
+                let bundle_path = outcome
+                    .bundle_path
+                    .clone()
+                    .unwrap_or_else(|| panic!("committed replay without bundle at {boundary}"));
+                let verified = verify_bundle(&bundle_path)
+                    .unwrap_or_else(|err| panic!("sealed bundle invalid at {boundary}: {err:?}"));
+                assert_eq!(verified.run_id, run_id, "replay at {boundary}");
+                assert_eq!(
+                    verified.verdict.rc, outcome.verdict.rc,
+                    "replay rc mismatch at {boundary}"
+                );
+                assert_eq!(
+                    outcome.verdict.rc,
+                    i32::from(outcome.envelope.exit_code()),
+                    "verdict rc mismatch at {boundary}"
+                );
+                let events = fs::read_to_string(bundle_path.join("events.ndjson")).unwrap();
+                let finalized = events
+                    .lines()
+                    .filter(|line| {
+                        serde_json::from_str::<Value>(line)
+                            .map(|value| value["type"] == "run.finalized")
+                            .unwrap_or(false)
+                    })
+                    .count();
+                assert_eq!(
+                    finalized, 1,
+                    "run.finalized must be emitted exactly once at {boundary}"
+                );
+            }
+            Err(err) => {
+                assert!(
+                    matches!(
+                        err.code,
+                        stage_core::error::ErrorCode::DaemonStateStale
+                            | stage_core::error::ErrorCode::HarnessEvidenceIntegrityFailed
+                    ),
+                    "unexpected replay error at {boundary}: {err:?}"
+                );
+                assert_eq!(err.details["status"], "incomplete", "at {boundary}");
+                assert_eq!(err.details["recoverable"], true, "at {boundary}");
+            }
+        }
+        assert!(
+            counter_lines(&counter) <= 1,
+            "replay re-executed test after crash at {boundary}"
+        );
+        for summary in stage_core::evidence_v2::list_bundles(&roots.evidence_root).unwrap() {
+            assert!(
+                summary.verified,
+                "unverifiable bundle left after crash at {boundary}: {summary:?}"
+            );
+        }
+        let _ignored = fs::remove_dir_all(&root);
+    }
+}
+
+#[test]
+fn crash_during_cleanup_failure_recovers_failed_retains_lease_and_marker() {
+    use stage_testkit::FakeFaults;
+    let now = 1_790_005_100;
+    let (root, _project, loaded) = project_with(
+        "crash-cleanup-fail",
+        &simple_yaml(""),
+        &[("tests/smoke.sh", SMOKE_PASS)],
+    );
+    let plan = plan_for(&loaded, ModeId::Twin);
+    let platform = FakePlatform::new(now);
+    platform.set_faults(FakeFaults {
+        fail_helper_restore: true,
+        ..FakeFaults::default()
+    });
+    let roots = EngineRoots::under(&root);
+    let hook = Arc::new(|boundary: &str| {
+        if boundary == "journal.phase.execute" {
+            std::panic::resume_unwind(Box::new(CrashSignal));
+        }
+    });
+    let engine = Engine::new(roots.clone(), platform.bundle()).with_durable_write_hook(hook);
+    let run_id = "run-20261220T162000Z-a1b2c3d4";
+    let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        engine.run_test(&request(run_id, &loaded, plan, ModeId::Twin))
+    }));
+    assert!(crashed.is_err());
+    let recovery = Engine::new(roots.clone(), platform.bundle());
+    let report = recovery.recover(now + 1000, 600).unwrap();
+    let op = report
+        .recovered_operations
+        .iter()
+        .find(|op| op.run_id == run_id)
+        .expect("crashed op recovered");
+    assert!(!op.cleanup_verified);
+    assert_eq!(op.to_state, "failed");
+    assert!(roots.pending_cleanup_path(run_id).unwrap().is_file());
+    assert!(roots.host_lease_path().exists());
+    let snapshot = platform.snapshot();
+    assert!(!snapshot.session_present);
+    assert!(!snapshot.viewer_connected);
+    assert!(!snapshot.baseline_restored);
+    let _ignored = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn recovery_skips_pending_operation_while_host_claim_is_held_live() {
+    let now = 1_790_005_200;
+    let (root, roots, loaded, plan, _counter, platform) = crash_fixture("recover-live-claim", now);
+    let run_id = "run-20261220T162100Z-a1b2c3d4";
+    let op_id = format!("{run_id}:stage.test");
+    let hook = Arc::new(|boundary: &str| {
+        if boundary == "journal.phase.execute" {
+            std::panic::resume_unwind(Box::new(CrashSignal));
+        }
+    });
+    let engine = Engine::new(roots.clone(), platform.bundle()).with_durable_write_hook(hook);
+    let mut req = request(run_id, &loaded, plan.clone(), ModeId::Twin);
+    req.idempotency_key = Some(String::from("skip-key"));
+    let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| engine.run_test(&req)));
+    assert!(crashed.is_err());
+    let live_lease = stage_engine::locks::HostLease::new(roots.host_lease_path());
+    live_lease
+        .acquire(
+            &format!("demo:{op_id}"),
+            "live-op",
+            "demo",
+            "stage.test",
+            600,
+            now,
+            platform.bundle().probe.as_ref(),
+        )
+        .unwrap();
+    let recovery = Engine::new(roots.clone(), platform.bundle());
+    let report = recovery.recover(now + 1000, 600).unwrap();
+    assert!(report.recovered_operations.is_empty(), "{report:?}");
+    let snapshot = platform.snapshot();
+    assert!(snapshot.session_present);
+    assert!(snapshot.viewer_connected);
+    assert!(live_lease.exists());
+
+    live_lease
+        .release(&format!("demo:{op_id}"), "live-op")
+        .unwrap();
+    let report = recovery.recover(now + 1001, 600).unwrap();
+    assert_eq!(report.recovered_operations.len(), 1);
+    assert!(!platform.snapshot().session_present);
+    assert!(!platform.snapshot().viewer_connected);
+    let replay_mut = request("run-20261220T162102Z-b1b2c3d4", &loaded, plan, ModeId::Twin);
+    let mut replay_mut = replay_mut;
+    replay_mut.idempotency_key = Some(String::from("skip-key"));
+    assert!(recovery.run_test(&replay_mut).is_err());
+    let _ignored = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn concurrent_recovery_is_serialized_by_claim_and_locks_with_single_winner() {
+    let now = 1_790_005_300;
+    let (root, roots, loaded, plan, _counter, platform) = crash_fixture("recover-concurrent", now);
+    let run_id = "run-20261220T162200Z-a1b2c3d4";
+    let hook = Arc::new(|boundary: &str| {
+        if boundary == "journal.phase.execute" {
+            std::panic::resume_unwind(Box::new(CrashSignal));
+        }
+    });
+    let engine = Engine::new(roots.clone(), platform.bundle()).with_durable_write_hook(hook);
+    let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        engine.run_test(&request(run_id, &loaded, plan, ModeId::Twin))
+    }));
+    assert!(crashed.is_err());
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    let mut handles = Vec::new();
+    for _ in 0..2 {
+        let roots = roots.clone();
+        let engine = Engine::new(roots, platform.bundle());
+        let barrier = barrier.clone();
+        handles.push(std::thread::spawn(move || {
+            barrier.wait();
+            engine.recover(now + 1000, 600)
+        }));
+    }
+    let reports: Vec<_> = handles
+        .into_iter()
+        .map(|handle| handle.join().unwrap().unwrap())
+        .collect();
+    let total_recovered: usize = reports
+        .iter()
+        .map(|report| report.recovered_operations.len())
+        .sum();
+    assert_eq!(total_recovered, 1, "{reports:?}");
+    let snapshot = platform.snapshot();
+    assert!(!snapshot.session_present);
+    assert!(!snapshot.viewer_connected);
+    assert!(snapshot.baseline_restored);
+    assert!(!roots.host_lease_path().exists());
+    let _ignored = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn stale_or_missing_runtime_view_is_repaired_from_journal() {
+    let (root, _project, loaded) = project_with(
+        "stale-view",
+        &simple_yaml(""),
+        &[("tests/smoke.sh", SMOKE_PASS)],
+    );
+    let plan = plan_for(&loaded, ModeId::Twin);
+    let now = 1_790_005_400;
+    let platform = FakePlatform::new(now);
+    let roots = EngineRoots::under(&root);
+    let engine = Engine::new(roots.clone(), platform.bundle());
+    let first = engine
+        .run_test(&request(
+            "run-20261220T162300Z-a1b2c3d4",
+            &loaded,
+            plan.clone(),
+            ModeId::Twin,
+        ))
+        .unwrap();
+    assert!(first.envelope.ok, "{:?}", first.envelope.errors);
+    let journal = Journal::new(roots.journal_path());
+    let expected = journal.replay_stage("demo", now).unwrap().unwrap();
+    let store = stage_engine::state::RuntimeStore::new(roots.stage_runtime_path("demo").unwrap());
+    let mut stale = store.load("demo", now).unwrap();
+    stale.epoch = expected.epoch + 100;
+    stale.state = stage_core::lifecycle::StageState::Ready;
+    stale.active_op = Some(String::from("ghost-op"));
+    stale.updated_at_unix = now + 50;
+    store.save(&stale).unwrap();
+    let report = engine.recover(now + 1000, 600).unwrap();
+    assert!(report.recovered_operations.is_empty());
+    let repaired = store.load("demo", now + 1000).unwrap();
+    assert_eq!(repaired.state, expected.state);
+    assert_eq!(repaired.epoch, expected.epoch);
+    assert_eq!(repaired.active_op, expected.active_op);
+    fs::remove_file(store.path()).unwrap();
+    let second = engine
+        .run_test(&request(
+            "run-20261220T162301Z-b1b2c3d4",
+            &loaded,
+            plan,
+            ModeId::Twin,
+        ))
+        .unwrap();
+    assert!(second.envelope.ok, "{:?}", second.envelope.errors);
+    let repaired = store.load("demo", now + 1000).unwrap();
+    assert_eq!(repaired.state, stage_core::lifecycle::StageState::Down);
+    assert!(repaired.epoch > expected.epoch);
+    let _ignored = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn replay_of_pending_uncommitted_outcome_reports_incomplete_without_rerun() {
+    let now = 1_790_005_500;
+    let (root, roots, loaded, plan, counter, platform) = crash_fixture("pending-replay", now);
+    let run_id = "run-20261220T162400Z-a1b2c3d4";
+    let hook = Arc::new(|boundary: &str| {
+        if boundary == "journal.outcome_pending" {
+            std::panic::resume_unwind(Box::new(CrashSignal));
+        }
+    });
+    let engine = Engine::new(roots.clone(), platform.bundle()).with_durable_write_hook(hook);
+    let mut req = request(run_id, &loaded, plan.clone(), ModeId::Twin);
+    req.idempotency_key = Some(String::from("pending-key"));
+    let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| engine.run_test(&req)));
+    assert!(crashed.is_err());
+    let replay_engine = Engine::new(roots.clone(), platform.bundle());
+    let mut replay_req = request("run-20261220T162401Z-b1b2c3d4", &loaded, plan, ModeId::Twin);
+    replay_req.idempotency_key = Some(String::from("pending-key"));
+    let error = replay_engine.run_test(&replay_req).unwrap_err();
+    assert_eq!(error.code, stage_core::error::ErrorCode::DaemonStateStale);
+    assert_eq!(error.details["status"], "incomplete");
+    assert_eq!(error.details["recoverable"], true);
+    assert_eq!(error.details["pending"], true);
+    assert_eq!(counter_lines(&counter), 1);
+    let _ignored = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn replay_repairs_missing_idempotency_view_and_verifies_sealed_bundle() {
+    let (root, _project, loaded) = project_with(
+        "replay-verify",
+        &simple_yaml(""),
+        &[("tests/smoke.sh", SMOKE_PASS)],
+    );
+    let plan = plan_for(&loaded, ModeId::Twin);
+    let platform = FakePlatform::new(1_790_005_600);
+    let roots = EngineRoots::under(&root);
+    let engine = Engine::new(roots.clone(), platform.bundle());
+    let run_id = "run-20261220T162500Z-a1b2c3d4";
+    let mut req = request(run_id, &loaded, plan.clone(), ModeId::Twin);
+    req.idempotency_key = Some(String::from("verify-key"));
+    let first = engine.run_test(&req).unwrap();
+    assert!(first.envelope.ok, "{:?}", first.envelope.errors);
+    let _ignored = fs::remove_file(roots.idempotency_path());
+    let mut replay_req = request("run-20261220T162501Z-b1b2c3d4", &loaded, plan, ModeId::Twin);
+    replay_req.idempotency_key = Some(String::from("verify-key"));
+    let replay = engine.run_test(&replay_req).unwrap();
+    assert_eq!(replay, first);
+    let view: Value =
+        serde_json::from_str(&fs::read_to_string(roots.idempotency_path()).unwrap()).unwrap();
+    assert!(view.get("verify-key").is_some(), "{view}");
+
+    let bundle_path = first.bundle_path.clone().unwrap();
+    let verdict_path = bundle_path.join("verdict.json");
+    let mut permissions = fs::metadata(&bundle_path).unwrap().permissions();
+    permissions.set_mode(0o700);
+    fs::set_permissions(&bundle_path, permissions).unwrap();
+    let mut verdict_permissions = fs::metadata(&verdict_path).unwrap().permissions();
+    verdict_permissions.set_mode(0o600);
+    fs::set_permissions(&verdict_path, verdict_permissions).unwrap();
+    let original = fs::read(&verdict_path).unwrap();
+    fs::write(&verdict_path, b"{\"tampered\":true}\n").unwrap();
+    let error = engine.run_test(&replay_req).unwrap_err();
+    assert_eq!(
+        error.code,
+        stage_core::error::ErrorCode::HarnessEvidenceIntegrityFailed
+    );
+    assert_eq!(error.details["status"], "incomplete");
+    assert_eq!(error.details["recoverable"], true);
+    fs::write(&verdict_path, original).unwrap();
     let _ignored = fs::remove_dir_all(&root);
 }

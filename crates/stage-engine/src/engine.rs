@@ -153,12 +153,15 @@ pub struct RecoveryReport {
     pub recovered_operations: Vec<RecoveredOperation>,
 }
 
+pub type DurableWriteHook = Arc<dyn Fn(&str) + Send + Sync>;
+
 #[derive(Clone)]
 pub struct Engine {
     roots: EngineRoots,
     platform: PlatformBundle,
     artifact_budget: ArtifactBudget,
     max_artifacts: usize,
+    durable_write_hook: Option<DurableWriteHook>,
 }
 
 fn error(code: ErrorCode, phase: Phase, message: impl Into<String>) -> StageError {
@@ -778,6 +781,7 @@ impl Engine {
             platform,
             artifact_budget: ArtifactBudget::default(),
             max_artifacts: stage_core::evidence_v2::DEFAULT_MAX_ARTIFACTS,
+            durable_write_hook: None,
         }
     }
 
@@ -791,6 +795,7 @@ impl Engine {
             platform,
             artifact_budget,
             max_artifacts: stage_core::evidence_v2::DEFAULT_MAX_ARTIFACTS,
+            durable_write_hook: None,
         }
     }
 
@@ -807,12 +812,100 @@ impl Engine {
                 bundle_bytes: limits.bundle_bytes,
             },
             max_artifacts: limits.max_artifacts,
+            durable_write_hook: None,
         }
     }
 
     pub fn with_artifact_count_limit(mut self, max_artifacts: usize) -> Self {
         self.max_artifacts = max_artifacts;
         self
+    }
+
+    pub fn with_durable_write_hook(mut self, hook: DurableWriteHook) -> Self {
+        self.durable_write_hook = Some(hook);
+        self
+    }
+
+    fn durable_boundary(&self, boundary: &str) {
+        if let Some(hook) = &self.durable_write_hook {
+            hook(boundary);
+        }
+    }
+
+    fn append_wal(
+        &self,
+        journal: &Journal,
+        entry: &JournalEntry,
+        boundary: &str,
+    ) -> Result<(), StageError> {
+        journal.append_synced(entry)?;
+        self.durable_boundary(boundary);
+        Ok(())
+    }
+
+    fn load_runtime(
+        &self,
+        journal: &Journal,
+        store: &RuntimeStore,
+        stage: &str,
+        now: u64,
+    ) -> Result<StageRuntime, StageError> {
+        match journal.replay_stage(stage, now)? {
+            Some(runtime) => {
+                let stale_view = match store.load(stage, now) {
+                    Ok(view) => view != runtime,
+                    Err(_) => true,
+                };
+                if stale_view {
+                    store.save(&runtime)?;
+                }
+                Ok(runtime)
+            }
+            None => store.load(stage, now),
+        }
+    }
+
+    fn incomplete_replay_error(
+        record: &crate::journal::JournalIdempotencyRecord,
+        reason: &str,
+    ) -> StageError {
+        let mut error = error(
+            ErrorCode::DaemonStateStale,
+            Phase::Preflight,
+            format!(
+                "operation '{}' is incomplete and recoverable ({reason}); run recovery before replaying idempotency key '{}'",
+                record.op_id, record.key
+            ),
+        );
+        error.details = json!({
+            "key": record.key,
+            "op_id": record.op_id,
+            "status": "incomplete",
+            "recoverable": true,
+            "pending": record.pending.is_some(),
+        });
+        error
+    }
+
+    fn unverifiable_replay_error(
+        record: &crate::journal::JournalIdempotencyRecord,
+        reason: &str,
+    ) -> StageError {
+        let mut error = error(
+            ErrorCode::HarnessEvidenceIntegrityFailed,
+            Phase::Preflight,
+            format!(
+                "operation '{}' is incomplete and recoverable ({reason}); committed evidence did not verify for idempotency key '{}'",
+                record.op_id, record.key
+            ),
+        );
+        error.details = json!({
+            "key": record.key,
+            "op_id": record.op_id,
+            "status": "incomplete",
+            "recoverable": true,
+        });
+        error
     }
 
     pub fn roots(&self) -> &EngineRoots {
@@ -856,12 +949,13 @@ impl Engine {
         }
         let params_hash = params_hash(request, &selected);
         let ledger = IdempotencyLedger::new(self.roots.idempotency_path());
+        let journal = Journal::new(self.roots.journal_path());
         if let Some(key) = request
             .idempotency_key
             .as_deref()
             .filter(|key| !key.trim().is_empty())
         {
-            if let Some(record) = ledger.lookup::<RunOutcome>(key)? {
+            if let Some(record) = journal.idempotency_record(key)? {
                 if record.kind != OP_KIND || record.params_hash != params_hash {
                     let mut conflict = error(
                         ErrorCode::DaemonIdempotencyConflict,
@@ -877,7 +971,45 @@ impl Engine {
                     });
                     return Err(conflict);
                 }
-                return Ok(record.outcome);
+                if let Some(committed) = record.committed.clone() {
+                    let outcome: RunOutcome = serde_json::from_value(committed).map_err(|err| {
+                        Self::unverifiable_replay_error(
+                            &record,
+                            &format!("committed outcome is unreadable: {err}"),
+                        )
+                    })?;
+                    let Some(bundle_path) = outcome.bundle_path.as_ref() else {
+                        return Err(Self::unverifiable_replay_error(
+                            &record,
+                            "committed outcome has no sealed bundle",
+                        ));
+                    };
+                    match stage_core::evidence_v2::verify_bundle(bundle_path) {
+                        Ok(verified)
+                            if verified.run_id == outcome.run_id
+                                && verified.verdict == outcome.verdict =>
+                        {
+                            let _ignored = ledger.materialize_from_journal(&journal);
+                            return Ok(outcome);
+                        }
+                        Ok(_) => {
+                            return Err(Self::unverifiable_replay_error(
+                                &record,
+                                "sealed bundle does not match committed outcome",
+                            ));
+                        }
+                        Err(_) => {
+                            return Err(Self::unverifiable_replay_error(
+                                &record,
+                                "sealed bundle is missing or failed verification",
+                            ));
+                        }
+                    }
+                }
+                return Err(Self::incomplete_replay_error(
+                    &record,
+                    "outcome is pending or was not committed",
+                ));
             }
         }
 
@@ -934,7 +1066,7 @@ impl Engine {
         let now = self.platform.clock.now_unix();
         let runtime_path = self.roots.stage_runtime_path(&request.stage)?;
         let runtime_store = RuntimeStore::new(runtime_path);
-        let precheck_runtime = runtime_store.load(&request.stage, now)?;
+        let precheck_runtime = self.load_runtime(&journal, &runtime_store, &request.stage, now)?;
         if let Some(active) = precheck_runtime.active_op.as_deref() {
             let mut busy = error(
                 ErrorCode::DaemonBusy,
@@ -1008,7 +1140,7 @@ impl Engine {
                 host_lease.release(&lease_owner, &op_id),
             ));
         }
-        let runtime = match runtime_store.load(&request.stage, now) {
+        let runtime = match self.load_runtime(&journal, &runtime_store, &request.stage, now) {
             Ok(runtime) => runtime,
             Err(err) => {
                 let mut release_error: Option<StageError> = None;
@@ -1173,18 +1305,22 @@ impl Engine {
             .cloned()
             .collect();
 
-        if let Err(err) = journal.append(&JournalEntry::new(
-            now,
-            &op_id,
-            JournalEvent::OpCreated {
-                op_kind: String::from(OP_KIND),
-                stage: stage.clone(),
-                run_id: run_id.clone(),
-                mode,
-                params_hash: params_hash.clone(),
-                idempotency_key: request.idempotency_key.clone(),
-            },
-        )) {
+        if let Err(err) = self.append_wal(
+            &journal,
+            &JournalEntry::new(
+                now,
+                &op_id,
+                JournalEvent::OpCreated {
+                    op_kind: String::from(OP_KIND),
+                    stage: stage.clone(),
+                    run_id: run_id.clone(),
+                    mode,
+                    params_hash: params_hash.clone(),
+                    idempotency_key: request.idempotency_key.clone(),
+                },
+            ),
+            "journal.op_created",
+        ) {
             let release_error = release_all_locks(
                 &workspace_lock,
                 &stage_lock,
@@ -1218,14 +1354,18 @@ impl Engine {
             match BundleWriter::create(&self.roots.evidence_root, &run_id, mode, &run_record) {
                 Ok(writer) => writer,
                 Err(mut err) => {
-                    if let Err(journal_err) = journal.append(&JournalEntry::new(
-                        clock.now_unix(),
-                        &op_id,
-                        JournalEvent::OpCompleted {
-                            status: String::from("failed"),
-                            error_code: Some(err.code),
-                        },
-                    )) {
+                    if let Err(journal_err) = self.append_wal(
+                        &journal,
+                        &JournalEntry::new(
+                            clock.now_unix(),
+                            &op_id,
+                            JournalEvent::OpCompleted {
+                                status: String::from("failed"),
+                                error_code: Some(err.code),
+                            },
+                        ),
+                        "journal.op_completed",
+                    ) {
                         err = durable_write_error("journal", journal_err);
                     }
                     let release_error = release_all_locks(
@@ -1305,36 +1445,44 @@ impl Engine {
          -> Result<(), StageError> {
             let from = runtime.state;
             let expected_epoch = runtime.epoch;
-            let stored = runtime_store.load(&stage, now)?;
-            if stored.epoch != expected_epoch {
+            let journal_runtime = journal
+                .replay_stage(&stage, now)?
+                .unwrap_or_else(|| runtime.clone());
+            if journal_runtime.epoch != expected_epoch {
                 let mut stale = error(
                     ErrorCode::DaemonStateStale,
                     Phase::Preflight,
                     format!(
                         "stage '{}' epoch changed during operation: expected {}, found {}",
-                        stage, expected_epoch, stored.epoch
+                        stage, expected_epoch, journal_runtime.epoch
                     ),
                 );
                 stale.details = json!({
                     "stage": stage,
                     "expected_epoch": expected_epoch,
-                    "current_epoch": stored.epoch,
+                    "current_epoch": journal_runtime.epoch,
                 });
                 return Err(stale);
             }
             let next = runtime.next(event, &op_id, expected_epoch, now)?;
-            runtime_store.save(&next)?;
+            self.append_wal(
+                journal,
+                &JournalEntry::new(
+                    now,
+                    &op_id,
+                    JournalEvent::Transition {
+                        from,
+                        to: next.state,
+                        event,
+                        epoch: next.epoch,
+                        runtime: Some(next.clone()),
+                    },
+                ),
+                &format!("journal.transition.{}", event.as_str()),
+            )?;
             *runtime = next.clone();
-            journal.append(&JournalEntry::new(
-                now,
-                &op_id,
-                JournalEvent::Transition {
-                    from,
-                    to: next.state,
-                    event,
-                    epoch: next.epoch,
-                },
-            ))?;
+            runtime_store.save(&next)?;
+            self.durable_boundary(&format!("runtime.view.{}", event.as_str()));
             sink.emit(
                 "stage.transitioned",
                 EventCategoryV2::Stage,
@@ -1350,21 +1498,26 @@ impl Engine {
                 }),
                 None,
             );
-            journal.sync()?;
             writer.flush_events()?;
+            self.durable_boundary("events.flushed");
             Ok(())
         };
 
         let phase = |name: &str, journal: &Journal| -> Result<(), StageError> {
-            journal.append(&JournalEntry::new(
-                clock.now_unix(),
-                &op_id,
-                JournalEvent::Phase {
-                    phase: name.to_owned(),
-                },
-            ))?;
-            journal.sync()?;
-            writer.flush_events()
+            self.append_wal(
+                journal,
+                &JournalEntry::new(
+                    clock.now_unix(),
+                    &op_id,
+                    JournalEvent::Phase {
+                        phase: name.to_owned(),
+                    },
+                ),
+                &format!("journal.phase.{name}"),
+            )?;
+            writer.flush_events()?;
+            self.durable_boundary("events.flushed");
+            Ok(())
         };
 
         if let Err(err) = transition(
@@ -2879,31 +3032,6 @@ impl Engine {
         let mut sorted_errors = sort_errors(&redactor, all_errors);
         let sorted_warnings = sort_warnings(&redactor, warnings);
         let mut work_result = derive_work_result(cancelled, &sorted_errors, &test_results);
-        let journal_status = if cleanup_ok { "completed" } else { "failed" };
-        let journal_error_code = sorted_errors.first().map(|item| item.code);
-        if let Err(err) = journal.append(&JournalEntry::new(
-            clock.now_unix(),
-            &op_id,
-            JournalEvent::OpCompleted {
-                status: journal_status.to_owned(),
-                error_code: journal_error_code,
-            },
-        )) {
-            sorted_errors = sort_errors(&redactor, {
-                let mut items = sorted_errors;
-                items.push(durable_write_error("journal", err));
-                items
-            });
-            work_result = derive_work_result(cancelled, &sorted_errors, &test_results);
-        }
-        if let Err(err) = journal.sync() {
-            sorted_errors = sort_errors(&redactor, {
-                let mut items = sorted_errors;
-                items.push(durable_write_error("journal_sync", err));
-                items
-            });
-            work_result = derive_work_result(cancelled, &sorted_errors, &test_results);
-        }
         let ended_unix = clock.now_unix();
         let mut checks = Vec::new();
         checks.push(stage_core::evidence_v2::CheckRecord {
@@ -3019,46 +3147,56 @@ impl Engine {
                 Some(run_id.clone()),
             );
         }
-        let idempotency_key = request
-            .idempotency_key
-            .as_deref()
-            .filter(|key| !key.trim().is_empty());
-        let mut ledger_recorded = false;
-        if let Some(key) = idempotency_key {
-            match ledger.record(
-                key,
-                &op_id,
-                OP_KIND,
-                &params_hash,
-                clock.now_unix(),
-                &outcome,
-            ) {
-                Ok(()) => ledger_recorded = true,
-                Err(err) => {
-                    let mut items = outcome.verdict.errors.clone();
-                    items.push(durable_write_error("idempotency_ledger", err));
-                    sorted_errors = sort_errors(&redactor, items);
-                    work_result = derive_work_result(cancelled, &sorted_errors, &test_results);
-                    outcome = build_outcome_documents(
-                        &run_id,
-                        mode,
-                        &run_ctx,
-                        &run_record,
-                        work_result,
-                        sorted_errors.clone(),
-                        sorted_warnings.clone(),
-                        &cleanup_report,
-                        &partial_state,
-                        outcome.verdict.checks.clone(),
-                        &test_results,
-                        &degraded,
-                        &mode_metadata,
-                        Some(expected_bundle_path.clone()),
-                        Some(run_id.clone()),
-                    );
-                }
+        let pending_result = serde_json::to_value(&outcome)
+            .map_err(|err| {
+                durable_write_error(
+                    "journal_outcome_pending",
+                    error(
+                        ErrorCode::HarnessInternalError,
+                        Phase::Report,
+                        format!("serialize pending outcome: {err}"),
+                    ),
+                )
+            })
+            .and_then(|value| {
+                self.append_wal(
+                    &journal,
+                    &JournalEntry::new(
+                        clock.now_unix(),
+                        &op_id,
+                        JournalEvent::OutcomePending { outcome: value },
+                    ),
+                    "journal.outcome_pending",
+                )
+                .map_err(|err| durable_write_error("journal_outcome_pending", err))
+            });
+        let pending_recorded = match pending_result {
+            Ok(()) => true,
+            Err(err) => {
+                let mut items = outcome.verdict.errors.clone();
+                items.push(err);
+                sorted_errors = sort_errors(&redactor, items);
+                work_result = derive_work_result(cancelled, &sorted_errors, &test_results);
+                outcome = build_outcome_documents(
+                    &run_id,
+                    mode,
+                    &run_ctx,
+                    &run_record,
+                    work_result,
+                    sorted_errors.clone(),
+                    sorted_warnings.clone(),
+                    &cleanup_report,
+                    &partial_state,
+                    outcome.verdict.checks.clone(),
+                    &test_results,
+                    &degraded,
+                    &mode_metadata,
+                    Some(expected_bundle_path.clone()),
+                    Some(run_id.clone()),
+                );
+                false
             }
-        }
+        };
         let final_run = run_record
             .clone()
             .with_state(RunState::Completed)
@@ -3073,6 +3211,50 @@ impl Engine {
         match sealed {
             Ok(sealed) => {
                 outcome.bundle_path = Some(sealed.path);
+                self.durable_boundary("bundle.sealed");
+                if pending_recorded {
+                    let committed = serde_json::to_value(&outcome)
+                        .map_err(|err| {
+                            durable_write_error(
+                                "journal_outcome_committed",
+                                error(
+                                    ErrorCode::HarnessInternalError,
+                                    Phase::Report,
+                                    format!("serialize committed outcome: {err}"),
+                                ),
+                            )
+                        })
+                        .and_then(|value| {
+                            self.append_wal(
+                                &journal,
+                                &JournalEntry::new(
+                                    clock.now_unix(),
+                                    &op_id,
+                                    JournalEvent::OutcomeCommitted { outcome: value },
+                                ),
+                                "journal.outcome_committed",
+                            )
+                            .map_err(|err| durable_write_error("journal_outcome_committed", err))
+                        });
+                    committed?;
+                    let _ignored = ledger.materialize_from_journal(&journal);
+                    self.durable_boundary("idempotency.view");
+                    let journal_status = if cleanup_ok { "completed" } else { "failed" };
+                    let journal_error_code = sorted_errors.first().map(|item| item.code);
+                    self.append_wal(
+                        &journal,
+                        &JournalEntry::new(
+                            clock.now_unix(),
+                            &op_id,
+                            JournalEvent::OpCompleted {
+                                status: journal_status.to_owned(),
+                                error_code: journal_error_code,
+                            },
+                        ),
+                        "journal.op_completed",
+                    )
+                    .map_err(|err| durable_write_error("journal_op_completed", err))?;
+                }
             }
             Err(mut seal_err) => {
                 seal_err.phase = Phase::Report;
@@ -3099,40 +3281,39 @@ impl Engine {
                     None,
                     None,
                 );
-                if ledger_recorded {
-                    if let Some(key) = idempotency_key {
-                        if let Err(update_err) = ledger.record(
-                            key,
-                            &op_id,
-                            OP_KIND,
-                            &params_hash,
-                            clock.now_unix(),
-                            &outcome,
-                        ) {
-                            let mut items = outcome.verdict.errors.clone();
-                            items.push(durable_write_error("idempotency_ledger", update_err));
-                            sorted_errors = sort_errors(&redactor, items);
-                            work_result =
-                                derive_work_result(cancelled, &sorted_errors, &test_results);
-                            outcome = build_outcome_documents(
-                                &run_id,
-                                mode,
-                                &run_ctx,
-                                &run_record,
-                                work_result,
-                                sorted_errors.clone(),
-                                sorted_warnings.clone(),
-                                &cleanup_report,
-                                &partial_state,
-                                outcome.verdict.checks.clone(),
-                                &test_results,
-                                &degraded,
-                                &mode_metadata,
-                                None,
-                                None,
-                            );
-                        }
-                    }
+                if let Err(err) = self.append_wal(
+                    &journal,
+                    &JournalEntry::new(
+                        clock.now_unix(),
+                        &op_id,
+                        JournalEvent::OpCompleted {
+                            status: String::from("failed"),
+                            error_code: Some(ErrorCode::HostEvidenceWriteFailed),
+                        },
+                    ),
+                    "journal.op_completed",
+                ) {
+                    let mut items = outcome.verdict.errors.clone();
+                    items.push(durable_write_error("journal_op_completed", err));
+                    sorted_errors = sort_errors(&redactor, items);
+                    work_result = derive_work_result(cancelled, &sorted_errors, &test_results);
+                    outcome = build_outcome_documents(
+                        &run_id,
+                        mode,
+                        &run_ctx,
+                        &run_record,
+                        work_result,
+                        sorted_errors.clone(),
+                        sorted_warnings.clone(),
+                        &cleanup_report,
+                        &partial_state,
+                        outcome.verdict.checks.clone(),
+                        &test_results,
+                        &degraded,
+                        &mode_metadata,
+                        None,
+                        None,
+                    );
                 }
             }
         }
@@ -3582,34 +3763,94 @@ impl Engine {
         stale_staging_secs: u64,
     ) -> Result<RecoveryReport, StageError> {
         self.ensure_local_roots()?;
+        let journal = Journal::new(self.roots.journal_path());
         let host_lease = HostLease::new(self.roots.host_lease_path());
-        if !host_lease.claim_held()? {
-            let ledger = ProcessLedger::new(self.roots.process_ledger_path());
-            let report = ledger.stop_live(None, self.platform.probe.as_ref(), 500)?;
-            if !report.remaining.is_empty() {
-                return Err(error(
-                    ErrorCode::CleanupJobStopFailed,
-                    Phase::Restore,
-                    format!(
-                        "recovery global process sweep left processes alive: {:?}",
-                        report.remaining
-                    ),
-                ));
+        let Some(host_claim) = host_lease.try_claim()? else {
+            return Ok(RecoveryReport {
+                recovered_staging: Vec::new(),
+                recovered_operations: Vec::new(),
+            });
+        };
+        let pending = journal.pending_operations()?;
+        let process_ledger = ProcessLedger::new(self.roots.process_ledger_path());
+        let idempotency_ledger = IdempotencyLedger::new(self.roots.idempotency_path());
+        let ledger_records = process_ledger.read_all();
+        let mut stages: BTreeSet<String> = pending.iter().map(|op| op.stage.clone()).collect();
+        for stage in journal.known_stages()? {
+            stages.insert(stage);
+        }
+        if let Ok(records) = &ledger_records {
+            for record in records {
+                if record.event == "started" {
+                    stages.insert(record.stage.clone());
+                }
             }
         }
+        let recovery_owner = format!("recovery:{}", std::process::id());
+        let mut held_locks = Vec::new();
+        for stage in &stages {
+            let slot = format!("recovery:{stage}");
+            let stage_lock = StageLock::new(&self.roots.runtime_root, stage)?;
+            let _acquired = stage_lock.acquire(
+                &recovery_owner,
+                &slot,
+                std::process::id(),
+                now_unix,
+                self.platform.probe.as_ref(),
+            )?;
+            let workspace_lock = StageLock::workspace(&self.roots.runtime_root, stage)?;
+            let _acquired = workspace_lock.acquire(
+                &recovery_owner,
+                &slot,
+                std::process::id(),
+                now_unix,
+                self.platform.probe.as_ref(),
+            )?;
+            held_locks.push(stage_lock);
+            held_locks.push(workspace_lock);
+        }
+        match &ledger_records {
+            Ok(records) => {
+                let report = process_ledger.stop_live_records(
+                    records,
+                    None,
+                    self.platform.probe.as_ref(),
+                    500,
+                )?;
+                if !report.remaining.is_empty() {
+                    return Err(error(
+                        ErrorCode::CleanupJobStopFailed,
+                        Phase::Restore,
+                        format!(
+                            "recovery global process sweep left processes alive: {:?}",
+                            report.remaining
+                        ),
+                    ));
+                }
+                self.durable_boundary("recovery.global_sweep");
+            }
+            Err(err) => return Err(err.clone()),
+        }
+        for stage in &stages {
+            let runtime_path = self.roots.stage_runtime_path(stage)?;
+            let store = RuntimeStore::new(runtime_path);
+            let _runtime = self.load_runtime(&journal, &store, stage, now_unix)?;
+            self.durable_boundary("runtime.view.repair");
+        }
+        idempotency_ledger.materialize_from_journal(&journal)?;
+        self.durable_boundary("idempotency.view");
         let recovered_staging = stage_core::evidence_v2::recover_staging(
             &self.roots.evidence_root,
             now_unix,
             stale_staging_secs,
         )?;
-        let journal = Journal::new(self.roots.journal_path());
-        let pending = journal.pending_operations()?;
         let mut recovered_operations = Vec::new();
         for op in pending {
-            if let Some(recovered) = self.recover_operation(&op, &journal, now_unix)? {
+            if let Some(recovered) = self.recover_operation(&op, &journal, &host_claim, now_unix)? {
                 recovered_operations.push(recovered);
             }
         }
+        drop(held_locks);
         Ok(RecoveryReport {
             recovered_staging,
             recovered_operations,
@@ -3620,41 +3861,10 @@ impl Engine {
         &self,
         op: &PendingOperation,
         journal: &Journal,
+        host_claim: &crate::locks::HostClaimGuard,
         now_unix: u64,
     ) -> Result<Option<RecoveredOperation>, StageError> {
         let mut errors: Vec<StageError> = Vec::new();
-        let host_lease = HostLease::new(self.roots.host_lease_path());
-        if host_lease.claim_held()? {
-            return Ok(None);
-        }
-        let Some(host_claim) = host_lease.try_claim()? else {
-            return Ok(None);
-        };
-        let recovery_owner = format!("recovery:{}", op.op_id);
-        let stage_lock = StageLock::new(&self.roots.runtime_root, &op.stage)?;
-        match stage_lock.acquire(
-            &recovery_owner,
-            &op.op_id,
-            std::process::id(),
-            now_unix,
-            self.platform.probe.as_ref(),
-        ) {
-            Ok(_) => {}
-            Err(err) if err.code == ErrorCode::DaemonBusy => return Ok(None),
-            Err(err) => return Err(err),
-        }
-        let workspace_lock = StageLock::workspace(&self.roots.runtime_root, &op.stage)?;
-        match workspace_lock.acquire(
-            &recovery_owner,
-            &op.op_id,
-            std::process::id(),
-            now_unix,
-            self.platform.probe.as_ref(),
-        ) {
-            Ok(_) => {}
-            Err(err) if err.code == ErrorCode::DaemonBusy => return Ok(None),
-            Err(err) => return Err(err),
-        }
         let still_pending = journal
             .pending_operations()?
             .into_iter()
@@ -3664,36 +3874,83 @@ impl Engine {
         }
         let runtime_path = self.roots.stage_runtime_path(&op.stage)?;
         let store = RuntimeStore::new(runtime_path);
-        let mut runtime = store.load(&op.stage, now_unix)?;
-        let journal_entries = journal.read_all()?;
-        let recorded_epoch = journal_entries
-            .iter()
-            .rev()
-            .find_map(|entry| match &entry.event {
-                JournalEvent::Transition { epoch, .. } if entry.op_id == op.op_id => Some(*epoch),
-                _ => None,
-            });
-        if let Some(expected_epoch) = recorded_epoch {
-            if expected_epoch != runtime.epoch {
-                let mut stale = error(
-                    ErrorCode::DaemonStateStale,
-                    Phase::Preflight,
-                    format!(
-                        "stage '{}' epoch mismatch during recovery: journal recorded {}, runtime has {}",
-                        op.stage, expected_epoch, runtime.epoch
-                    ),
-                );
-                stale.details = json!({
-                    "stage": op.stage,
-                    "expected_epoch": expected_epoch,
-                    "current_epoch": runtime.epoch,
-                });
-                return Err(stale);
-            }
-        }
+        let mut runtime = self.load_runtime(journal, &store, &op.stage, now_unix)?;
         let from_state = runtime.state;
         let run_root = self.roots.run_root(&op.run_id)?;
         let ctx = OpContext::new(&op.op_id, &op.run_id, &op.stage, op.mode, run_root);
+        if let Some(pending_value) = journal.pending_outcome(&op.op_id)? {
+            if let Ok(mut pending_outcome) = serde_json::from_value::<RunOutcome>(pending_value) {
+                if let Some(bundle_path) = pending_outcome.bundle_path.clone() {
+                    if let Ok(verified) = stage_core::evidence_v2::verify_bundle(&bundle_path) {
+                        if verified.run_id == pending_outcome.run_id
+                            && verified.verdict == pending_outcome.verdict
+                        {
+                            pending_outcome.bundle_path = Some(verified.path.clone());
+                            let value = serde_json::to_value(&pending_outcome).map_err(|err| {
+                                durable_write_error(
+                                    "recovery_outcome_commit",
+                                    error(
+                                        ErrorCode::HarnessInternalError,
+                                        Phase::Report,
+                                        format!("serialize committed outcome: {err}"),
+                                    ),
+                                )
+                            })?;
+                            self.append_wal(
+                                journal,
+                                &JournalEntry::new(
+                                    now_unix,
+                                    &op.op_id,
+                                    JournalEvent::OutcomeCommitted { outcome: value },
+                                ),
+                                "journal.outcome_committed",
+                            )?;
+                            if let Err(err) = self.append_wal(
+                                journal,
+                                &JournalEntry::new(
+                                    now_unix,
+                                    &op.op_id,
+                                    JournalEvent::OpCompleted {
+                                        status: String::from("completed"),
+                                        error_code: pending_outcome
+                                            .envelope
+                                            .errors
+                                            .first()
+                                            .map(|item| item.code),
+                                    },
+                                ),
+                                "journal.op_completed",
+                            ) {
+                                errors.push(durable_write_error("recovery_journal", err));
+                            }
+                            if let Some(holder) = host_claim.holder() {
+                                if holder.op_id == op.op_id {
+                                    if let Err(err) =
+                                        host_claim.release_holder(&holder.owner, &holder.op_id)
+                                    {
+                                        errors.push(durable_write_error(
+                                            "recovery_release_host_lease",
+                                            err,
+                                        ));
+                                    }
+                                }
+                            }
+                            let _ignored = store.save(&runtime);
+                            return Ok(Some(RecoveredOperation {
+                                op_id: op.op_id.clone(),
+                                stage: op.stage.clone(),
+                                run_id: op.run_id.clone(),
+                                from_state: from_state.as_str().to_owned(),
+                                to_state: runtime.state.as_str().to_owned(),
+                                cleanup_verified: true,
+                                actions: vec![String::from("commit_pending_outcome")],
+                                errors,
+                            }));
+                        }
+                    }
+                }
+            }
+        }
         let plan = self.platform.mode.recover(
             &ctx,
             &crate::platform::FaultInfo {
@@ -3710,6 +3967,34 @@ impl Engine {
         if !cleanup_verified {
             actions.push(String::from("cleanup_unverified"));
         }
+        let append_runtime = |runtime: &mut StageRuntime,
+                              event: LifecycleEvent,
+                              store: &RuntimeStore,
+                              now: u64|
+         -> Result<(), StageError> {
+            let before = runtime.clone();
+            let next = runtime.next(event, &op.op_id, before.epoch, now)?;
+            let snapshot = next.clone();
+            self.append_wal(
+                journal,
+                &JournalEntry::new(
+                    now,
+                    &op.op_id,
+                    JournalEvent::Transition {
+                        from: before.state,
+                        to: snapshot.state,
+                        event,
+                        epoch: snapshot.epoch,
+                        runtime: Some(snapshot.clone()),
+                    },
+                ),
+                &format!("journal.transition.{}", event.as_str()),
+            )?;
+            *runtime = snapshot.clone();
+            store.save(&snapshot)?;
+            self.durable_boundary(&format!("runtime.view.{}", event.as_str()));
+            Ok(())
+        };
         if from_state != stage_core::lifecycle::StageState::Stopping
             && from_state != stage_core::lifecycle::StageState::Down
             && from_state != stage_core::lifecycle::StageState::Idle
@@ -3722,10 +4007,7 @@ impl Engine {
                 stage_core::lifecycle::StageState::Failed => LifecycleEvent::Recover,
                 _ => LifecycleEvent::Recover,
             };
-            let next = runtime.next(recover_event, &op.op_id, runtime.epoch, now_unix)?;
-            store.save(&next)?;
-            append_transition(journal, now_unix, &op.op_id, &runtime, &next, recover_event)?;
-            runtime = next;
+            append_runtime(&mut runtime, recover_event, &store, now_unix)?;
         }
         let final_state = if matches!(
             from_state,
@@ -3734,110 +4016,80 @@ impl Engine {
             from_state
         } else if from_state == stage_core::lifecycle::StageState::Stopping {
             if cleanup_verified {
-                let next = runtime.next(
+                append_runtime(
+                    &mut runtime,
                     LifecycleEvent::CleanupVerified,
-                    &op.op_id,
-                    runtime.epoch,
+                    &store,
                     now_unix,
                 )?;
-                store.save(&next)?;
-                append_transition(
-                    journal,
-                    now_unix,
-                    &op.op_id,
-                    &runtime,
-                    &next,
-                    LifecycleEvent::CleanupVerified,
-                )?;
-                runtime = next;
             } else {
-                let mut failed = runtime.clone();
-                failed.last_error = Some(RuntimeError {
+                runtime.last_error = Some(RuntimeError {
                     code: ErrorCode::CleanupIncomplete,
                     step: String::from("recovery"),
                     message: String::from("recovery cleanup did not verify residual state"),
                     retryable: false,
                 });
-                let next = failed.next(
+                append_runtime(
+                    &mut runtime,
                     LifecycleEvent::CleanupFailed,
-                    &op.op_id,
-                    runtime.epoch,
+                    &store,
                     now_unix,
                 )?;
-                store.save(&next)?;
-                append_transition(
-                    journal,
-                    now_unix,
-                    &op.op_id,
-                    &failed,
-                    &next,
-                    LifecycleEvent::CleanupFailed,
-                )?;
-                runtime = next;
             }
             runtime.state
         } else if cleanup_verified {
-            let next = runtime.next(
+            append_runtime(
+                &mut runtime,
                 LifecycleEvent::RecoveryCompleteNoSession,
-                &op.op_id,
-                runtime.epoch,
+                &store,
                 now_unix,
             )?;
-            store.save(&next)?;
-            append_transition(
-                journal,
-                now_unix,
-                &op.op_id,
-                &runtime,
-                &next,
-                LifecycleEvent::RecoveryCompleteNoSession,
-            )?;
-            runtime = next;
             runtime.state
         } else {
-            let mut failed = runtime.clone();
-            failed.last_error = Some(RuntimeError {
+            runtime.last_error = Some(RuntimeError {
                 code: ErrorCode::CleanupIncomplete,
                 step: String::from("recovery"),
                 message: String::from("recovery cleanup did not verify residual state"),
                 retryable: false,
             });
-            if let Ok(next) = failed.next(
-                LifecycleEvent::RecoveryFailed,
-                &op.op_id,
-                runtime.epoch,
-                now_unix,
-            ) {
-                store.save(&next)?;
-                let before = failed.clone();
-                append_transition(
-                    journal,
-                    now_unix,
-                    &op.op_id,
-                    &before,
-                    &next,
+            if runtime
+                .next(
                     LifecycleEvent::RecoveryFailed,
+                    &op.op_id,
+                    runtime.epoch,
+                    now_unix,
+                )
+                .is_ok()
+            {
+                append_runtime(
+                    &mut runtime,
+                    LifecycleEvent::RecoveryFailed,
+                    &store,
+                    now_unix,
                 )?;
-                runtime = next;
             }
             runtime.state
         };
-        if let Err(err) = journal.append(&JournalEntry::new(
-            now_unix,
-            &op.op_id,
-            JournalEvent::OpCompleted {
-                status: if cleanup_verified {
-                    String::from("recovered")
-                } else {
-                    String::from("failed")
+        if let Err(err) = self.append_wal(
+            journal,
+            &JournalEntry::new(
+                now_unix,
+                &op.op_id,
+                JournalEvent::OpCompleted {
+                    status: if cleanup_verified {
+                        String::from("recovered")
+                    } else {
+                        String::from("failed")
+                    },
+                    error_code: Some(if cleanup_verified {
+                        ErrorCode::DaemonStateStale
+                    } else {
+                        ErrorCode::CleanupIncomplete
+                    }),
                 },
-                error_code: Some(if cleanup_verified {
-                    ErrorCode::DaemonStateStale
-                } else {
-                    ErrorCode::CleanupIncomplete
-                }),
-            },
-        )) {
+            ),
+            "journal.op_completed",
+        ) {
             errors.push(durable_write_error("recovery_journal", err));
         }
         if cleanup_verified {
@@ -3885,9 +4137,9 @@ impl Engine {
                 }
             }
         }
-        if let Err(err) = journal.sync() {
-            errors.push(durable_write_error("recovery_journal_sync", err));
-        }
+        let _ignored = self
+            .load_runtime(journal, &store, &op.stage, now_unix)
+            .is_ok();
         Ok(Some(RecoveredOperation {
             op_id: op.op_id.clone(),
             stage: op.stage.clone(),
@@ -4014,26 +4266,6 @@ struct CaptureOutcome {
     artifacts: Vec<stage_core::evidence_v2::ArtifactRecord>,
     log_refs: Vec<String>,
     degraded: Vec<String>,
-}
-
-fn append_transition(
-    journal: &Journal,
-    now_unix: u64,
-    op_id: &str,
-    before: &StageRuntime,
-    after: &StageRuntime,
-    event: LifecycleEvent,
-) -> Result<(), StageError> {
-    journal.append(&JournalEntry::new(
-        now_unix,
-        op_id,
-        JournalEvent::Transition {
-            from: before.state,
-            to: after.state,
-            event,
-            epoch: after.epoch,
-        },
-    ))
 }
 
 fn build_provenance(

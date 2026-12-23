@@ -406,16 +406,24 @@ impl HostLease {
     pub fn try_claim(&self) -> Result<Option<HostClaimGuard>, StageError> {
         let claim_path = self.claim_path();
         let file = open_private_file(&claim_path, true)?;
-        match file.try_lock() {
-            Ok(()) => Ok(Some(HostClaimGuard {
-                file,
-                path: self.path.clone(),
-            })),
-            Err(TryLockError::WouldBlock) => Ok(None),
-            Err(TryLockError::Error(error)) => {
-                Err(io_error(format!("lock host lease claim: {error}")))
+        for attempt in 0..10 {
+            match file.try_lock() {
+                Ok(()) => {
+                    return Ok(Some(HostClaimGuard {
+                        file,
+                        path: self.path.clone(),
+                    }))
+                }
+                Err(TryLockError::WouldBlock) if attempt < 9 => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(TryLockError::WouldBlock) => return Ok(None),
+                Err(TryLockError::Error(error)) => {
+                    return Err(io_error(format!("lock host lease claim: {error}")))
+                }
             }
         }
+        Ok(None)
     }
 
     pub fn exists(&self) -> bool {

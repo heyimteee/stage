@@ -6,14 +6,14 @@ use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use stage_core::error::{ErrorCode, Phase, StageError};
-use stage_core::lifecycle::{LifecycleEvent, StageState};
+use stage_core::lifecycle::{LifecycleEvent, StageRuntime, StageState};
 use stage_core::mode::ModeId;
 
 pub const JOURNAL_SCHEMA_VERSION: u32 = 1;
 pub const IDEMPOTENCY_SCHEMA_VERSION: u32 = 1;
 pub const MAX_JOURNAL_LINE_BYTES: usize = 1024 * 1024;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum JournalEvent {
     OpCreated {
@@ -33,6 +33,14 @@ pub enum JournalEvent {
         to: StageState,
         event: LifecycleEvent,
         epoch: u64,
+        #[serde(default)]
+        runtime: Option<StageRuntime>,
+    },
+    OutcomePending {
+        outcome: Value,
+    },
+    OutcomeCommitted {
+        outcome: Value,
     },
     OpCompleted {
         status: String,
@@ -41,7 +49,7 @@ pub enum JournalEvent {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct JournalEntry {
     pub schema_version: u32,
     pub ts_unix: u64,
@@ -73,6 +81,17 @@ pub struct PendingOperation {
     pub last_phase: String,
     pub last_transition: Option<(StageState, StageState, LifecycleEvent, u64)>,
     pub created_at_unix: u64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct JournalIdempotencyRecord {
+    pub key: String,
+    pub op_id: String,
+    pub kind: String,
+    pub params_hash: String,
+    pub run_id: String,
+    pub pending: Option<Value>,
+    pub committed: Option<Value>,
 }
 
 fn journal_error(message: impl Into<String>) -> StageError {
@@ -251,6 +270,185 @@ impl Journal {
             .map_err(|error| journal_error(format!("sync journal: {error}")))
     }
 
+    pub fn append_synced(&self, entry: &JournalEntry) -> Result<(), StageError> {
+        self.append(entry)?;
+        self.sync()
+    }
+
+    pub fn replay_stage(
+        &self,
+        stage: &str,
+        _now_unix: u64,
+    ) -> Result<Option<StageRuntime>, StageError> {
+        let mut op_stages: BTreeMap<String, String> = BTreeMap::new();
+        let mut latest: Option<StageRuntime> = None;
+        for_each_journal_entry(&self.path, |entry| {
+            match &entry.event {
+                JournalEvent::OpCreated { stage, .. } => {
+                    op_stages.insert(entry.op_id.clone(), stage.clone());
+                }
+                JournalEvent::Transition {
+                    to, epoch, runtime, ..
+                } => {
+                    let entry_stage = runtime
+                        .as_ref()
+                        .map(|value| value.stage.clone())
+                        .or_else(|| op_stages.get(&entry.op_id).cloned());
+                    if entry_stage.as_deref() != Some(stage) {
+                        return Ok(());
+                    }
+                    if let Some(snapshot) = runtime {
+                        latest = Some(snapshot.clone());
+                    } else {
+                        let mut next = latest
+                            .clone()
+                            .unwrap_or_else(|| StageRuntime::new(stage, entry.ts_unix));
+                        next.state = *to;
+                        next.epoch = *epoch;
+                        next.active_op = match to {
+                            StageState::Idle | StageState::Down | StageState::Failed => None,
+                            _ => Some(entry.op_id.clone()),
+                        };
+                        next.updated_at_unix = entry.ts_unix;
+                        latest = Some(next);
+                    }
+                }
+                _ => {}
+            }
+            Ok(())
+        })?;
+        Ok(latest)
+    }
+
+    pub fn known_stages(&self) -> Result<Vec<String>, StageError> {
+        let mut stages = std::collections::BTreeSet::new();
+        for_each_journal_entry(&self.path, |entry| {
+            if let JournalEvent::OpCreated { stage, .. } = entry.event {
+                stages.insert(stage);
+            }
+            Ok(())
+        })?;
+        Ok(stages.into_iter().collect())
+    }
+
+    pub fn pending_outcome(&self, op_id: &str) -> Result<Option<Value>, StageError> {
+        let mut pending = None;
+        for_each_journal_entry(&self.path, |entry| {
+            if entry.op_id == op_id {
+                if let JournalEvent::OutcomePending { outcome } = &entry.event {
+                    pending = Some(outcome.clone());
+                }
+            }
+            Ok(())
+        })?;
+        Ok(pending)
+    }
+
+    pub fn idempotency_record(
+        &self,
+        key: &str,
+    ) -> Result<Option<JournalIdempotencyRecord>, StageError> {
+        let mut created: BTreeMap<String, (String, String, String, String)> = BTreeMap::new();
+        let mut target_op: Option<String> = None;
+        let mut pending: Option<Value> = None;
+        let mut committed: Option<Value> = None;
+        for_each_journal_entry(&self.path, |entry| {
+            match &entry.event {
+                JournalEvent::OpCreated {
+                    op_kind,
+                    run_id,
+                    params_hash,
+                    idempotency_key: Some(entry_key),
+                    ..
+                } => {
+                    created.insert(
+                        entry.op_id.clone(),
+                        (
+                            entry_key.clone(),
+                            op_kind.clone(),
+                            params_hash.clone(),
+                            run_id.clone(),
+                        ),
+                    );
+                    if entry_key == key {
+                        target_op = Some(entry.op_id.clone());
+                    }
+                }
+                JournalEvent::OutcomePending { outcome }
+                    if target_op.as_deref() == Some(entry.op_id.as_str()) =>
+                {
+                    pending = Some(outcome.clone());
+                }
+                JournalEvent::OutcomeCommitted { outcome }
+                    if target_op.as_deref() == Some(entry.op_id.as_str()) =>
+                {
+                    committed = Some(outcome.clone());
+                }
+                _ => {}
+            }
+            Ok(())
+        })?;
+        let Some(op_id) = target_op else {
+            return Ok(None);
+        };
+        let Some((entry_key, kind, params_hash, run_id)) = created.get(&op_id).cloned() else {
+            return Ok(None);
+        };
+        Ok(Some(JournalIdempotencyRecord {
+            key: entry_key,
+            op_id,
+            kind,
+            params_hash,
+            run_id,
+            pending,
+            committed,
+        }))
+    }
+
+    pub fn committed_idempotency_records(
+        &self,
+    ) -> Result<Vec<IdempotencyRecord<Value>>, StageError> {
+        let mut created: BTreeMap<String, (String, String, String, String, String)> =
+            BTreeMap::new();
+        let mut records: BTreeMap<String, IdempotencyRecord<Value>> = BTreeMap::new();
+        for_each_journal_entry(&self.path, |entry| {
+            match entry.event {
+                JournalEvent::OpCreated {
+                    op_kind,
+                    stage,
+                    run_id,
+                    params_hash,
+                    idempotency_key: Some(key),
+                    ..
+                } => {
+                    created.insert(entry.op_id, (key, op_kind, params_hash, run_id, stage));
+                }
+                JournalEvent::OutcomeCommitted { outcome } => {
+                    let Some((key, kind, params_hash, _run_id, _stage)) =
+                        created.get(&entry.op_id).cloned()
+                    else {
+                        return Ok(());
+                    };
+                    records.insert(
+                        key.clone(),
+                        IdempotencyRecord {
+                            schema_version: IDEMPOTENCY_SCHEMA_VERSION,
+                            key,
+                            op_id: entry.op_id.clone(),
+                            kind,
+                            params_hash,
+                            completed_at_unix: entry.ts_unix,
+                            outcome,
+                        },
+                    );
+                }
+                _ => {}
+            }
+            Ok(())
+        })?;
+        Ok(records.into_values().collect())
+    }
+
     pub fn read_all(&self) -> Result<Vec<JournalEntry>, StageError> {
         let mut entries = Vec::new();
         for_each_journal_entry(&self.path, |entry| {
@@ -296,12 +494,14 @@ impl Journal {
                     to,
                     event,
                     epoch,
+                    ..
                 } => {
                     if let Some(op) = pending.iter_mut().find(|op| op.op_id == entry.op_id) {
                         op.last_transition = Some((from, to, event, epoch));
                     }
                 }
-                JournalEvent::OpCompleted { .. } => {
+                JournalEvent::OutcomePending { .. } => {}
+                JournalEvent::OutcomeCommitted { .. } | JournalEvent::OpCompleted { .. } => {
                     pending.retain(|op| op.op_id != entry.op_id);
                 }
             }
@@ -375,6 +575,73 @@ impl IdempotencyLedger {
                     format!("idempotency record for key is corrupt: {error}"),
                 )
             })
+    }
+
+    pub fn materialize_from_journal(&self, journal: &Journal) -> Result<(), StageError> {
+        let records = journal.committed_idempotency_records()?;
+        let mut map = BTreeMap::new();
+        for record in records {
+            let value = serde_json::to_value(&record)
+                .map_err(|error| journal_error(format!("serialize idempotency record: {error}")))?;
+            map.insert(record.key.clone(), value);
+        }
+        self.write_map(&map)?;
+        Ok(())
+    }
+
+    fn write_map(&self, map: &BTreeMap<String, Value>) -> Result<(), StageError> {
+        if let Some(parent) = self.path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).map_err(|error| {
+                    journal_error(format!("create idempotency directory: {error}"))
+                })?;
+            }
+        }
+        let mut text = serde_json::to_string_pretty(map)
+            .map_err(|error| journal_error(format!("render idempotency ledger: {error}")))?;
+        text.push('\n');
+        let tmp = self
+            .path
+            .with_file_name(format!(".idempotency.tmp-{}", std::process::id()));
+        {
+            let mut options = OpenOptions::new();
+            options.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let mut file = options
+                .open(&tmp)
+                .map_err(|error| journal_error(format!("create idempotency temp: {error}")))?;
+            file.write_all(text.as_bytes())
+                .map_err(|error| journal_error(format!("write idempotency ledger: {error}")))?;
+            file.sync_all()
+                .map_err(|error| journal_error(format!("sync idempotency ledger: {error}")))?;
+        }
+        if let Err(error) = fs::rename(&tmp, &self.path) {
+            if let Err(cleanup_error) = fs::remove_file(&tmp) {
+                if cleanup_error.kind() != std::io::ErrorKind::NotFound {
+                    return Err(journal_error(format!(
+                        "publish idempotency ledger: {error}; clean temp: {cleanup_error}"
+                    )));
+                }
+            }
+            return Err(journal_error(format!(
+                "publish idempotency ledger: {error}"
+            )));
+        }
+        if let Some(parent) = self.path.parent() {
+            if !parent.as_os_str().is_empty() {
+                let dir = fs::File::open(parent).map_err(|error| {
+                    journal_error(format!("open idempotency directory for sync: {error}"))
+                })?;
+                dir.sync_all().map_err(|error| {
+                    journal_error(format!("sync idempotency directory: {error}"))
+                })?;
+            }
+        }
+        Ok(())
     }
 
     pub fn record<T: Serialize>(
