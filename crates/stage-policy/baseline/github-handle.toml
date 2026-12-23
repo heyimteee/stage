@@ -19,21 +19,6 @@ pattern = "heyimteee"
 count = 1
 
 [[finding]]
-path = "docs/HANDOFF.md"
-pattern = "heyimteee"
-count = 1
-
-[[finding]]
-path = "docs/SHADOW-PHASE2-GLANCE.md"
-pattern = "heyimteee"
-count = 5
-
-[[finding]]
-path = "docs/SHADOW-SPEC.md"
-pattern = "heyimteee"
-count = 5
-
-[[finding]]
 path = "docs/STANDALONE-ARCHITECTURE.md"
 pattern = "heyimteee"
 count = 1

@@ -39,11 +39,6 @@ pattern = "macbook"
 count = 1
 
 [[finding]]
-path = "docs/SPEC.md"
-pattern = "macbook"
-count = 1
-
-[[finding]]
 path = "stage.example.toml"
 pattern = "macbook"
 count = 1

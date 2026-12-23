@@ -9,11 +9,6 @@ pattern = "csrutil"
 count = 1
 
 [[finding]]
-path = "docs/plan/SUBAGENT-BRIEF.md"
-pattern = "csrutil"
-count = 1
-
-[[finding]]
 path = "docs/plan/areas/01-error-model.md"
 pattern = "csrutil"
 count = 5
