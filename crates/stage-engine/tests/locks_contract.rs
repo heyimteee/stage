@@ -219,11 +219,15 @@ fn concurrent_host_lease_and_stage_lock_acquire_have_single_winner() {
     let host_path = root.join("host.lease.json");
     let contenders = 8usize;
     let barrier = Arc::new(Barrier::new(contenders));
+    let release = Arc::new(Barrier::new(2));
+    let (sender, receiver) = std::sync::mpsc::channel();
     let mut handles = Vec::new();
     for index in 0..contenders {
         let path = host_path.clone();
         let barrier = barrier.clone();
+        let release = release.clone();
         let probe = probe.clone();
+        let sender = sender.clone();
         handles.push(std::thread::spawn(move || {
             let lease = HostLease::new(&path);
             barrier.wait();
@@ -239,18 +243,22 @@ fn concurrent_host_lease_and_stage_lock_acquire_have_single_winner() {
             );
             match result {
                 Ok(holder) => {
-                    std::thread::sleep(std::time::Duration::from_millis(80));
+                    sender.send(Ok(holder.owner.clone())).unwrap();
+                    release.wait();
                     lease.release(&holder.owner, &holder.op_id).unwrap();
-                    Ok(holder.owner)
                 }
-                Err(error) => Err(error.code),
+                Err(error) => {
+                    sender.send(Err(error.code)).unwrap();
+                }
             }
         }));
     }
-    let results: Vec<_> = handles
-        .into_iter()
-        .map(|handle| handle.join().unwrap())
-        .collect();
+    drop(sender);
+    let results: Vec<_> = (0..contenders).map(|_| receiver.recv().unwrap()).collect();
+    release.wait();
+    for handle in handles {
+        handle.join().unwrap();
+    }
     let winners = results.iter().filter(|result| result.is_ok()).count();
     let conflicts = results
         .iter()

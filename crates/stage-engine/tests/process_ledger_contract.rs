@@ -86,7 +86,6 @@ fn ledger_stop_live_kills_verified_process_groups_and_ignores_pid_reuse() {
         .unwrap();
     assert!(report.stopped.contains(&pid), "{report:?}");
     assert!(!report.remaining.contains(&pid));
-    std::thread::sleep(Duration::from_millis(100));
     assert!(!alive(pid), "ledger-managed process {pid} survived");
     let still_live = ledger.live_processes(&SystemProcessProbe).unwrap();
     assert!(still_live
@@ -112,7 +111,6 @@ fn ledger_stop_live_kills_verified_process_groups_and_ignores_pid_reuse() {
         .stop_live(Some(ProcessKind::Watchdog), &SystemProcessProbe, 200)
         .unwrap();
     assert!(watchdog_report.stopped.contains(&watchdog));
-    std::thread::sleep(Duration::from_millis(100));
     assert!(!alive(watchdog));
     let entries = ledger.read_all().unwrap();
     assert!(entries
@@ -189,14 +187,13 @@ fn unidentifiable_ledger_records_are_never_reported_or_killed() {
 #[test]
 fn stop_live_waits_for_whole_group_to_die_after_term_and_kill() {
     let root = temp_root("drain-group");
-    let child_pid_file = root.join("child.pid");
     let script = root.join("graceful-leader.sh");
-    let mut script_body = String::from(
-        "#!/bin/sh\ntrap 'exit 0' TERM\nsh -c 'trap \"\" TERM; sleep 30' &\necho $! > \"",
-    );
-    script_body.push_str(&child_pid_file.to_string_lossy());
-    script_body.push_str("\"\nwait\n");
-    fs::write(&script, script_body).unwrap();
+    fs::write(
+        &script,
+        "#!/bin/sh\ntrap 'exit 0' TERM\nsh -c 'trap \"\" TERM; sleep 30' &\necho $!\nwait\n",
+    )
+    .unwrap();
+    use std::io::{BufRead, BufReader};
     use std::os::unix::fs::PermissionsExt;
     fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
     let mut leader = {
@@ -204,6 +201,7 @@ fn stop_live_waits_for_whole_group_to_die_after_term_and_kill() {
         for attempt in 0..40 {
             let mut command = Command::new(&script);
             command.process_group(0);
+            command.stdout(std::process::Stdio::piped());
             match command.spawn() {
                 Ok(child) => {
                     spawned = Some(child);
@@ -214,6 +212,10 @@ fn stop_live_waits_for_whole_group_to_die_after_term_and_kill() {
                         && (error.kind() == std::io::ErrorKind::ExecutableFileBusy
                             || error.raw_os_error() == Some(26)) =>
                 {
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "bounded spawn retry backoff on transient ETXTBSY after writing a test script"
+                    )]
                     std::thread::sleep(Duration::from_millis(5));
                 }
                 Err(error) => panic!("spawn leader: {error}"),
@@ -223,15 +225,10 @@ fn stop_live_waits_for_whole_group_to_die_after_term_and_kill() {
     };
     let pid = leader.id();
     let identity = SystemProcessProbe.start_identity(pid);
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while !child_pid_file.exists() && std::time::Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    let child_pid: u32 = fs::read_to_string(&child_pid_file)
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
+    let stdout = leader.stdout.take().unwrap();
+    let mut line = String::new();
+    BufReader::new(stdout).read_line(&mut line).unwrap();
+    let child_pid: u32 = line.trim().parse().unwrap();
     let ledger = ProcessLedger::new(root.join("processes.jsonl"));
     ledger
         .append(&record(pid, pid, identity, ProcessKind::Job))
@@ -240,7 +237,6 @@ fn stop_live_waits_for_whole_group_to_die_after_term_and_kill() {
         .stop_live(Some(ProcessKind::Job), &SystemProcessProbe, 150)
         .unwrap();
     assert!(report.stopped.contains(&pid), "{report:?}");
-    std::thread::sleep(Duration::from_millis(100));
     assert!(
         !alive(child_pid),
         "group member {child_pid} survived TERM/KILL drain"
@@ -285,7 +281,6 @@ fn stop_live_owned_records_uses_provided_snapshot_without_reread() {
         )
         .unwrap();
     assert!(report.stopped.contains(&pid), "{report:?}");
-    std::thread::sleep(Duration::from_millis(100));
     assert!(!alive(pid));
     drop(child.wait());
     let _ignored = fs::remove_dir_all(&root);

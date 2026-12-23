@@ -405,7 +405,7 @@ tests:
     ));
     env.write_script(
         "tests/long.sh",
-        "#!/bin/sh\nset -eu\nsleep 30 &\necho $! > \"$PID_FILE\"\nwait\n",
+        "#!/bin/sh\nset -eu\nsleep 30 &\necho $! > \"$PID_FILE\"\nprintf 'ready\\n' > \"$PID_FILE.ready\"\nwait\n",
     );
     env.write_script(
         "scripts/teardown.sh",
@@ -417,7 +417,17 @@ tests:
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    std::thread::sleep(std::time::Duration::from_millis(500));
+    let ready = pid_file.with_extension("pid.ready");
+    {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !ready.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "test process did not signal ready"
+            );
+            std::thread::yield_now();
+        }
+    }
     let status = Command::new("kill")
         .arg("-INT")
         .arg(child.id().to_string())
@@ -450,16 +460,15 @@ tests:
     assert!(logs.contains("teardown-ran"));
     if let Ok(text) = fs::read_to_string(&pid_file) {
         if let Ok(pid) = text.trim().parse::<u32>() {
-            std::thread::sleep(std::time::Duration::from_millis(100));
-            let alive = Command::new("kill")
-                .arg("-0")
-                .arg(pid.to_string())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .map(|status| status.success())
-                .unwrap_or(false);
-            assert!(!alive, "cancelled child process survived");
+            use stage_engine::platform::{ProcessProbe, SystemProcessProbe};
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while SystemProcessProbe.alive(pid) {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "cancelled child process survived"
+                );
+                std::thread::yield_now();
+            }
         }
     }
     assert!(!env.evidence_root().join("host.lease.json").exists());

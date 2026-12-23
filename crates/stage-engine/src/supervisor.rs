@@ -387,6 +387,10 @@ impl ProcessLedger {
         self.stop_live_with_records(&records, kind, scope, probe, grace_ms)
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "process grace-period polling and ETXTBSY retry backoff"
+    )]
     fn stop_live_with_records(
         &self,
         records: &[ProcessLedgerRecord],
@@ -560,6 +564,10 @@ fn group_alive(pgid: u32) -> bool {
         .unwrap_or(false)
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "process grace-period polling and ETXTBSY retry backoff"
+)]
 fn drain_group(pgid: u32, grace_ms: u64) -> bool {
     if !group_alive(pgid) {
         return false;
@@ -579,6 +587,10 @@ fn drain_group(pgid: u32, grace_ms: u64) -> bool {
     !group_alive(pgid)
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "process grace-period polling and ETXTBSY retry backoff"
+)]
 fn terminate_group(child: &mut Child, grace_ms: u64) -> Result<ExitStatus, StageError> {
     let pid = child.id();
     send_group_signal(pid, "TERM");
@@ -684,6 +696,10 @@ fn argv_hash(argv: &[String]) -> String {
 }
 
 impl ProcessSupervisor for LocalSupervisor {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "process grace-period polling and ETXTBSY retry backoff"
+    )]
     fn run(
         &self,
         spec: &ProcessSpec,

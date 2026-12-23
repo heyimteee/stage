@@ -803,7 +803,6 @@ tests:
 
 #[test]
 fn cancellation_kills_process_tree_runs_teardown_exits_9_and_preserves_cleanup() {
-    use std::sync::atomic::AtomicBool;
     let yaml = r#"
 version: 1
 name: demo
@@ -823,7 +822,7 @@ tests:
       - path: reports/child.pid
         required: true
 "#;
-    let script = "#!/bin/sh\nset -eu\nmkdir -p \"$STAGE_WORKSPACE/reports\"\nsleep 30 &\necho $! > \"$STAGE_WORKSPACE/reports/child.pid\"\nwait\n";
+    let script = "#!/bin/sh\nset -eu\nmkdir -p \"$STAGE_WORKSPACE/reports\"\nsleep 30 &\necho $! > \"$STAGE_WORKSPACE/reports/child.pid\"\nprintf 'ready\\n' > \"$STAGE_WORKSPACE/reports/ready\"\nwait\n";
     let (root, _project, loaded) = project_with(
         "cancel",
         yaml,
@@ -839,20 +838,17 @@ tests:
     let platform = FakePlatform::new(1_790_000_800);
     let roots = EngineRoots::under(&root);
     let engine = Engine::new(roots.clone(), platform.bundle());
-    let flag = std::sync::Arc::new(AtomicBool::new(false));
-    let setter = flag.clone();
-    let handle = std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(150));
-        setter.store(true, std::sync::atomic::Ordering::SeqCst);
-    });
-    let cancel_flag = flag.clone();
-    let cancel: std::sync::Arc<dyn Fn() -> bool + Send + Sync> =
-        std::sync::Arc::new(move || cancel_flag.load(std::sync::atomic::Ordering::SeqCst));
     let run_id = "run-20261220T153800Z-a1b2c3d4";
+    let ready_path = roots
+        .run_root(run_id)
+        .unwrap()
+        .join("workspace/reports/ready");
+    let cancel_ready = ready_path.clone();
+    let cancel: std::sync::Arc<dyn Fn() -> bool + Send + Sync> =
+        std::sync::Arc::new(move || cancel_ready.exists());
     let mut req = request(run_id, &loaded, plan, ModeId::Twin);
     req.cancel = Some(cancel);
     let outcome = engine.run_test(&req).unwrap();
-    handle.join().unwrap();
     assert!(!outcome.envelope.ok);
     assert_eq!(outcome.envelope.exit_code(), 9);
     assert_eq!(outcome.verdict.rc, i32::from(outcome.envelope.exit_code()));
@@ -1308,7 +1304,6 @@ tests:
 #[test]
 fn cancel_with_cleanup_failure_exits_70_preserves_cancelled_work_and_retains_lease() {
     use stage_testkit::FakeFaults;
-    use std::sync::atomic::AtomicBool;
     let yaml = r#"
 version: 1
 name: demo
@@ -1323,7 +1318,10 @@ tests:
     let (root, _project, loaded) = project_with(
         "cancel-cleanup-fail",
         yaml,
-        &[("tests/long.sh", "#!/bin/sh\nexec sleep 30\n")],
+        &[(
+            "tests/long.sh",
+            "#!/bin/sh\nset -eu\nprintf 'ready\\n' > \"$STAGE_WORKSPACE/ready\"\nexec sleep 30\n",
+        )],
     );
     let plan = plan_for(&loaded, ModeId::Twin);
     let platform = FakePlatform::new(1_790_002_500);
@@ -1333,20 +1331,14 @@ tests:
     });
     let roots = EngineRoots::under(&root);
     let engine = Engine::new(roots.clone(), platform.bundle());
-    let flag = std::sync::Arc::new(AtomicBool::new(false));
-    let setter = flag.clone();
-    let handle = std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(150));
-        setter.store(true, std::sync::atomic::Ordering::SeqCst);
-    });
-    let cancel_flag = flag.clone();
-    let cancel: std::sync::Arc<dyn Fn() -> bool + Send + Sync> =
-        std::sync::Arc::new(move || cancel_flag.load(std::sync::atomic::Ordering::SeqCst));
     let run_id = "run-20261220T154700Z-a1b2c3d4";
+    let ready_path = roots.run_root(run_id).unwrap().join("workspace/ready");
+    let cancel_ready = ready_path.clone();
+    let cancel: std::sync::Arc<dyn Fn() -> bool + Send + Sync> =
+        std::sync::Arc::new(move || cancel_ready.exists());
     let mut req = request(run_id, &loaded, plan, ModeId::Twin);
     req.cancel = Some(cancel);
     let outcome = engine.run_test(&req).unwrap();
-    handle.join().unwrap();
     assert_eq!(outcome.envelope.exit_code(), 70);
     assert_eq!(outcome.verdict.rc, i32::from(outcome.envelope.exit_code()));
     assert_eq!(outcome.verdict.result, RunResult::Cancelled);
@@ -1449,9 +1441,8 @@ tests:
     .unwrap();
     let pid_text = artifact_text(&bundle_path, &manifest, "reports/survivor.pid");
     let pid: u32 = pid_text.trim().parse().unwrap();
-    std::thread::sleep(std::time::Duration::from_millis(100));
     assert!(
-        !pid_alive(pid),
+        !platform.bundle().probe.alive(pid),
         "background survivor {pid} survived the run"
     );
     let ledger =
@@ -1547,7 +1538,6 @@ fn cleanup_stop_jobs_and_watchdogs_are_scoped_to_current_owner() {
             .any(|(step, status)| step == "stop_watchdogs" && status == "Ok"),
         "{steps:?}"
     );
-    std::thread::sleep(std::time::Duration::from_millis(100));
     for pid in &owned {
         assert!(
             !platform.bundle().probe.alive(*pid),

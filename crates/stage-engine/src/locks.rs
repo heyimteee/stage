@@ -508,6 +508,10 @@ impl HostLease {
         probe_claim_lock(&self.claim_path())
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "bounded lock-contention retry backoff"
+    )]
     pub fn try_claim(&self) -> Result<Option<HostClaimGuard>, StageError> {
         let claim_path = self.claim_path();
         let file = open_private_file(&claim_path, true)?;
@@ -536,6 +540,10 @@ impl HostLease {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "bounded lock-contention retry backoff"
+    )]
     pub fn acquire(
         &self,
         owner: &str,
@@ -815,6 +823,10 @@ impl StageLock {
         }
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "bounded lock-contention retry backoff"
+    )]
     pub fn acquire(
         &self,
         owner: &str,

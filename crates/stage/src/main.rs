@@ -2569,6 +2569,10 @@ fn expand_includes(f: &std::path::Path, depth: u32) -> Result<String> {
     Ok(out)
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "production wait and retry polling backoff"
+)]
 fn wait_runner(cfg: &Config, secs: u64) -> Result<()> {
     let start = Instant::now();
     loop {
@@ -2593,6 +2597,10 @@ fn stage_locked(cfg: &Config) -> Result<bool> {
 }
 
 /// Unlock the stage if it is locked; verified afterwards.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "production wait and retry polling backoff"
+)]
 fn ensure_unlocked(cfg: &Config) -> Result<bool> {
     if !stage_locked(cfg)? {
         return Ok(false);
@@ -2610,6 +2618,10 @@ fn ensure_unlocked(cfg: &Config) -> Result<bool> {
 /// Privacy prompts ("X would like to control this Mac") in the stage's foreground change which
 /// app owns the menu bar and disturb focus-sensitive tests. Deny every queued one (they cascade
 /// 29 pt apart; Deny sits at +413,+149 pt from the dialog's origin) and report how many.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "production wait and retry polling backoff"
+)]
 fn clear_prompts(cfg: &Config) -> Result<u32> {
     let mut denied = 0;
     for _ in 0..60 {
@@ -2698,6 +2710,10 @@ fn stage_login_epoch(cfg: &Config) -> Result<Option<u64>> {
 /// Dismiss the system alerts a stage login re-posts ("App Background Activity", "Extensions
 /// Added": they persist even under Do Not Disturb; SPEC fact 19): hover the top alert and click its
 /// close button, which sits at the same place for each next alert. Verified by the window list.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "production wait and retry polling backoff"
+)]
 fn clear_notifications(cfg: &Config) -> Result<u32> {
     let mut dismissed = 0;
     for _ in 0..25 {
@@ -2755,6 +2771,10 @@ fn restore_front(cfg: &Config) -> Result<()> {
     Ok(())
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "production wait and retry polling backoff"
+)]
 fn cmd_up(cfg: &Config) -> Result<Value> {
     let tag = stage_core::stamp();
     let state_before = machine_state(cfg)?;
@@ -2973,6 +2993,10 @@ pub fn running_jobs(cfg: &Config) -> Result<Vec<String>> {
         .collect())
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "production wait and retry polling backoff"
+)]
 fn cmd_down(cfg: &Config, force: bool) -> Result<Value> {
     if !force {
         let jobs = running_jobs(cfg)?;

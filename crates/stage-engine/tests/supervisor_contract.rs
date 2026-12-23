@@ -6,9 +6,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::thread;
 use std::time::{Duration, Instant};
 
 fn temp_root(name: &str) -> PathBuf {
@@ -37,14 +35,8 @@ fn write_script(root: &Path, name: &str, body: &str) -> PathBuf {
 }
 
 fn alive(pid: u32) -> bool {
-    Command::new("kill")
-        .arg("-0")
-        .arg(pid.to_string())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map(|status| status.success())
-        .unwrap_or(false)
+    use stage_engine::platform::ProcessProbe;
+    stage_engine::platform::SystemProcessProbe.alive(pid)
 }
 
 #[test]
@@ -84,7 +76,6 @@ fn local_supervisor_runs_argv_exactly_captures_exit_and_bounds_timeout() {
     assert!(root.join("out.stderr").is_file());
     if let Ok(text) = fs::read_to_string(&pid_file) {
         if let Ok(pid) = text.trim().parse::<u32>() {
-            thread::sleep(Duration::from_millis(100));
             let _ignored = Command::new("kill")
                 .arg("-KILL")
                 .arg(format!("-{pid}"))
@@ -125,16 +116,17 @@ fn local_supervisor_runs_argv_exactly_captures_exit_and_bounds_timeout() {
 #[test]
 fn local_supervisor_cancel_kills_process_group_and_sets_cancelled() {
     let root = temp_root("cancel");
-    let script = write_script(&root, "sleep.sh", "#!/bin/sh\nsleep 30\n");
-    let cancel = Arc::new(AtomicBool::new(false));
-    let cancel_thread = cancel.clone();
-    let handle = thread::spawn(move || {
-        thread::sleep(Duration::from_millis(80));
-        cancel_thread.store(true, Ordering::SeqCst);
-    });
+    let ready = root.join("cancel.ready");
+    let mut script_body = String::from("#!/bin/sh\nprintf 'ready\\n' > \"");
+    script_body.push_str(&ready.to_string_lossy());
+    script_body.push_str("\"\nexec sleep 30\n");
+    let script = write_script(&root, "sleep.sh", &script_body);
     let supervisor = LocalSupervisor::new();
     let spec = ProcessSpec {
-        argv: vec![script.to_string_lossy().into_owned()],
+        argv: vec![
+            script.to_string_lossy().into_owned(),
+            ready.to_string_lossy().into_owned(),
+        ],
         cwd: Some(root.clone()),
         env: BTreeMap::new(),
         timeout_ms: 10_000,
@@ -144,10 +136,8 @@ fn local_supervisor_cancel_kills_process_group_and_sets_cancelled() {
         ledger: None,
     };
     let started = Instant::now();
-    let result = supervisor
-        .run(&spec, &|| cancel.load(Ordering::SeqCst))
-        .unwrap();
-    handle.join().unwrap();
+    let cancel_ready = ready.clone();
+    let result = supervisor.run(&spec, &|| cancel_ready.exists()).unwrap();
     assert!(result.cancelled);
     assert!(!result.timed_out);
     assert!(started.elapsed() < Duration::from_secs(5));
@@ -185,7 +175,6 @@ fn local_supervisor_drains_background_survivors_on_normal_exit() {
         .trim()
         .parse()
         .unwrap();
-    thread::sleep(Duration::from_millis(100));
     assert!(
         !alive(pid),
         "background survivor {pid} survived normal exit drain"
@@ -313,7 +302,6 @@ fn supervisor_refuses_to_run_ledgered_process_without_start_identity() {
     let supervisor = LocalSupervisor::with_probe(Arc::new(NoIdentity));
     let error = supervisor.run(&spec, &|| false).unwrap_err();
     assert_eq!(error.code, stage_core::error::ErrorCode::HostCommandFailed);
-    thread::sleep(Duration::from_millis(100));
     if let Ok(text) = fs::read_to_string(&pid_file) {
         if let Ok(pid) = text.trim().parse::<u32>() {
             assert!(!alive(pid), "unidentified process {pid} survived refusal");

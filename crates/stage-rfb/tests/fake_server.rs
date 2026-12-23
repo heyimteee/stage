@@ -13,7 +13,7 @@ use num_traits::One;
 use stage_rfb::{Credentials, Error, Viewer};
 use std::io::{Cursor, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -50,6 +50,14 @@ struct ServerState {
     client_init: Mutex<Option<u8>>,
     creds: Mutex<Option<(String, String)>>,
     events: Mutex<Vec<Ev>>,
+    events_cv: Condvar,
+}
+
+impl ServerState {
+    fn push_event(&self, event: Ev) {
+        self.events.lock().unwrap().push(event);
+        self.events_cv.notify_all();
+    }
 }
 
 struct ServerOptions {
@@ -258,7 +266,7 @@ fn server_thread(stream: TcpStream, state: Arc<ServerState>, opts: ServerOptions
                 }
                 let mut full = vec![0u8];
                 full.extend_from_slice(&rest);
-                state.events.lock().unwrap().push(Ev::SetPixelFormat(full));
+                state.push_event(Ev::SetPixelFormat(full));
             }
             2 => {
                 let mut rest = [0u8; 7];
@@ -267,7 +275,7 @@ fn server_thread(stream: TcpStream, state: Arc<ServerState>, opts: ServerOptions
                 }
                 let mut full = vec![2u8];
                 full.extend_from_slice(&rest);
-                state.events.lock().unwrap().push(Ev::SetEncodings(full));
+                state.push_event(Ev::SetEncodings(full));
                 if opts.close_after_settings {
                     return;
                 }
@@ -282,7 +290,7 @@ fn server_thread(stream: TcpStream, state: Arc<ServerState>, opts: ServerOptions
                 let y = u16::from_be_bytes([rest[3], rest[4]]);
                 let w = u16::from_be_bytes([rest[5], rest[6]]);
                 let h = u16::from_be_bytes([rest[7], rest[8]]);
-                state.events.lock().unwrap().push(Ev::UpdateRequest {
+                state.push_event(Ev::UpdateRequest {
                     incremental,
                     x,
                     y,
@@ -305,7 +313,7 @@ fn server_thread(stream: TcpStream, state: Arc<ServerState>, opts: ServerOptions
                     return;
                 }
                 let keysym = u32::from_be_bytes([rest[3], rest[4], rest[5], rest[6]]);
-                state.events.lock().unwrap().push(Ev::Key {
+                state.push_event(Ev::Key {
                     down: rest[0] != 0,
                     keysym,
                 });
@@ -317,7 +325,7 @@ fn server_thread(stream: TcpStream, state: Arc<ServerState>, opts: ServerOptions
                 }
                 let x = u16::from_be_bytes([rest[1], rest[2]]);
                 let y = u16::from_be_bytes([rest[3], rest[4]]);
-                state.events.lock().unwrap().push(Ev::Pointer {
+                state.push_event(Ev::Pointer {
                     x,
                     y,
                     buttons: rest[0],
@@ -355,15 +363,17 @@ impl FakeServer {
         F: FnMut(&[Ev]) -> bool,
     {
         let deadline = Instant::now() + Duration::from_secs(5);
+        let mut guard = self.state.events.lock().unwrap();
         loop {
-            let evs = self.events();
-            if pred(&evs) {
+            if pred(&guard) {
                 return;
             }
-            if Instant::now() >= deadline {
-                panic!("timed out waiting for {what}; events so far: {evs:?}");
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                panic!("timed out waiting for {what}; events so far: {guard:?}");
             }
-            thread::sleep(Duration::from_millis(10));
+            let (next, _) = self.state.events_cv.wait_timeout(guard, remaining).unwrap();
+            guard = next;
         }
     }
 
@@ -657,7 +667,7 @@ fn server_close_marks_viewer_dead() {
             Instant::now() < deadline,
             "viewer still alive after server close"
         );
-        thread::sleep(Duration::from_millis(10));
+        thread::yield_now();
     }
 
     match viewer.capture(Duration::from_millis(500)) {

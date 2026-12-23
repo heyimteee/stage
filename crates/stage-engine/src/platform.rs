@@ -158,6 +158,10 @@ impl Clock for SystemClock {
             .unwrap_or(0)
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "wall-clock implementation of Clock::sleep_ms"
+    )]
     fn sleep_ms(&self, ms: u64) {
         std::thread::sleep(std::time::Duration::from_millis(ms));
     }
