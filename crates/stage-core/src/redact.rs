@@ -20,61 +20,62 @@ pub struct Redactor {
     known_secrets: Vec<String>,
 }
 
-fn bearer_header_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r"(?i)(authorization\s*[:=]\s*bearer\s+)[A-Za-z0-9._~+/=-]+")
-            .expect("bearer header regex")
-    })
+fn bearer_header_re() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)(authorization\s*[:=]\s*bearer\s+)[A-Za-z0-9._~+/=-]+").ok())
+        .as_ref()
 }
 
-fn bearer_any_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]+").expect("bearer regex"))
+fn bearer_any_re() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]+").ok())
+        .as_ref()
 }
 
-fn sk_secret_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?i)\bsk[-_][A-Za-z0-9._-]{3,}").expect("sk regex"))
+fn sk_secret_re() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)\bsk[-_][A-Za-z0-9._-]{3,}").ok())
+        .as_ref()
 }
 
-fn secret_kv_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
+fn secret_kv_re() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(r#"(?i)\b([A-Za-z0-9_-]*(?:password|passwd|secret|token)[A-Za-z0-9_-]*)("?)(\s*[:=]\s*|\s+)("[^"]*"|'[^']*'|[^\s,;}\]]+)"#)
-            .expect("secret key-value regex")
+            .ok()
     })
+    .as_ref()
 }
 
-fn api_key_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
+fn api_key_re() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(r#"(?i)\b(x[-_]?api[-_]?key|api[ _-]?key|apikey)\b("?)(\s*[:=]\s*|\s+)("[^"]*"|'[^']*'|[^\s,;}\]]+)"#)
-            .expect("api key regex")
+            .ok()
     })
+    .as_ref()
 }
 
-fn temp_path_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
+fn temp_path_re() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r#"(?:/private)?(?:/tmp/[^\s"',;)}\]]+|/var/folders/[^\s"',;)}\]]+)"#)
-            .expect("temp path regex")
+        Regex::new(r#"(?:/private)?(?:/tmp/[^\s"',;)}\]]+|/var/folders/[^\s"',;)}\]]+)"#).ok()
     })
+    .as_ref()
 }
 
-fn private_host_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
+fn private_host_re() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(?i)\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}|169\.254\.\d{1,3}\.\d{1,3})\b")
-            .expect("private host regex")
+        Regex::new(r"(?i)\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}|169\.254\.\d{1,3}\.\d{1,3})\b").ok()
     })
+    .as_ref()
 }
 
-fn email_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b").expect("email regex")
-    })
+fn email_re() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b").ok())
+        .as_ref()
 }
 
 fn sensitive_key(key: &str) -> bool {
@@ -163,23 +164,26 @@ impl Redactor {
                 *counts.entry(String::from("home_path")).or_insert(0) += occurrences;
             }
         }
-        let temp = temp_path_re();
-        if temp.is_match(&out) {
-            let occurrences = temp.find_iter(&out).count() as u64;
-            out = temp.replace_all(&out, "<TMP>").into_owned();
-            *counts.entry(String::from("temp_path")).or_insert(0) += occurrences;
+        if let Some(temp) = temp_path_re() {
+            if temp.is_match(&out) {
+                let occurrences = temp.find_iter(&out).count() as u64;
+                out = temp.replace_all(&out, "<TMP>").into_owned();
+                *counts.entry(String::from("temp_path")).or_insert(0) += occurrences;
+            }
         }
-        let host = private_host_re();
-        if host.is_match(&out) {
-            let occurrences = host.find_iter(&out).count() as u64;
-            out = host.replace_all(&out, "<STAGE_HOST>").into_owned();
-            *counts.entry(String::from("host_address")).or_insert(0) += occurrences;
+        if let Some(host) = private_host_re() {
+            if host.is_match(&out) {
+                let occurrences = host.find_iter(&out).count() as u64;
+                out = host.replace_all(&out, "<STAGE_HOST>").into_owned();
+                *counts.entry(String::from("host_address")).or_insert(0) += occurrences;
+            }
         }
-        let email = email_re();
-        if email.is_match(&out) {
-            let occurrences = email.find_iter(&out).count() as u64;
-            out = email.replace_all(&out, "<STAGE_HOST>").into_owned();
-            *counts.entry(String::from("email")).or_insert(0) += occurrences;
+        if let Some(email) = email_re() {
+            if email.is_match(&out) {
+                let occurrences = email.find_iter(&out).count() as u64;
+                out = email.replace_all(&out, "<STAGE_HOST>").into_owned();
+                *counts.entry(String::from("email")).or_insert(0) += occurrences;
+            }
         }
         for user in &self.user_res {
             if user.is_match(&out) {
@@ -188,7 +192,7 @@ impl Redactor {
                 *counts.entry(String::from("user")).or_insert(0) += occurrences;
             }
         }
-        let rules: [(&str, &Regex, &str); 5] = [
+        let rules: [(&str, Option<&Regex>, &str); 5] = [
             ("bearer_header", bearer_header_re(), "${1}<REDACTED>"),
             ("bearer", bearer_any_re(), "Bearer <REDACTED>"),
             ("sk_key", sk_secret_re(), "<REDACTED>"),
@@ -196,6 +200,9 @@ impl Redactor {
             ("api_key", api_key_re(), "${1}${2}${3}<REDACTED>"),
         ];
         for (name, regex, replacement) in rules {
+            let Some(regex) = regex else {
+                continue;
+            };
             if regex.is_match(&out) {
                 let occurrences = regex.find_iter(&out).count() as u64;
                 out = regex.replace_all(&out, replacement).into_owned();
@@ -246,6 +253,26 @@ impl Redactor {
         (result, counts)
     }
 
+    pub fn scrub_text_values(&self, value: &Value) -> Value {
+        match value {
+            Value::String(text) => Value::String(self.scrub_str(text)),
+            Value::Array(items) => Value::Array(
+                items
+                    .iter()
+                    .map(|item| self.scrub_text_values(item))
+                    .collect(),
+            ),
+            Value::Object(object) => {
+                let mut out = Map::new();
+                for (key, item) in object {
+                    out.insert(key.clone(), self.scrub_text_values(item));
+                }
+                Value::Object(out)
+            }
+            other => other.clone(),
+        }
+    }
+
     pub fn scrub_with_report(&self, value: &Value, applied_at: u64) -> (Value, RedactionReport) {
         let (scrubbed, counts_by_rule) = self.scrub_value_counted(value);
         (
@@ -280,12 +307,12 @@ mod tests {
 
     #[test]
     fn shared_redactor_scrubs_all_rule_families_with_report() {
-        let redactor = Redactor::for_single_user("alice", "/Users/alice")
+        let redactor = Redactor::for_single_user("local-user", "/Users/local-user")
             .with_known_secrets(&[String::from("sup3r-known-value")]);
         let input = json!({
-            "path": "/Users/alice/dev/file.txt",
-            "home": "~/.ssh/alice-secret",
-            "user": "Alice ran this",
+            "path": "/Users/local-user/dev/file.txt",
+            "home": "~/.ssh/local-user-secret",
+            "user": "Local-user ran this",
             "host": "connected to 192.168.1.25 and 10.0.0.7",
             "email": "person@example.test",
             "tmp": "/tmp/stage-run-123/file.sock",
@@ -298,9 +325,9 @@ mod tests {
         let (scrubbed, report) = redactor.scrub_with_report(&input, 42);
         let text = serde_json::to_string(&scrubbed).expect("serialize");
         for forbidden in [
-            "/Users/alice",
-            "Alice",
-            "alice",
+            "/Users/local-user",
+            "Local-user",
+            "local-user",
             "192.168.1.25",
             "10.0.0.7",
             "person@example.test",

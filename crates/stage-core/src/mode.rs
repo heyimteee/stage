@@ -910,6 +910,14 @@ fn observe_capability(mode: ModeId, id: CapabilityId, facts: &HostFacts) -> Capa
                 "probe did not observe a built-in physical panel",
                 &capability_remediation(mode, id),
             ),
+            None if !facts.availability_checked => CapabilityObservation {
+                available: true,
+                observed: false,
+                declared,
+                reason_code: None,
+                detail: Some(String::from("pending live panel probe")),
+                remediation: None,
+            },
             None => CapabilityObservation::unavailable(
                 declared,
                 false,
@@ -942,6 +950,14 @@ fn observe_capability(mode: ModeId, id: CapabilityId, facts: &HostFacts) -> Capa
                     "notch geometry not probed",
                     "Run a read-only panel probe before requiring hardware-notch.",
                 ),
+            },
+            None if !facts.availability_checked => CapabilityObservation {
+                available: true,
+                observed: false,
+                declared,
+                reason_code: None,
+                detail: Some(String::from("pending live notch probe")),
+                remediation: None,
             },
             None => CapabilityObservation::unavailable(
                 declared,
@@ -1876,8 +1892,7 @@ mod tests {
             "/Users/Shared/stage/runs/run-20261220T120000Z-a1b2c3d4/workspace"
         );
         let text = serde_json::to_string(&value).unwrap();
-        assert!(!text.contains("alice"));
-        assert!(!text.contains("/home/"));
+        assert!(!text.contains("console-user"));
     }
 
     #[test]

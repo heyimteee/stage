@@ -1485,15 +1485,11 @@ impl ErrorEnvelope {
         }
         fatal_errors.sort_by(|a, b| a.sort_key().cmp(&b.sort_key()));
         for (index, error) in fatal_errors.iter_mut().enumerate() {
-            if error.id.is_empty() {
-                error.id = format!("e{}", index + 1);
-            }
+            error.id = format!("e{}", index + 1);
         }
         warnings.sort_by(|a, b| a.sort_key().cmp(&b.sort_key()));
         for (index, warning) in warnings.iter_mut().enumerate() {
-            if warning.id.is_empty() {
-                warning.id = format!("w{}", index + 1);
-            }
+            warning.id = format!("w{}", index + 1);
         }
         let (primary_id, message, error_code) = match fatal_errors.first() {
             Some(primary) => (
@@ -1823,6 +1819,24 @@ mod tests {
         assert_eq!(a.primary_error().unwrap().severity, Severity::Fatal);
         assert_eq!(a.error_code, Some(LegacyErrorHint::Error));
         assert_eq!(a.errors.len(), 4);
+    }
+
+    #[test]
+    fn envelope_assignment_gives_every_error_a_unique_sequential_id() {
+        let envelope = ErrorEnvelope::failure(
+            RunContext::new("run-1", "stage.test"),
+            vec![
+                StageError::new(ErrorCode::TestAssertionFailed, Phase::Execute, "a"),
+                StageError::new(ErrorCode::HarnessInternalError, Phase::Report, "b"),
+                StageError::new(ErrorCode::CapabilityMissing, Phase::Preflight, "c"),
+            ],
+            CleanupReport::not_required(),
+            PartialState::none(),
+        );
+        let ids: Vec<&str> = envelope.errors.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(ids, vec!["e1", "e2", "e3"]);
+        assert_eq!(envelope.primary_error_id.as_deref(), Some("e1"));
+        envelope.check_invariants().expect("invariants");
     }
 
     #[test]

@@ -1268,13 +1268,7 @@ impl Validator {
         for (index, test) in tests.iter().enumerate() {
             let pointer = pointer_index("/tests", index);
             for (dep_index, dependency) in test.depends_on.iter().enumerate() {
-                if dependency == &test.name {
-                    self.push(
-                        ErrorCode::ConfigDependencyCycle,
-                        pointer_index(&pointer_join(&pointer, "depends_on"), dep_index),
-                        format!("dependency cycle: {} -> {}", test.name, test.name),
-                    );
-                } else if !index_by_name.contains_key(dependency.as_str()) {
+                if dependency != &test.name && !index_by_name.contains_key(dependency.as_str()) {
                     self.push(
                         ErrorCode::ConfigDependencyUnknown,
                         pointer_index(&pointer_join(&pointer, "depends_on"), dep_index),

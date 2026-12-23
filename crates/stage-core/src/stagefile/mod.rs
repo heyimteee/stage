@@ -15,8 +15,8 @@ pub use lock::{
     build_lockfile, status_from, LockStatus, Lockfile, LOCKFILE_NAME, LOCKFILE_VERSION,
 };
 pub use plan::{
-    build_plan, Plan, PlanInputs, PlanOptions, PlanOutcome, PlanOverride, PLAN_FORMAT_VERSION,
-    PLAN_VERSION,
+    build_plan, OverrideSource, Plan, PlanInputs, PlanOptions, PlanOutcome, PlanOverride,
+    PLAN_FORMAT_VERSION, PLAN_VERSION,
 };
 pub use schema::{
     parse_yaml, pre_scan_yaml, NormalizedManifest as Manifest, STAGEFILE_SCHEMA_VERSION,

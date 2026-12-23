@@ -712,22 +712,25 @@ pub fn display_spec_valid(text: &str) -> bool {
     if text == "physical" {
         return true;
     }
-    let Some((dimensions, refresh)) = text.split_once('@') else {
-        return false;
+    let parts: Vec<&str> = text.split('@').collect();
+    let (dimensions, scale, refresh) = match parts.as_slice() {
+        [dimensions, refresh] => (*dimensions, None, *refresh),
+        [dimensions, scale, refresh] => (*dimensions, Some(*scale), *refresh),
+        _ => return false,
     };
     let Some((width, height)) = dimensions.split_once('x') else {
         return false;
     };
-    let width_ok = !width.is_empty() && width.chars().all(|c| c.is_ascii_digit());
-    let height_ok = !height.is_empty() && height.chars().all(|c| c.is_ascii_digit());
-    let refresh_ok = !refresh.is_empty() && refresh.chars().all(|c| c.is_ascii_digit());
-    if !(width_ok && height_ok && refresh_ok) {
-        return false;
-    }
-    let width = width.parse::<u32>().unwrap_or(0);
-    let height = height.parse::<u32>().unwrap_or(0);
-    let refresh = refresh.parse::<u32>().unwrap_or(0);
-    width > 0 && height > 0 && refresh > 0
+    let positive = |value: &str| {
+        !value.is_empty()
+            && value.chars().all(|c| c.is_ascii_digit())
+            && value.parse::<u32>().map(|n| n > 0).unwrap_or(false)
+    };
+    let scale_ok = match scale {
+        Some(scale) => scale.strip_suffix('x').map(positive).unwrap_or(false),
+        None => true,
+    };
+    positive(width) && positive(height) && scale_ok && positive(refresh)
 }
 
 pub fn normalize_relative_path(path: &str) -> Result<String, String> {

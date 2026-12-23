@@ -37,6 +37,7 @@ use stage_core::profile::{
     builtin_catalog, diff_profiles, load_profile, preset_profile, save_profile, validate_profile,
     Preset, StageKind,
 };
+use stage_core::redact::Redactor;
 use stage_core::registry::{
     check_concurrency_budget, clone_stage, get_stage, list_stages, register_stage, registry_path,
     transition_stage, StageLifecycleState,
@@ -46,7 +47,9 @@ use stage_core::shadow::{
     valid_consent, validate_shadow_preflight, PanelCheck, PanelGeometry, ShadowPreflightInput,
     ShadowVerdict, SHADOW_BADGE, SHADOW_KIND,
 };
-use stage_core::stagefile::{LoadedStagefile, PlanOptions, PlanOverride, StagefileError};
+use stage_core::stagefile::{
+    LoadedStagefile, OverrideSource, PlanOptions, PlanOverride, StagefileError,
+};
 use stage_core::{job, mac, Config};
 
 mod daemon;
@@ -1090,28 +1093,55 @@ fn deterministic_ctx(operation: &str, mode: Option<String>) -> RunContext {
     RunContext::deterministic(operation).with_mode(mode)
 }
 
+fn cli_redactor() -> Redactor {
+    let homes = std::env::var("HOME").ok().into_iter().collect();
+    let users = ["USER", "LOGNAME"]
+        .iter()
+        .filter_map(|key| std::env::var(key).ok())
+        .collect();
+    Redactor::new(homes, users)
+}
+
+fn redact_envelope_value(redactor: &Redactor, value: Value) -> Value {
+    let Value::Object(mut object) = value else {
+        return redactor.scrub_value(&value);
+    };
+    let result = object.remove("result");
+    let mut scrubbed = redactor.scrub_value(&Value::Object(object));
+    if let Some(result) = result {
+        if let Value::Object(ref mut body) = scrubbed {
+            body.insert(String::from("result"), redactor.scrub_text_values(&result));
+        }
+    }
+    scrubbed
+}
+
 fn print_envelope(
     cli: &Cli,
     envelope: &ErrorEnvelope,
     human: impl FnOnce(&Value) -> String,
 ) -> i32 {
     let code = i32::from(envelope.exit_code());
+    let redactor = cli_redactor();
     if cli.json {
+        let value = redact_envelope_value(&redactor, envelope.to_json());
         println!(
             "{}",
-            serde_json::to_string_pretty(&envelope.to_json()).unwrap_or_default()
+            serde_json::to_string_pretty(&value).unwrap_or_default()
         );
     } else if envelope.ok {
         if let Some(result) = &envelope.result {
-            println!("{}", human(result));
+            println!("{}", human(&redactor.scrub_value(result)));
         }
     } else if let Some(error) = envelope.primary_error() {
         eprintln!(
             "stage: [{}] run {}: {}",
-            error.code, envelope.run_id, error.message
+            error.code,
+            envelope.run_id,
+            redactor.scrub_str(&error.message)
         );
         if !error.remediation.summary.is_empty() {
-            eprintln!("  {}", error.remediation.summary);
+            eprintln!("  {}", redactor.scrub_str(&error.remediation.summary));
         }
     }
     code
@@ -1226,9 +1256,17 @@ fn format_plan_human(value: &Value) -> String {
     lines.join("\n")
 }
 
-fn manifest_file(file: Option<&Path>) -> std::result::Result<LoadedStagefile, StagefileError> {
+fn discover_manifest(
+    explicit: Option<&Path>,
+) -> std::result::Result<stage_project::DiscoveredStagefile, StagefileError> {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    stage_project::load(file, &cwd)
+    let env_file = std::env::var_os("STAGE_FILE").map(PathBuf::from);
+    stage_project::discover_with(explicit, env_file.as_deref(), &cwd)
+}
+
+fn manifest_file(file: Option<&Path>) -> std::result::Result<LoadedStagefile, StagefileError> {
+    let discovered = discover_manifest(file)?;
+    stage_project::load_discovered(discovered)
 }
 
 fn cmd_modes(cli: &Cli, mode: Option<&str>) -> Result<i32> {
@@ -1479,21 +1517,21 @@ fn cmd_plan(cli: &Cli, args: &PlanArgs<'_>) -> Result<i32> {
         overrides.push(PlanOverride {
             field: String::from("file"),
             source: if file.is_some() {
-                String::from("cli")
+                OverrideSource::Cli
             } else {
-                String::from("env")
+                OverrideSource::Env
             },
             value: json!(loaded.display_path),
         });
     }
     let mut requested: Option<Vec<ModeId>> = None;
-    let mut modes_source: Option<&'static str> = None;
+    let mut modes_source: Option<OverrideSource> = None;
     let mut parse_error: Option<StagefileError> = None;
     if let Some(text) = mode {
         match parse_mode_arg(text, "/modes") {
             Ok(parsed) => {
                 requested = Some(vec![parsed]);
-                modes_source = Some("cli");
+                modes_source = Some(OverrideSource::Cli);
             }
             Err(error) => parse_error = Some(error),
         }
@@ -1501,13 +1539,13 @@ fn cmd_plan(cli: &Cli, args: &PlanArgs<'_>) -> Result<i32> {
         match parse_mode_list(text) {
             Ok(parsed) => {
                 requested = Some(parsed);
-                modes_source = Some("cli");
+                modes_source = Some(OverrideSource::Cli);
             }
             Err(error) => parse_error = Some(error),
         }
     } else if all {
         requested = Some(loaded.manifest.modes.allowed.clone());
-        modes_source = Some("cli");
+        modes_source = Some(OverrideSource::Cli);
     } else {
         let env_mode = std::env::var("STAGE_MODE")
             .ok()
@@ -1525,7 +1563,7 @@ fn cmd_plan(cli: &Cli, args: &PlanArgs<'_>) -> Result<i32> {
             match parse_mode_arg(&text, "/modes") {
                 Ok(parsed) => {
                     requested = Some(vec![parsed]);
-                    modes_source = Some("env");
+                    modes_source = Some(OverrideSource::Env);
                 }
                 Err(error) => parse_error = Some(error),
             }
@@ -1533,7 +1571,7 @@ fn cmd_plan(cli: &Cli, args: &PlanArgs<'_>) -> Result<i32> {
             match parse_mode_list(&text) {
                 Ok(parsed) => {
                     requested = Some(parsed);
-                    modes_source = Some("env");
+                    modes_source = Some(OverrideSource::Env);
                 }
                 Err(error) => parse_error = Some(error),
             }
@@ -1546,7 +1584,7 @@ fn cmd_plan(cli: &Cli, args: &PlanArgs<'_>) -> Result<i32> {
     if let (Some(modes), Some(source)) = (&requested, modes_source) {
         overrides.push(PlanOverride {
             field: String::from("modes"),
-            source: source.to_owned(),
+            source,
             value: json!(modes
                 .iter()
                 .map(|mode| mode.to_string())
@@ -1557,9 +1595,9 @@ fn cmd_plan(cli: &Cli, args: &PlanArgs<'_>) -> Result<i32> {
         .ok()
         .filter(|value| !value.trim().is_empty());
     let (profile_name, profile_source) = if let Some(name) = profile {
-        (Some(name.trim().to_owned()), Some("cli"))
+        (Some(name.trim().to_owned()), Some(OverrideSource::Cli))
     } else if let Some(name) = env_profile {
-        (Some(name.trim().to_owned()), Some("env"))
+        (Some(name.trim().to_owned()), Some(OverrideSource::Env))
     } else {
         (None, None)
     };
@@ -1575,7 +1613,7 @@ fn cmd_plan(cli: &Cli, args: &PlanArgs<'_>) -> Result<i32> {
         }
         overrides.push(PlanOverride {
             field: String::from("profile"),
-            source: source.to_owned(),
+            source,
             value: json!(name),
         });
     }
@@ -1690,8 +1728,7 @@ fn cmd_doctor(
         ));
     }
 
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    match stage_project::discover(None, &cwd) {
+    match discover_manifest(None) {
         Err(error) => {
             let code = error
                 .errors
@@ -2519,18 +2556,22 @@ fn main() {
                 EvidenceRef::default(),
                 result,
             );
+            let redactor = cli_redactor();
             if cli.json {
+                let value = redact_envelope_value(&redactor, envelope.to_json());
                 println!(
                     "{}",
-                    serde_json::to_string_pretty(&envelope.to_json()).unwrap_or_default()
+                    serde_json::to_string_pretty(&value).unwrap_or_default()
                 );
             } else if let Some(primary) = envelope.primary_error() {
                 eprintln!(
                     "stage: [{}] run {}: {}",
-                    primary.code, envelope.run_id, primary.message
+                    primary.code,
+                    envelope.run_id,
+                    redactor.scrub_str(&primary.message)
                 );
                 if !primary.remediation.summary.is_empty() {
-                    eprintln!("  {}", primary.remediation.summary);
+                    eprintln!("  {}", redactor.scrub_str(&primary.remediation.summary));
                 }
             }
             envelope.exit_code() as i32

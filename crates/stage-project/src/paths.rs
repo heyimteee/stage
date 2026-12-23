@@ -18,8 +18,7 @@ pub fn discover(
     explicit: Option<&Path>,
     start_dir: &Path,
 ) -> Result<DiscoveredStagefile, StagefileError> {
-    let env_file = std::env::var_os("STAGE_FILE").map(PathBuf::from);
-    discover_with(explicit, env_file.as_deref(), start_dir)
+    discover_with(explicit, None, start_dir)
 }
 
 pub fn load_file_in_root(
@@ -183,10 +182,10 @@ pub fn validate_project_paths(manifest: &NormalizedManifest, root: &Path) -> Vec
                                 ));
                             }
                         }
-                        Err(error) => diagnostics.push(Diagnostic::new(
+                        Err(_) => diagnostics.push(Diagnostic::new(
                             ErrorCode::ConfigProfileInvalid,
                             pointer,
-                            format!("cannot load profile: {error}"),
+                            String::from("profile file is unreadable or malformed"),
                         )),
                     }
                 }

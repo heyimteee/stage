@@ -5,9 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::canonical::{schema_digest, sha256_json};
 use super::lock::{status_from, LockStatus, Lockfile, LOCKFILE_NAME};
 use super::schema::{
-    ArtifactSpec, CaptureSelector, Diagnostic, EnvironmentSpec, HooksSpec, ModesSpec,
-    NormalizedManifest, PermissionSeed, ProfileSpec, RetrySpec, SecretRef, StageProfileRef,
-    TestSpec,
+    CaptureSelector, Diagnostic, EnvironmentSpec, HooksSpec, ModesSpec, NormalizedManifest,
+    PermissionSeed, ProfileSpec, RetrySpec, SecretRef, StageProfileRef, TestSpec,
 };
 use super::StagefileError;
 use crate::error::{AgentAction, ErrorClass, ErrorCode, Phase, Remediation, StageError};
@@ -20,10 +19,17 @@ use crate::profile::Preset;
 pub const PLAN_VERSION: u32 = 1;
 pub const PLAN_FORMAT_VERSION: u32 = 1;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OverrideSource {
+    Cli,
+    Env,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlanOverride {
     pub field: String,
-    pub source: String,
+    pub source: OverrideSource,
     pub value: Value,
 }
 
@@ -135,7 +141,9 @@ pub struct PlanTest {
     #[serde(default)]
     pub env: BTreeMap<String, String>,
     #[serde(default)]
-    pub artifacts: Vec<ArtifactSpec>,
+    pub artifacts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required_artifacts: Vec<String>,
     #[serde(default)]
     pub on_success: Vec<CaptureSelector>,
     #[serde(default)]
@@ -315,34 +323,14 @@ fn stage_profile_has_toggles(
     true
 }
 
-fn effective_profile_requirements(profile: &ProfileSpec, tests: &[TestSpec]) -> RequirementSet {
+fn base_requirements(manifest: &NormalizedManifest, profile: &ProfileSpec) -> RequirementSet {
     let mut requirements = RequirementSet::from_caps(profile.requires.iter().copied());
-    for test in tests {
-        requirements.extend(test.requires.iter().copied());
-        for selector in test.on_success.iter().chain(test.on_failure.iter()) {
-            if *selector == CaptureSelector::ScreenRecording {
-                requirements.insert(CapabilityId::CaptureRecording);
-            }
-        }
-    }
-    requirements
-}
-
-fn environment_requirements(manifest: &NormalizedManifest, tests: &[TestSpec]) -> RequirementSet {
-    let mut requirements = RequirementSet::new();
     requirements.insert(CapabilityId::Locale);
     if manifest.app.is_some() {
         requirements.insert(CapabilityId::AppLaunch);
     }
     if manifest.environment.display.as_deref() == Some("physical") {
         requirements.insert(CapabilityId::PhysicalPanel);
-    }
-    for test in tests {
-        for selector in test.on_success.iter().chain(test.on_failure.iter()) {
-            if *selector == CaptureSelector::ScreenRecording {
-                requirements.insert(CapabilityId::CaptureRecording);
-            }
-        }
     }
     for hook in manifest
         .hooks
@@ -351,6 +339,19 @@ fn environment_requirements(manifest: &NormalizedManifest, tests: &[TestSpec]) -
         .chain(manifest.hooks.teardown.iter())
     {
         requirements.extend(hook.requires.iter().copied());
+    }
+    requirements
+}
+
+fn suite_requirements(base: &RequirementSet, tests: &[TestSpec]) -> RequirementSet {
+    let mut requirements = base.clone();
+    for test in tests {
+        requirements.extend(test.requires.iter().copied());
+        for selector in test.on_success.iter().chain(test.on_failure.iter()) {
+            if *selector == CaptureSelector::ScreenRecording {
+                requirements.insert(CapabilityId::CaptureRecording);
+            }
+        }
     }
     requirements
 }
@@ -396,24 +397,22 @@ fn capability_plan_for(
 fn matrix_for_mode(
     mode: ModeId,
     observation: &mode::ModeObservation,
-    mode_supported: bool,
+    suite_supported: bool,
     mode_blocked_by_option: bool,
     test_order: &[usize],
     tests: &[TestSpec],
-    global_requirements: &RequirementSet,
+    base_requirements: &RequirementSet,
 ) -> MatrixEntry {
-    let global_check = mode::negotiate(observation, global_requirements);
+    let base_check = mode::negotiate(observation, base_requirements);
     let mut statuses: BTreeMap<&str, MatrixTestStatus> = BTreeMap::new();
     let mut entries = Vec::new();
     for &index in test_order {
         let test = &tests[index];
         let mut status = MatrixTestStatus::Runnable;
         let mut reason: Option<String> = None;
-        if !mode_supported || !global_check.satisfied || mode_blocked_by_option {
+        if !base_check.satisfied || mode_blocked_by_option {
             status = MatrixTestStatus::NotApplicable;
-            reason = Some(if !mode_supported {
-                String::from(ErrorCode::CapabilityMissing.as_str())
-            } else if mode_blocked_by_option {
+            reason = Some(if mode_blocked_by_option {
                 String::from(ErrorCode::ConfigModeIncompatibleOption.as_str())
             } else {
                 String::from(ErrorCode::CapabilityMissing.as_str())
@@ -444,7 +443,7 @@ fn matrix_for_mode(
     }
     MatrixEntry {
         mode,
-        supported: mode_supported && !mode_blocked_by_option && global_check.satisfied,
+        supported: suite_supported && !mode_blocked_by_option && base_check.satisfied,
         tests: entries,
     }
 }
@@ -686,7 +685,17 @@ pub fn build_plan(
             attempts: test.retries.max + 1,
             retries: test.retries.clone(),
             env: test.env.clone(),
-            artifacts: test.artifacts.clone(),
+            artifacts: test
+                .artifacts
+                .iter()
+                .map(|artifact| artifact.path.clone())
+                .collect(),
+            required_artifacts: test
+                .artifacts
+                .iter()
+                .filter(|artifact| artifact.required)
+                .map(|artifact| artifact.path.clone())
+                .collect(),
             on_success: test.on_success.clone(),
             on_failure: test.on_failure.clone(),
             continue_on_failure: test.continue_on_failure,
@@ -713,16 +722,13 @@ pub fn build_plan(
         .collect();
 
     let unprobed_facts = HostFacts::unprobed();
-    let global_requirements = {
-        let mut req = effective_profile_requirements(profile_spec, &manifest.tests);
-        req.extend(environment_requirements(manifest, &manifest.tests).capabilities);
-        req
-    };
+    let base_req = base_requirements(manifest, profile_spec);
+    let suite_req = suite_requirements(&base_req, &manifest.tests);
     let mut capabilities = BTreeMap::new();
     let mut observations = BTreeMap::new();
     for mode in &manifest.modes.allowed {
         let observation = observation_for(*mode, &unprobed_facts);
-        let (capability_plan, _) = capability_plan_for(&observation, &global_requirements);
+        let (capability_plan, _) = capability_plan_for(&observation, &suite_req);
         capabilities.insert(mode.to_string(), capability_plan);
         observations.insert(*mode, observation);
     }
@@ -778,7 +784,7 @@ pub fn build_plan(
             .get(mode)
             .cloned()
             .unwrap_or_else(|| observation_for(*mode, &unprobed_facts));
-        let (capability_plan, check) = capability_plan_for(&observation, &global_requirements);
+        let (capability_plan, check) = capability_plan_for(&observation, &suite_req);
         if !capability_plan.supported {
             for missing in &check.missing {
                 push_refusal(
@@ -802,7 +808,7 @@ pub fn build_plan(
             blocked_by_option,
             &test_order,
             &manifest.tests,
-            &global_requirements,
+            &base_req,
         );
         matrix.push(entry);
 
@@ -1063,7 +1069,7 @@ tests:
             modes: Some(vec![ModeId::Twin]),
             overrides: vec![PlanOverride {
                 field: String::from("modes"),
-                source: String::from("cli"),
+                source: OverrideSource::Cli,
                 value: json!(["twin"]),
             }],
             ..PlanOptions::default()
@@ -1350,6 +1356,79 @@ tests:
         assert!(outcome.plan.matrix.iter().all(|entry| entry.supported));
         assert!(outcome.plan.capabilities["shadow"].supported);
         assert!(outcome.plan.capabilities["twin"].supported);
+    }
+
+    #[test]
+    fn plan_emits_capture_artifact_and_mixed_test_matrix_statuses() {
+        let yaml = r#"
+version: 1
+name: demo
+modes:
+  allowed: [shadow, twin]
+  default: twin
+tests:
+  - name: ax-only
+    run: ./tests/a.sh
+    requires: [ax]
+    artifacts:
+      - path: reports/
+        required: true
+      - path: screenshots/*.png
+    on_failure: [screenshot]
+  - name: pointer
+    run: ./tests/b.sh
+    requires: [pointer-input]
+  - name: after-pointer
+    run: ./tests/b.sh
+    depends_on: [pointer]
+"#;
+        let loaded = loaded("matrix-mixed", yaml);
+        let outcome = build_plan(
+            &loaded,
+            &PlanOptions {
+                modes: Some(vec![ModeId::Shadow]),
+                ..PlanOptions::default()
+            },
+            &inputs_with_script(),
+        )
+        .unwrap();
+        assert_eq!(outcome.exit_code(), 7);
+        let tests = &outcome.plan.tests;
+        assert_eq!(tests[0].artifacts, vec!["reports/", "screenshots/*.png"]);
+        assert_eq!(tests[0].required_artifacts, vec!["reports/"]);
+        assert_eq!(tests[0].on_failure, vec![CaptureSelector::Screenshot]);
+        let matrix = &outcome.plan.matrix[0];
+        assert_eq!(matrix.tests[0].status, MatrixTestStatus::Runnable);
+        assert_eq!(matrix.tests[1].status, MatrixTestStatus::NotApplicable);
+        assert_eq!(matrix.tests[2].status, MatrixTestStatus::DependencySkipped);
+    }
+
+    #[test]
+    fn shadow_offline_plan_accepts_declared_physical_panel_environment() {
+        let yaml = r#"
+version: 1
+name: demo
+modes:
+  allowed: [shadow, twin]
+  default: shadow
+environment:
+  display: physical
+tests:
+  - name: notch
+    run: ./tests/a.sh
+    requires: [physical-panel]
+"#;
+        let loaded = loaded("shadow-panel", yaml);
+        let outcome = build_plan(
+            &loaded,
+            &PlanOptions {
+                modes: Some(vec![ModeId::Shadow]),
+                ..PlanOptions::default()
+            },
+            &inputs_with_script(),
+        )
+        .unwrap();
+        assert_eq!(outcome.exit_code(), 0, "{:?}", outcome.errors);
     }
 
     #[test]
