@@ -161,6 +161,49 @@ fn conflict_unreadable() -> StageError {
     error
 }
 
+pub struct HostClaimGuard {
+    file: File,
+    path: PathBuf,
+}
+
+impl HostClaimGuard {
+    pub fn holder(&self) -> Option<LeaseHolder> {
+        read_holder_lenient(&self.path)
+    }
+
+    pub fn release_holder(&self, owner: &str, op_id: &str) -> Result<(), StageError> {
+        let owner = owner.trim();
+        if owner.is_empty() {
+            return Err(lease_error(
+                ErrorCode::PolicyLeaseOwnerMismatch,
+                "lease owner must not be empty",
+            ));
+        }
+        if let Some(holder) = read_holder_lenient(&self.path) {
+            if holder.owner != owner || holder.op_id != op_id {
+                return Err(lease_error(
+                    ErrorCode::PolicyLeaseOwnerMismatch,
+                    format!(
+                        "host lease is held by '{}' for operation '{}', not '{}'/'{}'",
+                        holder.owner, holder.op_id, owner, op_id
+                    ),
+                ));
+            }
+        }
+        remove_file_if_present(&self.path)
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for HostClaimGuard {
+    fn drop(&mut self) {
+        let _ignored = self.file.unlock();
+    }
+}
+
 #[derive(Debug)]
 pub struct HostLease {
     path: PathBuf,
@@ -190,6 +233,42 @@ impl HostLease {
 
     pub fn status(&self, _now_unix: u64) -> Result<Option<LeaseHolder>, StageError> {
         Ok(read_holder_lenient(&self.path))
+    }
+
+    pub fn claim_held(&self) -> Result<bool, StageError> {
+        let claim_path = self.claim_path();
+        let mut options = OpenOptions::new();
+        options.read(true).write(true);
+        let file = match options.open(&claim_path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(io_error(format!("open host lease claim: {error}"))),
+        };
+        match file.try_lock() {
+            Ok(()) => {
+                let _ignored = file.unlock();
+                Ok(false)
+            }
+            Err(TryLockError::WouldBlock) => Ok(true),
+            Err(TryLockError::Error(error)) => {
+                Err(io_error(format!("probe host lease claim: {error}")))
+            }
+        }
+    }
+
+    pub fn try_claim(&self) -> Result<Option<HostClaimGuard>, StageError> {
+        let claim_path = self.claim_path();
+        let file = open_private_file(&claim_path, true)?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(HostClaimGuard {
+                file,
+                path: self.path.clone(),
+            })),
+            Err(TryLockError::WouldBlock) => Ok(None),
+            Err(TryLockError::Error(error)) => {
+                Err(io_error(format!("lock host lease claim: {error}")))
+            }
+        }
     }
 
     pub fn exists(&self) -> bool {

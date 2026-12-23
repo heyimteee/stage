@@ -3475,8 +3475,9 @@ impl Engine {
         let pending = journal.pending_operations()?;
         let mut recovered_operations = Vec::new();
         for op in pending {
-            let recovered = self.recover_operation(&op, &journal, now_unix)?;
-            recovered_operations.push(recovered);
+            if let Some(recovered) = self.recover_operation(&op, &journal, now_unix)? {
+                recovered_operations.push(recovered);
+            }
         }
         Ok(RecoveryReport {
             recovered_staging,
@@ -3489,11 +3490,76 @@ impl Engine {
         op: &PendingOperation,
         journal: &Journal,
         now_unix: u64,
-    ) -> Result<RecoveredOperation, StageError> {
+    ) -> Result<Option<RecoveredOperation>, StageError> {
         let mut errors: Vec<StageError> = Vec::new();
+        let host_lease = HostLease::new(self.roots.host_lease_path());
+        if host_lease.claim_held()? {
+            return Ok(None);
+        }
+        let Some(host_claim) = host_lease.try_claim()? else {
+            return Ok(None);
+        };
+        let recovery_owner = format!("recovery:{}", op.op_id);
+        let stage_lock = StageLock::new(&self.roots.runtime_root, &op.stage)?;
+        match stage_lock.acquire(
+            &recovery_owner,
+            &op.op_id,
+            std::process::id(),
+            now_unix,
+            self.platform.probe.as_ref(),
+        ) {
+            Ok(_) => {}
+            Err(err) if err.code == ErrorCode::DaemonBusy => return Ok(None),
+            Err(err) => return Err(err),
+        }
+        let workspace_lock = StageLock::workspace(&self.roots.runtime_root, &op.stage)?;
+        match workspace_lock.acquire(
+            &recovery_owner,
+            &op.op_id,
+            std::process::id(),
+            now_unix,
+            self.platform.probe.as_ref(),
+        ) {
+            Ok(_) => {}
+            Err(err) if err.code == ErrorCode::DaemonBusy => return Ok(None),
+            Err(err) => return Err(err),
+        }
+        let still_pending = journal
+            .pending_operations()?
+            .into_iter()
+            .any(|pending| pending.op_id == op.op_id);
+        if !still_pending {
+            return Ok(None);
+        }
         let runtime_path = self.roots.stage_runtime_path(&op.stage)?;
         let store = RuntimeStore::new(runtime_path);
         let mut runtime = store.load(&op.stage, now_unix)?;
+        let journal_entries = journal.read_all()?;
+        let recorded_epoch = journal_entries
+            .iter()
+            .rev()
+            .find_map(|entry| match &entry.event {
+                JournalEvent::Transition { epoch, .. } if entry.op_id == op.op_id => Some(*epoch),
+                _ => None,
+            });
+        if let Some(expected_epoch) = recorded_epoch {
+            if expected_epoch != runtime.epoch {
+                let mut stale = error(
+                    ErrorCode::DaemonStateStale,
+                    Phase::Preflight,
+                    format!(
+                        "stage '{}' epoch mismatch during recovery: journal recorded {}, runtime has {}",
+                        op.stage, expected_epoch, runtime.epoch
+                    ),
+                );
+                stale.details = json!({
+                    "stage": op.stage,
+                    "expected_epoch": expected_epoch,
+                    "current_epoch": runtime.epoch,
+                });
+                return Err(stale);
+            }
+        }
         let from_state = runtime.state;
         let run_root = self.roots.run_root(&op.run_id)?;
         let ctx = OpContext::new(&op.op_id, &op.run_id, &op.stage, op.mode, run_root);
@@ -3644,23 +3710,10 @@ impl Engine {
             errors.push(durable_write_error("recovery_journal", err));
         }
         if cleanup_verified {
-            let host_lease = HostLease::new(self.roots.host_lease_path());
-            if let Some(holder) = host_lease.status(now_unix)? {
+            if let Some(holder) = host_claim.holder() {
                 if holder.op_id == op.op_id {
-                    if let Err(err) = host_lease.release(&holder.owner, &holder.op_id) {
+                    if let Err(err) = host_claim.release_holder(&holder.owner, &holder.op_id) {
                         errors.push(durable_write_error("recovery_release_host_lease", err));
-                    }
-                }
-            }
-            for lock in [
-                StageLock::new(&self.roots.runtime_root, &op.stage)?,
-                StageLock::workspace(&self.roots.runtime_root, &op.stage)?,
-            ] {
-                if let Some(holder) = lock.holder()? {
-                    if holder.op_id == op.op_id {
-                        if let Err(err) = lock.release(&holder.owner, &holder.op_id) {
-                            errors.push(durable_write_error("recovery_release_lock", err));
-                        }
                     }
                 }
             }
@@ -3701,7 +3754,7 @@ impl Engine {
                 }
             }
         }
-        Ok(RecoveredOperation {
+        Ok(Some(RecoveredOperation {
             op_id: op.op_id.clone(),
             stage: op.stage.clone(),
             run_id: op.run_id.clone(),
@@ -3710,7 +3763,7 @@ impl Engine {
             cleanup_verified,
             actions,
             errors,
-        })
+        }))
     }
 
     fn recover_cleanup(&self, ctx: &OpContext) -> Result<(), StageError> {

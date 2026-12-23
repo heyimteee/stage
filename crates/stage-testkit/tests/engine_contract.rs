@@ -2640,3 +2640,201 @@ fn idempotency_record_is_replaced_with_failed_seal_outcome_and_replays_consisten
     assert_eq!(replay.run_id, run_id);
     let _ignored = fs::remove_dir_all(&root);
 }
+
+fn seed_recovery_fixture(
+    root: &std::path::Path,
+    run_id: &str,
+    now: u64,
+    with_transition_epoch: Option<u64>,
+) -> (EngineRoots, String, PathBuf) {
+    let op_id = format!("{run_id}:stage.test");
+    let roots = EngineRoots::under(root);
+    let runtime_path = roots.stage_runtime_path("demo").unwrap();
+    let mut runtime = stage_core::lifecycle::StageRuntime::new("demo", now);
+    runtime.state = stage_core::lifecycle::StageState::Running;
+    runtime.epoch = 5;
+    runtime.active_op = Some(op_id.clone());
+    stage_engine::state::RuntimeStore::new(runtime_path.clone())
+        .save(&runtime)
+        .unwrap();
+    let journal = Journal::new(roots.journal_path());
+    journal
+        .append(&stage_engine::journal::JournalEntry::new(
+            now,
+            &op_id,
+            stage_engine::journal::JournalEvent::OpCreated {
+                op_kind: String::from("stage.test"),
+                stage: String::from("demo"),
+                run_id: run_id.to_owned(),
+                mode: ModeId::Twin,
+                params_hash: String::from("sha256:params"),
+                idempotency_key: None,
+            },
+        ))
+        .unwrap();
+    if let Some(epoch) = with_transition_epoch {
+        journal
+            .append(&stage_engine::journal::JournalEntry::new(
+                now,
+                &op_id,
+                stage_engine::journal::JournalEvent::Transition {
+                    from: stage_core::lifecycle::StageState::Starting,
+                    to: stage_core::lifecycle::StageState::Running,
+                    event: stage_core::lifecycle::LifecycleEvent::JobAdmitted,
+                    epoch,
+                },
+            ))
+            .unwrap();
+    }
+    let lease_path = roots.host_lease_path();
+    fs::create_dir_all(lease_path.parent().unwrap()).unwrap();
+    fs::write(
+        &lease_path,
+        serde_json::to_string_pretty(&serde_json::json!({
+            "schema_version": 1,
+            "owner": format!("demo:{op_id}"),
+            "op_id": op_id,
+            "stage": "demo",
+            "scope": "host",
+            "reason": "stage.test",
+            "pid": 999_999,
+            "acquired_at_unix": now,
+            "expires_at_unix": now + 600,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    (roots, op_id, runtime_path)
+}
+
+#[test]
+fn recovery_skips_operation_while_host_lease_claim_is_live() {
+    let root = temp_root("recover-live-claim");
+    let now = 1_790_004_500;
+    let run_id = "run-20261220T160700Z-a1b2c3d4";
+    let (roots, op_id, runtime_path) = seed_recovery_fixture(&root, run_id, now, None);
+    let platform = FakePlatform::new(now);
+    platform.force_residual(true, true, false);
+    let live_lease = stage_engine::locks::HostLease::new(roots.host_lease_path());
+    live_lease
+        .acquire(
+            &format!("demo:{op_id}"),
+            &op_id,
+            "demo",
+            "stage.test",
+            600,
+            now,
+            platform.bundle().probe.as_ref(),
+        )
+        .unwrap();
+    let engine = Engine::new(roots.clone(), platform.bundle());
+    let report = engine.recover(now + 1000, 600).unwrap();
+    assert!(report.recovered_operations.is_empty(), "{report:?}");
+    let runtime = stage_engine::state::RuntimeStore::new(runtime_path.clone())
+        .load("demo", now + 1000)
+        .unwrap();
+    assert_eq!(runtime.state, stage_core::lifecycle::StageState::Running);
+    assert_eq!(runtime.epoch, 5);
+    assert_eq!(
+        Journal::new(roots.journal_path())
+            .pending_operations()
+            .unwrap()
+            .len(),
+        1
+    );
+    let snapshot = platform.snapshot();
+    assert!(snapshot.session_present);
+    assert!(snapshot.viewer_connected);
+    assert!(live_lease.exists());
+
+    live_lease
+        .release(&format!("demo:{op_id}"), &op_id)
+        .unwrap();
+    let report = engine.recover(now + 1001, 600).unwrap();
+    assert_eq!(report.recovered_operations.len(), 1);
+    let runtime = stage_engine::state::RuntimeStore::new(runtime_path)
+        .load("demo", now + 1001)
+        .unwrap();
+    assert_eq!(runtime.state, stage_core::lifecycle::StageState::Down);
+    assert!(Journal::new(roots.journal_path())
+        .pending_operations()
+        .unwrap()
+        .is_empty());
+    assert!(!roots.host_lease_path().exists());
+    let snapshot = platform.snapshot();
+    assert!(!snapshot.session_present);
+    assert!(!snapshot.viewer_connected);
+    let _ignored = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn concurrent_recovery_is_serialized_by_locks_and_single_winner() {
+    let root = temp_root("recover-concurrent");
+    let now = 1_790_004_600;
+    let run_id = "run-20261220T160800Z-a1b2c3d4";
+    let (roots, _op_id, runtime_path) = seed_recovery_fixture(&root, run_id, now, None);
+    let platform = FakePlatform::new(now);
+    platform.force_residual(true, true, false);
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let mut handles = Vec::new();
+    for _ in 0..2 {
+        let roots = roots.clone();
+        let engine = Engine::new(roots, platform.bundle());
+        let barrier = barrier.clone();
+        handles.push(std::thread::spawn(move || {
+            barrier.wait();
+            engine.recover(now + 1000, 600)
+        }));
+    }
+    let reports: Vec<_> = handles
+        .into_iter()
+        .map(|handle| handle.join().unwrap().unwrap())
+        .collect();
+    let total_recovered: usize = reports
+        .iter()
+        .map(|report| report.recovered_operations.len())
+        .sum();
+    assert_eq!(total_recovered, 1, "{reports:?}");
+    let runtime = stage_engine::state::RuntimeStore::new(runtime_path)
+        .load("demo", now + 1000)
+        .unwrap();
+    assert_eq!(runtime.state, stage_core::lifecycle::StageState::Down);
+    assert!(Journal::new(roots.journal_path())
+        .pending_operations()
+        .unwrap()
+        .is_empty());
+    assert!(!roots.host_lease_path().exists());
+    let snapshot = platform.snapshot();
+    assert!(!snapshot.session_present);
+    assert!(!snapshot.viewer_connected);
+    assert!(snapshot.baseline_restored);
+    let _ignored = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn recovery_rejects_epoch_mismatch_under_lock_without_mutation() {
+    let root = temp_root("recover-epoch");
+    let now = 1_790_004_700;
+    let run_id = "run-20261220T160900Z-a1b2c3d4";
+    let (roots, _op_id, runtime_path) = seed_recovery_fixture(&root, run_id, now, Some(4));
+    let platform = FakePlatform::new(now);
+    platform.force_residual(true, true, false);
+    let engine = Engine::new(roots.clone(), platform.bundle());
+    let error = engine.recover(now + 1000, 600).unwrap_err();
+    assert_eq!(error.code, stage_core::error::ErrorCode::DaemonStateStale);
+    let runtime = stage_engine::state::RuntimeStore::new(runtime_path)
+        .load("demo", now + 1000)
+        .unwrap();
+    assert_eq!(runtime.state, stage_core::lifecycle::StageState::Running);
+    assert_eq!(runtime.epoch, 5);
+    assert_eq!(
+        Journal::new(roots.journal_path())
+            .pending_operations()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(roots.host_lease_path().exists());
+    assert!(platform.snapshot().session_present);
+    let _ignored = fs::remove_dir_all(&root);
+}
