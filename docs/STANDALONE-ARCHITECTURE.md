@@ -126,10 +126,11 @@ From Phase 1–3 and Fact 29:
   concurrent runs; the hidden watcher must be running with no `VIOLATION`; a Glance dev bundle
   prefix (`com.heyimteee.glance.dev`) winning frontmost is a hijack while ordinary user app
   switching is recorded and allowed.
-- Support for the `STAGE_SHADOW=1` app contract (the three coexistence guarantees, heartbeat, and
-  the authenticated in-process input adapter for native click/typing) is required for the first
-  genuinely clean real-panel memory certification; below-wallpaper window level is the reference
-  technique, not the contract. Dylib-injected harness runs (`scripts/gate-settings.sh --hidden`
+- Support for the mode-neutral in-app adapter contract (the three coexistence guarantees in the
+  console presentation, heartbeat, and the authenticated in-process adapter for native
+  click/typing plus emulated foreground/real-cursor) is required for the first genuinely clean
+  real-panel memory certification; below-wallpaper window level is the reference technique, not
+  the contract. Dylib-injected harness runs (`scripts/gate-settings.sh --hidden`
   injecting `libvsession.dylib`) add ~10 MB baseline overhead and exit 75 inconclusive under load;
   standalone Shadow verification must not reuse that injection path.
 - Panel/geometry and machine-state readings come from read-only probes; Shadow never edits the

@@ -282,7 +282,7 @@ the reference product profile is an optional plugin fixture, not a dependency.
   `stages`, `events`, `helper` remain advanced ops.
 - JSON: legacy `ok`/`error`/`error_code` fields remain present alongside the Area 01 envelope
   when `--legacy-json` or a legacy alias is used; exit codes map to Area 01. Legacy env
-  (`STAGE_CONFIG`, `STAGE_SHADOW` app contract for target app) remains honored; `STAGE_MODE` for
+  (`STAGE_CONFIG`, in-app adapter contract env `STAGE_SHADOW*` for target app) remains honored; `STAGE_MODE` for
   CLI invocation is never forwarded to tests; removed only in a documented major release.
 
 ## 5. Failure handling and edge cases

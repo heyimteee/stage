@@ -86,12 +86,15 @@ The console session presents the built-in panel; isolated sessions present a vir
 matching its size, backing scale, 120 Hz refresh and notch safe area. Fidelity (`native` or
 `emulated`) is never a property or lookup of the mode: it records how a capability was actually
 delivered in that run from the delivery mechanism, observed host facts and app cooperation. For
-example, in-app dispatch for a `STAGE_SHADOW` app is native while an Accessibility action on a
-non-cooperating app is emulated; RFB HID is native while virtual-display or synthesized notch
-geometry is emulated (including a notch safe area supplied on a notchless Mac in any
-presentation); refresh value and fidelity follow the observed cadence (Shadow records whatever
-cadence was observed). Every panel, notch, refresh and performance fact in evidence records its
-fidelity and mechanism; a test that requires native
+example, in-app dispatch through the mode-neutral in-app adapter contract is native while an
+Accessibility action on a non-cooperating app is emulated; RFB HID is native while virtual-display
+or synthesized notch geometry is emulated (including a notch safe area supplied on a notchless Mac
+in any presentation); refresh value and fidelity follow the observed cadence (Shadow records
+whatever cadence was observed). Where the native mechanism would break isolation or Shadow
+coexistence, Stage delivers the same feature through an emulated mechanism (labelled) instead of
+making it unavailable; `none` occurs only when no mechanism exists on the host/app at all.
+Default requirements accept emulated delivery; `fidelity: native` is opt-in. Every panel, notch,
+refresh and performance fact in evidence records its fidelity and mechanism; a test that requires native
 fidelity fails with a clear reason when the run can only deliver emulation and never passes on
 emulation. v1 runtime is macOS-host-only/local (Linux is dev/CI for core/fake tests only).
 
@@ -183,9 +186,9 @@ probing and trim profile enforcement. Everything above that is shared.
 - One capability catalog for every mode; each result is `{available, fidelity: native|emulated|none,
   mechanism, observation_source, reason, observed}` from observed host facts and how the capability
   was delivered (mechanism + host facts + app cooperation; mode contributes only presentation).
-  Fidelity is never looked up from the mode. Manifests may require `fidelity: native`; a missing
-  capability or unmet native-fidelity requirement fails fast with a clear reason and never passes
-  on emulation.
+  Fidelity is never looked up from the mode; `none` means no mechanism exists on the host/app at
+  all. Default requirements accept emulated delivery (labelled); `fidelity: native` is opt-in and
+  fails fast with a clear reason when only emulation is delivered, never passing on emulation.
 - A cross-mode conformance suite runs the same tests in Shadow, Twin and Bare and asserts
   identical functional outcomes except recorded fidelity/mechanism and host-fact capability
   results.
@@ -271,16 +274,21 @@ The ten area artifacts were cross-checked and normalized to one contract set:
    from observed host facts and how the capability was actually delivered (mechanism + host facts
    + app cooperation; the mode contributes only its presentation). Fidelity is never a property
    or lookup of the mode; any mode can yield either label, recorded per capability in evidence
-   and per operation in events when the mechanism varies within a run. A capability is available
-   or unavailable only from observed host facts, never because of the mode. Virtual-display and
-   synthesized panel/notch geometry yields emulated facts while a real built-in panel probe yields
-   native facts; refresh fidelity follows observed cadence. A manifest requirement for
-   `fidelity: native` fails with a clear reason when the run delivers only emulation and never
-   passes on emulation. Shadow provides in-app native click/typing through the authenticated local
-   adapter for apps honoring `STAGE_SHADOW`, Accessibility actions for other apps (emulated for
-   pointer/keyboard/text), and fails an operation with a clear reason when it cannot be delivered
-   without touching the owner's cursor or focus; it never uses system-wide or private per-process
-   event injection. Driver op names map to these IDs; `input-targeted` is excluded from v1.
+   and per operation in events when the mechanism varies within a run. A capability is `none`
+   (unavailable) only when no mechanism exists on the host/app at all, never because of the mode;
+   where the native mechanism would break isolation or Shadow coexistence, Stage delivers the same
+   feature through an emulated mechanism and labels it. Default requirements accept emulated
+   delivery (labelled); `fidelity: native` is opt-in and fails with a clear reason when the run
+   delivers only emulation, never passing on emulation. Virtual-display and synthesized
+   panel/notch geometry yields emulated facts while a real built-in panel probe yields native
+   facts; refresh fidelity follows observed cadence. The mode-neutral in-app adapter contract is
+   usable by a cooperating app in any mode: it gives native in-app click/typing and emulated foreground
+   (in-app active/key state as the app sees it), real-cursor (app-local position/readback) and
+   test-created notification dismissal without touching the owner's cursor, focus or banners.
+   Other apps receive Accessibility actions (emulated for pointer/keyboard/text); where no
+   non-intrusive mechanism exists the result is `none` with a clear reason, and shadow/console
+   runs never use system-wide or private per-process event injection. Driver op names map to
+   these IDs; `input-targeted` is excluded from v1.
 3. **Environment/paths:** canonical env (no `STAGE_MODE` or mode vars in test processes;
    `STAGE_ARTIFACTS`, `STAGE_DRIVER`, `STAGE_DRIVER_SOCK`, `STAGE_DRIVER_TOKEN_FILE`,
    `STAGE_RUN_ID`, `STAGE_CORRELATION_ID`, etc.); run root
@@ -310,7 +318,8 @@ The ten area artifacts were cross-checked and normalized to one contract set:
 7. **Resolved policy questions:** Twin allowed on `custom_without_fs` with observed `full-sip:
    false`; Shadow runs with the owner active (no console-idle preflight) and verifies the
    cursor/focus/on-screen guarantees per run, with console pasteboard snapshot/restore and
-   test-scoped notifications only (`notifications-dismiss` unavailable for owner banners);
+   test-scoped notifications only (`notifications-dismiss` emulated for test-created banners in
+   the shared session, never dismissing owner banners);
    `restore-trim` pre-approved safety op; `stage-viewerd` re-attach within grace without taint;
    Bare consent operator-only; retention/deps approved; area plans contain no open cross-area
    blockers.

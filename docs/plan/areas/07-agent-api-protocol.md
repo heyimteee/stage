@@ -307,11 +307,12 @@ info, `tools` capability only), `notifications/initialized`, `ping`, `tools/list
   `stage_approvals_list`, `stage_approvals_request`. `stage_test` uses `tests.run` managed
   lifecycle (defaults detached via MCP and returns a `run_id`); agents poll/reconnect with
   `stage_runs_show`/`stage_run_wait`. `stage_click`/`stage_type`/`stage_key` require observed
-  capability results and fidelity: in Shadow they use the `STAGE_SHADOW` in-process adapter when
-  the app honors it and Accessibility actions otherwise; an operation that cannot be delivered
-  without touching the owner's cursor or focus, or a requirement for `fidelity: native` when only
-  emulation is available, fails early with `capability.missing` and a clear reason (never
-  system-wide or private per-process event injection; never passes on emulation).
+  capability results and fidelity: they use the mode-neutral in-app adapter when the app honors
+  it (native click/typing; emulated foreground/real-cursor state where needed), viewer HID in a
+  viewer-owned session, and Accessibility actions (emulated for pointer/keyboard/text) otherwise;
+  where no non-intrusive mechanism exists the result is `none`, and an opt-in requirement for
+  `fidelity: native` when only emulation is available fails with `capability.missing` and a clear
+  reason (never system-wide or private per-process event injection; never passes on emulation).
 - Input schemas are generated from the same Rust/serde types as RPC and snapshot-tested; every
   tool declares `annotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`,
   `openWorldHint:false`). `stage_down`/`stage_cancel` are destructive; discovery tools read-only.

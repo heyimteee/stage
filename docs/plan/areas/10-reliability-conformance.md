@@ -164,7 +164,7 @@ Each row has a Linux fake-backend automated test and, where marked, a mac-lab ac
 | F8 | SIP/mode changed mid-run | Toggle SIP posture or mode metadata after start | Each run records start/end capability; mismatch fails closed with `host.sip_posture_changed`; Stage never changes SIP; remediation explains restore | Evidence records both observations; no silent fallback mode |
 | F9 | Interrupted cleanup | SIGINT/SIGTERM/SIGKILL during `down` | Trap triggers once; second attempt idempotent; next `up`/`doctor` reconciles; exit distinguishes test verdict (1) from cleanup failure (70) and clean cancel (9) | Journal proves label/process/lease restoration |
 | F10 | Account lockout / auth failure | Wrong stage credential, auth refused, lockout flag | `up` fails with `session.account_locked`, no retry storm, never touches console account, lease retained/released safely | Remediation names reset path; no queued job executes at next login |
-| F11 | Capability/fidelity mismatch | Require `physical-panel`/`hardware-notch` with `fidelity: native` when the delivered mechanism yields emulated, `full-sip` when observed host posture is not full, an operation undeliverable without touching the owner's cursor/focus, or an absent host fact | `capability.missing` (exit 7) with measured `{available,fidelity,mechanism,observation_source,reason,observed}` before running any test; never passes on emulation | Zero test execution, zero artifact claims |
+| F11 | Capability/fidelity mismatch | Require `physical-panel`/`hardware-notch` with opt-in `fidelity: native` when the delivered mechanism yields emulated, `full-sip` when observed host posture is not full, or a capability with no mechanism on the host/app at all (`none`) | `capability.missing` (exit 7) with measured `{available,fidelity,mechanism,observation_source,reason,observed}` before running any test; never passes on emulation | Zero test execution, zero artifact claims |
 | F12 | Shadow mid-run interference | Existing lock, watcher violation, call active, hijack | Refusal 97 before any host mutation (local-first) or abort + verdict; lock released in all paths | Shadow verdict records reason; no lingering lock |
 
 ### 5.2 Bare login-quorum safety testing and recovery harness
@@ -248,21 +248,22 @@ Linux CI MUST complete in <15 min; macOS L3 in <60 min; no personal identifiers 
 
 ### 7.2 Cross-mode conformance suite catalog
 
-Same cases in all modes; host-fact unavailability and emulated delivery fidelity are declared
-results, never mode gates or silent skips:
+Same cases in all modes; emulated delivery is the labelled result where the native mechanism would
+break isolation or console coexistence, `none` only when no mechanism exists on the host/app at
+all, and default requirements accept emulated delivery while `fidelity: native` is opt-in:
 
 | Case group | Cases | Parity assertion |
 |---|---|---|
-| Environment contract | common env allowlist (`STAGE_RUN_ID`, workspace, fixture home, tmp, artifacts, driver socket/token path, locale/timezone/layout), no `STAGE_MODE`/Shadow vars in test process, no console secrets | Normalized env identical; mode metadata only in `meta/environment.json` |
+| Environment contract | common env allowlist (`STAGE_RUN_ID`, workspace, fixture home, tmp, artifacts, driver socket/token path, locale/timezone/layout), no `STAGE_MODE`/in-app adapter vars in test process, no console secrets | Normalized env identical; mode metadata only in `meta/environment.json` |
 | App lifecycle | launch, foreground-ready signal, exit codes 0/1/42, stdout/stderr capture, crash signal (SIGSEGV), timeout exit 98 | Identical rc/output contract |
 | Artifacts & workspace | file creation, artifact collection paths, permissions, evidence bundle layout | Same schema and relative paths |
-| Driver | screenshot geometry class, click/type/key/scroll via viewer HID/in-process adapter (native) and AX fallback (emulated for pointer/keyboard/text), clipboard, test-scoped notification, AX/window probe, wait | Normalized functional result equal; geometry/fidelity/mechanism/observation source declared |
+| Driver / input parity | screenshot geometry class, click/type/key/scroll via viewer HID/in-app adapter (native) and AX fallback (emulated for pointer/keyboard/text), in-app adapter conformance in all modes (cooperating app native click/typing; emulated foreground/real-cursor/test-created dismissal), clipboard, test-scoped notification/dismiss, AX/window probe, wait | Normalized functional result equal; geometry/fidelity/mechanism/observation source declared; non-cooperating apps with no non-intrusive mechanism report `none` with clear reason |
 | Permissions/TCC | fixture permission seed, prompt behavior, denial path | Same result or declared `needs_admin`/approval path or console-session reason |
 | Guard/policy | console-home access, `sudo`, protected app, launchctl other domain, name-based kill | Same refusal code 97 (`policy.*`) in all modes |
-| Capability negotiation | `physical-panel`/`hardware-notch`/refresh native-fidelity requirements, `full-sip`, absent host facts, undeliverable cursor/focus operation in Shadow | `capability.missing` with required/observed fidelity, mechanism, observation source, reason before execution; zero artifacts; never passes on emulation |
+| Capability negotiation | `physical-panel`/`hardware-notch`/refresh opt-in `fidelity: native` requirements, `full-sip`, absent host facts, non-cooperating app with no non-intrusive mechanism | `capability.missing` with required/observed fidelity, mechanism, observation source, reason before execution; zero artifacts; default accepts emulated delivery, never passes emulation as native |
 | Failure & cleanup | failing test, timeout, interrupt, crash leaves no workspace/process leak | No residual processes, files, session |
 | Evidence | verdict schema, `not_run` honesty, composite composition rules, per-op fidelity events | Byte-equal schema keys; declared mode metadata and capability mechanism/fidelity |
-| Shadow-only | target-app `STAGE_SHADOW*` contract env (not test env), in-process input adapter, three coexistence guarantees verified per run by observation, preflight refusals | Shadow-only manifest section, not skipped silently |
+| Console coexistence | console-presentation checks: per-run observation of the three coexistence guarantees (never takes/moves cursor, never takes keyboard focus or changes frontmost/key app, never shows on screen) and console preflight refusals | console-presentation manifest section, not skipped silently; in-app adapter conformance covered under Driver / input parity for all modes |
 
 ### 7.3 Lifecycle/idempotence/cleanup property tests
 
@@ -278,9 +279,9 @@ backend and a fixed-seed 1k subset on Mac acceptance.
 
 - **Soak:** nightly Linux fake 2 h and release 24 h mixed workload; mac-lab Twin 8 h (release
   24 h) repeated up/test/down; Bare 8 h active + ≥10 login cycles (release ≥50); Shadow bounded
-  2 h with the owner active, verifying the three coexistence guarantees (never takes or moves
-  cursor; never takes keyboard focus or changes frontmost/key app; never shows on screen) by
-  observation per run. Invariants: those three guarantees hold every run; zero leaked stage
+  2 h with the owner active, verifying the three console coexistence guarantees (never takes or
+  moves cursor; never takes keyboard focus or changes frontmost/key app; never shows on screen)
+  by observation per run. Invariants: those three guarantees hold every run; zero leaked stage
   processes/labels/leases/sockets/overrides; console snapshot diff empty; watchdog clean; daemon
   RSS/FD/thread growth bounded (<5% or zero monotonic leak over 100 cycles); evidence tree bounded
   by retention; every cycle emits complete evidence. Any invariant failure fails the soak with

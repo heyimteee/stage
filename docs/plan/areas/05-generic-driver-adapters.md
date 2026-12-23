@@ -48,9 +48,11 @@ behind.
 - **R1** Every driver operation MUST be available with the same op name, argument schema, result
   schema and error codes in Shadow, Twin and Bare whenever its requirement is satisfied by
   observed host facts and delivered fidelity/mechanism. Tests MUST NOT branch on mode.
-- **R2** Missing capabilities or unmet `fidelity: native` requirements MUST fail before app launch
-  with `capability.missing` (listing required/observed fidelity, reason, available capabilities
-  and remediation). Silent backend fallback or downgrade to emulation is forbidden.
+- **R2** Capabilities with no mechanism on the host/app (`none`) or opt-in unmet
+  `fidelity: native` requirements MUST fail before app launch with `capability.missing` (listing
+  required/observed fidelity, mechanism, observation source, reason, available capabilities and
+  remediation). Default requirements accept labelled emulated delivery; silent downgrade of
+  opt-in native fidelity to emulation is forbidden.
 - **R3** All coordinates in the contract are logical points, top-left origin, display-local.
   Raw framebuffer pixels, AX/CG window globals and NSScreen bottom-left coordinates MUST NOT leak
   across the API.
@@ -60,12 +62,14 @@ behind.
   disconnect or run cleanup.
 - **R5** In Shadow the driver MUST NOT take or move the console cursor, take keyboard focus or
   change the frontmost/key app, or show a window on screen, and MUST NOT click Notification
-  Center/Control Center or system prompts. An app honoring `STAGE_SHADOW` receives native click
-  and typing in-process through the authenticated local adapter (AppKit event dispatch,
-  hit-testing, first responder, text input and IME) with no cursor, focus or TCC change; any
-  other app receives Accessibility actions only. An operation that cannot be delivered without
-  touching the owner's cursor or focus fails with a clear reason; the driver never uses
-  system-wide or private per-process event injection.
+  Center/Control Center or system prompts. The mode-neutral in-app adapter contract is usable by
+  a cooperating app in any mode: it delivers native click and typing in-process (AppKit event
+  dispatch, hit-testing, first responder, text input and IME) with no cursor, focus or TCC change,
+  plus emulated foreground (in-app active/key state as the app sees it), real-cursor (app-local
+  position/hover/readback) and test-created notification dismissal without touching the owner's
+  focus, cursor or banners. Any other app receives Accessibility actions (emulated for
+  pointer/keyboard/text); where no non-intrusive mechanism exists the result is `none` with a
+  clear reason, and the driver never uses system-wide or private per-process event injection.
 - **R6** The driver MUST NOT modify TCC databases, SIP, launchd labels, preferences or helper
   approvals. Missing permissions return `capability.tcc_grant_missing`; seeding goes only through
   the approved helper/approvals path (Area 6).
@@ -91,9 +95,9 @@ listener, no SSH/tunnel in v1). Test processes get `STAGE_DRIVER` (driver CLI pa
 `STAGE_DRIVER_SOCK`, `STAGE_DRIVER_TOKEN_FILE` (0600 file containing a per-run 256-bit token),
 `STAGE_RUN_ID`, `STAGE_CORRELATION_ID`, `STAGE_WORKSPACE`; there is no mode variable in test
 env. Twin/Bare's in-session `stage-driverd` and Shadow's console-side driver agent (including
-the authenticated local adapter for apps honoring `STAGE_SHADOW`) serve the protocol; the daemon
-issues a signed/validated policy+token into the run dir before launch and seals the returned
-journal into evidence. No `0.0.0.0` bind.
+the authenticated local adapter for cooperating apps under the mode-neutral in-app adapter
+contract) serve the protocol; the daemon issues a signed/validated policy+token into the run dir
+before launch and seals the returned journal into evidence. No `0.0.0.0` bind.
 
 Request/response are one JSON object per line with correlation id; streaming ops
 (`events.poll`, recording progress) use NDJSON chunks.
@@ -107,12 +111,12 @@ Request/response are one JSON object per line with correlation id; streaming ops
 Success: `{"v":1,"id":"c17","ok":true,"result":{...},"elapsed_ms":14}`.
 Failure: `{"v":1,"id":"c17","ok":false,"error":{"schema_version":1,"code":"capability.missing",
 "class":"capability_failure","severity":"error","phase":"preflight",
-"message":"pointer.click requires native fidelity, but the app does not honor STAGE_SHADOW; only emulated AX delivery is available and Shadow will not touch the owner's cursor",
+"message":"pointer.click requires native fidelity, but the app does not honor the in-app adapter contract; only emulated AX delivery is available and Shadow will not touch the owner's cursor",
 "retryable":false,"retry":{"eligible":false,"max_attempts":0,"backoff":"none","reason":"capability_absent"},
-"remediation":{"summary":"Add the STAGE_SHADOW in-process input adapter, drop the native-fidelity requirement to accept emulated AX delivery, or run in a session whose viewer owns the cursor.",
+"remediation":{"summary":"Add the in-app adapter contract to the app, drop the native-fidelity requirement to accept emulated AX delivery, or run in a session whose viewer owns the cursor.",
   "agent_action":"stop","human_required":false,"steps":[],"do_not":["switch modes silently","move the console cursor"]},
 "context":{"mode":"shadow","operation":"pointer.click"},
-"details":{"required":{"capability":"pointer-input","fidelity":"native"},"available":["ax","capture-screenshot"],"observed":{"available":true,"fidelity":"emulated","mechanism":"Accessibility action","observation_source":"driver dispatch","reason":"app does not honor STAGE_SHADOW","observed":true}}}}`.
+"details":{"required":{"capability":"pointer-input","fidelity":"native"},"available":["ax","capture-screenshot"],"observed":{"available":true,"fidelity":"emulated","mechanism":"Accessibility action","observation_source":"driver dispatch","reason":"app does not honor the in-app adapter contract","observed":true}}}}`.
 Codes are Area 01 dotted catalog codes: `capability.missing`,
 `capability.tcc_grant_missing`, `driver.not_found`, `driver.stale_ref`,
 `driver.invalid_argument`, `driver.conflict`, `policy.guard_refused`, `session.not_up`,
@@ -160,7 +164,7 @@ normalized bounds. Screenshot regions use logical points and return pixel dimens
 | Windows | `windows.list`, `windows.get` | run-scoped `window_ref`, owner `app_ref`, layer, logical bounds, alpha, on_screen, is_key/main, optional title only for owned apps; newest-first then stable by ref |
 | Accessibility | `ax.tree`, `ax.query`, `ax.inspect`, `ax.action`, `ax.set_value`, `ax.focus` | opaque `element_ref` (`ax:<run>:<n>`), role/subrole/title/identifier/value/enabled/frame, deterministic pre-order DFS, depth/node caps, `driver.stale_ref` |
 | Wait/assert | `wait.for`, `assert.that` | predicate DSL below; structured `{passed, elapsed_ms, polls, last}` |
-| Notifications | `notifications.post`, `notifications.list`, `notifications.clear`, `notifications.dismiss` | test-scoped post/observe/clear in all modes; arbitrary dismissal (`notifications.dismiss`) requires `notifications-dismiss` (native for test-session notifications; unavailable with clear reason for owner banners in console presentation) |
+| Notifications | `notifications.post`, `notifications.list`, `notifications.clear`, `notifications.dismiss` | test-scoped post/observe/clear in all modes; arbitrary dismissal (`notifications.dismiss`) requires `notifications-dismiss` (native in the test's own session; emulated for test-created banners in a shared session, never owner banners) |
 | Permissions | `permissions.status` | per-service `accessibility`, `screen_recording`, `input_monitoring`, `automation` states `granted/denied/not_determined/unknown` without prompting |
 | Events | `events.poll` | ordered driver events (`app.launching`, `app.exited`, `permission_missing`, `viewer.capture_broken`, `assert.failed`) |
 
@@ -180,7 +184,7 @@ cooperation and permission; the op contract is identical and fidelity is recorde
 | Backend | Used when | Mechanism | Fidelity | Notes |
 |---|---|---|---|---|
 | `viewer_rfb` | viewer-owned session | persistent RFB viewer (`stage-rfb`) pointer/keysym; existing `stage-input` warm-up proof | native | HID-level events in the session; framebuffer pixels from display transform; no TCC grant; viewer connection adds one status item, so coordinate reads happen on the same connection |
-| `shadow_inapp` | console presentation, app honors `STAGE_SHADOW` | authenticated local adapter in the target app: AppKit event dispatch, hit-testing, first responder, text input/IME | native | in-process click/typing with no cursor, focus or TCC change; preferred input path for cooperating apps |
+| `inapp` | any presentation, app honors the in-app adapter contract | authenticated local adapter in the target app: AppKit event dispatch, hit-testing, first responder, text input/IME, NSApp/NSWindow activation state, app-local pointer position/readback | native for click/typing/input; emulated for foreground/real-cursor | in-process delivery with no cursor, focus or TCC change; made active/key inside its own process without system activation so the owner's frontmost/key app never changes; never moves the console cursor |
 | `ax` | any session with AX permission; fallback when HID/in-app input is unavailable | AXUIElement actions/set_value/focus | native for AX tree/query/action; emulated for pointer/keyboard/text synthesized through AX | works hidden/background; no cursor or activation; operations undeliverable without touching owner cursor/focus fail with a clear reason; `text.set` uses AX |
 | `test_native` | adapters with their own input (`xcuitest`) | test runner drives app | recorded per adapter mechanism | driver only launches/observes/captures; `input.owner` prevents double-driving |
 | `session_hid` | not offered in v1 | CGEventPost inside console session | none | would activate target/move owner cursor; system-wide or private per-process event injection is never used |
@@ -199,11 +203,13 @@ from the mode.
 An in-session agent (`stage-driverd`) runs as the target account in the session. Isolated-account
 sessions start it as a launchd agent for the run; the console presentation starts it as the
 console user tied to the run's lifetime (no resident console daemon). `app.launch` accepts bundle
-path/id, argv, allowlisted env (the Shadow target-app hook adds `STAGE_SHADOW*`; test scripts never
-see it), working dir inside the workspace, activation (`hidden|background|foreground`;
-`foreground` requires `app-foreground` and fails with a clear reason where it would take owner
-focus), stdout/stderr files, `requires` (including optional `fidelity: native`) and timeout. For
-apps honoring `STAGE_SHADOW` the console agent connects the authenticated local input adapter. The agent spawns through
+path/id, argv, allowlisted env (the in-app adapter launch hook adds its `STAGE_SHADOW*` contract
+env; test scripts never see it), working dir inside the workspace, activation
+(`hidden|background|foreground`; `foreground` requires `app-foreground`, delivered natively in an
+isolated session or emulated via in-app adapter state without taking owner focus, and `none` with
+a clear reason for a non-cooperating app), stdout/stderr files, `requires` (default accepts
+emulated delivery; `fidelity: native` is opt-in) and timeout. Cooperating apps in any presentation
+connect the authenticated local in-app adapter. The agent spawns through
 LaunchServices/`posix_spawn` in the session, records PID + start time + audit token, and observes
 termination via process wait/NSWorkspace. `exited` exit code 0 is normal; signal/crash
 termination reason yields `crashed` and looks up crash reports under the target account's
@@ -223,27 +229,28 @@ flow exists.
 ### 4.6 Capability declarations
 
 Every mode publishes results from the one closed Area 02 capability catalog; tests declare
-`requires` (capability ID or `{capability, fidelity: native}`). Validation runs at plan time and
-again when the driver socket starts. Every driver op maps to the canonical capability IDs (no
-op-level or underscore names). Each result is `{available, fidelity, mechanism,
-observation_source, reason, observed}` where fidelity reflects how the operation was actually
-delivered in the run (mechanism + observed host facts + app cooperation), never a mode lookup:
+`requires` (capability ID, default accepting emulated delivery; or `{capability, fidelity: native}`
+opt-in). Validation runs at plan time and again when the driver socket starts. Every driver op
+maps to the canonical capability IDs (no op-level or underscore names). Each result is
+`{available, fidelity, mechanism, observation_source, reason, observed}` where fidelity reflects
+how the operation was actually delivered in the run (mechanism + observed host facts + app
+cooperation), never a mode lookup; `none` only when no mechanism exists on the host/app at all:
 
 | Driver op group | Required capability ID | Availability (host fact) | Delivery mechanisms → fidelity |
 |---|---|---|---|
 | `app.launch`/`attach`/`terminate`/`state`/`events` | `app-launch` | host LaunchServices | native: LaunchServices/`posix_spawn` |
-| foreground activation | `app-foreground` | host Aqua session | native when app becomes frontmost/key without taking owner focus; none in console presentation (clear reason) |
+| foreground activation | `app-foreground` | host Aqua session | native: real system activation in the app's own isolated session; emulated: app active/key inside its own process via in-app adapter (NSApp/NSWindow state as the app sees it) without system activation, owner frontmost/key app unchanged; none: non-cooperating app with no non-intrusive mechanism (clear reason) |
 | `capture.screenshot` | `capture-screenshot` | host capture support | native: direct window/display/viewer-framebuffer capture; emulated: synthesized/resampled; console window content may need Screen Recording |
 | `recording.start/stop` | `capture-recording` | host recording support | native: direct capture; emulated: sampled below observed cadence (effective fps/codec recorded with fidelity) |
 | `ax.*`, `text.set` | `ax` | host AX permission | native: AX tree/query/action/set_value/focus; AX-delivered pointer/keyboard/text is emulated input |
-| `pointer.*` | `pointer-input` | host pointer input | native: viewer HID or in-app `STAGE_SHADOW` dispatch; emulated: AX action on non-cooperating app; none: undeliverable without owner cursor/focus (clear reason) |
-| `key.*`, ASCII `text.type` | `keyboard-input` | host keyboard input | native: viewer HID or in-app `STAGE_SHADOW` dispatch/IME; emulated: AX action/text set; none: undeliverable without owner focus (clear reason) |
-| non-ASCII `text.type` | `input-unicode` | host text input/IME | native: viewer HID or in-app adapter/IME; emulated: AX `set_value`; none: undeliverable clear reason |
+| `pointer.*` | `pointer-input` | host pointer input | native: viewer HID or in-app adapter dispatch in any mode; emulated: AX action on non-cooperating app; none: no non-intrusive mechanism without owner cursor/focus (clear reason) |
+| `key.*`, ASCII `text.type` | `keyboard-input` | host keyboard input | native: viewer HID or in-app adapter dispatch/IME in any mode; emulated: AX action/text set; none: no non-intrusive mechanism (clear reason) |
+| non-ASCII `text.type` | `input-unicode` | host text input/IME | native: viewer HID or in-app adapter/IME in any mode; emulated: AX `set_value`; none: no non-intrusive mechanism (clear reason) |
 | `clipboard.read/write/clear` | `clipboard` | host pasteboard | native: system pasteboard with console snapshot/restore and hashed evidence |
 | `notifications.post/list/clear` | `notifications` | host notification service | native: test-scoped delivery/observation; console DND unchanged |
-| `notifications.dismiss` | `notifications-dismiss` | host notification service | native: dismiss test-session notifications; none in console presentation (owner banners never dismissed, clear reason) |
+| `notifications.dismiss` | `notifications-dismiss` | host notification service | native: dismiss banners in the test's own session; emulated: dismiss only test-created banners in a shared session, never the owner's; none: no dismissable mechanism (clear reason) |
 | `windows.*`, `wait.for`, `assert.that`, `events.poll`, `session.info`, `permissions.status` | `gui` (with op-subject capability where applicable) | host Aqua session | native: Aqua/display/query APIs |
-| real HID pointer/readback checks | `real-cursor` | host HID pointer/readback | native: HID in viewer-owned session; none in console presentation (owner cursor never moved, clear reason) |
+| real HID pointer/readback checks | `real-cursor` | host HID pointer/readback | native: real HID pointer/readback in viewer-owned session; emulated: app-local pointer position/hover/readback via in-app adapter, never moving console cursor; none: non-cooperating app with no non-intrusive mechanism (clear reason) |
 | panel / notch / virtual display | `physical-panel`, `hardware-notch`, `virtual-display` | panel/notch geometry can be presented; host supports virtual display | native: real built-in panel/hardware-notch probe; emulated: virtual display or synthesized geometry/safe area (including on a notchless Mac in any presentation); virtual-display none when built-in panel is presented without one |
 | full SIP / isolated session / TCC seeding / Bare trim | `full-sip`, `isolated-session`, `tcc-isolated`, `bare-trim` | observed host SIP posture `full`; dedicated account provisioned; helper TCC seeding; validated trim observed active | native when host fact/mechanism observed; otherwise none with clear reason (console session has owner TCC and no isolation) |
 
@@ -251,10 +258,12 @@ delivered in the run (mechanism + observed host facts + app cooperation), never 
 mechanism, observation_source, reason, observed}}}` and per-op events record fidelity/mechanism
 when it varies within a run. Tests whose requirements match observed host facts and delivered
 fidelity/mechanism run unchanged across all three modes; pointer/keyboard/text ops use viewer HID
-or in-process dispatch (native) where available and AX (emulated) otherwise, with clear-reason
-`capability.missing` for undeliverable cursor/focus operations or unmet native fidelity.
-`input-targeted` is not in v1, and no mode uses system-wide or private per-process event
-injection.
+or in-app adapter dispatch (native) where available and AX (emulated) otherwise; foreground,
+real-cursor and notification dismissal use their emulated mechanisms for cooperating/shared
+sessions and report `none` with clear reason only when no non-intrusive mechanism exists.
+Default requirements accept emulated delivery; `fidelity: native` is opt-in, with clear-reason
+`capability.missing` when unmet. `input-targeted` is not in v1, and no mode uses system-wide or
+private per-process event injection.
 
 ### 4.7 Test adapters and plugin API
 
@@ -336,7 +345,7 @@ interface TestAdapter {
 
 Sequencing: freeze schemas/capability catalog and `FakeDriver` first; then local socket +
 isolated-session RFB backend + agent launch/AX/window so the shell adapter and example pass in
-Twin; then the console path with the `STAGE_SHADOW` in-process adapter and AX fallback; then
+Twin; then the mode-neutral in-app adapter and AX fallback; then
 recording, notifications, clipboard edge cases; then optional adapters. Dependency boundaries: Areas 1/2 provide error codes and capability vocabulary; Area 3
 parses `requires`/adapter fields; Area 4 owns run lifecycle and cleanup leases; Area 6 owns
 TCC approval/helper seeding; Area 7 exposes `driver.*` RPC/MCP ops and client tokens; Area 9 owns
@@ -356,10 +365,11 @@ evidence placement/redaction; Area 10 owns conformance/fault suites.
   list/get, AX tree/query/action/set, screenshot + region pixel assertion, wait conditions,
   clipboard read/write rules, test-scoped notifications, crash detection, terminate cleanup (no
   orphan PID), viewer-drop mid-run, `run.close` after client kill; pointer move/click/drag/scroll,
-  typing and combos, Unicode, real-cursor delivered via viewer HID / in-process `STAGE_SHADOW`
-  adapter (native) and AX fallback on non-cooperating apps (emulated for pointer/keyboard/text),
-  producing the same fixture output where deliverable; operations undeliverable without touching
-  the owner's cursor/focus return `capability.missing` with a clear reason and leave
+  typing and combos, Unicode, foreground, real-cursor and notification dismissal delivered via
+  viewer HID/system mechanisms or the mode-neutral in-app adapter (native click/typing; emulated
+  foreground/real-cursor/dismissal) and AX fallback/emulated mechanisms on non-cooperating apps
+  (emulated for pointer/keyboard/text), producing the same fixture output; non-cooperating apps
+  with no non-intrusive mechanism return `none` with a clear reason and leave
   cursor/frontmost/on-screen window list untouched; a native-fidelity requirement fails with a
   clear reason when only emulation is delivered; panel/notch/refresh/performance facts record
   fidelity, mechanism and observation source; Twin vs Bare parity run must produce identical
@@ -376,8 +386,8 @@ evidence placement/redaction; Area 10 owns conformance/fault suites.
 - **Sprint 0**: publish this contract, capability catalog/results, display/coordinate schema and
   error mapping; land `stage-driver` types + `FakeDriver` skeleton and fixtures.
 - **Sprint 1**: `stage-driver` crate complete, local run-root socket/router, isolated-session
-  RFB backend, in-session agent for launch/AX/window/clipboard/capture, shell adapter, console
-  in-process adapter + AX fallback, generic example proving basic parity across mechanisms.
+  RFB backend, in-session agent for launch/AX/window/clipboard/capture, shell adapter, mode-neutral
+  in-app adapter + AX fallback, generic example proving basic parity across mechanisms.
 - **Sprint 2**: `driver.*` RPC v2 ops, NDJSON event stream, `stage-driver` CLI distribution,
   detached run support and machine-readable capability/plan discovery.
 - **Sprint 3**: xctest and pytest adapters, host probes (Xcode/Python/toolchains), permission
@@ -392,12 +402,14 @@ evidence placement/redaction; Area 10 owns conformance/fault suites.
 
 ## 9. Risks, resolved decisions and dependencies
 
-- **Shadow input parity**: Shadow input is delivered in-process (native) through the authenticated
-  local adapter for apps honoring `STAGE_SHADOW`, or through Accessibility actions (emulated for
-  pointer/keyboard/text) for other apps; an operation that cannot be delivered without touching
-  the owner's cursor or focus fails with a clear reason, and system-wide or private per-process
-  event injection is never used. `input-targeted` is excluded from the v1 capability catalog.
-  Fidelity is recorded per operation, not assumed from the mode.
+- **In-app adapter and Shadow input parity**: the in-app adapter contract is a mode-neutral
+  delivery mechanism usable by a cooperating app in any mode; it provides native click/typing
+  in-process and emulated foreground/real-cursor/test-created notification dismissal without
+  touching the owner's cursor, focus or banners. Other apps receive Accessibility actions
+  (emulated for pointer/keyboard/text); where no non-intrusive mechanism exists the result is
+  `none` with a clear reason, and system-wide or private per-process event injection is never
+  used. `input-targeted` is excluded from the v1 capability catalog. Fidelity is recorded per
+  operation, not assumed from the mode.
 - **Permission seeding identity**: TCC grants bind to binary identity; each target app and the
   test runner may need approvals. Over-broad seeding is forbidden; approval UX depends on Areas 6
   and 8.
@@ -415,7 +427,8 @@ evidence placement/redaction; Area 10 owns conformance/fault suites.
 - **Privacy in Shadow**: console window titles, clipboard and notifications belong to the real
   user; defaults must minimize exposure and avoid persisting raw content.
 - **Resolved decisions**: recording and notification capture land in Sprint 3/4 before full
-  parity gates; `text.type` non-ASCII requires `input-unicode` delivered via adapter/IME or HID
-  (native) or AX `set_value` (emulated as appropriate), never pasteboard injection; the
+  parity gates; `text.type` non-ASCII requires `input-unicode` delivered via in-app adapter/IME
+  or HID (native) or AX `set_value` (emulated as appropriate), never pasteboard injection; default
+  requirements accept labelled emulated delivery, `fidelity: native` is opt-in; the
   `capability.missing` envelope/verdict shape (including fidelity, mechanism and observation
   source) is Area 01/02/09 canonical.

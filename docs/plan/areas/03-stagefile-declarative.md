@@ -293,7 +293,7 @@ invocation: CLI flag > allowlisted CLI env (`STAGE_MODE`, `STAGE_MODES`, `STAGE_
   `STAGE_DISPLAY_*`, `STAGE_DRIVER`, `STAGE_DRIVER_SOCK`, `STAGE_DRIVER_TOKEN_FILE` (path only),
   `HOME=$STAGE_FIXTURE_HOME`, `TMPDIR=$STAGE_TMPDIR`, `LANG=LC_ALL`, `TZ`, plus manifest `env`,
   profile `env`, and resolved `secrets`. `STAGE_MODE` and all mode-specific env are forbidden in
-  test processes (Shadow `STAGE_SHADOW*` is app-launch-only, never test env).
+  test processes (in-app adapter env `STAGE_SHADOW*` is app-launch-only, never test env).
 - Secrets: resolved in daemon memory at run start from `host-env` (daemon env), `file` (mode
   0600, path outside synced workspace) or `keychain` (read-only lookup of configured
   service/account); missing → `config.secret_missing` before setup. Injected as env only, never

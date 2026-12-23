@@ -41,22 +41,29 @@ for pointer/keyboard/text) otherwise, and whatever cadence/geometry was actually
 guarantee is verified per run by observation (cursor position, frontmost and key app, on-screen
 window list) and a violation fails the run.
 
-Input: an app that honors `STAGE_SHADOW` receives native click and typing in-process through an
-authenticated local adapter (AppKit event dispatch, hit-testing, first responder, text input and
-IME), with no cursor, focus or TCC change. Any other app receives Accessibility actions only. An
-operation that cannot be delivered without touching the owner's cursor or focus fails with a clear
-reason; Shadow never uses system-wide or private per-process event injection.
+Input: the in-app adapter contract is a mode-neutral delivery mechanism usable by a cooperating
+app in any mode. It delivers native click and typing in-process through an authenticated local
+adapter (AppKit event dispatch, hit-testing, first responder, text input and IME), with no cursor,
+focus or TCC change; where a native system mechanism would break isolation or console coexistence
+it delivers the same feature emulated (in-app active/key state as the app sees it, app-local
+pointer position/hover/readback, and dismissal of only test-created notifications, never the
+owner's). Any other app receives Accessibility actions only; where no non-intrusive mechanism
+exists the result is `none` with a clear reason. Shadow never uses system-wide or private
+per-process event injection.
 
-## 2. App contract (`STAGE_SHADOW=1`)
+## 2. In-app adapter contract
 
-The runner sets the contract environment defined by `shadow_contract_env()` in
-`crates/stage-core/src/shadow.rs`; the app/harness under test must:
+The contract is usable in every mode. The runner sets the contract environment defined by
+`shadow_contract_env()` in `crates/stage-core/src/shadow.rs`; the environment variable names keep
+the v0 `STAGE_SHADOW*` prefix so existing apps continue to work. The app/harness under test must:
 
-1. Satisfy the §1a guarantees: never take or move the cursor, never take keyboard focus or
-   become the frontmost/key app, and never show up on screen (a below-desktop window level is the
-   reference technique, not the contract). Accept the authenticated `STAGE_SHADOW` local input
-   adapter for native click/typing in-process (AppKit event dispatch, hit-testing, first
-   responder, text input and IME); without it the app receives Accessibility actions only.
+1. Satisfy the §1a guarantees when launched in the console presentation: never take or move the
+   cursor, never take keyboard focus or become the frontmost/key app, and never show up on screen
+   (a below-desktop window level is the reference technique, not the contract). Accept the
+   authenticated in-app adapter for native click/typing in-process (AppKit event dispatch,
+   hit-testing, first responder, text input and IME) and for emulated foreground/real-cursor
+   delivery without touching the owner's focus or cursor; without it the app receives
+   Accessibility actions only.
 2. Use an isolated data directory; never read or write the console user's Glance data.
 3. Touch/update the heartbeat path at least once per `heartbeat_timeout_secs`.
 4. Exit immediately on `SIGTERM` (cleanup windows and temporary files).
