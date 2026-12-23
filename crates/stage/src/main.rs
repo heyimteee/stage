@@ -55,6 +55,7 @@ use stage_core::stagefile::{
 };
 use stage_core::{job, mac, Config};
 
+mod client;
 mod daemon;
 mod sip;
 
@@ -70,6 +71,15 @@ struct Cli {
     /// Machine-readable output
     #[arg(long, global = true)]
     json: bool,
+    /// NDJSON event stream ending in a shared result envelope
+    #[arg(long, global = true)]
+    ndjson: bool,
+    /// Local daemon control socket (default $XDG_RUNTIME_DIR/stage/control.sock)
+    #[arg(long, global = true)]
+    socket: Option<PathBuf>,
+    /// Owner identity for mutating daemon operations
+    #[arg(long, global = true)]
+    owner: Option<String>,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -83,7 +93,12 @@ enum Cmd {
         footprint: bool,
     },
     /// Bring the stage up (log in if needed) with snapshots and watchdog
-    Up,
+    Up {
+        #[arg(long)]
+        mode: Option<String>,
+        #[arg(long)]
+        stage: Option<String>,
+    },
     /// Viewer control without logging the stage in or out: `connect` or `release`
     Viewer {
         #[arg(value_parser = ["connect", "release"])]
@@ -96,11 +111,15 @@ enum Cmd {
     Down {
         #[arg(long)]
         force: bool,
+        #[arg(long)]
+        stage: Option<String>,
     },
     /// down + up (refuses while a stage job runs, unless --force)
     Reset {
         #[arg(long)]
         force: bool,
+        #[arg(long)]
+        stage: Option<String>,
     },
     /// Run a job as the stage account (readonly unless --apply)
     Exec {
@@ -120,29 +139,43 @@ enum Cmd {
         out: PathBuf,
         #[arg(long, default_value_t = 1)]
         scale: u32,
+        #[arg(long)]
+        stage: Option<String>,
     },
     Click {
         x: u16,
         y: u16,
+        #[arg(long)]
+        stage: Option<String>,
     },
     Move {
         x: u16,
         y: u16,
+        #[arg(long)]
+        stage: Option<String>,
     },
     Drag {
         x1: u16,
         y1: u16,
         x2: u16,
         y2: u16,
+        #[arg(long)]
+        stage: Option<String>,
     },
     Type {
         text: String,
+        #[arg(long)]
+        stage: Option<String>,
     },
     Key {
         name: String,
+        #[arg(long)]
+        stage: Option<String>,
     },
     Combo {
         keys: String,
+        #[arg(long)]
+        stage: Option<String>,
     },
     /// Unlock the stage's lock screen with the stored stage password (never printed)
     Unlock,
@@ -159,14 +192,9 @@ enum Cmd {
         since_min: Option<i64>,
     },
     /// Console + stage process snapshot
-    Snap {
-        label: String,
-    },
+    Snap { label: String },
     /// Console changes between two snapshots
-    Diff {
-        a: String,
-        b: String,
-    },
+    Diff { a: String, b: String },
     /// Evidence-wrapped job (apply mode unless --readonly)
     Run {
         name: String,
@@ -256,9 +284,29 @@ enum Cmd {
         since: Option<u64>,
         #[arg(
             long,
-            value_parser = ["lease", "stage", "approval", "shadow", "evidence", "helper"]
+            value_parser = ["lease", "stage", "run", "approval", "evidence", "mode", "shadow", "helper", "system"]
         )]
         category: Option<String>,
+        #[arg(long)]
+        stage: Option<String>,
+        #[arg(long)]
+        run_id: Option<String>,
+        #[arg(long)]
+        limit: Option<usize>,
+        #[arg(long)]
+        follow: bool,
+        #[arg(long)]
+        wait_ms: Option<u64>,
+    },
+    /// Low-level run list/show/wait/cancel through the local daemon
+    Runs {
+        #[command(subcommand)]
+        action: RunsCmd,
+    },
+    /// Bounded local log tail through the daemon event stream
+    Logs {
+        #[arg(long)]
+        run_id: Option<String>,
         #[arg(long)]
         stage: Option<String>,
         #[arg(long)]
@@ -327,6 +375,12 @@ enum Cmd {
         backend: Option<String>,
         /// Optional test names to run (defaults to all tests in plan order)
         tests: Vec<String>,
+        /// Comma-separated modes for a managed matrix run
+        #[arg(long)]
+        modes: Option<String>,
+        /// Detach and print the run id without waiting
+        #[arg(long)]
+        detach: bool,
     },
     /// Run the viewer daemon in the foreground
     Daemon,
@@ -363,6 +417,35 @@ enum HelperCmd {
         bundle_id: Option<String>,
         #[arg(long)]
         approval: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum RunsCmd {
+    /// List persisted and live runs newest-first
+    List {
+        #[arg(long)]
+        stage: Option<String>,
+        #[arg(long)]
+        mode: Option<String>,
+        #[arg(long)]
+        limit: Option<usize>,
+        #[arg(long)]
+        cursor: Option<String>,
+    },
+    /// Show one run record
+    Show { run_id: String },
+    /// Wait for a run within bounds
+    Wait {
+        run_id: String,
+        #[arg(long)]
+        timeout_ms: Option<u64>,
+    },
+    /// Request cancellation of a run owned by this owner
+    Cancel {
+        run_id: String,
+        #[arg(long)]
+        reason: Option<String>,
     },
 }
 
@@ -1152,12 +1235,21 @@ fn redact_envelope_value(redactor: &Redactor, value: Value) -> Value {
 
 fn emit_envelope(
     json: bool,
+    ndjson: bool,
     envelope: &ErrorEnvelope,
     human: impl FnOnce(&Value) -> String,
 ) -> i32 {
     let code = i32::from(envelope.exit_code());
     let redactor = cli_redactor();
     let value = redact_envelope_value(&redactor, envelope.to_json());
+    if ndjson {
+        let mut value = value;
+        if let Value::Object(ref mut body) = value {
+            body.insert(String::from("type"), Value::String(String::from("result")));
+        }
+        println!("{}", serde_json::to_string(&value).unwrap_or_default());
+        return code;
+    }
     if json {
         println!(
             "{}",
@@ -1198,7 +1290,7 @@ fn print_envelope(
     envelope: &ErrorEnvelope,
     human: impl FnOnce(&Value) -> String,
 ) -> i32 {
-    emit_envelope(cli.json, envelope, human)
+    emit_envelope(cli.json, cli.ndjson, envelope, human)
 }
 
 fn failure_envelope(
@@ -3085,7 +3177,7 @@ fn main() {
                 CleanupReport::not_required(),
                 PartialState::none(),
             );
-            let code = emit_envelope(json_requested, &envelope, |_| String::new());
+            let code = emit_envelope(json_requested, false, &envelope, |_| String::new());
             std::process::exit(code);
         }
     };
@@ -3122,13 +3214,631 @@ fn main() {
                 EvidenceRef::default(),
                 result,
             );
-            emit_envelope(cli.json, &envelope, |_| String::new())
+            emit_envelope(cli.json, cli.ndjson, &envelope, |_| String::new())
         }
     };
     std::process::exit(code);
 }
 
+fn daemon_envelope_exit(value: &Value) -> i32 {
+    if value.get("ok").and_then(Value::as_bool) == Some(true) {
+        return 0;
+    }
+    let Some(errors) = value.get("errors").and_then(Value::as_array) else {
+        return 5;
+    };
+    let classes: Vec<&str> = errors
+        .iter()
+        .filter_map(|error| error.get("class").and_then(Value::as_str))
+        .collect();
+    if classes.contains(&"cleanup_failure") {
+        return 70;
+    }
+    let Some(primary) = errors.first() else {
+        return 5;
+    };
+    if let Some(code) = primary.get("code").and_then(Value::as_str) {
+        if let Some(entry) = stage_core::error::lookup_code(code) {
+            if entry.exit != 0 {
+                return i32::from(entry.exit);
+            }
+        }
+    }
+    primary
+        .get("class")
+        .and_then(Value::as_str)
+        .and_then(stage_core::error::ErrorClass::from_name)
+        .map(|class| i32::from(class.default_exit_code()))
+        .unwrap_or(5)
+}
+
+fn print_daemon_response(cli: &Cli, value: Value, human: impl FnOnce(&Value) -> String) -> i32 {
+    let redactor = cli_redactor();
+    let value = redact_envelope_value(&redactor, value);
+    let exit = daemon_envelope_exit(&value);
+    if cli.ndjson {
+        let mut line = value;
+        if let Value::Object(ref mut object) = line {
+            object.insert(String::from("type"), Value::String(String::from("result")));
+        }
+        println!("{}", serde_json::to_string(&line).unwrap_or_default());
+        return exit;
+    }
+    if cli.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&value).unwrap_or_default()
+        );
+        return exit;
+    }
+    if value.get("ok").and_then(Value::as_bool) == Some(true) {
+        let result = value.get("result").cloned().unwrap_or(Value::Null);
+        println!("{}", human(&result));
+    } else if let Some(primary) = value
+        .get("errors")
+        .and_then(Value::as_array)
+        .and_then(|errors| errors.first())
+    {
+        eprintln!(
+            "stage: [{}] {}",
+            primary.get("code").and_then(Value::as_str).unwrap_or("-"),
+            primary.get("message").and_then(Value::as_str).unwrap_or("")
+        );
+    }
+    exit
+}
+
+fn split_csv(text: &str) -> Vec<Value> {
+    text.split(',')
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .map(|item| Value::String(item.to_owned()))
+        .collect()
+}
+
+fn try_daemon_command(cli: &Cli) -> Result<Option<i32>> {
+    let Some(client) = client::DaemonClient::connect(cli.socket.as_deref(), cli.owner.as_deref())
+    else {
+        return Ok(None);
+    };
+    match &cli.cmd {
+        Cmd::Modes { mode } => {
+            let mut params = serde_json::Map::new();
+            if let Some(mode) = mode {
+                params.insert(String::from("mode"), json!(mode));
+            }
+            let value = client.call("modes.list", Value::Object(params));
+            Ok(Some(print_daemon_response(cli, value, |result| {
+                let modes = result["modes"].as_array().cloned().unwrap_or_default();
+                modes
+                    .iter()
+                    .map(|entry| {
+                        format!(
+                            "{}: available={}",
+                            entry["id"].as_str().unwrap_or("?"),
+                            entry["available"] == true
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })))
+        }
+        Cmd::Plan {
+            file,
+            mode,
+            modes,
+            all,
+            profile,
+            probe,
+            frozen,
+        } => {
+            let mut params = serde_json::Map::new();
+            if let Some(file) = file {
+                params.insert(
+                    String::from("file"),
+                    json!(file.to_string_lossy().into_owned()),
+                );
+            }
+            if let Some(mode) = mode {
+                params.insert(String::from("mode"), json!(mode));
+            }
+            if let Some(modes) = modes {
+                params.insert(String::from("modes"), Value::Array(split_csv(modes)));
+            }
+            if *all {
+                params.insert(String::from("modes"), Value::Array(Vec::new()));
+            }
+            if let Some(profile) = profile {
+                params.insert(String::from("profile"), json!(profile));
+            }
+            params.insert(String::from("probe"), json!(probe));
+            params.insert(String::from("frozen"), json!(frozen));
+            let value = client.call("plan.resolve", Value::Object(params));
+            Ok(Some(print_daemon_response(cli, value, |result| {
+                format!(
+                    "plan {} hash={}",
+                    result["name"].as_str().unwrap_or("-"),
+                    result["plan_hash"].as_str().unwrap_or("-")
+                )
+            })))
+        }
+        Cmd::Doctor { offline, mode } => {
+            let mut params = serde_json::Map::new();
+            params.insert(String::from("offline"), json!(offline));
+            if let Some(mode) = mode {
+                params.insert(String::from("mode"), json!(mode));
+            }
+            let value = client.call("doctor", Value::Object(params));
+            Ok(Some(print_daemon_response(cli, value, |result| {
+                format!(
+                    "doctor: {}",
+                    result["overall"]
+                        .as_str()
+                        .or(result["status"].as_str())
+                        .unwrap_or("reported")
+                )
+            })))
+        }
+        Cmd::Test {
+            file,
+            mode,
+            modes,
+            profile,
+            idempotency_key,
+            backend,
+            tests,
+            detach,
+        } => {
+            if backend.is_some() {
+                return Ok(None);
+            }
+            let mut params = serde_json::Map::new();
+            if let Some(file) = file {
+                params.insert(
+                    String::from("file"),
+                    json!(file.to_string_lossy().into_owned()),
+                );
+            }
+            if let Some(mode) = mode {
+                params.insert(String::from("mode"), json!(mode));
+            }
+            if let Some(modes) = modes {
+                params.insert(String::from("modes"), Value::Array(split_csv(modes)));
+            }
+            if let Some(profile) = profile {
+                params.insert(String::from("profile"), json!(profile));
+            }
+            if !tests.is_empty() {
+                params.insert(
+                    String::from("tests"),
+                    Value::Array(tests.iter().map(|item| json!(item)).collect()),
+                );
+            }
+            params.insert(String::from("wait"), json!(!detach));
+            let mut response = client.call_with(
+                "tests.run",
+                Value::Object(params),
+                side_owner(cli).as_deref(),
+                idempotency_key.as_deref(),
+                None,
+            );
+            if !detach {
+                response = client.wait_for_run(response);
+            }
+            Ok(Some(print_daemon_response(cli, response, |result| {
+                format!(
+                    "run {} mode={} result={} cleanup={}",
+                    result["run_id"].as_str().unwrap_or("-"),
+                    result["mode"].as_str().unwrap_or("-"),
+                    result["result"]
+                        .as_str()
+                        .or_else(|| result["work_result"].as_str())
+                        .unwrap_or("-"),
+                    result["cleanup"]["status"].as_str().unwrap_or("-"),
+                )
+            })))
+        }
+        Cmd::Events {
+            since,
+            category,
+            stage,
+            run_id,
+            limit,
+            follow,
+            wait_ms,
+        } => {
+            let mut params = serde_json::Map::new();
+            if let Some(since) = since {
+                params.insert(String::from("since_seq"), json!(since));
+            }
+            if let Some(category) = category {
+                params.insert(String::from("category"), json!(category));
+            }
+            if let Some(stage) = stage {
+                params.insert(String::from("stage"), json!(stage));
+            }
+            if let Some(run_id) = run_id {
+                params.insert(String::from("run_id"), json!(run_id));
+            }
+            if let Some(limit) = limit {
+                params.insert(String::from("limit"), json!(limit));
+            }
+            if *follow {
+                if let Some(wait_ms) = wait_ms {
+                    params.insert(String::from("wait_ms"), json!(wait_ms));
+                }
+                let mut last_is_error = false;
+                let last = client.stream_subscribe(Value::Object(params), |frame| {
+                    println!("{}", serde_json::to_string(frame).unwrap_or_default());
+                    last_is_error = frame.get("type").and_then(Value::as_str) == Some("error");
+                    true
+                });
+                if last.get("type").and_then(Value::as_str) == Some("error") {
+                    return Ok(Some(1));
+                }
+                if last.is_null() && last_is_error {
+                    return Ok(Some(1));
+                }
+                return Ok(Some(0));
+            }
+            let value = client.call("events.list", Value::Object(params));
+            Ok(Some(print_daemon_response(cli, value, |result| {
+                serde_json::to_string_pretty(result).unwrap_or_default()
+            })))
+        }
+        Cmd::Runs { action } => {
+            let value = match action {
+                RunsCmd::List {
+                    stage,
+                    mode,
+                    limit,
+                    cursor,
+                } => {
+                    let mut params = serde_json::Map::new();
+                    if let Some(stage) = stage {
+                        params.insert(String::from("stage"), json!(stage));
+                    }
+                    if let Some(mode) = mode {
+                        params.insert(String::from("mode"), json!(mode));
+                    }
+                    if let Some(limit) = limit {
+                        params.insert(String::from("limit"), json!(limit));
+                    }
+                    if let Some(cursor) = cursor {
+                        params.insert(String::from("cursor"), json!(cursor));
+                    }
+                    client.call("runs.list", Value::Object(params))
+                }
+                RunsCmd::Show { run_id } => client.call("runs.show", json!({"run_id": run_id})),
+                RunsCmd::Wait { run_id, timeout_ms } => {
+                    let mut params = serde_json::Map::new();
+                    params.insert(String::from("run_id"), json!(run_id));
+                    if let Some(timeout_ms) = timeout_ms {
+                        params.insert(String::from("timeout_ms"), json!(timeout_ms));
+                    }
+                    let response = client.call("runs.wait", Value::Object(params));
+                    if timeout_ms.is_none() {
+                        client.wait_for_run(response)
+                    } else {
+                        response
+                    }
+                }
+                RunsCmd::Cancel { run_id, reason } => {
+                    let mut params = serde_json::Map::new();
+                    params.insert(String::from("run_id"), json!(run_id));
+                    if let Some(reason) = reason {
+                        params.insert(String::from("reason"), json!(reason));
+                    }
+                    client.call("runs.cancel", Value::Object(params))
+                }
+            };
+            Ok(Some(print_daemon_response(cli, value, |result| {
+                serde_json::to_string_pretty(result).unwrap_or_default()
+            })))
+        }
+        Cmd::Logs {
+            run_id,
+            stage,
+            limit,
+        } => {
+            let mut params = serde_json::Map::new();
+            if let Some(run_id) = run_id {
+                params.insert(String::from("run_id"), json!(run_id));
+            }
+            if let Some(stage) = stage {
+                params.insert(String::from("stage"), json!(stage));
+            }
+            if let Some(limit) = limit {
+                params.insert(String::from("limit"), json!(limit));
+            }
+            let value = client.call("logs.tail", Value::Object(params));
+            Ok(Some(print_daemon_response(cli, value, |result| {
+                result["lines"]
+                    .as_array()
+                    .map(|lines| {
+                        lines
+                            .iter()
+                            .map(|line| line["message"].as_str().unwrap_or("").to_owned())
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    })
+                    .unwrap_or_default()
+            })))
+        }
+        Cmd::Status { .. } => {
+            let value = client.call("daemon.health", json!({}));
+            Ok(Some(print_daemon_response(cli, value, |result| {
+                format!(
+                    "daemon {} pid={} uptime={}s",
+                    result["status"].as_str().unwrap_or("unknown"),
+                    result["pid"].as_u64().unwrap_or(0),
+                    result["uptime_s"].as_u64().unwrap_or(0)
+                )
+            })))
+        }
+        Cmd::Up { mode, stage } => {
+            let mut params = serde_json::Map::new();
+            if let Some(stage) = stage {
+                params.insert(String::from("stage"), json!(stage));
+            }
+            if let Some(mode) = mode {
+                params.insert(String::from("mode"), json!(mode));
+            }
+            let value = client.call("stages.up", Value::Object(params));
+            Ok(Some(print_daemon_response(cli, value, |result| {
+                format!("stage state={}", result["state"].as_str().unwrap_or("-"))
+            })))
+        }
+        Cmd::Down { force, stage } => {
+            let mut params = serde_json::Map::new();
+            if let Some(stage) = stage {
+                params.insert(String::from("stage"), json!(stage));
+            }
+            params.insert(String::from("force"), json!(force));
+            let value = client.call("stages.down", Value::Object(params));
+            Ok(Some(print_daemon_response(cli, value, |result| {
+                format!("stage state={}", result["state"].as_str().unwrap_or("-"))
+            })))
+        }
+        Cmd::Reset { force, stage } => {
+            let mut params = serde_json::Map::new();
+            if let Some(stage) = stage {
+                params.insert(String::from("stage"), json!(stage));
+            }
+            params.insert(String::from("force"), json!(force));
+            let value = client.call("stages.reset", Value::Object(params));
+            Ok(Some(print_daemon_response(cli, value, |result| {
+                format!("stage state={}", result["state"].as_str().unwrap_or("-"))
+            })))
+        }
+        Cmd::Shot { out, scale, stage } => {
+            let mut params = serde_json::Map::new();
+            if let Some(stage) = stage {
+                params.insert(String::from("stage"), json!(stage));
+            }
+            params.insert(String::from("selector"), json!("screenshot"));
+            params.insert(String::from("scale"), json!(scale));
+            let value = client.call("shots.capture", Value::Object(params));
+            if value.get("ok").and_then(Value::as_bool) == Some(true) {
+                if let Some(relative) = value
+                    .get("result")
+                    .and_then(|result| result.get("artifact_path"))
+                    .and_then(Value::as_str)
+                {
+                    let source = stage_engine::roots::EngineRoots::from_env()
+                        .evidence_root
+                        .join(relative);
+                    if let Ok(bytes) = std::fs::read(&source) {
+                        stage_core::store::write_atomic(out, &bytes, 0o600)
+                            .map_err(|error| anyhow!(error.message))?;
+                    }
+                }
+            }
+            Ok(Some(print_daemon_response(cli, value, |result| {
+                format!(
+                    "captured {} ({} bytes)",
+                    result["artifact_path"].as_str().unwrap_or("-"),
+                    result["bytes"].as_u64().unwrap_or(0)
+                )
+            })))
+        }
+        Cmd::Click { x, y, stage } => {
+            let mut params = serde_json::Map::new();
+            if let Some(stage) = stage {
+                params.insert(String::from("stage"), json!(stage));
+            }
+            params.insert(String::from("x"), json!(x));
+            params.insert(String::from("y"), json!(y));
+            let value = client.call("input.click", Value::Object(params));
+            Ok(Some(print_daemon_response(cli, value, |_| {
+                String::from("clicked")
+            })))
+        }
+        Cmd::Move { x, y, stage } => {
+            let mut params = serde_json::Map::new();
+            if let Some(stage) = stage {
+                params.insert(String::from("stage"), json!(stage));
+            }
+            params.insert(String::from("x"), json!(x));
+            params.insert(String::from("y"), json!(y));
+            let value = client.call("input.move", Value::Object(params));
+            Ok(Some(print_daemon_response(cli, value, |_| {
+                String::from("moved")
+            })))
+        }
+        Cmd::Drag {
+            x1,
+            y1,
+            x2,
+            y2,
+            stage,
+        } => {
+            let mut params = serde_json::Map::new();
+            if let Some(stage) = stage {
+                params.insert(String::from("stage"), json!(stage));
+            }
+            params.insert(String::from("x"), json!(x1));
+            params.insert(String::from("y"), json!(y1));
+            params.insert(String::from("x2"), json!(x2));
+            params.insert(String::from("y2"), json!(y2));
+            let value = client.call("input.drag", Value::Object(params));
+            Ok(Some(print_daemon_response(cli, value, |_| {
+                String::from("dragged")
+            })))
+        }
+        Cmd::Type { text, stage } => {
+            let mut params = serde_json::Map::new();
+            if let Some(stage) = stage {
+                params.insert(String::from("stage"), json!(stage));
+            }
+            params.insert(String::from("text"), json!(text));
+            let value = client.call("input.type", Value::Object(params));
+            Ok(Some(print_daemon_response(cli, value, |_| {
+                String::from("typed")
+            })))
+        }
+        Cmd::Key { name, stage } => {
+            let mut params = serde_json::Map::new();
+            if let Some(stage) = stage {
+                params.insert(String::from("stage"), json!(stage));
+            }
+            params.insert(String::from("key"), json!(name));
+            let value = client.call("input.key", Value::Object(params));
+            Ok(Some(print_daemon_response(cli, value, |_| {
+                String::from("key pressed")
+            })))
+        }
+        Cmd::Combo { keys, stage } => {
+            let mut params = serde_json::Map::new();
+            if let Some(stage) = stage {
+                params.insert(String::from("stage"), json!(stage));
+            }
+            params.insert(String::from("keys"), Value::Array(split_csv(keys)));
+            let value = client.call("input.combo", Value::Object(params));
+            Ok(Some(print_daemon_response(cli, value, |_| {
+                String::from("combo pressed")
+            })))
+        }
+        Cmd::Evidence { action } => match action {
+            EvidenceCmd::List { kind, limit } => {
+                let mut params = serde_json::Map::new();
+                if kind != "all" && kind != "composite" {
+                    params.insert(String::from("mode"), json!(kind));
+                }
+                params.insert(String::from("limit"), json!(limit));
+                let value = client.call("evidence.list", Value::Object(params));
+                Ok(Some(print_daemon_response(cli, value, |result| {
+                    serde_json::to_string_pretty(result).unwrap_or_default()
+                })))
+            }
+            EvidenceCmd::Show { id_or_path } => {
+                let value = client.call("evidence.show", json!({"id": id_or_path}));
+                Ok(Some(print_daemon_response(cli, value, |result| {
+                    serde_json::to_string_pretty(result).unwrap_or_default()
+                })))
+            }
+            EvidenceCmd::Export {
+                id_or_path,
+                out,
+                include_events: _,
+            } => {
+                let value = client.call(
+                    "evidence.export",
+                    json!({"id": id_or_path, "out": out.to_string_lossy()}),
+                );
+                Ok(Some(print_daemon_response(cli, value, |result| {
+                    serde_json::to_string_pretty(result).unwrap_or_default()
+                })))
+            }
+            _ => Ok(None),
+        },
+        Cmd::Approvals { action } => match action {
+            ApprovalsCmd::List { status, .. } => {
+                let mut params = serde_json::Map::new();
+                if status != "all" {
+                    params.insert(String::from("status"), json!(status));
+                }
+                let value = client.call("approvals.list", Value::Object(params));
+                Ok(Some(print_daemon_response(cli, value, |result| {
+                    serde_json::to_string_pretty(result).unwrap_or_default()
+                })))
+            }
+            ApprovalsCmd::Request {
+                stage,
+                kind,
+                by,
+                reason,
+                ..
+            } => {
+                let value = client.call_with(
+                    "approvals.request",
+                    json!({"kind": kind, "summary": reason, "stage": stage}),
+                    Some(by),
+                    None,
+                    None,
+                );
+                Ok(Some(print_daemon_response(cli, value, |result| {
+                    serde_json::to_string_pretty(result).unwrap_or_default()
+                })))
+            }
+            ApprovalsCmd::Approve { id, by, .. } => {
+                let value = client.call_with(
+                    "approvals.approve",
+                    json!({"approval_id": id}),
+                    Some(by),
+                    None,
+                    None,
+                );
+                Ok(Some(print_daemon_response(cli, value, |_| String::new())))
+            }
+            ApprovalsCmd::Deny { id, by, .. } => {
+                let value = client.call_with(
+                    "approvals.deny",
+                    json!({"approval_id": id}),
+                    Some(by),
+                    None,
+                    None,
+                );
+                Ok(Some(print_daemon_response(cli, value, |_| String::new())))
+            }
+            _ => Ok(None),
+        },
+        Cmd::Stages { action } => match action {
+            StagesCmd::List { .. } => {
+                let value = client.call("stages.list", json!({}));
+                Ok(Some(print_daemon_response(cli, value, |result| {
+                    serde_json::to_string_pretty(result).unwrap_or_default()
+                })))
+            }
+            StagesCmd::Show { name } => {
+                let value = client.call("stages.show", json!({"stage": name}));
+                Ok(Some(print_daemon_response(cli, value, |result| {
+                    serde_json::to_string_pretty(result).unwrap_or_default()
+                })))
+            }
+            _ => Ok(None),
+        },
+        Cmd::Lease { action } => match action {
+            LeaseCmd::Status => {
+                let value = client.call("leases.status", json!({}));
+                Ok(Some(print_daemon_response(cli, value, |result| {
+                    serde_json::to_string_pretty(result).unwrap_or_default()
+                })))
+            }
+            _ => Ok(None),
+        },
+        _ => Ok(None),
+    }
+}
+
+fn side_owner(cli: &Cli) -> Option<String> {
+    cli.owner.clone()
+}
+
 fn real_main(cli: &Cli) -> Result<i32> {
+    if let Some(code) = try_daemon_command(cli)? {
+        return Ok(code);
+    }
     if let Cmd::Profile { action } = &cli.cmd {
         return cmd_profile(cli, action, cli.config.as_deref());
     }
@@ -3156,6 +3866,7 @@ fn real_main(cli: &Cli) -> Result<i32> {
         idempotency_key,
         backend,
         tests,
+        ..
     } = &cli.cmd
     {
         return cmd_test(
@@ -3626,6 +4337,7 @@ fn real_main(cli: &Cli) -> Result<i32> {
             category,
             stage,
             limit,
+            ..
         } => {
             let category_filter = match category {
                 Some(value) => Some(
@@ -3800,6 +4512,8 @@ fn real_main(cli: &Cli) -> Result<i32> {
             daemon::run(cfg)?;
             Ok(0)
         }
+        Cmd::Runs { .. } => bail!("runs command requires the local daemon"),
+        Cmd::Logs { .. } => bail!("logs command requires the local daemon"),
         Cmd::Status { footprint: fp } => {
             let viewer = request(&cfg, &json!({"op":"status"}), Duration::from_secs(10))
                 .unwrap_or_else(|e| json!({"error": format!("{e:#}")}));
@@ -3817,21 +4531,21 @@ fn real_main(cli: &Cli) -> Result<i32> {
             });
             Ok(0)
         }
-        Cmd::Up => {
+        Cmd::Up { .. } => {
             let v = cmd_up(&cfg)?;
             out(cli, &v, || {
                 serde_json::to_string_pretty(&v).unwrap_or_default()
             });
             Ok(0)
         }
-        Cmd::Down { force } => {
+        Cmd::Down { force, .. } => {
             let v = cmd_down(&cfg, *force)?;
             out(cli, &v, || {
                 serde_json::to_string_pretty(&v).unwrap_or_default()
             });
             Ok(0)
         }
-        Cmd::Reset { force } => {
+        Cmd::Reset { force, .. } => {
             let d = cmd_down(&cfg, *force)?;
             let u = cmd_up(&cfg)?;
             let v = json!({"down": d, "up": u});
@@ -3865,7 +4579,9 @@ fn real_main(cli: &Cli) -> Result<i32> {
             }
             Ok(r.rc.clamp(0, 255))
         }
-        Cmd::Shot { out: path, scale } => {
+        Cmd::Shot {
+            out: path, scale, ..
+        } => {
             let abs = std::path::absolute(path)?;
             let req = json!({"op":"shot","scale":scale,"path":abs});
             // Connect (up to ~50 s on a cold agent) plus one capture.
@@ -3891,16 +4607,16 @@ fn real_main(cli: &Cli) -> Result<i32> {
             });
             Ok(0)
         }
-        Cmd::Click { x, y } => simple(cli, &cfg, json!({"op":"click","x":x,"y":y})),
-        Cmd::Move { x, y } => simple(cli, &cfg, json!({"op":"move","x":x,"y":y})),
-        Cmd::Drag { x1, y1, x2, y2 } => simple(
+        Cmd::Click { x, y, .. } => simple(cli, &cfg, json!({"op":"click","x":x,"y":y})),
+        Cmd::Move { x, y, .. } => simple(cli, &cfg, json!({"op":"move","x":x,"y":y})),
+        Cmd::Drag { x1, y1, x2, y2, .. } => simple(
             cli,
             &cfg,
             json!({"op":"drag","x1":x1,"y1":y1,"x2":x2,"y2":y2}),
         ),
-        Cmd::Type { text } => simple(cli, &cfg, json!({"op":"type","text":text})),
-        Cmd::Key { name } => simple(cli, &cfg, json!({"op":"key","name":name})),
-        Cmd::Combo { keys } => simple(cli, &cfg, json!({"op":"combo","keys":keys})),
+        Cmd::Type { text, .. } => simple(cli, &cfg, json!({"op":"type","text":text})),
+        Cmd::Key { name, .. } => simple(cli, &cfg, json!({"op":"key","name":name})),
+        Cmd::Combo { keys, .. } => simple(cli, &cfg, json!({"op":"combo","keys":keys})),
         Cmd::Unlock => simple(cli, &cfg, json!({"op":"unlock"})),
         Cmd::Deploy { mac_path, name } => {
             let n = name.clone().unwrap_or_else(|| {

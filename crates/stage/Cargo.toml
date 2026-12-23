@@ -15,11 +15,12 @@ path = "src/main.rs"
 
 [features]
 default = []
-fake-backend = ["dep:stage-testkit"]
+fake-backend = ["dep:stage-testkit", "staged/fake-backend"]
 
 [dependencies]
 stage-core = { path = "../stage-core" }
 stage-engine = { path = "../stage-engine" }
+staged = { path = "../staged" }
 stage-project = { path = "../stage-project" }
 stage-rfb = { path = "../stage-rfb" }
 stage-testkit = { path = "../stage-testkit", optional = true }
