@@ -5,6 +5,7 @@ on:
     branches:
       - main
       - "spec/**"
+      - "ticket/**"
   pull_request:
     branches:
       - main
@@ -30,4 +31,4 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test -p stage-engine --test locks_contract --test supervisor_contract --test process_ledger_contract
+      - run: cargo test -p stage-engine --test locks_contract --test cross_process_locks_contract --test supervisor_contract --test process_ledger_contract
