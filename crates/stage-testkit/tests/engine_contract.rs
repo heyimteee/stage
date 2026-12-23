@@ -3036,3 +3036,34 @@ fn recovery_global_sweep_holds_host_claim_and_stage_locks() {
     );
     let _ignored = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn writer_create_failure_appends_and_syncs_terminal_journal_outcome() {
+    let (root, _project, loaded) = project_with(
+        "writer-create-fail",
+        &simple_yaml(""),
+        &[("tests/smoke.sh", SMOKE_PASS)],
+    );
+    let plan = plan_for(&loaded, ModeId::Twin);
+    let platform = FakePlatform::new(1_790_005_800);
+    let roots = EngineRoots::under(&root);
+    let run_id = "run-20261220T162700Z-a1b2c3d4";
+    fs::create_dir_all(roots.evidence_root.join("staging").join(run_id)).unwrap();
+    let engine = Engine::new(roots.clone(), platform.bundle());
+    let error = engine
+        .run_test(&request(run_id, &loaded, plan, ModeId::Twin))
+        .unwrap_err();
+    assert_eq!(
+        error.code,
+        stage_core::error::ErrorCode::HostEvidenceWriteFailed
+    );
+    let journal = Journal::new(roots.journal_path());
+    let entries = journal.read_all().unwrap();
+    assert!(entries.iter().any(|entry| matches!(
+        entry.event,
+        stage_engine::journal::JournalEvent::OpCompleted { .. }
+    )));
+    assert!(journal.pending_operations().unwrap().is_empty());
+    assert!(!roots.host_lease_path().exists());
+    let _ignored = fs::remove_dir_all(&root);
+}

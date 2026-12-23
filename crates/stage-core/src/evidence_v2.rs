@@ -1503,6 +1503,9 @@ impl BundleWriter {
                 "publish sealed bundle atomically: {error}"
             )));
         }
+        if let Some(staging_parent) = self.staging_dir.parent() {
+            fsync_dir(staging_parent)?;
+        }
         mark_read_only_tree(&final_path)?;
         fsync_dir(&parent)?;
         Ok(SealedBundle {
