@@ -3791,21 +3791,53 @@ impl Engine {
         for stage in &stages {
             let slot = format!("recovery:{stage}");
             let stage_lock = StageLock::new(&self.roots.runtime_root, stage)?;
-            let _acquired = stage_lock.acquire(
+            match stage_lock.acquire(
                 &recovery_owner,
                 &slot,
                 std::process::id(),
                 now_unix,
                 self.platform.probe.as_ref(),
-            )?;
+            ) {
+                Ok(_) => {}
+                Err(err)
+                    if matches!(
+                        err.code,
+                        ErrorCode::DaemonBusy
+                            | ErrorCode::PolicyLeaseConflict
+                            | ErrorCode::PolicyLeaseOwnerMismatch
+                    ) =>
+                {
+                    return Ok(RecoveryReport {
+                        recovered_staging: Vec::new(),
+                        recovered_operations: Vec::new(),
+                    });
+                }
+                Err(err) => return Err(err),
+            }
             let workspace_lock = StageLock::workspace(&self.roots.runtime_root, stage)?;
-            let _acquired = workspace_lock.acquire(
+            match workspace_lock.acquire(
                 &recovery_owner,
                 &slot,
                 std::process::id(),
                 now_unix,
                 self.platform.probe.as_ref(),
-            )?;
+            ) {
+                Ok(_) => {}
+                Err(err)
+                    if matches!(
+                        err.code,
+                        ErrorCode::DaemonBusy
+                            | ErrorCode::PolicyLeaseConflict
+                            | ErrorCode::PolicyLeaseOwnerMismatch
+                    ) =>
+                {
+                    return Ok(RecoveryReport {
+                        recovered_staging: Vec::new(),
+                        recovered_operations: Vec::new(),
+                    });
+                }
+                Err(err) => return Err(err),
+            }
             held_locks.push(stage_lock);
             held_locks.push(workspace_lock);
         }
