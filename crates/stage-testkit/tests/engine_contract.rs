@@ -2558,3 +2558,85 @@ fn failing_verify_clean_leaves_unknown_residuals_and_never_grades_clean() {
     assert_eq!(verified.verdict.cleanup.residual.machine_state_drift, None);
     let _ignored = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn idempotency_ledger_failure_is_aggregated_before_seal_with_matching_rc() {
+    let root = temp_root("idem-fail");
+    let project = root.join("project");
+    fs::create_dir_all(&project).unwrap();
+    copy_fixtures(&project);
+    let roots = EngineRoots::under(&root);
+    let idem_path = roots.idempotency_path();
+    let yaml = simple_yaml(&format!(
+        "  env:\n    IDEMPOTENCY_PATH: {}\n",
+        idem_path.to_string_lossy()
+    ));
+    let loaded = load_project(&project, &yaml);
+    write_script(
+        &project,
+        "tests/smoke.sh",
+        "#!/bin/sh\nset -eu\nmkdir -p \"$IDEMPOTENCY_PATH\"\nexit 0\n",
+    );
+    let plan = plan_for(&loaded, ModeId::Twin);
+    let platform = FakePlatform::new(1_790_004_300);
+    let engine = Engine::new(roots.clone(), platform.bundle());
+    let run_id = "run-20261220T160500Z-a1b2c3d4";
+    let mut req = request(run_id, &loaded, plan, ModeId::Twin);
+    req.idempotency_key = Some(String::from("h1-key"));
+    let outcome = engine
+        .run_test(&req)
+        .expect("ledger failure must be aggregated into sealed evidence, not returned post-seal");
+    assert!(!outcome.envelope.ok);
+    assert_eq!(outcome.envelope.exit_code(), 5);
+    assert!(outcome
+        .envelope
+        .errors
+        .iter()
+        .any(|error| error.code == stage_core::error::ErrorCode::HarnessInternalError));
+    assert_eq!(outcome.verdict.rc, i32::from(outcome.envelope.exit_code()));
+    let bundle_path = outcome.bundle_path.clone().unwrap();
+    let verified = verify_bundle(&bundle_path).unwrap();
+    assert_eq!(verified.verdict.rc, i32::from(outcome.envelope.exit_code()));
+    assert_eq!(verified.verdict.result, outcome.verdict.result);
+    assert!(verified
+        .verdict
+        .errors
+        .iter()
+        .any(|error| error.code == stage_core::error::ErrorCode::HarnessInternalError));
+    let _ignored = fs::remove_file(root.join("noop"));
+    let _ignored = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn idempotency_record_is_replaced_with_failed_seal_outcome_and_replays_consistently() {
+    let (root, _project, loaded) = project_with(
+        "idem-seal-fail",
+        &simple_yaml(""),
+        &[("tests/smoke.sh", SMOKE_PASS)],
+    );
+    let plan = plan_for(&loaded, ModeId::Twin);
+    let platform = FakePlatform::new(1_790_004_400);
+    let roots = EngineRoots::under(&root);
+    let run_id = "run-20261220T160600Z-a1b2c3d4";
+    fs::create_dir_all(roots.evidence_root.join("runs/twin").join(run_id)).unwrap();
+    let engine = Engine::new(roots.clone(), platform.bundle());
+    let mut req = request(run_id, &loaded, plan, ModeId::Twin);
+    req.idempotency_key = Some(String::from("h1-seal-fail"));
+    let first = engine.run_test(&req).unwrap();
+    assert!(!first.envelope.ok);
+    assert_eq!(first.envelope.exit_code(), 6);
+    assert_eq!(first.verdict.rc, i32::from(first.envelope.exit_code()));
+    assert!(first.bundle_path.is_none());
+    assert_eq!(first.envelope.evidence.bundle_id, None);
+    let mut replay_req = request(
+        "run-20261220T160601Z-b1b2c3d4",
+        &loaded,
+        plan_for(&loaded, ModeId::Twin),
+        ModeId::Twin,
+    );
+    replay_req.idempotency_key = Some(String::from("h1-seal-fail"));
+    let replay = engine.run_test(&replay_req).unwrap();
+    assert_eq!(replay, first);
+    assert_eq!(replay.run_id, run_id);
+    let _ignored = fs::remove_dir_all(&root);
+}

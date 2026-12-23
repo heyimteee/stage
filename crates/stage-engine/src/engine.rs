@@ -608,6 +608,104 @@ fn build_run_envelope(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn build_outcome_documents(
+    run_id: &str,
+    mode: ModeId,
+    run_ctx: &RunContext,
+    run_record: &RunRecord,
+    work_result: RunResult,
+    sorted_errors: Vec<StageError>,
+    sorted_warnings: Vec<StageError>,
+    cleanup_report: &CleanupReport,
+    partial_state: &PartialState,
+    checks: Vec<stage_core::evidence_v2::CheckRecord>,
+    test_results: &[TestResult],
+    degraded: &[String],
+    mode_metadata: &ModeMetadata,
+    bundle_path: Option<PathBuf>,
+    evidence_bundle_id: Option<String>,
+) -> RunOutcome {
+    let evidence = EvidenceRef {
+        bundle_id: evidence_bundle_id.clone(),
+        redacted: true,
+    };
+    let provisional = build_run_envelope(
+        run_ctx.clone(),
+        work_result,
+        sorted_errors.clone(),
+        cleanup_report.clone(),
+        partial_state.clone(),
+        sorted_warnings.clone(),
+        evidence.clone(),
+        Value::Null,
+    );
+    let rc = i32::from(provisional.exit_code());
+    let payload = json!({
+        "run_id": run_id,
+        "mode": mode,
+        "work_result": work_result,
+        "result": work_result,
+        "rc": rc,
+        "cleanup": {
+            "status": cleanup_report.status.as_str(),
+            "verified": cleanup_report.verified,
+        },
+        "partial_state": partial_state.present,
+        "tests": test_results.iter().map(|test| json!({
+            "name": test.name,
+            "status": test.status,
+            "exit_code": test.exit_code,
+            "attempts": test.attempts.len(),
+            "flake": test.flake,
+        })).collect::<Vec<_>>(),
+        "evidence": {
+            "bundle_id": evidence_bundle_id,
+            "redacted": true,
+        },
+    });
+    let envelope = build_run_envelope(
+        run_ctx.clone(),
+        work_result,
+        sorted_errors,
+        cleanup_report.clone(),
+        partial_state.clone(),
+        sorted_warnings,
+        evidence,
+        payload,
+    );
+    let rc = i32::from(envelope.exit_code());
+    let mut verdict = Verdict::new(
+        run_record,
+        work_result,
+        mode_metadata.clone(),
+        cleanup_report.clone(),
+        partial_state.clone(),
+    );
+    verdict.errors = envelope.errors.clone();
+    verdict.warnings = envelope.warnings.clone();
+    verdict.tests = test_results.to_vec();
+    verdict.summary = stage_core::evidence_v2::RunSummary::from_tests(test_results);
+    verdict.checks = checks;
+    verdict.degraded = degraded.to_vec();
+    verdict.rc = rc;
+    verdict.console_verdict = if cleanup_report.effective_verified() {
+        String::from("clean")
+    } else {
+        String::from("attention")
+    };
+    RunOutcome {
+        run_id: run_id.to_owned(),
+        mode,
+        result: work_result,
+        envelope,
+        verdict,
+        cleanup: cleanup_report.clone(),
+        partial_state: partial_state.clone(),
+        bundle_path,
+    }
+}
+
 fn merge_release_error(primary: StageError, release: Result<(), StageError>) -> StageError {
     match release {
         Ok(()) => primary,
@@ -2698,10 +2796,6 @@ impl Engine {
         let mut sorted_errors = sort_errors(&redactor, all_errors);
         let sorted_warnings = sort_warnings(&redactor, warnings);
         let mut work_result = derive_work_result(cancelled, &sorted_errors, &test_results);
-        let evidence_success = EvidenceRef {
-            bundle_id: Some(run_id.clone()),
-            redacted: true,
-        };
         let journal_status = if cleanup_ok { "completed" } else { "failed" };
         let journal_error_code = sorted_errors.first().map(|item| item.code);
         if let Err(err) = journal.append(&JournalEntry::new(
@@ -2719,17 +2813,6 @@ impl Engine {
             });
             work_result = derive_work_result(cancelled, &sorted_errors, &test_results);
         }
-        let provisional = build_run_envelope(
-            run_ctx.clone(),
-            work_result,
-            sorted_errors.clone(),
-            cleanup_report.clone(),
-            partial_state.clone(),
-            sorted_warnings.clone(),
-            evidence_success.clone(),
-            Value::Null,
-        );
-        let mut rc = i32::from(provisional.exit_code());
         let ended_unix = clock.now_unix();
         let mut checks = Vec::new();
         checks.push(stage_core::evidence_v2::CheckRecord {
@@ -2782,6 +2865,30 @@ impl Engine {
             passed: residual.verified_clean(),
             detail: Some(format!("unprobed={}", residual.has_unprobed())),
         });
+        let expected_bundle_path = self
+            .roots
+            .evidence_root
+            .join("runs")
+            .join(mode.as_str())
+            .join(&run_id);
+        let mut outcome = build_outcome_documents(
+            &run_id,
+            mode,
+            &run_ctx,
+            &run_record,
+            work_result,
+            sorted_errors.clone(),
+            sorted_warnings.clone(),
+            &cleanup_report,
+            &partial_state,
+            checks,
+            &test_results,
+            &degraded,
+            &mode_metadata,
+            Some(expected_bundle_path.clone()),
+            Some(run_id.clone()),
+        );
+        let rc = i32::from(outcome.envelope.exit_code());
         sink.emit(
             "run.finalized",
             EventCategoryV2::Run,
@@ -2795,156 +2902,39 @@ impl Engine {
                 "partial_state": partial_state.present,
                 "rc": rc,
             }),
-            sorted_errors.first().map(|item| item.code),
+            outcome.envelope.errors.first().map(|item| item.code),
         );
         let final_event_errors = sink.take_errors();
         if !final_event_errors.is_empty() {
-            let mut items = sorted_errors;
+            let mut items = outcome.verdict.errors.clone();
             items.extend(final_event_errors);
             sorted_errors = sort_errors(&redactor, items);
             work_result = derive_work_result(cancelled, &sorted_errors, &test_results);
-            let provisional = build_run_envelope(
-                run_ctx.clone(),
+            outcome = build_outcome_documents(
+                &run_id,
+                mode,
+                &run_ctx,
+                &run_record,
                 work_result,
                 sorted_errors.clone(),
-                cleanup_report.clone(),
-                partial_state.clone(),
                 sorted_warnings.clone(),
-                evidence_success.clone(),
-                Value::Null,
+                &cleanup_report,
+                &partial_state,
+                outcome.verdict.checks.clone(),
+                &test_results,
+                &degraded,
+                &mode_metadata,
+                Some(expected_bundle_path.clone()),
+                Some(run_id.clone()),
             );
-            rc = i32::from(provisional.exit_code());
         }
-        let mut verdict = Verdict::new(
-            &run_record,
-            work_result,
-            mode_metadata.clone(),
-            cleanup_report.clone(),
-            partial_state.clone(),
-        );
-        verdict.errors = sorted_errors.clone();
-        verdict.warnings = sorted_warnings.clone();
-        verdict.tests = test_results.clone();
-        verdict.summary = stage_core::evidence_v2::RunSummary::from_tests(&test_results);
-        verdict.checks = checks;
-        verdict.degraded = degraded;
-        verdict.rc = rc;
-        verdict.console_verdict = if cleanup_ok {
-            String::from("clean")
-        } else {
-            String::from("attention")
-        };
-
-        let final_run = run_record
-            .clone()
-            .with_state(RunState::Completed)
-            .with_times(Some(started_unix), Some(ended_unix));
-        let result_payload = json!({
-            "run_id": run_id,
-            "mode": mode,
-            "work_result": work_result,
-            "result": work_result,
-            "rc": rc,
-            "cleanup": {
-                "status": cleanup_report.status.as_str(),
-                "verified": cleanup_report.verified,
-            },
-            "partial_state": partial_state.present,
-            "tests": test_results.iter().map(|test| json!({
-                "name": test.name,
-                "status": test.status,
-                "exit_code": test.exit_code,
-                "attempts": test.attempts.len(),
-                "flake": test.flake,
-            })).collect::<Vec<_>>(),
-            "evidence": {
-                "bundle_id": evidence_success.bundle_id.clone(),
-                "redacted": true,
-            },
-        });
-        let mut envelope = build_run_envelope(
-            run_ctx.clone(),
-            work_result,
-            sorted_errors.clone(),
-            cleanup_report.clone(),
-            partial_state.clone(),
-            sorted_warnings.clone(),
-            evidence_success.clone(),
-            result_payload.clone(),
-        );
-        let sealed = writer.seal(
-            &final_run,
-            &verdict,
-            &provenance,
-            &fingerprint,
-            &CleanupRecord::new(&run_id, cleanup_report.clone()),
-        );
-        let mut bundle_path: Option<PathBuf> = None;
-        match sealed {
-            Ok(sealed) => {
-                bundle_path = Some(sealed.path.clone());
-            }
-            Err(mut seal_err) => {
-                seal_err.phase = Phase::Report;
-                seal_err.code = ErrorCode::HostEvidenceWriteFailed;
-                seal_err.class = seal_err.code.class();
-                let mut items = sorted_errors;
-                items.push(seal_err);
-                sorted_errors = sort_errors(&redactor, items);
-                work_result = derive_work_result(cancelled, &sorted_errors, &test_results);
-                let failure_evidence = EvidenceRef::default();
-                let payload = json!({
-                    "run_id": run_id,
-                    "mode": mode,
-                    "work_result": work_result,
-                    "result": work_result,
-                    "rc": rc,
-                    "cleanup": {
-                        "status": cleanup_report.status.as_str(),
-                        "verified": cleanup_report.verified,
-                    },
-                    "partial_state": partial_state.present,
-                    "tests": test_results.iter().map(|test| json!({
-                        "name": test.name,
-                        "status": test.status,
-                        "exit_code": test.exit_code,
-                        "attempts": test.attempts.len(),
-                        "flake": test.flake,
-                    })).collect::<Vec<_>>(),
-                    "evidence": {"bundle_id": null, "redacted": true},
-                });
-                envelope = build_run_envelope(
-                    run_ctx.clone(),
-                    work_result,
-                    sorted_errors.clone(),
-                    cleanup_report.clone(),
-                    partial_state.clone(),
-                    sorted_warnings.clone(),
-                    failure_evidence,
-                    payload,
-                );
-                rc = i32::from(envelope.exit_code());
-                verdict.errors = sorted_errors.clone();
-                verdict.rc = rc;
-                verdict.result = work_result;
-            }
-        }
-        let outcome = RunOutcome {
-            run_id: run_id.clone(),
-            mode,
-            result: work_result,
-            envelope,
-            verdict,
-            cleanup: cleanup_report,
-            partial_state,
-            bundle_path,
-        };
-        if let Some(key) = request
+        let idempotency_key = request
             .idempotency_key
             .as_deref()
-            .filter(|key| !key.trim().is_empty())
-        {
-            if let Err(err) = ledger.record(
+            .filter(|key| !key.trim().is_empty());
+        let mut ledger_recorded = false;
+        if let Some(key) = idempotency_key {
+            match ledger.record(
                 key,
                 &op_id,
                 OP_KIND,
@@ -2952,7 +2942,107 @@ impl Engine {
                 clock.now_unix(),
                 &outcome,
             ) {
-                return Err(durable_write_error("idempotency_ledger", err));
+                Ok(()) => ledger_recorded = true,
+                Err(err) => {
+                    let mut items = outcome.verdict.errors.clone();
+                    items.push(durable_write_error("idempotency_ledger", err));
+                    sorted_errors = sort_errors(&redactor, items);
+                    work_result = derive_work_result(cancelled, &sorted_errors, &test_results);
+                    outcome = build_outcome_documents(
+                        &run_id,
+                        mode,
+                        &run_ctx,
+                        &run_record,
+                        work_result,
+                        sorted_errors.clone(),
+                        sorted_warnings.clone(),
+                        &cleanup_report,
+                        &partial_state,
+                        outcome.verdict.checks.clone(),
+                        &test_results,
+                        &degraded,
+                        &mode_metadata,
+                        Some(expected_bundle_path.clone()),
+                        Some(run_id.clone()),
+                    );
+                }
+            }
+        }
+        let final_run = run_record
+            .clone()
+            .with_state(RunState::Completed)
+            .with_times(Some(started_unix), Some(ended_unix));
+        let sealed = writer.seal(
+            &final_run,
+            &outcome.verdict,
+            &provenance,
+            &fingerprint,
+            &CleanupRecord::new(&run_id, cleanup_report.clone()),
+        );
+        match sealed {
+            Ok(sealed) => {
+                outcome.bundle_path = Some(sealed.path);
+            }
+            Err(mut seal_err) => {
+                seal_err.phase = Phase::Report;
+                seal_err.code = ErrorCode::HostEvidenceWriteFailed;
+                seal_err.class = seal_err.code.class();
+                let mut items = outcome.verdict.errors.clone();
+                items.push(seal_err);
+                sorted_errors = sort_errors(&redactor, items);
+                work_result = derive_work_result(cancelled, &sorted_errors, &test_results);
+                outcome = build_outcome_documents(
+                    &run_id,
+                    mode,
+                    &run_ctx,
+                    &run_record,
+                    work_result,
+                    sorted_errors.clone(),
+                    sorted_warnings.clone(),
+                    &cleanup_report,
+                    &partial_state,
+                    outcome.verdict.checks.clone(),
+                    &test_results,
+                    &degraded,
+                    &mode_metadata,
+                    None,
+                    None,
+                );
+                if ledger_recorded {
+                    if let Some(key) = idempotency_key {
+                        if let Err(update_err) = ledger.record(
+                            key,
+                            &op_id,
+                            OP_KIND,
+                            &params_hash,
+                            clock.now_unix(),
+                            &outcome,
+                        ) {
+                            let mut items = outcome.verdict.errors.clone();
+                            items.push(durable_write_error("idempotency_ledger", update_err));
+                            sorted_errors = sort_errors(&redactor, items);
+                            work_result =
+                                derive_work_result(cancelled, &sorted_errors, &test_results);
+                            outcome = build_outcome_documents(
+                                &run_id,
+                                mode,
+                                &run_ctx,
+                                &run_record,
+                                work_result,
+                                sorted_errors.clone(),
+                                sorted_warnings.clone(),
+                                &cleanup_report,
+                                &partial_state,
+                                outcome.verdict.checks.clone(),
+                                &test_results,
+                                &degraded,
+                                &mode_metadata,
+                                None,
+                                None,
+                            );
+                        }
+                    }
+                }
             }
         }
         Ok(outcome)
