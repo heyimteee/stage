@@ -9,15 +9,17 @@ pub enum ObservationSource {
     Stagefile,
     Evidence,
     Operator,
+    Simulated,
 }
 
 impl ObservationSource {
-    pub const ALL: [ObservationSource; 5] = [
+    pub const ALL: [ObservationSource; 6] = [
         ObservationSource::HostProbe,
         ObservationSource::HostConfig,
         ObservationSource::Stagefile,
         ObservationSource::Evidence,
         ObservationSource::Operator,
+        ObservationSource::Simulated,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -27,6 +29,7 @@ impl ObservationSource {
             ObservationSource::Stagefile => "stagefile",
             ObservationSource::Evidence => "evidence",
             ObservationSource::Operator => "operator",
+            ObservationSource::Simulated => "simulated",
         }
     }
 }

@@ -497,7 +497,7 @@ fn fake_host_facts(now_unix: u64) -> HostFacts {
     let mut facts = HostFacts {
         sip_posture: Observation::observed(
             SipPosture::Full,
-            ObservationSource::HostProbe,
+            ObservationSource::Simulated,
             now_unix,
         ),
         ..HostFacts::default()
@@ -507,15 +507,15 @@ fn fake_host_facts(now_unix: u64) -> HostFacts {
         facts = facts.with_mode_facts(
             *mode_id,
             ModeFacts {
-                enabled: Observation::observed(enabled, ObservationSource::HostProbe, now_unix),
+                enabled: Observation::observed(enabled, ObservationSource::Simulated, now_unix),
                 consent_valid: Observation::observed(
                     enabled,
-                    ObservationSource::HostProbe,
+                    ObservationSource::Simulated,
                     now_unix,
                 ),
                 login_safe_validated: Observation::observed(
                     enabled,
-                    ObservationSource::HostProbe,
+                    ObservationSource::Simulated,
                     now_unix,
                 ),
             },
@@ -618,8 +618,7 @@ impl ModeBackend for FakeModeBackend {
     }
 
     fn observation(&self) -> ModeObservation {
-        let contract = BuiltinModeContract::new(self.mode);
-        contract.probe(&self.facts())
+        stage_core::mode::observe_simulated(self.mode, &self.facts())
     }
 
     fn check_plan(&self, plan: &ModePlan) -> Result<(), Vec<RuleViolation>> {

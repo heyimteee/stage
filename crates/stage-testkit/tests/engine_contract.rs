@@ -1353,7 +1353,7 @@ fn managed_run_records_fake_clock_timestamps_and_evidence_metadata_contracts() {
     assert_eq!(fingerprint["extensions"]["host_key"]["state"], "unprobed");
     assert_eq!(fingerprint["extensions"]["sip"]["state"], "observed");
     assert_eq!(fingerprint["extensions"]["sip"]["value"], "full");
-    assert_eq!(fingerprint["extensions"]["sip"]["source"], "host_probe");
+    assert_eq!(fingerprint["extensions"]["sip"]["source"], "simulated");
     let provenance: Value =
         serde_json::from_str(&fs::read_to_string(bundle_path.join("provenance.json")).unwrap())
             .unwrap();
@@ -1364,6 +1364,11 @@ fn managed_run_records_fake_clock_timestamps_and_evidence_metadata_contracts() {
     assert_eq!(provenance["backend"]["kind"], "fake");
     assert_eq!(provenance["sip"]["state"], "observed");
     assert_eq!(provenance["sip"]["value"], "full");
+    assert_eq!(provenance["sip"]["source"], "simulated");
+    assert_eq!(
+        platform.bundle().info.host_facts().sip_posture.source(),
+        Some(stage_core::observe::ObservationSource::Simulated)
+    );
     let snapshot = platform.snapshot();
     assert!(snapshot.account_verified);
     assert!(snapshot.baseline_snapshotted);
