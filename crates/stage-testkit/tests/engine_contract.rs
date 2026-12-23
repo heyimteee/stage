@@ -3236,3 +3236,376 @@ fn recovery_of_sealed_pending_outcome_respects_cleanup_verification() {
         let _ignored = fs::remove_dir_all(&root);
     }
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MatrixScenario {
+    Success,
+    TestFail,
+    CleanupFail,
+    SealFail,
+    WriterCreateFail,
+    Replay,
+    RecoveryNoOutcome,
+    RecoveryPendingOutcome,
+    RecoverySealedPending,
+    CrashDuringRecovery,
+}
+
+impl MatrixScenario {
+    const ALL: [MatrixScenario; 10] = [
+        MatrixScenario::Success,
+        MatrixScenario::TestFail,
+        MatrixScenario::CleanupFail,
+        MatrixScenario::SealFail,
+        MatrixScenario::WriterCreateFail,
+        MatrixScenario::Replay,
+        MatrixScenario::RecoveryNoOutcome,
+        MatrixScenario::RecoveryPendingOutcome,
+        MatrixScenario::RecoverySealedPending,
+        MatrixScenario::CrashDuringRecovery,
+    ];
+    fn name(self) -> &'static str {
+        match self {
+            MatrixScenario::Success => "success",
+            MatrixScenario::TestFail => "test_fail",
+            MatrixScenario::CleanupFail => "cleanup_fail",
+            MatrixScenario::SealFail => "seal_fail",
+            MatrixScenario::WriterCreateFail => "writer_create_fail",
+            MatrixScenario::Replay => "replay",
+            MatrixScenario::RecoveryNoOutcome => "recovery_no_outcome",
+            MatrixScenario::RecoveryPendingOutcome => "recovery_pending_outcome",
+            MatrixScenario::RecoverySealedPending => "recovery_sealed_pending",
+            MatrixScenario::CrashDuringRecovery => "crash_during_recovery",
+        }
+    }
+    fn is_recovery(self) -> bool {
+        matches!(
+            self,
+            MatrixScenario::RecoveryNoOutcome
+                | MatrixScenario::RecoveryPendingOutcome
+                | MatrixScenario::RecoverySealedPending
+                | MatrixScenario::CrashDuringRecovery
+        )
+    }
+}
+
+struct MatrixFixture {
+    root: PathBuf,
+    roots: EngineRoots,
+    loaded: LoadedStagefile,
+    plan: stage_core::stagefile::Plan,
+    platform: FakePlatform,
+    run_id: String,
+}
+
+fn matrix_fixture(scenario: MatrixScenario, now: u64, label: &str) -> MatrixFixture {
+    use stage_testkit::FakeFaults;
+    let root = temp_root(&format!("matrix-{}-{label}", scenario.name()));
+    let project = root.join("project");
+    fs::create_dir_all(&project).unwrap();
+    copy_fixtures(&project);
+    let loaded = load_project(&project, &simple_yaml(""));
+    let script = if scenario == MatrixScenario::TestFail {
+        "#!/bin/sh\nexit 3\n"
+    } else {
+        SMOKE_PASS
+    };
+    write_script(&project, "tests/smoke.sh", script);
+    let plan = plan_for(&loaded, ModeId::Twin);
+    let platform = FakePlatform::new(now);
+    if matches!(
+        scenario,
+        MatrixScenario::CleanupFail | MatrixScenario::CrashDuringRecovery
+    ) {
+        platform.set_faults(FakeFaults {
+            fail_helper_restore: true,
+            ..FakeFaults::default()
+        });
+    }
+    let roots = EngineRoots::under(&root);
+    let run_id = format!("run-20261220T1640{:02}Z-a1b2c3d4", scenario as u8);
+    if scenario == MatrixScenario::SealFail {
+        let collision = roots.evidence_root.join("runs/twin").join(&run_id);
+        fs::create_dir_all(collision.parent().unwrap()).unwrap();
+        fs::write(collision, b"collision").unwrap();
+    }
+    if scenario == MatrixScenario::WriterCreateFail {
+        fs::create_dir_all(roots.evidence_root.join("staging").join(&run_id)).unwrap();
+    }
+    let fixture = MatrixFixture {
+        root,
+        roots,
+        loaded,
+        plan,
+        platform,
+        run_id,
+    };
+    if scenario == MatrixScenario::Replay {
+        let mut req = request(
+            &fixture.run_id,
+            &fixture.loaded,
+            fixture.plan.clone(),
+            ModeId::Twin,
+        );
+        req.idempotency_key = Some(String::from("matrix-key"));
+        let outcome = Engine::new(fixture.roots.clone(), fixture.platform.bundle())
+            .run_test(&req)
+            .unwrap();
+        assert!(
+            outcome.envelope.ok,
+            "replay setup failed: {:?}",
+            outcome.envelope.errors
+        );
+    }
+    if scenario.is_recovery() {
+        let boundary = match scenario {
+            MatrixScenario::RecoveryPendingOutcome => "journal.append_synced.outcome_pending",
+            MatrixScenario::RecoverySealedPending => "evidence.seal_published",
+            _ => "journal.append_synced.phase.execute",
+        };
+        let hook = Arc::new(move |observed: &str| {
+            if observed == boundary {
+                std::panic::resume_unwind(Box::new(CrashSignal));
+            }
+        });
+        let engine = Engine::new(fixture.roots.clone(), fixture.platform.bundle())
+            .with_durable_write_hook(hook);
+        let mut req = request(
+            &fixture.run_id,
+            &fixture.loaded,
+            fixture.plan.clone(),
+            ModeId::Twin,
+        );
+        req.idempotency_key = Some(String::from("matrix-key"));
+        let crashed =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| engine.run_test(&req)));
+        assert!(
+            crashed.is_err(),
+            "recovery setup did not crash for {}",
+            scenario.name()
+        );
+    }
+    fixture
+}
+
+fn matrix_action(
+    scenario: MatrixScenario,
+    fixture: &MatrixFixture,
+    now: u64,
+    hook: Option<Arc<dyn Fn(&str) + Send + Sync>>,
+) {
+    let mut engine = Engine::new(fixture.roots.clone(), fixture.platform.bundle());
+    if let Some(hook) = hook {
+        engine = engine.with_durable_write_hook(hook);
+    }
+    if scenario.is_recovery() {
+        let _ignored = engine.recover(now + 1000, 600);
+        return;
+    }
+    let mut req = request(
+        &fixture.run_id,
+        &fixture.loaded,
+        fixture.plan.clone(),
+        ModeId::Twin,
+    );
+    req.idempotency_key = Some(String::from("matrix-key"));
+    let _ignored = engine.run_test(&req);
+}
+
+fn matrix_replay(
+    scenario: MatrixScenario,
+    fixture: &MatrixFixture,
+) -> Result<stage_engine::engine::RunOutcome, stage_core::error::StageError> {
+    let mut req = request(
+        &format!("{}-replay", fixture.run_id),
+        &fixture.loaded,
+        fixture.plan.clone(),
+        ModeId::Twin,
+    );
+    req.idempotency_key = Some(String::from("matrix-key"));
+    let _ = scenario;
+    Engine::new(fixture.roots.clone(), fixture.platform.bundle()).run_test(&req)
+}
+
+#[test]
+fn generated_crash_matrix_covers_every_observed_boundary() {
+    use std::sync::Mutex;
+    let now = 1_790_006_100;
+    let started = std::time::Instant::now();
+    let mut total_boundaries = 0usize;
+    for scenario in MatrixScenario::ALL {
+        let fixture = matrix_fixture(scenario, now, "observe");
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let rec = recorded.clone();
+        matrix_action(
+            scenario,
+            &fixture,
+            now,
+            Some(Arc::new(move |boundary: &str| {
+                rec.lock().unwrap().push(boundary.to_owned());
+            })),
+        );
+        let boundaries = recorded.lock().unwrap().clone();
+        assert!(
+            !boundaries.is_empty(),
+            "scenario {} observed no boundaries",
+            scenario.name()
+        );
+        total_boundaries += boundaries.len();
+        let _ignored = fs::remove_dir_all(&fixture.root);
+
+        for (index, boundary) in boundaries.iter().enumerate() {
+            let fixture = matrix_fixture(scenario, now, &format!("crash-{index}"));
+            let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let hook_calls = calls.clone();
+            let target = index;
+            let hook = Arc::new(move |_boundary: &str| {
+                if hook_calls.fetch_add(1, Ordering::SeqCst) == target {
+                    std::panic::resume_unwind(Box::new(CrashSignal));
+                }
+            });
+            let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                matrix_action(scenario, &fixture, now, Some(hook));
+            }));
+            assert!(
+                crashed.is_err(),
+                "scenario {} boundary {index} ({boundary}) did not crash",
+                scenario.name()
+            );
+            let report = Engine::new(fixture.roots.clone(), fixture.platform.bundle())
+                .recover(now + 1000, 600)
+                .unwrap_or_else(|err| {
+                    panic!(
+                        "scenario {} boundary {boundary}: recovery failed: {err:?}",
+                        scenario.name()
+                    )
+                });
+            let replay = matrix_replay(scenario, &fixture);
+            let journal = Journal::new(fixture.roots.journal_path());
+            let entries = journal.read_all().unwrap();
+            let mut ops = std::collections::BTreeSet::new();
+            for entry in &entries {
+                if matches!(
+                    entry.event,
+                    stage_engine::journal::JournalEvent::OpCreated { .. }
+                ) {
+                    ops.insert(entry.op_id.clone());
+                }
+            }
+            assert!(
+                !ops.is_empty(),
+                "scenario {} boundary {boundary}: no op created",
+                scenario.name()
+            );
+            for op_id in &ops {
+                let terminal = entries
+                    .iter()
+                    .filter(|entry| {
+                        entry.op_id == *op_id
+                            && matches!(
+                                entry.event,
+                                stage_engine::journal::JournalEvent::OutcomeCommitted { .. }
+                                    | stage_engine::journal::JournalEvent::OutcomeFailed { .. }
+                            )
+                    })
+                    .count();
+                let completed = entries
+                    .iter()
+                    .filter(|entry| {
+                        entry.op_id == *op_id
+                            && matches!(
+                                entry.event,
+                                stage_engine::journal::JournalEvent::OpCompleted { .. }
+                            )
+                    })
+                    .count();
+                assert_eq!(
+                    terminal,
+                    1,
+                    "scenario {} boundary {boundary}: terminal outcomes {terminal}",
+                    scenario.name()
+                );
+                assert_eq!(
+                    completed,
+                    1,
+                    "scenario {} boundary {boundary}: op completed {completed}",
+                    scenario.name()
+                );
+            }
+            if let Err(err) = &replay {
+                assert_ne!(
+                    err.details["recoverable"],
+                    Value::Bool(true),
+                    "scenario {} boundary {boundary}: permanent recoverable error {err:?}",
+                    scenario.name()
+                );
+            }
+            let cleanup_verified = match &replay {
+                Ok(outcome) => outcome.cleanup.effective_verified(),
+                Err(_) => report
+                    .recovered_operations
+                    .iter()
+                    .find(|op| op.run_id == fixture.run_id)
+                    .map(|op| op.cleanup_verified)
+                    .unwrap_or(true),
+            };
+            assert_eq!(
+                fixture.roots.host_lease_path().exists(),
+                !cleanup_verified,
+                "scenario {} boundary {boundary}: lease/cleanup mismatch",
+                scenario.name()
+            );
+            assert_eq!(
+                fixture
+                    .roots
+                    .pending_cleanup_path(&fixture.run_id)
+                    .unwrap()
+                    .exists(),
+                !cleanup_verified,
+                "scenario {} boundary {boundary}: marker/cleanup mismatch",
+                scenario.name()
+            );
+            for summary in
+                stage_core::evidence_v2::list_bundles(&fixture.roots.evidence_root).unwrap()
+            {
+                assert!(
+                    summary.verified,
+                    "scenario {} boundary {boundary}: unverified bundle",
+                    scenario.name()
+                );
+                let events = fs::read_to_string(summary.path.join("events.ndjson")).unwrap();
+                let finalized = events
+                    .lines()
+                    .filter(|line| {
+                        serde_json::from_str::<Value>(line)
+                            .map(|value| value["type"] == "run.finalized")
+                            .unwrap_or(false)
+                    })
+                    .count();
+                assert!(
+                    finalized <= 1,
+                    "scenario {} boundary {boundary}: run.finalized {finalized}",
+                    scenario.name()
+                );
+            }
+            if let Ok(outcome) = &replay {
+                if let Some(path) = &outcome.bundle_path {
+                    let verified = verify_bundle(path).unwrap();
+                    assert_eq!(verified.verdict.rc, outcome.verdict.rc);
+                } else if outcome.envelope.ok {
+                    panic!(
+                        "scenario {} boundary {boundary}: committed success without bundle",
+                        scenario.name()
+                    );
+                }
+            }
+            let _ignored = fs::remove_dir_all(&fixture.root);
+        }
+    }
+    eprintln!(
+        "crash matrix: scenarios={} boundaries={} runtime={:?}",
+        MatrixScenario::ALL.len(),
+        total_boundaries,
+        started.elapsed()
+    );
+}
