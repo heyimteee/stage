@@ -1,0 +1,373 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use serde_json::{json, Value};
+use stage_core::mode::ModeId;
+use stage_engine::platform::{Clock, SystemClock};
+use stage_engine::roots::EngineRoots;
+use staged::daemon::{Daemon, DaemonConfig};
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::Arc;
+
+struct McpHarness {
+    root: PathBuf,
+    child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+    daemon: Option<staged::daemon::RunningDaemon>,
+}
+
+impl Drop for McpHarness {
+    fn drop(&mut self) {
+        let _ignored = self.child.kill();
+        let _ignored = self.child.wait();
+        if let Some(daemon) = self.daemon.take() {
+            daemon.stop();
+        }
+        let _ignored = fs::set_permissions(&self.root, fs::Permissions::from_mode(0o700));
+        let _ignored = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn factory() -> staged::daemon::PlatformFactory {
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let mut bundles = BTreeMap::new();
+    for mode in [ModeId::Twin, ModeId::Shadow, ModeId::Bare] {
+        let platform = stage_testkit::FakePlatform::matrix_with_clock(mode, clock.clone());
+        bundles.insert(mode, platform.bundle());
+    }
+    let bundles = Arc::new(bundles);
+    Arc::new(move |mode| {
+        bundles.get(&mode).cloned().ok_or_else(|| {
+            stage_core::error::StageError::new(
+                stage_core::error::ErrorCode::CapabilityModeUnavailable,
+                stage_core::error::Phase::Preflight,
+                "mode unavailable",
+            )
+        })
+    })
+}
+
+fn start_mcp(name: &str) -> McpHarness {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root =
+        std::env::temp_dir().join(format!("stage-mcp-{name}-{}-{nanos}", std::process::id()));
+    fs::create_dir_all(&root).unwrap();
+    let roots = EngineRoots::under(&root);
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let daemon = Daemon::new(roots, factory(), clock, DaemonConfig::default()).unwrap();
+    let running = daemon.start(None).unwrap();
+    let socket = running.socket_path().to_path_buf();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_stage-mcp"))
+        .args(["serve", "--stdio", "--socket"])
+        .arg(&socket)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let stdin = child.stdin.take().unwrap();
+    let stdout = BufReader::new(child.stdout.take().unwrap());
+    McpHarness {
+        root,
+        child,
+        stdin,
+        stdout,
+        daemon: Some(running),
+    }
+}
+
+impl McpHarness {
+    fn send(&mut self, value: Value) {
+        let text = serde_json::to_string(&value).unwrap();
+        self.stdin.write_all(text.as_bytes()).unwrap();
+        self.stdin.write_all(b"\n").unwrap();
+        self.stdin.flush().unwrap();
+    }
+
+    fn request(&mut self, id: u64, method: &str, params: Value) -> Value {
+        self.send(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        }));
+        let mut line = String::new();
+        self.stdout.read_line(&mut line).unwrap();
+        serde_json::from_str(line.trim()).unwrap()
+    }
+
+    fn call_tool(&mut self, id: u64, name: &str, arguments: Value) -> Value {
+        self.request(
+            id,
+            "tools/call",
+            json!({"name": name, "arguments": arguments}),
+        )
+    }
+}
+
+fn all_tools(h: &mut McpHarness) -> Vec<Value> {
+    let mut tools = Vec::new();
+    let mut cursor: Option<String> = None;
+    let mut id = 10;
+    loop {
+        let params = match &cursor {
+            Some(cursor) => json!({"cursor": cursor}),
+            None => json!({}),
+        };
+        let response = h.request(id, "tools/list", params);
+        id += 1;
+        let result = &response["result"];
+        let page = result["tools"].as_array().unwrap();
+        assert!(!page.is_empty());
+        tools.extend(page.iter().cloned());
+        match result.get("nextCursor").and_then(Value::as_str) {
+            Some(next) => cursor = Some(next.to_owned()),
+            None => break,
+        }
+    }
+    tools
+}
+
+fn write_fixture(project: &Path) -> PathBuf {
+    fs::create_dir_all(project.join("tests")).unwrap();
+    fs::create_dir_all(project.join("fixtures/profile")).unwrap();
+    fs::write(project.join("fixtures/profile/prefs.txt"), "seed\n").unwrap();
+    let script = project.join("tests/smoke.sh");
+    fs::write(
+        &script,
+        "#!/bin/sh\nset -eu\necho run >> \"$COUNTER_FILE\"\nexit 0\n",
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    let stagefile = project.join("Stagefile.yaml");
+    fs::write(
+        &stagefile,
+        r#"
+version: 1
+name: demo
+modes:
+  allowed: [shadow, twin, bare]
+  default: twin
+environment:
+  locale: en_US.UTF-8
+  timezone: UTC
+  keyboard_layout: US
+  fixture_home: ./fixtures/profile
+  env:
+    COUNTER_FILE: ./counter.txt
+tests:
+  - name: smoke
+    run: ./tests/smoke.sh
+    timeout: 10s
+    requires: [gui, clipboard]
+"#,
+    )
+    .unwrap();
+    stagefile
+}
+
+#[test]
+fn mcp_stdio_initialize_tools_pagination_schemas_annotations_and_exclusions() {
+    let mut h = start_mcp("conformance");
+    let init = h.request(
+        1,
+        "initialize",
+        json!({
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": {"name": "conformance", "version": "1.0"},
+        }),
+    );
+    assert_eq!(init["jsonrpc"], "2.0");
+    assert_eq!(init["result"]["serverInfo"]["name"], "stage-mcp");
+    assert_eq!(
+        init["result"]["capabilities"]["tools"]["listChanged"],
+        false
+    );
+    h.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    let pong = h.request(2, "ping", json!({}));
+    assert_eq!(pong["result"], json!({}));
+
+    let tools = all_tools(&mut h);
+    let names: Vec<&str> = tools
+        .iter()
+        .filter_map(|tool| tool["name"].as_str())
+        .collect();
+    for required in [
+        "stage_modes",
+        "stage_plan",
+        "stage_doctor",
+        "stage_status",
+        "stage_up",
+        "stage_test",
+        "stage_run_wait",
+        "stage_cancel",
+        "stage_down",
+        "stage_shot",
+        "stage_click",
+        "stage_type",
+        "stage_key",
+        "stage_logs",
+        "stage_events",
+        "stage_evidence_list",
+        "stage_evidence_show",
+        "stage_approvals_list",
+        "stage_approvals_request",
+    ] {
+        assert!(
+            names.contains(&required),
+            "missing tool {required}: {names:?}"
+        );
+    }
+    for excluded in [
+        "stage_exec",
+        "stage_run",
+        "stage_approvals_approve",
+        "stage_approvals_deny",
+        "stage_helper_apply",
+        "stage_sip_set",
+        "stage_down_force",
+    ] {
+        assert!(
+            !names.contains(&excluded),
+            "excluded tool present: {excluded}"
+        );
+    }
+    assert!(
+        tools.len() < 21,
+        "expected pagination across at least two pages"
+    );
+    for tool in &tools {
+        assert!(tool["inputSchema"].is_object(), "{tool}");
+        assert!(tool["outputSchema"].is_object(), "{tool}");
+        assert_eq!(tool["annotations"]["openWorldHint"], false, "{tool}");
+        assert!(tool["annotations"]["readOnlyHint"].is_boolean(), "{tool}");
+        assert!(
+            tool["annotations"]["destructiveHint"].is_boolean(),
+            "{tool}"
+        );
+        assert!(tool["annotations"]["idempotentHint"].is_boolean(), "{tool}");
+    }
+    let down = tools
+        .iter()
+        .find(|tool| tool["name"] == "stage_down")
+        .unwrap();
+    assert_eq!(down["annotations"]["destructiveHint"], true);
+    let modes = tools
+        .iter()
+        .find(|tool| tool["name"] == "stage_modes")
+        .unwrap();
+    assert_eq!(modes["annotations"]["readOnlyHint"], true);
+
+    let invalid = h.call_tool(20, "stage_click", json!({"x": 1}));
+    assert_eq!(invalid["error"]["code"], -32602, "{invalid}");
+    let excluded_call = h.call_tool(21, "stage_exec", json!({"script": "echo hi"}));
+    assert_eq!(excluded_call["error"]["code"], -32601, "{excluded_call}");
+    let force = h.call_tool(22, "stage_down", json!({"force": true}));
+    assert_eq!(force["error"]["code"], -32602, "{force}");
+}
+
+#[test]
+fn mcp_tools_call_shared_envelopes_managed_run_and_structured_errors() {
+    let mut h = start_mcp("tools");
+    h.request(
+        1,
+        "initialize",
+        json!({"protocolVersion": "2025-06-18", "capabilities": {}}),
+    );
+    let modes = h.call_tool(2, "stage_modes", json!({}));
+    assert_eq!(modes["result"]["isError"], false, "{modes}");
+    let envelope = &modes["result"]["structuredContent"];
+    assert_eq!(envelope["schema_version"], 1);
+    assert_eq!(envelope["ok"], true);
+    assert_eq!(envelope["operation"], "modes.list");
+    assert_eq!(envelope["protocol_version"], 2);
+    assert!(envelope["result"]["modes"].is_array());
+
+    let bad_plan = h.call_tool(
+        3,
+        "stage_plan",
+        json!({"file": "/definitely/not/a/Stagefile.yaml"}),
+    );
+    assert_eq!(bad_plan["result"]["isError"], true, "{bad_plan}");
+    let envelope = &bad_plan["result"]["structuredContent"];
+    assert_eq!(envelope["ok"], false);
+    assert!(envelope["errors"][0]["code"]
+        .as_str()
+        .unwrap()
+        .starts_with("config."));
+    assert!(envelope["errors"][0]["remediation"].is_object());
+    assert_eq!(envelope["error_code"], "error");
+    assert!(bad_plan["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("failed"));
+
+    let project = h.root.join("project");
+    let stagefile = write_fixture(&project);
+    let run = h.call_tool(
+        4,
+        "stage_test",
+        json!({
+            "file": stagefile.to_string_lossy(),
+            "mode": "twin",
+            "test": "smoke",
+            "wait": true,
+        }),
+    );
+    assert_eq!(run["result"]["isError"], false, "{run}");
+    let envelope = &run["result"]["structuredContent"];
+    assert_eq!(envelope["ok"], true);
+    assert_eq!(envelope["operation"], "tests.run");
+    assert_eq!(envelope["result"]["work_result"], "pass");
+    let run_id = envelope["run_id"].as_str().unwrap().to_owned();
+
+    let evidence = h.call_tool(5, "stage_evidence_list", json!({"limit": 10}));
+    assert_eq!(evidence["result"]["isError"], false, "{evidence}");
+    let listings = evidence["result"]["structuredContent"]["result"]["runs"]
+        .as_array()
+        .unwrap();
+    assert!(listings
+        .iter()
+        .any(|item| item["run_id"] == run_id.as_str()));
+
+    let shown = h.call_tool(6, "stage_evidence_show", json!({"id": run_id}));
+    assert_eq!(shown["result"]["isError"], false, "{shown}");
+    assert_eq!(
+        shown["result"]["structuredContent"]["result"]["verified"],
+        true
+    );
+
+    let events = h.call_tool(7, "stage_events", json!({"run_id": run_id}));
+    assert_eq!(events["result"]["isError"], false, "{events}");
+    assert!(events["result"]["structuredContent"]["result"]["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|event| event["type"] == "run.finalized"));
+
+    let approval = h.call_tool(
+        8,
+        "stage_approvals_request",
+        json!({"kind": "helper_action", "summary": "needs human review", "stage": "demo"}),
+    );
+    assert_eq!(approval["result"]["isError"], false, "{approval}");
+    let list = h.call_tool(9, "stage_approvals_list", json!({}));
+    assert_eq!(list["result"]["isError"], false, "{list}");
+    assert!(list["result"]["structuredContent"]["result"]["approvals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|item| item["status"] == "pending"));
+
+    let down_error = h.call_tool(10, "stage_down", json!({"stage": "demo"}));
+    assert_eq!(down_error["result"]["isError"], false, "{down_error}");
+}

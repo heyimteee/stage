@@ -11,6 +11,7 @@ members = [
     "crates/stage-helper",
     "crates/stage-policy",
     "crates/staged",
+    "crates/stage-mcp",
 ]
 
 [workspace.package]
