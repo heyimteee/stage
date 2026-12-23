@@ -22,6 +22,26 @@ Machine-checked policy, evidence schemas and composite rules live in
   become certification (ADR 0014); Shadow supplies the physical-panel checks Twin cannot
   reproduce.
 
+## 1a. Coexistence requirement (binding; supersedes conflicting plan text)
+
+Shadow runs while the owner is actively using the Mac. Needing the owner to step away means the
+mode has failed, so there is no console-idle preflight. A Shadow run must securely, reliably and
+performantly:
+
+1. never take or move the cursor;
+2. never take keyboard focus or change the frontmost/key app;
+3. never show up on screen;
+
+while still providing native click, native typing, the real notch, the real built-in panel and
+ProMotion refresh. Each guarantee is verified per run by observation (cursor position, frontmost
+and key app, on-screen window list) and a violation fails the run.
+
+Input: an app that honors `STAGE_SHADOW` receives native click and typing in-process through an
+authenticated local adapter (AppKit event dispatch, hit-testing, first responder, text input and
+IME), with no cursor, focus or TCC change. Any other app receives Accessibility actions only. An
+operation that cannot be delivered without touching the owner's cursor or focus fails with a clear
+reason; Shadow never uses system-wide or private per-process event injection.
+
 ## 2. App contract (`STAGE_SHADOW=1`)
 
 The runner sets the contract environment defined by `shadow_contract_env()` in
