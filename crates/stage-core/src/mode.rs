@@ -513,8 +513,25 @@ impl PresentationDescriptor {
 #[serde(rename_all = "snake_case")]
 pub enum AppCooperation {
     #[default]
+    Unknown,
     NonCooperating,
     InAppAdapter,
+}
+
+impl AppCooperation {
+    pub fn is_unknown(&self) -> bool {
+        matches!(self, AppCooperation::Unknown)
+    }
+
+    pub fn from_str_name(value: &str) -> Option<Self> {
+        let normalized = value.trim().to_ascii_lowercase().replace('-', "_");
+        match normalized.as_str() {
+            "in_app_adapter" | "in_app" | "cooperating" => Some(AppCooperation::InAppAdapter),
+            "non_cooperating" | "noncooperating" | "none" => Some(AppCooperation::NonCooperating),
+            "unknown" => Some(AppCooperation::Unknown),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -633,6 +650,8 @@ pub struct HostFacts {
     #[serde(default)]
     pub tcc: Observation<TccFacts>,
     #[serde(default)]
+    pub adapter_handshake: Observation<bool>,
+    #[serde(default)]
     pub modes: BTreeMap<ModeId, ModeFacts>,
 }
 
@@ -670,6 +689,7 @@ impl HostFacts {
             || Self::is_observed_from(&self.external_network, sources)
             || Self::is_observed_from(&self.audio_output, sources)
             || Self::is_observed_from(&self.tcc, sources)
+            || Self::is_observed_from(&self.adapter_handshake, sources)
     }
 
     fn observation_from<T: Clone>(
@@ -712,6 +732,7 @@ impl HostFacts {
             external_network: Self::observation_from(&self.external_network, sources),
             audio_output: Self::observation_from(&self.audio_output, sources),
             tcc: Self::observation_from(&self.tcc, sources),
+            adapter_handshake: Self::observation_from(&self.adapter_handshake, sources),
             modes: self.modes.clone(),
         }
     }
@@ -1114,6 +1135,25 @@ impl<'de> Deserialize<'de> for CapabilityResult {
     }
 }
 
+fn effective_app_cooperation(
+    inputs: &CapabilityInputs,
+    accepted_sources: &[ObservationSource],
+) -> AppCooperation {
+    match accepted_fact(&inputs.host.adapter_handshake, accepted_sources) {
+        Some(observed) if *observed.value => AppCooperation::InAppAdapter,
+        Some(_) => AppCooperation::NonCooperating,
+        None => inputs.app_cooperation,
+    }
+}
+
+fn virtual_panel_mechanism_declared(mechanisms: &DeclaredMechanisms) -> bool {
+    mechanisms.virtual_display
+}
+
+fn virtual_notch_mechanism_declared(mechanisms: &DeclaredMechanisms) -> bool {
+    mechanisms.virtual_display && mechanisms.synthesized_notch_geometry
+}
+
 fn expected_delivery(id: CapabilityId, inputs: &CapabilityInputs) -> ExpectedDelivery {
     match id {
         CapabilityId::Gui => ExpectedDelivery::native("Aqua GUI session"),
@@ -1192,6 +1232,17 @@ fn expected_delivery(id: CapabilityId, inputs: &CapabilityInputs) -> ExpectedDel
         CapabilityId::NotificationsDismiss => {
             if inputs.presentation.viewer_owned() {
                 ExpectedDelivery::native("dismiss banners in the test's own isolated session")
+            } else if inputs.app_cooperation == AppCooperation::InAppAdapter
+                && inputs.mechanisms.in_app_adapter
+                && inputs.mechanisms.shared_session_dismiss
+                && inputs.mechanisms.test_scoped_notifications
+            {
+                ExpectedDelivery::emulated(
+                    "dismiss test-created banners via in-app adapter in a shared session",
+                    Some(
+                        "shared session dismisses only test-created banners and never owner banners",
+                    ),
+                )
             } else if inputs.mechanisms.shared_session_dismiss
                 && inputs.mechanisms.test_scoped_notifications
             {
@@ -1261,7 +1312,7 @@ fn expected_delivery(id: CapabilityId, inputs: &CapabilityInputs) -> ExpectedDel
         CapabilityId::FullSip => ExpectedDelivery::native("observed SIP posture full"),
         CapabilityId::PhysicalPanel => {
             if inputs.presentation.kind == PresentationKind::VirtualDisplay
-                && inputs.mechanisms.virtual_display
+                && virtual_panel_mechanism_declared(&inputs.mechanisms)
             {
                 ExpectedDelivery::emulated(
                     "virtual display matching built-in panel geometry, scale, 120 Hz and notch safe area",
@@ -1279,7 +1330,7 @@ fn expected_delivery(id: CapabilityId, inputs: &CapabilityInputs) -> ExpectedDel
         }
         CapabilityId::HardwareNotch => {
             if inputs.presentation.kind == PresentationKind::VirtualDisplay
-                && inputs.mechanisms.synthesized_notch_geometry
+                && virtual_notch_mechanism_declared(&inputs.mechanisms)
             {
                 ExpectedDelivery::emulated(
                     "virtual display supplies notch safe area matching built-in geometry",
@@ -1299,7 +1350,7 @@ fn expected_delivery(id: CapabilityId, inputs: &CapabilityInputs) -> ExpectedDel
         }
         CapabilityId::VirtualDisplay => {
             if inputs.presentation.kind == PresentationKind::VirtualDisplay
-                && inputs.mechanisms.virtual_display
+                && virtual_panel_mechanism_declared(&inputs.mechanisms)
             {
                 ExpectedDelivery::native("virtual display created in a session")
             } else {
@@ -1401,84 +1452,43 @@ fn resolve_input_capability(
     if !*observed.value {
         return CapabilityResult::unavailable_from(&observed, absent_reason);
     }
-    if let Some(delivery) = input_delivery(id, inputs) {
-        if delivery.fidelity == CapabilityFidelity::Native {
-            if let Some(mechanism) = delivery.mechanism {
-                return CapabilityResult::available_from(
-                    &observed,
-                    CapabilityFidelity::Native,
-                    mechanism,
-                );
-            }
-        }
-    }
-    if inputs.presentation.viewer_owned()
-        && inputs.mechanisms.viewer_hid
-        && matches!(
-            id,
-            CapabilityId::PointerInput
-                | CapabilityId::KeyboardInput
-                | CapabilityId::InputUnicode
-                | CapabilityId::RealCursor
-        )
-    {
-        return match input_delivery(id, inputs) {
-            Some(delivery) => match delivery.mechanism {
-                Some(mechanism) => {
-                    CapabilityResult::available_from(&observed, delivery.fidelity, mechanism)
-                }
-                None => CapabilityResult::unprobed(expected_delivery(id, inputs)),
-            },
-            None => CapabilityResult::unprobed(expected_delivery(id, inputs)),
+    let cooperation = effective_app_cooperation(inputs, accepted_sources);
+    let mut effective_inputs = inputs.clone();
+    effective_inputs.app_cooperation = cooperation;
+    let Some(delivery) = input_delivery(id, &effective_inputs) else {
+        let reason = if id == CapabilityId::RealCursor {
+            "non-cooperating app has no non-intrusive cursor readback mechanism"
+        } else {
+            "non-cooperating app has no non-intrusive input mechanism"
         };
-    }
-    if let Some(delivery) = input_delivery(id, inputs) {
-        if delivery.fidelity == CapabilityFidelity::Emulated {
-            if let Some(mechanism) = delivery.mechanism {
-                return match accepted_fact(&inputs.host.accessibility, accepted_sources) {
-                    Some(ax) => {
-                        if *ax.value {
-                            CapabilityResult::available_from(
-                                &ax,
-                                CapabilityFidelity::Emulated,
-                                mechanism,
-                            )
-                        } else {
-                            CapabilityResult::unavailable_from(
-                                &ax,
-                                "non-cooperating app has no non-intrusive input mechanism (Accessibility unavailable)",
-                            )
-                        }
+        return CapabilityResult::unavailable_from(&observed, reason);
+    };
+    let Some(mechanism) = delivery.mechanism else {
+        return CapabilityResult::unprobed(expected_delivery(id, inputs));
+    };
+    match delivery.fidelity {
+        CapabilityFidelity::Native => {
+            CapabilityResult::available_from(&observed, CapabilityFidelity::Native, mechanism)
+        }
+        CapabilityFidelity::Emulated => {
+            if cooperation == AppCooperation::InAppAdapter && inputs.mechanisms.in_app_adapter {
+                CapabilityResult::available_from(&observed, CapabilityFidelity::Emulated, mechanism)
+            } else {
+                match accepted_fact(&inputs.host.accessibility, accepted_sources) {
+                    Some(ax) if *ax.value => {
+                        CapabilityResult::available_from(&ax, CapabilityFidelity::Emulated, mechanism)
                     }
+                    Some(ax) => CapabilityResult::unavailable_from(
+                        &ax,
+                        "non-cooperating app has no non-intrusive input mechanism (Accessibility unavailable)",
+                    ),
                     None => CapabilityResult::unprobed(expected_delivery(id, inputs)),
-                };
+                }
             }
         }
-    }
-    if id == CapabilityId::RealCursor {
-        return CapabilityResult::unavailable_from(
-            &observed,
-            "non-cooperating app has no non-intrusive cursor readback mechanism",
-        );
-    }
-    match accepted_fact(&inputs.host.accessibility, accepted_sources) {
-        Some(ax) => match *ax.value {
-            true if inputs.mechanisms.ax_actions => {
-                let mechanism = input_delivery(id, inputs)
-                    .and_then(|delivery| delivery.mechanism)
-                    .unwrap_or_else(|| String::from("Accessibility action"));
-                CapabilityResult::available_from(&ax, CapabilityFidelity::Emulated, mechanism)
-            }
-            true => CapabilityResult::unavailable_from(
-                &ax,
-                "Accessibility delivery mechanism is not declared",
-            ),
-            false => CapabilityResult::unavailable_from(
-                &ax,
-                "non-cooperating app has no non-intrusive input mechanism (Accessibility unavailable)",
-            ),
-        },
-        None => CapabilityResult::unprobed(expected_delivery(id, inputs)),
+        CapabilityFidelity::None => {
+            CapabilityResult::unavailable_from(&observed, "no non-intrusive input mechanism")
+        }
     }
 }
 
@@ -1493,12 +1503,12 @@ fn resolve_virtual_presentation_capability(
     support: &Observation<bool>,
     accepted_sources: &[ObservationSource],
     expected: ExpectedDelivery,
-    mechanisms: &DeclaredMechanisms,
+    declared: bool,
     spec: &VirtualPresentationSpec<'_>,
 ) -> CapabilityResult {
     match accepted_fact(support, accepted_sources) {
         Some(observed) => match *observed.value {
-            true if mechanisms.virtual_display => {
+            true if declared => {
                 CapabilityResult::available_from(&observed, spec.fidelity, spec.mechanism)
             }
             true => CapabilityResult::unavailable_from(&observed, spec.undeclared_reason),
@@ -1544,7 +1554,8 @@ fn resolve_capability_with_sources(
                         CapabilityFidelity::Native,
                         "real system activation in the app's isolated session",
                     )
-                } else if inputs.app_cooperation == AppCooperation::InAppAdapter
+                } else if effective_app_cooperation(inputs, accepted_sources)
+                    == AppCooperation::InAppAdapter
                     && inputs.mechanisms.in_app_adapter
                 {
                     CapabilityResult::available_from(
@@ -1697,6 +1708,17 @@ fn resolve_capability_with_sources(
                             CapabilityFidelity::Native,
                             "dismiss banners in the test's own isolated session",
                         )
+                    } else if effective_app_cooperation(inputs, accepted_sources)
+                        == AppCooperation::InAppAdapter
+                        && inputs.mechanisms.in_app_adapter
+                        && inputs.mechanisms.shared_session_dismiss
+                        && inputs.mechanisms.test_scoped_notifications
+                    {
+                        CapabilityResult::available_from(
+                            &observed,
+                            CapabilityFidelity::Emulated,
+                            "dismiss test-created banners via in-app adapter in a shared session",
+                        )
                     } else if inputs.mechanisms.shared_session_dismiss
                         && inputs.mechanisms.test_scoped_notifications
                     {
@@ -1805,7 +1827,8 @@ fn resolve_capability_with_sources(
                         CapabilityFidelity::Native,
                         "owner-approved stage permissions setup grants in the shared session",
                     )
-                } else if inputs.app_cooperation == AppCooperation::InAppAdapter
+                } else if effective_app_cooperation(inputs, accepted_sources)
+                    == AppCooperation::InAppAdapter
                     && inputs.mechanisms.in_app_adapter
                 {
                     CapabilityResult::available_from(
@@ -1846,7 +1869,7 @@ fn resolve_capability_with_sources(
                     &host.virtual_display_support,
                     accepted_sources,
                     expected,
-                    &inputs.mechanisms,
+                    virtual_panel_mechanism_declared(&inputs.mechanisms),
                     &VirtualPresentationSpec {
                         fidelity: CapabilityFidelity::Emulated,
                         mechanism: "virtual display matching built-in panel geometry, scale, 120 Hz and notch safe area",
@@ -1886,7 +1909,7 @@ fn resolve_capability_with_sources(
                     &host.virtual_display_support,
                     accepted_sources,
                     expected,
-                    &inputs.mechanisms,
+                    virtual_notch_mechanism_declared(&inputs.mechanisms),
                     &VirtualPresentationSpec {
                         fidelity: CapabilityFidelity::Emulated,
                         mechanism: "virtual display supplies notch safe area matching built-in geometry",
@@ -1928,7 +1951,7 @@ fn resolve_capability_with_sources(
                     &host.virtual_display_support,
                     accepted_sources,
                     expected,
-                    &inputs.mechanisms,
+                    virtual_panel_mechanism_declared(&inputs.mechanisms),
                     &VirtualPresentationSpec {
                         fidelity: CapabilityFidelity::Native,
                         mechanism: "virtual display created in a session",
@@ -2494,13 +2517,27 @@ fn mode_availability(
 }
 
 pub fn observe(mode: ModeId, facts: &HostFacts) -> ModeObservation {
-    observe_with_sources(mode, facts, HOST_PROBE_OBSERVATIONS)
+    observe_with_app_cooperation(
+        mode,
+        facts,
+        HOST_PROBE_OBSERVATIONS,
+        AppCooperation::Unknown,
+    )
 }
 
 pub fn observe_with_sources(
     mode: ModeId,
     facts: &HostFacts,
     probe_sources: &[ObservationSource],
+) -> ModeObservation {
+    observe_with_app_cooperation(mode, facts, probe_sources, AppCooperation::Unknown)
+}
+
+pub fn observe_with_app_cooperation(
+    mode: ModeId,
+    facts: &HostFacts,
+    probe_sources: &[ObservationSource],
+    app_cooperation: AppCooperation,
 ) -> ModeObservation {
     let descriptor = descriptor(mode);
     let spec = mode.spec();
@@ -2540,7 +2577,7 @@ pub fn observe_with_sources(
         host: filtered.clone(),
         presentation,
         mechanisms: DeclaredMechanisms::default(),
-        app_cooperation: AppCooperation::default(),
+        app_cooperation,
         isolation: isolation_facts_for(mode, facts, probe_sources),
     };
     let capabilities = resolve_capabilities_from(&inputs, probe_sources);
@@ -2635,11 +2672,16 @@ pub struct ModesReport {
 }
 
 pub fn modes_report(facts: &HostFacts) -> ModesReport {
+    modes_report_with(facts, AppCooperation::Unknown)
+}
+
+pub fn modes_report_with(facts: &HostFacts, app_cooperation: AppCooperation) -> ModesReport {
     let modes = ModeId::ALL
         .iter()
         .copied()
         .map(|mode| {
-            let observation = observe(mode, facts);
+            let observation =
+                observe_with_app_cooperation(mode, facts, HOST_PROBE_OBSERVATIONS, app_cooperation);
             let capabilities = observation.capability_results();
             let descriptor = observation.descriptor;
             ModeReportEntry {
@@ -3590,6 +3632,289 @@ mod tests {
             },
         );
         facts
+    }
+
+    #[test]
+    fn console_expected_delivery_matrix_follows_app_cooperation() {
+        let console = PresentationDescriptor::console(DisplayDescriptor::physical_unprobed());
+        let cases = [
+            (
+                AppCooperation::InAppAdapter,
+                CapabilityFidelity::Native,
+                CapabilityFidelity::Emulated,
+                CapabilityFidelity::Emulated,
+                "in-app adapter",
+            ),
+            (
+                AppCooperation::NonCooperating,
+                CapabilityFidelity::Emulated,
+                CapabilityFidelity::None,
+                CapabilityFidelity::None,
+                "Accessibility",
+            ),
+            (
+                AppCooperation::Unknown,
+                CapabilityFidelity::Emulated,
+                CapabilityFidelity::None,
+                CapabilityFidelity::None,
+                "Accessibility",
+            ),
+        ];
+        for (cooperation, pointer_fidelity, foreground_fidelity, cursor_fidelity, mechanism_part) in
+            cases
+        {
+            let inputs = resolution_inputs(
+                ModeId::Shadow,
+                &HostFacts::unprobed(),
+                console.clone(),
+                DeclaredMechanisms::default(),
+                cooperation,
+            );
+            let results = resolve_capabilities(&inputs);
+            for id in ["pointer-input", "keyboard-input", "input-unicode"] {
+                let result = &results[id];
+                assert_eq!(
+                    result.status(),
+                    CapabilityStatus::Unprobed,
+                    "{cooperation:?} {id}"
+                );
+                assert_eq!(result.fidelity(), None);
+                assert_eq!(
+                    result.expected_fidelity(),
+                    Some(pointer_fidelity),
+                    "{cooperation:?} {id}"
+                );
+                let mechanism = result.mechanism().unwrap_or_default();
+                assert!(
+                    mechanism.contains(mechanism_part),
+                    "{cooperation:?} {id}: {mechanism}"
+                );
+            }
+            for (id, fidelity) in [
+                ("app-foreground", foreground_fidelity),
+                ("real-cursor", cursor_fidelity),
+            ] {
+                let result = &results[id];
+                assert_eq!(
+                    result.status(),
+                    CapabilityStatus::Unprobed,
+                    "{cooperation:?} {id}"
+                );
+                assert_eq!(
+                    result.expected_fidelity(),
+                    Some(fidelity),
+                    "{cooperation:?} {id}"
+                );
+                if fidelity == CapabilityFidelity::Emulated {
+                    assert!(result
+                        .mechanism()
+                        .unwrap_or_default()
+                        .contains("in-app adapter"));
+                }
+            }
+            let dismiss = &results["notifications-dismiss"];
+            assert_eq!(
+                dismiss.status(),
+                CapabilityStatus::Unprobed,
+                "{cooperation:?}"
+            );
+            assert_eq!(
+                dismiss.expected_fidelity(),
+                Some(CapabilityFidelity::Emulated),
+                "{cooperation:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn observed_console_cooperation_and_handshake_select_adapter_mechanisms() {
+        let console = PresentationDescriptor::console(DisplayDescriptor::physical_unprobed());
+        let host = HostFacts {
+            pointer_input: observed(true),
+            keyboard_input: observed(true),
+            text_input: observed(true),
+            cursor_readback: observed(true),
+            accessibility: observed(true),
+            gui_session: observed(true),
+            notifications: observed(true),
+            ..HostFacts::default()
+        };
+        let cooperating = resolution_inputs(
+            ModeId::Shadow,
+            &host,
+            console.clone(),
+            DeclaredMechanisms::default(),
+            AppCooperation::InAppAdapter,
+        );
+        let results = resolve_capabilities(&cooperating);
+        assert_eq!(
+            results["pointer-input"].status(),
+            CapabilityStatus::Available
+        );
+        assert_eq!(
+            results["pointer-input"].fidelity(),
+            Some(CapabilityFidelity::Native)
+        );
+        assert!(results["pointer-input"]
+            .mechanism()
+            .unwrap_or_default()
+            .contains("in-app adapter"));
+        assert_eq!(
+            results["keyboard-input"].fidelity(),
+            Some(CapabilityFidelity::Native)
+        );
+        assert_eq!(
+            results["input-unicode"].fidelity(),
+            Some(CapabilityFidelity::Native)
+        );
+        assert_eq!(
+            results["app-foreground"].status(),
+            CapabilityStatus::Available
+        );
+        assert_eq!(
+            results["app-foreground"].fidelity(),
+            Some(CapabilityFidelity::Emulated)
+        );
+        assert_eq!(results["real-cursor"].status(), CapabilityStatus::Available);
+        assert_eq!(
+            results["real-cursor"].fidelity(),
+            Some(CapabilityFidelity::Emulated)
+        );
+        assert_eq!(
+            results["real-cursor"].observation_source(),
+            Some(ObservationSource::HostProbe)
+        );
+        assert_eq!(
+            results["notifications-dismiss"].fidelity(),
+            Some(CapabilityFidelity::Emulated)
+        );
+
+        let noncooperating = resolution_inputs(
+            ModeId::Shadow,
+            &host,
+            console.clone(),
+            DeclaredMechanisms::default(),
+            AppCooperation::NonCooperating,
+        );
+        let results = resolve_capabilities(&noncooperating);
+        assert_eq!(
+            results["pointer-input"].fidelity(),
+            Some(CapabilityFidelity::Emulated)
+        );
+        assert!(results["pointer-input"]
+            .mechanism()
+            .unwrap_or_default()
+            .contains("Accessibility"));
+        assert_eq!(
+            results["app-foreground"].status(),
+            CapabilityStatus::Unavailable
+        );
+        assert_eq!(
+            results["real-cursor"].status(),
+            CapabilityStatus::Unavailable
+        );
+
+        let mut handshake_host = host.clone();
+        handshake_host.adapter_handshake = observed(true);
+        let unknown_manifest = resolution_inputs(
+            ModeId::Shadow,
+            &handshake_host,
+            console.clone(),
+            DeclaredMechanisms::default(),
+            AppCooperation::Unknown,
+        );
+        let results = resolve_capabilities(&unknown_manifest);
+        assert_eq!(
+            results["pointer-input"].fidelity(),
+            Some(CapabilityFidelity::Native)
+        );
+        assert_eq!(
+            results["real-cursor"].fidelity(),
+            Some(CapabilityFidelity::Emulated)
+        );
+
+        handshake_host.adapter_handshake = observed(false);
+        let rejected = resolve_capabilities(&resolution_inputs(
+            ModeId::Shadow,
+            &handshake_host,
+            console,
+            DeclaredMechanisms::default(),
+            AppCooperation::InAppAdapter,
+        ));
+        assert_eq!(
+            rejected["pointer-input"].fidelity(),
+            Some(CapabilityFidelity::Emulated)
+        );
+        assert_eq!(
+            rejected["real-cursor"].status(),
+            CapabilityStatus::Unavailable
+        );
+    }
+
+    #[test]
+    fn virtual_hardware_notch_uses_one_declared_mechanism_predicate() {
+        let presentation =
+            PresentationDescriptor::virtual_display(DisplayDescriptor::virtual_canonical());
+        let observed_host = HostFacts {
+            virtual_display_support: observed(true),
+            ..HostFacts::default()
+        };
+        for (virtual_display, synthesized_notch, expected_fidelity, observed_status) in [
+            (
+                true,
+                true,
+                CapabilityFidelity::Emulated,
+                CapabilityStatus::Available,
+            ),
+            (
+                true,
+                false,
+                CapabilityFidelity::None,
+                CapabilityStatus::Unavailable,
+            ),
+            (
+                false,
+                true,
+                CapabilityFidelity::None,
+                CapabilityStatus::Unavailable,
+            ),
+            (
+                false,
+                false,
+                CapabilityFidelity::None,
+                CapabilityStatus::Unavailable,
+            ),
+        ] {
+            let mut mechanisms = DeclaredMechanisms::default();
+            mechanisms.virtual_display = virtual_display;
+            mechanisms.synthesized_notch_geometry = synthesized_notch;
+            let unprobed = resolve_capabilities(&resolution_inputs(
+                ModeId::Twin,
+                &HostFacts::unprobed(),
+                presentation.clone(),
+                mechanisms.clone(),
+                AppCooperation::Unknown,
+            ));
+            let expected = &unprobed["hardware-notch"];
+            assert_eq!(expected.status(), CapabilityStatus::Unprobed);
+            assert_eq!(
+                expected.expected_fidelity(),
+                Some(expected_fidelity),
+                "virtual_display={virtual_display} synthesized_notch={synthesized_notch}"
+            );
+            let observed_results = resolve_capabilities(&resolution_inputs(
+                ModeId::Twin,
+                &observed_host,
+                presentation.clone(),
+                mechanisms,
+                AppCooperation::Unknown,
+            ));
+            assert_eq!(
+                observed_results["hardware-notch"].status(),
+                observed_status,
+                "virtual_display={virtual_display} synthesized_notch={synthesized_notch}"
+            );
+        }
     }
 
     #[test]

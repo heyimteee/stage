@@ -7,7 +7,9 @@ use std::fmt;
 use std::str::FromStr;
 
 use crate::error::{ErrorCode, Phase, Remediation, StageError};
-use crate::mode::{CapabilityFidelity, CapabilityId, CapabilityRequirement, ModeId};
+use crate::mode::{
+    AppCooperation, CapabilityFidelity, CapabilityId, CapabilityRequirement, ModeId,
+};
 use crate::profile::Preset;
 
 pub const STAGEFILE_SCHEMA_VERSION: u32 = 1;
@@ -114,6 +116,8 @@ pub struct AppSpec {
     pub install: AppInstall,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "AppCooperation::is_unknown")]
+    pub cooperation: AppCooperation,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -1323,8 +1323,17 @@ fn manifest_file(file: Option<&Path>) -> std::result::Result<LoadedStagefile, St
     stage_project::load_discovered(discovered)
 }
 
+fn discovered_app_cooperation() -> mode_contract::AppCooperation {
+    discover_manifest(None)
+        .ok()
+        .and_then(|discovered| stage_project::load_discovered(discovered).ok())
+        .and_then(|loaded| loaded.manifest.app.map(|app| app.cooperation))
+        .unwrap_or(mode_contract::AppCooperation::Unknown)
+}
+
 fn cmd_modes(cli: &Cli, mode: Option<&str>) -> Result<i32> {
-    let report = mode_contract::modes_report(&HostFacts::unprobed());
+    let report =
+        mode_contract::modes_report_with(&HostFacts::unprobed(), discovered_app_cooperation());
     let report_value = serde_json::to_value(&report).unwrap_or(Value::Null);
     if let Some(mode_text) = mode {
         let mode_id = match parse_mode_arg(mode_text, "/mode") {

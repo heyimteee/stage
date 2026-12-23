@@ -521,6 +521,7 @@ fn fake_host_facts(now_unix: u64) -> HostFacts {
         isolated_account: Observation::observed(true, ObservationSource::Simulated, now_unix),
         external_network: Observation::observed(false, ObservationSource::Simulated, now_unix),
         audio_output: Observation::observed(false, ObservationSource::Simulated, now_unix),
+        adapter_handshake: Observation::observed(true, ObservationSource::Simulated, now_unix),
         tcc: Observation::observed(
             stage_core::mode::TccFacts {
                 owner_approved_grants: true,

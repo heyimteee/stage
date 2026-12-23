@@ -2,7 +2,7 @@
 
 use serde_json::Value;
 use stage_core::error::ErrorCode;
-use stage_core::mode::{CapabilityFidelity, HostFacts, ModeId, SipPosture};
+use stage_core::mode::{AppCooperation, CapabilityFidelity, HostFacts, ModeId, SipPosture};
 use stage_core::observe::{Observation, ObservationSource};
 use stage_core::stagefile::lock::LockStatus;
 use stage_core::stagefile::{validate_source, PlanOptions, StagefileError};
@@ -465,6 +465,25 @@ tests:
     assert_eq!(test.requires.len(), 2);
     assert_eq!(test.requires[0].fidelity, None);
     assert_eq!(test.requires[1].fidelity, Some(CapabilityFidelity::Native));
+    let cooperating_yaml = yaml.replace(
+        "  executable: My App\n",
+        "  executable: My App\n  in_app_adapter: true\n",
+    );
+    let cooperating =
+        load_source(&cooperating_yaml, &root, "Stagefile.yaml").expect("cooperating app manifest");
+    assert_eq!(
+        cooperating.manifest.app.expect("app").cooperation,
+        AppCooperation::InAppAdapter
+    );
+    let bad_cooperation = yaml.replace(
+        "  executable: My App\n",
+        "  executable: My App\n  cooperation: bogus\n",
+    );
+    let error = load_source(&bad_cooperation, &root, "Stagefile.yaml").unwrap_err();
+    assert!(error
+        .errors
+        .iter()
+        .any(|e| e.code == ErrorCode::ConfigManifestSchemaInvalid));
     let bad_fidelity = yaml.replace(
         "requires: [gui, clipboard]",
         "requires: [gui, {capability: physical-panel, fidelity: strong}]",

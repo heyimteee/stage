@@ -385,8 +385,17 @@ fn requirement_for_test(test: &TestSpec) -> RequirementSet {
     set
 }
 
-fn observation_for(mode: ModeId, facts: &HostFacts) -> mode::ModeObservation {
-    mode::observe(mode, facts)
+fn observation_for(
+    mode: ModeId,
+    facts: &HostFacts,
+    app_cooperation: mode::AppCooperation,
+) -> mode::ModeObservation {
+    mode::observe_with_app_cooperation(
+        mode,
+        facts,
+        &[crate::observe::ObservationSource::HostProbe],
+        app_cooperation,
+    )
 }
 
 fn mode_metadata_for(
@@ -394,6 +403,7 @@ fn mode_metadata_for(
     observations: &BTreeMap<ModeId, mode::ModeObservation>,
     environment: &PlanEnvironment,
     fallback_facts: &HostFacts,
+    app_cooperation: mode::AppCooperation,
 ) -> Option<mode::ModeMetadata> {
     if requested_modes.len() != 1 {
         return None;
@@ -402,7 +412,7 @@ fn mode_metadata_for(
     let observation = observations
         .get(&mode)
         .cloned()
-        .unwrap_or_else(|| observation_for(mode, fallback_facts));
+        .unwrap_or_else(|| observation_for(mode, fallback_facts, app_cooperation));
     let run = RunContext::deterministic("stage.plan");
     let environment_metadata = mode::EnvironmentMetadata::for_run(
         &run.run_id,
@@ -738,12 +748,17 @@ pub fn build_plan(
         .collect();
 
     let unprobed_facts = HostFacts::unprobed();
+    let app_cooperation = manifest
+        .app
+        .as_ref()
+        .map(|app| app.cooperation)
+        .unwrap_or(mode::AppCooperation::Unknown);
     let base_req = base_requirements(manifest, profile_spec);
     let suite_req = suite_requirements(&base_req, &manifest.tests);
     let mut capabilities = BTreeMap::new();
     let mut observations = BTreeMap::new();
     for mode in &manifest.modes.allowed {
-        let observation = observation_for(*mode, &unprobed_facts);
+        let observation = observation_for(*mode, &unprobed_facts, app_cooperation);
         let (capability_plan, _) = capability_plan_for(&observation, &suite_req);
         capabilities.insert(mode.to_string(), capability_plan);
         observations.insert(*mode, observation);
@@ -797,7 +812,7 @@ pub fn build_plan(
         let observation = observations
             .get(mode)
             .cloned()
-            .unwrap_or_else(|| observation_for(*mode, &unprobed_facts));
+            .unwrap_or_else(|| observation_for(*mode, &unprobed_facts, app_cooperation));
         let (capability_plan, check) = capability_plan_for(&observation, &suite_req);
         if !capability_plan.supported {
             for missing in &check.missing {
@@ -855,6 +870,7 @@ pub fn build_plan(
         &observations,
         &environment,
         &unprobed_facts,
+        app_cooperation,
     );
     let mut plan = Plan {
         plan_version: PLAN_VERSION,
@@ -928,7 +944,7 @@ pub fn build_plan(
     if let Some(probe_facts) = &options.probe {
         let probe_observations = probe_facts;
         for mode in &manifest.modes.allowed {
-            let observation = observation_for(*mode, probe_observations);
+            let observation = observation_for(*mode, probe_observations, app_cooperation);
             let (capability_plan, _) = capability_plan_for(&observation, &suite_req);
             plan.capabilities.insert(mode.to_string(), capability_plan);
             observations.insert(*mode, observation);
@@ -941,7 +957,7 @@ pub fn build_plan(
             let observation = observations
                 .get(mode)
                 .cloned()
-                .unwrap_or_else(|| observation_for(*mode, probe_observations));
+                .unwrap_or_else(|| observation_for(*mode, probe_observations, app_cooperation));
             let option_refusals =
                 incompatible_option_refusals(manifest, inputs, *mode, &profile_name, profile_spec);
             let blocked_by_option = !option_refusals.is_empty();
@@ -1027,6 +1043,7 @@ pub fn build_plan(
             &observations,
             &plan.environment,
             probe_facts,
+            app_cooperation,
         );
         plan.mode_metadata = updated_metadata;
         plan.warnings.sort();
