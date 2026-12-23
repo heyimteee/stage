@@ -272,6 +272,10 @@ pub fn write_lockfile(path: &Path, lock: &Lockfile) -> Result<(), StagefileError
         )
     })?;
     if let Err(error) = std::fs::rename(&tmp, path) {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "returns the rename error; failing to clean up the temp file is secondary and cannot displace it"
+        )]
         let _ = std::fs::remove_file(&tmp);
         return Err(StagefileError::single(
             ErrorCode::HostIoError,

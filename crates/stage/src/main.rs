@@ -2796,7 +2796,10 @@ fn main() {
                 error.kind(),
                 ErrorKind::DisplayHelp | ErrorKind::DisplayVersion
             ) {
-                let _ = error.print();
+                if let Err(print_error) = error.print() {
+                    eprintln!("failed to print CLI output: {print_error}");
+                    std::process::exit(1);
+                }
                 std::process::exit(if error.use_stderr() { 2 } else { 0 });
             }
             let message = error.to_string();
