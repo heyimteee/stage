@@ -1,0 +1,151 @@
+#![forbid(unsafe_code)]
+
+use clap::Parser;
+#[cfg(feature = "fake-backend")]
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::Arc;
+
+use stage_core::api::Limits;
+use stage_core::error::{ErrorCode, Phase, StageError};
+use stage_core::events_v2::EventLogConfig;
+#[cfg(feature = "fake-backend")]
+use stage_core::mode::ModeId;
+#[cfg(feature = "fake-backend")]
+use stage_engine::platform::PlatformBundle;
+use stage_engine::platform::{Clock, SystemClock};
+use stage_engine::roots::EngineRoots;
+use staged::daemon::{Daemon, DaemonConfig, PlatformFactory};
+
+#[derive(Parser)]
+#[command(name = "staged", about = "Stage local per-user daemon (protocol v2)")]
+struct Cli {
+    /// Control socket path (default $XDG_RUNTIME_DIR/stage/control.sock)
+    #[arg(long)]
+    socket: Option<PathBuf>,
+    /// Explicit platform backend selection (fail closed when omitted)
+    #[arg(long)]
+    backend: Option<String>,
+    /// Override subscription heartbeat interval in milliseconds (bounded <= 30000)
+    #[arg(long)]
+    heartbeat_ms: Option<u64>,
+    /// Override maximum concurrent subscriptions for testing/configuration
+    #[arg(long)]
+    max_subscriptions: Option<usize>,
+    /// Override subscriber queue frame bound
+    #[arg(long)]
+    subscriber_queue: Option<usize>,
+    /// Override maximum wait_ms bound
+    #[arg(long)]
+    max_wait_ms: Option<u64>,
+    /// Override input ops/sec rate limit
+    #[arg(long)]
+    max_input_ops_per_sec: Option<u32>,
+}
+
+fn startup_error(code: ErrorCode, message: impl Into<String>) -> StageError {
+    StageError::new(code, Phase::Preflight, message)
+}
+
+fn fake_factory(clock: Arc<dyn Clock>) -> Result<PlatformFactory, StageError> {
+    #[cfg(feature = "fake-backend")]
+    {
+        let mut bundles: BTreeMap<ModeId, PlatformBundle> = BTreeMap::new();
+        for mode in ModeId::ALL {
+            let platform = stage_testkit::FakePlatform::matrix_with_clock(*mode, clock.clone());
+            bundles.insert(*mode, platform.bundle());
+        }
+        let bundles = Arc::new(bundles);
+        Ok(Arc::new(move |mode| {
+            bundles.get(&mode).cloned().ok_or_else(|| {
+                startup_error(
+                    ErrorCode::CapabilityModeUnavailable,
+                    format!("fake backend does not provide mode '{mode}'"),
+                )
+            })
+        }))
+    }
+    #[cfg(not(feature = "fake-backend"))]
+    {
+        let _ = clock;
+        Err(startup_error(
+            ErrorCode::CapabilityModeUnavailable,
+            "fake backend is not compiled into this build; rebuild staged with --features fake-backend",
+        ))
+    }
+}
+
+fn build_config(cli: &Cli) -> DaemonConfig {
+    let mut config = DaemonConfig::default();
+    config.limits = Limits {
+        heartbeat_interval_ms: cli
+            .heartbeat_ms
+            .unwrap_or(config.limits.heartbeat_interval_ms)
+            .clamp(1, 30_000),
+        max_subscriptions: cli
+            .max_subscriptions
+            .unwrap_or(config.limits.max_subscriptions)
+            .max(1),
+        subscriber_queue_frames: cli
+            .subscriber_queue
+            .unwrap_or(config.limits.subscriber_queue_frames)
+            .max(1),
+        max_wait_ms: cli
+            .max_wait_ms
+            .unwrap_or(config.limits.max_wait_ms)
+            .clamp(1, 30_000),
+        max_input_ops_per_sec: cli
+            .max_input_ops_per_sec
+            .unwrap_or(config.limits.max_input_ops_per_sec)
+            .max(1),
+        ..config.limits
+    };
+    config.event_log = EventLogConfig {
+        subscriber_queue_frames: config.limits.subscriber_queue_frames,
+        ..EventLogConfig::default()
+    };
+    config
+}
+
+fn run(cli: Cli) -> Result<(), StageError> {
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let backend = cli.backend.as_deref().unwrap_or("");
+    let factory = match backend {
+        "fake" => fake_factory(clock.clone())?,
+        "" => {
+            return Err(startup_error(
+                ErrorCode::CapabilityModeUnavailable,
+                "no platform backend selected; pass --backend explicitly (fail closed)",
+            ))
+        }
+        other => {
+            return Err(startup_error(
+                ErrorCode::CapabilityModeUnavailable,
+                format!("unknown or unavailable platform backend '{other}'"),
+            ))
+        }
+    };
+    let config = build_config(&cli);
+    let roots = EngineRoots::from_env();
+    let daemon = Daemon::new(roots, factory, clock, config)?;
+    let running = daemon.start(cli.socket)?;
+    running.join().map_err(|_| {
+        startup_error(
+            ErrorCode::HarnessInternalError,
+            "daemon accept thread panicked",
+        )
+    })?;
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    match run(cli) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("staged: {}: {}", error.code, error.message);
+            ExitCode::from(error.code.exit())
+        }
+    }
+}

@@ -1,0 +1,726 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use serde_json::{json, Value};
+use stage_core::api::Limits;
+use stage_core::mode::ModeId;
+use stage_engine::platform::{Clock, SystemClock};
+use stage_engine::roots::EngineRoots;
+use staged::daemon::{Daemon, DaemonConfig, PlatformFactory};
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+struct Harness {
+    root: PathBuf,
+    roots: EngineRoots,
+    running: Option<staged::daemon::RunningDaemon>,
+    socket: PathBuf,
+}
+
+impl Harness {
+    fn inner(&self) -> Arc<staged::daemon::DaemonInner> {
+        self.running.as_ref().unwrap().inner()
+    }
+}
+
+impl Drop for Harness {
+    fn drop(&mut self) {
+        if let Some(running) = self.running.take() {
+            running.stop();
+        }
+        let _ignored = fs::set_permissions(&self.root, fs::Permissions::from_mode(0o700));
+        let _ignored = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn temp_root(name: &str) -> PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!(
+        "stage-daemon-{name}-{}-{nanos}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&root).unwrap();
+    root
+}
+
+fn factory_for_modes(modes: &[ModeId]) -> PlatformFactory {
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let mut bundles = BTreeMap::new();
+    for mode in modes {
+        let platform = stage_testkit::FakePlatform::matrix_with_clock(*mode, clock.clone());
+        bundles.insert(*mode, platform.bundle());
+    }
+    let bundles = Arc::new(bundles);
+    Arc::new(move |mode| {
+        bundles.get(&mode).cloned().ok_or_else(|| {
+            stage_core::error::StageError::new(
+                stage_core::error::ErrorCode::CapabilityModeUnavailable,
+                stage_core::error::Phase::Preflight,
+                format!("mode {mode} unavailable in test backend"),
+            )
+        })
+    })
+}
+
+fn start_harness(name: &str) -> Harness {
+    start_harness_with(name, &[ModeId::Shadow, ModeId::Twin, ModeId::Bare], |_| {})
+}
+
+fn start_harness_with(
+    name: &str,
+    modes: &[ModeId],
+    configure: impl FnOnce(&mut DaemonConfig),
+) -> Harness {
+    let root = temp_root(name);
+    let roots = EngineRoots::under(&root);
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let mut config = DaemonConfig::default();
+    configure(&mut config);
+    let daemon = Daemon::new(roots.clone(), factory_for_modes(modes), clock, config).unwrap();
+    let running = daemon.start(None).unwrap();
+    let socket = running.socket_path().to_path_buf();
+    Harness {
+        root,
+        roots,
+        running: Some(running),
+        socket,
+    }
+}
+
+fn connect(socket: &Path) -> (UnixStream, BufReader<UnixStream>) {
+    let stream = UnixStream::connect(socket).unwrap();
+    let reader = BufReader::new(stream.try_clone().unwrap());
+    (stream, reader)
+}
+
+fn send(stream: &mut UnixStream, value: &Value) {
+    let text = serde_json::to_string(value).unwrap();
+    stream.write_all(text.as_bytes()).unwrap();
+    stream.write_all(b"\n").unwrap();
+    stream.flush().unwrap();
+}
+
+fn read_line(reader: &mut BufReader<UnixStream>) -> Value {
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    serde_json::from_str(line.trim()).unwrap()
+}
+
+fn hello(stream: &mut UnixStream, reader: &mut BufReader<UnixStream>, protocol: u64) -> Value {
+    send(
+        stream,
+        &json!({
+            "op": "hello",
+            "protocol": protocol,
+            "client": {"name": "test-client", "version": "1.0"},
+        }),
+    );
+    read_line(reader)
+}
+
+fn call(socket: &Path, request: Value) -> Value {
+    let (mut stream, mut reader) = connect(socket);
+    let hello = hello(&mut stream, &mut reader, 2);
+    assert_eq!(hello["ok"], true, "{hello}");
+    let mut request = request;
+    if let Some(object) = request.as_object_mut() {
+        object.entry("id").or_insert_with(|| json!("req-1"));
+    }
+    send(&mut stream, &request);
+    read_line(&mut reader)
+}
+
+fn write_fixture(project: &Path, scripts: &[(&str, &str)]) {
+    fs::create_dir_all(project.join("tests")).unwrap();
+    fs::create_dir_all(project.join("fixtures/profile")).unwrap();
+    fs::write(project.join("fixtures/profile/prefs.txt"), "seed\n").unwrap();
+    for (name, body) in scripts {
+        let path = project.join(name);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(&path, body).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
+fn stagefile(counter: &Path, extra_test: bool) -> String {
+    let extra = if extra_test {
+        "\n  - name: slow\n    run: ./tests/sleep.sh\n    timeout: 10s\n"
+    } else {
+        ""
+    };
+    format!(
+        r#"
+version: 1
+name: demo
+modes:
+  allowed: [shadow, twin, bare]
+  default: twin
+environment:
+  locale: en_US.UTF-8
+  timezone: UTC
+  keyboard_layout: US
+  fixture_home: ./fixtures/profile
+  env:
+    COUNTER_FILE: {}
+tests:
+  - name: smoke
+    run: ./tests/smoke.sh
+    timeout: 10s
+    requires: [gui, clipboard]
+{extra}"#,
+        counter.to_string_lossy()
+    )
+}
+
+fn write_stagefile(project: &Path, counter: &Path, extra_test: bool) -> PathBuf {
+    let path = project.join("Stagefile.yaml");
+    fs::write(&path, stagefile(counter, extra_test)).unwrap();
+    path
+}
+
+#[test]
+fn socket_is_private_hello_negotiates_and_unsupported_protocol_fails_closed() {
+    let h = start_harness("hello");
+    let dir = h.socket.parent().unwrap();
+    let dir_mode = fs::metadata(dir).unwrap().permissions().mode() & 0o777;
+    let socket_mode = fs::metadata(&h.socket).unwrap().permissions().mode() & 0o777;
+    assert_eq!(dir_mode, 0o700);
+    assert_eq!(socket_mode, 0o600);
+
+    let (mut stream, mut reader) = connect(&h.socket);
+    let response = hello(&mut stream, &mut reader, 2);
+    assert_eq!(response["ok"], true, "{response}");
+    assert_eq!(response["protocol_version"], 2);
+    assert_eq!(response["min_supported"], 2);
+    assert!(response["daemon_instance_id"].as_str().is_some());
+    assert_eq!(response["schemas"]["event"], 2);
+    assert!(response["capabilities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|item| item == "events.cursor"));
+    assert!(response["ops"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|item| item == "tests.run"));
+    assert_eq!(
+        response["limits"]["max_request_bytes"],
+        Limits::default().max_request_bytes
+    );
+    assert!(response["modes"].is_object());
+
+    let (mut stream, mut reader) = connect(&h.socket);
+    let rejected = hello(&mut stream, &mut reader, 1);
+    assert_eq!(rejected["ok"], false);
+    assert_eq!(rejected["errors"][0]["code"], "daemon.protocol_unsupported");
+    assert_eq!(rejected["errors"][0]["class"], "environment_failure");
+
+    let (mut stream, mut reader) = connect(&h.socket);
+    send(
+        &mut stream,
+        &json!({"op": "modes.list", "id": "r1", "params": {}}),
+    );
+    let without_hello = read_line(&mut reader);
+    assert_eq!(without_hello["ok"], false);
+    assert_eq!(
+        without_hello["errors"][0]["code"],
+        "daemon.protocol_unsupported"
+    );
+}
+
+#[test]
+fn managed_tests_run_replays_idempotency_conflicts_fail_closed_and_records_events() {
+    let h = start_harness("managed");
+    let project = h.root.join("project");
+    write_fixture(
+        &project,
+        &[(
+            "tests/smoke.sh",
+            "#!/bin/sh\nset -eu\necho run >> \"$COUNTER_FILE\"\nexit 0\n",
+        )],
+    );
+    let counter = h.root.join("counter.txt");
+    let file = write_stagefile(&project, &counter, false);
+    let params = || {
+        json!({
+            "file": file.to_string_lossy(),
+            "mode": "twin",
+            "wait": true,
+        })
+    };
+    let missing_owner = call(
+        &h.socket,
+        json!({"op": "tests.run", "id": "no-owner", "params": params()}),
+    );
+    assert_eq!(missing_owner["ok"], false);
+    assert_eq!(
+        missing_owner["errors"][0]["code"],
+        "policy.lease_owner_mismatch"
+    );
+    assert_eq!(missing_owner["errors"][0]["class"], "policy_refusal");
+    assert!(!counter.exists());
+
+    let mut request = json!({
+        "op": "tests.run",
+        "id": "run-1",
+        "owner": "agent-a",
+        "idempotency_key": "key-1",
+        "params": params(),
+    });
+    let first = call(&h.socket, request.clone());
+    assert_eq!(first["ok"], true, "{first}");
+    assert_eq!(first["operation"], "tests.run");
+    assert_eq!(first["result"]["work_result"], "pass");
+    assert_eq!(first["result"]["result"], "pass");
+    assert_eq!(first["cleanup"]["verified"], true);
+    assert_eq!(fs::read_to_string(&counter).unwrap().lines().count(), 1);
+
+    request["id"] = json!("run-2");
+    let replay = call(&h.socket, request);
+    assert_eq!(replay["ok"], true, "{replay}");
+    assert_eq!(replay["replayed"], true);
+    assert_eq!(replay["run_id"], first["run_id"]);
+    assert_eq!(fs::read_to_string(&counter).unwrap().lines().count(), 1);
+
+    let conflict = call(
+        &h.socket,
+        json!({
+            "op": "tests.run",
+            "id": "run-conflict",
+            "owner": "agent-a",
+            "idempotency_key": "key-1",
+            "params": {
+                "file": file.to_string_lossy(),
+                "mode": "shadow",
+                "wait": true,
+            },
+        }),
+    );
+    assert_eq!(conflict["ok"], false);
+    assert_eq!(conflict["errors"][0]["code"], "daemon.idempotency_conflict");
+    assert_eq!(conflict["errors"][0]["class"], "user_error");
+    assert_eq!(fs::read_to_string(&counter).unwrap().lines().count(), 1);
+
+    let events = call(
+        &h.socket,
+        json!({"op": "events.list", "id": "ev", "params": {"run_id": first["run_id"]}}),
+    );
+    assert_eq!(events["ok"], true, "{events}");
+    let types: Vec<&str> = events["result"]["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|event| event["type"].as_str())
+        .collect();
+    assert!(types.contains(&"run.started"), "{types:?}");
+    assert!(types.contains(&"run.finalized"), "{types:?}");
+}
+
+#[test]
+fn explicit_lifecycle_ops_and_capture_input_work_over_socket() {
+    let h = start_harness("lifecycle");
+    let up = call(
+        &h.socket,
+        json!({
+            "op": "stages.up",
+            "id": "up",
+            "owner": "agent-a",
+            "params": {"stage": "demo", "mode": "twin"},
+        }),
+    );
+    assert_eq!(up["ok"], true, "{up}");
+    assert_eq!(up["result"]["state"], "ready");
+    let stages = call(
+        &h.socket,
+        json!({"op": "stages.show", "id": "show", "params": {"stage": "demo"}}),
+    );
+    assert_eq!(stages["ok"], true, "{stages}");
+    assert_eq!(stages["result"]["state"], "ready");
+    let shot = call(
+        &h.socket,
+        json!({
+            "op": "shots.capture",
+            "id": "shot",
+            "owner": "agent-a",
+            "params": {"stage": "demo", "selector": "screenshot"},
+        }),
+    );
+    assert_eq!(shot["ok"], true, "{shot}");
+    assert_eq!(shot["result"]["media_type"], "image/png");
+    assert!(shot["result"]["artifact_path"]
+        .as_str()
+        .unwrap()
+        .starts_with("captures/"));
+    let click = call(
+        &h.socket,
+        json!({
+            "op": "input.click",
+            "id": "click",
+            "owner": "agent-a",
+            "params": {"stage": "demo", "x": 10, "y": 20},
+        }),
+    );
+    assert_eq!(click["ok"], true, "{click}");
+    assert_eq!(click["result"]["capability"], "pointer-input");
+    let down = call(
+        &h.socket,
+        json!({
+            "op": "stages.down",
+            "id": "down",
+            "owner": "agent-a",
+            "params": {"stage": "demo"},
+        }),
+    );
+    assert_eq!(down["ok"], true, "{down}");
+    assert_eq!(down["result"]["state"], "down");
+    let force = call(
+        &h.socket,
+        json!({
+            "op": "stages.down",
+            "id": "force",
+            "owner": "agent-a",
+            "params": {"stage": "demo", "force": true},
+        }),
+    );
+    assert_eq!(force["ok"], false);
+    assert_eq!(force["errors"][0]["code"], "policy.approval_required");
+    assert_eq!(force["errors"][0]["class"], "policy_refusal");
+}
+
+#[test]
+fn managed_tests_run_supports_detach_wait_cancel_timeout_and_matrix() {
+    let h = start_harness("detach");
+    let project = h.root.join("project");
+    write_fixture(
+        &project,
+        &[
+            (
+                "tests/smoke.sh",
+                "#!/bin/sh\nset -eu\necho run >> \"$COUNTER_FILE\"\nexit 0\n",
+            ),
+            (
+                "tests/sleep.sh",
+                "#!/bin/sh\nset -eu\necho run >> \"$COUNTER_FILE\"\nsleep 5\nexit 0\n",
+            ),
+        ],
+    );
+    let counter = h.root.join("counter.txt");
+    let file = write_stagefile(&project, &counter, true);
+    let matrix = call(
+        &h.socket,
+        json!({
+            "op": "tests.run",
+            "id": "matrix",
+            "owner": "agent-a",
+            "params": {
+                "file": file.to_string_lossy(),
+                "modes": ["shadow", "twin", "bare"],
+                "test": "smoke",
+                "wait": true,
+            },
+        }),
+    );
+    assert_eq!(matrix["ok"], true, "{matrix}");
+    let runs = matrix["result"]["runs"].as_array().unwrap();
+    assert_eq!(runs.len(), 3);
+    let mut modes = Vec::new();
+    for run in runs {
+        assert_eq!(run["result"], "pass", "{run}");
+        modes.push(run["mode"].as_str().unwrap().to_owned());
+        assert!(run["capabilities"].is_object());
+    }
+    modes.sort();
+    assert_eq!(modes, vec!["bare", "shadow", "twin"]);
+    assert_eq!(fs::read_to_string(&counter).unwrap().lines().count(), 3);
+
+    let detached = call(
+        &h.socket,
+        json!({
+            "op": "tests.run",
+            "id": "detach",
+            "owner": "agent-a",
+            "params": {
+                "file": file.to_string_lossy(),
+                "mode": "twin",
+                "test": "slow",
+                "wait": false,
+            },
+        }),
+    );
+    assert_eq!(detached["ok"], true, "{detached}");
+    assert_eq!(detached["result"]["state"], "running");
+    let run_id = detached["result"]["run_id"].as_str().unwrap().to_owned();
+    let wait_running = call(
+        &h.socket,
+        json!({"op": "runs.wait", "id": "wait", "params": {"run_id": run_id, "timeout_ms": 1}}),
+    );
+    assert_eq!(wait_running["ok"], true, "{wait_running}");
+    let cancel_wrong_owner = call(
+        &h.socket,
+        json!({
+            "op": "runs.cancel",
+            "id": "cancel",
+            "owner": "agent-b",
+            "params": {"run_id": run_id},
+        }),
+    );
+    assert_eq!(cancel_wrong_owner["ok"], false);
+    assert_eq!(
+        cancel_wrong_owner["errors"][0]["code"],
+        "policy.lease_owner_mismatch"
+    );
+    let cancel = call(
+        &h.socket,
+        json!({
+            "op": "runs.cancel",
+            "id": "cancel-2",
+            "owner": "agent-a",
+            "params": {"run_id": run_id},
+        }),
+    );
+    assert_eq!(cancel["ok"], false, "{cancel}");
+    assert_eq!(cancel["errors"][0]["code"], "cancel.requested");
+    assert_eq!(cancel["cleanup"]["verified"], true);
+
+    let timeout = call(
+        &h.socket,
+        json!({
+            "op": "tests.run",
+            "id": "timeout",
+            "owner": "agent-a",
+            "params": {
+                "file": file.to_string_lossy(),
+                "mode": "twin",
+                "test": "slow",
+                "timeout_ms": 200,
+                "wait": true,
+            },
+        }),
+    );
+    assert_eq!(timeout["ok"], false, "{timeout}");
+    assert_eq!(timeout["errors"][0]["code"], "timeout.test");
+    assert_eq!(timeout["errors"][0]["class"], "timeout");
+    assert_eq!(timeout["cleanup"]["verified"], true);
+}
+
+#[test]
+fn event_stream_supports_replay_subscription_heartbeat_end_and_cursor_expiry() {
+    let h = start_harness_with("events", &[ModeId::Twin], |config| {
+        config.limits.max_subscriptions = 2;
+        config.limits.max_wait_ms = 5000;
+        config.event_log.max_active_bytes = 600;
+        config.event_log.max_archives = 1;
+    });
+    for index in 0..6 {
+        let response = call(
+            &h.socket,
+            json!({
+                "op": "approvals.request",
+                "id": format!("approval-{index}"),
+                "owner": "agent-a",
+                "params": {"kind": "helper_action", "summary": format!("request {index} with padding text")},
+            }),
+        );
+        assert_eq!(response["ok"], true, "{response}");
+    }
+    let listed = call(
+        &h.socket,
+        json!({"op": "events.list", "id": "list", "params": {}}),
+    );
+    assert_eq!(listed["ok"], true, "{listed}");
+    let floor = listed["result"]["retained_from_seq"].as_u64().unwrap();
+    assert!(
+        floor > 1,
+        "rotation should advance retained floor: {listed}"
+    );
+    let expired = call(
+        &h.socket,
+        json!({"op": "events.list", "id": "expired", "params": {"since_seq": 0}}),
+    );
+    assert_eq!(expired["ok"], false);
+    assert_eq!(expired["errors"][0]["code"], "events.cursor_expired");
+    assert_eq!(expired["errors"][0]["details"]["retained_from_seq"], floor);
+
+    let (mut stream, mut reader) = connect(&h.socket);
+    let hello_response = hello(&mut stream, &mut reader, 2);
+    assert_eq!(hello_response["ok"], true);
+    send(
+        &mut stream,
+        &json!({
+            "op": "events.subscribe",
+            "id": "sub",
+            "params": {"since_seq": floor, "wait_ms": 150, "heartbeat_ms": 40},
+        }),
+    );
+    let ack = read_line(&mut reader);
+    assert_eq!(ack["type"], "ack");
+    let mut saw_heartbeat = false;
+    loop {
+        let frame = read_line(&mut reader);
+        match frame["type"].as_str().unwrap() {
+            "heartbeat" => {
+                saw_heartbeat = true;
+                assert!(frame["next_seq"].as_u64().is_some());
+            }
+            "event" => assert!(frame["event"]["seq"].as_u64().is_some()),
+            "end" => break,
+            other => panic!("unexpected frame {other}: {frame}"),
+        }
+    }
+    assert!(saw_heartbeat, "expected at least one heartbeat frame");
+
+    let (mut stream, mut reader) = connect(&h.socket);
+    let hello_response = hello(&mut stream, &mut reader, 2);
+    assert_eq!(hello_response["ok"], true);
+    send(
+        &mut stream,
+        &json!({
+            "op": "events.subscribe",
+            "id": "sub-live",
+            "params": {"since_seq": h.inner().events.last_seq(), "wait_ms": 800, "heartbeat_ms": 200},
+        }),
+    );
+    let ack = read_line(&mut reader);
+    assert_eq!(ack["type"], "ack");
+    let response = call(
+        &h.socket,
+        json!({
+            "op": "approvals.request",
+            "id": "live-approval",
+            "owner": "agent-a",
+            "params": {"kind": "helper_action", "summary": "live event"},
+        }),
+    );
+    assert_eq!(response["ok"], true);
+    let frame = read_line(&mut reader);
+    assert_eq!(frame["type"], "event");
+    assert_eq!(frame["event"]["type"], "approval.requested");
+    drop(stream);
+    let (mut stream, mut reader) = connect(&h.socket);
+    let hello_response = hello(&mut stream, &mut reader, 2);
+    assert_eq!(hello_response["ok"], true);
+    send(
+        &mut stream,
+        &json!({
+            "op": "events.subscribe",
+            "id": "sub-2",
+            "params": {"since_seq": h.inner().events.last_seq(), "wait_ms": 10},
+        }),
+    );
+    assert_eq!(read_line(&mut reader)["type"], "ack");
+    assert_eq!(read_line(&mut reader)["type"], "end");
+}
+
+#[test]
+fn event_log_failure_fails_closed_before_mutation_side_effects() {
+    let h = start_harness("failclosed");
+    let events_path = h.roots.evidence_root.join("events.jsonl");
+    if events_path.exists() {
+        fs::remove_file(&events_path).unwrap();
+    }
+    fs::create_dir_all(&events_path).unwrap();
+    let up = call(
+        &h.socket,
+        json!({
+            "op": "stages.up",
+            "id": "up",
+            "owner": "agent-a",
+            "params": {"stage": "demo", "mode": "twin"},
+        }),
+    );
+    assert_eq!(up["ok"], false, "{up}");
+    assert_eq!(up["errors"][0]["code"], "daemon.event_log_unavailable");
+    assert_eq!(up["errors"][0]["class"], "environment_failure");
+    let showed = call(
+        &h.socket,
+        json!({"op": "stages.show", "id": "show", "params": {"stage": "demo"}}),
+    );
+    assert_eq!(showed["ok"], false);
+    assert_eq!(showed["errors"][0]["code"], "config.stage_not_found");
+}
+
+#[test]
+fn rate_limits_bound_subscriptions_and_input_ops() {
+    let h = start_harness_with("rate", &[ModeId::Twin], |config| {
+        config.limits.max_subscriptions = 1;
+        config.limits.max_input_ops_per_sec = 2;
+    });
+    let (mut stream1, mut reader1) = connect(&h.socket);
+    assert_eq!(hello(&mut stream1, &mut reader1, 2)["ok"], true);
+    send(
+        &mut stream1,
+        &json!({
+            "op": "events.subscribe",
+            "id": "s1",
+            "params": {"since_seq": 0, "wait_ms": 2000},
+        }),
+    );
+    assert_eq!(read_line(&mut reader1)["type"], "ack");
+    let limited_sub = call(
+        &h.socket,
+        json!({
+            "op": "events.subscribe",
+            "id": "s2",
+            "params": {"since_seq": 0, "wait_ms": 100},
+        }),
+    );
+    assert_eq!(limited_sub["ok"], false);
+    assert_eq!(limited_sub["errors"][0]["code"], "daemon.rate_limited");
+    assert!(
+        limited_sub["errors"][0]["details"]["retry_after_ms"]
+            .as_u64()
+            .unwrap()
+            >= 1
+    );
+    drop(stream1);
+
+    let up = call(
+        &h.socket,
+        json!({
+            "op": "stages.up",
+            "id": "up",
+            "owner": "agent-a",
+            "params": {"stage": "demo", "mode": "twin"},
+        }),
+    );
+    assert_eq!(up["ok"], true, "{up}");
+    for index in 0..2 {
+        let click = call(
+            &h.socket,
+            json!({
+                "op": "input.click",
+                "id": format!("click-{index}"),
+                "owner": "agent-a",
+                "params": {"stage": "demo", "x": 1, "y": 2},
+            }),
+        );
+        assert_eq!(click["ok"], true, "{click}");
+    }
+    let limited = call(
+        &h.socket,
+        json!({
+            "op": "input.click",
+            "id": "click-limited",
+            "owner": "agent-a",
+            "params": {"stage": "demo", "x": 1, "y": 2},
+        }),
+    );
+    assert_eq!(limited["ok"], false);
+    assert_eq!(limited["errors"][0]["code"], "daemon.rate_limited");
+    assert!(
+        limited["errors"][0]["details"]["retry_after_ms"]
+            .as_u64()
+            .unwrap()
+            >= 1
+    );
+}
