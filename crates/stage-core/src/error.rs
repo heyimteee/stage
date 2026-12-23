@@ -1,3 +1,4 @@
+use crate::evidence_v2::BackendIdentity;
 use serde::de;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{json, Map, Value};
@@ -1333,6 +1334,10 @@ pub struct ErrorEnvelope {
     pub id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replayed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend: Option<BackendIdentity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend_kind: Option<String>,
     pub run_id: String,
     #[serde(default)]
     pub parent_run_id: Option<String>,
@@ -1419,6 +1424,8 @@ impl ErrorEnvelope {
             protocol_version: None,
             id: None,
             replayed: None,
+            backend: None,
+            backend_kind: None,
             run_id: ctx.run_id,
             parent_run_id: ctx.parent_run_id,
             correlation_id: ctx.correlation_id,
@@ -1446,6 +1453,12 @@ impl ErrorEnvelope {
 
     pub fn with_replayed(mut self, replayed: bool) -> Self {
         self.replayed = Some(replayed);
+        self
+    }
+
+    pub fn with_backend(mut self, backend: BackendIdentity) -> Self {
+        self.backend_kind = Some(backend.kind.clone());
+        self.backend = Some(backend);
         self
     }
 
@@ -1570,6 +1583,8 @@ impl ErrorEnvelope {
             protocol_version: None,
             id: None,
             replayed: None,
+            backend: None,
+            backend_kind: None,
             run_id: ctx.run_id,
             parent_run_id: ctx.parent_run_id,
             correlation_id: ctx.correlation_id,

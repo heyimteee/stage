@@ -6,7 +6,6 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
 
 use crate::error::{ErrorCode, Phase, RunContext, StageError};
 
@@ -303,10 +302,6 @@ impl OperationDescriptor {
                     .or_insert_with(|| Value::Object(Map::new()));
                 if let Some(properties) = properties.as_object_mut() {
                     properties.insert(
-                        String::from("owner"),
-                        json!({"type": "string", "description": "owner identity for the mutation"}),
-                    );
-                    properties.insert(
                         String::from("idempotency_key"),
                         json!({"type": "string", "description": "optional idempotency key for retries"}),
                     );
@@ -335,6 +330,8 @@ const ENVELOPE_SCHEMA: &str = r#"{
     "protocol_version": {"type": "integer"},
     "id": {"type": "string"},
     "replayed": {"type": "boolean"},
+    "backend": {"type": "object"},
+    "backend_kind": {"type": "string"},
     "run_id": {"type": "string"},
     "operation": {"type": "string"},
     "mode": {"type": ["string", "null"]},
@@ -364,6 +361,7 @@ const PLAN_RESOLVE_SCHEMA: &str = r#"{
   "type": "object",
   "additionalProperties": false,
   "properties": {
+    "cwd": {"type": "string", "minLength": 1, "maxLength": 4096},
     "file": {"type": "string"},
     "mode": {"type": "string", "enum": ["shadow", "twin", "bare"]},
     "modes": {"type": "array", "items": {"type": "string", "enum": ["shadow", "twin", "bare"]}},
@@ -377,6 +375,7 @@ const DOCTOR_SCHEMA: &str = r#"{
   "type": "object",
   "additionalProperties": false,
   "properties": {
+    "cwd": {"type": "string", "minLength": 1, "maxLength": 4096},
     "offline": {"type": "boolean"},
     "mode": {"type": "string", "enum": ["shadow", "twin", "bare"]}
   }
@@ -396,6 +395,7 @@ const STAGES_UP_SCHEMA: &str = r#"{
   "required": ["mode"],
   "additionalProperties": false,
   "properties": {
+    "cwd": {"type": "string", "minLength": 1, "maxLength": 4096},
     "stage": {"type": "string", "minLength": 1, "maxLength": 128},
     "file": {"type": "string"},
     "mode": {"type": "string", "enum": ["shadow", "twin", "bare"]},
@@ -418,6 +418,7 @@ const TESTS_RUN_SCHEMA: &str = r#"{
   "type": "object",
   "additionalProperties": false,
   "properties": {
+    "cwd": {"type": "string", "minLength": 1, "maxLength": 4096},
     "stage": {"type": "string", "minLength": 1, "maxLength": 128},
     "file": {"type": "string"},
     "mode": {"type": "string", "enum": ["shadow", "twin", "bare"]},
@@ -434,6 +435,7 @@ const RUNS_START_SCHEMA: &str = r#"{
   "type": "object",
   "additionalProperties": false,
   "properties": {
+    "cwd": {"type": "string", "minLength": 1, "maxLength": 4096},
     "stage": {"type": "string", "minLength": 1, "maxLength": 128},
     "file": {"type": "string"},
     "test": {"type": "string"},
@@ -480,7 +482,7 @@ const RUNS_LIST_SCHEMA: &str = r#"{
   "properties": {
     "stage": {"type": "string"},
     "mode": {"type": "string", "enum": ["shadow", "twin", "bare"]},
-    "limit": {"type": "integer", "minimum": 0},
+    "limit": {"type": "integer", "minimum": 1},
     "cursor": {"type": "string"}
   }
 }"#;
@@ -573,7 +575,7 @@ const EVENTS_LIST_SCHEMA: &str = r#"{
     "category": {"type": "string", "enum": ["lease", "stage", "run", "approval", "evidence", "mode", "shadow", "helper", "system"]},
     "stage": {"type": "string"},
     "run_id": {"type": "string"},
-    "limit": {"type": "integer", "minimum": 0}
+    "limit": {"type": "integer", "minimum": 1}
   }
 }"#;
 
@@ -595,7 +597,7 @@ const EVIDENCE_LIST_SCHEMA: &str = r#"{
   "additionalProperties": false,
   "properties": {
     "mode": {"type": "string", "enum": ["shadow", "twin", "bare"]},
-    "limit": {"type": "integer", "minimum": 0},
+    "limit": {"type": "integer", "minimum": 1},
     "cursor": {"type": "string"}
   }
 }"#;
@@ -627,7 +629,7 @@ const LOGS_TAIL_SCHEMA: &str = r#"{
     "run_id": {"type": "string"},
     "stage": {"type": "string"},
     "component": {"type": "string"},
-    "limit": {"type": "integer", "minimum": 0}
+    "limit": {"type": "integer", "minimum": 1}
   }
 }"#;
 
@@ -636,7 +638,8 @@ const APPROVALS_LIST_SCHEMA: &str = r#"{
   "additionalProperties": false,
   "properties": {
     "status": {"type": "string"},
-    "limit": {"type": "integer", "minimum": 0}
+    "cursor": {"type": "string"},
+    "limit": {"type": "integer", "minimum": 1}
   }
 }"#;
 
@@ -1105,10 +1108,7 @@ pub const OPERATIONS: &[OperationDescriptor] = &[
         mutating: false,
         idempotent: true,
         stream: false,
-        mcp: Some(McpToolSpec {
-            name: "stage_approvals_list",
-            annotations: ToolAnnotations::read(),
-        }),
+        mcp: None,
         input_schema: APPROVALS_LIST_SCHEMA,
         output_schema: ENVELOPE_SCHEMA,
     },
@@ -1120,10 +1120,7 @@ pub const OPERATIONS: &[OperationDescriptor] = &[
         mutating: true,
         idempotent: true,
         stream: false,
-        mcp: Some(McpToolSpec {
-            name: "stage_approvals_request",
-            annotations: ToolAnnotations::mutate(true),
-        }),
+        mcp: None,
         input_schema: APPROVALS_REQUEST_SCHEMA,
         output_schema: ENVELOPE_SCHEMA,
     },
@@ -1270,11 +1267,73 @@ pub struct HelloRequest {
     pub client: Option<ClientInfo>,
 }
 
+/// Operations whose request must identify the client working directory or a resolved manifest.
+pub fn manifest_operation(name: &str) -> bool {
+    matches!(
+        name,
+        "plan.resolve" | "doctor" | "stages.up" | "tests.run" | "runs.start"
+    )
+}
+
+/// Attach a client-side absolute cwd and resolved manifest path to request params.
+/// The daemon validates these fields and never consults its own cwd/environment for Stagefiles.
+pub fn attach_manifest_request(
+    operation: &str,
+    params: &mut Value,
+    cwd: &std::path::Path,
+    env_file: Option<&std::path::Path>,
+) -> Result<(), StageError> {
+    if !manifest_operation(operation) {
+        return Ok(());
+    }
+    if !cwd.is_absolute() {
+        let error = StageError::new(
+            crate::error::ErrorCode::RequestInvalid,
+            crate::error::Phase::Preflight,
+            format!("client cwd '{}' must be absolute", cwd.display()),
+        );
+        return Err(error);
+    }
+    let Some(object) = params.as_object_mut() else {
+        let error = StageError::new(
+            crate::error::ErrorCode::RequestInvalid,
+            crate::error::Phase::Parse,
+            "request params must be an object",
+        );
+        return Err(error);
+    };
+    object.insert(
+        String::from("cwd"),
+        Value::String(cwd.to_string_lossy().into_owned()),
+    );
+    let existing = object
+        .get("file")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let chosen = existing
+        .map(std::path::PathBuf::from)
+        .or_else(|| env_file.map(std::path::Path::to_path_buf));
+    if let Some(file) = chosen {
+        let resolved = if file.is_absolute() {
+            file
+        } else {
+            cwd.join(file)
+        };
+        object.insert(
+            String::from("file"),
+            Value::String(resolved.to_string_lossy().into_owned()),
+        );
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HelloPayload {
     pub protocol_version: u64,
     pub min_supported: u64,
     pub daemon_instance_id: String,
+    pub backend: crate::evidence_v2::BackendIdentity,
+    pub backend_kind: String,
     pub schemas: BTreeMap<String, u32>,
     pub capabilities: Vec<String>,
     pub ops: Vec<String>,
@@ -1577,29 +1636,9 @@ pub fn envelope_json(envelope: &crate::error::ErrorEnvelope) -> Value {
     serde_json::to_value(envelope).unwrap_or(Value::Null)
 }
 
-/// Default per-user runtime socket path derived from XDG/STAGE_HOME environment roots.
-pub fn default_socket_path() -> PathBuf {
-    if let Some(home) = non_empty_env("STAGE_HOME") {
-        return PathBuf::from(home).join("runtime").join("control.sock");
-    }
-    if let Some(runtime_dir) = non_empty_env("XDG_RUNTIME_DIR") {
-        return PathBuf::from(runtime_dir)
-            .join("stage")
-            .join("control.sock");
-    }
-    let home = non_empty_env("HOME").unwrap_or_else(|| String::from("."));
-    let state_base = non_empty_env("XDG_STATE_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(home).join(".local/state"));
-    state_base
-        .join("stage")
-        .join("run")
-        .join("stage")
-        .join("control.sock")
-}
-
-fn non_empty_env(key: &str) -> Option<String> {
-    std::env::var(key).ok().filter(|value| !value.is_empty())
+/// Pure socket path policy for a resolved runtime root.
+pub fn control_socket_path(runtime_root: &std::path::Path) -> std::path::PathBuf {
+    runtime_root.join("control.sock")
 }
 
 pub fn run_id_for_request(op: &str, request: &RpcRequest, now_unix: u64) -> String {
