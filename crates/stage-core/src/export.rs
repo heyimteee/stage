@@ -1,155 +1,16 @@
-//! R23 redacted evidence and diagnostics export. Redaction scrubs home paths, console-user
-//! mentions, Bearer tokens, `sk-`/API-key-like secrets and password/secret key-value lines before
-//! anything leaves the host. Export bundles are written atomically.
+//! R23 redacted evidence and diagnostics export. Redaction uses the shared Area 01/09 redactor
+//! (`stage_core::redact`) before anything leaves the host. Export bundles are written atomically.
 
-use regex::Regex;
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 
 use crate::approvals::{approvals_path, list_requests};
 use crate::events::{events_path, read_events};
 use crate::evidence::{list_evidence, read_evidence_verdict};
 use crate::lease::{lease_path, status as lease_status, LeaseState};
+use crate::redact::redact_value;
 use crate::registry::{list_stages, registry_path};
 use crate::{Config, Error, Result};
-
-fn bearer_header_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r"(?i)(authorization\s*[:=]\s*bearer\s+)[A-Za-z0-9._~+/=-]+")
-            .expect("bearer header regex")
-    })
-}
-
-fn bearer_any_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]+").expect("bearer regex"))
-}
-
-fn sk_secret_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?i)\bsk[-_][A-Za-z0-9._-]{3,}").expect("sk regex"))
-}
-
-fn secret_kv_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r#"(?i)\b([A-Za-z0-9_-]*(?:password|passwd|secret|token)[A-Za-z0-9_-]*)("?)(\s*[:=]\s*|\s+)("[^"]*"|'[^']*'|[^\s,;}\]]+)"#)
-            .expect("secret key-value regex")
-    })
-}
-
-fn api_key_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r#"(?i)\b(x[-_]?api[-_]?key|api[ _-]?key|apikey)\b("?)(\s*[:=]\s*|\s+)("[^"]*"|'[^']*'|[^\s,;}\]]+)"#)
-            .expect("api key regex")
-    })
-}
-
-fn sensitive_key(key: &str) -> bool {
-    let lower = key.to_ascii_lowercase();
-    [
-        "password",
-        "passwd",
-        "secret",
-        "token",
-        "api_key",
-        "apikey",
-        "api-key",
-        "authorization",
-        "credential",
-    ]
-    .iter()
-    .any(|needle| lower.contains(needle))
-}
-
-struct Redactor {
-    home_paths: Vec<String>,
-    console_user_re: Option<Regex>,
-}
-
-impl Redactor {
-    fn new(console_user: &str, home_dir: &str) -> Self {
-        let console_user = console_user.trim();
-        let mut home_paths = Vec::new();
-        let trimmed_home = home_dir.trim().trim_end_matches('/');
-        if !trimmed_home.is_empty() {
-            home_paths.push(trimmed_home.to_owned());
-        }
-        if !console_user.is_empty() {
-            let console_path = format!("/Users/{console_user}");
-            if !home_paths.iter().any(|path| path == &console_path) {
-                home_paths.push(console_path);
-            }
-        }
-        // Replace longer prefixes first so a more specific home wins.
-        home_paths.sort_by_key(|path| std::cmp::Reverse(path.len()));
-        let console_user_re = if console_user.is_empty() {
-            None
-        } else {
-            Regex::new(&format!(r"(?i)\b{}\b", regex::escape(console_user))).ok()
-        };
-        Redactor {
-            home_paths,
-            console_user_re,
-        }
-    }
-
-    fn scrub_string(&self, text: &str) -> String {
-        let mut out = text.to_owned();
-        for home in &self.home_paths {
-            if !home.is_empty() && out.contains(home) {
-                out = out.replace(home, "<HOME>");
-            }
-        }
-        if let Some(re) = &self.console_user_re {
-            out = re.replace_all(&out, "<USER>").into_owned();
-        }
-        out = bearer_header_re()
-            .replace_all(&out, "${1}<REDACTED>")
-            .into_owned();
-        out = bearer_any_re()
-            .replace_all(&out, "Bearer <REDACTED>")
-            .into_owned();
-        out = sk_secret_re().replace_all(&out, "<REDACTED>").into_owned();
-        out = secret_kv_re()
-            .replace_all(&out, "${1}${2}${3}<REDACTED>")
-            .into_owned();
-        out = api_key_re()
-            .replace_all(&out, "${1}${2}${3}<REDACTED>")
-            .into_owned();
-        out
-    }
-
-    fn scrub(&self, value: &Value) -> Value {
-        match value {
-            Value::String(text) => Value::String(self.scrub_string(text)),
-            Value::Array(items) => {
-                Value::Array(items.iter().map(|item| self.scrub(item)).collect())
-            }
-            Value::Object(object) => {
-                let mut out = Map::new();
-                for (key, item) in object {
-                    if sensitive_key(key) && !item.is_null() {
-                        out.insert(key.clone(), Value::String(String::from("<REDACTED>")));
-                    } else {
-                        out.insert(key.clone(), self.scrub(item));
-                    }
-                }
-                Value::Object(out)
-            }
-            other => other.clone(),
-        }
-    }
-}
-
-/// Recursively redact a JSON value. Home paths become `<HOME>`, standalone console-user mentions
-/// become `<USER>`, and secrets become `<REDACTED>`.
-pub fn redact_value(value: &Value, console_user: &str, home_dir: &str) -> Value {
-    Redactor::new(console_user, home_dir).scrub(value)
-}
 
 fn resolve_artifact_path(cfg: &Config, id_or_path: &str) -> Result<PathBuf> {
     let path = Path::new(id_or_path);

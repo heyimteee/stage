@@ -12,3 +12,6 @@ toml = "0.8"
 regex = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 thiserror = "2"
+serde_yaml_ng = "0.10"
+sha2 = "0.10"
+globset = "0.4"
