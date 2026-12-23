@@ -250,7 +250,7 @@ fn for_each_journal_entry(
                 handle(entry)?;
             }
             Err(error) => {
-                if complete_line {
+                if complete_line || !error.is_eof() {
                     return Err(journal_error(format!(
                         "journal line {line_number}: {error}"
                     )));

@@ -4002,3 +4002,70 @@ fn recovery_skips_workspace_lock_busy_and_sweep_spares_skipped_process() {
     assert!(!platform.bundle().probe.alive(pid));
     let _ignored = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn recovery_skips_busy_stage_while_other_stages_continue() {
+    use stage_engine::journal::{JournalEntry, JournalEvent};
+    let now = 1_790_005_270;
+    let (root, roots, loaded, plan, _counter, platform) = crash_fixture("recover-other-stage", now);
+    let run_id = "run-20261220T162250Z-a1b2c3d4";
+    let hook = Arc::new(|boundary: &str| {
+        if boundary == "journal.append_synced.phase.execute" {
+            stage_core::durable::inject_crash();
+        }
+    });
+    let engine = Engine::new(roots.clone(), platform.bundle()).with_durable_write_hook(hook);
+    let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        engine.run_test(&request(run_id, &loaded, plan, ModeId::Twin))
+    }));
+    assert!(crashed.is_err());
+    let journal = Journal::new(roots.journal_path());
+    let other_op = "run-other:stage.test";
+    journal
+        .append_synced(&JournalEntry::new(
+            now + 1,
+            other_op,
+            JournalEvent::OpCreated {
+                op_kind: String::from("stage.test"),
+                stage: String::from("other"),
+                run_id: String::from("run-other"),
+                mode: ModeId::Twin,
+                params_hash: String::from("hash"),
+                idempotency_key: None,
+            },
+        ))
+        .unwrap();
+    let busy = stage_engine::locks::StageLock::new(&roots.runtime_root, "demo").unwrap();
+    busy.acquire(
+        "other:op",
+        "busy-demo",
+        4242,
+        now,
+        platform.bundle().probe.as_ref(),
+    )
+    .unwrap();
+    let report = Engine::new(roots.clone(), platform.bundle())
+        .recover(now + 1000, 600)
+        .unwrap();
+    assert_eq!(report.skipped.len(), 1, "{report:?}");
+    assert_eq!(report.skipped[0].stage, "demo");
+    assert!(
+        report
+            .recovered_operations
+            .iter()
+            .any(|operation| operation.op_id == other_op),
+        "other stage must continue: {report:?}"
+    );
+    assert!(
+        !report
+            .recovered_operations
+            .iter()
+            .any(|operation| operation.op_id.contains(run_id)),
+        "busy stage must remain skipped: {report:?}"
+    );
+    let pending = journal.pending_operations().unwrap();
+    assert!(pending.iter().any(|operation| operation.stage == "demo"));
+    assert!(!pending.iter().any(|operation| operation.op_id == other_op));
+    busy.release("other:op", "busy-demo").unwrap();
+    let _ignored = fs::remove_dir_all(&root);
+}

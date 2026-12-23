@@ -4488,6 +4488,60 @@ impl Engine {
                                         .push(durable_write_error("recovery_marker_path", err)),
                                 }
                             }
+                            if !cleanup_verified
+                                && matches!(
+                                    runtime.state,
+                                    stage_core::lifecycle::StageState::Down
+                                        | stage_core::lifecycle::StageState::Idle
+                                )
+                            {
+                                let payload = TransitionPayload {
+                                    last_error: Some(RuntimeError {
+                                        code: ErrorCode::CleanupIncomplete,
+                                        step: String::from("recovery"),
+                                        message: String::from(
+                                            "recovered sealed outcome cleanup was not verified",
+                                        ),
+                                        retryable: false,
+                                    }),
+                                    ..TransitionPayload::default()
+                                };
+                                let before = runtime.clone();
+                                match runtime.next_with_payload(
+                                    LifecycleEvent::RecoveryFailed,
+                                    &op.op_id,
+                                    before.epoch,
+                                    now_unix,
+                                    payload,
+                                ) {
+                                    Ok(next) => {
+                                        let transition_entry = JournalEntry::new(
+                                            now_unix,
+                                            &op.op_id,
+                                            JournalEvent::Transition {
+                                                from: before.state,
+                                                to: next.state,
+                                                event: LifecycleEvent::RecoveryFailed,
+                                                epoch: next.epoch,
+                                                runtime: Some(next.clone()),
+                                            },
+                                        );
+                                        if let Err(err) =
+                                            self.append_wal(journal, &transition_entry)
+                                        {
+                                            errors.push(durable_write_error(
+                                                "recovery_transition",
+                                                err,
+                                            ));
+                                        } else {
+                                            runtime = next;
+                                        }
+                                    }
+                                    Err(err) => {
+                                        errors.push(durable_write_error("recovery_transition", err))
+                                    }
+                                }
+                            }
                             if let Err(err) = store.save(&runtime) {
                                 errors.push(durable_write_error("recovery_runtime_save", err));
                             }
@@ -4793,9 +4847,9 @@ impl Engine {
                 }
             }
         }
-        let _ignored = self
-            .load_runtime(journal, &store, &op.stage, now_unix, true)
-            .is_ok();
+        if let Err(err) = self.load_runtime(journal, &store, &op.stage, now_unix, true) {
+            errors.push(durable_write_error("recovery_runtime_save", err));
+        }
         Ok(Some(RecoveredOperation {
             op_id: op.op_id.clone(),
             stage: op.stage.clone(),
