@@ -647,6 +647,28 @@ pub struct Viewer {
     reader: Option<thread::JoinHandle<()>>,
 }
 
+fn validate_credentials(creds: &Credentials) -> Result<(), Error> {
+    if creds.user.len() >= 64 {
+        return Err(Error::Protocol(
+            "username too long for ARD auth".to_string(),
+        ));
+    }
+    if creds.password.len() >= 64 {
+        return Err(Error::Protocol(
+            "password too long for ARD auth".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn effective_timeout(timeout: Duration) -> Duration {
+    if timeout.is_zero() {
+        Duration::from_millis(1)
+    } else {
+        timeout
+    }
+}
+
 impl Viewer {
     pub fn connect(
         host: &str,
@@ -654,21 +676,8 @@ impl Viewer {
         creds: &Credentials,
         timeout: Duration,
     ) -> Result<Viewer, Error> {
-        if creds.user.len() >= 64 {
-            return Err(Error::Protocol(
-                "username too long for ARD auth".to_string(),
-            ));
-        }
-        if creds.password.len() >= 64 {
-            return Err(Error::Protocol(
-                "password too long for ARD auth".to_string(),
-            ));
-        }
-        let effective = if timeout.is_zero() {
-            Duration::from_millis(1)
-        } else {
-            timeout
-        };
+        validate_credentials(creds)?;
+        let effective = effective_timeout(timeout);
         let addrs: Vec<_> = (host, port).to_socket_addrs().map_err(Error::Io)?.collect();
         if addrs.is_empty() {
             return Err(Error::Protocol(format!("cannot resolve {host}:{port}")));
@@ -684,7 +693,7 @@ impl Viewer {
                 Err(e) => last_err = Some(e),
             }
         }
-        let mut stream = match stream {
+        let stream = match stream {
             Some(s) => s,
             None => {
                 return Err(match last_err {
@@ -701,6 +710,26 @@ impl Viewer {
                 })
             }
         };
+        Self::handshake(stream, creds, effective)
+    }
+
+    /// Complete the RFB/ARD handshake over an already-connected TCP stream. Callers that
+    /// validate/parse the endpoint themselves can connect with `TcpStream::connect_timeout`
+    /// and pass the exact connected stream here without any re-resolution.
+    pub fn from_tcp_stream(
+        stream: TcpStream,
+        creds: &Credentials,
+        timeout: Duration,
+    ) -> Result<Viewer, Error> {
+        validate_credentials(creds)?;
+        Self::handshake(stream, creds, effective_timeout(timeout))
+    }
+
+    fn handshake(
+        mut stream: TcpStream,
+        creds: &Credentials,
+        effective: Duration,
+    ) -> Result<Viewer, Error> {
         set_stream_timeouts(&stream, Some(effective))?;
 
         // ProtocolVersion: read the server's, announce ours (003.889).

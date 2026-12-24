@@ -1,3 +1,4 @@
+use std::net::{SocketAddr, TcpStream};
 use std::time::Duration;
 
 use stage_rfb::{Credentials, Viewer};
@@ -23,14 +24,23 @@ impl RfbTransport {
         backing_scale: u32,
     ) -> Result<Self, ViewerTransportError> {
         let parsed = loopback_address(host)?;
-        let normalized_host = parsed.to_string();
+        let addr = SocketAddr::new(parsed, port);
         let creds = Credentials {
             user: user.to_owned(),
             password: password.to_owned(),
         };
         let timeout = Duration::from_millis(timeout_ms.max(1));
-        let viewer =
-            Viewer::connect(&normalized_host, port, &creds, timeout).map_err(map_rfb_error)?;
+        let stream = TcpStream::connect_timeout(&addr, timeout).map_err(|error| {
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+            ) {
+                ViewerTransportError::timeout("RFB operation timed out")
+            } else {
+                ViewerTransportError::protocol(format!("RFB I/O error: {error}"))
+            }
+        })?;
+        let viewer = Viewer::from_tcp_stream(stream, &creds, timeout).map_err(map_rfb_error)?;
         Ok(Self {
             viewer,
             backing_scale: backing_scale.max(1),
