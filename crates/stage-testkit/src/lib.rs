@@ -11,7 +11,7 @@ use stage_core::mode::{
     self, BuiltinModeContract, EnvironmentMetadata, HostFacts, ModeContract, ModeFacts, ModeId,
     ModeMetadata, ModeObservation, ModePlan, RuleViolation, SipPosture,
 };
-use stage_core::observe::{Observation, ObservationSource};
+use stage_core::observe::{Observation, ObservationPolicy, ObservationSource};
 use stage_core::stagefile::schema::SecretRef;
 use stage_engine::platform::{
     AccountProvider, AccountStatus, CaptureRequest, CapturedBytes, CleanVerify, Clock, FaultInfo,
@@ -153,7 +153,7 @@ impl Clock for FakeClock {
 struct FakeInner {
     state: Mutex<FakeState>,
     clock: Arc<dyn Clock>,
-    accepted_observation_sources: &'static [ObservationSource],
+    observation_policy: ObservationPolicy,
     metadata_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
@@ -710,8 +710,8 @@ impl PlatformInfo for FakeInfo {
         }
     }
 
-    fn accepted_observation_sources(&self) -> &'static [ObservationSource] {
-        self.inner.accepted_observation_sources
+    fn observation_policy(&self) -> ObservationPolicy {
+        self.inner.observation_policy
     }
 }
 
@@ -781,9 +781,9 @@ impl FakeModeBackend {
 fn simulated_observation(
     mode: ModeId,
     facts: &HostFacts,
-    accepted_sources: &[ObservationSource],
+    policy: ObservationPolicy,
 ) -> ModeObservation {
-    mode::observe(mode, facts, accepted_sources)
+    mode::observe(mode, facts, policy)
 }
 
 impl ModeBackend for FakeModeBackend {
@@ -797,7 +797,7 @@ impl ModeBackend for FakeModeBackend {
         } else {
             self.facts()
         };
-        simulated_observation(self.mode, &facts, self.inner.accepted_observation_sources)
+        simulated_observation(self.mode, &facts, self.inner.observation_policy)
     }
 
     fn check_plan(&self, plan: &ModePlan) -> Result<(), Vec<RuleViolation>> {
@@ -1017,7 +1017,7 @@ impl FakePlatform {
         let inner = Arc::new(FakeInner {
             state: Mutex::new(FakeState::default()),
             clock: clock.clone(),
-            accepted_observation_sources: stage_core::mode::SIMULATED_OBSERVATION_SOURCES,
+            observation_policy: ObservationPolicy::Simulated,
             metadata_hook: Mutex::new(None),
         });
         let session: Arc<dyn SessionProvider> = Arc::new(FakeSession {

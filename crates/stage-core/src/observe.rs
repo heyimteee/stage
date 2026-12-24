@@ -53,6 +53,58 @@ pub const REAL_OBSERVATION_SOURCES: &[ObservationSource] = &[
 /// Observation sources accepted from a simulated/fake platform.
 pub const SIMULATED_OBSERVATION_SOURCES: &[ObservationSource] = &[ObservationSource::Simulated];
 
+/// Backend-selected observation provenance policy. Real backends accept host
+/// observations; simulated backends accept only simulated observations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ObservationPolicy {
+    #[default]
+    Real,
+    Simulated,
+}
+
+impl ObservationPolicy {
+    pub const fn sources(self) -> &'static [ObservationSource] {
+        match self {
+            Self::Real => REAL_OBSERVATION_SOURCES,
+            Self::Simulated => SIMULATED_OBSERVATION_SOURCES,
+        }
+    }
+
+    pub const fn is_simulated(self) -> bool {
+        matches!(self, Self::Simulated)
+    }
+
+    pub const fn accepts(self, source: ObservationSource) -> bool {
+        match self {
+            Self::Real => matches!(
+                source,
+                ObservationSource::HostProbe
+                    | ObservationSource::HostConfig
+                    | ObservationSource::Operator
+            ),
+            Self::Simulated => source.is_simulated(),
+        }
+    }
+
+    pub const fn accepts_config(self, source: ObservationSource) -> bool {
+        match self {
+            Self::Real => matches!(
+                source,
+                ObservationSource::HostConfig | ObservationSource::Operator
+            ),
+            Self::Simulated => source.is_simulated(),
+        }
+    }
+
+    pub const fn accepts_validation(self, source: ObservationSource) -> bool {
+        match self {
+            Self::Real => matches!(source, ObservationSource::HostProbe),
+            Self::Simulated => source.is_simulated(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum Observation<T> {
@@ -93,13 +145,35 @@ impl<T> Observation<T> {
         }
     }
 
-    pub fn value_from(&self, sources: &[ObservationSource]) -> Option<&T> {
+    pub fn value_from(&self, policy: ObservationPolicy) -> Option<&T> {
         match self {
             Self::Observed {
                 value,
                 source: actual,
                 ..
-            } if sources.contains(actual) => Some(value),
+            } if policy.accepts(*actual) => Some(value),
+            _ => None,
+        }
+    }
+
+    pub fn value_from_config(&self, policy: ObservationPolicy) -> Option<&T> {
+        match self {
+            Self::Observed {
+                value,
+                source: actual,
+                ..
+            } if policy.accepts_config(*actual) => Some(value),
+            _ => None,
+        }
+    }
+
+    pub fn value_from_validation(&self, policy: ObservationPolicy) -> Option<&T> {
+        match self {
+            Self::Observed {
+                value,
+                source: actual,
+                ..
+            } if policy.accepts_validation(*actual) => Some(value),
             _ => None,
         }
     }
@@ -144,15 +218,15 @@ mod tests {
         assert_eq!(observed.value(), Some(&false));
         assert_eq!(observed.source(), Some(ObservationSource::HostConfig));
         assert_eq!(observed.observed_at_unix(), Some(42));
+        assert_eq!(observed.value_from(ObservationPolicy::Real), Some(&false));
         assert_eq!(
-            observed.value_from(&[ObservationSource::HostConfig]),
+            observed.value_from_config(ObservationPolicy::Real),
             Some(&false)
         );
-        assert_eq!(
-            observed.value_from(&[ObservationSource::Operator, ObservationSource::HostConfig]),
-            Some(&false)
-        );
-        assert_eq!(observed.value_from(&[ObservationSource::HostProbe]), None);
+        let probe_only = Observation::observed(true, ObservationSource::HostProbe, 43);
+        assert_eq!(probe_only.value_from(ObservationPolicy::Real), Some(&true));
+        assert_eq!(probe_only.value_from_config(ObservationPolicy::Real), None);
+        assert_eq!(observed.value_from(ObservationPolicy::Simulated), None);
         let value = serde_json::to_value(&observed).unwrap();
         assert_eq!(value["state"], "observed");
         assert_eq!(value["value"], false);

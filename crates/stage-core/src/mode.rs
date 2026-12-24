@@ -7,7 +7,9 @@ use std::fmt;
 use crate::error::{ErrorCode, Phase, Remediation, RemediationStep, RunContext, StageError};
 use crate::observe::{Observation, ObservationSource};
 
-pub use crate::observe::{REAL_OBSERVATION_SOURCES, SIMULATED_OBSERVATION_SOURCES};
+pub use crate::observe::{
+    ObservationPolicy, REAL_OBSERVATION_SOURCES, SIMULATED_OBSERVATION_SOURCES,
+};
 
 pub use crate::sip::{parse_sip_status, SIP_CHECK_ARGV, SIP_REQUIREMENT_CUSTOM_WITHOUT_FS};
 
@@ -658,48 +660,48 @@ impl HostFacts {
         Self::default()
     }
 
-    pub fn probed(&self, accepted_sources: &[ObservationSource]) -> bool {
-        self.any_host_observation(accepted_sources)
+    pub fn probed(&self, policy: ObservationPolicy) -> bool {
+        self.any_host_observation(policy)
     }
 
-    fn is_observed_from<T>(fact: &Observation<T>, sources: &[ObservationSource]) -> bool {
-        fact.value_from(sources).is_some()
+    fn is_observed_from<T>(fact: &Observation<T>, policy: ObservationPolicy) -> bool {
+        fact.value_from(policy).is_some()
     }
 
-    fn any_host_observation(&self, sources: &[ObservationSource]) -> bool {
-        Self::is_observed_from(&self.sip_posture, sources)
-            || Self::is_observed_from(&self.physical_panel, sources)
-            || Self::is_observed_from(&self.gui_session, sources)
-            || Self::is_observed_from(&self.launch_services, sources)
-            || Self::is_observed_from(&self.screenshot_capture, sources)
-            || Self::is_observed_from(&self.recording_capture, sources)
-            || Self::is_observed_from(&self.accessibility, sources)
-            || Self::is_observed_from(&self.pointer_input, sources)
-            || Self::is_observed_from(&self.keyboard_input, sources)
-            || Self::is_observed_from(&self.text_input, sources)
-            || Self::is_observed_from(&self.cursor_readback, sources)
-            || Self::is_observed_from(&self.pasteboard, sources)
-            || Self::is_observed_from(&self.notifications, sources)
-            || Self::is_observed_from(&self.locale_support, sources)
-            || Self::is_observed_from(&self.loopback_network, sources)
-            || Self::is_observed_from(&self.virtual_display_support, sources)
-            || Self::is_observed_from(&self.isolated_account, sources)
-            || Self::is_observed_from(&self.external_network, sources)
-            || Self::is_observed_from(&self.audio_output, sources)
-            || Self::is_observed_from(&self.tcc, sources)
-            || Self::is_observed_from(&self.adapter_handshake, sources)
+    fn any_host_observation(&self, policy: ObservationPolicy) -> bool {
+        Self::is_observed_from(&self.sip_posture, policy)
+            || Self::is_observed_from(&self.physical_panel, policy)
+            || Self::is_observed_from(&self.gui_session, policy)
+            || Self::is_observed_from(&self.launch_services, policy)
+            || Self::is_observed_from(&self.screenshot_capture, policy)
+            || Self::is_observed_from(&self.recording_capture, policy)
+            || Self::is_observed_from(&self.accessibility, policy)
+            || Self::is_observed_from(&self.pointer_input, policy)
+            || Self::is_observed_from(&self.keyboard_input, policy)
+            || Self::is_observed_from(&self.text_input, policy)
+            || Self::is_observed_from(&self.cursor_readback, policy)
+            || Self::is_observed_from(&self.pasteboard, policy)
+            || Self::is_observed_from(&self.notifications, policy)
+            || Self::is_observed_from(&self.locale_support, policy)
+            || Self::is_observed_from(&self.loopback_network, policy)
+            || Self::is_observed_from(&self.virtual_display_support, policy)
+            || Self::is_observed_from(&self.isolated_account, policy)
+            || Self::is_observed_from(&self.external_network, policy)
+            || Self::is_observed_from(&self.audio_output, policy)
+            || Self::is_observed_from(&self.tcc, policy)
+            || Self::is_observed_from(&self.adapter_handshake, policy)
     }
 
     fn observation_from<T: Clone>(
         fact: &Observation<T>,
-        sources: &[ObservationSource],
+        policy: ObservationPolicy,
     ) -> Observation<T> {
         match fact {
             Observation::Observed {
                 value,
                 source,
                 observed_at_unix,
-            } if sources.contains(source) => Observation::Observed {
+            } if policy.accepts(*source) => Observation::Observed {
                 value: value.clone(),
                 source: *source,
                 observed_at_unix: *observed_at_unix,
@@ -708,29 +710,29 @@ impl HostFacts {
         }
     }
 
-    fn observations_from(&self, sources: &[ObservationSource]) -> Self {
+    fn observations_from(&self, policy: ObservationPolicy) -> Self {
         Self {
-            sip_posture: Self::observation_from(&self.sip_posture, sources),
-            physical_panel: Self::observation_from(&self.physical_panel, sources),
-            gui_session: Self::observation_from(&self.gui_session, sources),
-            launch_services: Self::observation_from(&self.launch_services, sources),
-            screenshot_capture: Self::observation_from(&self.screenshot_capture, sources),
-            recording_capture: Self::observation_from(&self.recording_capture, sources),
-            accessibility: Self::observation_from(&self.accessibility, sources),
-            pointer_input: Self::observation_from(&self.pointer_input, sources),
-            keyboard_input: Self::observation_from(&self.keyboard_input, sources),
-            text_input: Self::observation_from(&self.text_input, sources),
-            cursor_readback: Self::observation_from(&self.cursor_readback, sources),
-            pasteboard: Self::observation_from(&self.pasteboard, sources),
-            notifications: Self::observation_from(&self.notifications, sources),
-            locale_support: Self::observation_from(&self.locale_support, sources),
-            loopback_network: Self::observation_from(&self.loopback_network, sources),
-            virtual_display_support: Self::observation_from(&self.virtual_display_support, sources),
-            isolated_account: Self::observation_from(&self.isolated_account, sources),
-            external_network: Self::observation_from(&self.external_network, sources),
-            audio_output: Self::observation_from(&self.audio_output, sources),
-            tcc: Self::observation_from(&self.tcc, sources),
-            adapter_handshake: Self::observation_from(&self.adapter_handshake, sources),
+            sip_posture: Self::observation_from(&self.sip_posture, policy),
+            physical_panel: Self::observation_from(&self.physical_panel, policy),
+            gui_session: Self::observation_from(&self.gui_session, policy),
+            launch_services: Self::observation_from(&self.launch_services, policy),
+            screenshot_capture: Self::observation_from(&self.screenshot_capture, policy),
+            recording_capture: Self::observation_from(&self.recording_capture, policy),
+            accessibility: Self::observation_from(&self.accessibility, policy),
+            pointer_input: Self::observation_from(&self.pointer_input, policy),
+            keyboard_input: Self::observation_from(&self.keyboard_input, policy),
+            text_input: Self::observation_from(&self.text_input, policy),
+            cursor_readback: Self::observation_from(&self.cursor_readback, policy),
+            pasteboard: Self::observation_from(&self.pasteboard, policy),
+            notifications: Self::observation_from(&self.notifications, policy),
+            locale_support: Self::observation_from(&self.locale_support, policy),
+            loopback_network: Self::observation_from(&self.loopback_network, policy),
+            virtual_display_support: Self::observation_from(&self.virtual_display_support, policy),
+            isolated_account: Self::observation_from(&self.isolated_account, policy),
+            external_network: Self::observation_from(&self.external_network, policy),
+            audio_output: Self::observation_from(&self.audio_output, policy),
+            tcc: Self::observation_from(&self.tcc, policy),
+            adapter_handshake: Self::observation_from(&self.adapter_handshake, policy),
             modes: self.modes.clone(),
         }
     }
@@ -765,7 +767,7 @@ pub struct CapabilityInputs {
 pub fn isolation_facts_for(
     mode: ModeId,
     facts: &HostFacts,
-    probe_sources: &[ObservationSource],
+    policy: ObservationPolicy,
 ) -> IsolationFacts {
     let spec = mode.spec();
     let mode_facts = facts.mode_facts(mode);
@@ -774,9 +776,7 @@ pub fn isolation_facts_for(
             value,
             source,
             observed_at_unix,
-        } if probe_sources.contains(source) => {
-            Observation::observed(*value, *source, *observed_at_unix)
-        }
+        } if policy.accepts(*source) => Observation::observed(*value, *source, *observed_at_unix),
         _ => Observation::unprobed(),
     };
     IsolationFacts {
@@ -895,10 +895,10 @@ struct ObservedFact<'a, T> {
 
 fn accepted_fact<'a, T>(
     fact: &'a Observation<T>,
-    accepted_sources: &[ObservationSource],
+    policy: ObservationPolicy,
 ) -> Option<ObservedFact<'a, T>> {
     match fact {
-        Observation::Observed { value, source, .. } if accepted_sources.contains(source) => {
+        Observation::Observed { value, source, .. } if policy.accepts(*source) => {
             Some(ObservedFact {
                 value,
                 source: *source,
@@ -1195,9 +1195,9 @@ impl<'de> Deserialize<'de> for CapabilityResult {
 
 fn effective_app_cooperation(
     inputs: &CapabilityInputs,
-    accepted_sources: &[ObservationSource],
+    policy: ObservationPolicy,
 ) -> AppCooperation {
-    match accepted_fact(&inputs.host.adapter_handshake, accepted_sources) {
+    match accepted_fact(&inputs.host.adapter_handshake, policy) {
         Some(observed) if *observed.value => AppCooperation::InAppAdapter,
         Some(_) => AppCooperation::NonCooperating,
         None => inputs.app_cooperation,
@@ -1534,12 +1534,12 @@ fn input_delivery(id: CapabilityId, inputs: &CapabilityInputs) -> Option<Expecte
 
 fn resolve_bool_fact(
     fact: &Observation<bool>,
-    accepted_sources: &[ObservationSource],
+    policy: ObservationPolicy,
     expected: ExpectedDelivery,
     available_mechanism: &str,
     absent_reason: &str,
 ) -> CapabilityResult {
-    match accepted_fact(fact, accepted_sources) {
+    match accepted_fact(fact, policy) {
         Some(observed) => match *observed.value {
             true => CapabilityResult::available_from(
                 &observed,
@@ -1555,18 +1555,18 @@ fn resolve_bool_fact(
 fn resolve_input_capability(
     id: CapabilityId,
     fact: &Observation<bool>,
-    accepted_sources: &[ObservationSource],
+    policy: ObservationPolicy,
     inputs: &CapabilityInputs,
     expected: ExpectedDelivery,
     absent_reason: &str,
 ) -> CapabilityResult {
-    let Some(observed) = accepted_fact(fact, accepted_sources) else {
+    let Some(observed) = accepted_fact(fact, policy) else {
         return CapabilityResult::unprobed(expected);
     };
     if !*observed.value {
         return CapabilityResult::unavailable_from(&observed, absent_reason);
     }
-    let cooperation = effective_app_cooperation(inputs, accepted_sources);
+    let cooperation = effective_app_cooperation(inputs, policy);
     let mut effective_inputs = inputs.clone();
     effective_inputs.app_cooperation = cooperation;
     let Some(delivery) = input_delivery(id, &effective_inputs) else {
@@ -1588,7 +1588,7 @@ fn resolve_input_capability(
             if cooperation == AppCooperation::InAppAdapter && inputs.mechanisms.in_app_adapter {
                 CapabilityResult::available_from(&observed, CapabilityFidelity::Emulated, mechanism)
             } else {
-                match accepted_fact(&inputs.host.accessibility, accepted_sources) {
+                match accepted_fact(&inputs.host.accessibility, policy) {
                     Some(ax) if *ax.value => {
                         CapabilityResult::available_from(&ax, CapabilityFidelity::Emulated, mechanism)
                     }
@@ -1616,12 +1616,12 @@ struct VirtualPresentationSpec<'a> {
 
 fn resolve_virtual_presentation_capability(
     support: &Observation<bool>,
-    accepted_sources: &[ObservationSource],
+    policy: ObservationPolicy,
     expected: ExpectedDelivery,
     declared: bool,
     spec: &VirtualPresentationSpec<'_>,
 ) -> CapabilityResult {
-    match accepted_fact(support, accepted_sources) {
+    match accepted_fact(support, policy) {
         Some(observed) => match *observed.value {
             true if declared => {
                 CapabilityResult::available_from(&observed, spec.fidelity, spec.mechanism)
@@ -1636,26 +1636,26 @@ fn resolve_virtual_presentation_capability(
 fn resolve_capability_with_sources(
     id: CapabilityId,
     inputs: &CapabilityInputs,
-    accepted_sources: &[ObservationSource],
+    policy: ObservationPolicy,
 ) -> CapabilityResult {
     let host = &inputs.host;
     let expected = expected_delivery(id, inputs);
     match id {
         CapabilityId::Gui => resolve_bool_fact(
             &host.gui_session,
-            accepted_sources,
+            policy,
             expected,
             "Aqua GUI session",
             "host has no Aqua GUI session",
         ),
         CapabilityId::AppLaunch => resolve_bool_fact(
             &host.launch_services,
-            accepted_sources,
+            policy,
             expected,
             "LaunchServices/posix_spawn",
             "host does not support LaunchServices",
         ),
-        CapabilityId::AppForeground => match accepted_fact(&host.gui_session, accepted_sources) {
+        CapabilityId::AppForeground => match accepted_fact(&host.gui_session, policy) {
             Some(observed) => {
                 if !*observed.value {
                     return CapabilityResult::unavailable_from(
@@ -1663,7 +1663,7 @@ fn resolve_capability_with_sources(
                         "host has no Aqua GUI session",
                     );
                 }
-                let cooperation = effective_app_cooperation(inputs, accepted_sources);
+                let cooperation = effective_app_cooperation(inputs, policy);
                 if inputs.presentation.viewer_owned() {
                     CapabilityResult::available_from(
                         &observed,
@@ -1693,77 +1693,73 @@ fn resolve_capability_with_sources(
             }
             None => CapabilityResult::unprobed(expected),
         },
-        CapabilityId::CaptureScreenshot => {
-            match accepted_fact(&host.screenshot_capture, accepted_sources) {
-                Some(observed) => {
-                    if !*observed.value {
-                        return CapabilityResult::unavailable_from(
-                            &observed,
-                            "host does not support capture",
-                        );
-                    }
-                    if inputs.presentation.viewer_owned() && inputs.mechanisms.viewer_capture {
-                        CapabilityResult::available_from(
-                            &observed,
-                            CapabilityFidelity::Native,
-                            "viewer framebuffer capture of the rendered surface",
-                        )
-                    } else if inputs.mechanisms.direct_capture {
-                        CapabilityResult::available_from(
-                            &observed,
-                            CapabilityFidelity::Native,
-                            "direct window/display capture",
-                        )
-                    } else if inputs.mechanisms.sampled_capture {
-                        CapabilityResult::available_from(
-                            &observed,
-                            CapabilityFidelity::Emulated,
-                            "synthesized/resampled capture",
-                        )
-                    } else {
-                        CapabilityResult::unavailable_from(
-                            &observed,
-                            "no capture mechanism is declared",
-                        )
-                    }
+        CapabilityId::CaptureScreenshot => match accepted_fact(&host.screenshot_capture, policy) {
+            Some(observed) => {
+                if !*observed.value {
+                    return CapabilityResult::unavailable_from(
+                        &observed,
+                        "host does not support capture",
+                    );
                 }
-                None => CapabilityResult::unprobed(expected),
-            }
-        }
-        CapabilityId::CaptureRecording => {
-            match accepted_fact(&host.recording_capture, accepted_sources) {
-                Some(observed) => {
-                    if !*observed.value {
-                        return CapabilityResult::unavailable_from(
-                            &observed,
-                            "host does not support recording",
-                        );
-                    }
-                    if inputs.mechanisms.direct_recording {
-                        CapabilityResult::available_from(
-                            &observed,
-                            CapabilityFidelity::Native,
-                            "direct screen recording",
-                        )
-                    } else if inputs.mechanisms.sampled_recording {
-                        CapabilityResult::available_from(
-                            &observed,
-                            CapabilityFidelity::Emulated,
-                            "sampled/resampled recording below observed cadence",
-                        )
-                    } else {
-                        CapabilityResult::unavailable_from(
-                            &observed,
-                            "no recording mechanism is declared",
-                        )
-                    }
+                if inputs.presentation.viewer_owned() && inputs.mechanisms.viewer_capture {
+                    CapabilityResult::available_from(
+                        &observed,
+                        CapabilityFidelity::Native,
+                        "viewer framebuffer capture of the rendered surface",
+                    )
+                } else if inputs.mechanisms.direct_capture {
+                    CapabilityResult::available_from(
+                        &observed,
+                        CapabilityFidelity::Native,
+                        "direct window/display capture",
+                    )
+                } else if inputs.mechanisms.sampled_capture {
+                    CapabilityResult::available_from(
+                        &observed,
+                        CapabilityFidelity::Emulated,
+                        "synthesized/resampled capture",
+                    )
+                } else {
+                    CapabilityResult::unavailable_from(
+                        &observed,
+                        "no capture mechanism is declared",
+                    )
                 }
-                None => CapabilityResult::unprobed(expected),
             }
-        }
+            None => CapabilityResult::unprobed(expected),
+        },
+        CapabilityId::CaptureRecording => match accepted_fact(&host.recording_capture, policy) {
+            Some(observed) => {
+                if !*observed.value {
+                    return CapabilityResult::unavailable_from(
+                        &observed,
+                        "host does not support recording",
+                    );
+                }
+                if inputs.mechanisms.direct_recording {
+                    CapabilityResult::available_from(
+                        &observed,
+                        CapabilityFidelity::Native,
+                        "direct screen recording",
+                    )
+                } else if inputs.mechanisms.sampled_recording {
+                    CapabilityResult::available_from(
+                        &observed,
+                        CapabilityFidelity::Emulated,
+                        "sampled/resampled recording below observed cadence",
+                    )
+                } else {
+                    CapabilityResult::unavailable_from(
+                        &observed,
+                        "no recording mechanism is declared",
+                    )
+                }
+            }
+            None => CapabilityResult::unprobed(expected),
+        },
         CapabilityId::Ax => resolve_bool_fact(
             &host.accessibility,
-            accepted_sources,
+            policy,
             expected,
             "AXUIElement query/action/set_value/focus",
             "host AX permission unavailable",
@@ -1771,7 +1767,7 @@ fn resolve_capability_with_sources(
         CapabilityId::PointerInput => resolve_input_capability(
             id,
             &host.pointer_input,
-            accepted_sources,
+            policy,
             inputs,
             expected,
             "host pointer input unavailable",
@@ -1779,7 +1775,7 @@ fn resolve_capability_with_sources(
         CapabilityId::KeyboardInput => resolve_input_capability(
             id,
             &host.keyboard_input,
-            accepted_sources,
+            policy,
             inputs,
             expected,
             "host keyboard input unavailable",
@@ -1787,7 +1783,7 @@ fn resolve_capability_with_sources(
         CapabilityId::InputUnicode => resolve_input_capability(
             id,
             &host.text_input,
-            accepted_sources,
+            policy,
             inputs,
             expected,
             "host text input/IME unavailable",
@@ -1795,93 +1791,88 @@ fn resolve_capability_with_sources(
         CapabilityId::RealCursor => resolve_input_capability(
             id,
             &host.cursor_readback,
-            accepted_sources,
+            policy,
             inputs,
             expected,
             "host HID cursor readback unavailable",
         ),
         CapabilityId::Clipboard => resolve_bool_fact(
             &host.pasteboard,
-            accepted_sources,
+            policy,
             expected,
             "system pasteboard read/write/clear",
             "host pasteboard unavailable",
         ),
         CapabilityId::Notifications => resolve_bool_fact(
             &host.notifications,
-            accepted_sources,
+            policy,
             expected,
             "test-scoped notification delivery/observation",
             "host notification service unavailable",
         ),
-        CapabilityId::NotificationsDismiss => {
-            match accepted_fact(&host.notifications, accepted_sources) {
-                Some(observed) => {
-                    if !*observed.value {
-                        return CapabilityResult::unavailable_from(
-                            &observed,
-                            "host notification service unavailable",
-                        );
-                    }
-                    if inputs.presentation.viewer_owned() {
-                        CapabilityResult::available_from(
-                            &observed,
-                            CapabilityFidelity::Native,
-                            "dismiss banners in the test's own isolated session",
-                        )
-                    } else if effective_app_cooperation(inputs, accepted_sources)
-                        == AppCooperation::InAppAdapter
-                        && inputs.mechanisms.in_app_adapter
-                        && inputs.mechanisms.shared_session_dismiss
-                        && inputs.mechanisms.test_scoped_notifications
-                    {
-                        CapabilityResult::available_from(
-                            &observed,
-                            CapabilityFidelity::Emulated,
-                            "dismiss test-created banners via in-app adapter in a shared session",
-                        )
-                    } else if inputs.mechanisms.shared_session_dismiss
-                        && inputs.mechanisms.test_scoped_notifications
-                    {
-                        CapabilityResult::available_from(
-                            &observed,
-                            CapabilityFidelity::Emulated,
-                            "dismiss test-created banners in a shared session",
-                        )
-                    } else {
-                        CapabilityResult::unavailable_from(
-                            &observed,
-                            "no dismissable mechanism is declared for the shared session",
-                        )
-                    }
+        CapabilityId::NotificationsDismiss => match accepted_fact(&host.notifications, policy) {
+            Some(observed) => {
+                if !*observed.value {
+                    return CapabilityResult::unavailable_from(
+                        &observed,
+                        "host notification service unavailable",
+                    );
                 }
-                None => CapabilityResult::unprobed(expected),
+                if inputs.presentation.viewer_owned() {
+                    CapabilityResult::available_from(
+                        &observed,
+                        CapabilityFidelity::Native,
+                        "dismiss banners in the test's own isolated session",
+                    )
+                } else if effective_app_cooperation(inputs, policy) == AppCooperation::InAppAdapter
+                    && inputs.mechanisms.in_app_adapter
+                    && inputs.mechanisms.shared_session_dismiss
+                    && inputs.mechanisms.test_scoped_notifications
+                {
+                    CapabilityResult::available_from(
+                        &observed,
+                        CapabilityFidelity::Emulated,
+                        "dismiss test-created banners via in-app adapter in a shared session",
+                    )
+                } else if inputs.mechanisms.shared_session_dismiss
+                    && inputs.mechanisms.test_scoped_notifications
+                {
+                    CapabilityResult::available_from(
+                        &observed,
+                        CapabilityFidelity::Emulated,
+                        "dismiss test-created banners in a shared session",
+                    )
+                } else {
+                    CapabilityResult::unavailable_from(
+                        &observed,
+                        "no dismissable mechanism is declared for the shared session",
+                    )
+                }
             }
-        }
+            None => CapabilityResult::unprobed(expected),
+        },
         CapabilityId::Locale => resolve_bool_fact(
             &host.locale_support,
-            accepted_sources,
+            policy,
             expected,
             "per-launch locale/timezone/keyboard layout",
             "host locale support unavailable",
         ),
         CapabilityId::NetworkLoopback => resolve_bool_fact(
             &host.loopback_network,
-            accepted_sources,
+            policy,
             expected,
             "fixture servers on 127.0.0.1 ephemeral ports",
             "host loopback network unavailable",
         ),
-        CapabilityId::ExternalNetwork => {
-            match accepted_fact(&host.external_network, accepted_sources) {
-                Some(observed) => CapabilityResult::unavailable_from(
-                    &observed,
-                    "external network is refused by policy in every presentation",
-                ),
-                None => CapabilityResult::unprobed(expected),
-            }
-        }
-        CapabilityId::AudioOutput => match accepted_fact(&host.audio_output, accepted_sources) {
+        CapabilityId::ExternalNetwork => match accepted_fact(&host.external_network, policy) {
+            Some(observed) => CapabilityResult::unavailable_from(
+                &observed,
+                "external network is refused by policy in every presentation",
+            ),
+            None => CapabilityResult::unprobed(expected),
+        },
+        CapabilityId::AudioOutput => match accepted_fact(&host.audio_output, policy) {
             Some(observed) => {
                 if *observed.value {
                     CapabilityResult::available_from(
@@ -1898,31 +1889,29 @@ fn resolve_capability_with_sources(
             }
             None => CapabilityResult::unprobed(expected),
         },
-        CapabilityId::IsolatedSession => {
-            match accepted_fact(&host.isolated_account, accepted_sources) {
-                Some(observed) => {
-                    if !inputs.isolation.dedicated_session {
-                        CapabilityResult::unavailable_from(
-                            &observed,
-                            "console session is the owner's shared session and is not isolated",
-                        )
-                    } else if *observed.value {
-                        CapabilityResult::available_from(
-                            &observed,
-                            CapabilityFidelity::Native,
-                            "dedicated Aqua test account session",
-                        )
-                    } else {
-                        CapabilityResult::unavailable_from(
-                            &observed,
-                            "dedicated test account/session is not provisioned",
-                        )
-                    }
+        CapabilityId::IsolatedSession => match accepted_fact(&host.isolated_account, policy) {
+            Some(observed) => {
+                if !inputs.isolation.dedicated_session {
+                    CapabilityResult::unavailable_from(
+                        &observed,
+                        "console session is the owner's shared session and is not isolated",
+                    )
+                } else if *observed.value {
+                    CapabilityResult::available_from(
+                        &observed,
+                        CapabilityFidelity::Native,
+                        "dedicated Aqua test account session",
+                    )
+                } else {
+                    CapabilityResult::unavailable_from(
+                        &observed,
+                        "dedicated test account/session is not provisioned",
+                    )
                 }
-                None => CapabilityResult::unprobed(expected),
             }
-        }
-        CapabilityId::TccIsolated => match accepted_fact(&host.tcc, accepted_sources) {
+            None => CapabilityResult::unprobed(expected),
+        },
+        CapabilityId::TccIsolated => match accepted_fact(&host.tcc, policy) {
             Some(observed) => {
                 if inputs.isolation.dedicated_session {
                     if observed.value.helper_seeding
@@ -1949,7 +1938,7 @@ fn resolve_capability_with_sources(
                         "owner-approved stage permissions setup grants in the shared session",
                     )
                 } else {
-                    let cooperation = effective_app_cooperation(inputs, accepted_sources);
+                    let cooperation = effective_app_cooperation(inputs, policy);
                     if cooperation == AppCooperation::Unknown && inputs.mechanisms.in_app_adapter {
                         CapabilityResult::unprobed(expected_delivery(
                             CapabilityId::TccIsolated,
@@ -1973,7 +1962,7 @@ fn resolve_capability_with_sources(
             }
             None => CapabilityResult::unprobed(expected),
         },
-        CapabilityId::FullSip => match accepted_fact(&host.sip_posture, accepted_sources) {
+        CapabilityId::FullSip => match accepted_fact(&host.sip_posture, policy) {
             Some(observed) => match observed.value {
                 SipPosture::Full => CapabilityResult::available_from(
                     &observed,
@@ -1995,7 +1984,7 @@ fn resolve_capability_with_sources(
             if inputs.presentation.kind == PresentationKind::VirtualDisplay {
                 resolve_virtual_presentation_capability(
                     &host.virtual_display_support,
-                    accepted_sources,
+                    policy,
                     expected,
                     virtual_panel_mechanism_declared(&inputs.mechanisms),
                     &VirtualPresentationSpec {
@@ -2006,7 +1995,7 @@ fn resolve_capability_with_sources(
                     },
                 )
             } else {
-                match accepted_fact(&host.physical_panel, accepted_sources) {
+                match accepted_fact(&host.physical_panel, policy) {
                     Some(observed) => {
                         if observed.value.physical && observed.value.builtin {
                             CapabilityResult::available_from(
@@ -2035,7 +2024,7 @@ fn resolve_capability_with_sources(
             if inputs.presentation.kind == PresentationKind::VirtualDisplay {
                 resolve_virtual_presentation_capability(
                     &host.virtual_display_support,
-                    accepted_sources,
+                    policy,
                     expected,
                     virtual_notch_mechanism_declared(&inputs.mechanisms),
                     &VirtualPresentationSpec {
@@ -2046,7 +2035,7 @@ fn resolve_capability_with_sources(
                     },
                 )
             } else {
-                match accepted_fact(&host.physical_panel, accepted_sources) {
+                match accepted_fact(&host.physical_panel, policy) {
                     Some(observed) => match observed.value.notch {
                         Some(true) => CapabilityResult::available_from(
                             &observed,
@@ -2077,7 +2066,7 @@ fn resolve_capability_with_sources(
             if inputs.presentation.kind == PresentationKind::VirtualDisplay {
                 resolve_virtual_presentation_capability(
                     &host.virtual_display_support,
-                    accepted_sources,
+                    policy,
                     expected,
                     virtual_panel_mechanism_declared(&inputs.mechanisms),
                     &VirtualPresentationSpec {
@@ -2088,7 +2077,7 @@ fn resolve_capability_with_sources(
                     },
                 )
             } else {
-                match accepted_fact(&host.virtual_display_support, accepted_sources) {
+                match accepted_fact(&host.virtual_display_support, policy) {
                     Some(observed) => CapabilityResult::unavailable_from(
                         &observed,
                         "presentation uses the built-in panel without a virtual display",
@@ -2098,7 +2087,7 @@ fn resolve_capability_with_sources(
             }
         }
         CapabilityId::BareTrim => {
-            match accepted_fact(&inputs.isolation.login_safe_validated, accepted_sources) {
+            match accepted_fact(&inputs.isolation.login_safe_validated, policy) {
                 Some(observed) => {
                     if !inputs.isolation.bare_trim_eligible {
                         CapabilityResult::unavailable_from(
@@ -2132,21 +2121,21 @@ fn resolve_capability_with_sources(
 pub fn resolve_capability(
     id: CapabilityId,
     inputs: &CapabilityInputs,
-    accepted_sources: &[ObservationSource],
+    policy: ObservationPolicy,
 ) -> CapabilityResult {
-    resolve_capability_with_sources(id, inputs, accepted_sources)
+    resolve_capability_with_sources(id, inputs, policy)
 }
 
 fn resolve_capabilities_from(
     inputs: &CapabilityInputs,
-    accepted_sources: &[ObservationSource],
+    policy: ObservationPolicy,
 ) -> BTreeMap<String, CapabilityResult> {
     CapabilityId::ALL
         .iter()
         .map(|id| {
             (
                 id.as_str().to_owned(),
-                resolve_capability_with_sources(*id, inputs, accepted_sources),
+                resolve_capability_with_sources(*id, inputs, policy),
             )
         })
         .collect()
@@ -2154,9 +2143,9 @@ fn resolve_capabilities_from(
 
 pub fn resolve_capabilities(
     inputs: &CapabilityInputs,
-    accepted_sources: &[ObservationSource],
+    policy: ObservationPolicy,
 ) -> BTreeMap<String, CapabilityResult> {
-    resolve_capabilities_from(inputs, accepted_sources)
+    resolve_capabilities_from(inputs, policy)
 }
 
 define_capabilities!(
@@ -2494,15 +2483,15 @@ fn mode_unprobed(
     )
 }
 
-fn facts_probed(facts: &HostFacts, sources: &[ObservationSource]) -> bool {
-    facts.any_host_observation(sources)
+fn facts_probed(facts: &HostFacts, policy: ObservationPolicy) -> bool {
+    facts.any_host_observation(policy)
 }
 
 fn mode_availability(
     mode: ModeId,
     spec: &ModeSpec,
     facts: &HostFacts,
-    accepted_sources: &[ObservationSource],
+    policy: ObservationPolicy,
 ) -> (
     ProbeState,
     Option<ErrorCode>,
@@ -2510,31 +2499,7 @@ fn mode_availability(
     Option<Remediation>,
 ) {
     let mode_facts = facts.mode_facts(mode);
-    let simulated_policy = accepted_sources.len() == 1 && accepted_sources[0].is_simulated();
-    let config_sources: Vec<ObservationSource> = if simulated_policy {
-        vec![SIMULATED_OBSERVATION_SOURCES[0]]
-    } else {
-        accepted_sources
-            .iter()
-            .copied()
-            .filter(|source| {
-                matches!(
-                    source,
-                    ObservationSource::HostConfig | ObservationSource::Operator
-                )
-            })
-            .collect()
-    };
-    let validation_sources: Vec<ObservationSource> = if simulated_policy {
-        vec![SIMULATED_OBSERVATION_SOURCES[0]]
-    } else {
-        accepted_sources
-            .iter()
-            .copied()
-            .filter(|source| matches!(source, ObservationSource::HostProbe))
-            .collect()
-    };
-    let live_sip = facts.sip_posture.value_from(accepted_sources).copied();
+    let live_sip = facts.sip_posture.value_from(policy).copied();
     if let Some(required) = spec.required_sip {
         if matches!(live_sip, Some(posture) if posture != SipPosture::Unknown && posture != required)
         {
@@ -2567,14 +2532,14 @@ fn mode_availability(
     }
     match spec.opt_in {
         OptInPolicy::None => {
-            if facts_probed(facts, accepted_sources) {
+            if facts_probed(facts, policy) {
                 (ProbeState::Available, None, None, None)
             } else {
                 mode_unprobed(mode)
             }
         }
         OptInPolicy::ShadowConfigAndConsent => {
-            match mode_facts.enabled.value_from(&config_sources).copied() {
+            match mode_facts.enabled.value_from_config(policy).copied() {
                 Some(false) => {
                     let remediation = Remediation::for_code(
                     ErrorCode::PolicyShadowDisabled,
@@ -2593,21 +2558,18 @@ fn mode_availability(
                         remediation,
                     )
                 }
-                Some(true) if facts_probed(facts, accepted_sources) => {
+                Some(true) if facts_probed(facts, policy) => {
                     (ProbeState::Available, None, None, None)
                 }
                 _ => mode_unprobed(mode),
             }
         }
         OptInPolicy::BareOperatorConsent => {
-            let enabled = mode_facts.enabled.value_from(accepted_sources).copied();
-            let consent_valid = mode_facts
-                .consent_valid
-                .value_from(&config_sources)
-                .copied();
+            let enabled = mode_facts.enabled.value_from_config(policy).copied();
+            let consent_valid = mode_facts.consent_valid.value_from_config(policy).copied();
             let login_safe_validated = mode_facts
                 .login_safe_validated
-                .value_from(&validation_sources)
+                .value_from_validation(policy)
                 .copied();
             if enabled == Some(false) || consent_valid == Some(false) {
                 let remediation = Remediation::for_code(
@@ -2648,7 +2610,7 @@ fn mode_availability(
             } else if enabled == Some(true)
                 && consent_valid == Some(true)
                 && login_safe_validated == Some(true)
-                && facts_probed(facts, accepted_sources)
+                && facts_probed(facts, policy)
             {
                 (ProbeState::Available, None, None, None)
             } else {
@@ -2658,26 +2620,22 @@ fn mode_availability(
     }
 }
 
-pub fn observe(
-    mode: ModeId,
-    facts: &HostFacts,
-    accepted_sources: &[ObservationSource],
-) -> ModeObservation {
-    observe_with_app_cooperation(mode, facts, accepted_sources, AppCooperation::Unknown)
+pub fn observe(mode: ModeId, facts: &HostFacts, policy: ObservationPolicy) -> ModeObservation {
+    observe_with_app_cooperation(mode, facts, policy, AppCooperation::Unknown)
 }
 
 pub fn observe_with_sources(
     mode: ModeId,
     facts: &HostFacts,
-    probe_sources: &[ObservationSource],
+    policy: ObservationPolicy,
 ) -> ModeObservation {
-    observe_with_app_cooperation(mode, facts, probe_sources, AppCooperation::Unknown)
+    observe_with_app_cooperation(mode, facts, policy, AppCooperation::Unknown)
 }
 
 pub fn observe_with_app_cooperation(
     mode: ModeId,
     facts: &HostFacts,
-    accepted_sources: &[ObservationSource],
+    policy: ObservationPolicy,
     app_cooperation: AppCooperation,
 ) -> ModeObservation {
     let descriptor = descriptor(mode);
@@ -2689,7 +2647,7 @@ pub fn observe_with_app_cooperation(
     };
     let sip_posture = facts
         .sip_posture
-        .value_from(accepted_sources)
+        .value_from(policy)
         .copied()
         .unwrap_or(SipPosture::Unknown);
     let sip_observed = sip_posture != SipPosture::Unknown;
@@ -2704,7 +2662,7 @@ pub fn observe_with_app_cooperation(
         observed: sip_observed,
         satisfied: sip_satisfied,
     };
-    let filtered = facts.observations_from(accepted_sources);
+    let filtered = facts.observations_from(policy);
     let mut display = spec.display;
     if spec.display.kind == DisplayKind::PhysicalPanel {
         if let Some(panel) = filtered.physical_panel.value() {
@@ -2719,12 +2677,11 @@ pub fn observe_with_app_cooperation(
         presentation,
         mechanisms: DeclaredMechanisms::default(),
         app_cooperation,
-        isolation: isolation_facts_for(mode, facts, accepted_sources),
+        isolation: isolation_facts_for(mode, facts, policy),
     };
-    let capabilities = resolve_capabilities_from(&inputs, accepted_sources);
+    let capabilities = resolve_capabilities_from(&inputs, policy);
     let mut warnings = Vec::new();
-    let (status, reason_code, reason, remediation) =
-        mode_availability(mode, spec, facts, accepted_sources);
+    let (status, reason_code, reason, remediation) = mode_availability(mode, spec, facts, policy);
     let available = status == ProbeState::Available;
     if spec.required_sip.is_none() && sip_posture == SipPosture::Unknown {
         warnings.push(String::from(
@@ -2812,21 +2769,20 @@ pub struct ModesReport {
     pub modes: Vec<ModeReportEntry>,
 }
 
-pub fn modes_report(facts: &HostFacts, accepted_sources: &[ObservationSource]) -> ModesReport {
-    modes_report_with(facts, AppCooperation::Unknown, accepted_sources)
+pub fn modes_report(facts: &HostFacts, policy: ObservationPolicy) -> ModesReport {
+    modes_report_with(facts, AppCooperation::Unknown, policy)
 }
 
 pub fn modes_report_with(
     facts: &HostFacts,
     app_cooperation: AppCooperation,
-    accepted_sources: &[ObservationSource],
+    policy: ObservationPolicy,
 ) -> ModesReport {
     let modes = ModeId::ALL
         .iter()
         .copied()
         .map(|mode| {
-            let observation =
-                observe_with_app_cooperation(mode, facts, accepted_sources, app_cooperation);
+            let observation = observe_with_app_cooperation(mode, facts, policy, app_cooperation);
             let capabilities = observation.capability_results();
             let descriptor = observation.descriptor;
             ModeReportEntry {
@@ -2850,7 +2806,7 @@ pub fn modes_report_with(
         schema_version: METADATA_SCHEMA_VERSION,
         mode_contract_version: MODE_CONTRACT_VERSION,
         capability_catalog_version: String::from(CAPABILITY_CATALOG_VERSION),
-        probed: facts.probed(accepted_sources),
+        probed: facts.probed(policy),
         capabilities: capability_catalog(),
         modes,
     }
@@ -3175,7 +3131,7 @@ impl ModeContract for BuiltinModeContract {
     }
 
     fn probe(&self, host: &HostFacts) -> ModeObservation {
-        observe(self.mode, host, REAL_OBSERVATION_SOURCES)
+        observe(self.mode, host, ObservationPolicy::Real)
     }
 
     fn negotiate(&self, req: &RequirementSet, obs: &ModeObservation) -> RequirementCheck {
@@ -3220,12 +3176,12 @@ impl ModeContract for BuiltinModeContract {
     }
 }
 
-pub fn probe_json(facts: &HostFacts, accepted_sources: &[ObservationSource]) -> Value {
+pub fn probe_json(facts: &HostFacts, policy: ObservationPolicy) -> Value {
     let modes: Vec<Value> = ModeId::ALL
         .iter()
         .copied()
         .map(|mode| {
-            let obs = observe(mode, facts, accepted_sources);
+            let obs = observe(mode, facts, policy);
             serde_json::json!({
                 "mode": mode,
                 "available": obs.available,
@@ -3239,7 +3195,7 @@ pub fn probe_json(facts: &HostFacts, accepted_sources: &[ObservationSource]) -> 
         })
         .collect();
     serde_json::json!({
-        "probed": facts.probed(accepted_sources),
+        "probed": facts.probed(policy),
         "sip_posture": facts.sip_posture,
         "physical_panel": facts.physical_panel,
         "modes": modes,
@@ -3382,7 +3338,7 @@ mod tests {
             DeclaredMechanisms::default(),
             AppCooperation::Unknown,
         );
-        let results = resolve_capabilities(&inputs, REAL_OBSERVATION_SOURCES);
+        let results = resolve_capabilities(&inputs, ObservationPolicy::Real);
         for capability in CapabilityId::ALL {
             assert!(results.contains_key(capability.as_str()));
         }
@@ -3391,7 +3347,7 @@ mod tests {
 
     #[test]
     fn no_host_observations_yields_all_unprobed_in_every_mode() {
-        let report = modes_report(&HostFacts::unprobed(), REAL_OBSERVATION_SOURCES);
+        let report = modes_report(&HostFacts::unprobed(), ObservationPolicy::Real);
         assert!(!report.probed);
         for entry in &report.modes {
             assert_eq!(entry.status, ProbeState::Unprobed);
@@ -3476,7 +3432,7 @@ mod tests {
                 mechanisms.clone(),
                 AppCooperation::InAppAdapter,
             ),
-            REAL_OBSERVATION_SOURCES,
+            ObservationPolicy::Real,
         );
         for mode in ModeId::ALL {
             let resolved = resolve_capabilities(
@@ -3487,7 +3443,7 @@ mod tests {
                     mechanisms.clone(),
                     AppCooperation::InAppAdapter,
                 ),
-                REAL_OBSERVATION_SOURCES,
+                ObservationPolicy::Real,
             );
             for id in CapabilityId::ALL {
                 let key = id.as_str();
@@ -3513,7 +3469,7 @@ mod tests {
                 mechanisms.clone(),
                 AppCooperation::InAppAdapter,
             ),
-            REAL_OBSERVATION_SOURCES,
+            ObservationPolicy::Real,
         );
         let twin = resolve_capabilities(
             &resolution_inputs(
@@ -3523,7 +3479,7 @@ mod tests {
                 mechanisms.clone(),
                 AppCooperation::InAppAdapter,
             ),
-            REAL_OBSERVATION_SOURCES,
+            ObservationPolicy::Real,
         );
         let bare = resolve_capabilities(
             &resolution_inputs(
@@ -3533,7 +3489,7 @@ mod tests {
                 mechanisms.clone(),
                 AppCooperation::InAppAdapter,
             ),
-            REAL_OBSERVATION_SOURCES,
+            ObservationPolicy::Real,
         );
         assert_eq!(
             shadow["isolated-session"].status(),
@@ -3561,7 +3517,7 @@ mod tests {
             DeclaredMechanisms::default(),
             AppCooperation::NonCooperating,
         );
-        let unprobed_results = resolve_capabilities(&unprobed, REAL_OBSERVATION_SOURCES);
+        let unprobed_results = resolve_capabilities(&unprobed, ObservationPolicy::Real);
         assert_eq!(
             unprobed_results["physical-panel"].status(),
             CapabilityStatus::Unprobed
@@ -3587,7 +3543,7 @@ mod tests {
             DeclaredMechanisms::default(),
             AppCooperation::NonCooperating,
         );
-        let observed_results = resolve_capabilities(&observed_case, REAL_OBSERVATION_SOURCES);
+        let observed_results = resolve_capabilities(&observed_case, ObservationPolicy::Real);
         assert_eq!(
             observed_results["physical-panel"].status(),
             CapabilityStatus::Available
@@ -3619,7 +3575,7 @@ mod tests {
                 DeclaredMechanisms::default(),
                 AppCooperation::NonCooperating,
             ),
-            REAL_OBSERVATION_SOURCES,
+            ObservationPolicy::Real,
         );
         for id in ["physical-panel", "hardware-notch", "virtual-display"] {
             assert_eq!(
@@ -3657,7 +3613,7 @@ mod tests {
         );
         let mut shadow_host = host.clone();
         shadow_host.adapter_handshake = observed(false);
-        let shadow = observe(ModeId::Shadow, &shadow_host, REAL_OBSERVATION_SOURCES);
+        let shadow = observe(ModeId::Shadow, &shadow_host, ObservationPolicy::Real);
         assert_eq!(
             shadow.capabilities["physical-panel"].fidelity(),
             Some(CapabilityFidelity::Native)
@@ -3715,7 +3671,7 @@ mod tests {
             DeclaredMechanisms::default(),
             AppCooperation::InAppAdapter,
         );
-        let twin = resolve_capabilities(&twin_inputs, REAL_OBSERVATION_SOURCES);
+        let twin = resolve_capabilities(&twin_inputs, ObservationPolicy::Real);
         assert_eq!(
             twin["pointer-input"].fidelity(),
             Some(CapabilityFidelity::Native)
@@ -3744,7 +3700,7 @@ mod tests {
         let mut no_ax = host.clone();
         no_ax.accessibility = observed(false);
         no_ax.adapter_handshake = observed(false);
-        let shadow_no_ax = observe(ModeId::Shadow, &no_ax, REAL_OBSERVATION_SOURCES);
+        let shadow_no_ax = observe(ModeId::Shadow, &no_ax, ObservationPolicy::Real);
         assert_eq!(
             shadow_no_ax.capabilities["pointer-input"].status(),
             CapabilityStatus::Unavailable
@@ -3758,7 +3714,7 @@ mod tests {
             notch: Some(false),
             display: None,
         });
-        let notchless_shadow = observe(ModeId::Shadow, &notchless, REAL_OBSERVATION_SOURCES);
+        let notchless_shadow = observe(ModeId::Shadow, &notchless, ObservationPolicy::Real);
         assert_eq!(
             notchless_shadow.capabilities["hardware-notch"].fidelity(),
             Some(CapabilityFidelity::Emulated)
@@ -3774,7 +3730,7 @@ mod tests {
         let shadow = observe(
             ModeId::Shadow,
             &shadow_facts_for(&host),
-            REAL_OBSERVATION_SOURCES,
+            ObservationPolicy::Real,
         );
         assert_eq!(
             shadow.capabilities["physical-panel"].status(),
@@ -3786,7 +3742,7 @@ mod tests {
         );
         assert_eq!(shadow.capabilities["physical-panel"].fidelity(), None);
 
-        let twin = observe(ModeId::Twin, &host, REAL_OBSERVATION_SOURCES);
+        let twin = observe(ModeId::Twin, &host, ObservationPolicy::Real);
         assert_eq!(
             twin.capabilities["physical-panel"].status(),
             CapabilityStatus::Unprobed
@@ -3808,7 +3764,7 @@ mod tests {
             ),
             ..HostFacts::default()
         };
-        let recovered = observe(ModeId::Twin, &unprobed, REAL_OBSERVATION_SOURCES);
+        let recovered = observe(ModeId::Twin, &unprobed, ObservationPolicy::Real);
         assert_eq!(recovered.status, ProbeState::Unprobed);
         assert_eq!(recovered.sip.posture, SipPosture::Unknown);
         assert_eq!(
@@ -3841,7 +3797,7 @@ mod tests {
                     DeclaredMechanisms::default(),
                     cooperation,
                 ),
-                REAL_OBSERVATION_SOURCES,
+                ObservationPolicy::Real,
             )[id]
                 .clone()
         };
@@ -3931,7 +3887,7 @@ mod tests {
             DeclaredMechanisms::default(),
             AppCooperation::InAppAdapter,
         );
-        let results = resolve_capabilities(&cooperating, REAL_OBSERVATION_SOURCES);
+        let results = resolve_capabilities(&cooperating, ObservationPolicy::Real);
         assert_eq!(
             results["pointer-input"].status(),
             CapabilityStatus::Available
@@ -3981,7 +3937,7 @@ mod tests {
             DeclaredMechanisms::default(),
             AppCooperation::NonCooperating,
         );
-        let results = resolve_capabilities(&noncooperating, REAL_OBSERVATION_SOURCES);
+        let results = resolve_capabilities(&noncooperating, ObservationPolicy::Real);
         assert_eq!(
             results["pointer-input"].fidelity(),
             Some(CapabilityFidelity::Emulated)
@@ -4008,7 +3964,7 @@ mod tests {
             DeclaredMechanisms::default(),
             AppCooperation::Unknown,
         );
-        let results = resolve_capabilities(&unknown_manifest, REAL_OBSERVATION_SOURCES);
+        let results = resolve_capabilities(&unknown_manifest, ObservationPolicy::Real);
         assert_eq!(
             results["pointer-input"].fidelity(),
             Some(CapabilityFidelity::Native)
@@ -4027,7 +3983,7 @@ mod tests {
                 DeclaredMechanisms::default(),
                 AppCooperation::InAppAdapter,
             ),
-            REAL_OBSERVATION_SOURCES,
+            ObservationPolicy::Real,
         );
         assert_eq!(
             rejected["pointer-input"].fidelity(),
@@ -4046,7 +4002,7 @@ mod tests {
                 DeclaredMechanisms::default(),
                 AppCooperation::Unknown,
             ),
-            REAL_OBSERVATION_SOURCES,
+            ObservationPolicy::Real,
         );
         assert_eq!(
             unknown_no_handshake["pointer-input"].status(),
@@ -4109,7 +4065,7 @@ mod tests {
                     mechanisms.clone(),
                     AppCooperation::Unknown,
                 ),
-                REAL_OBSERVATION_SOURCES,
+                ObservationPolicy::Real,
             );
             let expected = &unprobed["hardware-notch"];
             assert_eq!(expected.status(), CapabilityStatus::Unprobed);
@@ -4126,7 +4082,7 @@ mod tests {
                     mechanisms,
                     AppCooperation::Unknown,
                 ),
-                REAL_OBSERVATION_SOURCES,
+                ObservationPolicy::Real,
             );
             assert_eq!(
                 observed_results["hardware-notch"].status(),
@@ -4141,7 +4097,7 @@ mod tests {
         let twin = observe(
             ModeId::Twin,
             &facts(SipPosture::CustomWithoutFs),
-            REAL_OBSERVATION_SOURCES,
+            ObservationPolicy::Real,
         );
         let default_check = negotiate(
             &twin,
@@ -4190,7 +4146,7 @@ mod tests {
         let shadow = observe(
             ModeId::Shadow,
             &shadow_facts_for(&host),
-            REAL_OBSERVATION_SOURCES,
+            ObservationPolicy::Real,
         );
         let native_ok = negotiate(
             &shadow,
@@ -4200,7 +4156,7 @@ mod tests {
         );
         assert!(native_ok.satisfied, "{:?}", native_ok.missing);
 
-        let observed_twin = observe(ModeId::Twin, &host, REAL_OBSERVATION_SOURCES);
+        let observed_twin = observe(ModeId::Twin, &host, ObservationPolicy::Real);
         let observed_native = negotiate(
             &observed_twin,
             &RequirementSet::from_requirements([CapabilityRequirement::native(
@@ -4239,7 +4195,7 @@ mod tests {
         let mut observation = observe(
             ModeId::Twin,
             &fully_observed_host(SipPosture::Full),
-            REAL_OBSERVATION_SOURCES,
+            ObservationPolicy::Real,
         );
         observation.capabilities.remove("gui");
         let check = negotiate(
@@ -4258,7 +4214,7 @@ mod tests {
     #[test]
     fn host_facts_cannot_claim_probed_without_a_host_observation() {
         let unprobed = HostFacts::default();
-        assert!(!unprobed.probed(REAL_OBSERVATION_SOURCES));
+        assert!(!unprobed.probed(ObservationPolicy::Real));
         assert!(unprobed.sip_posture.is_unprobed());
         let config_only = HostFacts {
             modes: BTreeMap::from([(
@@ -4270,18 +4226,18 @@ mod tests {
             )]),
             ..HostFacts::default()
         };
-        assert!(!config_only.probed(REAL_OBSERVATION_SOURCES));
+        assert!(!config_only.probed(ObservationPolicy::Real));
         assert_eq!(
-            observe(ModeId::Shadow, &config_only, REAL_OBSERVATION_SOURCES).status,
+            observe(ModeId::Shadow, &config_only, ObservationPolicy::Real).status,
             ProbeState::Unprobed
         );
         let host_observed = HostFacts {
             sip_posture: observed(SipPosture::Full),
             ..HostFacts::default()
         };
-        assert!(host_observed.probed(REAL_OBSERVATION_SOURCES));
+        assert!(host_observed.probed(ObservationPolicy::Real));
         assert_eq!(
-            observe(ModeId::Twin, &host_observed, REAL_OBSERVATION_SOURCES).status,
+            observe(ModeId::Twin, &host_observed, ObservationPolicy::Real).status,
             ProbeState::Available
         );
         let serialized = serde_json::to_value(&host_observed).unwrap();
@@ -4298,8 +4254,8 @@ mod tests {
             ),
             ..HostFacts::default()
         };
-        assert!(!recovered_only.probed(REAL_OBSERVATION_SOURCES));
-        let twin = observe(ModeId::Twin, &recovered_only, REAL_OBSERVATION_SOURCES);
+        assert!(!recovered_only.probed(ObservationPolicy::Real));
+        let twin = observe(ModeId::Twin, &recovered_only, ObservationPolicy::Real);
         assert_eq!(twin.status, ProbeState::Unprobed);
         assert_eq!(twin.sip.posture, SipPosture::Unknown);
         assert!(!twin.sip.observed);
@@ -4310,7 +4266,7 @@ mod tests {
         );
         let serialized = serde_json::to_value(&recovered_only).unwrap();
         assert_eq!(serialized["sip_posture"]["source"], "evidence");
-        let probe = probe_json(&recovered_only, REAL_OBSERVATION_SOURCES);
+        let probe = probe_json(&recovered_only, ObservationPolicy::Real);
         assert_eq!(probe["probed"], false);
         assert_eq!(probe["sip_posture"]["source"], "evidence");
         assert_eq!(probe["modes"][1]["status"], "unprobed");
@@ -4334,7 +4290,7 @@ mod tests {
                     ..ModeFacts::default()
                 },
             );
-            let shadow = observe(ModeId::Shadow, &facts, REAL_OBSERVATION_SOURCES);
+            let shadow = observe(ModeId::Shadow, &facts, ObservationPolicy::Real);
             assert_eq!(
                 shadow.status,
                 ProbeState::Unprobed,
@@ -4350,7 +4306,7 @@ mod tests {
                 },
             );
             assert_eq!(
-                observe(ModeId::Shadow, &facts, REAL_OBSERVATION_SOURCES).status,
+                observe(ModeId::Shadow, &facts, ObservationPolicy::Real).status,
                 ProbeState::Available,
                 "shadow enabled from {source:?}"
             );
@@ -4368,7 +4324,7 @@ mod tests {
                 login_safe_validated: Observation::observed(true, ObservationSource::Evidence, 1),
             },
         );
-        let observed_bare = observe(ModeId::Bare, &bare, REAL_OBSERVATION_SOURCES);
+        let observed_bare = observe(ModeId::Bare, &bare, ObservationPolicy::Real);
         assert_eq!(observed_bare.status, ProbeState::Unprobed);
         assert_eq!(
             observed_bare
@@ -4380,7 +4336,7 @@ mod tests {
             .get_mut(&ModeId::Bare)
             .expect("bare facts")
             .login_safe_validated = observed(true);
-        let observed_bare = observe(ModeId::Bare, &bare, REAL_OBSERVATION_SOURCES);
+        let observed_bare = observe(ModeId::Bare, &bare, ObservationPolicy::Real);
         assert_eq!(observed_bare.status, ProbeState::Available);
         assert_eq!(
             observed_bare
@@ -4393,13 +4349,15 @@ mod tests {
             (ObservationSource::Evidence, ObservationSource::Operator),
             (ObservationSource::HostConfig, ObservationSource::Stagefile),
             (ObservationSource::Stagefile, ObservationSource::HostConfig),
+            (ObservationSource::HostProbe, ObservationSource::Operator),
+            (ObservationSource::HostConfig, ObservationSource::HostProbe),
         ] {
             let mut invalid = bare.clone();
             let mode_facts = invalid.modes.get_mut(&ModeId::Bare).expect("bare facts");
             mode_facts.enabled = Observation::observed(true, enabled_source, 1);
             mode_facts.consent_valid = Observation::observed(true, consent_source, 1);
             assert_eq!(
-                observe(ModeId::Bare, &invalid, REAL_OBSERVATION_SOURCES).status,
+                observe(ModeId::Bare, &invalid, ObservationPolicy::Real).status,
                 ProbeState::Unprobed,
                 "enabled={enabled_source:?} consent={consent_source:?}"
             );
@@ -4411,7 +4369,7 @@ mod tests {
         let twin = observe(
             ModeId::Twin,
             &facts(SipPosture::CustomWithoutFs),
-            REAL_OBSERVATION_SOURCES,
+            ObservationPolicy::Real,
         );
         assert!(twin.available);
         assert_eq!(twin.sip.posture, SipPosture::CustomWithoutFs);
@@ -4420,7 +4378,7 @@ mod tests {
         let bare = observe(
             ModeId::Bare,
             &bare_facts(SipPosture::CustomWithoutFs),
-            REAL_OBSERVATION_SOURCES,
+            ObservationPolicy::Real,
         );
         assert!(bare.available, "{:?}", bare.reason_code);
         assert!(bare.sip.satisfied);
@@ -4433,7 +4391,7 @@ mod tests {
         let wrong_sip = observe(
             ModeId::Bare,
             &facts(SipPosture::Full),
-            REAL_OBSERVATION_SOURCES,
+            ObservationPolicy::Real,
         );
         assert!(!wrong_sip.available);
         assert_eq!(
@@ -4456,7 +4414,7 @@ mod tests {
                     login_safe_validated: observed(true),
                 },
             ),
-            REAL_OBSERVATION_SOURCES,
+            ObservationPolicy::Real,
         );
         assert!(!no_consent.available);
         assert_eq!(
@@ -4474,7 +4432,7 @@ mod tests {
                     login_safe_validated: observed(false),
                 },
             ),
-            REAL_OBSERVATION_SOURCES,
+            ObservationPolicy::Real,
         );
         assert!(!unvalidated.available);
         assert_eq!(
@@ -4497,7 +4455,7 @@ mod tests {
                 ..ModeFacts::default()
             },
         );
-        let report = modes_report(&negative, REAL_OBSERVATION_SOURCES);
+        let report = modes_report(&negative, ObservationPolicy::Real);
         let shadow = report
             .modes
             .iter()
@@ -4551,7 +4509,7 @@ mod tests {
                 login_safe_validated: observed(true),
             },
         );
-        let observation = observe(ModeId::Bare, &host, REAL_OBSERVATION_SOURCES);
+        let observation = observe(ModeId::Bare, &host, ObservationPolicy::Real);
         let run = RunContext::new("run-20261220T120000Z-a1b2c3d4", "stage.plan");
         let environment =
             EnvironmentMetadata::for_run(&run.run_id, "fr_FR.UTF-8", "Asia/Jakarta", "FR");
@@ -4934,7 +4892,7 @@ mod tests {
     }
     #[test]
     fn simulated_capabilities_use_null_fidelity_and_reject_native_claims() {
-        let simulated_source = SIMULATED_OBSERVATION_SOURCES[0];
+        let simulated_source = ObservationSource::Simulated;
         let facts = HostFacts {
             gui_session: Observation::observed(true, simulated_source, 1_700_000_000),
             ..HostFacts::default()
@@ -4946,7 +4904,7 @@ mod tests {
             DeclaredMechanisms::default(),
             AppCooperation::Unknown,
         );
-        let result = resolve_capability(CapabilityId::Gui, &inputs, SIMULATED_OBSERVATION_SOURCES);
+        let result = resolve_capability(CapabilityId::Gui, &inputs, ObservationPolicy::Simulated);
         assert_eq!(result.observation_source(), Some(simulated_source));
         assert_eq!(result.fidelity(), None);
         let value = serde_json::to_value(&result).unwrap();
@@ -4977,7 +4935,7 @@ mod tests {
         .unwrap();
         assert_eq!(accepted.fidelity(), None);
 
-        let observation = observe(ModeId::Twin, &facts, SIMULATED_OBSERVATION_SOURCES);
+        let observation = observe(ModeId::Twin, &facts, ObservationPolicy::Simulated);
         let check = negotiate(
             &observation,
             &RequirementSet::from_requirements([CapabilityRequirement::native(CapabilityId::Gui)]),

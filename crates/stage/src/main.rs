@@ -1447,7 +1447,7 @@ fn cmd_modes(cli: &Cli, mode: Option<&str>) -> Result<i32> {
     let report = mode_contract::modes_report_with(
         &probe_facts,
         discovered_app_cooperation(),
-        mode_contract::REAL_OBSERVATION_SOURCES,
+        mode_contract::ObservationPolicy::Real,
     );
     let report_value = serde_json::to_value(&report).unwrap_or(Value::Null);
     if let Some(mode_text) = mode {
@@ -2202,7 +2202,7 @@ fn cmd_doctor(
     let modes_report = mode_contract::modes_report_with(
         &probe_facts,
         discovered_app_cooperation(),
-        mode_contract::REAL_OBSERVATION_SOURCES,
+        mode_contract::ObservationPolicy::Real,
     );
     if let Some(mode) = parsed_mode {
         if let Some(entry) = modes_report.modes.iter().find(|entry| entry.id == mode) {
