@@ -1039,6 +1039,29 @@ impl EventLog {
         Ok(())
     }
 
+    /// Prune expired archives and persist the new retained floor while preserving monotonic seq.
+    pub fn prune_expired(&self, now_unix: u64) -> Result<u64, StageError> {
+        let _operation = self
+            .operation
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _guard = store::lock_exclusive(&self.lock_path())
+            .map_err(|error| map_store_error("lock event log", error))?;
+        self.cache().loaded = None;
+        let mut loaded = self.load_from_disk()?;
+        let before = loaded.archives.len();
+        let prior_floor = loaded.retained_from_seq;
+        self.prune_archives_locked(&mut loaded, now_unix)?;
+        let removed = before.saturating_sub(loaded.archives.len());
+        let floor = loaded.retained_from_seq.max(prior_floor);
+        loaded.retained_from_seq = floor;
+        if removed > 0 {
+            self.write_state(&loaded)?;
+        }
+        self.cache().loaded = Some(loaded);
+        Ok(removed as u64)
+    }
+
     pub fn recover_tail(&self, ts_unix: u64) -> Result<Option<EventV2>, StageError> {
         let _operation = self
             .operation
@@ -1147,6 +1170,18 @@ impl EventLog {
         event.event_id = format!("evt-{seq}");
         if event.ts_unix == 0 {
             event.ts_unix = now_unix;
+        }
+        let redactor = stage_core::redact::Redactor::shared_default();
+        if let Some(correlation) = &event.correlation_id {
+            event.correlation_id = Some(redactor.scrub_str(correlation));
+        }
+        if let Some(request) = &event.request_id {
+            event.request_id = Some(redactor.scrub_str(request));
+        }
+        event.message = redactor.scrub_str(&event.message);
+        event.data = redactor.scrub_value(&event.data);
+        if let Some(detail) = event.detail.take() {
+            event.detail = Some(redactor.scrub_value(&detail));
         }
         if event.detail.is_none() && !event.data.is_null() {
             event.detail = Some(event.data.clone());

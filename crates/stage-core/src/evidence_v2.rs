@@ -30,6 +30,8 @@ pub const EVIDENCE_KIND_CLEANUP: &str = "cleanup";
 pub const EVIDENCE_KIND_CAPTURE: &str = "capture";
 pub const EVIDENCE_KIND_ARTIFACTS: &str = "artifacts";
 pub const EVIDENCE_KIND_INTEGRITY: &str = "integrity";
+pub const EVIDENCE_KIND_MEASUREMENTS: &str = "measurements";
+pub const EVIDENCE_KIND_IMPORT: &str = "import";
 
 pub const STALE_STAGING_GRACE_SECS: u64 = 24 * 60 * 60;
 
@@ -982,6 +984,131 @@ impl RunEvent {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MeasurementWindow {
+    pub started_at: String,
+    pub ended_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct MeasurementScope {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_scope: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MeasurementRecord {
+    pub measurement_id: String,
+    pub name: String,
+    pub value: Option<f64>,
+    pub unit: String,
+    pub aggregation: String,
+    pub quality: String,
+    pub probe: String,
+    pub probe_version: u32,
+    pub method: String,
+    pub sample_count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sampling_interval_ms: Option<u64>,
+    pub window: MeasurementWindow,
+    pub scope: MeasurementScope,
+    pub source: String,
+    pub clock: String,
+    pub uncertainty: Value,
+    #[serde(default)]
+    pub metadata: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_measured_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MeasurementsDocument {
+    pub schema_version: u32,
+    pub kind: String,
+    pub run_id: String,
+    #[serde(default)]
+    pub measurements: Vec<MeasurementRecord>,
+}
+
+impl MeasurementsDocument {
+    pub fn new(run_id: impl Into<String>, measurements: Vec<MeasurementRecord>) -> Self {
+        Self {
+            schema_version: EVIDENCE_SCHEMA_VERSION,
+            kind: String::from(EVIDENCE_KIND_MEASUREMENTS),
+            run_id: run_id.into(),
+            measurements,
+        }
+    }
+
+    pub fn validate(&self, run_id: &str) -> Result<(), StageError> {
+        check_schema_version(self.schema_version, EVIDENCE_KIND_MEASUREMENTS)?;
+        if self.kind != EVIDENCE_KIND_MEASUREMENTS || self.run_id != run_id {
+            return Err(schema_error(
+                "measurements document has an invalid kind or run_id",
+            ));
+        }
+        let mut ids = std::collections::BTreeSet::new();
+        for item in &self.measurements {
+            if item.measurement_id.trim().is_empty() || !ids.insert(item.measurement_id.as_str()) {
+                return Err(schema_error(
+                    "measurements document has an empty or duplicate measurement_id",
+                ));
+            }
+            let quality_ok = matches!(
+                item.quality.as_str(),
+                "measured" | "estimated" | "not_measured"
+            );
+            if !quality_ok {
+                return Err(schema_error(format!(
+                    "measurement '{}' has unsupported quality '{}'",
+                    item.measurement_id, item.quality
+                )));
+            }
+            if item.quality == "not_measured" {
+                if item.value.is_some()
+                    || item
+                        .not_measured_reason
+                        .as_deref()
+                        .map(str::trim)
+                        .unwrap_or("")
+                        .is_empty()
+                {
+                    return Err(schema_error(format!(
+                        "not_measured measurement '{}' must have null value and a reason",
+                        item.measurement_id
+                    )));
+                }
+            } else if item.value.is_none() {
+                return Err(schema_error(format!(
+                    "{} measurement '{}' must have a numeric value",
+                    item.quality, item.measurement_id
+                )));
+            }
+            if item.unit.trim().is_empty() {
+                return Err(schema_error(format!(
+                    "measurement '{}' must declare an explicit unit",
+                    item.measurement_id
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportRecord {
+    pub schema_version: u32,
+    pub kind: String,
+    pub run_id: String,
+    pub export_id: String,
+    pub original_run_id: String,
+    pub trust: String,
+    pub imported_at: String,
+    pub rules_version: u32,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IntegrityEntry {
     pub path: String,
@@ -1014,6 +1141,12 @@ pub struct VerifiedBundle {
     pub result: RunResult,
     pub verdict: Verdict,
     pub run: RunRecord,
+    #[serde(default)]
+    pub artifacts: Option<ArtifactManifest>,
+    #[serde(default)]
+    pub measurements: Option<MeasurementsDocument>,
+    #[serde(default)]
+    pub import: Option<ImportRecord>,
     pub path: PathBuf,
 }
 
@@ -1024,6 +1157,18 @@ pub struct BundleSummary {
     pub result: Option<RunResult>,
     pub verified: bool,
     pub path: PathBuf,
+    #[serde(default = "default_schema_label")]
+    pub schema: String,
+    #[serde(default)]
+    pub created_at: Option<String>,
+    #[serde(default)]
+    pub trust: String,
+    #[serde(default)]
+    pub summary: Option<RunSummary>,
+}
+
+fn default_schema_label() -> String {
+    String::from("v2")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1109,12 +1254,26 @@ fn write_atomic_inner(path: &Path, bytes: &[u8], boundary: &str) -> Result<(), S
         .unwrap_or_else(|| String::from("file"));
     let tmp = parent.join(format!(".{file_name}.tmp-{}", temp_suffix()));
     {
-        let mut file = fs::File::create(&tmp)
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options
+            .open(&tmp)
             .map_err(|error| write_error(format!("create temp file: {error}")))?;
         file.write_all(bytes)
             .map_err(|error| write_error(format!("write temp file: {error}")))?;
         file.sync_all()
             .map_err(|error| write_error(format!("sync temp file: {error}")))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(0o600))
+                .map_err(|error| write_error(format!("change temp file permissions: {error}")))?;
+        }
     }
     if let Err(error) = fs::rename(&tmp, path) {
         if let Err(cleanup_error) = fs::remove_file(&tmp) {
@@ -1186,6 +1345,7 @@ pub struct BundleWriter {
     used_bytes: Cell<usize>,
     used_count: Cell<usize>,
     budget_overflows: RefCell<Vec<ArtifactBudgetOverflow>>,
+    measurements: RefCell<Option<MeasurementsDocument>>,
 }
 
 impl BundleWriter {
@@ -1218,6 +1378,7 @@ impl BundleWriter {
             used_bytes: Cell::new(0),
             used_count: Cell::new(0),
             budget_overflows: RefCell::new(Vec::new()),
+            measurements: RefCell::new(None),
         };
         write_atomic(
             &writer.staging_dir.join(".mode"),
@@ -1293,6 +1454,16 @@ impl BundleWriter {
             .try_borrow_mut()
             .map(|mut items| std::mem::take(&mut *items))
             .unwrap_or_default()
+    }
+
+    pub fn set_measurements(&self, measurements: Vec<MeasurementRecord>) -> Result<(), StageError> {
+        let doc = MeasurementsDocument::new(&self.run_id, measurements);
+        doc.validate(&self.run_id)?;
+        *self
+            .measurements
+            .try_borrow_mut()
+            .map_err(|_| write_error("measurement store is busy"))? = Some(doc);
+        Ok(())
     }
 
     fn record_overflow(
@@ -1583,6 +1754,15 @@ impl BundleWriter {
             &self.staging_dir.join("capture.json"),
             &CaptureRecord::new(&self.run_id, captures),
         )?;
+        let measurements = self
+            .measurements
+            .try_borrow()
+            .map_err(|_| write_error("measurement store is busy"))?
+            .clone();
+        if let Some(doc) = &measurements {
+            doc.validate(&self.run_id)?;
+            write_json_atomic(&self.staging_dir.join("measurements.json"), doc)?;
+        }
         write_json_atomic(&self.staging_dir.join("cleanup.json"), cleanup)?;
         write_json_atomic(&self.staging_dir.join("verdict.json"), verdict)?;
         write_json_atomic(&self.staging_dir.join("provenance.json"), provenance)?;
@@ -1599,6 +1779,9 @@ impl BundleWriter {
             };
         }
         final_run.files = RunFiles::canonical();
+        if measurements.is_some() {
+            final_run.files.measurements = Some(String::from("measurements.json"));
+        }
         write_json_atomic(&self.staging_dir.join("run.json"), &final_run)?;
         self.flush_events()?;
         let mode_marker = self.staging_dir.join(".mode");
@@ -2004,6 +2187,42 @@ pub fn verify_bundle(bundle_dir: &Path) -> Result<VerifiedBundle, StageError> {
             )));
         }
     }
+    let measurements_path = bundle_dir.join("measurements.json");
+    let measurements = if measurements_path.exists() {
+        let doc: MeasurementsDocument = read_json(&measurements_path)?;
+        doc.validate(&run.run_id)?;
+        Some(doc)
+    } else {
+        None
+    };
+    if run.files.measurements.is_some() && measurements.is_none() {
+        return Err(integrity_error(
+            "run.json references measurements.json but it is missing",
+        ));
+    }
+    if let Some(file) = &run.files.measurements {
+        if !safe_relative(file) || file != "measurements.json" {
+            return Err(schema_error(
+                "run.json has an invalid measurements file ref",
+            ));
+        }
+    }
+    let import_path = bundle_dir.join("import.json");
+    let import = if import_path.exists() {
+        let record: ImportRecord = read_json(&import_path)?;
+        if record.schema_version != EVIDENCE_SCHEMA_VERSION
+            || record.kind != EVIDENCE_KIND_IMPORT
+            || record.run_id != run.run_id
+            || record.trust != "imported"
+        {
+            return Err(schema_error(
+                "import.json has invalid schema, kind, run_id or trust",
+            ));
+        }
+        Some(record)
+    } else {
+        None
+    };
     let events_text = fs::read_to_string(bundle_dir.join("events.ndjson"))
         .map_err(|error| schema_error(format!("read events.ndjson: {error}")))?;
     let mut last_seq = 0u64;
@@ -2028,6 +2247,9 @@ pub fn verify_bundle(bundle_dir: &Path) -> Result<VerifiedBundle, StageError> {
         result: verdict.result,
         verdict,
         run,
+        artifacts: Some(artifacts),
+        measurements,
+        import,
         path: bundle_dir.to_path_buf(),
     })
 }
@@ -2058,6 +2280,14 @@ pub fn list_bundles(evidence_root: &Path) -> Result<Vec<BundleSummary>, StageErr
                     result: Some(verified.result),
                     verified: true,
                     path,
+                    schema: String::from("v2"),
+                    created_at: Some(verified.run.created_at.clone()),
+                    trust: if verified.import.is_some() {
+                        String::from("imported")
+                    } else {
+                        String::from("local")
+                    },
+                    summary: Some(verified.verdict.summary),
                 }),
                 Err(_) => summaries.push(BundleSummary {
                     run_id,
@@ -2065,6 +2295,10 @@ pub fn list_bundles(evidence_root: &Path) -> Result<Vec<BundleSummary>, StageErr
                     result: None,
                     verified: false,
                     path,
+                    schema: String::from("v2"),
+                    created_at: None,
+                    trust: String::from("local"),
+                    summary: None,
                 }),
             }
         }
@@ -2378,6 +2612,252 @@ pub fn recover_staging(
     Ok(recovered)
 }
 
+pub fn ensure_dir_path(path: &Path) -> Result<(), StageError> {
+    durable::tag(
+        "evidence.ensure_dir",
+        DurableWriteClass::Authoritative,
+        ensure_dir(path),
+    )
+}
+
+/// Restore private writable modes on a sealed evidence tree before moving/deleting it.
+pub fn make_tree_writable_path(path: &Path) -> Result<(), StageError> {
+    make_tree_writable(path)
+}
+
+/// Write a user-visible output file atomically without changing existing parent permissions.
+pub fn write_output_file(path: &Path, bytes: &[u8]) -> Result<(), StageError> {
+    durable::tag(
+        "evidence.write_output",
+        DurableWriteClass::Authoritative,
+        write_output_file_inner(path, bytes),
+    )
+}
+
+fn write_output_file_inner(path: &Path, bytes: &[u8]) -> Result<(), StageError> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    if !parent.as_os_str().is_empty() {
+        ensure_dir(parent)?;
+    }
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| String::from("output"));
+    let tmp = parent.join(format!(".{file_name}.tmp-{}", temp_suffix()));
+    {
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options
+            .open(&tmp)
+            .map_err(|error| write_error(format!("create output temp file: {error}")))?;
+        file.write_all(bytes)
+            .map_err(|error| write_error(format!("write output temp file: {error}")))?;
+        file.sync_all()
+            .map_err(|error| write_error(format!("sync output temp file: {error}")))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(0o600))
+                .map_err(|error| write_error(format!("change output permissions: {error}")))?;
+        }
+    }
+    if let Err(error) = fs::rename(&tmp, path) {
+        if let Err(cleanup) = fs::remove_file(&tmp) {
+            if cleanup.kind() != std::io::ErrorKind::NotFound {
+                return Err(write_error(format!(
+                    "replace output atomically: {error}; clean temp: {cleanup}"
+                )));
+            }
+        }
+        return Err(write_error(format!("replace output atomically: {error}")));
+    }
+    if !parent.as_os_str().is_empty() {
+        fsync_dir(parent)?;
+    }
+    durable::observe("evidence.write_output", DurableWriteClass::Authoritative)
+        .map_err(|error| write_error(format!("write output file: {error}")))?;
+    Ok(())
+}
+
+pub fn remove_file_path(path: &Path) -> Result<(), StageError> {
+    durable::tag(
+        "evidence.remove_file",
+        DurableWriteClass::Authoritative,
+        remove_file_path_inner(path),
+    )
+}
+
+fn remove_file_path_inner(path: &Path) -> Result<(), StageError> {
+    match fs::remove_file(path) {
+        Ok(()) => {
+            if let Some(parent) = path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    fsync_dir(parent)?;
+                }
+            }
+            durable::observe("evidence.remove_file", DurableWriteClass::Authoritative)
+                .map_err(|error| write_error(format!("remove evidence file: {error}")))?;
+            Ok(())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(write_error(format!("remove evidence file: {error}"))),
+    }
+}
+
+pub fn remove_dir_path(path: &Path) -> Result<(), StageError> {
+    durable::tag(
+        "evidence.remove_dir",
+        DurableWriteClass::Authoritative,
+        remove_dir_path_inner(path),
+    )
+}
+
+fn remove_dir_path_inner(path: &Path) -> Result<(), StageError> {
+    // Make read-only sealed trees writable first so deletion cannot fail on mode bits.
+    if path.is_dir() {
+        make_tree_writable(path)?;
+    }
+    match fs::remove_dir_all(path) {
+        Ok(()) => {
+            if let Some(parent) = path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    fsync_dir(parent)?;
+                }
+            }
+            durable::observe("evidence.remove_dir", DurableWriteClass::Authoritative)
+                .map_err(|error| write_error(format!("remove evidence directory: {error}")))?;
+            Ok(())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(write_error(format!("remove evidence directory: {error}"))),
+    }
+}
+
+fn make_tree_writable(path: &Path) -> Result<(), StageError> {
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        let metadata = fs::symlink_metadata(&current)
+            .map_err(|error| write_error(format!("stat evidence path: {error}")))?;
+        if metadata.is_dir() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&current, fs::Permissions::from_mode(0o700))
+                    .map_err(|error| write_error(format!("make directory writable: {error}")))?;
+            }
+            let entries = fs::read_dir(&current)
+                .map_err(|error| write_error(format!("read evidence directory: {error}")))?;
+            for entry in entries {
+                let entry =
+                    entry.map_err(|error| write_error(format!("read evidence entry: {error}")))?;
+                stack.push(entry.path());
+            }
+        } else if metadata.is_file() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&current, fs::Permissions::from_mode(0o600))
+                    .map_err(|error| write_error(format!("make file writable: {error}")))?;
+            }
+        }
+    }
+    durable::observe("evidence.make_writable", DurableWriteClass::Authoritative).map_err(
+        |error| {
+            durable::tag_error(
+                write_error(format!("make evidence tree writable: {error}")),
+                "evidence.make_writable",
+                DurableWriteClass::Authoritative,
+            )
+        },
+    )?;
+    Ok(())
+}
+
+pub fn rename_path(from: &Path, to: &Path) -> Result<(), StageError> {
+    durable::tag(
+        "evidence.rename",
+        DurableWriteClass::Authoritative,
+        rename_path_inner(from, to),
+    )
+}
+
+fn rename_path_inner(from: &Path, to: &Path) -> Result<(), StageError> {
+    if let Some(parent) = to.parent() {
+        if !parent.as_os_str().is_empty() {
+            ensure_dir(parent)?;
+        }
+    }
+    fs::rename(from, to).map_err(|error| write_error(format!("rename evidence path: {error}")))?;
+    if let Some(parent) = to.parent() {
+        if !parent.as_os_str().is_empty() {
+            fsync_dir(parent)?;
+        }
+    }
+    if let Some(parent) = from.parent() {
+        if !parent.as_os_str().is_empty() && parent != to.parent().unwrap_or(Path::new(".")) {
+            fsync_dir(parent)?;
+        }
+    }
+    durable::observe("evidence.rename", DurableWriteClass::Authoritative)
+        .map_err(|error| write_error(format!("rename evidence path: {error}")))?;
+    Ok(())
+}
+
+/// Finalize an already-populated staging directory (used by import) atomically into runs/.
+pub fn publish_staging_bundle(
+    evidence_root: &Path,
+    staging_dir: &Path,
+    run_id: &str,
+    mode: ModeId,
+) -> Result<PathBuf, StageError> {
+    durable::tag(
+        "evidence.seal_published",
+        DurableWriteClass::Authoritative,
+        publish_staging_bundle_inner(evidence_root, staging_dir, run_id, mode),
+    )
+}
+
+fn publish_staging_bundle_inner(
+    evidence_root: &Path,
+    staging_dir: &Path,
+    run_id: &str,
+    mode: ModeId,
+) -> Result<PathBuf, StageError> {
+    if run_id.is_empty() || !safe_relative(run_id) || run_id.contains('/') {
+        return Err(write_error("invalid run_id for staging bundle"));
+    }
+    let mode_marker = staging_dir.join(".mode");
+    if mode_marker.exists() {
+        remove_file_path_inner(&mode_marker)?;
+    }
+    let integrity = compute_integrity(staging_dir)?;
+    write_json_atomic(&staging_dir.join("integrity.json"), &integrity)?;
+    sync_bundle_files(staging_dir)?;
+    fsync_dir(staging_dir)?;
+    let parent = evidence_root.join("runs").join(mode.as_str());
+    ensure_dir(&parent)?;
+    let destination = parent.join(run_id);
+    if destination.exists() {
+        return Err(write_error(format!(
+            "sealed evidence bundle already exists for {run_id}"
+        )));
+    }
+    rename_path(staging_dir, &destination)?;
+    if let Some(staging_parent) = staging_dir.parent() {
+        if staging_parent.exists() {
+            fsync_dir(staging_parent)?;
+        }
+    }
+    mark_read_only_tree(&destination)?;
+    fsync_dir(&parent)?;
+    Ok(destination)
+}
+
 /// Functions in this module that own durable writes and emit exactly one observation per write.
 #[doc(hidden)]
 pub const DURABLE_PRIMITIVES: &[&str] = &[
@@ -2387,4 +2867,9 @@ pub const DURABLE_PRIMITIVES: &[&str] = &[
     "seal_inner",
     "mark_read_only_tree_inner",
     "recover_one_staging_inner",
+    "write_output_file_inner",
+    "remove_file_path_inner",
+    "remove_dir_path_inner",
+    "make_tree_writable",
+    "rename_path_inner",
 ];

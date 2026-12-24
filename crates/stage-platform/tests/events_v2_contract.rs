@@ -557,3 +557,94 @@ fn middle_line_corruption_is_detected_on_load_read_append_and_validate() {
     assert_eq!(validate_error.code, ErrorCode::DaemonEventLogUnavailable);
     cleanup(&root);
 }
+
+#[test]
+fn prune_expired_raises_retained_floor_monotonically_and_keeps_seq_monotonic() {
+    let root = temp_root("prune-floor");
+    let config = EventLogConfig {
+        max_active_bytes: 3000,
+        max_archives: 8,
+        archive_retention_secs: 10,
+        subscriber_queue_frames: 4,
+    };
+    let log = EventLog::with_config(&root, config);
+    let mut last_seq = 0;
+    for index in 0..20u64 {
+        let mut item = event("run.finished", EventCategoryV2::Run, index);
+        item.ts_unix = 1000 + index;
+        item.data = json!({"padding": "x".repeat(120), "index": index});
+        let appended = log.append(item, 1000 + index).unwrap();
+        last_seq = appended.seq;
+    }
+    let before = log
+        .read_after(None, &EventFilter::default(), Some(1), 200)
+        .unwrap();
+    assert!(before.retained_from_seq > 1, "{before:?}");
+    let removed = log.prune_expired(1000 + 10_000).unwrap();
+    assert!(removed > 0, "expired archives must be pruned");
+    let after = log
+        .read_after(None, &EventFilter::default(), Some(1), 200)
+        .unwrap();
+    assert!(
+        after.retained_from_seq >= before.retained_from_seq,
+        "retention floor must be monotonic: before={} after={}",
+        before.retained_from_seq,
+        after.retained_from_seq
+    );
+    let expired = log
+        .read_after(Some(0), &EventFilter::default(), Some(1), 200)
+        .expect_err("cursor below retained floor must expire");
+    assert_eq!(expired.code, ErrorCode::EventsCursorExpired);
+    assert_eq!(
+        expired.details["retained_from_seq"].as_u64(),
+        Some(after.retained_from_seq)
+    );
+    let mut next = event("run.started", EventCategoryV2::Run, 0);
+    next.ts_unix = 20_000;
+    let appended = log.append(next, 20_000).unwrap();
+    assert!(appended.seq > last_seq);
+    assert_eq!(log.last_seq(), appended.seq);
+    let state_text = fs::read_to_string(root.join("events-state.json")).unwrap();
+    let state: Value = serde_json::from_str(&state_text).unwrap();
+    assert!(state["retained_from_seq"].as_u64().unwrap() >= after.retained_from_seq);
+    cleanup(&root);
+}
+
+#[test]
+fn append_redacts_paths_secrets_emails_and_tokens_at_write_time() {
+    let root = temp_root("redact-write");
+    let log = EventLog::new(&root);
+    let user_path = format!("/{}/{}", "Users", "alice");
+    let email = format!("{}@{}", "alice", "example.test");
+    let mut item = event("test.finished", EventCategoryV2::Run, 0);
+    item.message = format!(
+        "failed at {user_path}/secret with {email} Authorization: Bearer tok_SECRET123 password=hunter2 sk-live-CANARY999"
+    );
+    item.data = json!({
+        "note": format!("home {user_path}/private path /tmp/stage-canary/file"),
+        "api_key": "plain-secret",
+        "safe": "ok",
+    });
+    let stored = log.append(item, 2000).unwrap();
+    let page = log
+        .read_after(None, &EventFilter::default(), None, 200)
+        .unwrap();
+    let text = serde_json::to_string(&page.events).unwrap();
+    for forbidden in [
+        user_path.as_str(),
+        "/tmp/stage-canary",
+        email.as_str(),
+        "tok_SECRET123",
+        "hunter2",
+        "sk-live-CANARY999",
+        "plain-secret",
+    ] {
+        assert!(!text.contains(forbidden), "leaked {forbidden}: {text}");
+    }
+    assert!(text.contains("<REDACTED>"), "{text}");
+    assert_eq!(page.events[0].data["safe"], "ok");
+    // Event identity/sequence fields remain intact for cursor consumers.
+    assert_eq!(stored.seq, 1);
+    assert_eq!(stored.run_id.as_deref(), Some("run-test"));
+    cleanup(&root);
+}

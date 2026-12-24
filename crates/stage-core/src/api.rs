@@ -377,6 +377,10 @@ const DOCTOR_SCHEMA: &str = r#"{
   "properties": {
     "cwd": {"type": "string", "minLength": 1, "maxLength": 4096},
     "offline": {"type": "boolean"},
+    "online": {"type": "boolean"},
+    "deep": {"type": "boolean"},
+    "fix": {"type": "boolean"},
+    "bundle": {"type": "string", "minLength": 1},
     "mode": {"type": "string", "enum": ["shadow", "twin", "bare"]}
   }
 }"#;
@@ -598,7 +602,10 @@ const EVIDENCE_LIST_SCHEMA: &str = r#"{
   "type": "object",
   "additionalProperties": false,
   "properties": {
+    "kind": {"type": "string", "enum": ["all", "run", "twin", "shadow", "bare", "composite", "legacy"]},
     "mode": {"type": "string", "enum": ["shadow", "twin", "bare"]},
+    "result": {"type": "string", "enum": ["pass", "fail", "error", "not_run", "timeout", "cancelled", "incomplete"]},
+    "since": {"type": ["string", "integer"]},
     "limit": {"type": "integer", "minimum": 1},
     "cursor": {"type": "string"}
   }
@@ -620,7 +627,88 @@ const EVIDENCE_EXPORT_SCHEMA: &str = r#"{
   "additionalProperties": false,
   "properties": {
     "id": {"type": "string", "minLength": 1, "maxLength": 128},
-    "out": {"type": "string"}
+    "out": {"type": "string"},
+    "format": {"type": "string", "enum": ["json", "bundle"]},
+    "include_logs": {"type": "boolean"},
+    "include_artifacts": {"type": "boolean"},
+    "include_visual": {"type": "boolean"},
+    "include_events": {"type": "integer", "minimum": 0}
+  }
+}"#;
+
+const EVIDENCE_VERIFY_SCHEMA: &str = r#"{
+  "type": "object",
+  "required": ["id"],
+  "additionalProperties": false,
+  "properties": {
+    "id": {"type": "string", "minLength": 1, "maxLength": 128}
+  }
+}"#;
+
+const EVIDENCE_ARTIFACTS_SCHEMA: &str = r#"{
+  "type": "object",
+  "required": ["id"],
+  "additionalProperties": false,
+  "properties": {
+    "id": {"type": "string", "minLength": 1, "maxLength": 128},
+    "verify": {"type": "boolean"}
+  }
+}"#;
+
+const EVIDENCE_MEASUREMENTS_SCHEMA: &str = r#"{
+  "type": "object",
+  "required": ["id"],
+  "additionalProperties": false,
+  "properties": {
+    "id": {"type": "string", "minLength": 1, "maxLength": 128},
+    "test": {"type": "string", "minLength": 1}
+  }
+}"#;
+
+const EVIDENCE_PIN_SCHEMA: &str = r#"{
+  "type": "object",
+  "required": ["id", "reason"],
+  "additionalProperties": false,
+  "properties": {
+    "id": {"type": "string", "minLength": 1, "maxLength": 128},
+    "reason": {"type": "string", "minLength": 1, "maxLength": 512},
+    "until": {"type": "string"}
+  }
+}"#;
+
+const EVIDENCE_UNPIN_SCHEMA: &str = r#"{
+  "type": "object",
+  "required": ["id"],
+  "additionalProperties": false,
+  "properties": {
+    "id": {"type": "string", "minLength": 1, "maxLength": 128}
+  }
+}"#;
+
+const EVIDENCE_PRUNE_SCHEMA: &str = r#"{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "kind": {"type": "string", "enum": ["all", "run", "twin", "shadow", "bare", "composite", "legacy"]},
+    "keep": {"type": "integer", "minimum": 0},
+    "keep_completed": {"type": "integer", "minimum": 0},
+    "keep_failed": {"type": "integer", "minimum": 0},
+    "older_than_days": {"type": "integer", "minimum": 0},
+    "older_than": {"type": ["string", "integer"]},
+    "max_bytes": {"type": ["string", "integer"]},
+    "dry_run": {"type": "boolean"},
+    "confirm": {"type": "boolean"},
+    "force": {"type": "boolean"}
+  }
+}"#;
+
+const EVIDENCE_IMPORT_SCHEMA: &str = r#"{
+  "type": "object",
+  "required": ["file"],
+  "additionalProperties": false,
+  "properties": {
+    "file": {"type": "string", "minLength": 1},
+    "target": {"type": "string", "minLength": 1}
   }
 }"#;
 
@@ -630,7 +718,10 @@ const LOGS_TAIL_SCHEMA: &str = r#"{
   "properties": {
     "run_id": {"type": "string"},
     "stage": {"type": "string"},
-    "component": {"type": "string"},
+    "component": {"type": "string", "enum": ["daemon", "run"]},
+    "test": {"type": "string"},
+    "format": {"type": "string", "enum": ["json", "ndjson"]},
+    "follow": {"type": "boolean"},
     "limit": {"type": "integer", "minimum": 1}
   }
 }"#;
@@ -734,6 +825,30 @@ pub const OPERATIONS: &[OperationDescriptor] = &[
         output_schema: ENVELOPE_SCHEMA,
     },
     OperationDescriptor {
+        name: "doctor.run",
+        title: "Doctor run (alias)",
+        description: "Alias of doctor read-only diagnostics checks.",
+        policy: OpPolicy::Read,
+        mutating: false,
+        idempotent: true,
+        stream: false,
+        mcp: None,
+        input_schema: DOCTOR_SCHEMA,
+        output_schema: ENVELOPE_SCHEMA,
+    },
+    OperationDescriptor {
+        name: "doctor.bundle",
+        title: "Doctor bundle",
+        description: "Write a deterministic redacted doctor diagnostic bundle.",
+        policy: OpPolicy::Read,
+        mutating: false,
+        idempotent: true,
+        stream: false,
+        mcp: None,
+        input_schema: DOCTOR_SCHEMA,
+        output_schema: ENVELOPE_SCHEMA,
+    },
+    OperationDescriptor {
         name: "daemon.health",
         title: "Daemon health",
         description: "Local daemon health snapshot and checks.",
@@ -756,7 +871,10 @@ pub const OPERATIONS: &[OperationDescriptor] = &[
         mutating: false,
         idempotent: true,
         stream: false,
-        mcp: None,
+        mcp: Some(McpToolSpec {
+            name: "stage_metrics",
+            annotations: ToolAnnotations::read(),
+        }),
         input_schema: EMPTY_SCHEMA,
         output_schema: ENVELOPE_SCHEMA,
     },
@@ -1088,6 +1206,102 @@ pub const OPERATIONS: &[OperationDescriptor] = &[
             annotations: ToolAnnotations::read(),
         }),
         input_schema: EVIDENCE_SHOW_SCHEMA,
+        output_schema: ENVELOPE_SCHEMA,
+    },
+    OperationDescriptor {
+        name: "evidence.verify",
+        title: "Verify evidence",
+        description: "Verify one evidence bundle schema, integrity and path safety.",
+        policy: OpPolicy::Read,
+        mutating: false,
+        idempotent: true,
+        stream: false,
+        mcp: Some(McpToolSpec {
+            name: "stage_evidence_verify",
+            annotations: ToolAnnotations::read(),
+        }),
+        input_schema: EVIDENCE_VERIFY_SCHEMA,
+        output_schema: ENVELOPE_SCHEMA,
+    },
+    OperationDescriptor {
+        name: "evidence.artifacts",
+        title: "Evidence artifacts",
+        description: "List one bundle's artifacts and optionally rehash stored bytes.",
+        policy: OpPolicy::Read,
+        mutating: false,
+        idempotent: true,
+        stream: false,
+        mcp: Some(McpToolSpec {
+            name: "stage_evidence_artifacts",
+            annotations: ToolAnnotations::read(),
+        }),
+        input_schema: EVIDENCE_ARTIFACTS_SCHEMA,
+        output_schema: ENVELOPE_SCHEMA,
+    },
+    OperationDescriptor {
+        name: "evidence.measurements",
+        title: "Evidence measurements",
+        description: "List measurement records and quality/not_measured metadata.",
+        policy: OpPolicy::Read,
+        mutating: false,
+        idempotent: true,
+        stream: false,
+        mcp: Some(McpToolSpec {
+            name: "stage_evidence_measurements",
+            annotations: ToolAnnotations::read(),
+        }),
+        input_schema: EVIDENCE_MEASUREMENTS_SCHEMA,
+        output_schema: ENVELOPE_SCHEMA,
+    },
+    OperationDescriptor {
+        name: "evidence.pin",
+        title: "Pin evidence",
+        description:
+            "Protect one evidence bundle from automatic prune (local operator control data).",
+        policy: OpPolicy::AgentMutate,
+        mutating: true,
+        idempotent: true,
+        stream: false,
+        mcp: None,
+        input_schema: EVIDENCE_PIN_SCHEMA,
+        output_schema: ENVELOPE_SCHEMA,
+    },
+    OperationDescriptor {
+        name: "evidence.unpin",
+        title: "Unpin evidence",
+        description: "Remove an evidence retention pin (local operator control data).",
+        policy: OpPolicy::AgentMutate,
+        mutating: true,
+        idempotent: true,
+        stream: false,
+        mcp: None,
+        input_schema: EVIDENCE_UNPIN_SCHEMA,
+        output_schema: ENVELOPE_SCHEMA,
+    },
+    OperationDescriptor {
+        name: "evidence.prune",
+        title: "Prune evidence",
+        description:
+            "Prune evidence beyond retention with dry-run/confirm, pins and cleanup protection.",
+        policy: OpPolicy::AgentMutate,
+        mutating: true,
+        idempotent: true,
+        stream: false,
+        mcp: None,
+        input_schema: EVIDENCE_PRUNE_SCHEMA,
+        output_schema: ENVELOPE_SCHEMA,
+    },
+    OperationDescriptor {
+        name: "evidence.import",
+        title: "Import evidence",
+        description:
+            "Validate and import a redacted export archive as untrusted imported evidence.",
+        policy: OpPolicy::AgentMutate,
+        mutating: true,
+        idempotent: true,
+        stream: false,
+        mcp: None,
+        input_schema: EVIDENCE_IMPORT_SCHEMA,
         output_schema: ENVELOPE_SCHEMA,
     },
     OperationDescriptor {

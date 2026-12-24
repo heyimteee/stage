@@ -197,6 +197,37 @@ impl Redactor {
         self.scrub_str_counted_with_extra(text, &[]).0
     }
 
+    pub fn scrub_str_counted(&self, text: &str) -> (String, BTreeMap<String, u64>) {
+        self.scrub_str_counted_with_extra(text, &[])
+    }
+
+    pub fn shared_default() -> &'static Redactor {
+        static DEFAULT: OnceLock<Redactor> = OnceLock::new();
+        DEFAULT.get_or_init(Self::from_env)
+    }
+
+    pub fn from_env() -> Self {
+        let homes = std::env::var("HOME").ok().into_iter().collect();
+        let users = ["USER", "LOGNAME"]
+            .iter()
+            .filter_map(|key| std::env::var(key).ok())
+            .collect();
+        let mut hosts: Vec<String> = ["HOSTNAME", "HOST"]
+            .iter()
+            .filter_map(|key| std::env::var(key).ok())
+            .filter(|value| !value.trim().is_empty())
+            .collect();
+        for path in ["/etc/hostname", "/proc/sys/kernel/hostname"] {
+            if let Ok(text) = std::fs::read_to_string(path) {
+                let name = text.trim();
+                if !name.is_empty() {
+                    hosts.push(name.to_owned());
+                }
+            }
+        }
+        Self::new(homes, users).with_hostnames(hosts)
+    }
+
     pub fn scrub_bytes(&self, bytes: &[u8]) -> (Vec<u8>, bool) {
         let mut out = bytes.to_vec();
         let mut changed = false;
@@ -393,7 +424,7 @@ impl Redactor {
             Value::Object(object) => {
                 let mut out = Map::new();
                 for (key, item) in object {
-                    if sensitive_key(key) && !item.is_null() {
+                    if sensitive_key(key) && (item.is_string() || item.is_number()) {
                         *counts.entry(String::from("sensitive_field")).or_insert(0) += 1;
                         out.insert(key.clone(), Value::String(String::from("<REDACTED>")));
                     } else {

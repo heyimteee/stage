@@ -14,8 +14,9 @@ use stage_core::error::{
 use stage_core::evidence_v2::{
     format_timestamp, ArtifactLimits, ArtifactPrivacy, ArtifactWriteOptions, BackendIdentity,
     BundleWriter, CaptureDecision, CaptureStatus, CleanupRecord, EventCategoryV2,
-    EvidenceFingerprint, FingerprintExtensions, Provenance, RecoveredStaging, RunEvent, RunRecord,
-    RunResult, RunState, Selection, TestResult, TestStatus, Verdict,
+    EvidenceFingerprint, FingerprintExtensions, MeasurementRecord, MeasurementScope,
+    MeasurementWindow, Provenance, RecoveredStaging, RunEvent, RunRecord, RunResult, RunState,
+    Selection, TestResult, TestStatus, Verdict,
 };
 use stage_core::lifecycle::{
     self, LifecycleEvent, RuntimeError, StageRuntime, StageState, TransitionPayload, ViewerRuntime,
@@ -3777,6 +3778,20 @@ impl Engine {
             .clone()
             .with_state(RunState::Completed)
             .with_times(Some(started_unix), Some(ended_unix));
+        let measurements = match build_measurements(&test_results, started_unix, ended_unix, mode) {
+            Ok(items) => items,
+            Err(err) => {
+                if abort_on_durable_write(&err) {
+                    return Err(err);
+                }
+                Vec::new()
+            }
+        };
+        if let Err(err) = writer.set_measurements(measurements) {
+            if abort_on_durable_write(&err) {
+                return Err(err);
+            }
+        }
         let sealed = writer.seal(
             &final_run,
             &outcome.verdict,
@@ -5354,6 +5369,89 @@ struct CaptureOutcome {
     artifacts: Vec<stage_core::evidence_v2::ArtifactRecord>,
     log_refs: Vec<String>,
     degraded: Vec<String>,
+}
+
+fn build_measurements(
+    test_results: &[TestResult],
+    started_unix: u64,
+    ended_unix: u64,
+    _mode: ModeId,
+) -> Result<Vec<MeasurementRecord>, StageError> {
+    let window = MeasurementWindow {
+        started_at: format_timestamp(started_unix),
+        ended_at: format_timestamp(ended_unix),
+    };
+    let mut records = Vec::new();
+    records.push(MeasurementRecord {
+        measurement_id: String::from("m-001"),
+        name: String::from("stage.run.duration_ms"),
+        value: Some(ended_unix.saturating_sub(started_unix).saturating_mul(1000) as f64),
+        unit: String::from("ms"),
+        aggregation: String::from("total"),
+        quality: String::from("measured"),
+        probe: String::from("stage.engine.clock"),
+        probe_version: 1,
+        method: String::from("monotonic wall clock elapsed across the managed run"),
+        sample_count: 1,
+        sampling_interval_ms: None,
+        window: window.clone(),
+        scope: MeasurementScope::default(),
+        source: String::from("engine"),
+        clock: String::from("wall"),
+        uncertainty: json!({"kind": "resolution_ms", "value": 1000}),
+        metadata: json!({"bounded": true}),
+        not_measured_reason: None,
+    });
+    records.push(MeasurementRecord {
+        measurement_id: String::from("m-002"),
+        name: String::from("stage.memory.active_mb"),
+        value: None,
+        unit: String::from("MB"),
+        aggregation: String::from("peak"),
+        quality: String::from("not_measured"),
+        probe: String::from("stage.memory"),
+        probe_version: 1,
+        method: String::from("no memory probe attached to this platform backend"),
+        sample_count: 0,
+        sampling_interval_ms: None,
+        window: window.clone(),
+        scope: MeasurementScope::default(),
+        source: String::from("engine"),
+        clock: String::from("monotonic"),
+        uncertainty: json!({"kind": "none"}),
+        metadata: json!({}),
+        not_measured_reason: Some(String::from("capability.missing")),
+    });
+    for test in test_results {
+        let id = format!("m-{:03}", records.len() + 1);
+        records.push(MeasurementRecord {
+            measurement_id: id,
+            name: String::from("stage.test.duration_ms"),
+            value: Some(test.duration_ms as f64),
+            unit: String::from("ms"),
+            aggregation: String::from("total"),
+            quality: String::from("measured"),
+            probe: String::from("stage.engine.clock"),
+            probe_version: 1,
+            method: String::from("monotonic wall clock elapsed for the test attempt"),
+            sample_count: 1,
+            sampling_interval_ms: None,
+            window: MeasurementWindow {
+                started_at: test.started_at.clone(),
+                ended_at: test.ended_at.clone(),
+            },
+            scope: MeasurementScope {
+                test_id: Some(test.test_id.clone()),
+                process_scope: None,
+            },
+            source: String::from("engine"),
+            clock: String::from("wall"),
+            uncertainty: json!({"kind": "resolution_ms", "value": 1}),
+            metadata: json!({"status": test.status.as_str()}),
+            not_measured_reason: None,
+        });
+    }
+    Ok(records)
 }
 
 fn build_provenance(

@@ -804,6 +804,7 @@ name = "stage-core"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "flate2",
  "globset",
  "regex",
  "serde",
