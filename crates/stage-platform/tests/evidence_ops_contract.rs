@@ -503,6 +503,9 @@ fn query_verify_artifacts_measurements_and_legacy_compatibility() {
     )
     .unwrap();
     assert_eq!(page1["has_more"], true);
+    assert_eq!(page1["counts"]["total"], 3, "{page1}");
+    assert_eq!(page1["counts"]["v2"], 2, "{page1}");
+    assert_eq!(page1["counts"]["v1"], 1, "{page1}");
     let cursor = page1["next_cursor"].as_str().unwrap().to_owned();
     let page2 = list_evidence(
         &root,

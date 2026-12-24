@@ -17,7 +17,7 @@ use crate::store;
 use stage_core::error::{ErrorCode, Phase, StageError};
 use stage_core::evidence_v2::{
     self, format_timestamp, parse_timestamp, BundleSummary, EventCategoryV2, MeasurementsDocument,
-    RunResult, VerifiedBundle, EVIDENCE_SCHEMA_VERSION,
+    RunResult, VerifiedBundle,
 };
 use stage_core::redact::Redactor;
 
@@ -746,6 +746,15 @@ pub fn list_evidence(root: &Path, query: &EvidenceQuery) -> Result<Value, StageE
         }
         filtered.push(entry.value);
     }
+    let total = filtered.len();
+    let v2_total = filtered
+        .iter()
+        .filter(|item| item.get("schema").and_then(Value::as_str) == Some("v2"))
+        .count();
+    let v1_total = filtered
+        .iter()
+        .filter(|item| item.get("schema").and_then(Value::as_str) == Some("v1"))
+        .count();
     let limit = query.limit.max(1);
     let has_more = filtered.len() > limit;
     filtered.truncate(limit);
@@ -769,9 +778,9 @@ pub fn list_evidence(root: &Path, query: &EvidenceQuery) -> Result<Value, StageE
         None
     };
     let counts = json!({
-        "total": filtered.len(),
-        "v2": filtered.iter().filter(|item| item.get("schema").and_then(Value::as_str) == Some("v2")).count(),
-        "v1": filtered.iter().filter(|item| item.get("schema").and_then(Value::as_str) == Some("v1")).count(),
+        "total": total,
+        "v2": v2_total,
+        "v1": v1_total,
     });
     Ok(json!({
         "schema_version": 2,
@@ -2741,10 +2750,6 @@ pub fn audit_evidence_tree(root: &Path, deep: bool) -> Result<EvidenceAudit, Sta
     audit.symlinks.sort();
     audit.symlinks.dedup();
     Ok(audit)
-}
-
-pub fn schema_version() -> u32 {
-    EVIDENCE_SCHEMA_VERSION
 }
 
 #[cfg(test)]
