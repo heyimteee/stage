@@ -17,60 +17,53 @@
   "mode": "twin",
   "attempt": 2,
   "result": {
-    "result": "fail"
+    "result": "timeout"
   },
   "errors": [
     {
       "id": "e1",
-      "code": "cleanup.label_restore_failed",
-      "class": "cleanup_failure",
-      "severity": "fatal",
-      "phase": "cleanup",
-      "ts_unix_ms": 0,
-      "message": "cleanup failed or could not be verified",
-      "retryable": false,
-      "retry": {
-        "eligible": false,
-        "max_attempts": 0,
-        "backoff": "none",
-        "requires": [],
-        "reason": "retry is never allowed for this error class/code"
-      },
-      "remediation": {
-        "summary": "Resolve `cleanup.label_restore_failed`: cleanup failed or could not be verified",
-        "agent_action": "run_recovery",
-        "human_required": true,
-        "requires_sudo": false,
-        "requires_reboot": false,
-        "steps": [],
-        "do_not": []
-      },
-      "context": {},
-      "details": {}
-    },
-    {
-      "id": "e2",
-      "code": "host.evidence_write_failed",
-      "class": "environment_failure",
+      "code": "timeout.operation",
+      "class": "timeout",
       "severity": "error",
-      "phase": "report",
+      "phase": "execute",
       "ts_unix_ms": 1790000001234,
-      "message": "evidence write failed",
-      "retryable": false,
+      "message": "operation timed out",
+      "retryable": true,
       "retry": {
-        "eligible": false,
-        "max_attempts": 0,
-        "backoff": "none",
-        "requires": [],
-        "reason": "retry is never allowed for this error class/code"
+        "eligible": true,
+        "max_attempts": 2,
+        "backoff": "bounded_exponential",
+        "requires": [
+          "cleanup_verified",
+          "no_partial_state"
+        ],
+        "reason": "transient timeout after cleanup verification"
       },
       "remediation": {
         "summary": "free space and retry",
         "agent_action": "retry_after_backoff",
-        "human_required": true,
+        "human_required": false,
         "requires_sudo": false,
         "requires_reboot": false,
-        "steps": [],
+        "docs_ref": "docs/recovery.md#timeout",
+        "steps": [
+          {
+            "id": "doctor",
+            "kind": "stage_command",
+            "argv": [
+              "stage",
+              "doctor",
+              "--json"
+            ],
+            "mutates": true
+          },
+          {
+            "id": "retry",
+            "kind": "human",
+            "instruction": "Retry the operation after cleanup.",
+            "mutates": true
+          }
+        ],
         "do_not": [
           "do not delete the journal"
         ]
@@ -86,7 +79,8 @@
           1,
           true,
           null
-        ]
+        ],
+        "retry_after_ms": 500
       },
       "durable_write": {
         "boundary": "runtime.view.save",
@@ -129,22 +123,20 @@
   ],
   "cleanup": {
     "required": true,
-    "status": "failed",
-    "verified": false,
+    "status": "clean",
+    "verified": true,
     "steps": [
       {
         "step": "restore_labels",
-        "status": "failed",
-        "error_code": "cleanup.label_restore_failed",
-        "detail": "2 labels remain"
+        "status": "ok"
       }
     ],
     "residual": {
       "session_present": false,
       "viewer_connected": false,
-      "lease_held": true,
+      "lease_held": false,
       "jobs_running": [],
-      "labels_restored": false,
+      "labels_restored": true,
       "temp_secrets_removed": true,
       "machine_state_drift": []
     }
@@ -155,7 +147,7 @@
     "blocks": [
       "stage.test"
     ],
-    "summary": "labels remain",
+    "summary": "retry after cleanup verification",
     "recovery": [
       {
         "id": "recover",
@@ -182,6 +174,6 @@
     "bundle_id": "bundle-1",
     "redacted": false
   },
-  "error": "cleanup failed or could not be verified",
+  "error": "operation timed out",
   "error_code": "error"
 }

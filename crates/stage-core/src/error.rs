@@ -2356,18 +2356,38 @@ mod tests {
             .with_mode(Some("twin".into()))
             .with_attempt(2);
         let mut primary = StageError::new(
-            ErrorCode::HostEvidenceWriteFailed,
-            Phase::Report,
-            "evidence write failed",
+            ErrorCode::TimeoutOperation,
+            Phase::Execute,
+            "operation timed out",
         )
         .with_id("e1")
         .with_ts(1_790_000_001_234)
         .with_context("stage", json!({"name": "demo"}))
-        .with_details(json!({"boundary": "runtime.view.save", "nested": [1, true, null]}))
-        .with_declared_retry(2, "transient disk pressure")
+        .with_details(json!({
+            "boundary": "runtime.view.save",
+            "retry_after_ms": 500,
+            "nested": [1, true, null]
+        }))
+        .with_conditional_retry(
+            2,
+            vec![
+                RetryRequirement::CleanupVerified,
+                RetryRequirement::NoPartialState,
+            ],
+            "transient timeout after cleanup verification",
+        )
         .with_remediation(
             Remediation::new("free space and retry", AgentAction::RetryAfterBackoff)
-                .human_required(true)
+                .requires_sudo(false)
+                .docs_ref("docs/recovery.md#timeout")
+                .step(RemediationStep::stage_command(
+                    "doctor",
+                    &["stage", "doctor", "--json"],
+                ))
+                .step(RemediationStep::human(
+                    "retry",
+                    "Retry the operation after cleanup.",
+                ))
                 .do_not("do not delete the journal"),
         );
         primary.durable_write = Some(DurableWrite::new(
@@ -2381,25 +2401,24 @@ mod tests {
         )
         .warning()
         .with_context("artifact", json!("capture.png"));
-        let cleanup = CleanupReport::failed(
-            vec![CleanupStep::failed(
-                "restore_labels",
-                ErrorCode::CleanupLabelRestoreFailed,
-                "2 labels remain",
-            )],
-            ResidualState::partial(false, true, false),
+        let cleanup = CleanupReport::clean(
+            vec![CleanupStep::ok("restore_labels")],
+            ResidualState::clean(),
         );
         let envelope = ErrorEnvelope::failure_with(
             ctx,
             vec![primary],
             cleanup,
-            PartialState::present("labels remain", vec![String::from("stage.test")]),
+            PartialState::present(
+                "retry after cleanup verification",
+                vec![String::from("stage.test")],
+            ),
             vec![warning],
             EvidenceRef {
                 bundle_id: Some(String::from("bundle-1")),
                 redacted: false,
             },
-            Some(json!({"result": "fail"})),
+            Some(json!({"result": "timeout"})),
         )
         .with_protocol(2, Some(String::from("req-1")))
         .with_replayed(true)
@@ -2407,6 +2426,7 @@ mod tests {
             kind: String::from("fake"),
             version: Some(String::from("0.1.0")),
         });
+        envelope.check_invariants().expect("golden invariants");
         assert_eq!(envelope.to_json(), golden_value);
         assert_eq!(
             serde_json::to_string_pretty(&envelope).expect("serialize envelope"),
@@ -2415,6 +2435,14 @@ mod tests {
         let parsed: ErrorEnvelope = serde_json::from_str(golden).expect("deserialize golden");
         assert_eq!(parsed, envelope);
         assert_eq!(parsed.to_json(), golden_value);
+        assert!(parsed.errors[0].retryable);
+        assert!(parsed.errors[0].retry.eligible);
+        assert!(!parsed.errors[0].remediation.human_required);
+        assert!(!parsed.errors[0].remediation.steps.is_empty());
+        assert_eq!(
+            parsed.errors[0].remediation.docs_ref.as_deref(),
+            Some("docs/recovery.md#timeout")
+        );
         assert_eq!(
             std::mem::size_of::<StageError>(),
             std::mem::size_of::<usize>(),
