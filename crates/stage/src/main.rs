@@ -5340,11 +5340,12 @@ mod peer_tests {
         let server_received = Arc::clone(&received);
         let server = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
-            stream
-                .set_read_timeout(Some(Duration::from_secs(5)))
-                .unwrap();
             let mut buffer = [0u8; 64];
-            let read = stream.read(&mut buffer).unwrap_or(0);
+            let read = match stream.set_read_timeout(Some(Duration::from_secs(5))) {
+                Ok(()) => stream.read(&mut buffer).unwrap_or(0),
+                // macOS reports EINVAL once the client has already closed: nothing was sent.
+                Err(_) => 0,
+            };
             server_received
                 .lock()
                 .unwrap()
