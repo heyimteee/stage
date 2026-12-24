@@ -1,4 +1,10 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#![cfg_attr(
+    test,
+    expect(
+        clippy::unwrap_used,
+        reason = "integration test helpers unwrap temp roots and child process output"
+    )
+)]
 
 use stage_core::error::ErrorCode;
 use stage_engine::locks::{HostLease, StageLock};

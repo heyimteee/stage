@@ -611,7 +611,10 @@ impl EvidenceSink<'_> {
         self.errors.borrow_mut().drain(..).collect()
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "evidence sink emit carries event identity, outcome and payload fields"
+    )]
     fn emit(
         &self,
         event_type: &str,
@@ -771,7 +774,10 @@ fn map_cleanup_step_error(step: &str, fallback: ErrorCode, err: StageError) -> S
     mapped
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "run envelope assembly mirrors the ErrorEnvelope failure and success fields"
+)]
 fn build_run_envelope(
     ctx: RunContext,
     work_result: RunResult,
@@ -825,25 +831,60 @@ fn build_run_envelope(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_outcome_documents(
-    run_id: &str,
+struct SupervisedRunInput<'a> {
+    writer: &'a BundleWriter,
+    redactor: &'a Redactor,
+    paths: &'a RunPaths,
+    cwd: &'a Path,
+    argv: &'a [String],
+    env: &'a BTreeMap<String, String>,
+    timeout_ms: u64,
+    cancel: &'a dyn Fn() -> bool,
+    log_kind: &'a str,
+    log_name: &'a str,
+    op_id: &'a str,
+    stage: &'a str,
+    run_id: &'a str,
+}
+
+struct OutcomeDocumentsInput<'a> {
+    run_id: &'a str,
     mode: ModeId,
-    run_ctx: &RunContext,
-    run_record: &RunRecord,
+    run_ctx: &'a RunContext,
+    run_record: &'a RunRecord,
     work_result: RunResult,
     sorted_errors: Vec<StageError>,
     sorted_warnings: Vec<StageError>,
-    cleanup_report: &CleanupReport,
-    partial_state: &PartialState,
+    cleanup_report: &'a CleanupReport,
+    partial_state: &'a PartialState,
     checks: Vec<stage_core::evidence_v2::CheckRecord>,
-    test_results: &[TestResult],
-    degraded: &[String],
-    mode_metadata: &ModeMetadata,
+    test_results: &'a [TestResult],
+    degraded: &'a [String],
+    mode_metadata: &'a ModeMetadata,
     bundle_path: Option<PathBuf>,
     evidence_bundle_id: Option<String>,
-    backend: &BackendIdentity,
-) -> RunOutcome {
+    backend: &'a BackendIdentity,
+}
+
+fn build_outcome_documents(input: OutcomeDocumentsInput<'_>) -> RunOutcome {
+    let OutcomeDocumentsInput {
+        run_id,
+        mode,
+        run_ctx,
+        run_record,
+        work_result,
+        sorted_errors,
+        sorted_warnings,
+        cleanup_report,
+        partial_state,
+        checks,
+        test_results,
+        degraded,
+        mode_metadata,
+        bundle_path,
+        evidence_bundle_id,
+        backend,
+    } = input;
     let evidence = EvidenceRef {
         bundle_id: evidence_bundle_id.clone(),
         redacted: true,
@@ -1610,7 +1651,6 @@ impl Engine {
         Err(error)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn precheck_locked(
         &self,
         request: &TestRunRequest,
@@ -1782,7 +1822,10 @@ impl Engine {
         result
     }
 
-    #[allow(clippy::too_many_lines)]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "accepted run body keeps journal, evidence and cleanup sequencing in one linear flow"
+    )]
     fn execute_accepted_body(
         &self,
         accepted: AcceptedRun<'_>,
@@ -2330,21 +2373,21 @@ impl Engine {
                 let mut argv = vec![exe.to_string_lossy().into_owned()];
                 argv.extend(hook.args.clone());
                 let log_name = format!("setup-{index}-{}", sanitize_log_name(&hook.name));
-                match self.run_supervised(
-                    &writer,
-                    &redactor,
-                    &paths,
-                    &paths.workspace,
-                    &argv,
-                    &env,
-                    hook.timeout_ms,
-                    &cancel,
-                    "hooks",
-                    &log_name,
-                    &op_id,
-                    &stage,
-                    &run_id,
-                ) {
+                match self.run_supervised(SupervisedRunInput {
+                    writer: &writer,
+                    redactor: &redactor,
+                    paths: &paths,
+                    cwd: &paths.workspace,
+                    argv: &argv,
+                    env: &env,
+                    timeout_ms: hook.timeout_ms,
+                    cancel: &cancel,
+                    log_kind: "hooks",
+                    log_name: &log_name,
+                    op_id: &op_id,
+                    stage: &stage,
+                    run_id: &run_id,
+                }) {
                     Ok(supervised) => {
                         warnings.extend(supervised.warnings.clone());
                         if supervised.result.cancelled || cancel() {
@@ -2559,21 +2602,21 @@ impl Engine {
                         argv.extend(test.args.clone());
                         let log_name =
                             format!("{}-attempt-{attempt_no}", sanitize_log_name(&test.name));
-                        match self.run_supervised(
-                            &writer,
-                            &redactor,
-                            &paths,
-                            &paths.workspace,
-                            &argv,
-                            &env,
-                            test.timeout_ms,
-                            &cancel,
-                            "tests",
-                            &log_name,
-                            &op_id,
-                            &stage,
-                            &run_id,
-                        ) {
+                        match self.run_supervised(SupervisedRunInput {
+                            writer: &writer,
+                            redactor: &redactor,
+                            paths: &paths,
+                            cwd: &paths.workspace,
+                            argv: &argv,
+                            env: &env,
+                            timeout_ms: test.timeout_ms,
+                            cancel: &cancel,
+                            log_kind: "tests",
+                            log_name: &log_name,
+                            op_id: &op_id,
+                            stage: &stage,
+                            run_id: &run_id,
+                        }) {
                             Ok(supervised) => {
                                 warnings.extend(supervised.warnings.clone());
                                 log_refs_all.extend(supervised.log_refs.clone());
@@ -2867,21 +2910,21 @@ impl Engine {
                 let log_name = format!("teardown-{index}-{}", sanitize_log_name(&hook.name));
                 let never_cancel = || false;
                 let step_name = format!("teardown:{}", hook.name);
-                let result = self.run_supervised(
-                    &writer,
-                    &redactor,
-                    &paths,
-                    &paths.workspace,
-                    &argv,
-                    &env,
-                    hook.timeout_ms,
-                    &never_cancel,
-                    "hooks",
-                    &log_name,
-                    &op_id,
-                    &stage,
-                    &run_id,
-                );
+                let result = self.run_supervised(SupervisedRunInput {
+                    writer: &writer,
+                    redactor: &redactor,
+                    paths: &paths,
+                    cwd: &paths.workspace,
+                    argv: &argv,
+                    env: &env,
+                    timeout_ms: hook.timeout_ms,
+                    cancel: &never_cancel,
+                    log_kind: "hooks",
+                    log_name: &log_name,
+                    op_id: &op_id,
+                    stage: &stage,
+                    run_id: &run_id,
+                });
                 match result {
                     Ok(supervised) => {
                         warnings.extend(supervised.warnings.clone());
@@ -3666,24 +3709,24 @@ impl Engine {
             .join("runs")
             .join(mode.as_str())
             .join(&run_id);
-        let mut outcome = build_outcome_documents(
-            &run_id,
+        let mut outcome = build_outcome_documents(OutcomeDocumentsInput {
+            run_id: &run_id,
             mode,
-            &run_ctx,
-            &run_record,
+            run_ctx: &run_ctx,
+            run_record: &run_record,
             work_result,
-            sorted_errors.clone(),
-            sorted_warnings.clone(),
-            &cleanup_report,
-            &partial_state,
+            sorted_errors: sorted_errors.clone(),
+            sorted_warnings: sorted_warnings.clone(),
+            cleanup_report: &cleanup_report,
+            partial_state: &partial_state,
             checks,
-            &test_results,
-            &degraded,
-            &mode_metadata,
-            Some(expected_bundle_path.clone()),
-            Some(run_id.clone()),
-            &self.platform.info.backend(),
-        );
+            test_results: &test_results,
+            degraded: &degraded,
+            mode_metadata: &mode_metadata,
+            bundle_path: Some(expected_bundle_path.clone()),
+            evidence_bundle_id: Some(run_id.clone()),
+            backend: &self.platform.info.backend(),
+        });
         let rc = i32::from(outcome.envelope.exit_code());
         sink.emit(
             "run.finalized",
@@ -3706,24 +3749,24 @@ impl Engine {
             items.extend(final_event_errors);
             sorted_errors = sort_errors(&redactor, items);
             work_result = derive_work_result(cancelled, &sorted_errors, &test_results);
-            outcome = build_outcome_documents(
-                &run_id,
+            outcome = build_outcome_documents(OutcomeDocumentsInput {
+                run_id: &run_id,
                 mode,
-                &run_ctx,
-                &run_record,
+                run_ctx: &run_ctx,
+                run_record: &run_record,
                 work_result,
-                sorted_errors.clone(),
-                sorted_warnings.clone(),
-                &cleanup_report,
-                &partial_state,
-                outcome.verdict.checks.clone(),
-                &test_results,
-                &degraded,
-                &mode_metadata,
-                Some(expected_bundle_path.clone()),
-                Some(run_id.clone()),
-                &self.platform.info.backend(),
-            );
+                sorted_errors: sorted_errors.clone(),
+                sorted_warnings: sorted_warnings.clone(),
+                cleanup_report: &cleanup_report,
+                partial_state: &partial_state,
+                checks: outcome.verdict.checks.clone(),
+                test_results: &test_results,
+                degraded: &degraded,
+                mode_metadata: &mode_metadata,
+                bundle_path: Some(expected_bundle_path.clone()),
+                evidence_bundle_id: Some(run_id.clone()),
+                backend: &self.platform.info.backend(),
+            });
         }
         let pending_result = serde_json::to_value(&outcome)
             .map_err(|err| {
@@ -3757,24 +3800,24 @@ impl Engine {
                 items.push(err);
                 sorted_errors = sort_errors(&redactor, items);
                 work_result = derive_work_result(cancelled, &sorted_errors, &test_results);
-                outcome = build_outcome_documents(
-                    &run_id,
+                outcome = build_outcome_documents(OutcomeDocumentsInput {
+                    run_id: &run_id,
                     mode,
-                    &run_ctx,
-                    &run_record,
+                    run_ctx: &run_ctx,
+                    run_record: &run_record,
                     work_result,
-                    sorted_errors.clone(),
-                    sorted_warnings.clone(),
-                    &cleanup_report,
-                    &partial_state,
-                    outcome.verdict.checks.clone(),
-                    &test_results,
-                    &degraded,
-                    &mode_metadata,
-                    Some(expected_bundle_path.clone()),
-                    Some(run_id.clone()),
-                    &self.platform.info.backend(),
-                );
+                    sorted_errors: sorted_errors.clone(),
+                    sorted_warnings: sorted_warnings.clone(),
+                    cleanup_report: &cleanup_report,
+                    partial_state: &partial_state,
+                    checks: outcome.verdict.checks.clone(),
+                    test_results: &test_results,
+                    degraded: &degraded,
+                    mode_metadata: &mode_metadata,
+                    bundle_path: Some(expected_bundle_path.clone()),
+                    evidence_bundle_id: Some(run_id.clone()),
+                    backend: &self.platform.info.backend(),
+                });
                 false
             }
         };
@@ -3815,24 +3858,24 @@ impl Engine {
                 items.push(seal_err);
                 sorted_errors = sort_errors(&redactor, items);
                 work_result = derive_work_result(cancelled, &sorted_errors, &test_results);
-                outcome = build_outcome_documents(
-                    &run_id,
+                outcome = build_outcome_documents(OutcomeDocumentsInput {
+                    run_id: &run_id,
                     mode,
-                    &run_ctx,
-                    &run_record,
+                    run_ctx: &run_ctx,
+                    run_record: &run_record,
                     work_result,
-                    sorted_errors.clone(),
-                    sorted_warnings.clone(),
-                    &cleanup_report,
-                    &partial_state,
-                    outcome.verdict.checks.clone(),
-                    &test_results,
-                    &degraded,
-                    &mode_metadata,
-                    None,
-                    None,
-                    &self.platform.info.backend(),
-                );
+                    sorted_errors: sorted_errors.clone(),
+                    sorted_warnings: sorted_warnings.clone(),
+                    cleanup_report: &cleanup_report,
+                    partial_state: &partial_state,
+                    checks: outcome.verdict.checks.clone(),
+                    test_results: &test_results,
+                    degraded: &degraded,
+                    mode_metadata: &mode_metadata,
+                    bundle_path: None,
+                    evidence_bundle_id: None,
+                    backend: &self.platform.info.backend(),
+                });
                 if let Err(err) = finalizer.commit_outcome(
                     &outcome,
                     "failed",
@@ -3844,47 +3887,46 @@ impl Engine {
                     items.push(durable_write_error("journal_outcome_committed", err));
                     sorted_errors = sort_errors(&redactor, items);
                     work_result = derive_work_result(cancelled, &sorted_errors, &test_results);
-                    outcome = build_outcome_documents(
-                        &run_id,
+                    outcome = build_outcome_documents(OutcomeDocumentsInput {
+                        run_id: &run_id,
                         mode,
-                        &run_ctx,
-                        &run_record,
+                        run_ctx: &run_ctx,
+                        run_record: &run_record,
                         work_result,
-                        sorted_errors.clone(),
-                        sorted_warnings.clone(),
-                        &cleanup_report,
-                        &partial_state,
-                        outcome.verdict.checks.clone(),
-                        &test_results,
-                        &degraded,
-                        &mode_metadata,
-                        None,
-                        None,
-                        &self.platform.info.backend(),
-                    );
+                        sorted_errors: sorted_errors.clone(),
+                        sorted_warnings: sorted_warnings.clone(),
+                        cleanup_report: &cleanup_report,
+                        partial_state: &partial_state,
+                        checks: outcome.verdict.checks.clone(),
+                        test_results: &test_results,
+                        degraded: &degraded,
+                        mode_metadata: &mode_metadata,
+                        bundle_path: None,
+                        evidence_bundle_id: None,
+                        backend: &self.platform.info.backend(),
+                    });
                 }
             }
         }
         Ok(outcome)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn run_supervised(
-        &self,
-        writer: &BundleWriter,
-        redactor: &Redactor,
-        paths: &RunPaths,
-        cwd: &Path,
-        argv: &[String],
-        env: &BTreeMap<String, String>,
-        timeout_ms: u64,
-        cancel: &dyn Fn() -> bool,
-        log_kind: &str,
-        log_name: &str,
-        op_id: &str,
-        stage: &str,
-        run_id: &str,
-    ) -> Result<SupervisedRun, StageError> {
+    fn run_supervised(&self, input: SupervisedRunInput<'_>) -> Result<SupervisedRun, StageError> {
+        let SupervisedRunInput {
+            writer,
+            redactor,
+            paths,
+            cwd,
+            argv,
+            env,
+            timeout_ms,
+            cancel,
+            log_kind,
+            log_name,
+            op_id,
+            stage,
+            run_id,
+        } = input;
         let stdout_path = paths
             .tmp
             .join("logs")
@@ -3947,7 +3989,10 @@ impl Engine {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "artifact collection needs test context, writer, sink and mutable budget state"
+    )]
     fn collect_declared_artifacts(
         &self,
         test: &PlanTest,
@@ -4103,7 +4148,10 @@ impl Engine {
         Ok(records)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "capture execution needs selector context, viewer, writer, sink and operation context"
+    )]
     fn run_captures(
         &self,
         selectors: &[CaptureSelector],
@@ -5560,7 +5608,10 @@ pub struct LifecycleOutcome {
 }
 
 impl Engine {
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "lifecycle transition takes journal, runtime view, event and payload as separate inputs"
+    )]
     fn lifecycle_transition(
         &self,
         journal: &Journal,
@@ -5652,7 +5703,6 @@ impl Engine {
         }
     }
 
-    #[allow(clippy::too_many_lines)]
     fn lifecycle_acquire(
         &self,
         stage: &str,
@@ -5777,7 +5827,10 @@ impl Engine {
     }
 
     /// Explicit `stages.up`: acquire and verify a session and viewer, leaving the stage ready.
-    #[allow(clippy::too_many_lines)]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "lifecycle up sequences precheck, journal transitions, backend work and cleanup"
+    )]
     pub fn lifecycle_up(&self, request: &LifecycleRequest) -> Result<LifecycleOutcome, StageError> {
         self.ensure_local_roots()?;
         if let Some(outcome) = self.replay_scoped_outcome::<LifecycleOutcome>(
@@ -6169,7 +6222,10 @@ impl Engine {
     }
 
     /// Explicit `stages.down`: ordered cleanup, residual verification and release.
-    #[allow(clippy::too_many_lines)]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "lifecycle down sequences teardown verification, journal transitions and cleanup"
+    )]
     pub fn lifecycle_down(
         &self,
         request: &LifecycleRequest,
@@ -6934,7 +6990,10 @@ pub struct LowLevelRunOutcome {
 }
 
 impl Engine {
-    #[allow(clippy::too_many_lines)]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "low-level run sequences precheck, execution, evidence sealing and cleanup"
+    )]
     pub fn low_level_run(
         &self,
         request: &LowLevelRunRequest,

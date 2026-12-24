@@ -1,4 +1,11 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#![cfg_attr(
+    all(test, feature = "fake-backend"),
+    expect(
+        clippy::unwrap_used,
+        clippy::panic,
+        reason = "integration test helpers unwrap fake command fixtures, temp roots and output"
+    )
+)]
 #![cfg(feature = "fake-backend")]
 
 use serde_json::Value;

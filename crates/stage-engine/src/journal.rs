@@ -1354,7 +1354,6 @@ impl Journal {
             .map(|item| item.record)
     }
 
-    #[allow(clippy::too_many_lines)]
     pub fn mutation_begin(
         &self,
         scope: &IdempotencyScope,

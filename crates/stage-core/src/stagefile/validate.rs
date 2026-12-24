@@ -1620,24 +1620,22 @@ impl Validator {
                 }
             }
         }
-        let mut cycles = BTreeSet::new();
-        let mut visited = BTreeSet::new();
+        let mut search = CycleSearch {
+            tests,
+            index_by_name: &index_by_name,
+            visited: BTreeSet::new(),
+            stack: Vec::new(),
+            in_stack: BTreeSet::new(),
+            cycles: BTreeSet::new(),
+        };
         for test in tests {
-            if !visited.contains(&test.name) {
-                let mut stack = Vec::new();
-                let mut in_stack = BTreeSet::new();
-                self.find_cycles(
-                    &test.name,
-                    tests,
-                    &index_by_name,
-                    &mut visited,
-                    &mut stack,
-                    &mut in_stack,
-                    &mut cycles,
-                );
+            if !search.visited.contains(&test.name) {
+                search.stack.clear();
+                search.in_stack.clear();
+                search.find(&test.name);
             }
         }
-        for cycle in cycles {
+        for cycle in search.cycles {
             let first = cycle
                 .split(" -> ")
                 .next()
@@ -1653,24 +1651,25 @@ impl Validator {
             );
         }
     }
+}
 
-    #[allow(clippy::too_many_arguments)]
-    fn find_cycles(
-        &self,
-        name: &str,
-        tests: &[TestSpec],
-        index_by_name: &BTreeMap<&str, usize>,
-        visited: &mut BTreeSet<String>,
-        stack: &mut Vec<String>,
-        in_stack: &mut BTreeSet<String>,
-        cycles: &mut BTreeSet<String>,
-    ) {
-        if visited.contains(name) {
+struct CycleSearch<'a, 'b> {
+    tests: &'a [TestSpec],
+    index_by_name: &'b BTreeMap<&'a str, usize>,
+    visited: BTreeSet<String>,
+    stack: Vec<String>,
+    in_stack: BTreeSet<String>,
+    cycles: BTreeSet<String>,
+}
+
+impl CycleSearch<'_, '_> {
+    fn find(&mut self, name: &str) {
+        if self.visited.contains(name) {
             return;
         }
-        if in_stack.contains(name) {
-            if let Some(position) = stack.iter().position(|item| item == name) {
-                let mut cycle: Vec<String> = stack[position..].to_vec();
+        if self.in_stack.contains(name) {
+            if let Some(position) = self.stack.iter().position(|item| item == name) {
+                let mut cycle: Vec<String> = self.stack[position..].to_vec();
                 cycle.push(name.to_owned());
                 let mut canonical = cycle.clone();
                 if canonical.len() > 1 {
@@ -1686,29 +1685,21 @@ impl Validator {
                     key.push(key[0].clone());
                     canonical = key;
                 }
-                cycles.insert(canonical.join(" -> "));
+                self.cycles.insert(canonical.join(" -> "));
             }
             return;
         }
-        let Some(&index) = index_by_name.get(name) else {
+        let Some(&index) = self.index_by_name.get(name) else {
             return;
         };
-        in_stack.insert(name.to_owned());
-        stack.push(name.to_owned());
-        for dependency in &tests[index].depends_on {
-            self.find_cycles(
-                dependency,
-                tests,
-                index_by_name,
-                visited,
-                stack,
-                in_stack,
-                cycles,
-            );
+        self.in_stack.insert(name.to_owned());
+        self.stack.push(name.to_owned());
+        for dependency in &self.tests[index].depends_on {
+            self.find(dependency);
         }
-        stack.pop();
-        in_stack.remove(name);
-        visited.insert(name.to_owned());
+        self.stack.pop();
+        self.in_stack.remove(name);
+        self.visited.insert(name.to_owned());
     }
 }
 

@@ -1,4 +1,10 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#![cfg_attr(
+    test,
+    expect(
+        clippy::unwrap_used,
+        reason = "integration test helpers unwrap supervisor fixtures and temp roots"
+    )
+)]
 
 use stage_engine::supervisor::{LocalSupervisor, ProcessSpec, ProcessSupervisor};
 use std::collections::BTreeMap;

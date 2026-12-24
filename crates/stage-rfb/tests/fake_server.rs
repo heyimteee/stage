@@ -3,7 +3,16 @@
 //! ARD Diffie-Hellman exchange (using the prime 2^255-19 as a small safe
 //! test modulus), decrypts the credentials and asserts their layout, then
 //! answers framebuffer requests with Raw rects split across two messages.
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+#![cfg_attr(
+    test,
+    expect(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        reason = "integration test fake RFB server unwraps fixture sockets, codecs and assertions"
+    )
+)]
 
 use aes::cipher::{BlockDecrypt, KeyInit};
 use aes::Aes128;

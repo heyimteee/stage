@@ -1,4 +1,7 @@
-#![allow(clippy::too_many_lines)]
+#![expect(
+    clippy::too_many_lines,
+    reason = "daemon operation handlers keep each protocol flow contiguous for auditability"
+)]
 
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -34,7 +37,7 @@ use stage_platform::store;
 
 use crate::daemon::{
     run_meta_for, stamp_envelope_backend, ApprovalRecord, DaemonInner, DaemonResponse,
-    PendingRecovery,
+    PendingRecovery, RunMetaInput,
 };
 use crate::runs::{finished_from_error, finished_from_outcome, FinishedRun, RunHandle};
 
@@ -872,7 +875,10 @@ fn next_op_id(inner: &DaemonInner, prefix: &str) -> String {
     format!("op-{}-{}-{seq}", prefix, inner.now())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "stage event emission mirrors EventV2 stage event fields"
+)]
 fn emit_stage_event(
     inner: &DaemonInner,
     request: &RpcRequest,
@@ -898,7 +904,10 @@ fn emit_stage_event(
     inner.emit_event(event)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "run event emission mirrors EventV2 run event fields"
+)]
 fn emit_run_event(
     inner: &DaemonInner,
     request: &RpcRequest,
@@ -2423,7 +2432,10 @@ fn resolve_run_timeout(inner: &DaemonInner, params: &Value) -> Result<Option<u64
 
 type RunExecutor = Box<dyn FnOnce(&Arc<RunHandle>) -> Result<FinishedRun, StageError> + Send>;
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "single-run admission carries request, run identity, selection, executor and wait policy"
+)]
 fn spawn_single_run(
     inner: &Arc<DaemonInner>,
     request: &RpcRequest,
@@ -2440,17 +2452,17 @@ fn spawn_single_run(
     let run_id = next_run_id(inner, &format!("{operation}-{}", stage));
     let now_ms = inner.clock.now_unix_ms();
     let deadline_ms = deadline_override.or_else(|| timeout_ms.map(|ms| now_ms.saturating_add(ms)));
-    let meta = run_meta_for(
-        &run_id,
+    let meta = run_meta_for(RunMetaInput {
+        run_id: &run_id,
         operation,
-        &stage,
-        Some(mode),
-        vec![mode],
-        &owner,
-        inner.now(),
+        stage: &stage,
+        mode: Some(mode),
+        modes: vec![mode],
+        owner: &owner,
+        started_at_unix: inner.now(),
         timeout_ms,
-        selection.clone(),
-    );
+        selection: selection.clone(),
+    });
     let handle = Arc::new(RunHandle::new(meta, deadline_ms, inner.clock.clone()));
     let pre_event = emit_run_event(
         inner,
@@ -2823,7 +2835,10 @@ fn handle_tests_run(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "matrix-run admission carries stagefile plan, modes, selection, owner and wait policy"
+)]
 fn spawn_matrix_run(
     inner: &Arc<DaemonInner>,
     request: &RpcRequest,
@@ -2844,17 +2859,17 @@ fn spawn_matrix_run(
         .collect();
     let now_ms = inner.clock.now_unix_ms();
     let deadline_ms = timeout_ms.map(|ms| now_ms.saturating_add(ms));
-    let meta = run_meta_for(
-        &parent_id,
-        "tests.run",
-        &stage,
-        None,
-        modes.clone(),
-        &owner,
-        inner.now(),
+    let meta = run_meta_for(RunMetaInput {
+        run_id: &parent_id,
+        operation: "tests.run",
+        stage: &stage,
+        mode: None,
+        modes: modes.clone(),
+        owner: &owner,
+        started_at_unix: inner.now(),
         timeout_ms,
-        selection.clone(),
-    );
+        selection: selection.clone(),
+    });
     let handle = Arc::new(RunHandle::new(
         meta.clone(),
         deadline_ms,
@@ -4974,7 +4989,6 @@ fn handle_approvals_request(
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
     use stage_core::evidence_v2::BackendIdentity;

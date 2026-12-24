@@ -1,4 +1,10 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#![cfg_attr(
+    test,
+    expect(
+        clippy::expect_used,
+        reason = "integration test helpers expect cargo metadata and fixture paths"
+    )
+)]
 
 use std::path::{Path, PathBuf};
 use std::process::Command;

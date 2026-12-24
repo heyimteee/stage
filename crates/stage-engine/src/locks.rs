@@ -661,7 +661,10 @@ impl HostLease {
             .and_then(|guard| guard.as_ref().and_then(|file| file.try_clone().ok()))
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "lease acquisition records owner, holder, stage, reason, ttl and probe in one call"
+    )]
     pub fn acquire(
         &self,
         owner: &str,

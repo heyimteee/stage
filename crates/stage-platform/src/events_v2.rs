@@ -67,7 +67,6 @@ pub struct EventV2 {
 }
 
 impl EventV2 {
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         ts_unix: u64,
         seq: u64,

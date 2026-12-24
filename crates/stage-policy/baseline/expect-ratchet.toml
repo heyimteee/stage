@@ -1,0 +1,225 @@
+[[finding]]
+path = "crates/stage-core/src/approvals.rs"
+pattern = "expect-attribute"
+count = 3
+
+[[finding]]
+path = "crates/stage-core/src/composite.rs"
+pattern = "expect-attribute"
+count = 4
+
+[[finding]]
+path = "crates/stage-core/src/events.rs"
+pattern = "expect-attribute"
+count = 2
+
+[[finding]]
+path = "crates/stage-core/src/evidence.rs"
+pattern = "expect-attribute"
+count = 4
+
+[[finding]]
+path = "crates/stage-core/src/evidence_v2.rs"
+pattern = "expect-attribute"
+count = 2
+
+[[finding]]
+path = "crates/stage-core/src/export.rs"
+pattern = "expect-attribute"
+count = 3
+
+[[finding]]
+path = "crates/stage-core/src/guard.rs"
+pattern = "expect-attribute"
+count = 1
+
+[[finding]]
+path = "crates/stage-core/src/lease.rs"
+pattern = "expect-attribute"
+count = 2
+
+[[finding]]
+path = "crates/stage-core/src/profile.rs"
+pattern = "expect-attribute"
+count = 2
+
+[[finding]]
+path = "crates/stage-core/src/registry.rs"
+pattern = "expect-attribute"
+count = 2
+
+[[finding]]
+path = "crates/stage-core/src/shadow.rs"
+pattern = "expect-attribute"
+count = 1
+
+[[finding]]
+path = "crates/stage-core/tests/evidence_v2_contract.rs"
+pattern = "expect-attribute"
+count = 1
+
+[[finding]]
+path = "crates/stage-engine/src/engine.rs"
+pattern = "expect-attribute"
+count = 9
+
+[[finding]]
+path = "crates/stage-engine/src/locks.rs"
+pattern = "expect-attribute"
+count = 1
+
+[[finding]]
+path = "crates/stage-engine/src/platform.rs"
+pattern = "expect-attribute"
+count = 1
+
+[[finding]]
+path = "crates/stage-engine/src/supervisor.rs"
+pattern = "expect-attribute"
+count = 4
+
+[[finding]]
+path = "crates/stage-engine/tests/cross_process_locks_contract.rs"
+pattern = "expect-attribute"
+count = 1
+
+[[finding]]
+path = "crates/stage-engine/tests/journal_contract.rs"
+pattern = "expect-attribute"
+count = 1
+
+[[finding]]
+path = "crates/stage-engine/tests/locks_contract.rs"
+pattern = "expect-attribute"
+count = 1
+
+[[finding]]
+path = "crates/stage-engine/tests/process_ledger_contract.rs"
+pattern = "expect-attribute"
+count = 2
+
+[[finding]]
+path = "crates/stage-engine/tests/supervisor_contract.rs"
+pattern = "expect-attribute"
+count = 1
+
+[[finding]]
+path = "crates/stage-helper/tests/helper_cli.rs"
+pattern = "expect-attribute"
+count = 2
+
+[[finding]]
+path = "crates/stage-input/src/main.rs"
+pattern = "expect-attribute"
+count = 6
+
+[[finding]]
+path = "crates/stage-mcp/tests/mcp_contract.rs"
+pattern = "expect-attribute"
+count = 1
+
+[[finding]]
+path = "crates/stage-platform/src/rpc.rs"
+pattern = "expect-attribute"
+count = 2
+
+[[finding]]
+path = "crates/stage-platform/tests/events_v2_contract.rs"
+pattern = "expect-attribute"
+count = 1
+
+[[finding]]
+path = "crates/stage-platform/tests/store_contract.rs"
+pattern = "expect-attribute"
+count = 1
+
+[[finding]]
+path = "crates/stage-policy/tests/feature_graph.rs"
+pattern = "expect-attribute"
+count = 1
+
+[[finding]]
+path = "crates/stage-policy/tests/policy.rs"
+pattern = "expect-attribute"
+count = 1
+
+[[finding]]
+path = "crates/stage-project/src/lock.rs"
+pattern = "expect-attribute"
+count = 1
+
+[[finding]]
+path = "crates/stage-project/tests/project_contract.rs"
+pattern = "expect-attribute"
+count = 2
+
+[[finding]]
+path = "crates/stage-rfb/src/lib.rs"
+pattern = "expect-attribute"
+count = 7
+
+[[finding]]
+path = "crates/stage-rfb/tests/fake_server.rs"
+pattern = "expect-attribute"
+count = 1
+
+[[finding]]
+path = "crates/stage-testkit/tests/engine_contract.rs"
+pattern = "expect-attribute"
+count = 2
+
+[[finding]]
+path = "crates/stage-testkit/tests/observe_seam_runtime.rs"
+pattern = "expect-attribute"
+count = 1
+
+[[finding]]
+path = "crates/stage-testkit/tests/system_crash_matrix.rs"
+pattern = "expect-attribute"
+count = 1
+
+[[finding]]
+path = "crates/stage/src/main.rs"
+pattern = "expect-attribute"
+count = 16
+
+[[finding]]
+path = "crates/stage/tests/cli_contract.rs"
+pattern = "expect-attribute"
+count = 2
+
+[[finding]]
+path = "crates/stage/tests/daemon_cli_contract.rs"
+pattern = "expect-attribute"
+count = 1
+
+[[finding]]
+path = "crates/stage/tests/test_backend_selection.rs"
+pattern = "expect-attribute"
+count = 1
+
+[[finding]]
+path = "crates/stage/tests/test_command.rs"
+pattern = "expect-attribute"
+count = 1
+
+[[finding]]
+path = "crates/staged/src/daemon.rs"
+pattern = "expect-attribute"
+count = 1
+
+[[finding]]
+path = "crates/staged/src/ops.rs"
+pattern = "expect-attribute"
+count = 5
+
+[[finding]]
+path = "crates/staged/tests/daemon_contract.rs"
+pattern = "expect-attribute"
+count = 1
+
+[[finding]]
+path = "crates/staged/tests/daemon_restart.rs"
+pattern = "expect-attribute"
+count = 1
+

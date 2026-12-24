@@ -1,4 +1,11 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#![cfg_attr(
+    test,
+    expect(
+        clippy::expect_used,
+        clippy::panic,
+        reason = "integration test helpers expect CLI fixture setup and panic on invariant failures"
+    )
+)]
 
 use serde_json::Value;
 use std::fs;

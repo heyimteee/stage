@@ -289,7 +289,10 @@ fn serve(v: &Viewer, scale: f64) {
 }
 
 #[cfg(target_os = "macos")]
-#[allow(unsafe_code)] // CoreGraphics FFI: the only way to read this session's cursor
+#[expect(
+    unsafe_code,
+    reason = "CoreGraphics FFI is the only way to read this session's cursor"
+)]
 mod cursor {
     #[repr(C)]
     #[derive(Clone, Copy)]

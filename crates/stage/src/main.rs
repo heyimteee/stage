@@ -711,7 +711,10 @@ impl Drop for ShadowLockGuard<'_> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shadow run CLI dispatch passes the parsed consent, app identity, timing and script inputs"
+)]
 fn cmd_shadow_run(
     cfg: &Config,
     cli: &Cli,

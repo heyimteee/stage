@@ -1018,7 +1018,10 @@ impl DaemonInner {
             .with_protocol(PROTOCOL_VERSION, request.id.clone())
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "failure envelope mirrors request context, errors, cleanup, partial state and result"
+    )]
     pub fn failure_envelope(
         &self,
         op: &str,
@@ -1120,18 +1123,30 @@ pub fn outcome_status_label(outcome: &RunOutcome) -> (String, String, i32) {
     (status, result.as_str().to_owned(), outcome.verdict.rc)
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn run_meta_for(
-    run_id: &str,
-    operation: &str,
-    stage: &str,
-    mode: Option<ModeId>,
-    modes: Vec<ModeId>,
-    owner: &str,
-    started_at_unix: u64,
-    timeout_ms: Option<u64>,
-    selection: Vec<String>,
-) -> RunMeta {
+pub struct RunMetaInput<'a> {
+    pub run_id: &'a str,
+    pub operation: &'a str,
+    pub stage: &'a str,
+    pub mode: Option<ModeId>,
+    pub modes: Vec<ModeId>,
+    pub owner: &'a str,
+    pub started_at_unix: u64,
+    pub timeout_ms: Option<u64>,
+    pub selection: Vec<String>,
+}
+
+pub fn run_meta_for(input: RunMetaInput<'_>) -> RunMeta {
+    let RunMetaInput {
+        run_id,
+        operation,
+        stage,
+        mode,
+        modes,
+        owner,
+        started_at_unix,
+        timeout_ms,
+        selection,
+    } = input;
     RunMeta {
         run_id: run_id.to_owned(),
         parent_run_id: None,

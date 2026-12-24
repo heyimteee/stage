@@ -108,7 +108,10 @@ fn last_seq(path: &Path) -> Result<u64> {
 
 /// Append one event with `seq = last_seq + 1` as a single JSON line, creating parent directories
 /// when needed. Missing files start at seq 1.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "append_event mirrors the persisted StageEvent fields in one call"
+)]
 pub fn append_event(
     path: &Path,
     category: EventCategory,

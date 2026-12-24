@@ -1,4 +1,10 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#![cfg_attr(
+    test,
+    expect(
+        clippy::unwrap_used,
+        reason = "integration test helpers unwrap MCP fixture transport and temp roots"
+    )
+)]
 
 use serde_json::{json, Value};
 use stage_core::mode::ModeId;

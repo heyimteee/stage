@@ -1,5 +1,11 @@
+#![cfg_attr(
+    all(test, feature = "fake-backend"),
+    expect(
+        clippy::unwrap_used,
+        reason = "integration test helpers unwrap daemon CLI fixtures, sockets and temp roots"
+    )
+)]
 #![cfg(feature = "fake-backend")]
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use serde_json::Value;
 use stage_core::mode::ModeId;

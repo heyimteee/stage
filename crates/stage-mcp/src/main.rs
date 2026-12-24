@@ -4,12 +4,12 @@ use clap::{Parser, Subcommand};
 use serde_json::{json, Map, Value};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use stage_core::api::{self, OperationDescriptor, PROTOCOL_VERSION};
+use stage_core::api::{self, OperationDescriptor};
 use stage_core::error::{
     CleanupReport, ErrorCode, ErrorEnvelope, PartialState, Phase, RunContext, StageError,
 };
@@ -559,14 +559,4 @@ fn main() -> ExitCode {
             }
         }
     }
-}
-
-#[allow(dead_code)]
-fn _assert_socket_path(path: &Path) -> &Path {
-    path
-}
-
-#[allow(dead_code)]
-fn _assert_protocol() -> u64 {
-    PROTOCOL_VERSION
 }

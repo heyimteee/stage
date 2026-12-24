@@ -1,4 +1,10 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#![cfg_attr(
+    test,
+    expect(
+        clippy::unwrap_used,
+        reason = "integration test temp-root helper unwraps system clock and directory creation"
+    )
+)]
 
 use serde_json::json;
 use stage_core::api::IdempotencyScope;

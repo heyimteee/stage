@@ -221,7 +221,10 @@ pub struct ProfileDiff {
 
 const VERIFIED_MACOS_BUILD: &str = "26B131";
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "catalog entries are declared as flat static rows mirroring catalog columns"
+)]
 fn catalog_entry(
     id: &str,
     name: &str,

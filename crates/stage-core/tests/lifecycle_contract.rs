@@ -1,5 +1,3 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
 use serde_json::Value;
 use stage_core::error::{ErrorClass, ErrorCode, Phase};
 use stage_core::lifecycle::{

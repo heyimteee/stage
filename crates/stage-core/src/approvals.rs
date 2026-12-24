@@ -171,7 +171,10 @@ fn write_requests(path: &Path, requests: &[ApprovalRequest]) -> Result<()> {
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "approval request creation mirrors the persisted approval request fields"
+)]
 pub fn create_request(
     path: &Path,
     stage: &str,

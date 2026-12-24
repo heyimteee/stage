@@ -187,6 +187,12 @@ pub const RULES: &[Rule] = &[
         include_policy_crate: true,
         matcher: rule_workspace_lints,
     },
+    Rule {
+        id: "expect-ratchet",
+        description: "lint expectation attributes are ratchet-only and must not grow",
+        include_policy_crate: true,
+        matcher: rule_expect_ratchet,
+    },
 ];
 
 pub fn scan_rule(rule: &Rule, repo: &Repo) -> Findings {
@@ -2465,6 +2471,43 @@ fn rule_workspace_lints(_repo: &Repo, file: &RepoFile) -> Vec<String> {
     match_workspace_lints(&file.path, &file.text)
 }
 
+fn rule_expect_ratchet(_repo: &Repo, file: &RepoFile) -> Vec<String> {
+    if !file.path.starts_with("crates/") || !file.path.ends_with(".rs") {
+        return Vec::new();
+    }
+    let Ok(parsed) = syn::parse_file(&file.text) else {
+        return vec![String::from("parse-error")];
+    };
+    struct Counter {
+        count: usize,
+    }
+    impl Counter {
+        fn count_attr(&mut self, attr: &syn::Attribute) {
+            if attr.path().is_ident("expect") {
+                self.count += 1;
+            } else if attr.path().is_ident("cfg_attr") {
+                if let Ok(metas) = attr.parse_args_with(
+                    syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+                ) {
+                    for meta in metas.into_iter().skip(1) {
+                        if meta.path().is_ident("expect") {
+                            self.count += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    impl<'ast> syn::visit::Visit<'ast> for Counter {
+        fn visit_attribute(&mut self, attr: &'ast syn::Attribute) {
+            self.count_attr(attr);
+        }
+    }
+    let mut counter = Counter { count: 0 };
+    syn::visit::Visit::visit_file(&mut counter, &parsed);
+    vec![String::from("expect-attribute"); counter.count]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3062,6 +3105,33 @@ mod durable_policy_tests {
             text: String::from("fn real(){ let _ = ObservationSource::HostProbe; }"),
         };
         assert!(rule_simulated_backend_claims(&repo, &real).is_empty());
+    }
+
+    #[test]
+    fn expect_ratchet_counts_expect_attributes_but_not_method_calls() {
+        let repo = Repo {
+            files: Vec::new(),
+            paths: BTreeSet::new(),
+        };
+        let file = RepoFile {
+            path: String::from("crates/stage-engine/src/engine.rs"),
+            text: String::from(
+                "#![expect(clippy::expect_used, reason = \"fixture crate\")]\n#[expect(clippy::unwrap_used, reason = \"fixture\")]\nfn one() {}\n#[cfg_attr(test, expect(clippy::panic, reason = \"fixture cfg\"))]\nfn two() { let _ = Some(1).expect(\"method call\"); }\n",
+            ),
+        };
+        let findings = rule_expect_ratchet(&repo, &file);
+        assert_eq!(findings.len(), 3);
+        assert!(findings.iter().all(|item| item == "expect-attribute"));
+        let method_only = RepoFile {
+            path: String::from("crates/stage-engine/src/engine.rs"),
+            text: String::from("fn x() { let _ = Some(1).expect(\"method call\"); }"),
+        };
+        assert!(rule_expect_ratchet(&repo, &method_only).is_empty());
+        let non_rust = RepoFile {
+            path: String::from("docs/example.md"),
+            text: String::from("#[expect(clippy::unwrap_used, reason = \"docs\")]"),
+        };
+        assert!(rule_expect_ratchet(&repo, &non_rust).is_empty());
     }
 }
 

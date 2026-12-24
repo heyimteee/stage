@@ -932,7 +932,6 @@ pub struct RunEvent {
 }
 
 impl RunEvent {
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         run_id: impl Into<String>,
         stage: impl Into<String>,
@@ -1416,7 +1415,10 @@ impl BundleWriter {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "artifact recording captures identity, source, privacy and stored bytes together"
+    )]
     pub fn add_artifact(
         &self,
         test_id: Option<&str>,
@@ -1456,7 +1458,6 @@ impl BundleWriter {
         Ok(record)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn add_visual_artifact(
         &self,
         test_id: Option<&str>,
@@ -1532,7 +1533,10 @@ impl BundleWriter {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "sealing writes the run documents together with the writer identity in one transaction"
+    )]
     fn seal_inner(
         self,
         run: &RunRecord,

@@ -1,4 +1,10 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#![cfg_attr(
+    test,
+    expect(
+        clippy::expect_used,
+        reason = "integration test helpers expect fixture project paths"
+    )
+)]
 
 use serde_json::Value;
 use stage_core::error::ErrorCode;

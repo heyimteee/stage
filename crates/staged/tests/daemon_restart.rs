@@ -1,5 +1,12 @@
+#![cfg_attr(
+    all(test, feature = "fake-backend"),
+    expect(
+        clippy::unwrap_used,
+        clippy::panic,
+        reason = "integration test helpers unwrap daemon restart fixtures, pipes and sockets"
+    )
+)]
 #![cfg(feature = "fake-backend")]
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use serde_json::{json, Value};
 use std::fs;

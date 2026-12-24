@@ -1,4 +1,10 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#![cfg_attr(
+    test,
+    expect(
+        clippy::unwrap_used,
+        reason = "integration test helpers unwrap lock fixtures and temp roots"
+    )
+)]
 
 use serde_json::Value;
 use stage_core::error::{ErrorClass, ErrorCode};

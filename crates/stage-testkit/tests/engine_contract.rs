@@ -1,4 +1,11 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#![cfg_attr(
+    test,
+    expect(
+        clippy::unwrap_used,
+        clippy::panic,
+        reason = "integration test helpers unwrap fixture setup and panic on invariant failures"
+    )
+)]
 
 use serde_json::Value;
 use stage_core::evidence_v2::{verify_bundle, RunResult, TestStatus};
@@ -4067,7 +4074,10 @@ fn matrix_fixture_tracked(
 type MatrixHook = Arc<dyn Fn(&str, stage_core::durable::DurableWriteClass) + Send + Sync>;
 
 #[derive(Debug)]
-#[allow(clippy::large_enum_variant)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "matrix result enum mirrors heterogeneous operation results for reporting"
+)]
 enum MatrixActionResult {
     Run(Result<stage_engine::engine::RunOutcome, stage_core::error::StageError>),
     Recover(Result<stage_engine::engine::RecoveryReport, stage_core::error::StageError>),
