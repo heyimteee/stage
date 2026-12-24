@@ -1,5 +1,10 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-#![allow(clippy::result_large_err)]
+#![cfg_attr(
+    test,
+    expect(
+        clippy::unwrap_used,
+        reason = "integration test helpers unwrap MCP fixture transport and temp roots"
+    )
+)]
 
 use serde_json::{json, Value};
 use stage_core::mode::ModeId;
@@ -16,6 +21,7 @@ use std::sync::Arc;
 
 struct McpHarness {
     root: PathBuf,
+    _root_guard: stage_test_support::ShortTempRoot,
     child: Child,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
@@ -29,7 +35,6 @@ impl Drop for McpHarness {
         if let Some(daemon) = self.daemon.take() {
             daemon.stop();
         }
-        stage_testkit::cleanup_temp_root(&self.root);
     }
 }
 
@@ -56,8 +61,9 @@ fn start_mcp(name: &str) -> McpHarness {
     start_mcp_with(name, |_root, _config| {})
 }
 
-fn start_mcp_with(name: &str, configure: impl FnOnce(&Path, &mut DaemonConfig)) -> McpHarness {
-    let root = stage_testkit::short_socket_root(name);
+fn start_mcp_with(_name: &str, configure: impl FnOnce(&Path, &mut DaemonConfig)) -> McpHarness {
+    let root_guard = stage_test_support::short_temp_root().unwrap();
+    let root = root_guard.path().to_path_buf();
     let roots = EngineRoots::under(&root);
     stage_testkit::assert_short_socket_path(&roots.runtime_root.join("control.sock"));
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
@@ -101,6 +107,7 @@ fn start_mcp_with(name: &str, configure: impl FnOnce(&Path, &mut DaemonConfig)) 
     let stdout = BufReader::new(child.stdout.take().unwrap());
     McpHarness {
         root,
+        _root_guard: root_guard,
         child,
         stdin,
         stdout,
@@ -200,6 +207,7 @@ tests:
 
 #[test]
 fn mcp_stdio_initialize_tools_pagination_schemas_annotations_and_exclusions() {
+    let _watchdog = stage_test_support::test_watchdog!();
     let mut h = start_mcp("conformance");
     let init = h.request(
         1,
@@ -353,6 +361,7 @@ fn mcp_stdio_initialize_tools_pagination_schemas_annotations_and_exclusions() {
 
 #[test]
 fn mcp_tools_call_shared_envelopes_managed_run_and_structured_errors() {
+    let _watchdog = stage_test_support::test_watchdog!();
     let mut h = start_mcp("tools");
     h.request(
         1,
@@ -485,6 +494,7 @@ fn mcp_tools_call_shared_envelopes_managed_run_and_structured_errors() {
 
 #[test]
 fn mcp_structured_content_redacts_configured_account_secret_and_paths() {
+    let _watchdog = stage_test_support::test_watchdog!();
     use stage_core::redact::Redactor;
     let mut h = start_mcp_with("redaction", |root, config| {
         config.redactor = Some(
@@ -592,7 +602,9 @@ fn mcp_structured_content_redacts_configured_account_secret_and_paths() {
 
 #[test]
 fn mcp_bad_config_fails_with_canonical_redacted_error() {
-    let root = stage_testkit::short_socket_root("mcpbadcfg");
+    let _watchdog = stage_test_support::test_watchdog!();
+    let root_guard = stage_test_support::short_temp_root().unwrap();
+    let root = root_guard.path().to_path_buf();
     let bad = root.join("bad.toml");
     fs::write(&bad, "not = [valid toml").unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_stage-mcp"))

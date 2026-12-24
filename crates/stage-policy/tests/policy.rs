@@ -1,4 +1,10 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#![cfg_attr(
+    test,
+    expect(
+        clippy::expect_used,
+        reason = "integration test helper expects the workspace root layout"
+    )
+)]
 
 use std::collections::BTreeSet;
 use std::path::Path;

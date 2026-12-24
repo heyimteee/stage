@@ -17,6 +17,7 @@ permissions:
 jobs:
   ci:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
@@ -25,10 +26,16 @@ jobs:
       - run: cargo clippy --workspace --all-targets --features fake-backend -- -D warnings
       - run: cargo test --workspace
       - run: cargo test --workspace --features fake-backend
+      - run: bash dev/test-target-guard.sh
 
-  macos-locks:
+  macos:
     runs-on: macos-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test -p stage-engine --test locks_contract --test cross_process_locks_contract --test supervisor_contract --test process_ledger_contract
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo clippy --workspace --all-targets --features stage/fake-backend,staged/fake-backend -- -D warnings
+      - run: cargo test --workspace
+      - run: cargo test --workspace --features stage/fake-backend,staged/fake-backend

@@ -97,12 +97,7 @@ impl RuntimeStore {
 
     fn save_inner(&self, runtime: &StageRuntime) -> Result<(), StageError> {
         let parent = self.path.parent().unwrap_or_else(|| Path::new("."));
-        fs::create_dir_all(parent).map_err(|error| {
-            state_error(format!(
-                "create state directory {}: {error}",
-                parent.display()
-            ))
-        })?;
+        stage_platform::store::ensure_private_dir(parent)?;
         if let Some(grandparent) = parent.parent() {
             if grandparent.exists() {
                 fsync_parent_dir(grandparent)?;
@@ -175,3 +170,7 @@ impl RuntimeStore {
         Ok(())
     }
 }
+
+/// Functions in this module that own durable writes and emit exactly one observation per write.
+#[doc(hidden)]
+pub const DURABLE_PRIMITIVES: &[&str] = &["save_inner"];

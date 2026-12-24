@@ -1,27 +1,21 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#![cfg_attr(
+    test,
+    expect(
+        clippy::unwrap_used,
+        reason = "integration test helpers unwrap process ledger fixtures and temp roots"
+    )
+)]
 
 use stage_engine::platform::{ProcessProbe, SystemProcessProbe};
 use stage_engine::supervisor::{ProcessKind, ProcessLedger, ProcessLedgerRecord};
 use std::fs;
 use std::os::unix::process::CommandExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
-fn temp_root(name: &str) -> PathBuf {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let seq = COUNTER.fetch_add(1, Ordering::SeqCst);
-    let root = std::env::temp_dir().join(format!(
-        "stage-ledger-{name}-{}-{nanos}-{seq}",
-        std::process::id()
-    ));
-    fs::create_dir_all(&root).unwrap();
-    root
+fn temp_root(_name: &str) -> stage_test_support::ShortTempRoot {
+    stage_test_support::short_temp_root().unwrap()
 }
 
 fn spawn_group_sleeper() -> std::process::Child {

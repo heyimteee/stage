@@ -1,5 +1,3 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
 use stage_core::config::{Config, Mac, ShadowConfig, Stage};
 use stage_platform::config::redactor_for_config;
 use std::fs;

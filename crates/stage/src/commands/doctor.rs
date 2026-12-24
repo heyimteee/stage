@@ -1,7 +1,6 @@
 use crate::*;
 use std::os::unix::fs::FileTypeExt;
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn cmd_doctor(
     cli: &Cli,
     offline: bool,
@@ -499,7 +498,7 @@ pub(crate) fn cmd_doctor(
             "events.retention",
             "events",
             error.code,
-            error.message,
+            error.message.clone(),
             "Inspect the events log and state file for corruption.",
         )),
     }
@@ -894,17 +893,17 @@ pub(crate) fn cmd_doctor(
         if let Some(out) = bundle_out {
             let redactor = configured_redactor();
             let log_tail = stage_platform::evidence_ops::read_ndjson_tail(&daemon_log_path, 50)
-                .map_err(|error| anyhow!(error.message))?;
+                .map_err(|error| anyhow!(error.message.clone()))?;
             let stable_timestamp =
                 stage_platform::evidence_ops::deterministic_evidence_timestamp(&evidence_root)
-                    .map_err(|error| anyhow!(error.message))?;
+                    .map_err(|error| anyhow!(error.message.clone()))?;
             let (entries, redacted_fields) = stage_platform::evidence_ops::doctor_bundle_entries(
                 &report_for_bundle,
                 redactor,
                 stable_timestamp,
                 log_tail,
             )
-            .map_err(|error| anyhow!(error.message))?;
+            .map_err(|error| anyhow!(error.message.clone()))?;
             let target = if out.to_string_lossy().ends_with('/') || out.is_dir() {
                 out.join("doctor.stage-diag.tar.gz")
             } else {
@@ -912,12 +911,12 @@ pub(crate) fn cmd_doctor(
             };
             let bytes =
                 stage_platform::evidence_archive::write_diagnostic_archive(&target, entries)
-                    .map_err(|error| anyhow!(error.message))?;
+                    .map_err(|error| anyhow!(error.message.clone()))?;
             let pruned = stage_platform::evidence_ops::prune_doctor_bundles(
                 &evidence_root,
                 stage_platform::evidence_ops::RETENTION_DOCTOR_BUNDLES,
             )
-            .map_err(|error| anyhow!(error.message))?;
+            .map_err(|error| anyhow!(error.message.clone()))?;
             object.insert(
                 String::from("bundle"),
                 json!({

@@ -27,7 +27,6 @@ pub(crate) fn backend_unavailable_error(
     error
 }
 
-#[allow(clippy::result_large_err)]
 pub(crate) fn select_backend(
     backend: Option<&str>,
     mode: ModeId,

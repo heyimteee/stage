@@ -1,4 +1,12 @@
-#![allow(clippy::result_large_err)]
+/// Functions in this module that own durable writes and emit exactly one observation per write.
+#[doc(hidden)]
+pub const DURABLE_PRIMITIVES: &[&str] = &[
+    "open_private_file_inner",
+    "write_holder_atomic_inner",
+    "remove_file_if_present_inner",
+    "write_lock_holder_inner",
+    "clear_lock_file_inner",
+];
 
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions, TryLockError};
@@ -344,8 +352,7 @@ fn open_private_file_inner(path: &Path, create_parent: bool) -> Result<File, Sta
     if create_parent {
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)
-                    .map_err(|error| io_error(format!("create lock directory: {error}")))?;
+                stage_platform::store::ensure_private_dir(parent)?;
             }
         }
     }
@@ -387,8 +394,7 @@ fn write_holder_atomic(path: &Path, value: &impl Serialize) -> Result<(), StageE
 fn write_holder_atomic_inner(path: &Path, value: &impl Serialize) -> Result<(), StageError> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)
-                .map_err(|error| io_error(format!("create lock directory: {error}")))?;
+            stage_platform::store::ensure_private_dir(parent)?;
         }
     }
     let mut text = serde_json::to_string_pretty(value)
@@ -653,7 +659,10 @@ impl HostLease {
             .and_then(|guard| guard.as_ref().and_then(|file| file.try_clone().ok()))
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "lease acquisition records owner, holder, stage, reason, ttl and probe in one call"
+    )]
     pub fn acquire(
         &self,
         owner: &str,

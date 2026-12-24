@@ -1,4 +1,10 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#![cfg_attr(
+    test,
+    expect(
+        clippy::expect_used,
+        reason = "integration test helpers expect fixture project paths"
+    )
+)]
 
 use serde_json::Value;
 use stage_core::error::ErrorCode;
@@ -11,24 +17,10 @@ use stage_project::{
     read_lockfile, write_lockfile,
 };
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::path::Path;
 
-static COUNTER: AtomicU64 = AtomicU64::new(0);
-
-fn temp_root(name: &str) -> PathBuf {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_nanos())
-        .unwrap_or(0);
-    let seq = COUNTER.fetch_add(1, Ordering::SeqCst);
-    let root = std::env::temp_dir().join(format!(
-        "stage-project-{name}-{}-{nanos}-{seq}",
-        std::process::id()
-    ));
-    fs::create_dir_all(&root).expect("temp root");
-    root
+fn temp_root(_name: &str) -> stage_test_support::ShortTempRoot {
+    stage_test_support::short_temp_root().expect("short temp root")
 }
 
 fn cleanup(root: &Path) {
@@ -609,8 +601,12 @@ fn discovery_respects_explicit_env_precedence_ambiguity_and_git_root() {
     let found_both =
         discover_with(Some(&repo.join("Stagefile.yaml")), Some(&explicit), &nested).unwrap();
     assert_eq!(found_both.path, repo.join("Stagefile.yaml"));
+    if fs::hard_link(repo.join("Stagefile.yaml"), repo.join("stagefile.yaml")).is_ok() {
+        let same_file = discover_with(None, None, &nested).unwrap();
+        assert_eq!(same_file.path, repo.join("Stagefile.yaml"));
+    }
     fs::write(
-        repo.join("stagefile.yaml"),
+        repo.join("Stagefile.yml"),
         "version: 1\nname: demo\ntests: []\n",
     )
     .unwrap();

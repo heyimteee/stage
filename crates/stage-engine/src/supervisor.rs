@@ -1,5 +1,3 @@
-#![allow(clippy::result_large_err)]
-
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
@@ -179,8 +177,7 @@ impl ProcessLedger {
     fn append_inner(&self, record: &ProcessLedgerRecord) -> Result<(), StageError> {
         if let Some(parent) = self.path.parent() {
             if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)
-                    .map_err(|error| ledger_error(format!("create ledger directory: {error}")))?;
+                stage_platform::store::ensure_private_dir(parent)?;
             }
         }
         repair_ledger_tail(&self.path)?;
@@ -537,8 +534,7 @@ fn create_output(path: &Path) -> Result<File, StageError> {
 
 fn create_output_inner(path: &Path) -> Result<File, StageError> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|error| command_error(format!("create process log directory: {error}")))?;
+        stage_platform::store::ensure_private_dir(parent)?;
     }
     let file = File::create(path)
         .map_err(|error| command_error(format!("create process log file: {error}")))?;
@@ -934,3 +930,13 @@ impl ProcessSupervisor for LocalSupervisor {
         })
     }
 }
+
+/// Functions in this module that own durable writes and emit exactly one observation per write.
+#[doc(hidden)]
+pub const DURABLE_PRIMITIVES: &[&str] = &[
+    "repair_ledger_tail_inner",
+    "append_inner",
+    "stop_live_with_records",
+    "create_output_inner",
+    "write_output_inner",
+];

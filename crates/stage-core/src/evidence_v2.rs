@@ -1,5 +1,4 @@
 //! Evidence v2 schema, atomic staged writer, integrity sealing and staging recovery.
-#![allow(clippy::result_large_err)]
 
 use chrono::DateTime;
 use serde::{Deserialize, Serialize};
@@ -954,7 +953,6 @@ pub struct RunEvent {
 }
 
 impl RunEvent {
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         run_id: impl Into<String>,
         stage: impl Into<String>,
@@ -1230,34 +1228,10 @@ fn safe_relative(path: &str) -> bool {
     components > 0 && !path.ends_with('/')
 }
 
-fn ensure_dir(path: &Path) -> Result<(), StageError> {
-    durable::tag(
-        "evidence.ensure_dir",
-        DurableWriteClass::Authoritative,
-        ensure_dir_inner(path),
-    )
-}
-
-fn ensure_dir_inner(path: &Path) -> Result<(), StageError> {
-    if path.is_dir() {
-        return Ok(());
-    }
-    let mut builder = fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    match builder.create(path) {
-        Ok(()) => {
-            durable::observe("evidence.ensure_dir", DurableWriteClass::Authoritative)
-                .map_err(|error| write_error(format!("create directory: {error}")))?;
-            Ok(())
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && path.is_dir() => Ok(()),
-        Err(error) => Err(write_error(format!("create directory: {error}"))),
-    }
+/// Canonical staging directory for a run. Callers must prepare this directory with a private
+/// directory primitive before creating a bundle writer.
+pub fn staging_path(evidence_root: &Path, run_id: &str) -> PathBuf {
+    evidence_root.join("staging").join(run_id)
 }
 
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), StageError> {
@@ -1276,7 +1250,6 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), StageError> {
 
 fn write_atomic_inner(path: &Path, bytes: &[u8], boundary: &str) -> Result<(), StageError> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    ensure_dir(parent)?;
     let file_name = path
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
@@ -1389,13 +1362,12 @@ impl BundleWriter {
         if run_id.is_empty() || !safe_relative(run_id) || run_id.contains('/') {
             return Err(write_error("invalid run_id for staging directory"));
         }
-        let staging_dir = evidence_root.join("staging").join(run_id);
-        if staging_dir.exists() {
+        let staging_dir = staging_path(evidence_root, run_id);
+        if !staging_dir.is_dir() {
             return Err(write_error(format!(
-                "staging directory already exists for {run_id}"
+                "staging directory was not prepared for {run_id}"
             )));
         }
-        ensure_dir(&staging_dir)?;
         let writer = Self {
             evidence_root: evidence_root.to_path_buf(),
             staging_dir,
@@ -1674,7 +1646,10 @@ impl BundleWriter {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "artifact recording captures identity, source, privacy and stored bytes together"
+    )]
     pub fn add_artifact(
         &self,
         test_id: Option<&str>,
@@ -1714,7 +1689,6 @@ impl BundleWriter {
         Ok(record)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn add_visual_artifact(
         &self,
         test_id: Option<&str>,
@@ -1790,7 +1764,10 @@ impl BundleWriter {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "sealing writes the run documents together with the writer identity in one transaction"
+    )]
     fn seal_inner(
         self,
         run: &RunRecord,
@@ -1898,7 +1875,6 @@ impl BundleWriter {
             fsync_dir(&self.staging_dir),
         )?;
         let parent = self.evidence_root.join("runs").join(self.mode.as_str());
-        ensure_dir(&parent)?;
         let final_path = parent.join(&self.run_id);
         if final_path.exists() {
             return Err(write_error(format!(
@@ -2516,7 +2492,7 @@ fn invalid_summary(
         trust: String::from("unknown"),
         summary: None,
         integrity: String::from("unknown"),
-        error: Some(error.message),
+        error: Some(error.message.clone()),
     }
 }
 
@@ -2721,11 +2697,23 @@ fn recover_one_staging(
     run_id: &str,
     now_unix: u64,
     stale_after_secs: u64,
+    ensure_dir: &dyn Fn(&Path) -> Result<(), StageError>,
 ) -> Result<Option<RecoveredStaging>, StageError> {
-    durable::tag(
+    recover_one_staging_inner(
+        evidence_root,
+        staging,
+        run_id,
+        now_unix,
+        stale_after_secs,
+        ensure_dir,
+    )
+}
+
+fn recover_write_error(error: StageError) -> StageError {
+    durable::tag_error(
+        error,
         "evidence.recover_rename",
         DurableWriteClass::Authoritative,
-        recover_one_staging_inner(evidence_root, staging, run_id, now_unix, stale_after_secs),
     )
 }
 
@@ -2735,6 +2723,7 @@ fn recover_one_staging_inner(
     run_id: &str,
     now_unix: u64,
     stale_after_secs: u64,
+    ensure_dir: &dyn Fn(&Path) -> Result<(), StageError>,
 ) -> Result<Option<RecoveredStaging>, StageError> {
     let existing_run = fs::read_to_string(staging.join("run.json"))
         .ok()
@@ -2856,6 +2845,7 @@ fn recover_one_staging_inner(
             });
     let artifacts = artifacts_existing.unwrap_or_else(|| ArtifactManifest::new(run_id, Vec::new()));
 
+    ensure_dir(&staging.join("artifacts"))?;
     write_json_atomic(&staging.join("run.json"), &run)?;
     write_json_atomic(&staging.join("fingerprint.json"), &fingerprint)?;
     write_json_atomic(&staging.join("provenance.json"), &provenance)?;
@@ -2912,37 +2902,63 @@ fn recover_one_staging_inner(
 
     let mode_marker = staging.join(".mode");
     if mode_marker.exists() {
-        fs::remove_file(&mode_marker)
-            .map_err(|error| write_error(format!("remove staging mode marker: {error}")))?;
+        fs::remove_file(&mode_marker).map_err(|error| {
+            recover_write_error(write_error(format!("remove staging mode marker: {error}")))
+        })?;
     }
     let existing_integrity = staging.join("integrity.json");
     if existing_integrity.exists() {
         fs::remove_file(&existing_integrity).map_err(|error| {
-            write_error(format!(
+            recover_write_error(write_error(format!(
                 "remove previous staging integrity manifest: {error}"
-            ))
+            )))
         })?;
     }
     let integrity = compute_integrity(staging)?;
     write_json_atomic(&existing_integrity, &integrity)?;
-    sync_bundle_files(staging)?;
-    fsync_dir(staging)?;
+    durable::tag(
+        "evidence.recover_rename",
+        DurableWriteClass::Authoritative,
+        sync_bundle_files(staging),
+    )?;
+    durable::tag(
+        "evidence.recover_rename",
+        DurableWriteClass::Authoritative,
+        fsync_dir(staging),
+    )?;
     ensure_dir(&destination_dir)?;
     if let Err(error) = fs::rename(staging, &destination) {
-        return Err(write_error(format!(
+        return Err(recover_write_error(write_error(format!(
             "publish recovered staging bundle: {error}"
-        )));
+        ))));
     }
-    durable::observe("evidence.recover_rename", DurableWriteClass::Authoritative)
-        .map_err(|error| write_error(format!("publish recovered staging bundle: {error}")))?;
+    durable::observe("evidence.recover_rename", DurableWriteClass::Authoritative).map_err(
+        |error| {
+            recover_write_error(write_error(format!(
+                "publish recovered staging bundle: {error}"
+            )))
+        },
+    )?;
     mark_read_only_tree(&destination)?;
-    fsync_dir(&destination_dir)?;
+    durable::tag(
+        "evidence.recover_rename",
+        DurableWriteClass::Authoritative,
+        fsync_dir(&destination_dir),
+    )?;
     if let Some(parent) = destination_dir.parent() {
-        fsync_dir(parent)?;
+        durable::tag(
+            "evidence.recover_rename",
+            DurableWriteClass::Authoritative,
+            fsync_dir(parent),
+        )?;
     }
     if let Some(staging_parent) = staging.parent() {
         if staging_parent.exists() {
-            fsync_dir(staging_parent)?;
+            durable::tag(
+                "evidence.recover_rename",
+                DurableWriteClass::Authoritative,
+                fsync_dir(staging_parent),
+            )?;
         }
     }
     Ok(Some(RecoveredStaging {
@@ -2964,6 +2980,7 @@ pub fn recover_staging(
     evidence_root: &Path,
     now_unix: u64,
     stale_after_secs: u64,
+    ensure_dir: &dyn Fn(&Path) -> Result<(), StageError>,
 ) -> Result<Vec<RecoveredStaging>, StageError> {
     let staging_root = evidence_root.join("staging");
     let entries = match fs::read_dir(&staging_root) {
@@ -2985,11 +3002,26 @@ pub fn recover_staging(
         else {
             continue;
         };
-        if let Some(item) =
-            recover_one_staging(evidence_root, &staging, &name, now_unix, stale_after_secs)?
-        {
+        if let Some(item) = recover_one_staging(
+            evidence_root,
+            &staging,
+            &name,
+            now_unix,
+            stale_after_secs,
+            ensure_dir,
+        )? {
             recovered.push(item);
         }
     }
     Ok(recovered)
 }
+
+/// Functions in this module that own durable writes and emit exactly one observation per write.
+#[doc(hidden)]
+pub const DURABLE_PRIMITIVES: &[&str] = &[
+    "write_atomic_inner",
+    "flush_events_inner",
+    "seal_inner",
+    "mark_read_only_tree_inner",
+    "recover_one_staging_inner",
+];

@@ -1,4 +1,3 @@
-#![allow(clippy::result_large_err)]
 //! Centralized durable filesystem primitives for stage-owned private state and user outputs.
 //!
 //! Every mutating primitive calls the durable observation seam exactly once on success so
@@ -45,17 +44,47 @@ fn set_file_mode(_file: &File, _mode: u32) -> Result<(), StageError> {
     Ok(())
 }
 
-#[cfg(unix)]
-fn create_private_dir(path: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::DirBuilderExt;
-    let mut builder = fs::DirBuilder::new();
-    builder.mode(0o700);
-    builder.create(path)
-}
-
 #[cfg(not(unix))]
 fn create_private_dir(path: &Path) -> std::io::Result<()> {
     fs::DirBuilder::new().create(path)
+}
+
+fn private_dir_violation(
+    path: &Path,
+    component: &Path,
+    violation: impl Into<String>,
+) -> StageError {
+    let violation = violation.into();
+    let message = if path == component {
+        format!(
+            "private directory '{}' rejected: {violation}",
+            path.display()
+        )
+    } else {
+        format!(
+            "private directory '{}' rejected at '{}': {violation}",
+            path.display(),
+            component.display()
+        )
+    };
+    StageError::new(ErrorCode::HostIoError, Phase::Preflight, message)
+}
+
+fn private_dir_io(
+    path: &Path,
+    component: &Path,
+    action: &str,
+    error: std::io::Error,
+) -> StageError {
+    StageError::new(
+        ErrorCode::HostIoError,
+        Phase::Report,
+        format!(
+            "private directory '{}' at '{}': {action}: {error}",
+            path.display(),
+            component.display()
+        ),
+    )
 }
 
 /// Create a stage-owned private directory tree with 0700 on newly created components only.
@@ -72,15 +101,310 @@ fn ensure_private_dir_class(path: &Path, class: DurableWriteClass) -> Result<(),
     )
 }
 
+/// Re-validate an existing private directory and its full ancestor chain without creating,
+/// chmodding or observing anything. Used immediately before security-sensitive binds/writes.
+pub fn verify_private_dir(path: &Path) -> Result<(), StageError> {
+    walk_private_dir(path, DurableWriteClass::Authoritative, false)
+}
+
+#[cfg(unix)]
+fn private_dir_decision(owner_uid: u32, mode: u32, euid: u32) -> Result<(), String> {
+    let mode = mode & 0o7777;
+    if owner_uid != euid {
+        return Err(format!(
+            "is owned by uid {owner_uid} but expected euid {euid}"
+        ));
+    }
+    if mode & 0o077 != 0 {
+        return Err(format!(
+            "has group/other permission bits (mode {mode:04o}); expected 0700"
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn ancestor_decision(owner_uid: u32, mode: u32, euid: u32) -> Result<(), String> {
+    let mode = mode & 0o7777;
+    if owner_uid != euid && owner_uid != 0 {
+        return Err(format!(
+            "is owned by uid {owner_uid}, not euid {euid} or root"
+        ));
+    }
+    if mode & 0o022 != 0 && mode & 0o1000 == 0 {
+        return Err(format!(
+            "has group/other write permission bits without sticky protection (mode {mode:04o})"
+        ));
+    }
+    Ok(())
+}
+
+/// Pure decision for a private root: owned by euid and no group/other permission bits.
+pub fn private_dir_allowed(owner_uid: u32, mode: u32, euid: u32) -> bool {
+    private_dir_decision(owner_uid, mode, euid).is_ok()
+}
+
+/// Pure decision for an ancestor: owned by root or euid, and group/other-writable only when sticky.
+pub fn private_ancestor_allowed(owner_uid: u32, mode: u32, euid: u32) -> bool {
+    ancestor_decision(owner_uid, mode, euid).is_ok()
+}
+
+#[cfg(unix)]
+fn validate_private_dir(
+    input: &Path,
+    component: &Path,
+    metadata: &fs::Metadata,
+    euid: u32,
+) -> Result<(), StageError> {
+    use std::os::unix::fs::MetadataExt;
+    if metadata.file_type().is_symlink() {
+        return Err(private_dir_violation(
+            input,
+            component,
+            "is a symlink (symlinks are never followed)",
+        ));
+    }
+    if !metadata.file_type().is_dir() {
+        return Err(private_dir_violation(
+            input,
+            component,
+            "is not a directory",
+        ));
+    }
+    private_dir_decision(metadata.uid(), metadata.mode(), euid)
+        .map_err(|violation| private_dir_violation(input, component, violation))
+}
+
+/// The ancestor invariant: every ancestor of a private root must be owned by root or euid and
+/// must not be group/other-writable unless sticky. Then no other user can swap a component, so
+/// later path-based writes and binds are safe. Existing ancestors are never chmodded.
+#[cfg(unix)]
+fn validate_private_ancestor(
+    input: &Path,
+    component: &Path,
+    metadata: &fs::Metadata,
+    euid: u32,
+) -> Result<(), StageError> {
+    use std::os::unix::fs::MetadataExt;
+    if metadata.file_type().is_symlink() {
+        return Err(private_dir_violation(
+            input,
+            component,
+            "is a symlink (symlinks are never followed)",
+        ));
+    }
+    if !metadata.file_type().is_dir() {
+        return Err(private_dir_violation(
+            input,
+            component,
+            "is not a directory",
+        ));
+    }
+    ancestor_decision(metadata.uid(), metadata.mode(), euid)
+        .map_err(|violation| private_dir_violation(input, component, violation))
+}
+
+#[cfg(unix)]
+fn open_existing_component(
+    dir: &File,
+    name: &std::ffi::OsStr,
+    input: &Path,
+    component: &Path,
+) -> Result<Option<File>, StageError> {
+    use nix::fcntl::OFlag;
+    let flags = OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+    match nix::fcntl::openat(dir, name, flags, nix::sys::stat::Mode::empty()) {
+        Ok(fd) => Ok(Some(File::from(fd))),
+        Err(nix::errno::Errno::ENOENT) => Ok(None),
+        Err(error) => Err(open_component_error(dir, name, input, component, error)),
+    }
+}
+
+#[cfg(unix)]
+fn open_component_error(
+    dir: &File,
+    name: &std::ffi::OsStr,
+    input: &Path,
+    component: &Path,
+    error: nix::errno::Errno,
+) -> StageError {
+    use nix::fcntl::AtFlags;
+    use nix::sys::stat::{fstatat, SFlag};
+    let is_symlink = error == nix::errno::Errno::ELOOP
+        || (error == nix::errno::Errno::ENOTDIR
+            && fstatat(dir, name, AtFlags::AT_SYMLINK_NOFOLLOW)
+                .is_ok_and(|stat| stat.st_mode & SFlag::S_IFMT.bits() == SFlag::S_IFLNK.bits()));
+    if is_symlink {
+        private_dir_violation(
+            input,
+            component,
+            "is a symlink (symlinks are never followed)",
+        )
+    } else if error == nix::errno::Errno::ENOTDIR {
+        private_dir_violation(input, component, "is not a directory")
+    } else {
+        private_dir_io(
+            input,
+            component,
+            "open directory",
+            std::io::Error::from(error),
+        )
+    }
+}
+
+#[cfg(unix)]
+fn ensure_private_dir_inner(path: &Path, class: DurableWriteClass) -> Result<(), StageError> {
+    walk_private_dir(path, class, true)
+}
+
+#[cfg(unix)]
+fn walk_private_dir(
+    path: &Path,
+    class: DurableWriteClass,
+    create_missing: bool,
+) -> Result<(), StageError> {
+    use nix::fcntl::OFlag;
+    use nix::sys::stat::{mkdirat, Mode};
+    use std::ffi::OsString;
+    use std::path::Component;
+
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|error| private_dir_io(path, path, "resolve current directory", error))?
+            .join(path)
+    };
+    let mut names: Vec<OsString> = Vec::new();
+    let mut prefixes: Vec<PathBuf> = Vec::new();
+    let mut current = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            Component::RootDir => current.push(Path::new("/")),
+            Component::Normal(name) => {
+                current.push(name);
+                names.push(name.to_os_string());
+                prefixes.push(current.clone());
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                return Err(private_dir_violation(path, path, "contains '..' component"))
+            }
+            _ => {
+                return Err(private_dir_violation(
+                    path,
+                    path,
+                    "contains an unsupported path prefix",
+                ))
+            }
+        }
+    }
+    if names.is_empty() {
+        return Err(private_dir_violation(
+            path,
+            path,
+            "filesystem root is not a private directory",
+        ));
+    }
+    let euid = nix::unistd::geteuid().as_raw();
+    let root_path = Path::new("/");
+    let root_fd = nix::fcntl::open(
+        root_path,
+        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|error| {
+        private_dir_io(
+            path,
+            root_path,
+            "open filesystem root",
+            std::io::Error::from(error),
+        )
+    })?;
+    let mut dir = File::from(root_fd);
+    let root_meta = dir
+        .metadata()
+        .map_err(|error| private_dir_io(path, root_path, "stat filesystem root", error))?;
+    validate_private_ancestor(path, root_path, &root_meta, euid)?;
+
+    let mut created_any = false;
+    for (index, name) in names.iter().enumerate() {
+        let component = &prefixes[index];
+        let is_final = index + 1 == names.len();
+        let (child, created) =
+            match open_existing_component(&dir, name.as_os_str(), path, component)? {
+                Some(child) => (child, false),
+                None if !create_missing => {
+                    return Err(private_dir_violation(path, component, "does not exist"))
+                }
+                None => {
+                    let created =
+                        match mkdirat(&dir, name.as_os_str(), Mode::from_bits_truncate(0o700)) {
+                            Ok(()) => true,
+                            Err(nix::errno::Errno::EEXIST) => false,
+                            Err(mkdir_error) => {
+                                return Err(private_dir_io(
+                                    path,
+                                    component,
+                                    "create directory",
+                                    std::io::Error::from(mkdir_error),
+                                ))
+                            }
+                        };
+                    let Some(child) =
+                        open_existing_component(&dir, name.as_os_str(), path, component)?
+                    else {
+                        return Err(private_dir_io(
+                            path,
+                            component,
+                            "open created directory",
+                            std::io::Error::from_raw_os_error(nix::libc::ENOENT),
+                        ));
+                    };
+                    (child, created)
+                }
+            };
+        if created {
+            nix::sys::stat::fchmod(&child, Mode::from_bits_truncate(0o700)).map_err(|error| {
+                private_dir_io(
+                    path,
+                    component,
+                    "set private directory mode",
+                    std::io::Error::from(error),
+                )
+            })?;
+            created_any = true;
+        }
+        let metadata = child
+            .metadata()
+            .map_err(|error| private_dir_io(path, component, "stat directory", error))?;
+        if created || is_final {
+            validate_private_dir(path, component, &metadata, euid)?;
+        } else {
+            validate_private_ancestor(path, component, &metadata, euid)?;
+        }
+        dir = child;
+    }
+    if created_any {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                dir_sync(parent)?;
+            }
+        }
+        durable::observe("store.ensure_private_dir", class)
+            .map_err(|error| io_error("ensure private directory", error))?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
 fn ensure_private_dir_inner(path: &Path, class: DurableWriteClass) -> Result<(), StageError> {
     if path.exists() {
         if !path.is_dir() {
-            return Err(io_error(
-                "ensure private directory",
-                std::io::Error::new(
-                    std::io::ErrorKind::AlreadyExists,
-                    format!("'{}' exists and is not a directory", path.display()),
-                ),
+            return Err(private_dir_violation(
+                path,
+                path,
+                "exists and is not a directory",
             ));
         }
         return Ok(());
@@ -90,9 +414,7 @@ fn ensure_private_dir_inner(path: &Path, class: DurableWriteClass) -> Result<(),
     while !current.exists() {
         missing.push(current.clone());
         match current.parent() {
-            Some(parent) if !parent.as_os_str().is_empty() => {
-                current = parent.to_path_buf();
-            }
+            Some(parent) if !parent.as_os_str().is_empty() => current = parent.to_path_buf(),
             _ => break,
         }
     }
@@ -100,7 +422,7 @@ fn ensure_private_dir_inner(path: &Path, class: DurableWriteClass) -> Result<(),
         match create_private_dir(&dir) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(io_error("create private directory", error)),
+            Err(error) => return Err(private_dir_io(path, &dir, "create directory", error)),
         }
     }
     if let Some(parent) = path.parent() {
@@ -811,129 +1133,23 @@ fn open_lock_file_inner(path: &Path) -> Result<File, StageError> {
 /// durable write (or durable permission/mode transition) and calls the durable observation seam
 /// exactly once. `stage-policy` derives its allowlist from this one list instead of per-crate copies.
 #[doc(hidden)]
-pub const DURABLE_PRIMITIVES: &[(&str, &str)] = &[
-    (
-        "crates/stage-platform/src/store.rs",
-        "ensure_private_dir_inner",
-    ),
-    (
-        "crates/stage-platform/src/store.rs",
-        "write_atomic_private_inner",
-    ),
-    (
-        "crates/stage-platform/src/store.rs",
-        "write_atomic_private_stream_inner",
-    ),
-    (
-        "crates/stage-platform/src/store.rs",
-        "write_atomic_user_inner",
-    ),
-    (
-        "crates/stage-platform/src/store.rs",
-        "write_atomic_user_stream_inner",
-    ),
-    (
-        "crates/stage-platform/src/store.rs",
-        "append_bytes_private_inner",
-    ),
-    ("crates/stage-platform/src/store.rs", "sync_file_inner"),
-    (
-        "crates/stage-platform/src/store.rs",
-        "remove_file_if_exists_inner",
-    ),
-    (
-        "crates/stage-platform/src/store.rs",
-        "make_tree_writable_inner",
-    ),
-    (
-        "crates/stage-platform/src/store.rs",
-        "set_tree_read_only_inner",
-    ),
-    (
-        "crates/stage-platform/src/store.rs",
-        "remove_dir_all_if_exists_inner",
-    ),
-    ("crates/stage-platform/src/store.rs", "rename_file_inner"),
-    ("crates/stage-platform/src/store.rs", "truncate_file_inner"),
-    ("crates/stage-platform/src/store.rs", "lock_exclusive_inner"),
-    (
-        "crates/stage-platform/src/store.rs",
-        "try_lock_exclusive_inner",
-    ),
-    ("crates/stage-platform/src/store.rs", "lock_shared_inner"),
-    ("crates/stage-platform/src/store.rs", "open_lock_file_inner"),
-    (
-        "crates/stage-platform/src/unix.rs",
-        "set_file_permissions_inner",
-    ),
-    ("crates/stage-core/src/evidence_v2.rs", "ensure_dir_inner"),
-    ("crates/stage-core/src/evidence_v2.rs", "write_atomic_inner"),
-    ("crates/stage-core/src/evidence_v2.rs", "flush_events_inner"),
-    ("crates/stage-core/src/evidence_v2.rs", "seal_inner"),
-    (
-        "crates/stage-core/src/evidence_v2.rs",
-        "mark_read_only_tree_inner",
-    ),
-    (
-        "crates/stage-core/src/evidence_v2.rs",
-        "recover_one_staging_inner",
-    ),
-    (
-        "crates/stage-engine/src/journal.rs",
-        "repair_journal_tail_inner",
-    ),
-    (
-        "crates/stage-engine/src/journal.rs",
-        "ensure_journal_generation_unlocked",
-    ),
-    (
-        "crates/stage-engine/src/journal.rs",
-        "append_synced_unlocked",
-    ),
-    ("crates/stage-engine/src/journal.rs", "append"),
-    ("crates/stage-engine/src/journal.rs", "sync"),
-    (
-        "crates/stage-engine/src/journal.rs",
-        "compact_loaded_unlocked",
-    ),
-    (
-        "crates/stage-engine/src/journal.rs",
-        "materialize_from_journal",
-    ),
-    ("crates/stage-engine/src/journal.rs", "write_map"),
-    (
-        "crates/stage-engine/src/locks.rs",
-        "open_private_file_inner",
-    ),
-    (
-        "crates/stage-engine/src/locks.rs",
-        "write_holder_atomic_inner",
-    ),
-    (
-        "crates/stage-engine/src/locks.rs",
-        "remove_file_if_present_inner",
-    ),
-    (
-        "crates/stage-engine/src/locks.rs",
-        "write_lock_holder_inner",
-    ),
-    ("crates/stage-engine/src/locks.rs", "clear_lock_file_inner"),
-    (
-        "crates/stage-engine/src/supervisor.rs",
-        "repair_ledger_tail_inner",
-    ),
-    ("crates/stage-engine/src/supervisor.rs", "append_inner"),
-    (
-        "crates/stage-engine/src/supervisor.rs",
-        "stop_live_with_records",
-    ),
-    (
-        "crates/stage-engine/src/supervisor.rs",
-        "create_output_inner",
-    ),
-    (
-        "crates/stage-engine/src/supervisor.rs",
-        "write_output_inner",
-    ),
-    ("crates/stage-engine/src/state.rs", "save_inner"),
+pub const DURABLE_PRIMITIVES: &[&str] = &[
+    "ensure_private_dir_inner",
+    "walk_private_dir",
+    "write_atomic_private_inner",
+    "write_atomic_private_stream_inner",
+    "write_atomic_user_inner",
+    "write_atomic_user_stream_inner",
+    "append_bytes_private_inner",
+    "sync_file_inner",
+    "remove_file_if_exists_inner",
+    "remove_dir_all_if_exists_inner",
+    "make_tree_writable_inner",
+    "set_tree_read_only_inner",
+    "rename_file_inner",
+    "truncate_file_inner",
+    "lock_exclusive_inner",
+    "try_lock_exclusive_inner",
+    "lock_shared_inner",
+    "open_lock_file_inner",
 ];

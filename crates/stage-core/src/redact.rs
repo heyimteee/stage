@@ -287,8 +287,7 @@ impl Redactor {
         self.literal_needles()
             .iter()
             .map(|needle| needle.len())
-            .max()
-            .unwrap_or(0)
+            .fold(0, usize::max)
     }
 
     pub fn scrub_str(&self, text: &str) -> String {

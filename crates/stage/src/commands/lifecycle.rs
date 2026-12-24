@@ -46,7 +46,7 @@ pub(crate) fn expand_includes(f: &std::path::Path, depth: u32) -> Result<String>
 pub(crate) fn wait_runner(cfg: &Config, secs: u64) -> Result<()> {
     let start = Instant::now();
     loop {
-        match job::run(cfg, Mode::Readonly, "ping", "id -un\n", 20) {
+        match run_job(cfg, Mode::Readonly, "ping", "id -un\n", 20) {
             Ok(r) if r.rc == 0 && r.output.contains(&cfg.stage.account) => return Ok(()),
             _ if start.elapsed().as_secs() > secs => bail!("runner did not answer within {secs}s"),
             _ => std::thread::sleep(Duration::from_secs(3)),
@@ -56,7 +56,7 @@ pub(crate) fn wait_runner(cfg: &Config, secs: u64) -> Result<()> {
 
 /// Whether the stage's GUI session is locked (sleep/wake or idle locks it).
 pub(crate) fn stage_locked(cfg: &Config) -> Result<bool> {
-    let r = job::run(
+    let r = run_job(
         cfg,
         Mode::Readonly,
         "lockcheck",
@@ -95,7 +95,7 @@ pub(crate) fn ensure_unlocked(cfg: &Config) -> Result<bool> {
 pub(crate) fn clear_prompts(cfg: &Config) -> Result<u32> {
     let mut denied = 0;
     for _ in 0..60 {
-        let r = job::run(
+        let r = run_job(
             cfg,
             Mode::Readonly,
             "prompts",
@@ -136,7 +136,7 @@ pub(crate) fn clear_prompts(cfg: &Config) -> Result<u32> {
 /// Not Disturb; Notification Center then holds a full-screen layer-23 window whose banners cover
 /// the top right and answer WindowServer hit tests there (SPEC fact 19).
 pub(crate) fn notifications_onscreen(cfg: &Config) -> Result<bool> {
-    let r = job::run(
+    let r = run_job(
         cfg,
         Mode::Readonly,
         "notifications",
@@ -222,7 +222,7 @@ pub(crate) fn clear_notifications(cfg: &Config) -> Result<u32> {
 /// front back to Finder through LaunchServices (`open -a`; AppleScript would raise an Automation
 /// prompt of its own).
 pub(crate) fn restore_front(cfg: &Config) -> Result<()> {
-    let r = job::run(
+    let r = run_job(
         cfg,
         Mode::Apply,
         "front",
@@ -417,7 +417,7 @@ pub(crate) fn mirror_input(cfg: &Config) -> Result<Value> {
     job.push_str("/System/Library/PrivateFrameworks/SystemAdministration.framework/Resources/activateSettings -u >/dev/null 2>&1; echo \"activate rc=$?\"\n");
     job.push_str("defaults read com.apple.AppleMultitouchTrackpad Clicking 2>/dev/null | sed 's/^/stage Clicking=/'\n");
     job.push_str("defaults read com.apple.AppleMultitouchTrackpad TrackpadThreeFingerDrag 2>/dev/null | sed 's/^/stage TrackpadThreeFingerDrag=/'\n");
-    let r = job::run(cfg, Mode::Apply, "mirror-input", &job, 60)?;
+    let r = run_job(cfg, Mode::Apply, "mirror-input", &job, 60)?;
     // Verify on the driver itself: its active values (not the factory defaults dictionary) must
     // equal the console user's preferences.
     let check = "set -u\n\
@@ -489,7 +489,7 @@ pub(crate) fn cmd_down(cfg: &Config, force: bool) -> Result<Value> {
     if mac::stage_session(cfg)? {
         mac::event(cfg, "stage-logout")?;
         let script = "( sleep 2; osascript -e 'tell application \"loginwindow\" to «event aevtrlgo»' ) >/dev/null 2>&1 &\necho logout-scheduled\n";
-        job::run(cfg, Mode::Apply, "logout", script, 30)?;
+        run_job(cfg, Mode::Apply, "logout", script, 30)?;
         let t = Instant::now();
         while mac::stage_session(cfg)? {
             if t.elapsed().as_secs() > 90 {
@@ -513,6 +513,6 @@ pub(crate) fn footprint(cfg: &Config) -> Result<Value> {
         "P=$(ps -axo uid=,pid= | awk '$1=={}{{print $2}}' | tr '\\n' ' ')\nfootprint --noCategories $P 2>/dev/null | awk '/Summary Footprint/{{print $3, $4}}'\n",
         cfg.stage.uid
     );
-    let r = job::run(cfg, Mode::Readonly, "footprint", &s, 120)?;
+    let r = run_job(cfg, Mode::Readonly, "footprint", &s, 120)?;
     Ok(json!(r.output.trim()))
 }

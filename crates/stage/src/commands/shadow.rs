@@ -15,7 +15,10 @@ impl Drop for ShadowLockGuard<'_> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shadow run CLI dispatch passes the parsed consent, app identity, timing and script inputs"
+)]
 pub(crate) fn cmd_shadow_run(
     cfg: &Config,
     cli: &Cli,
@@ -106,7 +109,7 @@ pub(crate) fn cmd_shadow_run(
     mac::shadow_lock_acquire(cfg)?;
     let _lock = ShadowLockGuard { cfg, active: true };
     let safe = safe_name(name);
-    let bundle = Bundle::create_shadow(cfg, &safe)?;
+    let bundle = create_bundle(cfg, &safe, true)?;
     bundle.write("script.sh", &script_text)?;
     bundle.write_json("preflight.json", &preflight)?;
 

@@ -29,13 +29,11 @@ impl EngineRoots {
         let user_home = env_path("HOME").unwrap_or_else(|| PathBuf::from("."));
         let state_base =
             env_path("XDG_STATE_HOME").unwrap_or_else(|| user_home.join(".local/state"));
-        let runtime_base =
-            env_path("XDG_RUNTIME_DIR").unwrap_or_else(|| state_base.join("stage/run"));
         let data_base = env_path("XDG_DATA_HOME").unwrap_or_else(|| user_home.join(".local/share"));
         let state_root = state_base.join("stage");
         Self {
             run_root_base: state_root.join("runs"),
-            runtime_root: runtime_base.join("stage"),
+            runtime_root: stage_platform::paths::default_runtime_root(),
             evidence_root: data_base.join("stage/evidence"),
             state_root,
         }

@@ -98,7 +98,7 @@ pub(crate) fn attach_client_manifest_location(params: &mut serde_json::Map<Strin
 }
 
 pub(crate) fn try_daemon_command(cli: &Cli) -> Result<Option<i32>> {
-    let Some(client) = client::DaemonClient::connect(cli.socket.as_deref(), cli.owner.as_deref())
+    let Some(client) = client::DaemonClient::connect(cli.socket.as_deref(), cli.owner.as_deref())?
     else {
         return Ok(None);
     };
@@ -551,7 +551,7 @@ pub(crate) fn try_daemon_command(cli: &Cli) -> Result<Option<i32>> {
                         .join(relative);
                     if let Ok(bytes) = std::fs::read(&source) {
                         stage_platform::store::write_atomic_user(out, &bytes)
-                            .map_err(|error| anyhow!(error.message))?;
+                            .map_err(|error| anyhow!(error.message.clone()))?;
                     }
                 }
             }

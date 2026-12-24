@@ -828,8 +828,13 @@ impl Remediation {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct StageError {
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct StageError(Box<StageErrorInner>);
+
+#[doc(hidden)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct StageErrorInner {
     pub id: String,
     pub code: ErrorCode,
     pub class: ErrorClass,
@@ -848,6 +853,48 @@ pub struct StageError {
     pub durable_write: Option<crate::durable::DurableWrite>,
 }
 
+impl fmt::Debug for StageError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StageError")
+            .field("id", &self.id)
+            .field("code", &self.code)
+            .field("class", &self.class)
+            .field("severity", &self.severity)
+            .field("phase", &self.phase)
+            .field("ts_unix_ms", &self.ts_unix_ms)
+            .field("message", &self.message)
+            .field("retryable", &self.retryable)
+            .field("retry", &self.retry)
+            .field("remediation", &self.remediation)
+            .field("context", &self.context)
+            .field("details", &self.details)
+            .field("durable_write", &self.durable_write)
+            .finish()
+    }
+}
+
+impl std::fmt::Display for StageError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.code.as_str(), self.message)
+    }
+}
+
+impl std::error::Error for StageError {}
+
+impl std::ops::Deref for StageError {
+    type Target = StageErrorInner;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for StageError {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
 impl StageError {
     pub fn new(code: ErrorCode, phase: Phase, message: impl Into<String>) -> Self {
         let spec = code.entry();
@@ -855,7 +902,7 @@ impl StageError {
         let message = message.into();
         let retry = RetryDecision::never("retry is not enabled for this error");
         let remediation = default_remediation(code, class, &message);
-        Self {
+        Self(Box::new(StageErrorInner {
             id: String::from("e1"),
             code,
             class,
@@ -873,7 +920,7 @@ impl StageError {
             context: Map::new(),
             details: Value::Object(Map::new()),
             durable_write: None,
-        }
+        }))
     }
 
     pub fn with_id(mut self, id: impl Into<String>) -> Self {
@@ -1803,6 +1850,7 @@ pub fn from_legacy_error(error: &crate::Error) -> StageError {
         Error::Io(io_error) => {
             StageError::new(ErrorCode::HostIoError, Phase::Execute, io_error.to_string())
         }
+        Error::Stage(stage_error) => (**stage_error).clone(),
     }
 }
 
@@ -1811,6 +1859,18 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::collections::BTreeSet;
+
+    #[test]
+    fn legacy_stage_variant_preserves_canonical_stage_error() {
+        let original = StageError::new(
+            ErrorCode::PolicyPeerDenied,
+            Phase::Preflight,
+            "foreign daemon",
+        );
+        let legacy = crate::Error::Stage(Box::new(original.clone()));
+        assert_eq!(from_legacy_error(&legacy), original);
+        assert_eq!(original.to_string(), "policy.peer_denied: foreign daemon");
+    }
 
     #[test]
     fn catalog_codes_are_unique_dotted_and_map_to_declared_class_and_exit() {
@@ -2303,6 +2363,116 @@ mod tests {
         assert_eq!(
             mcp["structuredContent"]["errors"][0]["code"],
             "config.plan_stale"
+        );
+    }
+
+    #[test]
+    fn representative_error_envelope_roundtrips_byte_identical_to_golden_json() {
+        use crate::durable::{DurableWrite, DurableWriteClass};
+        let golden = include_str!("../tests/fixtures/error_envelope.golden.json");
+        let golden_value: Value = serde_json::from_str(golden).expect("parse golden json");
+        let ctx = RunContext::new("run-20261220T101502Z-a1b2c3d4", "stage.test")
+            .with_parent(Some("run-parent".into()))
+            .with_correlation(Some("corr-1".into()))
+            .with_mode(Some("twin".into()))
+            .with_attempt(2);
+        let mut primary = StageError::new(
+            ErrorCode::TimeoutOperation,
+            Phase::Execute,
+            "operation timed out",
+        )
+        .with_id("e1")
+        .with_ts(1_790_000_001_234)
+        .with_context("stage", json!({"name": "demo"}))
+        .with_details(json!({
+            "boundary": "runtime.view.save",
+            "retry_after_ms": 500,
+            "nested": [1, true, null]
+        }))
+        .with_conditional_retry(
+            2,
+            vec![
+                RetryRequirement::CleanupVerified,
+                RetryRequirement::NoPartialState,
+            ],
+            "transient timeout after cleanup verification",
+        )
+        .with_remediation(
+            Remediation::new("free space and retry", AgentAction::RetryAfterBackoff)
+                .requires_sudo(false)
+                .docs_ref("docs/recovery.md#timeout")
+                .step(RemediationStep::stage_command(
+                    "doctor",
+                    &["stage", "doctor", "--json"],
+                ))
+                .step(RemediationStep::human(
+                    "retry",
+                    "Retry the operation after cleanup.",
+                ))
+                .do_not("do not delete the journal"),
+        );
+        primary.durable_write = Some(DurableWrite::new(
+            "runtime.view.save",
+            DurableWriteClass::DerivedView,
+        ));
+        let warning = StageError::new(
+            ErrorCode::EvidenceArtifactBudgetExceeded,
+            Phase::Artifact,
+            "artifact truncated",
+        )
+        .warning()
+        .with_context("artifact", json!("capture.png"));
+        let cleanup = CleanupReport::clean(
+            vec![CleanupStep::ok("restore_labels")],
+            ResidualState::clean(),
+        );
+        let envelope = ErrorEnvelope::failure_with(
+            ctx,
+            vec![primary],
+            cleanup,
+            PartialState::present(
+                "retry after cleanup verification",
+                vec![String::from("stage.test")],
+            ),
+            vec![warning],
+            EvidenceRef {
+                bundle_id: Some(String::from("bundle-1")),
+                redacted: false,
+            },
+            Some(json!({"result": "timeout"})),
+        )
+        .with_protocol(2, Some(String::from("req-1")))
+        .with_replayed(true)
+        .with_backend(BackendIdentity {
+            kind: String::from("fake"),
+            version: Some(String::from("0.1.0")),
+        });
+        envelope.check_invariants().expect("golden invariants");
+        assert_eq!(envelope.to_json(), golden_value);
+        assert_eq!(
+            serde_json::to_string_pretty(&envelope).expect("serialize envelope"),
+            golden.trim_end_matches('\n')
+        );
+        let parsed: ErrorEnvelope = serde_json::from_str(golden).expect("deserialize golden");
+        assert_eq!(parsed, envelope);
+        assert_eq!(parsed.to_json(), golden_value);
+        assert!(parsed.errors[0].retryable);
+        assert!(parsed.errors[0].retry.eligible);
+        assert!(!parsed.errors[0].remediation.human_required);
+        assert!(!parsed.errors[0].remediation.steps.is_empty());
+        assert_eq!(
+            parsed.errors[0].remediation.docs_ref.as_deref(),
+            Some("docs/recovery.md#timeout")
+        );
+        assert_eq!(
+            std::mem::size_of::<StageError>(),
+            std::mem::size_of::<usize>(),
+            "StageError must stay boxed to pointer size"
+        );
+        assert_eq!(
+            std::mem::size_of::<Result<(), StageError>>(),
+            std::mem::size_of::<usize>(),
+            "Result<(), StageError> must stay pointer sized"
         );
     }
 }

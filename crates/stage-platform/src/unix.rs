@@ -1,4 +1,3 @@
-#![allow(clippy::result_large_err)]
 //! Safe Unix peer credential helpers.
 
 use std::os::unix::net::UnixStream;
@@ -23,7 +22,7 @@ pub fn peer_uid(stream: &UnixStream) -> Result<u32, StageError> {
     ))]
     {
         let (uid, _gid) = nix::unistd::getpeereid(stream).map_err(peer_error)?;
-        return Ok(uid.as_raw());
+        Ok(uid.as_raw())
     }
     #[cfg(not(any(
         target_os = "linux",
@@ -62,6 +61,26 @@ fn peer_error(error: nix::errno::Errno) -> StageError {
 /// Decide whether a peer UID is allowed to drive the per-user daemon.
 pub fn peer_allowed(peer_uid: u32, owner_uid: u32) -> bool {
     peer_uid == owner_uid
+}
+
+/// Verify that the connected daemon socket belongs to the expected local uid.
+pub fn verify_peer_uid(
+    stream: &UnixStream,
+    expected_uid: u32,
+    socket_path: &std::path::Path,
+) -> Result<(), StageError> {
+    let peer_uid = peer_uid(stream)?;
+    if !peer_allowed(peer_uid, expected_uid) {
+        return Err(StageError::new(
+            ErrorCode::PolicyPeerDenied,
+            Phase::Preflight,
+            format!(
+                "daemon control socket '{}' rejected peer uid {peer_uid}: expected uid {expected_uid}",
+                socket_path.display()
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// Current effective UID of this process.
@@ -150,3 +169,7 @@ pub fn socket_identity(path: &std::path::Path) -> Result<Option<SocketIdentity>,
         uid: metadata.uid(),
     }))
 }
+
+/// Functions in this module that own durable writes and emit exactly one observation per write.
+#[doc(hidden)]
+pub const DURABLE_PRIMITIVES: &[&str] = &["set_file_permissions_inner"];

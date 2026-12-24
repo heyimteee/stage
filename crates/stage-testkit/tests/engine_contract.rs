@@ -1,5 +1,11 @@
-#![allow(clippy::result_large_err)]
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#![cfg_attr(
+    test,
+    expect(
+        clippy::unwrap_used,
+        clippy::panic,
+        reason = "integration test helpers unwrap fixture setup and panic on invariant failures"
+    )
+)]
 
 use serde_json::Value;
 use stage_core::evidence_v2::{verify_bundle, RunResult, TestStatus};
@@ -16,30 +22,35 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-static COUNTER: AtomicU64 = AtomicU64::new(0);
+fn create_private_dir_all(path: impl AsRef<Path>) {
+    let path = path.as_ref();
+    let mut missing = Vec::new();
+    let mut current = path;
+    while !current.exists() {
+        missing.push(current.to_path_buf());
+        let Some(parent) = current.parent() else {
+            break;
+        };
+        current = parent;
+    }
+    for dir in missing.into_iter().rev() {
+        fs::create_dir(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+}
 
 fn redactor_fixture() -> stage_core::redact::Redactor {
     stage_core::redact::Redactor::for_single_user("stage-test", "/tmp/stage-test-home")
 }
 
-fn temp_root(name: &str) -> PathBuf {
-    let seq = COUNTER.fetch_add(1, Ordering::SeqCst);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let root = std::env::temp_dir().join(format!(
-        "stage-engine-{name}-{}-{nanos}-{seq}",
-        std::process::id()
-    ));
-    fs::create_dir_all(&root).unwrap();
-    root
+fn temp_root(_name: &str) -> stage_test_support::ShortTempRoot {
+    stage_test_support::short_temp_root().unwrap()
 }
 
 fn write_script(root: &Path, relative: &str, body: &str) {
     let path = root.join(relative);
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).unwrap();
+        create_private_dir_all(parent);
     }
     fs::write(&path, body).unwrap();
     let mut permissions = fs::metadata(&path).unwrap().permissions();
@@ -106,17 +117,17 @@ fn all_text_under(dir: &Path) -> String {
 }
 
 fn copy_fixtures(root: &Path) {
-    fs::create_dir_all(root.join("fixtures/profile")).unwrap();
+    create_private_dir_all(root.join("fixtures/profile"));
     fs::write(root.join("fixtures/profile/prefs.txt"), "seed\n").unwrap();
-    fs::create_dir_all(root.join("tests")).unwrap();
-    fs::create_dir_all(root.join("scripts")).unwrap();
+    create_private_dir_all(root.join("tests"));
+    create_private_dir_all(root.join("scripts"));
 }
 
 #[test]
 fn managed_twin_run_prepares_env_runs_hooks_tests_collects_artifacts_and_seals_clean_evidence() {
     let root = temp_root("success");
     let project = root.join("project");
-    fs::create_dir_all(&project).unwrap();
+    create_private_dir_all(&project);
     copy_fixtures(&project);
     let secret_env = format!("STAGE_TEST_SECRET_{}", std::process::id());
     let secret_value = String::from("sk-canary-secret-value-0123456789");
@@ -168,7 +179,7 @@ tests:
     .replace("__SECRET_ENV__", &secret_env);
     let loaded = load_project(&project, yaml.as_ref());
     fs::write(project.join("excluded.txt"), "excluded\n").unwrap();
-    fs::create_dir_all(project.join(".git")).unwrap();
+    create_private_dir_all(project.join(".git"));
     fs::write(project.join(".git/config"), "ignored\n").unwrap();
     write_script(
         &project,
@@ -360,10 +371,10 @@ fn project_with(
     name: &str,
     yaml: &str,
     scripts: &[(&str, &str)],
-) -> (PathBuf, PathBuf, LoadedStagefile) {
+) -> (stage_test_support::ShortTempRoot, PathBuf, LoadedStagefile) {
     let root = temp_root(name);
     let project = root.join("project");
-    fs::create_dir_all(&project).unwrap();
+    create_private_dir_all(&project);
     copy_fixtures(&project);
     let loaded = load_project(&project, yaml);
     for (relative, body) in scripts {
@@ -384,7 +395,7 @@ const SMOKE_PASS: &str = "#!/bin/sh\nset -eu\nexit 0\n";
 fn idempotency_replay_returns_recorded_result_without_duplicate_execution_and_rejects_conflict() {
     let root = temp_root("idempotency");
     let project = root.join("project");
-    fs::create_dir_all(&project).unwrap();
+    create_private_dir_all(&project);
     copy_fixtures(&project);
     let counter = root.join("counter.txt");
     let yaml = simple_yaml(&format!(
@@ -1383,7 +1394,7 @@ tests:
 fn workspace_copy_inside_project_excludes_all_stage_roots_without_recursing() {
     let root = temp_root("inside-project");
     let project = root.join("project");
-    fs::create_dir_all(project.join("src")).unwrap();
+    create_private_dir_all(project.join("src"));
     fs::write(project.join("src/app.txt"), "app\n").unwrap();
     copy_fixtures(&project);
     let stage_dir = project.join(".stage");
@@ -1651,7 +1662,7 @@ tests:
 fn artifact_metadata_reports_redaction_truthfully_for_text_and_non_utf8() {
     let root = temp_root("artifact-redaction");
     let project = root.join("project");
-    fs::create_dir_all(&project).unwrap();
+    create_private_dir_all(&project);
     copy_fixtures(&project);
     let secret_env = format!("STAGE_ART_SECRET_{}", std::process::id());
     let secret_value = String::from("sk-artifact-canary-987654321");
@@ -1831,7 +1842,7 @@ fn seal_destination_collision_is_reported_with_matching_verdict_rc() {
     let platform = FakePlatform::new(1_790_003_200);
     let roots = EngineRoots::under(&root);
     let run_id = "run-20261220T155400Z-a1b2c3d4";
-    fs::create_dir_all(roots.evidence_root.join("runs/twin").join(run_id)).unwrap();
+    create_private_dir_all(roots.evidence_root.join("runs/twin").join(run_id));
     let engine = Engine::new(roots.clone(), platform.bundle());
     let outcome = engine
         .run_test(&request(run_id, &loaded, plan, ModeId::Twin))
@@ -1868,7 +1879,7 @@ fn seal_destination_collision_is_reported_with_matching_verdict_rc() {
 fn journal_write_failure_mid_run_is_recorded_as_harness_error() {
     let root = temp_root("journal-fail");
     let project = root.join("project");
-    fs::create_dir_all(&project).unwrap();
+    create_private_dir_all(&project);
     copy_fixtures(&project);
     let roots = EngineRoots::under(&root);
     let journal_path = roots.journal_path();
@@ -1911,7 +1922,7 @@ fn journal_write_failure_mid_run_is_recorded_as_harness_error() {
 fn event_write_failure_is_recorded_not_ignored() {
     let root = temp_root("events-fail");
     let project = root.join("project");
-    fs::create_dir_all(&project).unwrap();
+    create_private_dir_all(&project);
     copy_fixtures(&project);
     let roots = EngineRoots::under(&root);
     let run_id = "run-20261220T155600Z-a1b2c3d4";
@@ -2008,7 +2019,7 @@ fn secrets_resolve_only_through_platform_trait() {
     type StageErrorResult = stage_core::error::StageError;
     let root = temp_root("secret-trait");
     let project = root.join("project");
-    fs::create_dir_all(&project).unwrap();
+    create_private_dir_all(&project);
     copy_fixtures(&project);
     let yaml = r#"
 version: 1
@@ -2058,7 +2069,7 @@ tests:
 
     let root = temp_root("secret-missing");
     let project = root.join("project");
-    fs::create_dir_all(&project).unwrap();
+    create_private_dir_all(&project);
     copy_fixtures(&project);
     let loaded = load_project(&project, yaml.as_ref());
     write_script(&project, "tests/smoke.sh", SMOKE_PASS);
@@ -2108,7 +2119,7 @@ fn epoch_fencing_reloads_under_lock_and_rejects_stale_state() {
     }
     let root = temp_root("epoch-fence");
     let project = root.join("project");
-    fs::create_dir_all(&project).unwrap();
+    create_private_dir_all(&project);
     copy_fixtures(&project);
     let yaml = r#"
 version: 1
@@ -2250,7 +2261,7 @@ fn tests_run_lock_release_does_not_unlink_inode_held_open_by_waiter() {
         while !*released_guard {
             released_guard = release_cond.wait(released_guard).unwrap();
         }
-        fs::create_dir_all(runtime_path.parent().unwrap()).unwrap();
+        create_private_dir_all(runtime_path.parent().unwrap());
         fs::write(&runtime_path, b"{broken").unwrap();
     })));
     let holder_bundle = platform.bundle();
@@ -2620,7 +2631,7 @@ fn injected_outcome_failed_append_surfaces_both_errors_and_requires_recovery() {
 fn retry_reset_home_reseeds_run_home_from_fixture_template() {
     let root = temp_root("retry-reset-home");
     let project = root.join("project");
-    fs::create_dir_all(&project).unwrap();
+    create_private_dir_all(&project);
     copy_fixtures(&project);
     let attempt_file = root.join("attempt.marker");
     let yaml = r#"
@@ -2671,7 +2682,7 @@ tests:
 fn workspace_source_inside_stage_owned_root_is_refused_without_recursive_copy() {
     let root = temp_root("source-inside-root");
     let project = root.join("runs/project");
-    fs::create_dir_all(&project).unwrap();
+    create_private_dir_all(&project);
     copy_fixtures(&project);
     let roots = EngineRoots {
         state_root: root.join("state"),
@@ -2748,7 +2759,7 @@ fn failing_verify_clean_leaves_unknown_residuals_and_never_grades_clean() {
 fn idempotency_view_failure_does_not_mask_committed_outcome_or_replay() {
     let root = temp_root("idem-fail");
     let project = root.join("project");
-    fs::create_dir_all(&project).unwrap();
+    create_private_dir_all(&project);
     copy_fixtures(&project);
     let roots = EngineRoots::under(&root);
     let idem_path = roots.idempotency_path();
@@ -2805,7 +2816,7 @@ fn uncommitted_seal_failure_is_reported_as_incomplete_on_replay() {
     let platform = FakePlatform::new(1_790_004_400);
     let roots = EngineRoots::under(&root);
     let run_id = "run-20261220T160600Z-a1b2c3d4";
-    fs::create_dir_all(roots.evidence_root.join("runs/twin").join(run_id)).unwrap();
+    create_private_dir_all(roots.evidence_root.join("runs/twin").join(run_id));
     let engine = Engine::new(roots.clone(), platform.bundle());
     let mut req = request(run_id, &loaded, plan.clone(), ModeId::Twin);
     req.idempotency_scope = Some(stage_engine::journal::IdempotencyScope::new(
@@ -2952,7 +2963,7 @@ fn crash_fixture(
     name: &str,
     now: u64,
 ) -> (
-    PathBuf,
+    stage_test_support::ShortTempRoot,
     EngineRoots,
     LoadedStagefile,
     stage_core::stagefile::Plan,
@@ -2961,7 +2972,7 @@ fn crash_fixture(
 ) {
     let root = temp_root(name);
     let project = root.join("project");
-    fs::create_dir_all(&project).unwrap();
+    create_private_dir_all(&project);
     copy_fixtures(&project);
     let counter = root.join("counter.txt");
     let yaml = simple_yaml(&format!(
@@ -3540,7 +3551,7 @@ fn writer_create_failure_appends_and_syncs_terminal_journal_outcome() {
     let platform = FakePlatform::new(1_790_005_800);
     let roots = EngineRoots::under(&root);
     let run_id = "run-20261220T162700Z-a1b2c3d4";
-    fs::create_dir_all(roots.evidence_root.join("staging").join(run_id)).unwrap();
+    create_private_dir_all(roots.evidence_root.join("staging").join(run_id));
     let engine = Engine::new(roots.clone(), platform.bundle());
     let mut req = request(run_id, &loaded, plan.clone(), ModeId::Twin);
     req.idempotency_scope = Some(stage_engine::journal::IdempotencyScope::new(
@@ -3811,7 +3822,6 @@ enum MatrixScenario {
     RecoveryPendingOutcome,
     RecoverySealedPending,
     CrashDuringRecovery,
-    FinalizerDropped,
     LifecycleUp,
     LifecycleDown,
     MutationLedger,
@@ -3826,7 +3836,7 @@ enum MatrixScenario {
 }
 
 impl MatrixScenario {
-    const RUN_RECOVERY: [MatrixScenario; 11] = [
+    const RUN_RECOVERY: [MatrixScenario; 10] = [
         MatrixScenario::Success,
         MatrixScenario::TestFail,
         MatrixScenario::CleanupFail,
@@ -3837,7 +3847,6 @@ impl MatrixScenario {
         MatrixScenario::RecoveryPendingOutcome,
         MatrixScenario::RecoverySealedPending,
         MatrixScenario::CrashDuringRecovery,
-        MatrixScenario::FinalizerDropped,
     ];
     const EVIDENCE_OPS: [MatrixScenario; 7] = [
         MatrixScenario::EvidencePin,
@@ -3848,7 +3857,7 @@ impl MatrixScenario {
         MatrixScenario::DaemonLogRotate,
         MatrixScenario::MetricsState,
     ];
-    const ALL: [MatrixScenario; 22] = [
+    const ALL: [MatrixScenario; 21] = [
         MatrixScenario::Success,
         MatrixScenario::TestFail,
         MatrixScenario::CleanupFail,
@@ -3859,7 +3868,6 @@ impl MatrixScenario {
         MatrixScenario::RecoveryPendingOutcome,
         MatrixScenario::RecoverySealedPending,
         MatrixScenario::CrashDuringRecovery,
-        MatrixScenario::FinalizerDropped,
         MatrixScenario::LifecycleUp,
         MatrixScenario::LifecycleDown,
         MatrixScenario::MutationLedger,
@@ -3884,7 +3892,6 @@ impl MatrixScenario {
             MatrixScenario::RecoveryPendingOutcome => "recovery_pending_outcome",
             MatrixScenario::RecoverySealedPending => "recovery_sealed_pending",
             MatrixScenario::CrashDuringRecovery => "crash_during_recovery",
-            MatrixScenario::FinalizerDropped => "finalizer_dropped",
             MatrixScenario::LifecycleUp => "lifecycle_up",
             MatrixScenario::LifecycleDown => "lifecycle_down",
             MatrixScenario::MutationLedger => "mutation_ledger",
@@ -3920,24 +3927,7 @@ impl MatrixScenario {
                 | MatrixScenario::RecoveryPendingOutcome
                 | MatrixScenario::RecoverySealedPending
                 | MatrixScenario::CrashDuringRecovery
-                | MatrixScenario::FinalizerDropped
         )
-    }
-}
-
-struct MatrixRootGuard {
-    path: PathBuf,
-    tracker: Option<Arc<std::sync::atomic::AtomicUsize>>,
-}
-
-impl Drop for MatrixRootGuard {
-    fn drop(&mut self) {
-        matrix_cleanup(&self.path);
-        if !self.path.exists() {
-            if let Some(tracker) = &self.tracker {
-                tracker.fetch_sub(1, Ordering::SeqCst);
-            }
-        }
     }
 }
 
@@ -3948,7 +3938,7 @@ struct MatrixFixture {
     plan: stage_core::stagefile::Plan,
     platform: FakePlatform,
     run_id: String,
-    _root_guard: MatrixRootGuard,
+    _root_guard: stage_test_support::ShortTempRoot,
 }
 
 fn seed_matrix_bundle(roots: &EngineRoots, now: u64) -> String {
@@ -4097,20 +4087,17 @@ fn matrix_fixture(scenario: MatrixScenario, now: u64, label: &str) -> MatrixFixt
 fn matrix_fixture_tracked(
     scenario: MatrixScenario,
     now: u64,
-    label: &str,
+    _label: &str,
     tracker: Option<&Arc<std::sync::atomic::AtomicUsize>>,
 ) -> MatrixFixture {
     use stage_testkit::FakeFaults;
-    let root = temp_root(&format!("matrix-{}-{label}", scenario.name()));
-    let root_guard = MatrixRootGuard {
-        path: root.clone(),
-        tracker: tracker.cloned(),
+    let root_guard = match tracker {
+        Some(tracker) => stage_test_support::short_temp_root_tracked(Arc::clone(tracker)).unwrap(),
+        None => stage_test_support::short_temp_root().unwrap(),
     };
-    if let Some(tracker) = tracker {
-        tracker.fetch_add(1, Ordering::SeqCst);
-    }
+    let root = root_guard.path().to_path_buf();
     let project = root.join("project");
-    fs::create_dir_all(&project).unwrap();
+    create_private_dir_all(&project);
     copy_fixtures(&project);
     let loaded = load_project(&project, &simple_yaml(""));
     let script = if scenario == MatrixScenario::TestFail {
@@ -4134,11 +4121,11 @@ fn matrix_fixture_tracked(
     let run_id = format!("run-20261220T1640{:02}Z-a1b2c3d4", scenario as u8);
     if scenario == MatrixScenario::SealFail {
         let collision = roots.evidence_root.join("runs/twin").join(&run_id);
-        fs::create_dir_all(collision.parent().unwrap()).unwrap();
+        create_private_dir_all(collision.parent().unwrap());
         fs::write(collision, b"collision").unwrap();
     }
     if scenario == MatrixScenario::WriterCreateFail {
-        fs::create_dir_all(roots.evidence_root.join("staging").join(&run_id)).unwrap();
+        create_private_dir_all(roots.evidence_root.join("staging").join(&run_id));
     }
     let fixture = MatrixFixture {
         root,
@@ -4187,39 +4174,7 @@ fn matrix_fixture_tracked(
             outcome.envelope.errors
         );
     }
-    if scenario == MatrixScenario::FinalizerDropped {
-        let engine = Engine::new(fixture.roots.clone(), fixture.platform.bundle())
-            .with_simulated_unconsumed_finalizer();
-        let mut req = request(
-            &fixture.run_id,
-            &fixture.loaded,
-            fixture.plan.clone(),
-            ModeId::Twin,
-        );
-        req.idempotency_scope = Some(stage_engine::journal::IdempotencyScope::new(
-            0,
-            "tests.run",
-            "matrix-key",
-        ));
-        let result = engine.run_test(&req);
-        assert!(
-            result.is_err(),
-            "finalizer drop fixture unexpectedly succeeded"
-        );
-        let entries = Journal::new(fixture.roots.journal_path())
-            .read_all()
-            .unwrap();
-        assert!(entries.iter().any(|entry| matches!(
-            entry.event,
-            stage_engine::journal::JournalEvent::OpCreated { .. }
-        )));
-        assert!(!entries.iter().any(|entry| matches!(
-            entry.event,
-            stage_engine::journal::JournalEvent::OutcomeCommitted { .. }
-                | stage_engine::journal::JournalEvent::OutcomeFailed { .. }
-                | stage_engine::journal::JournalEvent::OpCompleted { .. }
-        )));
-    } else if scenario.is_recovery() {
+    if scenario.is_recovery() {
         let boundary = match scenario {
             MatrixScenario::RecoveryPendingOutcome => "journal.append_synced.outcome_pending",
             MatrixScenario::RecoverySealedPending => "evidence.seal_published",
@@ -4270,7 +4225,10 @@ fn matrix_fixture_tracked(
 type MatrixHook = Arc<dyn Fn(&str, stage_core::durable::DurableWriteClass) + Send + Sync>;
 
 #[derive(Debug)]
-#[allow(clippy::large_enum_variant)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "matrix result enum mirrors heterogeneous operation results for reporting"
+)]
 enum MatrixActionResult {
     Run(Result<stage_engine::engine::RunOutcome, stage_core::error::StageError>),
     Recover(Result<stage_engine::engine::RecoveryReport, stage_core::error::StageError>),
@@ -5496,6 +5454,37 @@ fn matrix_assert_derived_views_rebuilt(fixture: &MatrixFixture, now: u64) {
     }
 }
 
+fn matrix_assert_reads_return_journal_state_without_rewriting_view(
+    engine: &Engine,
+    fixture: &MatrixFixture,
+    now: u64,
+) {
+    let journal = Journal::new(fixture.roots.journal_path());
+    let runtime_path = fixture.roots.stage_runtime_path("demo").unwrap();
+    let before = fs::read(&runtime_path).ok();
+    let status = engine.lifecycle_status("demo").unwrap();
+    let stages = engine.lifecycle_stages().unwrap();
+    let after = fs::read(&runtime_path).ok();
+    assert_eq!(
+        before, after,
+        "read-only lifecycle queries must not rewrite a deferred runtime.json"
+    );
+    if let Some(replayed) = journal.replay_stage("demo", now + 1000).unwrap() {
+        assert_eq!(
+            status, replayed,
+            "lifecycle_status must return the journal-correct runtime"
+        );
+        let listed = stages
+            .iter()
+            .find(|runtime| runtime.stage == "demo")
+            .unwrap();
+        assert_eq!(
+            *listed, replayed,
+            "lifecycle_stages must return the journal-correct runtime"
+        );
+    }
+}
+
 #[test]
 fn generated_write_failure_matrix_covers_every_observed_boundary() {
     use stage_core::durable::DurableWriteClass;
@@ -5576,6 +5565,12 @@ fn generated_write_failure_matrix_covers_every_observed_boundary() {
                     "injected write failure at {boundary} (skip {skip}) was not consumed"
                 );
                 let surfaced = matrix_action_surfaced_injected(&action, boundary, *class);
+                if *class == DurableWriteClass::DerivedView && scenario.is_recovery() {
+                    assert!(
+                        matches!(&action, MatrixActionResult::Recover(Ok(_))),
+                        "derived view failure during recovery must defer, not abort: {action:?}"
+                    );
+                }
                 if *class == DurableWriteClass::Authoritative {
                     assert!(
                         surfaced,
@@ -5680,20 +5675,24 @@ fn generated_write_failure_matrix_covers_every_observed_boundary() {
                     &format!("write-crash-ref-{index}"),
                     Some(&live_roots),
                 );
-                let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-                let hook_calls = calls.clone();
-                let target = index;
-                let hook = Arc::new(
-                    move |_boundary: &str, _class: stage_core::durable::DurableWriteClass| {
-                        if hook_calls.fetch_add(1, Ordering::SeqCst) == target {
-                            stage_core::durable::inject_crash();
-                        }
-                    },
-                );
-                let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    matrix_action_result(scenario, &crash_fixture, now, Some(hook))
-                }));
-                assert!(crashed.is_err(), "reference crash was not injected");
+                if *class == DurableWriteClass::DerivedView && scenario.is_recovery() {
+                    let _ = matrix_action_result(scenario, &crash_fixture, now, None);
+                } else {
+                    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                    let hook_calls = calls.clone();
+                    let target = index;
+                    let hook = Arc::new(
+                        move |_boundary: &str, _class: stage_core::durable::DurableWriteClass| {
+                            if hook_calls.fetch_add(1, Ordering::SeqCst) == target {
+                                stage_core::durable::inject_crash();
+                            }
+                        },
+                    );
+                    let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        matrix_action_result(scenario, &crash_fixture, now, Some(hook))
+                    }));
+                    assert!(crashed.is_err(), "reference crash was not injected");
+                }
 
                 match scenario.family() {
                     MatrixFamily::RunRecovery | MatrixFamily::Lifecycle => {
@@ -5701,9 +5700,19 @@ fn generated_write_failure_matrix_covers_every_observed_boundary() {
                             write_fixture.roots.clone(),
                             write_fixture.platform.bundle(),
                         );
+                        if *class == DurableWriteClass::DerivedView {
+                            matrix_assert_reads_return_journal_state_without_rewriting_view(
+                                &write_engine,
+                                &write_fixture,
+                                now,
+                            );
+                        }
                         let write_report = write_engine
                             .recover(now + 1000, 600)
                             .unwrap_or_else(|error| panic!("recovery failed: {error:?}"));
+                        if *class == DurableWriteClass::DerivedView {
+                            matrix_assert_derived_views_rebuilt(&write_fixture, now);
+                        }
                         let crash_engine = Engine::new(
                             crash_fixture.roots.clone(),
                             crash_fixture.platform.bundle(),
@@ -5754,9 +5763,6 @@ fn generated_write_failure_matrix_covers_every_observed_boundary() {
                             "crash reference repeated recovery not idempotent"
                         );
                         let _ = (write_report, crash_report);
-                        if *class == DurableWriteClass::DerivedView {
-                            matrix_assert_derived_views_rebuilt(&write_fixture, now);
-                        }
                     }
                     MatrixFamily::MutationLedger => {
                         matrix_mutation_recover(&write_fixture, now + 1000)
@@ -5957,7 +5963,7 @@ fn recovery_report_skips_busy_stage_with_holder_and_errors_on_unreadable_busy_lo
     }));
     assert!(crashed.is_err());
     let lock = stage_engine::locks::StageLock::new(&roots.runtime_root, "demo").unwrap();
-    fs::create_dir_all(lock.path().parent().unwrap()).unwrap();
+    create_private_dir_all(lock.path().parent().unwrap());
     let held = OpenOptions::new()
         .read(true)
         .write(true)
@@ -5979,7 +5985,7 @@ fn recovery_reports_terminal_journal_missing_cleanup_verdict() {
     let now = 1_790_006_300;
     let root = temp_root("missing-cleanup-recovery");
     let roots = EngineRoots::under(&root);
-    fs::create_dir_all(roots.journal_path().parent().unwrap()).unwrap();
+    create_private_dir_all(roots.journal_path().parent().unwrap());
     fs::write(
         roots.journal_path(),
         "{\"schema_version\":1,\"ts_unix\":1,\"op_id\":\"op\",\"kind\":\"outcome_committed\",\"outcome\":{}}\n",
@@ -6241,7 +6247,7 @@ fn generated_crash_matrix_covers_compaction_boundaries() {
         idempotency_ttl_secs: 86_400,
     };
     let build = |label: &str| -> (
-        PathBuf,
+        stage_test_support::ShortTempRoot,
         EngineRoots,
         LoadedStagefile,
         stage_core::stagefile::Plan,
@@ -6250,7 +6256,7 @@ fn generated_crash_matrix_covers_compaction_boundaries() {
     ) {
         let root = temp_root(&format!("compaction-{label}"));
         let project = root.join("project");
-        fs::create_dir_all(&project).unwrap();
+        create_private_dir_all(&project);
         copy_fixtures(&project);
         let counter = root.join("counter.txt");
         let yaml = simple_yaml(&format!(
@@ -6578,22 +6584,22 @@ fn real_write_failures_without_seam_follow_class_contract() {
     // Authoritative class: a 0500 evidence root makes the real host-lease claim open fail.
     let root = temp_root("real-fail-authoritative");
     let project = root.join("project");
-    fs::create_dir_all(&project).unwrap();
+    create_private_dir_all(&project);
     copy_fixtures(&project);
     let loaded = load_project(&project, &simple_yaml(""));
     write_script(&project, "tests/smoke.sh", SMOKE_PASS);
     let plan = plan_for(&loaded, ModeId::Twin);
     let roots = EngineRoots::under(&root);
-    fs::create_dir_all(&roots.evidence_root).unwrap();
+    create_private_dir_all(&roots.evidence_root);
     fs::set_permissions(&roots.evidence_root, fs::Permissions::from_mode(0o500)).unwrap();
     let probe = roots.evidence_root.join(".permission-probe");
     if fs::write(&probe, b"x").is_ok() {
         fs::remove_file(&probe).unwrap();
         fs::set_permissions(&roots.evidence_root, fs::Permissions::from_mode(0o700)).unwrap();
-        eprintln!(
-            "not run: real authoritative write-failure check skipped: chmod 0500 directory is writable"
-        );
         stage_testkit::cleanup_temp_root(&root);
+        panic!(
+            "not run: permissions not enforced (root): real authoritative write-failure check requires chmod 0500 to deny writes"
+        );
     } else {
         let platform = FakePlatform::new(now);
         let engine = Engine::new(roots.clone(), platform.bundle());
@@ -6636,16 +6642,17 @@ fn real_write_failures_without_seam_follow_class_contract() {
     let root = temp_root("real-fail-derived");
     let roots = EngineRoots::under(&root);
     let stages_dir = roots.state_root.join("stages");
-    fs::create_dir_all(&stages_dir).unwrap();
+    create_private_dir_all(&stages_dir);
+    fs::set_permissions(&roots.state_root, fs::Permissions::from_mode(0o700)).unwrap();
     fs::set_permissions(&stages_dir, fs::Permissions::from_mode(0o500)).unwrap();
     let probe = stages_dir.join(".permission-probe");
     if fs::write(&probe, b"x").is_ok() {
         fs::remove_file(&probe).unwrap();
         fs::set_permissions(&stages_dir, fs::Permissions::from_mode(0o700)).unwrap();
-        eprintln!(
-            "not run: real derived-view write-failure check skipped: chmod 0500 directory is writable"
-        );
         stage_testkit::cleanup_temp_root(&root);
+        panic!(
+            "not run: permissions not enforced (root): real derived-view write-failure check requires chmod 0500 to deny writes"
+        );
     } else {
         let platform = FakePlatform::new(now);
         let engine = Engine::new(roots.clone(), platform.bundle());

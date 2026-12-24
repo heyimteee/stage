@@ -795,6 +795,7 @@ dependencies = [
  "stage-platform",
  "stage-project",
  "stage-rfb",
+ "stage-test-support",
  "stage-testkit",
  "staged",
 ]
@@ -810,6 +811,7 @@ dependencies = [
  "serde_json",
  "serde_yaml_ng",
  "sha2",
+ "stage-test-support",
  "thiserror",
  "toml",
 ]
@@ -824,6 +826,7 @@ dependencies = [
  "sha2",
  "stage-core",
  "stage-platform",
+ "stage-test-support",
 ]
 
 [[package]]
@@ -834,6 +837,7 @@ dependencies = [
  "clap",
  "serde_json",
  "stage-core",
+ "stage-test-support",
 ]
 
 [[package]]
@@ -853,6 +857,7 @@ dependencies = [
  "stage-core",
  "stage-engine",
  "stage-platform",
+ "stage-test-support",
  "stage-testkit",
  "staged",
 ]
@@ -868,6 +873,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "stage-core",
+ "stage-test-support",
  "toml",
 ]
 
@@ -875,6 +881,7 @@ dependencies = [
 name = "stage-policy"
 version = "0.1.0"
 dependencies = [
+ "proc-macro2",
  "regex",
  "serde_json",
  "syn 2.0.119",
@@ -888,6 +895,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "stage-core",
+ "stage-test-support",
 ]
 
 [[package]]
@@ -904,15 +912,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "stage-test-support"
+version = "0.1.0"
+
+[[package]]
 name = "stage-testkit"
 version = "0.1.0"
 dependencies = [
+ "nix",
  "serde",
  "serde_json",
  "stage-core",
  "stage-engine",
  "stage-platform",
  "stage-project",
+ "stage-test-support",
 ]
 
 [[package]]
@@ -926,6 +940,7 @@ dependencies = [
  "stage-engine",
  "stage-platform",
  "stage-project",
+ "stage-test-support",
  "stage-testkit",
 ]
 

@@ -1,5 +1,7 @@
-#![allow(clippy::result_large_err)]
-#![allow(clippy::too_many_lines)]
+#![expect(
+    clippy::too_many_lines,
+    reason = "daemon operation handlers keep each protocol flow contiguous for auditability"
+)]
 
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -37,7 +39,7 @@ use stage_platform::store;
 
 use crate::daemon::{
     run_meta_for, stamp_envelope_backend, ApprovalRecord, DaemonInner, DaemonResponse,
-    PendingRecovery,
+    PendingRecovery, RunMetaInput,
 };
 use crate::runs::{finished_from_error, finished_from_outcome, FinishedRun, RunHandle};
 
@@ -381,7 +383,10 @@ fn next_op_id(inner: &DaemonInner, prefix: &str) -> String {
     format!("op-{}-{}-{seq}", prefix, inner.now())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "stage event emission mirrors EventV2 stage event fields"
+)]
 fn emit_stage_event(
     inner: &DaemonInner,
     request: &RpcRequest,
@@ -407,7 +412,10 @@ fn emit_stage_event(
     inner.emit_event(event)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "run event emission mirrors EventV2 run event fields"
+)]
 fn emit_run_event(
     inner: &DaemonInner,
     request: &RpcRequest,
@@ -1170,7 +1178,6 @@ fn handle_plan_resolve(
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
     use stage_core::evidence_v2::BackendIdentity;

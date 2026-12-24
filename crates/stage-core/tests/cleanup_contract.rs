@@ -1,5 +1,3 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
 use stage_core::error::{CleanupReport, CleanupStep, ResidualState};
 
 #[test]

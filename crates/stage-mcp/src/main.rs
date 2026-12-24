@@ -1,16 +1,15 @@
 #![forbid(unsafe_code)]
-#![allow(clippy::result_large_err)]
 
 use clap::{Parser, Subcommand};
 use serde_json::{json, Map, Value};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use stage_core::api::{self, OperationDescriptor, PROTOCOL_VERSION};
+use stage_core::api::{self, OperationDescriptor};
 use stage_core::error::{
     CleanupReport, ErrorCode, ErrorEnvelope, PartialState, Phase, RunContext, StageError,
 };
@@ -18,6 +17,24 @@ use stage_core::redact::Redactor;
 
 static REQUEST_COUNTER: AtomicU64 = AtomicU64::new(1);
 const MCP_PROTOCOL_VERSION: &str = "2025-06-18";
+
+#[cfg(test)]
+std::thread_local! {
+    static EXPECTED_UID_OVERRIDE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn set_expected_uid_override(uid: Option<u32>) {
+    EXPECTED_UID_OVERRIDE.with(|slot| slot.set(uid));
+}
+
+fn expected_peer_uid() -> Result<u32, StageError> {
+    #[cfg(test)]
+    if let Some(uid) = EXPECTED_UID_OVERRIDE.with(std::cell::Cell::get) {
+        return Ok(uid);
+    }
+    stage_platform::unix::current_uid()
+}
 const DEFAULT_TOOL_PAGE_SIZE: usize = 10;
 
 #[derive(Parser)]
@@ -89,6 +106,15 @@ impl McpServer {
                 ),
             );
         };
+        let expected_uid = match expected_peer_uid() {
+            Ok(uid) => uid,
+            Err(error) => return daemon_error(op, error),
+        };
+        if let Err(error) =
+            stage_platform::unix::verify_peer_uid(&stream, expected_uid, &self.socket_path)
+        {
+            return daemon_error(op, error);
+        }
         if let Err(error) = stream.set_read_timeout(Some(Duration::from_secs(35))) {
             return daemon_error(
                 op,
@@ -310,7 +336,7 @@ impl McpServer {
             ) {
                 return Err(RpcError {
                     code: -32602,
-                    message: error.message,
+                    message: error.message.clone(),
                 });
             }
         }
@@ -595,12 +621,69 @@ fn main() -> ExitCode {
     }
 }
 
-#[allow(dead_code)]
-fn _assert_socket_path(path: &Path) -> &Path {
-    path
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::net::UnixListener;
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+    use std::time::Duration;
 
-#[allow(dead_code)]
-fn _assert_protocol() -> u64 {
-    PROTOCOL_VERSION
+    fn accept_with_timeouts(listener: &UnixListener) -> Option<UnixStream> {
+        let (stream, _) = listener.accept().ok()?;
+        // Configure timeouts immediately after accept, before any request or read.
+        stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
+        stream
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .ok()?;
+        Some(stream)
+    }
+
+    #[test]
+    fn foreign_daemon_peer_returns_canonical_policy_peer_denied_without_sending_requests() {
+        let root = stage_test_support::short_temp_root().expect("short temp root");
+        let socket = root.join("control.sock");
+        let listener = UnixListener::bind(&socket).expect("bind listener");
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let server_received = Arc::clone(&received);
+        let server = thread::spawn(move || {
+            let Some(mut stream) = accept_with_timeouts(&listener) else {
+                return;
+            };
+            let mut buffer = [0u8; 64];
+            let read = std::io::Read::read(&mut stream, &mut buffer).unwrap_or(0);
+            server_received
+                .lock()
+                .expect("received lock")
+                .extend_from_slice(&buffer[..read]);
+        });
+        let expected = stage_platform::unix::current_uid()
+            .expect("uid")
+            .wrapping_add(1);
+        set_expected_uid_override(Some(expected));
+        let server_side = McpServer {
+            socket_path: socket.clone(),
+            owner: String::from("mcp:test"),
+            page_size: DEFAULT_TOOL_PAGE_SIZE,
+            redactor: stage_platform::config::neutral_redactor(),
+        };
+        let response = server_side.call_daemon("modes.list", json!({}), None, None);
+        set_expected_uid_override(None);
+        let envelope: ErrorEnvelope =
+            serde_json::from_value(response.clone()).expect("error envelope");
+        assert!(!envelope.ok, "{response}");
+        assert_eq!(
+            envelope.errors[0].code,
+            ErrorCode::PolicyPeerDenied,
+            "{response}"
+        );
+        assert_eq!(envelope.exit_code(), 97);
+        assert!(envelope.errors[0].message.contains("peer uid"));
+        server.join().expect("server join");
+        assert!(
+            received.lock().expect("received lock").is_empty(),
+            "foreign daemon must receive no hello or request bytes"
+        );
+        drop(root);
+    }
 }

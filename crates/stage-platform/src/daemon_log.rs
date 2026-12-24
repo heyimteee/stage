@@ -1,4 +1,3 @@
-#![allow(clippy::result_large_err)]
 //! Structured, rotated, redacted NDJSON daemon logs at `<state_root>/logs/daemon.ndjson`.
 
 use serde_json::{json, Value};
@@ -102,7 +101,10 @@ impl DaemonLog {
             .saturating_add(1)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "daemon log record mirrors the event field set"
+    )]
     pub fn record(
         &self,
         now_unix: u64,

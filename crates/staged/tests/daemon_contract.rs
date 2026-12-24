@@ -1,5 +1,10 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-#![allow(clippy::result_large_err)]
+#![cfg_attr(
+    test,
+    expect(
+        clippy::unwrap_used,
+        reason = "integration test harness helpers unwrap daemon fixtures and sockets"
+    )
+)]
 
 use serde_json::{json, Value};
 use stage_core::api::Limits;
@@ -12,11 +17,11 @@ use stage_engine::roots::EngineRoots;
 use staged::daemon::{Daemon, DaemonConfig, PlatformFactory};
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 struct Harness {
@@ -25,6 +30,7 @@ struct Harness {
     running: Option<staged::daemon::RunningDaemon>,
     socket: PathBuf,
     platforms: Vec<stage_testkit::FakePlatform>,
+    _root_guard: stage_test_support::ShortTempRoot,
 }
 
 impl Harness {
@@ -38,12 +44,12 @@ impl Drop for Harness {
         if let Some(running) = self.running.take() {
             running.stop();
         }
-        stage_testkit::cleanup_temp_root(&self.root);
     }
 }
 
-fn temp_root(name: &str) -> PathBuf {
-    stage_testkit::short_socket_root(name)
+fn create_private_dir(path: &Path) {
+    fs::create_dir_all(path).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
 }
 
 fn test_daemon_config() -> DaemonConfig {
@@ -56,8 +62,14 @@ fn test_daemon_config() -> DaemonConfig {
     }
 }
 
-fn factory_for_modes(modes: &[ModeId]) -> (PlatformFactory, Vec<stage_testkit::FakePlatform>) {
-    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+fn temp_root(_name: &str) -> stage_test_support::ShortTempRoot {
+    stage_test_support::short_temp_root().unwrap()
+}
+
+fn factory_for_modes_with_clock(
+    modes: &[ModeId],
+    clock: Arc<dyn Clock>,
+) -> (PlatformFactory, Vec<stage_testkit::FakePlatform>) {
     let mut bundles = BTreeMap::new();
     let mut platforms = Vec::new();
     for mode in modes {
@@ -78,22 +90,87 @@ fn factory_for_modes(modes: &[ModeId]) -> (PlatformFactory, Vec<stage_testkit::F
     (factory, platforms)
 }
 
+fn factory_for_modes(modes: &[ModeId]) -> (PlatformFactory, Vec<stage_testkit::FakePlatform>) {
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    factory_for_modes_with_clock(modes, clock)
+}
+
+struct ManualClock {
+    start_unix: u64,
+    elapsed_ms: AtomicU64,
+}
+
+impl ManualClock {
+    fn new(start_unix: u64) -> Self {
+        Self {
+            start_unix,
+            elapsed_ms: AtomicU64::new(0),
+        }
+    }
+
+    fn advance_ms(&self, ms: u64) {
+        self.elapsed_ms.fetch_add(ms, Ordering::SeqCst);
+    }
+}
+
+impl Clock for ManualClock {
+    fn now_unix(&self) -> u64 {
+        self.now_unix_ms() / 1000
+    }
+
+    fn now_unix_ms(&self) -> u64 {
+        self.start_unix
+            .saturating_mul(1000)
+            .saturating_add(self.elapsed_ms.load(Ordering::SeqCst))
+    }
+
+    fn sleep_ms(&self, ms: u64) {
+        self.advance_ms(ms);
+    }
+
+    fn monotonic_ms(&self) -> u64 {
+        self.elapsed_ms.load(Ordering::SeqCst)
+    }
+}
+
 fn start_harness(name: &str) -> Harness {
     start_harness_with(name, &[ModeId::Shadow, ModeId::Twin, ModeId::Bare], |_| {})
 }
 
+fn start_harness_tracked(name: &str, tracker: &Arc<AtomicUsize>) -> Harness {
+    start_harness_config(
+        name,
+        &[ModeId::Shadow, ModeId::Twin, ModeId::Bare],
+        |_| {},
+        Some(Arc::clone(tracker)),
+    )
+}
+
 fn start_harness_with(
-    name: &str,
+    _name: &str,
     modes: &[ModeId],
     configure: impl FnOnce(&mut DaemonConfig),
 ) -> Harness {
-    let root = temp_root(name);
+    start_harness_config(_name, modes, configure, None)
+}
+
+fn start_harness_config(
+    _name: &str,
+    modes: &[ModeId],
+    configure: impl FnOnce(&mut DaemonConfig),
+    tracker: Option<Arc<AtomicUsize>>,
+) -> Harness {
+    let root_guard = match tracker {
+        Some(tracker) => stage_test_support::short_temp_root_tracked(tracker).unwrap(),
+        None => stage_test_support::short_temp_root().unwrap(),
+    };
+    let root = root_guard.path().to_path_buf();
     let roots = EngineRoots::under(&root);
     stage_testkit::assert_short_socket_path(&roots.runtime_root.join("control.sock"));
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let mut config = test_daemon_config();
     configure(&mut config);
-    let (factory, platforms) = factory_for_modes(modes);
+    let (factory, platforms) = factory_for_modes_with_clock(modes, clock.clone());
     let daemon = Daemon::new(roots.clone(), factory, clock, config).unwrap();
     let running = daemon.start(None).unwrap();
     let socket = running.socket_path().to_path_buf();
@@ -103,11 +180,45 @@ fn start_harness_with(
         running: Some(running),
         socket,
         platforms,
+        _root_guard: root_guard,
     }
 }
 
+fn start_harness_with_manual_clock(
+    _name: &str,
+    modes: &[ModeId],
+    configure: impl FnOnce(&mut DaemonConfig),
+) -> (Harness, Arc<ManualClock>) {
+    let root_guard = stage_test_support::short_temp_root().unwrap();
+    let root = root_guard.path().to_path_buf();
+    let roots = EngineRoots::under(&root);
+    let manual = Arc::new(ManualClock::new(1_700_000_000));
+    let clock: Arc<dyn Clock> = manual.clone();
+    let mut config = DaemonConfig::default();
+    configure(&mut config);
+    let (factory, platforms) = factory_for_modes_with_clock(modes, clock.clone());
+    let daemon = Daemon::new(roots.clone(), factory, clock, config).unwrap();
+    let running = daemon.start(None).unwrap();
+    let socket = running.socket_path().to_path_buf();
+    (
+        Harness {
+            root,
+            roots,
+            running: Some(running),
+            socket,
+            platforms,
+            _root_guard: root_guard,
+        },
+        manual,
+    )
+}
+
+const SOCKET_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 fn connect(socket: &Path) -> (UnixStream, BufReader<UnixStream>) {
     let stream = UnixStream::connect(socket).unwrap();
+    stream.set_read_timeout(Some(SOCKET_TIMEOUT)).unwrap();
+    stream.set_write_timeout(Some(SOCKET_TIMEOUT)).unwrap();
     let reader = BufReader::new(stream.try_clone().unwrap());
     (stream, reader)
 }
@@ -169,6 +280,7 @@ fn stagefile(counter: &Path, extra_test: bool) -> String {
     } else {
         ""
     };
+    let block_file = counter.with_file_name("block.pipe");
     format!(
         r#"
 version: 1
@@ -183,13 +295,15 @@ environment:
   fixture_home: ./fixtures/profile
   env:
     COUNTER_FILE: {}
+    BLOCK_FILE: {}
 tests:
   - name: smoke
     run: ./tests/smoke.sh
     timeout: 10s
     requires: [gui, clipboard]
 {extra}"#,
-        counter.to_string_lossy()
+        counter.to_string_lossy(),
+        block_file.to_string_lossy()
     )
 }
 
@@ -200,7 +314,44 @@ fn write_stagefile(project: &Path, counter: &Path, extra_test: bool) -> PathBuf 
 }
 
 #[test]
+fn daemon_start_rejects_overlong_socket_path_up_front() {
+    let _watchdog = stage_test_support::test_watchdog!();
+    let root = temp_root("socket-too-long");
+    let roots = EngineRoots::under(root.path());
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let (factory, _platforms) = factory_for_modes(&[ModeId::Twin]);
+    let daemon = Daemon::new(roots, factory, clock, DaemonConfig::default()).unwrap();
+    let long_parent = root.join("x".repeat(120));
+    let long_socket = long_parent.join("control.sock");
+    let error = daemon
+        .start(Some(long_socket.clone()))
+        .err()
+        .expect("overlong socket path must be rejected");
+    assert_eq!(
+        error.code,
+        stage_core::error::ErrorCode::ConfigUsageInvalid,
+        "{error:?}"
+    );
+    assert!(
+        error.message.contains(&long_socket.display().to_string()),
+        "{}",
+        error.message
+    );
+    assert!(
+        error.message.contains("104") && error.message.contains("103"),
+        "{}",
+        error.message
+    );
+    assert!(
+        !long_parent.exists(),
+        "length validation must run before creating socket parents"
+    );
+    drop(root);
+}
+
+#[test]
 fn socket_is_private_hello_negotiates_and_unsupported_protocol_fails_closed() {
+    let _watchdog = stage_test_support::test_watchdog!();
     let h = start_harness("hello");
     let dir = h.socket.parent().unwrap();
     let dir_mode = fs::metadata(dir).unwrap().permissions().mode() & 0o777;
@@ -255,6 +406,7 @@ fn socket_is_private_hello_negotiates_and_unsupported_protocol_fails_closed() {
 
 #[test]
 fn managed_tests_run_replays_idempotency_conflicts_fail_closed_and_records_events() {
+    let _watchdog = stage_test_support::test_watchdog!();
     let h = start_harness("managed");
     let project = h.root.join("project");
     write_fixture(
@@ -357,6 +509,7 @@ fn managed_tests_run_replays_idempotency_conflicts_fail_closed_and_records_event
 
 #[test]
 fn explicit_lifecycle_ops_and_capture_input_work_over_socket() {
+    let _watchdog = stage_test_support::test_watchdog!();
     let h = start_harness("lifecycle");
     let up = call(
         &h.socket,
@@ -443,8 +596,15 @@ fn explicit_lifecycle_ops_and_capture_input_work_over_socket() {
 
 #[test]
 fn managed_tests_run_supports_detach_wait_cancel_timeout_and_matrix() {
+    let _watchdog = stage_test_support::test_watchdog!();
     let h = start_harness("detach");
     let project = h.root.join("project");
+    let block_pipe = h.root.join("block.pipe");
+    let mkfifo = std::process::Command::new("mkfifo")
+        .arg(&block_pipe)
+        .status()
+        .unwrap();
+    assert!(mkfifo.success(), "mkfifo failed");
     write_fixture(
         &project,
         &[
@@ -454,7 +614,7 @@ fn managed_tests_run_supports_detach_wait_cancel_timeout_and_matrix() {
             ),
             (
                 "tests/sleep.sh",
-                "#!/bin/sh\nset -eu\necho run >> \"$COUNTER_FILE\"\nsleep 5\nexit 0\n",
+                "#!/bin/sh\nset -eu\necho run >> \"$COUNTER_FILE\"\ncat \"$BLOCK_FILE\"\n",
             ),
         ],
     );
@@ -651,7 +811,8 @@ fn managed_tests_run_supports_detach_wait_cancel_timeout_and_matrix() {
 
 #[test]
 fn event_stream_supports_replay_subscription_heartbeat_end_and_cursor_expiry() {
-    let h = start_harness_with("events", &[ModeId::Twin], |config| {
+    let _watchdog = stage_test_support::test_watchdog!();
+    let (h, clock) = start_harness_with_manual_clock("events", &[ModeId::Twin], |config| {
         config.limits.max_subscriptions = 2;
         config.limits.max_wait_ms = 5000;
         config.event_log.max_active_bytes = 600;
@@ -707,6 +868,8 @@ fn event_stream_supports_replay_subscription_heartbeat_end_and_cursor_expiry() {
             "heartbeat" => {
                 saw_heartbeat = true;
                 assert!(frame["next_seq"].as_u64().is_some());
+                // Armed only after the heartbeat is actually observed, then past wait_ms.
+                clock.advance_ms(200);
             }
             "event" => assert!(frame["event"]["seq"].as_u64().is_some()),
             "end" => break,
@@ -738,10 +901,26 @@ fn event_stream_supports_replay_subscription_heartbeat_end_and_cursor_expiry() {
         }),
     );
     assert_eq!(response["ok"], true);
-    let frame = read_line(&mut reader);
-    assert_eq!(frame["type"], "event");
+    let frame = loop {
+        let frame = read_line(&mut reader);
+        match frame["type"].as_str().unwrap_or("") {
+            "heartbeat" => continue,
+            "event" => break frame,
+            other => panic!("unexpected live frame before event: {other}: {frame}"),
+        }
+    };
     assert_eq!(frame["event"]["type"], "approval.requested");
+    clock.advance_ms(900);
+    loop {
+        let frame = read_line(&mut reader);
+        match frame["type"].as_str().unwrap_or("") {
+            "heartbeat" => continue,
+            "end" => break,
+            other => panic!("unexpected live frame after event: {other}: {frame}"),
+        }
+    }
     drop(stream);
+
     let (mut stream, mut reader) = connect(&h.socket);
     let hello_response = hello(&mut stream, &mut reader, 2);
     assert_eq!(hello_response["ok"], true);
@@ -754,11 +933,20 @@ fn event_stream_supports_replay_subscription_heartbeat_end_and_cursor_expiry() {
         }),
     );
     assert_eq!(read_line(&mut reader)["type"], "ack");
-    assert_eq!(read_line(&mut reader)["type"], "end");
+    clock.advance_ms(20);
+    loop {
+        let frame = read_line(&mut reader);
+        match frame["type"].as_str().unwrap_or("") {
+            "heartbeat" => continue,
+            "end" => break,
+            other => panic!("unexpected short-deadline frame: {other}: {frame}"),
+        }
+    }
 }
 
 #[test]
 fn event_log_failure_fails_closed_before_mutation_side_effects() {
+    let _watchdog = stage_test_support::test_watchdog!();
     let h = start_harness("failclosed");
     let events_path = h.roots.evidence_root.join("events.jsonl");
     if events_path.exists() {
@@ -801,7 +989,8 @@ fn event_log_failure_fails_closed_before_mutation_side_effects() {
 
 #[test]
 fn rate_limits_bound_subscriptions_and_input_ops() {
-    let h = start_harness_with("rate", &[ModeId::Twin], |config| {
+    let _watchdog = stage_test_support::test_watchdog!();
+    let (h, clock) = start_harness_with_manual_clock("rate", &[ModeId::Twin], |config| {
         config.limits.max_subscriptions = 1;
         config.limits.max_input_ops_per_sec = 2;
     });
@@ -812,7 +1001,7 @@ fn rate_limits_bound_subscriptions_and_input_ops() {
         &json!({
             "op": "events.subscribe",
             "id": "s1",
-            "params": {"since_seq": 0, "wait_ms": 2000},
+            "params": {"since_seq": 0, "wait_ms": 2000, "heartbeat_ms": 40},
         }),
     );
     assert_eq!(read_line(&mut reader1)["type"], "ack");
@@ -832,6 +1021,15 @@ fn rate_limits_bound_subscriptions_and_input_ops() {
             .unwrap()
             >= 1
     );
+    clock.advance_ms(3000);
+    loop {
+        let frame = read_line(&mut reader1);
+        match frame["type"].as_str().unwrap_or("") {
+            "heartbeat" | "event" => continue,
+            "end" => break,
+            other => panic!("unexpected first-subscription frame: {other}: {frame}"),
+        }
+    }
     drop(stream1);
 
     let up = call(
@@ -877,10 +1075,12 @@ fn rate_limits_bound_subscriptions_and_input_ops() {
 
 #[test]
 fn slow_subscriber_is_disconnected_with_cursor_expired_and_expired_subscribe_fails_closed() {
-    let h = start_harness_with("slow", &[ModeId::Twin], |config| {
+    let _watchdog = stage_test_support::test_watchdog!();
+    let (h, clock) = start_harness_with_manual_clock("slow", &[ModeId::Twin], |config| {
         config.limits.max_subscriptions = 2;
         config.limits.max_wait_ms = 5000;
         config.limits.subscriber_queue_frames = 1;
+        config.limits.subscriber_write_stall_ms = stage_core::api::MAX_SUBSCRIBER_WRITE_STALL_MS;
         config.event_log.subscriber_queue_frames = 1;
     });
     let up = call(
@@ -899,6 +1099,19 @@ fn slow_subscriber_is_disconnected_with_cursor_expired_and_expired_subscribe_fai
     );
     assert_eq!(listed["ok"], true, "{listed}");
     let cursor = listed["result"]["next_seq"].as_u64().unwrap();
+    // Preload a large frame before subscribing so its blocked write does not depend on
+    // producing more large events inside the short wait_ms window.
+    let text = "x".repeat(300 * 1024);
+    let typed = call(
+        &h.socket,
+        json!({
+            "op": "input.type",
+            "id": "large-event",
+            "owner": "agent-a",
+            "params": {"stage": "demo", "text": text},
+        }),
+    );
+    assert_eq!(typed["ok"], true, "{typed}");
     let (mut stream, mut reader) = connect(&h.socket);
     assert_eq!(hello(&mut stream, &mut reader, 2)["ok"], true);
     send(
@@ -906,44 +1119,77 @@ fn slow_subscriber_is_disconnected_with_cursor_expired_and_expired_subscribe_fai
         &json!({
             "op": "events.subscribe",
             "id": "slow",
-            "params": {"since_seq": cursor, "wait_ms": 3000, "heartbeat_ms": 3000},
+            "params": {"since_seq": cursor, "wait_ms": 150, "heartbeat_ms": 3000},
         }),
     );
     assert_eq!(read_line(&mut reader)["type"], "ack");
-    let text = "x".repeat(300 * 1024);
+    let frame_started = !reader.fill_buf().unwrap().is_empty();
+    assert!(
+        frame_started,
+        "the large event frame must begin before the consumer stops reading"
+    );
+    // Two small live events overflow the capacity-1 queue while the subscriber is blocked.
     for attempt in 0..2 {
-        let typed = call(
+        let response = call(
             &h.socket,
             json!({
-                "op": "input.type",
-                "id": format!("type-{attempt}"),
+                "op": "approvals.request",
+                "id": format!("overflow-{attempt}"),
                 "owner": "agent-a",
-                "params": {"stage": "demo", "text": text},
+                "params": {
+                    "kind": "helper_action",
+                    "summary": format!("overflow event {attempt}"),
+                },
             }),
         );
-        assert_eq!(typed["ok"], true, "{typed}");
+        assert_eq!(response["ok"], true, "{response}");
     }
+    // The daemon clock controls the subscription deadline: advance it past wait_ms while
+    // the subscriber is stopped mid-frame.
+    clock.advance_ms(200);
+
+    let mut events = 0usize;
     let mut saw_error = false;
     for _ in 0..20 {
         let frame = read_line(&mut reader);
-        if frame["type"] == "error" {
-            assert_eq!(frame["errors"][0]["code"], "events.cursor_expired");
-            assert!(frame["retry_after_ms"].as_u64().is_some());
-            saw_error = true;
-            break;
+        let kind = frame["type"].as_str().unwrap_or("");
+        assert!(
+            kind == "event" || kind == "error",
+            "unexpected frame while draining slow subscriber: {frame}"
+        );
+        if kind == "event" {
+            assert!(frame["event"].is_object(), "{frame}");
+            assert!(frame["seq"].as_u64().is_some(), "{frame}");
+            events += 1;
+            continue;
         }
+        assert_eq!(frame["errors"][0]["code"], "events.cursor_expired");
+        assert!(frame["retry_after_ms"].as_u64().is_some());
+        saw_error = true;
+        break;
     }
+    assert!(
+        events > 0,
+        "the blocked large frame must complete before the overflow error"
+    );
     assert!(
         saw_error,
         "slow subscriber was not disconnected with cursor_expired"
     );
+    let mut trailing = String::new();
+    assert_eq!(
+        reader.read_line(&mut trailing).unwrap(),
+        0,
+        "cursor_expired error frame must terminate the subscription"
+    );
     drop(stream);
 
     // Initial cursor below the retained floor is rejected on subscribe.
-    let h2 = start_harness_with("subscribe-expired", &[ModeId::Twin], |config| {
-        config.event_log.max_active_bytes = 600;
-        config.event_log.max_archives = 1;
-    });
+    let (h2, _clock2) =
+        start_harness_with_manual_clock("subscribe-expired", &[ModeId::Twin], |config| {
+            config.event_log.max_active_bytes = 600;
+            config.event_log.max_archives = 1;
+        });
     for index in 0..6 {
         let response = call(
             &h2.socket,
@@ -983,7 +1229,257 @@ fn slow_subscriber_is_disconnected_with_cursor_expired_and_expired_subscribe_fai
 }
 
 #[test]
+fn subscription_deadline_expires_after_blocked_large_frame_then_sends_end() {
+    let _watchdog = stage_test_support::test_watchdog!();
+    let (h, clock) = start_harness_with_manual_clock("deadline-frame", &[ModeId::Twin], |config| {
+        config.limits.max_wait_ms = 5000;
+        config.limits.subscriber_write_stall_ms = stage_core::api::MAX_SUBSCRIBER_WRITE_STALL_MS;
+    });
+    let up = call(
+        &h.socket,
+        json!({
+            "op": "stages.up",
+            "id": "up",
+            "owner": "agent-a",
+            "params": {"stage": "demo", "mode": "twin"},
+        }),
+    );
+    assert_eq!(up["ok"], true, "{up}");
+    let listed = call(
+        &h.socket,
+        json!({"op": "events.list", "id": "cursor", "params": {"limit": 200}}),
+    );
+    let cursor = listed["result"]["next_seq"].as_u64().unwrap();
+    let text = "y".repeat(900 * 1024);
+    let typed = call(
+        &h.socket,
+        json!({
+            "op": "input.type",
+            "id": "large-event",
+            "owner": "agent-a",
+            "params": {"stage": "demo", "text": text},
+        }),
+    );
+    assert_eq!(typed["ok"], true, "{typed}");
+
+    let (mut stream, mut reader) = connect(&h.socket);
+    assert_eq!(hello(&mut stream, &mut reader, 2)["ok"], true);
+    send(
+        &mut stream,
+        &json!({
+            "op": "events.subscribe",
+            "id": "deadline-frame",
+            "params": {"since_seq": cursor, "wait_ms": 300, "heartbeat_ms": 3000},
+        }),
+    );
+    assert_eq!(read_line(&mut reader)["type"], "ack");
+    let frame_started = !reader.fill_buf().unwrap().is_empty();
+    assert!(
+        frame_started,
+        "the large event frame must begin before the consumer stops reading"
+    );
+    // Advance the daemon clock past wait_ms while the consumer is stopped mid-frame.
+    clock.advance_ms(400);
+
+    let mut events = 0usize;
+    let mut saw_end = false;
+    for _ in 0..4 {
+        let frame = read_line(&mut reader);
+        match frame["type"].as_str().unwrap_or("") {
+            "event" => {
+                assert!(frame["event"].is_object(), "{frame}");
+                assert!(frame["seq"].as_u64().is_some(), "{frame}");
+                events += 1;
+            }
+            "end" => {
+                assert!(frame["next_seq"].as_u64().is_some(), "{frame}");
+                saw_end = true;
+                break;
+            }
+            other => panic!("unexpected frame before end: {other}: {frame}"),
+        }
+    }
+    assert!(events > 0, "blocked large frame must complete before end");
+    assert!(saw_end, "deadline end frame must follow the complete frame");
+    let mut trailing = String::new();
+    assert_eq!(reader.read_line(&mut trailing).unwrap(), 0);
+    h.inner().wait_subscriptions_idle();
+    assert_eq!(h.inner().subscriptions.load(Ordering::SeqCst), 0);
+    drop(stream);
+}
+
+#[test]
+fn stalled_subscriber_is_closed_after_write_stall_and_records_event() {
+    let _watchdog = stage_test_support::test_watchdog!();
+    let h = start_harness_with("stall-close", &[ModeId::Twin], |config| {
+        config.limits.max_wait_ms = 30_000;
+        config.limits.subscriber_write_stall_ms = 100;
+        config.limits.max_subscriptions = 2;
+    });
+    let up = call(
+        &h.socket,
+        json!({
+            "op": "stages.up",
+            "id": "up",
+            "owner": "agent-a",
+            "params": {"stage": "demo", "mode": "twin"},
+        }),
+    );
+    assert_eq!(up["ok"], true, "{up}");
+    let listed = call(
+        &h.socket,
+        json!({"op": "events.list", "id": "cursor", "params": {"limit": 200}}),
+    );
+    let cursor = listed["result"]["next_seq"].as_u64().unwrap();
+    let text = "z".repeat(900 * 1024);
+    let typed = call(
+        &h.socket,
+        json!({
+            "op": "input.type",
+            "id": "stall-event",
+            "owner": "agent-a",
+            "params": {"stage": "demo", "text": text},
+        }),
+    );
+    assert_eq!(typed["ok"], true, "{typed}");
+    let after_event = call(
+        &h.socket,
+        json!({"op": "events.list", "id": "stall-cursor", "params": {"limit": 200}}),
+    );
+    assert_eq!(after_event["ok"], true, "{after_event}");
+    let after_cursor = after_event["result"]["next_seq"].as_u64().unwrap();
+
+    let (mut stream, mut reader) = connect(&h.socket);
+    assert_eq!(hello(&mut stream, &mut reader, 2)["ok"], true);
+    send(
+        &mut stream,
+        &json!({
+            "op": "events.subscribe",
+            "id": "stall-close",
+            "params": {"since_seq": cursor, "wait_ms": 30_000, "heartbeat_ms": 3000},
+        }),
+    );
+    assert_eq!(read_line(&mut reader)["type"], "ack");
+
+    // The consumer stops reading, so the daemon blocks mid-frame and eventually closes this
+    // connection after the write stall bound. Watch the event log over a second subscription
+    // instead of waiting on a dummy timer.
+    let (mut watch_stream, mut watch_reader) = connect(&h.socket);
+    assert_eq!(hello(&mut watch_stream, &mut watch_reader, 2)["ok"], true);
+    send(
+        &mut watch_stream,
+        &json!({
+            "op": "events.subscribe",
+            "id": "stall-watch",
+            "params": {
+                "since_seq": after_cursor,
+                "wait_ms": 30_000,
+                "heartbeat_ms": 3000,
+            },
+        }),
+    );
+    assert_eq!(read_line(&mut watch_reader)["type"], "ack");
+    let stalled_event = loop {
+        let frame = read_line(&mut watch_reader);
+        let kind = frame["type"].as_str().unwrap_or("");
+        match kind {
+            "event" if frame["event"]["type"] == "daemon.subscriber_write_stalled" => {
+                break frame["event"].clone();
+            }
+            "event" | "heartbeat" => continue,
+            _ => panic!("unexpected watch frame while waiting for stall event: {frame}"),
+        }
+    };
+    assert_eq!(stalled_event["ok"], false, "{stalled_event}");
+    assert_eq!(stalled_event["data"]["stall_ms"], 100, "{stalled_event}");
+    assert_eq!(
+        stalled_event["data"]["operation"], "events.subscribe",
+        "{stalled_event}"
+    );
+    let mut received = Vec::new();
+    let mut buffer = [0u8; 16 * 1024];
+    loop {
+        match reader.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(count) => received.extend_from_slice(&buffer[..count]),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => panic!("daemon did not close stalled subscriber: {error}"),
+        }
+    }
+    assert!(
+        !received.is_empty(),
+        "a partial frame is expected when the stall closes the connection"
+    );
+    assert!(
+        received.len() < text.len(),
+        "stalled frame must be partial, got {} bytes",
+        received.len()
+    );
+    // Close the watcher and wake its stream with an event so its daemon subscription guard
+    // releases before checking the active subscription count.
+    drop(watch_reader);
+    drop(watch_stream);
+    let wake = call(
+        &h.socket,
+        json!({
+            "op": "approvals.request",
+            "id": "wake-watch",
+            "owner": "agent-a",
+            "params": {"kind": "helper_action", "summary": "release watch subscription"},
+        }),
+    );
+    assert_eq!(wake["ok"], true, "{wake}");
+    // Blocks on the daemon's release notification; the test watchdog bounds a stuck wait.
+    h.inner().wait_subscriptions_idle();
+    drop(stream);
+
+    let listed = call(
+        &h.socket,
+        json!({"op": "events.list", "id": "stall-list", "params": {"limit": 200}}),
+    );
+    assert_eq!(listed["ok"], true, "{listed}");
+    let events = listed["result"]["events"].as_array().unwrap();
+    let stalled = events
+        .iter()
+        .find(|event| event["type"] == "daemon.subscriber_write_stalled")
+        .unwrap_or_else(|| panic!("missing stall event in {events:?}"));
+    assert_eq!(stalled["ok"], false, "{stalled}");
+    assert_eq!(stalled["data"]["stall_ms"], 100, "{stalled}");
+    assert_eq!(
+        stalled["data"]["operation"], "events.subscribe",
+        "{stalled}"
+    );
+}
+
+#[test]
+fn subscriber_write_stall_limit_is_validated() {
+    let _watchdog = stage_test_support::test_watchdog!();
+    let root = temp_root("bad-stall");
+    let roots = EngineRoots::under(&root);
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let (factory, _platforms) = factory_for_modes(&[ModeId::Twin]);
+    for stall_ms in [0, stage_core::api::MAX_SUBSCRIBER_WRITE_STALL_MS + 1] {
+        let mut config = DaemonConfig::default();
+        config.limits.subscriber_write_stall_ms = stall_ms;
+        let error = Daemon::new(roots.clone(), factory.clone(), clock.clone(), config)
+            .err()
+            .unwrap_or_else(|| panic!("stall limit {stall_ms} must be rejected"));
+        assert_eq!(
+            error.code,
+            stage_core::error::ErrorCode::ConfigUsageInvalid,
+            "{error:?}"
+        );
+        assert!(
+            error.message.contains("subscriber_write_stall_ms"),
+            "{error:?}"
+        );
+    }
+    stage_testkit::cleanup_temp_root(&root);
+}
+
+#[test]
 fn low_level_runs_start_requires_ready_stage_and_runs_tests_and_exec() {
+    let _watchdog = stage_test_support::test_watchdog!();
     let h = start_harness("lowlevel");
     let project = h.root.join("project");
     write_fixture(
@@ -1052,7 +1548,7 @@ fn low_level_runs_start_requires_ready_stage_and_runs_tests_and_exec() {
             "params": {
                 "file": file.to_string_lossy(),
                 "stage": "demo",
-                "exec": {"argv": ["/bin/sh", "-c", "true"], "name": "noop"},
+                "exec": {"argv": ["/usr/bin/true"], "name": "noop"},
                 "wait": true,
             },
         }),
@@ -1073,6 +1569,7 @@ fn low_level_runs_start_requires_ready_stage_and_runs_tests_and_exec() {
 
 #[test]
 fn oversized_protocol_frame_is_rejected_and_closed_without_mutation() {
+    let _watchdog = stage_test_support::test_watchdog!();
     let h = start_harness_with("frame", &[ModeId::Twin], |config| {
         config.limits.max_request_bytes = 256;
     });
@@ -1100,6 +1597,7 @@ fn oversized_protocol_frame_is_rejected_and_closed_without_mutation() {
 
 #[test]
 fn provenance_backend_identity_and_health_degrade_are_observable() {
+    let _watchdog = stage_test_support::test_watchdog!();
     let h = start_harness("provenance");
     let health = call(
         &h.socket,
@@ -1151,6 +1649,7 @@ fn provenance_backend_identity_and_health_degrade_are_observable() {
 
 #[test]
 fn manifest_requests_require_client_cwd_or_resolved_file() {
+    let _watchdog = stage_test_support::test_watchdog!();
     let h = start_harness("manifest-location");
     let project = h.root.join("project");
     write_fixture(&project, &[]);
@@ -1218,6 +1717,7 @@ fn manifest_requests_require_client_cwd_or_resolved_file() {
 
 #[test]
 fn approvals_persist_with_wal_paginate_honestly_and_fail_closed_on_corruption() {
+    let _watchdog = stage_test_support::test_watchdog!();
     let root = temp_root("approvals");
     let roots = EngineRoots::under(&root);
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
@@ -1380,6 +1880,7 @@ fn approvals_persist_with_wal_paginate_honestly_and_fail_closed_on_corruption() 
 
 #[test]
 fn failed_idempotent_mutation_replays_recorded_failure_without_reexecution() {
+    let _watchdog = stage_test_support::test_watchdog!();
     let h = start_harness("failed-replay");
     let project = h.root.join("project");
     write_fixture(
@@ -1423,6 +1924,7 @@ fn failed_idempotent_mutation_replays_recorded_failure_without_reexecution() {
 
 #[test]
 fn limit_schemas_reject_zero_and_socket_binding_is_ownership_safe() {
+    let _watchdog = stage_test_support::test_watchdog!();
     let h = start_harness("limits-socket");
     for (op, params) in [
         ("events.list", json!({"limit": 0})),
@@ -1444,7 +1946,7 @@ fn limit_schemas_reject_zero_and_socket_binding_is_ownership_safe() {
     let non_socket_root = temp_root("socket-file");
     let non_socket_roots = EngineRoots::under(&non_socket_root);
     let non_socket_path = non_socket_roots.runtime_root.join("control.sock");
-    fs::create_dir_all(non_socket_path.parent().unwrap()).unwrap();
+    create_private_dir(non_socket_path.parent().unwrap());
     fs::write(&non_socket_path, "not a socket").unwrap();
     let daemon = Daemon::new(
         non_socket_roots,
@@ -1461,7 +1963,7 @@ fn limit_schemas_reject_zero_and_socket_binding_is_ownership_safe() {
     );
 
     let socket_path = roots.runtime_root.join("control.sock");
-    fs::create_dir_all(socket_path.parent().unwrap()).unwrap();
+    create_private_dir(socket_path.parent().unwrap());
     let stale = std::os::unix::net::UnixListener::bind(&socket_path).unwrap();
     drop(stale);
     assert!(socket_path.exists());
@@ -1483,7 +1985,7 @@ fn limit_schemas_reject_zero_and_socket_binding_is_ownership_safe() {
     let live_root = temp_root("socket-live");
     let live_roots = EngineRoots::under(&live_root);
     let live_path = live_roots.runtime_root.join("control.sock");
-    fs::create_dir_all(live_path.parent().unwrap()).unwrap();
+    create_private_dir(live_path.parent().unwrap());
     let live_listener = std::os::unix::net::UnixListener::bind(&live_path).unwrap();
     let daemon = Daemon::new(live_roots, factory, clock, test_daemon_config()).unwrap();
     let err = daemon.start(Some(live_path.clone())).err().unwrap();
@@ -1496,7 +1998,72 @@ fn limit_schemas_reject_zero_and_socket_binding_is_ownership_safe() {
 }
 
 #[test]
+fn socket_bind_revalidates_parent_chain_and_leaves_stale_socket_untouched() {
+    let _watchdog = stage_test_support::test_watchdog!();
+    let root = temp_root("socket-parent-invariant");
+    let roots = EngineRoots::under(&root);
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let (factory, _platforms) = factory_for_modes(&[ModeId::Twin]);
+    let socket_path = roots.runtime_root.join("control.sock");
+    create_private_dir(socket_path.parent().unwrap());
+
+    // A stale socket in a group-writable non-sticky parent must be refused before replacement.
+    let stale = std::os::unix::net::UnixListener::bind(&socket_path).unwrap();
+    drop(stale);
+    let before = fs::metadata(&socket_path).unwrap();
+    fs::set_permissions(
+        socket_path.parent().unwrap(),
+        fs::Permissions::from_mode(0o775),
+    )
+    .unwrap();
+    let daemon = Daemon::new(
+        roots.clone(),
+        factory.clone(),
+        clock.clone(),
+        DaemonConfig::default(),
+    )
+    .unwrap();
+    let err = daemon
+        .start(Some(socket_path.clone()))
+        .err()
+        .expect("writable parent ancestor must refuse bind");
+    assert_eq!(
+        err.code,
+        stage_core::error::ErrorCode::HostIoError,
+        "{err:?}"
+    );
+    assert!(err.message.contains("permission bits"), "{}", err.message);
+    let after = fs::metadata(&socket_path).unwrap();
+    assert_eq!(
+        (before.dev(), before.ino()),
+        (after.dev(), after.ino()),
+        "stale socket must not be replaced"
+    );
+
+    // Without a stale socket, the same invalid parent must fail before creating a socket.
+    let fresh_root = temp_root("socket-parent-fresh");
+    let fresh_roots = EngineRoots::under(&fresh_root);
+    create_private_dir(&fresh_roots.runtime_root);
+    fs::set_permissions(&fresh_roots.runtime_root, fs::Permissions::from_mode(0o775)).unwrap();
+    let fresh_socket = fresh_roots.runtime_root.join("control.sock");
+    let daemon = Daemon::new(fresh_roots, factory, clock, DaemonConfig::default()).unwrap();
+    let err = daemon
+        .start(Some(fresh_socket.clone()))
+        .err()
+        .expect("writable parent must refuse bind");
+    assert_eq!(
+        err.code,
+        stage_core::error::ErrorCode::HostIoError,
+        "{err:?}"
+    );
+    assert!(!fresh_socket.exists());
+    stage_testkit::cleanup_temp_root(&root);
+    stage_testkit::cleanup_temp_root(&fresh_root);
+}
+
+#[test]
 fn interrupted_mutation_intent_is_resolved_to_terminal_failure_on_startup() {
+    let _watchdog = stage_test_support::test_watchdog!();
     use stage_engine::journal::{IdempotencyScope, Journal, JournalEntry, JournalEvent};
     let root = temp_root("pending-mutation");
     let roots = EngineRoots::under(&root);
@@ -1574,6 +2141,7 @@ fn interrupted_mutation_intent_is_resolved_to_terminal_failure_on_startup() {
 
 #[test]
 fn input_type_delivers_exact_text_and_unsupported_backend_returns_capability_error() {
+    let _watchdog = stage_test_support::test_watchdog!();
     let h = start_harness("input-text");
     let up = call(
         &h.socket,
@@ -1664,6 +2232,7 @@ fn input_type_delivers_exact_text_and_unsupported_backend_returns_capability_err
 
 #[test]
 fn same_idempotency_key_across_tests_run_and_stages_up_is_independent() {
+    let _watchdog = stage_test_support::test_watchdog!();
     let h = start_harness("cross-op-key");
     let project = h.root.join("project");
     write_fixture(
@@ -1743,6 +2312,7 @@ fn same_idempotency_key_across_tests_run_and_stages_up_is_independent() {
 
 #[test]
 fn each_interrupted_pending_operation_recovers_its_own_envelope() {
+    let _watchdog = stage_test_support::test_watchdog!();
     use stage_engine::journal::{IdempotencyScope, Journal, JournalEntry, JournalEvent};
     let root = temp_root("multi-pending");
     let roots = EngineRoots::under(&root);
@@ -1826,6 +2396,7 @@ fn each_interrupted_pending_operation_recovers_its_own_envelope() {
 
 #[test]
 fn doctor_reports_middle_event_log_corruption_and_unknown_ops_are_stamped() {
+    let _watchdog = stage_test_support::test_watchdog!();
     let h = start_harness("doctor-events-corrupt");
     let up = call(
         &h.socket,
@@ -1871,7 +2442,9 @@ fn doctor_reports_middle_event_log_corruption_and_unknown_ops_are_stamped() {
 
 #[test]
 fn fake_backend_refuses_native_fidelity_requirements() {
-    let h = start_harness("fake-native-requirement");
+    let _watchdog = stage_test_support::test_watchdog!();
+    let live_roots = Arc::new(AtomicUsize::new(0));
+    let h = start_harness_tracked("fake-native-requirement", &live_roots);
     let project = h.root.join("project");
     write_fixture(
         &project,
@@ -1943,10 +2516,17 @@ tests:
         !counter.exists(),
         "native refusal must happen before execution"
     );
+    drop(h);
+    assert_eq!(
+        live_roots.load(Ordering::SeqCst),
+        0,
+        "fake-native-requirement leaked its temp root"
+    );
 }
 
 #[test]
-fn real_chmod_failure_recovers_in_process_or_reports_recovery_required() {
+fn real_chmod_failure_recovers_in_process_and_defers_derived_view() {
+    let _watchdog = stage_test_support::test_watchdog!();
     struct RestoreMode {
         path: PathBuf,
     }
@@ -2000,10 +2580,10 @@ fn real_chmod_failure_recovers_in_process_or_reports_recovery_required() {
         path: stages_dir.clone(),
     };
     if fs::write(&probe, b"x").is_ok() {
-        let _ignored = fs::remove_file(&probe);
         drop(guard);
-        eprintln!("not run: daemon chmod recovery check skipped: chmod 0500 directory is writable");
-        return;
+        panic!(
+            "not run: permissions not enforced (root): daemon chmod recovery check requires chmod 0500 to deny writes"
+        );
     }
     let failed = call(&h.socket, request(&file, "failed"));
     assert_eq!(failed["ok"], false, "{failed}");
@@ -2030,15 +2610,18 @@ fn real_chmod_failure_recovers_in_process_or_reports_recovery_required() {
     assert_eq!(doctor["ok"], true, "{doctor}");
     drop(h);
 
-    // Failure -> keep permissions -> next op refuses with daemon.recovery_required,
-    // doctor fails with remediation, health is degraded; restore still recovers.
+    // Failure -> keep permissions -> in-process recovery reconciles the pending
+    // operation from the authoritative journal while the derived-view write
+    // stays deferred; the next operation fails on the view until access returns.
     let h = start_harness("chmod-stuck");
     let project = h.root.join("project");
     write_fixture(
         &project,
         &[(
             "tests/smoke.sh",
-            "#!/bin/sh\nset -eu\necho run >> \"$COUNTER_FILE\"\nexit 0\n",
+            "#!/bin/sh
+set -eu
+echo run >> \"$COUNTER_FILE\"\nexit 0\n",
         )],
     );
     let counter = h.root.join("counter.txt");
@@ -2062,66 +2645,46 @@ fn real_chmod_failure_recovers_in_process_or_reports_recovery_required() {
 
     let refused = call(&h.socket, request(&file, "refused"));
     assert_eq!(refused["ok"], false, "{refused}");
+    assert_eq!(refused["errors"][0]["code"], "host.io_error", "{refused}");
     assert_eq!(
-        refused["errors"][0]["code"], "daemon.recovery_required",
-        "{refused}"
-    );
-    assert_eq!(refused["errors"][0]["class"], "environment_failure");
-    assert_eq!(
-        refused["errors"][0]["details"]["op_id"],
-        Value::String(pending_op.clone()),
+        refused["errors"][0]["class"], "environment_failure",
         "{refused}"
     );
     assert_eq!(
-        refused["errors"][0]["details"]["boundary"], "runtime.view.save",
+        refused["errors"][0]["durable_write"]["boundary"], "runtime.view.save",
         "{refused}"
     );
     assert_eq!(
-        refused["errors"][0]["details"]["stage"], "demo",
+        refused["errors"][0]["durable_write"]["class"], "derived_view",
         "{refused}"
     );
-    assert_eq!(refused["errors"][0]["retryable"], true, "{refused}");
+    assert!(Journal::new(h.roots.journal_path())
+        .pending_operations()
+        .unwrap()
+        .is_empty());
+    assert!(!h.roots.host_lease_path().exists());
 
     let doctor = call(
         &h.socket,
         json!({"op": "doctor", "id": "doctor-stuck", "params": {"offline": true}}),
     );
-    assert_eq!(doctor["ok"], false, "{doctor}");
+    assert_eq!(doctor["ok"], true, "{doctor}");
+    let recovery_check = doctor_check(&doctor, "recovery.state");
+    assert_eq!(recovery_check["status"], "pass", "{recovery_check}");
     assert_eq!(
-        doctor["errors"][0]["code"], "daemon.recovery_required",
-        "{doctor}"
-    );
-    let pending_check = doctor_check(&doctor, "recovery.state");
-    assert_eq!(pending_check["status"], "fail", "{pending_check}");
-    assert_eq!(
-        pending_check["code"], "daemon.recovery_required",
-        "{pending_check}"
-    );
-    assert!(
-        pending_check.get("remediation").is_some(),
-        "{pending_check}"
+        recovery_check["details"]["recovery_required"], false,
+        "{recovery_check}"
     );
     let lease_check = doctor_check(&doctor, "lease.state");
-    assert_eq!(lease_check["status"], "fail", "{lease_check}");
-    assert_eq!(
-        lease_check["code"], "daemon.recovery_required",
-        "{lease_check}"
-    );
-    assert!(lease_check.get("remediation").is_some(), "{lease_check}");
+    assert_eq!(lease_check["status"], "pass", "{lease_check}");
     let health = call(
         &h.socket,
         json!({"op": "daemon.health", "id": "health-stuck", "params": {}}),
     );
     assert_eq!(health["ok"], true, "{health}");
-    assert_eq!(health["result"]["status"], "degraded", "{health}");
-    assert!(
-        health["result"]["pending_recovery_ops"]
-            .as_u64()
-            .unwrap_or(0)
-            >= 1,
-        "{health}"
-    );
-    assert_eq!(health["result"]["lease_stale"], true, "{health}");
+    assert_eq!(health["result"]["status"], "ok", "{health}");
+    assert_eq!(health["result"]["pending_recovery_ops"], 0, "{health}");
+    assert_eq!(health["result"]["lease_stale"], false, "{health}");
 
     fs::set_permissions(&stages_dir, fs::Permissions::from_mode(0o700)).unwrap();
     let recovered = call(&h.socket, request(&file, "recovered-after-stuck"));
@@ -2148,6 +2711,7 @@ fn real_chmod_failure_recovers_in_process_or_reports_recovery_required() {
 
 #[test]
 fn doctor_warns_when_live_flock_holder_is_alive_past_ttl() {
+    let _watchdog = stage_test_support::test_watchdog!();
     let h = start_harness("lease-ttl-diagnostic");
     let lease = HostLease::new(h.roots.host_lease_path());
     lease
@@ -2202,8 +2766,7 @@ fn doctor_warns_when_live_flock_holder_is_alive_past_ttl() {
 
 #[test]
 fn health_snapshot_refreshes_on_cadence_in_single_file() {
-    use std::time::{Duration, Instant};
-
+    let _watchdog = stage_test_support::test_watchdog!();
     fn collect_health_files(root: &Path, out: &mut Vec<PathBuf>) {
         let Ok(entries) = fs::read_dir(root) else {
             return;
@@ -2218,30 +2781,15 @@ fn health_snapshot_refreshes_on_cadence_in_single_file() {
         }
     }
 
-    let h = start_harness("health-cadence");
+    let (h, _fake) = start_manual_cadence_harness("health-cadence");
     let health_path = h.roots.state_root.join("health.json");
     assert!(health_path.is_file());
     let sentinel = "{\"status\":\"cadence-sentinel\"}";
     fs::write(&health_path, sentinel).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let mut refreshed = String::new();
-    while Instant::now() < deadline {
-        if let Ok(text) = fs::read_to_string(&health_path) {
-            if text != sentinel {
-                refreshed = text;
-                break;
-            }
-        }
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "poll the observable health.json rewrite produced by the 5s cadence thread"
-        )]
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    assert!(
-        !refreshed.is_empty(),
-        "health snapshot was not refreshed by the 5s background cadence"
-    );
+    // The cadence is driven deterministically: one tick rewrites the snapshot.
+    h.inner().health_cadence_tick().unwrap();
+    let refreshed = fs::read_to_string(&health_path).unwrap();
+    assert_ne!(refreshed, sentinel, "cadence tick must rewrite health.json");
     let value: Value = serde_json::from_str(&refreshed).unwrap();
     assert_eq!(value["status"], "ok", "{value}");
     assert_eq!(value["backend"]["kind"], "fake");
@@ -2266,6 +2814,7 @@ fn health_snapshot_refreshes_on_cadence_in_single_file() {
 
 #[test]
 fn health_does_not_claim_ok_when_runtime_locks_are_unreadable() {
+    let _watchdog = stage_test_support::test_watchdog!();
     let h = start_harness("health-runtime-lock-unreadable");
     let locks = h.roots.runtime_root.join("locks");
     fs::create_dir_all(&locks).unwrap();
@@ -2313,7 +2862,9 @@ fn health_does_not_claim_ok_when_runtime_locks_are_unreadable() {
 
 #[test]
 fn health_doctor_responses_and_persisted_health_are_redacted_at_api_boundary() {
-    let root = temp_root("health-redaction");
+    let _watchdog = stage_test_support::test_watchdog!();
+    let root_guard = temp_root("health-redaction");
+    let root = root_guard.path().to_path_buf();
     let roots = EngineRoots::under(&root);
     let redactor = Redactor::for_single_user("local-user", &root.to_string_lossy())
         .with_accounts(
@@ -2336,6 +2887,7 @@ fn health_doctor_responses_and_persisted_health_are_redacted_at_api_boundary() {
         running: Some(running),
         socket,
         platforms,
+        _root_guard: root_guard,
     };
     let stages = h.roots.state_root.join("stages");
     fs::create_dir_all(&stages).unwrap();
@@ -2457,7 +3009,8 @@ fn start_manual_cadence_harness_with(
     name: &str,
     prepare: impl FnOnce(&EngineRoots),
 ) -> (Harness, Arc<stage_testkit::FakeClock>) {
-    let root = temp_root(name);
+    let root_guard = temp_root(name);
+    let root = root_guard.path().to_path_buf();
     let roots = EngineRoots::under(&root);
     prepare(&roots);
     stage_testkit::assert_short_socket_path(&roots.runtime_root.join("control.sock"));
@@ -2479,6 +3032,7 @@ fn start_manual_cadence_harness_with(
             running: Some(running),
             socket,
             platforms,
+            _root_guard: root_guard,
         },
         fake,
     )
@@ -2486,6 +3040,7 @@ fn start_manual_cadence_harness_with(
 
 #[test]
 fn health_cadence_is_o1_for_evidence_and_rescans_only_on_the_slow_interval() {
+    let _watchdog = stage_test_support::test_watchdog!();
     let (h, fake) = start_manual_cadence_harness_with("hscale", |roots| {
         let scratch = roots.evidence_root.join("scratch");
         fs::create_dir_all(&scratch).unwrap();
@@ -2520,6 +3075,7 @@ fn health_cadence_is_o1_for_evidence_and_rescans_only_on_the_slow_interval() {
 
 #[test]
 fn health_cadence_observes_in_place_runtime_lock_chmod_as_unhealthy() {
+    let _watchdog = stage_test_support::test_watchdog!();
     let (h, _fake) = start_manual_cadence_harness("health-lock-chmod");
     let inner = h.inner();
     let locks = h.roots.runtime_root.join("locks");
@@ -2557,6 +3113,7 @@ fn health_cadence_observes_in_place_runtime_lock_chmod_as_unhealthy() {
 
 #[test]
 fn health_refresh_failure_persists_unhealthy_record_with_reason() {
+    let _watchdog = stage_test_support::test_watchdog!();
     let (h, _fake) = start_manual_cadence_harness("health-refresh-failure");
     let inner = h.inner();
     inner.health_cadence_tick().unwrap();
@@ -2591,6 +3148,7 @@ fn health_refresh_failure_persists_unhealthy_record_with_reason() {
 
 #[test]
 fn external_evidence_tamper_surfaces_on_deep_health_not_between_rescans() {
+    let _watchdog = stage_test_support::test_watchdog!();
     let (h, fake) = start_manual_cadence_harness("health-full-rescan");
     let inner = h.inner();
     inner.health_cadence_tick().unwrap();
@@ -2629,9 +3187,9 @@ fn external_evidence_tamper_surfaces_on_deep_health_not_between_rescans() {
 
 #[test]
 fn invalid_health_intervals_are_rejected() {
-    let root = temp_root("health-bad-interval");
-    let roots = EngineRoots::under(&root);
-    let cleanup_root = root.clone();
+    let _watchdog = stage_test_support::test_watchdog!();
+    let root_guard = temp_root("health-bad-interval");
+    let roots = EngineRoots::under(root_guard.path());
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let (factory, _platforms) = factory_for_modes(&[ModeId::Twin]);
     let config = DaemonConfig {
@@ -2640,7 +3198,6 @@ fn invalid_health_intervals_are_rejected() {
         ..test_daemon_config()
     };
     let result = Daemon::new(roots, factory, clock, config);
-    fs::remove_dir_all(&cleanup_root).unwrap();
     let error = result
         .err()
         .expect("rescan interval below cadence must be rejected");
@@ -2671,6 +3228,7 @@ fn restart(h: &mut Harness, clock: Arc<dyn Clock>) {
 
 #[test]
 fn inventory_deltas_do_not_rescan_and_cost_is_independent_of_bundle_count() {
+    let _watchdog = stage_test_support::test_watchdog!();
     let (h, _fake) = start_manual_cadence_harness_with("inv-delta", |roots| {
         for index in 0..10_000u32 {
             let dir = roots
@@ -2710,6 +3268,7 @@ fn inventory_deltas_do_not_rescan_and_cost_is_independent_of_bundle_count() {
 
 #[test]
 fn untracked_mutation_marks_dirty_and_exactly_one_serialized_rescan_clears_it() {
+    let _watchdog = stage_test_support::test_watchdog!();
     let (h, _fake) = start_manual_cadence_harness("inv-dirty");
     let inner = h.inner();
     let scans = inner.evidence_scan_count.load(Ordering::SeqCst);
@@ -2724,6 +3283,7 @@ fn untracked_mutation_marks_dirty_and_exactly_one_serialized_rescan_clears_it() 
 
 #[test]
 fn persisted_inventory_is_loaded_on_restart_only_when_it_still_matches() {
+    let _watchdog = stage_test_support::test_watchdog!();
     let (mut h, fake) = start_manual_cadence_harness_with("inv-restart", |roots| {
         fs::create_dir_all(roots.evidence_root.join("runs/twin/placeholder")).unwrap();
     });

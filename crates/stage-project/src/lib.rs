@@ -91,15 +91,26 @@ pub(crate) fn discover_impl(
     if let Some(path) = env_file {
         return discover_impl(Some(path), None, start_dir);
     }
+    fn same_file(left: &std::fs::Metadata, right: &std::fs::Metadata) -> bool {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            left.dev() == right.dev() && left.ino() == right.ino()
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (left, right);
+            false
+        }
+    }
     let mut current = std::fs::canonicalize(start).unwrap_or_else(|_| start.to_path_buf());
     loop {
         let mut candidates = Vec::new();
         for name in DISCOVERY_NAMES {
             let candidate = current.join(name);
-            match std::fs::symlink_metadata(&candidate) {
-                Ok(meta) if meta.is_file() => candidates.push((name, candidate)),
-                Ok(_) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            let metadata = match std::fs::metadata(&candidate) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(error) => {
                     return Err(StagefileError::single(
                         stage_core::error::ErrorCode::HostIoError,
@@ -107,10 +118,22 @@ pub(crate) fn discover_impl(
                         format!("cannot inspect Stagefile {}: {error}", candidate.display()),
                     ))
                 }
+            };
+            if !metadata.is_file() {
+                continue;
+            }
+            let already_seen =
+                candidates
+                    .iter()
+                    .any(|(_, _, seen): &(&str, PathBuf, std::fs::Metadata)| {
+                        same_file(seen, &metadata)
+                    });
+            if !already_seen {
+                candidates.push((name, candidate, metadata));
             }
         }
         if candidates.len() > 1 {
-            let names: Vec<&str> = candidates.iter().map(|(name, _)| *name).collect();
+            let names: Vec<&str> = candidates.iter().map(|(name, _, _)| *name).collect();
             return Err(StagefileError::single(
                 stage_core::error::ErrorCode::ConfigManifestAmbiguous,
                 "/",
@@ -120,7 +143,7 @@ pub(crate) fn discover_impl(
                 ),
             ));
         }
-        if let Some((name, path)) = candidates.into_iter().next() {
+        if let Some((name, path, _)) = candidates.into_iter().next() {
             return Ok(DiscoveredStagefile {
                 root: current,
                 path,

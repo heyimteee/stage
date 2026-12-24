@@ -233,7 +233,7 @@ pub(crate) fn handle_doctor_named(
             ErrorCode::HostIoError,
             format!(
                 "{} ({})",
-                error.message,
+                error.message.clone(),
                 inner.roots.host_lease_path().display()
             ),
             "inspect lease files and recover the daemon",
@@ -294,7 +294,7 @@ pub(crate) fn handle_doctor_named(
         Err(mut error) => {
             error.message = format!(
                 "{} ({})",
-                error.message,
+                error.message.clone(),
                 inner.roots.evidence_root.join("events.jsonl").display()
             );
             checks.push(DoctorCheck::fail_summary(
@@ -432,7 +432,7 @@ pub(crate) fn handle_doctor_named(
             error.code,
             format!(
                 "{} ({})",
-                error.message,
+                error.message.clone(),
                 inner.roots.journal_path().display()
             ),
             "inspect journal state and restore write access before retrying",

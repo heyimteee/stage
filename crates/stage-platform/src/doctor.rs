@@ -363,7 +363,7 @@ pub fn evidence_staging_check(evidence_root: &Path, now_unix: u64, grace_secs: u
             "evidence.staging",
             "evidence",
             error.code,
-            error.message,
+            error.message.clone(),
             "inspect staging directory permissions",
         ),
     }
@@ -397,7 +397,7 @@ pub fn evidence_cleanup_check(evidence_root: &Path) -> DoctorCheck {
             "evidence.cleanup",
             "evidence",
             error.code,
-            error.message,
+            error.message.clone(),
             "inspect pending-cleanup directory permissions",
         ),
     }
@@ -425,7 +425,7 @@ pub fn recent_failed_runs_check(evidence_root: &Path) -> DoctorCheck {
             "runs.recent_failed",
             "runs",
             error.code,
-            error.message,
+            error.message.clone(),
             "Inspect evidence metadata readability.",
         ),
     }
@@ -446,7 +446,7 @@ pub fn daemon_logs_check(tail: Result<Vec<Value>, StageError>, path_exists: bool
             "daemon.logs",
             "daemon",
             error.code,
-            error.message,
+            error.message.clone(),
             "Inspect the daemon log permissions.",
         ),
     }
@@ -617,7 +617,7 @@ pub fn fix_apply_check(evidence_root: &Path, now_unix: u64) -> (Vec<Value>, Doct
                 "fix.apply",
                 "fix",
                 error.code,
-                error.message,
+                error.message.clone(),
                 "Inspect evidence root permissions and retry `stage doctor --fix`.",
             ),
         ),

@@ -1,4 +1,10 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#![cfg_attr(
+    test,
+    expect(
+        clippy::expect_used,
+        reason = "integration test helpers expect fixture files and command output"
+    )
+)]
 
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -19,17 +25,8 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-fn temp_root(name: &str) -> PathBuf {
-    let root = std::env::temp_dir().join(format!(
-        "stage-helper-test-{name}-{}-{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|duration| duration.as_nanos())
-            .unwrap_or(0)
-    ));
-    std::fs::create_dir_all(&root).expect("temp dir");
-    root
+fn temp_root(_name: &str) -> stage_test_support::ShortTempRoot {
+    stage_test_support::short_temp_root().expect("short temp root")
 }
 
 fn cleanup(root: &Path) {

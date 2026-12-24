@@ -1,5 +1,3 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
 use stage_engine::platform::{
     group_has_live, parse_proc_stat_entry, parse_ps_table, ProcessEntry, ProcessTable,
 };

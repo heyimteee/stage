@@ -1,4 +1,3 @@
-#![allow(clippy::result_large_err)]
 //! Local-only low-cardinality metrics snapshot types and aggregation.
 //!
 //! Labels are restricted to closed enumerations (`kind`, `mode`, `result`, `error_class`)

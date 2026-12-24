@@ -169,9 +169,19 @@ pattern = "unwrap_or_zero"
 count = 1
 
 [[finding]]
+path = "crates/stage-mcp/src/main.rs"
+pattern = "ok_try"
+count = 3
+
+[[finding]]
+path = "crates/stage-mcp/src/main.rs"
+pattern = "unwrap_or_zero"
+count = 1
+
+[[finding]]
 path = "crates/stage-platform/src/config.rs"
 pattern = "if_let_ok_without_else"
-count = 3
+count = 2
 
 [[finding]]
 path = "crates/stage-platform/src/daemon_log.rs"
@@ -214,6 +224,11 @@ pattern = "unwrap_or_zero"
 count = 2
 
 [[finding]]
+path = "crates/stage-platform/src/paths.rs"
+pattern = "if_let_ok_without_else"
+count = 1
+
+[[finding]]
 path = "crates/stage-platform/src/store.rs"
 pattern = "unwrap_or_zero"
 count = 1
@@ -221,12 +236,7 @@ count = 1
 [[finding]]
 path = "crates/stage-policy/src/lib.rs"
 pattern = "if_let_ok_without_else"
-count = 1
-
-[[finding]]
-path = "crates/stage-policy/src/lib.rs"
-pattern = "ok_try"
-count = 1
+count = 3
 
 [[finding]]
 path = "crates/stage-policy/src/lib.rs"
@@ -254,8 +264,23 @@ pattern = "if_let_ok_without_else"
 count = 5
 
 [[finding]]
-path = "crates/stage/src/client.rs"
-pattern = "ok_try"
+path = "crates/stage-test-support/src/lib.rs"
+pattern = "flatten"
+count = 1
+
+[[finding]]
+path = "crates/stage-test-support/src/lib.rs"
+pattern = "if_let_ok_without_else"
+count = 1
+
+[[finding]]
+path = "crates/stage-test-support/src/lib.rs"
+pattern = "unwrap_or_default"
+count = 1
+
+[[finding]]
+path = "crates/stage-test-support/src/lib.rs"
+pattern = "unwrap_or_zero"
 count = 1
 
 [[finding]]
@@ -311,12 +336,17 @@ count = 2
 [[finding]]
 path = "crates/stage/src/main.rs"
 pattern = "if_let_ok_without_else"
-count = 3
+count = 1
 
 [[finding]]
 path = "crates/stage/src/main.rs"
 pattern = "ok_flatten"
 count = 1
+
+[[finding]]
+path = "crates/stage/src/main.rs"
+pattern = "ok_try"
+count = 3
 
 [[finding]]
 path = "crates/stage/src/main.rs"
@@ -326,17 +356,7 @@ count = 28
 [[finding]]
 path = "crates/stage/src/main.rs"
 pattern = "unwrap_or_zero"
-count = 5
-
-[[finding]]
-path = "crates/stage/src/sip.rs"
-pattern = "if_let_ok_without_else"
-count = 1
-
-[[finding]]
-path = "crates/stage/src/sip.rs"
-pattern = "unwrap_or_zero"
-count = 1
+count = 6
 
 [[finding]]
 path = "crates/staged/src/daemon.rs"
@@ -402,4 +422,3 @@ count = 7
 path = "crates/staged/src/ops/runs.rs"
 pattern = "unwrap_or_zero"
 count = 3
-

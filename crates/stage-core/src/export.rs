@@ -94,11 +94,6 @@ pub fn build_export_bundle(
 
 /// Atomically write an export bundle as pretty JSON (temp file + rename).
 pub fn write_export_bundle(path: &Path, bundle: &Value) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-        }
-    }
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_nanos())

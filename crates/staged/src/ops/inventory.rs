@@ -240,9 +240,31 @@ pub(crate) fn load_or_rescan_inventory(inner: &DaemonInner) {
     inner.rescan_evidence_inventory_logged(false);
 }
 
+/// A persisted inventory that is missing, unreadable, unparsable or inconsistent with the tree
+/// is never trusted: the caller rescans. Anything other than "not written yet" is reported.
 fn load_persisted_inventory(inner: &DaemonInner) -> Option<EvidenceInventory> {
-    let text = std::fs::read_to_string(inventory_path(inner)).ok()?;
-    let loaded: EvidenceInventory = serde_json::from_str(&text).ok()?;
+    let path = inventory_path(inner);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(error) => {
+            eprintln!(
+                "staged: ignoring unreadable evidence inventory {}: {error}",
+                path.display()
+            );
+            return None;
+        }
+    };
+    let loaded: EvidenceInventory = match serde_json::from_str(&text) {
+        Ok(loaded) => loaded,
+        Err(error) => {
+            eprintln!(
+                "staged: ignoring unparsable evidence inventory {}: {error}",
+                path.display()
+            );
+            return None;
+        }
+    };
     if loaded.schema_version != 1
         || loaded.root != evidence_root_text(inner)
         || loaded.error.is_some()
@@ -253,7 +275,16 @@ fn load_persisted_inventory(inner: &DaemonInner) -> Option<EvidenceInventory> {
         return None;
     }
     let (twin, shadow, bare) =
-        stage_platform::evidence_ops::count_bundle_dirs(&inner.roots.evidence_root).ok()?;
+        match stage_platform::evidence_ops::count_bundle_dirs(&inner.roots.evidence_root) {
+            Ok(counts) => counts,
+            Err(error) => {
+                eprintln!(
+                    "staged: cannot verify persisted evidence inventory: {}",
+                    error.message
+                );
+                return None;
+            }
+        };
     if (twin, shadow, bare) != (loaded.twin, loaded.shadow, loaded.bare)
         || loaded.bundles != twin + shadow + bare
     {

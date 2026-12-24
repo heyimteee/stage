@@ -1,6 +1,11 @@
+#![cfg_attr(
+    all(test, feature = "fake-backend"),
+    expect(
+        clippy::unwrap_used,
+        reason = "integration test helpers unwrap daemon CLI fixtures, sockets and temp roots"
+    )
+)]
 #![cfg(feature = "fake-backend")]
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-#![allow(clippy::result_large_err)]
 
 use serde_json::Value;
 use stage_core::mode::ModeId;
@@ -16,6 +21,7 @@ use std::sync::Arc;
 
 struct CliHarness {
     root: PathBuf,
+    _root_guard: stage_test_support::ShortTempRoot,
     daemon: Option<staged::daemon::RunningDaemon>,
 }
 
@@ -24,7 +30,6 @@ impl Drop for CliHarness {
         if let Some(daemon) = self.daemon.take() {
             daemon.stop();
         }
-        stage_testkit::cleanup_temp_root(&self.root);
     }
 }
 
@@ -47,8 +52,9 @@ fn factory() -> PlatformFactory {
     })
 }
 
-fn start(name: &str) -> CliHarness {
-    let root = stage_testkit::short_socket_root(name);
+fn start(_name: &str) -> CliHarness {
+    let root_guard = stage_test_support::short_temp_root().unwrap();
+    let root = root_guard.path().to_path_buf();
     let roots = EngineRoots::under(&root);
     stage_testkit::assert_short_socket_path(&roots.runtime_root.join("control.sock"));
     fs::create_dir_all(root.join("config")).unwrap();
@@ -72,6 +78,7 @@ fn start(name: &str) -> CliHarness {
     let running = daemon.start(None).unwrap();
     CliHarness {
         root,
+        _root_guard: root_guard,
         daemon: Some(running),
     }
 }
@@ -149,6 +156,7 @@ tests:
 
 #[test]
 fn cli_json_and_ndjson_share_daemon_envelopes_and_canonical_exit_codes() {
+    let _watchdog = stage_test_support::test_watchdog!();
     let h = start("envelopes");
     let modes = parse_envelope(&run_cli(&h.root, &["modes", "--json"]).1);
     assert_eq!(modes["ok"], true, "{modes}");
@@ -344,6 +352,7 @@ tests:
 
 #[test]
 fn cli_lifecycle_capture_input_and_approval_commands_route_through_daemon() {
+    let _watchdog = stage_test_support::test_watchdog!();
     let h = start("ops");
     let up = parse_envelope(
         &run_cli(
@@ -413,6 +422,7 @@ fn cli_lifecycle_capture_input_and_approval_commands_route_through_daemon() {
 
 #[test]
 fn cli_down_and_reset_without_stage_attach_client_cwd_manifest() {
+    let _watchdog = stage_test_support::test_watchdog!();
     let h = start("cwd-manifest");
     let project = h.root.join("project");
     let (_stagefile, _counter) = write_fixture(&project, 0);
@@ -452,6 +462,7 @@ fn cli_down_and_reset_without_stage_attach_client_cwd_manifest() {
 
 #[test]
 fn cli_evidence_doctor_logs_metrics_surface_through_daemon() {
+    let _watchdog = stage_test_support::test_watchdog!();
     let h = start("evidence-surface");
     let project = h.root.join("project");
     let (stagefile, _counter) = write_fixture(&project, 0);

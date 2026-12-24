@@ -1,4 +1,3 @@
-#![allow(clippy::result_large_err)]
 //! Evidence v2 query, pins, retention/prune and legacy read-only adapters.
 //!
 //! All functions accept an explicit evidence root so CLI, RPC and tests share identical
@@ -407,17 +406,14 @@ fn legacy_result(value: &Value) -> Option<&'static str> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn legacy_summary_item(
     root: &Path,
     id: &str,
-    kind: &str,
-    mode: Option<&str>,
+    (kind, mode): (&str, Option<&str>),
     stamp: &str,
     path: &Path,
     verdict: &Value,
-    schema: &str,
-    legacy: bool,
+    (schema, legacy): (&str, bool),
 ) -> Value {
     let relative = path
         .strip_prefix(root)
@@ -538,13 +534,11 @@ fn enumerate_entries(root: &Path, _now_unix: u64) -> Result<Vec<IndexedEntry>, S
                 value: legacy_summary_item(
                     root,
                     &name,
-                    "twin",
-                    Some("twin"),
+                    ("twin", Some("twin")),
                     &stamp,
                     &verdict_path,
                     &verdict,
-                    "v1",
-                    true,
+                    ("v1", true),
                 ),
                 is_composite: false,
             });
@@ -570,13 +564,11 @@ fn enumerate_entries(root: &Path, _now_unix: u64) -> Result<Vec<IndexedEntry>, S
                 value: legacy_summary_item(
                     root,
                     &name,
-                    "shadow",
-                    Some("shadow"),
+                    ("shadow", Some("shadow")),
                     &stamp,
                     &verdict_path,
                     &verdict,
-                    "v1",
-                    true,
+                    ("v1", true),
                 ),
                 is_composite: false,
             });
@@ -607,13 +599,11 @@ fn enumerate_entries(root: &Path, _now_unix: u64) -> Result<Vec<IndexedEntry>, S
                 value: legacy_summary_item(
                     root,
                     stem,
-                    "composite",
-                    None,
+                    ("composite", None),
                     &stamp,
                     &path,
                     &verdict,
-                    "v1",
-                    true,
+                    ("v1", true),
                 ),
                 is_composite: true,
             });
@@ -647,13 +637,11 @@ fn enumerate_entries(root: &Path, _now_unix: u64) -> Result<Vec<IndexedEntry>, S
                 value: legacy_summary_item(
                     root,
                     &stem,
-                    "composite",
-                    None,
+                    ("composite", None),
                     &stamp,
                     &path,
                     &verdict,
-                    "v2",
-                    false,
+                    ("v2", false),
                 ),
                 is_composite: true,
             });

@@ -1,8 +1,9 @@
 #![forbid(unsafe_code)]
-#![allow(clippy::result_large_err)]
 
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use stage_core::error::{ErrorCode, Phase, RunContext, StageError};
@@ -338,12 +339,14 @@ impl ViewerDriver for FakeViewer {
             })
         })?;
         let driver_dir = ctx.run_root.join("driver");
-        fs::create_dir_all(&driver_dir).map_err(|error| {
-            fake_error(
+        stage_platform::store::ensure_private_dir(&driver_dir).map_err(|error| {
+            let mut mapped = fake_error(
                 ErrorCode::HostIoError,
                 Phase::Viewer,
-                format!("create fake driver directory: {error}"),
-            )
+                format!("create fake driver directory: {}", error.message),
+            );
+            mapped.durable_write = error.durable_write.clone();
+            mapped
         })?;
         let token_path = driver_dir.join("token");
         fs::write(&token_path, "fake-driver-token\n").map_err(|error| {
@@ -1138,52 +1141,6 @@ impl FakePlatform {
     }
 }
 
-static SHORT_ROOT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// Create a short, canonical temporary root suitable for binding Unix sockets inside tests.
-/// The path is canonicalized so macOS `/var` symlinks do not lengthen the bound socket path.
-pub fn short_socket_root(name: &str) -> std::path::PathBuf {
-    use std::sync::atomic::Ordering;
-    let seq = SHORT_ROOT_SEQ.fetch_add(1, Ordering::SeqCst);
-    let tag: String = name
-        .chars()
-        .filter(|ch| ch.is_ascii_alphanumeric())
-        .take(2)
-        .collect();
-    let leaf = format!("s{tag}{:x}{:x}", std::process::id(), seq);
-    let mut bases = Vec::new();
-    let temp = std::env::temp_dir();
-    bases.push(std::fs::canonicalize(&temp).unwrap_or(temp));
-    for alt in ["/tmp", "/private/tmp"] {
-        if let Ok(canonical) = std::fs::canonicalize(alt) {
-            if !bases.contains(&canonical) {
-                bases.push(canonical);
-            }
-        }
-    }
-    for base in &bases {
-        let root = base.join(&leaf);
-        if root.to_string_lossy().len() + 32 >= 104 {
-            continue;
-        }
-        if std::fs::create_dir_all(&root).is_ok() {
-            return std::fs::canonicalize(&root).unwrap_or(root);
-        }
-    }
-    let root = bases
-        .first()
-        .cloned()
-        .unwrap_or_else(std::env::temp_dir)
-        .join(&leaf);
-    if std::fs::create_dir_all(&root).is_err() {
-        eprintln!(
-            "stage-testkit: failed to create short socket root {}",
-            root.display()
-        );
-    }
-    root
-}
-
 /// Assert a Unix socket path stays below the portable 104-byte sockaddr_un limit.
 pub fn assert_short_socket_path(path: &std::path::Path) {
     let text = path.to_string_lossy();
@@ -1226,4 +1183,42 @@ pub fn cleanup_temp_root(root: &std::path::Path) {
     }
     make_writable(root);
     stage_core::error::best_effort(std::fs::remove_dir_all(root), "testkit.cleanup_remove_root");
+}
+
+/// RAII test-root owner that removes the root on drop and optionally tracks leaks.
+pub struct TempRootGuard {
+    path: PathBuf,
+    tracker: Option<Arc<AtomicUsize>>,
+}
+
+impl TempRootGuard {
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self {
+            path: path.into(),
+            tracker: None,
+        }
+    }
+
+    pub fn tracked(path: impl Into<PathBuf>, tracker: Arc<AtomicUsize>) -> Self {
+        tracker.fetch_add(1, Ordering::SeqCst);
+        Self {
+            path: path.into(),
+            tracker: Some(tracker),
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempRootGuard {
+    fn drop(&mut self) {
+        cleanup_temp_root(&self.path);
+        if !self.path.exists() {
+            if let Some(tracker) = &self.tracker {
+                tracker.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+    }
 }

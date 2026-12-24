@@ -1,4 +1,3 @@
-#![allow(clippy::result_large_err)]
 //! Deterministic redacted evidence export/import and doctor diagnostic archives.
 //!
 //! Archives are uncompressed deterministic POSIX ustar files wrapped in a gzip stream
@@ -903,9 +902,7 @@ impl<'a> StreamTextRedactor<'a> {
         paths: Option<&'a BTreeMap<String, String>>,
         max_pending: usize,
     ) -> Self {
-        let path_needle = paths
-            .map(|map| map.keys().map(String::len).max().unwrap_or(0))
-            .unwrap_or(0);
+        let path_needle = paths.map_or(0, |map| map.keys().map(String::len).fold(0, usize::max));
         Self {
             redactor,
             paths,
@@ -2219,17 +2216,16 @@ fn scan_import_header(archive_path: &Path) -> Result<ImportHeader, StageError> {
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn process_import_json(
     relative: &str,
     bytes: &[u8],
-    original_run_id: &str,
-    new_run_id: &str,
+    run_ids: (&str, &str),
     manifest_files: &BTreeMap<String, ImportManifestFile>,
     redactor: &Redactor,
     now_unix: u64,
     counts: &mut BTreeMap<String, u64>,
 ) -> Result<Vec<u8>, StageError> {
+    let (original_run_id, new_run_id) = run_ids;
     let mut value: Value = serde_json::from_slice(bytes)
         .map_err(|error| schema_error(format!("import {relative} json: {error}")))?;
     rewrite_run_id(&mut value, original_run_id, new_run_id);
@@ -2451,8 +2447,7 @@ pub fn import_evidence_archive(
                         let rewritten = process_import_json(
                             relative,
                             &bytes,
-                            &original_run_id,
-                            &new_run_id,
+                            (&original_run_id, &new_run_id),
                             &header.manifest_files,
                             redactor,
                             now_unix,
@@ -2888,7 +2883,11 @@ mod stream_redaction_tests {
     const SECRET: &str = "correct horse battery staple";
 
     fn redactor() -> Redactor {
-        Redactor::for_single_user("local-user", "/tmp/local-home")
+        crate::config::neutral_redactor()
+            .with_accounts(
+                vec![String::from("/tmp/local-home")],
+                vec![String::from("local-user")],
+            )
             .with_known_secrets(&[String::from(SECRET)])
     }
 

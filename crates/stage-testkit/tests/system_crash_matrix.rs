@@ -1,5 +1,10 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-#![allow(clippy::result_large_err)]
+#![cfg_attr(
+    test,
+    expect(
+        clippy::unwrap_used,
+        reason = "integration test temp-root helper unwraps system clock and directory creation"
+    )
+)]
 
 use serde_json::json;
 use stage_core::api::IdempotencyScope;
@@ -9,24 +14,15 @@ use stage_engine::journal::{Journal, JournalEntry, JournalEvent, MutationBegin};
 use stage_platform::approvals::{self, ApprovalRecord};
 use stage_platform::events_v2::{EventFilter, EventLog, EventLogConfig, EventV2};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 fn redactor_fixture() -> stage_core::redact::Redactor {
     stage_core::redact::Redactor::for_single_user("stage-test", "/tmp/stage-test-home")
 }
 
-fn temp_root(name: &str) -> PathBuf {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let root = std::env::temp_dir().join(format!(
-        "stage-system-crash-{name}-{}-{nanos}",
-        std::process::id()
-    ));
-    fs::create_dir_all(&root).unwrap();
-    root
+fn temp_root(_name: &str) -> stage_test_support::ShortTempRoot {
+    stage_test_support::short_temp_root().unwrap()
 }
 
 fn cleanup(root: &Path) {

@@ -45,7 +45,8 @@ pub(crate) fn cmd_profile(
             let kind = kind.parse::<StageKind>().map_err(|error| anyhow!(error))?;
             let profile = preset_profile(name, kind, preset);
             let validation = validate_profile(&profile);
-            save_profile(out_path, &profile).map_err(|error| anyhow!(error))?;
+            let text = render_profile(out_path, &profile).map_err(|error| anyhow!(error))?;
+            stage_platform::store::write_atomic_user(out_path, text.as_bytes())?;
             let v = json!({
                 "profile": profile,
                 "validation": validation,
