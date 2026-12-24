@@ -2201,3 +2201,165 @@ fn seed_tcc_executor_drops_to_stage_uid_and_rejects_root_inner_program() {
     );
     cleanup(&root);
 }
+
+#[test]
+fn restore_baseline_plan_observes_current_disabled_and_enables_post_snapshot_labels() {
+    use stage_core::helper::{
+        helper_actions_with_context, helper_approval_digest, HelperBaselineRecord, HelperOp,
+    };
+
+    let root = short_root("restore-observed");
+    let config = test_config(&root);
+    let uid = 502u32;
+    let baseline = HelperBaselineRecord {
+        schema_version: 1,
+        uid,
+        disabled_labels: vec![String::from("com.example.baseline")],
+        snapshot_at_unix: 1_000,
+    };
+    stage_platform::store::create_private_dir_checked(
+        &config.state_dir,
+        stage_platform::unix::current_uid().unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        config.state_dir.join(format!("baseline-{uid}.json")),
+        serde_json::to_string_pretty(&baseline).unwrap(),
+    )
+    .unwrap();
+    let host = FakeHost::new(true, 0);
+    host.add_account("stageaccount", uid, false);
+    host.add_account("consoleowner", 501, false);
+    host.override_command(
+        "/bin/launchctl",
+        "print-disabled",
+        CommandOutput::succeed(
+            "disabled services = {\n  \"com.example.baseline\" => true\n  \"com.example.after\" => true\n  \"com.apple.Finder\" => false\n}\n",
+        ),
+    );
+    let op = HelperOp::RestoreBaseline {
+        account: String::from("stageaccount"),
+        uid,
+    };
+    let response = handle_channel_request(
+        request(HelperChannelAction::Plan { op: op.clone() }),
+        &config,
+        &host,
+        1_000,
+    );
+    assert!(response.ok, "{response:?}");
+    let plan = response.plan.expect("plan");
+    let expected_commands = vec![
+        vec![
+            String::from("/bin/launchctl"),
+            String::from("disable"),
+            format!("gui/{uid}/com.example.baseline"),
+        ],
+        vec![
+            String::from("/bin/launchctl"),
+            String::from("enable"),
+            format!("gui/{uid}/com.example.after"),
+        ],
+        vec![
+            String::from("/bin/launchctl"),
+            String::from("print-disabled"),
+            format!("gui/{uid}"),
+        ],
+    ];
+    assert_eq!(plan.details.commands, expected_commands);
+    assert_eq!(
+        plan.details.launchd_labels,
+        vec![
+            format!("gui/{uid}/com.example.baseline"),
+            format!("gui/{uid}/com.example.after"),
+            format!("gui/{uid}"),
+        ]
+    );
+    let digest = helper_approval_digest(&op, &plan.details).expect("digest");
+    assert_eq!(
+        response.approval_digest, None,
+        "restore-baseline is not approval-gated; its action digest is still computed and bound"
+    );
+    // The plan-time observation is part of the digest: the old baseline-only list differs.
+    let without_observation =
+        helper_actions_with_context(&op, Some(&baseline), &config.state_dir, None)
+            .expect("baseline-only actions");
+    assert_ne!(
+        digest,
+        helper_approval_digest(&op, &without_observation).expect("digest")
+    );
+
+    // Executor consumes the exact plan including the enable command.
+    let override_host = FakeHost::new(true, 0);
+    override_host.add_account("stageaccount", uid, false);
+    override_host.add_account("consoleowner", 501, false);
+    override_host.override_command(
+        "/bin/launchctl",
+        "print-disabled",
+        CommandOutput::succeed("disabled services = {\n  \"com.example.baseline\" => true\n}\n"),
+    );
+    let observed_plan = stage_core::helper::preview_helper_op_with_context(
+        op.clone(),
+        1_000,
+        None,
+        Some(&baseline),
+        &config.state_dir,
+        Some(&[String::from("com.example.after")]),
+    )
+    .expect("plan with observed");
+    stage_helper::execute_channel_op(
+        &override_host,
+        &op,
+        &observed_plan,
+        &config.state_dir,
+        1_000,
+    )
+    .expect("execute restore");
+    assert_eq!(override_host.commands(), expected_commands);
+    cleanup(&root);
+}
+
+#[test]
+fn restore_baseline_plan_refuses_malformed_print_disabled_observation() {
+    use stage_core::helper::{HelperBaselineRecord, HelperOp};
+    let root = short_root("restore-malformed");
+    let config = test_config(&root);
+    let uid = 502u32;
+    stage_platform::store::create_private_dir_checked(
+        &config.state_dir,
+        stage_platform::unix::current_uid().unwrap(),
+    )
+    .unwrap();
+    let baseline = HelperBaselineRecord {
+        schema_version: 1,
+        uid,
+        disabled_labels: Vec::new(),
+        snapshot_at_unix: 1_000,
+    };
+    std::fs::write(
+        config.state_dir.join(format!("baseline-{uid}.json")),
+        serde_json::to_string_pretty(&baseline).unwrap(),
+    )
+    .unwrap();
+    let host = FakeHost::new(true, 0);
+    host.add_account("stageaccount", uid, false);
+    host.override_command(
+        "/bin/launchctl",
+        "print-disabled",
+        CommandOutput::succeed("not launchctl disabled output\n"),
+    );
+    let response = handle_channel_request(
+        request(HelperChannelAction::Plan {
+            op: HelperOp::RestoreBaseline {
+                account: String::from("stageaccount"),
+                uid,
+            },
+        }),
+        &config,
+        &host,
+        1_000,
+    );
+    assert!(!response.ok, "{response:?}");
+    assert_eq!(response.code.as_deref(), Some("host.command_failed"));
+    cleanup(&root);
+}

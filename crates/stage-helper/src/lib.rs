@@ -1273,13 +1273,34 @@ fn preview_for_channel(
         }
         _ => None,
     };
+    let observed_disabled = match op {
+        HelperOp::RestoreBaseline { uid, .. } => {
+            let argv = vec![
+                String::from("/bin/launchctl"),
+                String::from("print-disabled"),
+                format!("gui/{uid}"),
+            ];
+            let output = host.run(&argv, 5_000).map_err(failure_from_error)?;
+            if !output.success {
+                return Err(failure_from_error(failure(
+                    ErrorCode::HostCommandFailed,
+                    format!(
+                        "observe current disabled labels for uid {uid} failed (exit {:?})",
+                        output.exit_code
+                    ),
+                )));
+            }
+            Some(parse_launchctl_disabled_text(&output.stdout).map_err(failure_from_error)?)
+        }
+        _ => None,
+    };
     let plan = preview_helper_op_with_context(
         op.clone(),
         now_unix,
         Some(&console),
         baseline.as_ref(),
         state_dir_for(config),
-        None,
+        observed_disabled.as_deref(),
     )
     .map_err(core_error_response)?;
     preflight_stage_target(op, config, host, &console).map_err(failure_from_error)?;

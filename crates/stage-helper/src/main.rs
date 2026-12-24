@@ -90,13 +90,33 @@ fn run_one_shot(cli: Cli) -> Result<i32> {
     };
     let host = SystemHost::new();
     let console = host.console()?;
+    let observed_disabled = match &op {
+        HelperOp::RestoreBaseline { uid, .. } if cfg!(target_os = "macos") => {
+            let argv = vec![
+                String::from("/bin/launchctl"),
+                String::from("print-disabled"),
+                format!("gui/{uid}"),
+            ];
+            let output = host.run(&argv, 5_000)?;
+            if !output.success {
+                return Err(refusal(format!(
+                    "observe current disabled labels for uid {uid} failed"
+                )));
+            }
+            Some(
+                stage_core::helper::parse_launchctl_disabled(&output.stdout)
+                    .map_err(anyhow::Error::new)?,
+            )
+        }
+        _ => None,
+    };
     let plan = preview_helper_op_with_context(
         op,
         host.now_unix(),
         Some(&console),
         baseline.as_ref(),
         state_dir,
-        None,
+        observed_disabled.as_deref(),
     )
     .map_err(anyhow::Error::new)?;
     let commands = &plan.details.commands;
