@@ -9,15 +9,6 @@ use serde_json::{json, Value};
 use stage_core::error::{
     CleanupReport, CleanupStep, ErrorCode, PartialState, ResidualState, RunContext,
 };
-use stage_core::evidence_archive::{
-    build_export_archive, deterministic_tar_gz, import_evidence_archive, read_tar_gz,
-    write_diagnostic_archive, write_export_file, ExportOptions,
-};
-use stage_core::evidence_ops::{
-    artifact_evidence, list_evidence, list_pins, measurement_evidence, pin_evidence,
-    prune_evidence, resolve_bundle, show_evidence, unpin_evidence, verify_evidence, EvidenceQuery,
-    PruneOptions,
-};
 use stage_core::evidence_v2::{
     format_timestamp, verify_bundle, ArtifactPrivacy, ArtifactWriteOptions, BackendIdentity,
     BundleWriter, CaptureDecision, CaptureStatus, CleanupRecord, EventCategoryV2,
@@ -31,6 +22,15 @@ use stage_core::mode::{
 };
 use stage_core::observe::{Observation, ObservationSource};
 use stage_core::redact::Redactor;
+use stage_platform::evidence_archive::{
+    build_export_archive, deterministic_tar_gz, import_evidence_archive, read_tar_gz,
+    write_diagnostic_archive, write_export_file, ExportOptions,
+};
+use stage_platform::evidence_ops::{
+    artifact_evidence, list_evidence, list_pins, measurement_evidence, pin_evidence,
+    prune_evidence, resolve_bundle, show_evidence, unpin_evidence, verify_evidence, EvidenceQuery,
+    PruneOptions,
+};
 use std::cell::Cell;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -987,7 +987,7 @@ fn export_import_roundtrip_redacted_deterministic_and_trust() {
     });
     let log_entry =
         json!({"message": format!("log {}/secret password=hunter2", foreign_user_path())});
-    let (entries, redacted_fields) = stage_core::evidence_ops::doctor_bundle_entries(
+    let (entries, redacted_fields) = stage_platform::evidence_ops::doctor_bundle_entries(
         &report,
         &redactor,
         42,
@@ -998,9 +998,13 @@ fn export_import_roundtrip_redacted_deterministic_and_trust() {
     let diag = root.join("doctor.stage-diag.tar.gz");
     write_diagnostic_archive(&diag, entries.clone()).unwrap();
     let first_bytes = fs::read(&diag).unwrap();
-    let (entries2, _) =
-        stage_core::evidence_ops::doctor_bundle_entries(&report, &redactor, 42, vec![log_entry])
-            .unwrap();
+    let (entries2, _) = stage_platform::evidence_ops::doctor_bundle_entries(
+        &report,
+        &redactor,
+        42,
+        vec![log_entry],
+    )
+    .unwrap();
     write_diagnostic_archive(&diag, entries2).unwrap();
     assert_eq!(first_bytes, fs::read(&diag).unwrap());
     let diag_entries = read_tar_gz(&diag).unwrap();

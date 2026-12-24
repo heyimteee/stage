@@ -606,7 +606,7 @@ fn cli_evidence_doctor_logs_metrics_surface_through_daemon() {
     );
     assert_eq!(bundle["ok"], true, "{bundle}");
     assert!(bundle_path.is_file());
-    let entries = stage_core::evidence_archive::read_tar_gz(&bundle_path).unwrap();
+    let entries = stage_platform::evidence_archive::read_tar_gz(&bundle_path).unwrap();
     let names: Vec<&str> = entries.iter().map(|(name, _)| name.as_str()).collect();
     assert!(names.contains(&"doctor.json"));
     assert!(names.contains(&"manifest.json"));

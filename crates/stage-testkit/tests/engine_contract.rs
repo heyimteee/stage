@@ -4139,9 +4139,9 @@ fn matrix_fixture_tracked(
     if matches!(scenario.family(), MatrixFamily::EvidenceOps) {
         let seeded = seed_matrix_bundle(&fixture.roots, now);
         if scenario == MatrixScenario::EvidenceImport {
-            let options = stage_core::evidence_archive::ExportOptions::default();
+            let options = stage_platform::evidence_archive::ExportOptions::default();
             let redactor = stage_core::redact::Redactor::from_env();
-            let (bytes, _) = stage_core::evidence_archive::build_export_archive(
+            let (bytes, _) = stage_platform::evidence_archive::build_export_archive(
                 &fixture.roots.evidence_root,
                 &seeded,
                 &options,
@@ -4368,7 +4368,7 @@ fn matrix_run_evidence_op(
 ) -> Result<Value, stage_core::error::StageError> {
     let root = &fixture.roots.evidence_root;
     match scenario {
-        MatrixScenario::EvidencePin => stage_core::evidence_ops::pin_evidence(
+        MatrixScenario::EvidencePin => stage_platform::evidence_ops::pin_evidence(
             root,
             "run-20261220T164100Z-a1b2c3d4",
             "matrix pin",
@@ -4376,7 +4376,7 @@ fn matrix_run_evidence_op(
             now,
         ),
         MatrixScenario::EvidencePrune => {
-            let options = stage_core::evidence_ops::PruneOptions {
+            let options = stage_platform::evidence_ops::PruneOptions {
                 kind: Some(String::from("twin")),
                 keep_completed: Some(0),
                 keep_failed: Some(0),
@@ -4385,12 +4385,12 @@ fn matrix_run_evidence_op(
                 dry_run: false,
                 force: false,
             };
-            stage_core::evidence_ops::prune_evidence(root, &options, now)
+            stage_platform::evidence_ops::prune_evidence(root, &options, now)
         }
         MatrixScenario::EvidenceExport => {
-            let options = stage_core::evidence_archive::ExportOptions::default();
+            let options = stage_platform::evidence_archive::ExportOptions::default();
             let redactor = stage_core::redact::Redactor::from_env();
-            stage_core::evidence_archive::write_export_file(
+            stage_platform::evidence_archive::write_export_file(
                 root,
                 "run-20261220T164100Z-a1b2c3d4",
                 &root.join("export.stage-export.tar.gz"),
@@ -4401,7 +4401,7 @@ fn matrix_run_evidence_op(
         }
         MatrixScenario::EvidenceImport => {
             let redactor = stage_core::redact::Redactor::from_env();
-            stage_core::evidence_archive::import_evidence_archive(
+            stage_platform::evidence_archive::import_evidence_archive(
                 root,
                 &root.join("source-export.tar.gz"),
                 &redactor,
@@ -4423,17 +4423,17 @@ fn matrix_run_evidence_op(
             )?;
             let report = serde_json::json!({"schema_version": 2, "kind": "doctor", "checks": []});
             let redactor = stage_core::redact::Redactor::from_env();
-            let (entries, _) = stage_core::evidence_ops::doctor_bundle_entries(
+            let (entries, _) = stage_platform::evidence_ops::doctor_bundle_entries(
                 &report,
                 &redactor,
                 now,
                 log.tail(5)?,
             )?;
-            let bytes = stage_core::evidence_archive::write_diagnostic_archive(
+            let bytes = stage_platform::evidence_archive::write_diagnostic_archive(
                 &root.join("doctor.stage-diag.tar.gz"),
                 entries,
             )?;
-            let pruned = stage_core::evidence_ops::prune_doctor_bundles(root, 10)?;
+            let pruned = stage_platform::evidence_ops::prune_doctor_bundles(root, 10)?;
             Ok(serde_json::json!({"bytes": bytes, "pruned": pruned}))
         }
         MatrixScenario::DaemonLogRotate => {

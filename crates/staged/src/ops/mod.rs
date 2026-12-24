@@ -17,8 +17,6 @@ use stage_core::error::{
     CleanupReport, ErrorCode, ErrorEnvelope, PartialState, Phase, Remediation, ResidualState,
     RetryRequirement, RunContext, StageError,
 };
-use stage_core::evidence_archive;
-use stage_core::evidence_ops;
 use stage_core::evidence_v2::{EventCategoryV2, RunResult};
 use stage_core::mode::ModeId;
 use stage_core::redact::Redactor;
@@ -34,6 +32,8 @@ use stage_engine::journal::{
 };
 use stage_engine::locks::{inspect_runtime_locks, HostLease, RuntimeLockInspection, StageLock};
 use stage_platform::events_v2::{EventFilter, EventV2, SubscriptionNext};
+use stage_platform::evidence_archive;
+use stage_platform::evidence_ops;
 use stage_platform::store;
 
 use crate::daemon::{

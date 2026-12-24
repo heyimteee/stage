@@ -38,18 +38,18 @@ pub(crate) fn cmd_evidence(
             cursor,
         } => (|| -> std::result::Result<Value, StageError> {
             let parsed_mode = match mode.as_deref() {
-                Some(text) => Some(stage_core::evidence_ops::parse_mode_filter(text)?),
+                Some(text) => Some(stage_platform::evidence_ops::parse_mode_filter(text)?),
                 None => None,
             };
             let parsed_result = match result.as_deref() {
-                Some(text) => Some(stage_core::evidence_ops::parse_result_filter(text)?),
+                Some(text) => Some(stage_platform::evidence_ops::parse_result_filter(text)?),
                 None => None,
             };
             let since_unix = match since.as_deref() {
-                Some(text) => Some(stage_core::evidence_ops::parse_since(text)?),
+                Some(text) => Some(stage_platform::evidence_ops::parse_since(text)?),
                 None => None,
             };
-            let query = stage_core::evidence_ops::EvidenceQuery {
+            let query = stage_platform::evidence_ops::EvidenceQuery {
                 kind: if kind == "all" {
                     None
                 } else {
@@ -61,20 +61,20 @@ pub(crate) fn cmd_evidence(
                 limit: *limit,
                 cursor: cursor.clone(),
             };
-            stage_core::evidence_ops::list_evidence(&evidence_root, &query)
+            stage_platform::evidence_ops::list_evidence(&evidence_root, &query)
         })(),
         EvidenceCmd::Show {
             id_or_path,
             section,
-        } => stage_core::evidence_ops::show_evidence(&evidence_root, id_or_path, section),
+        } => stage_platform::evidence_ops::show_evidence(&evidence_root, id_or_path, section),
         EvidenceCmd::Verify { id_or_path } => {
-            stage_core::evidence_ops::verify_evidence(&evidence_root, id_or_path)
+            stage_platform::evidence_ops::verify_evidence(&evidence_root, id_or_path)
         }
         EvidenceCmd::Artifacts { id_or_path, verify } => {
-            stage_core::evidence_ops::artifact_evidence(&evidence_root, id_or_path, *verify)
+            stage_platform::evidence_ops::artifact_evidence(&evidence_root, id_or_path, *verify)
         }
         EvidenceCmd::Measurements { id_or_path, test } => {
-            stage_core::evidence_ops::measurement_evidence(
+            stage_platform::evidence_ops::measurement_evidence(
                 &evidence_root,
                 id_or_path,
                 test.as_deref(),
@@ -84,7 +84,7 @@ pub(crate) fn cmd_evidence(
             id_or_path,
             reason,
             until,
-        } => stage_core::evidence_ops::pin_evidence(
+        } => stage_platform::evidence_ops::pin_evidence(
             &evidence_root,
             id_or_path,
             reason,
@@ -92,7 +92,7 @@ pub(crate) fn cmd_evidence(
             now_unix,
         ),
         EvidenceCmd::Unpin { id_or_path } => {
-            stage_core::evidence_ops::unpin_evidence(&evidence_root, id_or_path)
+            stage_platform::evidence_ops::unpin_evidence(&evidence_root, id_or_path)
         }
         EvidenceCmd::Prune {
             kind,
@@ -105,14 +105,14 @@ pub(crate) fn cmd_evidence(
             force,
         } => (|| -> std::result::Result<Value, StageError> {
             let max_age_secs = match older_than.as_deref() {
-                Some(text) => Some(stage_core::evidence_ops::parse_duration_secs(text)?),
+                Some(text) => Some(stage_platform::evidence_ops::parse_duration_secs(text)?),
                 None => None,
             };
             let max_bytes = match max_bytes.as_deref() {
-                Some(text) => Some(stage_core::evidence_ops::parse_bytes(text)?),
+                Some(text) => Some(stage_platform::evidence_ops::parse_bytes(text)?),
                 None => None,
             };
-            let options = stage_core::evidence_ops::PruneOptions {
+            let options = stage_platform::evidence_ops::PruneOptions {
                 kind: kind.clone(),
                 keep_completed: keep_completed.or(*keep),
                 keep_failed: keep_failed.or(*keep),
@@ -121,7 +121,7 @@ pub(crate) fn cmd_evidence(
                 dry_run: *dry_run,
                 force: *force,
             };
-            stage_core::evidence_ops::prune_evidence(&evidence_root, &options, now_unix)
+            stage_platform::evidence_ops::prune_evidence(&evidence_root, &options, now_unix)
         })(),
         EvidenceCmd::Export {
             id_or_path,
@@ -136,8 +136,8 @@ pub(crate) fn cmd_evidence(
             let format = match format.as_deref() {
                 Some(value) => value.to_owned(),
                 None => {
-                    match stage_core::evidence_ops::resolve_bundle(&evidence_root, id_or_path) {
-                        Ok(stage_core::evidence_ops::ResolvedBundle::Legacy { .. }) => {
+                    match stage_platform::evidence_ops::resolve_bundle(&evidence_root, id_or_path) {
+                        Ok(stage_platform::evidence_ops::ResolvedBundle::Legacy { .. }) => {
                             String::from("json")
                         }
                         _ => String::from("bundle"),
@@ -176,12 +176,12 @@ pub(crate) fn cmd_evidence(
                     }
                 }
                 let resolved =
-                    stage_core::evidence_ops::resolve_bundle(&evidence_root, id_or_path)?;
+                    stage_platform::evidence_ops::resolve_bundle(&evidence_root, id_or_path)?;
                 let verdict_value = match resolved {
-                    stage_core::evidence_ops::ResolvedBundle::V2 { verified, .. } => {
+                    stage_platform::evidence_ops::ResolvedBundle::V2 { verified, .. } => {
                         serde_json::to_value(&verified.verdict).unwrap_or(Value::Null)
                     }
-                    stage_core::evidence_ops::ResolvedBundle::Legacy { verdict, .. } => verdict,
+                    stage_platform::evidence_ops::ResolvedBundle::Legacy { verdict, .. } => verdict,
                 };
                 let export = json!({
                     "schema_version": 1,
@@ -216,14 +216,14 @@ pub(crate) fn cmd_evidence(
                     format!("unsupported export format '{format}'"),
                 ));
             }
-            let options = stage_core::evidence_archive::ExportOptions {
-                format: stage_core::evidence_archive::ExportFormat::Bundle,
+            let options = stage_platform::evidence_archive::ExportOptions {
+                format: stage_platform::evidence_archive::ExportFormat::Bundle,
                 include_logs: *include_logs,
                 include_artifacts: *include_artifacts,
                 include_visual: *include_visual,
                 include_events: *include_events,
             };
-            let export = stage_core::evidence_archive::write_export_file(
+            let export = stage_platform::evidence_archive::write_export_file(
                 &evidence_root,
                 id_or_path,
                 out,
@@ -268,7 +268,7 @@ pub(crate) fn cmd_evidence(
                 None => evidence_root.clone(),
             };
             let redactor = cli_redactor();
-            stage_core::evidence_archive::import_evidence_archive(
+            stage_platform::evidence_archive::import_evidence_archive(
                 &target_root,
                 &file_path,
                 &redactor,

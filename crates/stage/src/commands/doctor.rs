@@ -735,10 +735,10 @@ pub(crate) fn cmd_doctor(
             "filesystem free-space probe unavailable",
         )),
     }
-    let staging = stage_core::evidence_ops::stale_staging_dirs(
+    let staging = stage_platform::evidence_ops::stale_staging_dirs(
         &evidence_root,
         now_unix,
-        stage_core::evidence_ops::RETENTION_STAGING_GRACE_SECS,
+        stage_platform::evidence_ops::RETENTION_STAGING_GRACE_SECS,
     );
     let stale_staging = staging
         .iter()
@@ -802,7 +802,7 @@ pub(crate) fn cmd_doctor(
         )),
     }
     let daemon_log_path = state_root.join("logs").join("daemon.ndjson");
-    let daemon_logs = stage_core::evidence_ops::read_ndjson_tail(&daemon_log_path, 50);
+    let daemon_logs = stage_platform::evidence_ops::read_ndjson_tail(&daemon_log_path, 50);
     match daemon_logs {
         Ok(lines) if daemon_log_path.exists() => checks.push(
             DoctorCheck::pass(
@@ -983,7 +983,7 @@ pub(crate) fn cmd_doctor(
     ] {
         checks.push(DoctorCheck::not_checked(id, category, message));
     }
-    let failed_runs = stage_core::evidence_ops::latest_failed_runs(&evidence_root, 10);
+    let failed_runs = stage_platform::evidence_ops::latest_failed_runs(&evidence_root, 10);
     if failed_runs.is_empty() {
         checks.push(DoctorCheck::pass(
             "runs.recent_failed",
@@ -1007,7 +1007,7 @@ pub(crate) fn cmd_doctor(
     }
     let mut fixes = Vec::new();
     if fix {
-        match stage_core::evidence_ops::safe_user_scope_fixes(&evidence_root, now_unix) {
+        match stage_platform::evidence_ops::safe_user_scope_fixes(&evidence_root, now_unix) {
             Ok(applied) => {
                 fixes = applied.clone();
                 checks.push(
@@ -1040,11 +1040,11 @@ pub(crate) fn cmd_doctor(
         object.insert(String::from("deep"), json!(deep));
         if let Some(out) = bundle_out {
             let redactor = cli_redactor();
-            let log_tail = stage_core::evidence_ops::read_ndjson_tail(&daemon_log_path, 50)
+            let log_tail = stage_platform::evidence_ops::read_ndjson_tail(&daemon_log_path, 50)
                 .unwrap_or_default();
             let stable_timestamp =
-                stage_core::evidence_ops::deterministic_evidence_timestamp(&evidence_root);
-            let (entries, redacted_fields) = stage_core::evidence_ops::doctor_bundle_entries(
+                stage_platform::evidence_ops::deterministic_evidence_timestamp(&evidence_root);
+            let (entries, redacted_fields) = stage_platform::evidence_ops::doctor_bundle_entries(
                 &report_for_bundle,
                 &redactor,
                 stable_timestamp,
@@ -1056,11 +1056,12 @@ pub(crate) fn cmd_doctor(
             } else {
                 out.to_path_buf()
             };
-            let bytes = stage_core::evidence_archive::write_diagnostic_archive(&target, entries)
-                .map_err(|error| anyhow!(error.message))?;
-            let pruned = stage_core::evidence_ops::prune_doctor_bundles(
+            let bytes =
+                stage_platform::evidence_archive::write_diagnostic_archive(&target, entries)
+                    .map_err(|error| anyhow!(error.message))?;
+            let pruned = stage_platform::evidence_ops::prune_doctor_bundles(
                 &evidence_root,
-                stage_core::evidence_ops::RETENTION_DOCTOR_BUNDLES,
+                stage_platform::evidence_ops::RETENTION_DOCTOR_BUNDLES,
             )
             .map_err(|error| anyhow!(error.message))?;
             object.insert(

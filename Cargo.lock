@@ -804,7 +804,6 @@ name = "stage-core"
 version = "0.1.0"
 dependencies = [
  "chrono",
- "flate2",
  "globset",
  "regex",
  "serde",
@@ -862,6 +861,8 @@ dependencies = [
 name = "stage-platform"
 version = "0.1.0"
 dependencies = [
+ "chrono",
+ "flate2",
  "nix",
  "serde",
  "serde_json",

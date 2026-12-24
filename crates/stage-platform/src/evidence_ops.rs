@@ -11,12 +11,12 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::error::{ErrorCode, Phase, StageError};
-use crate::evidence_v2::{
+use stage_core::error::{ErrorCode, Phase, StageError};
+use stage_core::evidence_v2::{
     self, format_timestamp, parse_timestamp, BundleSummary, MeasurementsDocument, RunResult,
     VerifiedBundle, EVIDENCE_SCHEMA_VERSION,
 };
-use crate::redact::Redactor;
+use stage_core::redact::Redactor;
 
 pub const PINS_SCHEMA_VERSION: u32 = 1;
 pub const RETENTION_KEEP_COMPLETED: usize = 30;
@@ -58,12 +58,14 @@ fn io_error(message: impl Into<String>) -> StageError {
     StageError::new(ErrorCode::HostIoError, Phase::Report, message.into())
 }
 
-pub fn parse_mode_filter(text: &str) -> Result<crate::mode::ModeId, StageError> {
-    text.trim().parse::<crate::mode::ModeId>().map_err(|_| {
-        query_error(format!(
-            "unknown mode '{text}' (expected shadow, twin or bare)"
-        ))
-    })
+pub fn parse_mode_filter(text: &str) -> Result<stage_core::mode::ModeId, StageError> {
+    text.trim()
+        .parse::<stage_core::mode::ModeId>()
+        .map_err(|_| {
+            query_error(format!(
+                "unknown mode '{text}' (expected shadow, twin or bare)"
+            ))
+        })
 }
 
 pub fn parse_result_filter(text: &str) -> Result<RunResult, StageError> {
@@ -157,7 +159,7 @@ pub fn parse_bytes(text: &str) -> Result<u64, StageError> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EvidenceQuery {
     pub kind: Option<String>,
-    pub mode: Option<crate::mode::ModeId>,
+    pub mode: Option<stage_core::mode::ModeId>,
     pub result: Option<RunResult>,
     pub since_unix: Option<u64>,
     pub limit: usize,
@@ -646,7 +648,7 @@ pub fn resolve_bundle(root: &Path, id: &str) -> Result<ResolvedBundle, StageErro
         return resolve_bundle(root, found_id);
     }
     // v2 lookup first
-    for mode in crate::mode::ModeId::ALL {
+    for mode in stage_core::mode::ModeId::ALL {
         let path = root.join("runs").join(mode.as_str()).join(id);
         if path.is_dir() {
             let verified = evidence_v2::verify_bundle(&path)?;
@@ -2021,7 +2023,7 @@ pub fn doctor_bundle_entries(
     let redaction = json!({
         "schema_version": 2,
         "kind": "redaction",
-        "rules_version": crate::redact::REDACTION_RULES_VERSION,
+        "rules_version": stage_core::redact::REDACTION_RULES_VERSION,
         "applied_at": now_unix,
         "counts_by_rule": counts,
     });

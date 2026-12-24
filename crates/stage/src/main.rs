@@ -1150,7 +1150,7 @@ fn real_main(cli: &Cli) -> Result<i32> {
         if component == "daemon" {
             let state_root = stage_engine::roots::EngineRoots::from_env().state_root;
             let path = state_root.join("logs").join("daemon.ndjson");
-            let lines = stage_core::evidence_ops::read_ndjson_tail(&path, limit.unwrap_or(50))
+            let lines = stage_platform::evidence_ops::read_ndjson_tail(&path, limit.unwrap_or(50))
                 .unwrap_or_default();
             let ctx = deterministic_ctx("stage.logs", None);
             let value = json!({

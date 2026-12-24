@@ -1146,7 +1146,8 @@ impl DaemonInner {
         let bundles =
             stage_core::evidence_v2::list_bundles(&self.roots.evidence_root).unwrap_or_default();
         let evidence_runs = bundles.len() as u64;
-        let evidence_bytes = stage_core::evidence_ops::evidence_dir_size(&self.roots.evidence_root);
+        let evidence_bytes =
+            stage_platform::evidence_ops::evidence_dir_size(&self.roots.evidence_root);
         let disk_free_bytes = stage_platform::disk::free_bytes(&self.roots.evidence_root)
             .or_else(|| stage_platform::disk::free_bytes(&self.roots.state_root));
         let mut snapshot = state.to_snapshot(&MetricsGauges {

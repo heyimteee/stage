@@ -353,7 +353,7 @@ fn cli_evidence_query_prune_pin_export_import_doctor_and_redaction() {
     ]);
     assert_eq!(code, 0);
     assert_eq!(fs::read(&export1).unwrap(), fs::read(&export2).unwrap());
-    let archive_entries = stage_core::evidence_archive::read_tar_gz(&export1).unwrap();
+    let archive_entries = stage_platform::evidence_archive::read_tar_gz(&export1).unwrap();
     let archive_names: Vec<&str> = archive_entries
         .iter()
         .map(|(name, _)| name.as_str())
@@ -474,7 +474,7 @@ fn cli_evidence_query_prune_pin_export_import_doctor_and_redaction() {
     ]);
     assert_eq!(code, 0);
     assert_eq!(fs::read(&bundle1).unwrap(), fs::read(&bundle2).unwrap());
-    let diag_entries = stage_core::evidence_archive::read_tar_gz(&bundle1).unwrap();
+    let diag_entries = stage_platform::evidence_archive::read_tar_gz(&bundle1).unwrap();
     let diag_names: Vec<&str> = diag_entries.iter().map(|(name, _)| name.as_str()).collect();
     assert!(diag_names.contains(&"doctor.json"));
     assert!(diag_names.contains(&"manifest.json"));

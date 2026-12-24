@@ -13,8 +13,6 @@ pub mod durable;
 pub mod error;
 pub mod events;
 pub mod evidence;
-pub mod evidence_archive;
-pub mod evidence_ops;
 pub mod evidence_v2;
 pub mod export;
 pub mod guard;

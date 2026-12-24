@@ -10,12 +10,12 @@ use std::fs;
 use std::io::{Read, Write};
 use std::path::Path;
 
-use crate::error::{ErrorCode, Phase, StageError};
-use crate::evidence_v2::{
+use stage_core::error::{ErrorCode, Phase, StageError};
+use stage_core::evidence_v2::{
     self, format_run_id, format_timestamp, parse_timestamp, verify_bundle, ArtifactManifest,
     ArtifactPrivacy, ImportRecord, RunRecord, EVIDENCE_SCHEMA_VERSION,
 };
-use crate::redact::{RedactionReport, Redactor, REDACTION_RULES_VERSION};
+use stage_core::redact::{RedactionReport, Redactor, REDACTION_RULES_VERSION};
 
 pub const EXPORT_SCHEMA_VERSION: u32 = 2;
 pub const EXPORT_MAX_ARCHIVE_BYTES: u64 = 64 * 1024 * 1024;
@@ -687,11 +687,11 @@ fn find_v2_bundle(
     verify_bundle(&path)
 }
 
-fn stage_core_mode_all() -> [crate::mode::ModeId; 3] {
+fn stage_core_mode_all() -> [stage_core::mode::ModeId; 3] {
     [
-        crate::mode::ModeId::Shadow,
-        crate::mode::ModeId::Twin,
-        crate::mode::ModeId::Bare,
+        stage_core::mode::ModeId::Shadow,
+        stage_core::mode::ModeId::Twin,
+        stage_core::mode::ModeId::Bare,
     ]
 }
 
