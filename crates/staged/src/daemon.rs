@@ -45,6 +45,9 @@ pub struct DaemonConfig {
     pub lease_ttl_secs: u64,
     pub log_max_bytes: u64,
     pub log_max_files: usize,
+    /// Optional injected boundary redactor for tests/embedding. Defaults to the configured
+    /// boundary redactor when omitted.
+    pub redactor: Option<stage_core::redact::Redactor>,
 }
 
 impl Default for DaemonConfig {
@@ -56,6 +59,7 @@ impl Default for DaemonConfig {
             lease_ttl_secs: 3600,
             log_max_bytes: stage_platform::daemon_log::DEFAULT_LOG_MAX_BYTES,
             log_max_files: stage_platform::daemon_log::DEFAULT_LOG_MAX_FILES,
+            redactor: None,
         }
     }
 }
@@ -116,6 +120,7 @@ pub struct DaemonInner {
     pub started_at_unix: u64,
     pub events: EventLog,
     pub backend: BackendIdentity,
+    pub redactor: stage_core::redact::Redactor,
     pub approvals: Mutex<Vec<ApprovalRecord>>,
     pub runs: Mutex<BTreeMap<String, Arc<RunHandle>>>,
     pub run_aliases: Mutex<BTreeMap<String, Arc<RunHandle>>>,
@@ -308,6 +313,10 @@ impl Daemon {
         let events = EventLog::with_config(roots.evidence_root.clone(), config.event_log);
         let tail_marker = events.recover_tail(started_at_unix)?;
         let backend = probe_backend_identity(&factory)?;
+        let redactor = config
+            .redactor
+            .clone()
+            .unwrap_or_else(stage_platform::config::boundary_redactor);
         let approvals = Mutex::new(load_approvals(&roots.state_root)?);
         let daemon_log = DaemonLog::new(
             &roots.state_root,
@@ -328,6 +337,7 @@ impl Daemon {
             started_at_unix,
             events,
             backend,
+            redactor,
             approvals,
             runs: Mutex::new(BTreeMap::new()),
             run_aliases: Mutex::new(BTreeMap::new()),
@@ -1075,7 +1085,11 @@ impl DaemonInner {
                 error.details = Value::Object(details);
             }
         }
-        DaemonResponse(api::envelope_json(&envelope))
+        let value = api::envelope_json(&envelope);
+        DaemonResponse(stage_core::redact::redact_envelope_value(
+            &self.redactor,
+            value,
+        ))
     }
 
     pub fn hello_response(&self, request_id: Option<String>) -> DaemonResponse {

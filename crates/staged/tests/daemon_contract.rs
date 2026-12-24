@@ -4,6 +4,7 @@
 use serde_json::{json, Value};
 use stage_core::api::Limits;
 use stage_core::mode::ModeId;
+use stage_core::redact::Redactor;
 use stage_engine::journal::Journal;
 use stage_engine::locks::HostLease;
 use stage_engine::platform::{Clock, SystemClock, SystemProcessProbe};
@@ -2285,7 +2286,8 @@ fn health_does_not_claim_ok_when_runtime_locks_are_unreadable() {
             .iter()
             .any(|check| {
                 let text = serde_json::to_string(check).unwrap_or_default();
-                text.contains(&lock_path.to_string_lossy().into_owned())
+                text.contains("<TMP>")
+                    && text.contains("runtime lock")
                     && (check["status"] == "fail" || check["status"] == "not_checked")
             }),
         "{health}"
@@ -2295,12 +2297,142 @@ fn health_does_not_claim_ok_when_runtime_locks_are_unreadable() {
         json!({"op": "doctor.run", "id": "doctor-unreadable-lock", "params": {"offline": true}}),
     );
     fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600)).unwrap();
-    // Doctor check inspection must expose the same path-aware lock failure.
+    // Doctor check inspection must expose the same path-aware lock failure (redacted at the
+    // daemon API boundary like every other response).
     assert_eq!(doctor["ok"], false, "{doctor}");
+    let doctor_text = serde_json::to_string(&doctor).unwrap_or_default();
+    assert!(doctor_text.contains("<TMP>"), "{doctor}");
     assert!(
-        serde_json::to_string(&doctor)
-            .unwrap_or_default()
-            .contains(&locks.to_string_lossy().into_owned()),
+        !doctor_text.contains(&locks.to_string_lossy().into_owned()),
         "{doctor}"
     );
+}
+
+#[test]
+fn health_doctor_responses_and_persisted_health_are_redacted_at_api_boundary() {
+    let root = temp_root("health-redaction");
+    let roots = EngineRoots::under(&root);
+    let redactor = Redactor::for_single_user("local-user", &root.to_string_lossy())
+        .with_accounts(
+            vec![format!("/Users/{}", "fixture-account")],
+            vec![String::from("fixture-account")],
+        )
+        .with_known_secrets(&[String::from("zebra-quartz-7788")]);
+    let mut config = DaemonConfig::default();
+    config.redactor = Some(redactor);
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let (factory, platforms) = factory_for_modes(&[ModeId::Twin]);
+    let daemon = Daemon::new(roots.clone(), factory, clock, config).unwrap();
+    let running = daemon.start(None).unwrap();
+    let socket = running.socket_path().to_path_buf();
+    let h = Harness {
+        root,
+        roots: roots.clone(),
+        running: Some(running),
+        socket,
+        platforms,
+    };
+    let stages = h.roots.state_root.join("stages");
+    fs::create_dir_all(&stages).unwrap();
+    fs::write(
+        stages.join("demo.json"),
+        serde_json::to_string(&json!({
+            "schema_version": 1,
+            "stage": "demo",
+            "state": "up",
+            "epoch": 1,
+            "active_op": null,
+            "viewer": {
+                "generation": 1,
+                "owner_pid": null,
+                "connected_since": 1_790_000_000u64,
+                "capture_ok": true
+            },
+            "last_error": {
+                "code": "host.io_error",
+                "step": "probe",
+                "message": "fixture-account zebra-quartz-7788",
+                "retryable": false
+            },
+            "updated_at_unix": 1_790_000_000u64
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let lease_path = roots.host_lease_path();
+    if let Some(parent) = lease_path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    fs::write(
+        &lease_path,
+        serde_json::to_string(&json!({
+            "schema_version": 1,
+            "owner": "fixture-account",
+            "op_id": "op-zebra-quartz-7788",
+            "stage": "demo",
+            "scope": "host",
+            "reason": "fixture-account zebra-quartz-7788",
+            "pid": 4242,
+            "acquired_at_unix": 1_790_000_000u64,
+            "expires_at_unix": 1_790_000_600u64
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let locks = h.roots.runtime_root.join("locks");
+    fs::create_dir_all(&locks).unwrap();
+    fs::write(
+        locks.join("stage-fixture-account-zebra-quartz-7788.lock"),
+        serde_json::to_string(&json!({
+            "schema_version": 1,
+            "name": "stage-fixture-account-zebra-quartz-7788",
+            "owner": "fixture-account",
+            "op_id": "op-zebra-quartz-7788",
+            "pid": 4242,
+            "acquired_at_unix": 1_790_000_000u64
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let root_text = h.root.to_string_lossy().into_owned();
+    let forbidden = [root_text.as_str(), "fixture-account", "zebra-quartz-7788"];
+    let health = call(
+        &h.socket,
+        json!({"op": "daemon.health", "id": "health-redacted", "params": {}}),
+    );
+    assert_eq!(health["ok"], true, "{health}");
+    let health_text = serde_json::to_string(&health).unwrap();
+    for needle in forbidden {
+        assert!(
+            !health_text.contains(needle),
+            "health response leaked {needle}: {health_text}"
+        );
+    }
+    assert!(health_text.contains("<HOME>"), "{health_text}");
+    assert!(health_text.contains("<USER>"), "{health_text}");
+    assert!(health_text.contains("<REDACTED>"), "{health_text}");
+    let persisted = fs::read_to_string(h.roots.state_root.join("health.json")).unwrap();
+    for needle in forbidden {
+        assert!(
+            !persisted.contains(needle),
+            "persisted health leaked {needle}: {persisted}"
+        );
+    }
+    assert!(persisted.contains("<HOME>"), "{persisted}");
+    assert!(persisted.contains("<USER>"), "{persisted}");
+    assert!(persisted.contains("<REDACTED>"), "{persisted}");
+    let doctor = call(
+        &h.socket,
+        json!({"op": "doctor", "id": "doctor-redacted", "params": {"offline": true}}),
+    );
+    let doctor_text = serde_json::to_string(&doctor).unwrap();
+    for needle in forbidden {
+        assert!(
+            !doctor_text.contains(needle),
+            "doctor response leaked {needle}: {doctor_text}"
+        );
+    }
+    assert!(doctor_text.contains("<HOME>"), "{doctor_text}");
+    assert!(doctor_text.contains("<USER>"), "{doctor_text}");
+    assert!(doctor_text.contains("<REDACTED>"), "{doctor_text}");
 }

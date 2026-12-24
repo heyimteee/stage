@@ -315,6 +315,8 @@ impl McpServer {
             Some(&self.owner),
             idempotency_key.as_deref(),
         );
+        let redactor = stage_platform::config::boundary_redactor();
+        let response = stage_core::redact::redact_envelope_value(&redactor, response);
         let ok = response.get("ok").and_then(Value::as_bool) == Some(true);
         let text = if ok {
             summarize_success(name, &response)

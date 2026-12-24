@@ -39,7 +39,7 @@ use stage_core::profile::{
     builtin_catalog, diff_profiles, load_profile, preset_profile, save_profile, validate_profile,
     Preset, StageKind,
 };
-use stage_core::redact::Redactor;
+use stage_core::redact::{redact_envelope_value, Redactor};
 use stage_core::registry::{
     check_concurrency_budget, clone_stage, get_stage, list_stages, register_stage, registry_path,
     transition_stage, StageLifecycleState,
@@ -832,20 +832,6 @@ fn cli_redactor_for(config_path: Option<&Path>) -> Redactor {
 
 fn cli_redactor() -> Redactor {
     cli_redactor_for(None)
-}
-
-fn redact_envelope_value(redactor: &Redactor, value: Value) -> Value {
-    let Value::Object(mut object) = value else {
-        return redactor.scrub_value(&value);
-    };
-    let result = object.remove("result");
-    let mut scrubbed = redactor.scrub_value(&Value::Object(object));
-    if let Some(result) = result {
-        if let Value::Object(ref mut body) = scrubbed {
-            body.insert(String::from("result"), redactor.scrub_text_values(&result));
-        }
-    }
-    scrubbed
 }
 
 fn emit_envelope(

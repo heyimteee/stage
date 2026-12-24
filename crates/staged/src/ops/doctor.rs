@@ -16,11 +16,10 @@ pub(crate) fn write_doctor_bundle(
     _now_unix: u64,
 ) -> Result<Value, StageError> {
     let log_tail = inner.daemon_log.tail(50)?;
-    let redactor = stage_platform::config::boundary_redactor();
     let stable_timestamp =
         evidence_ops::deterministic_evidence_timestamp(&inner.roots.evidence_root)?;
     let (entries, redacted_fields) =
-        evidence_ops::doctor_bundle_entries(report, &redactor, stable_timestamp, log_tail)?;
+        evidence_ops::doctor_bundle_entries(report, &inner.redactor, stable_timestamp, log_tail)?;
     let path = doctor_bundle_target(out);
     let bytes = evidence_archive::write_diagnostic_archive(&path, entries)?;
     let pruned = evidence_ops::prune_doctor_bundles(

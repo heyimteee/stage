@@ -53,6 +53,10 @@ fn factory() -> staged::daemon::PlatformFactory {
 }
 
 fn start_mcp(name: &str) -> McpHarness {
+    start_mcp_with(name, |_root, _config| {})
+}
+
+fn start_mcp_with(name: &str, configure: impl FnOnce(&Path, &mut DaemonConfig)) -> McpHarness {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -62,7 +66,9 @@ fn start_mcp(name: &str) -> McpHarness {
     fs::create_dir_all(&root).unwrap();
     let roots = EngineRoots::under(&root);
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
-    let daemon = Daemon::new(roots, factory(), clock, DaemonConfig::default()).unwrap();
+    let mut config = DaemonConfig::default();
+    configure(&root, &mut config);
+    let daemon = Daemon::new(roots, factory(), clock, config).unwrap();
     let running = daemon.start(None).unwrap();
     let socket = running.socket_path().to_path_buf();
     let mut child = Command::new(env!("CARGO_BIN_EXE_stage-mcp"))
@@ -457,4 +463,111 @@ fn mcp_tools_call_shared_envelopes_managed_run_and_structured_errors() {
 
     let down_error = h.call_tool(10, "stage_down", json!({"stage": "demo"}));
     assert_eq!(down_error["result"]["isError"], false, "{down_error}");
+}
+
+#[test]
+fn mcp_structured_content_redacts_configured_account_secret_and_paths() {
+    use stage_core::redact::Redactor;
+    let mut h = start_mcp_with("redaction", |root, config| {
+        config.redactor = Some(
+            Redactor::for_single_user("local-user", &root.to_string_lossy())
+                .with_accounts(
+                    vec![String::from("/Users/fixture-account")],
+                    vec![String::from("fixture-account")],
+                )
+                .with_known_secrets(&[String::from("zebra-quartz-7788")]),
+        );
+    });
+    h.request(
+        1,
+        "initialize",
+        json!({
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": {"name": "redaction", "version": "1.0"},
+        }),
+    );
+    let roots = EngineRoots::under(&h.root);
+    let stages = roots.state_root.join("stages");
+    fs::create_dir_all(&stages).unwrap();
+    fs::write(
+        stages.join("demo.json"),
+        serde_json::to_string(&json!({
+            "schema_version": 1,
+            "stage": "demo",
+            "state": "up",
+            "epoch": 1,
+            "active_op": null,
+            "viewer": {
+                "generation": 1,
+                "owner_pid": null,
+                "connected_since": 1_790_000_000u64,
+                "capture_ok": true
+            },
+            "last_error": {
+                "code": "host.io_error",
+                "step": "probe",
+                "message": "fixture-account zebra-quartz-7788",
+                "retryable": false
+            },
+            "updated_at_unix": 1_790_000_000u64
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let lease_path = roots.host_lease_path();
+    if let Some(parent) = lease_path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    fs::write(
+        &lease_path,
+        serde_json::to_string(&json!({
+            "schema_version": 1,
+            "owner": "fixture-account",
+            "op_id": "op-zebra-quartz-7788",
+            "stage": "demo",
+            "scope": "host",
+            "reason": "fixture-account zebra-quartz-7788",
+            "pid": 4242,
+            "acquired_at_unix": 1_790_000_000u64,
+            "expires_at_unix": 1_790_000_600u64
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let locks = roots.runtime_root.join("locks");
+    fs::create_dir_all(&locks).unwrap();
+    fs::write(
+        locks.join("stage-fixture-account-zebra-quartz-7788.lock"),
+        serde_json::to_string(&json!({
+            "schema_version": 1,
+            "name": "stage-fixture-account-zebra-quartz-7788",
+            "owner": "fixture-account",
+            "op_id": "op-zebra-quartz-7788",
+            "pid": 4242,
+            "acquired_at_unix": 1_790_000_000u64
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let root_text = h.root.to_string_lossy().into_owned();
+    let forbidden = [root_text.as_str(), "fixture-account", "zebra-quartz-7788"];
+    for (id, tool) in [(2u64, "stage_status"), (3u64, "stage_doctor")] {
+        let response = h.call_tool(id, tool, json!({}));
+        let text = serde_json::to_string(&response).unwrap();
+        for needle in forbidden {
+            assert!(!text.contains(needle), "{tool} leaked {needle}: {text}");
+        }
+        let structured = serde_json::to_string(&response["result"]["structuredContent"]).unwrap();
+        assert!(structured.contains("<HOME>"), "{structured}");
+        assert!(structured.contains("<USER>"), "{structured}");
+        assert!(structured.contains("<REDACTED>"), "{structured}");
+    }
+    let persisted = fs::read_to_string(roots.state_root.join("health.json")).unwrap();
+    for needle in forbidden {
+        assert!(
+            !persisted.contains(needle),
+            "persisted MCP-triggered health leaked {needle}: {persisted}"
+        );
+    }
 }

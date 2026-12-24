@@ -619,6 +619,29 @@ fn merge_counts(target: &mut BTreeMap<String, u64>, source: BTreeMap<String, u64
     }
 }
 
+pub fn redact_response_value(redactor: &Redactor, value: &Value) -> Value {
+    redactor.scrub_text_values(value)
+}
+
+/// Redact an API response envelope once at the boundary, treating top-level `result` payloads
+/// as structured text and envelope metadata/errors with value-aware redaction.
+pub fn redact_envelope_value(redactor: &Redactor, value: Value) -> Value {
+    let Value::Object(mut object) = value else {
+        return redactor.scrub_value(&value);
+    };
+    let result = object.remove("result");
+    let mut scrubbed = redactor.scrub_value(&Value::Object(object));
+    if let Some(result) = result {
+        if let Value::Object(ref mut body) = scrubbed {
+            body.insert(
+                String::from("result"),
+                redact_response_value(redactor, &result),
+            );
+        }
+    }
+    scrubbed
+}
+
 pub fn redact_value(value: &Value, console_user: &str, home_dir: &str) -> Value {
     Redactor::for_single_user(console_user, home_dir).scrub_value(value)
 }

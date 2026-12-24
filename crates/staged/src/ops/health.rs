@@ -13,7 +13,8 @@ pub(crate) fn handle_health(
 /// cadence, and by `daemon.health`.
 pub fn refresh_health_snapshot(inner: &Arc<DaemonInner>) -> Result<Value, StageError> {
     let snapshot = health_snapshot(inner)?;
-    inner.persist_health_snapshot(&snapshot)?;
+    let persisted = stage_core::redact::redact_response_value(&inner.redactor, &snapshot);
+    inner.persist_health_snapshot(&persisted)?;
     Ok(snapshot)
 }
 
