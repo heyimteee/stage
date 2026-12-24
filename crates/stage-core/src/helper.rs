@@ -345,27 +345,34 @@ pub fn valid_approval_digest(digest: &str) -> bool {
 }
 
 /// Canonical binding digest for one typed operation (normalized args + policy digest).
-pub fn helper_op_binding_digest(op: &HelperOp) -> String {
-    let normalized = serde_json::to_string(op).unwrap_or_default();
-    crate::evidence_v2::sha256_hex(format!("{normalized}\n{}", helper_policy_digest()).as_bytes())
+pub fn helper_op_binding_digest(op: &HelperOp) -> Result<String> {
+    let normalized = serde_json::to_string(op)
+        .map_err(|error| Error::Command(format!("serialize helper op for binding digest: {error}")))?;
+    Ok(crate::evidence_v2::sha256_hex(
+        format!("{normalized}\n{}", helper_policy_digest()).as_bytes(),
+    ))
 }
 
 /// Digest of the concrete action list (commands, files, launchd targets, users, privileges).
 /// Approval records bind this digest alongside the operation and policy digest so action drift
 /// from a baseline change or helper upgrade invalidates old approvals.
-pub fn helper_action_digest(details: &HelperPlanDetails) -> String {
-    let normalized = serde_json::to_string(details).unwrap_or_default();
-    crate::evidence_v2::sha256_hex(normalized.as_bytes())
+pub fn helper_action_digest(details: &HelperPlanDetails) -> Result<String> {
+    let normalized = serde_json::to_string(details).map_err(|error| {
+        Error::Command(format!(
+            "serialize helper action list for binding digest: {error}"
+        ))
+    })?;
+    Ok(crate::evidence_v2::sha256_hex(normalized.as_bytes()))
 }
 
 /// Canonical approval digest: operation binding + current concrete action-list digest.
-pub fn helper_approval_digest(op: &HelperOp, details: &HelperPlanDetails) -> String {
+pub fn helper_approval_digest(op: &HelperOp, details: &HelperPlanDetails) -> Result<String> {
     let material = format!(
         "{}\n{}",
-        helper_op_binding_digest(op),
-        helper_action_digest(details)
+        helper_op_binding_digest(op)?,
+        helper_action_digest(details)?
     );
-    crate::evidence_v2::sha256_hex(material.as_bytes())
+    Ok(crate::evidence_v2::sha256_hex(material.as_bytes()))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -463,9 +470,9 @@ pub struct HelperApprovalRequest {
 }
 
 impl HelperApprovalRequest {
-    pub fn from_plan(op: &HelperOp, plan: &HelperPlan, now_unix: u64) -> Self {
-        Self {
-            digest: helper_approval_digest(op, &plan.details),
+    pub fn from_plan(op: &HelperOp, plan: &HelperPlan, now_unix: u64) -> Result<Self> {
+        Ok(Self {
+            digest: helper_approval_digest(op, &plan.details)?,
             policy_version: HELPER_POLICY_VERSION.to_owned(),
             policy_digest: helper_policy_digest(),
             op_kind: helper_op_kind(op).to_owned(),
@@ -477,7 +484,7 @@ impl HelperApprovalRequest {
             argv: plan.argv.clone(),
             requested_at_unix: now_unix,
             expires_at_unix: now_unix.saturating_add(HELPER_APPROVAL_TTL_SECS),
-        }
+        })
     }
 
     /// Re-derive every display field from `op` with the same shared plan builder the helper
@@ -485,7 +492,8 @@ impl HelperApprovalRequest {
     pub fn rederive_verified(&self) -> std::result::Result<Self, String> {
         let plan = preview_helper_op(self.op.clone(), self.requested_at_unix, None)
             .map_err(|error| format!("re-derive helper approval plan: {error}"))?;
-        let expected = Self::from_plan(&self.op, &plan, self.requested_at_unix);
+        let expected = Self::from_plan(&self.op, &plan, self.requested_at_unix)
+            .map_err(|error| format!("re-derive helper approval digest: {error}"))?;
         if self.digest != expected.digest
             || self.policy_version != expected.policy_version
             || self.policy_digest != expected.policy_digest
@@ -1956,24 +1964,24 @@ mod tests {
             admin: true,
         };
         let plan = preview_helper_op(op.clone(), 100, None).unwrap();
-        let base = helper_approval_digest(&op, &plan.details);
+        let base = helper_approval_digest(&op, &plan.details).expect("digest");
         let mut changed_commands = plan.details.clone();
         changed_commands.commands.push(vec![
             String::from("/bin/launchctl"),
             String::from("disable"),
         ]);
-        assert_ne!(base, helper_approval_digest(&op, &changed_commands));
+        assert_ne!(base, helper_approval_digest(&op, &changed_commands).expect("digest"));
         let mut changed_files = plan.details.clone();
         changed_files
             .files
             .push(String::from("/Library/Application Support/Stage/changed"));
-        assert_ne!(base, helper_approval_digest(&op, &changed_files));
+        assert_ne!(base, helper_approval_digest(&op, &changed_files).expect("digest"));
         let mut changed_targets = plan.details.clone();
         changed_targets
             .launchd_labels
             .push(String::from("gui/502/changed"));
-        assert_ne!(base, helper_approval_digest(&op, &changed_targets));
-        assert_eq!(base, helper_approval_digest(&op, &plan.details));
+        assert_ne!(base, helper_approval_digest(&op, &changed_targets).expect("digest"));
+        assert_eq!(base, helper_approval_digest(&op, &plan.details).expect("digest"));
     }
 
     #[test]
@@ -2176,7 +2184,7 @@ mod tests {
             admin: true,
         };
         let plan = preview_helper_op(op.clone(), 100, None).unwrap();
-        let request = HelperApprovalRequest::from_plan(&op, &plan, 100);
+        let request = HelperApprovalRequest::from_plan(&op, &plan, 100).expect("approval request");
         assert_eq!(request.rederive_verified().unwrap(), request);
         let mut tampered = request.clone();
         tampered.summary = String::from("injected summary");

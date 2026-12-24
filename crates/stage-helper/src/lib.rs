@@ -1018,7 +1018,12 @@ pub fn consume_matching_approval(
     details: &stage_core::helper::HelperPlanDetails,
     now_unix: u64,
 ) -> std::result::Result<(), (ErrorCode, String)> {
-    let digest = helper_approval_digest(op, details);
+    let digest = helper_approval_digest(op, details).map_err(|error| {
+        (
+            ErrorCode::HarnessInternalError,
+            format!("compute helper approval digest: {error}"),
+        )
+    })?;
     let policy = helper_policy_digest();
     let Some(index) = store.records.iter().position(|record| {
         record.op_digest == digest
@@ -1091,7 +1096,10 @@ pub fn handle_channel_request(
             let mut approval_digest = None;
             let mut approval_request = None;
             if helper_requires_approval(&op) {
-                let request = HelperApprovalRequest::from_plan(&op, &plan, now);
+                let request = match HelperApprovalRequest::from_plan(&op, &plan, now) {
+                    Ok(request) => request,
+                    Err(error) => return failure_from_error(error),
+                };
                 let path = approvals_store_path(state_dir_for(config));
                 let _lock = match lock_approval_store(state_dir_for(config)) {
                     Ok(lock) => lock,
@@ -1142,7 +1150,10 @@ pub fn handle_channel_request(
                     "mutating helper operations must run as root",
                 );
             }
-            let binding_digest = helper_op_binding_digest(&op);
+            let binding_digest = match helper_op_binding_digest(&op) {
+                Ok(digest) => digest,
+                Err(error) => return failure_from_error(error),
+            };
             if helper_requires_approval(&op) {
                 let path = approvals_store_path(state_dir_for(config));
                 let _lock = match lock_approval_store(state_dir_for(config)) {
@@ -1442,7 +1453,11 @@ pub fn print_dry_run_plan(
         "summary": plan.summary,
         "approval_id": plan.approval_id,
         "requires_approval": plan.requires_approval,
-        "approval_digest": helper_requires_approval(&plan.op).then(|| helper_approval_digest(&plan.op, &plan.details)),
+        "approval_digest": if helper_requires_approval(&plan.op) {
+            Some(helper_approval_digest(&plan.op, &plan.details)?)
+        } else {
+            None
+        },
         "users": plan.details.users,
         "files": plan.details.files,
         "launchd_labels": plan.details.launchd_labels,

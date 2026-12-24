@@ -589,7 +589,7 @@ fn helper_client_uses_root_channel_and_maps_refusal_console_and_receipt_errors()
         account: String::from("stageaccount"),
         uid: 502,
     };
-    let digest = helper_op_binding_digest(&op);
+    let digest = helper_op_binding_digest(&op).expect("digest");
     let (socket, join, _holder) = serve_once(&root, "ok", move |req| {
         expect_execute_request(req);
         HelperChannelResponse {
@@ -1018,7 +1018,7 @@ fn stage_logout_uses_scoped_helper_channel_and_never_osascript() {
                 summary: Some(String::from("logged out stage session")),
                 receipt: Some(HelperReceipt {
                     op_kind: String::from("logout-stage-session"),
-                    op_digest: helper_op_binding_digest(op),
+                    op_digest: helper_op_binding_digest(op).expect("digest"),
                     executed: true,
                     verified: true,
                     detail: String::from("logged out stage session"),

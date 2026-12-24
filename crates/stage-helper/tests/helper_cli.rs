@@ -925,9 +925,9 @@ fn channel_never_approves_and_executes_only_with_bound_single_use_approval() {
         account: String::from("stageaccount"),
         uid: 502,
     };
-    let expected_op_digest = helper_op_binding_digest(&remove);
+    let expected_op_digest = helper_op_binding_digest(&remove).expect("digest");
     let preview = stage_core::helper::preview_helper_op(remove.clone(), 1_000, None).unwrap();
-    let digest = helper_approval_digest(&remove, &preview.details);
+    let digest = helper_approval_digest(&remove, &preview.details).expect("digest");
     let plan = handle_channel_request(
         request(HelperChannelAction::Plan { op: remove.clone() }),
         &config,
@@ -1045,7 +1045,7 @@ fn channel_never_approves_and_executes_only_with_bound_single_use_approval() {
     };
     let other_preview =
         stage_core::helper::preview_helper_op(other_op.clone(), 1_000, None).unwrap();
-    store.records[0].op_digest = helper_approval_digest(&other_op, &other_preview.details);
+    store.records[0].op_digest = helper_approval_digest(&other_op, &other_preview.details).expect("digest");
     std::fs::write(&store_path, serde_json::to_string_pretty(&store).unwrap()).unwrap();
     let mismatch = handle_channel_request(
         request(HelperChannelAction::Execute {
@@ -1112,7 +1112,7 @@ fn channel_create_admin_grant_requires_approval_root_and_verifies_admin() {
         schema_version: 1,
         records: vec![HelperApprovalRecord {
             id: String::from("apr-admin"),
-            op_digest: helper_approval_digest(&create_admin, &create_admin_preview.details),
+            op_digest: helper_approval_digest(&create_admin, &create_admin_preview.details).expect("digest"),
             policy_digest: helper_policy_digest(),
             summary: String::from("approved admin grant"),
             approved_by_uid: 1000,
@@ -1607,7 +1607,7 @@ fn every_op_rendered_actions_equal_executor_commands_and_approval_render() {
             executed, plan.details.commands,
             "rendered command actions must equal executor commands for {op:?}"
         );
-        let request = HelperApprovalRequest::from_plan(&op, &plan, now);
+        let request = HelperApprovalRequest::from_plan(&op, &plan, now).expect("approval request");
         let rendered = request.render_summary();
         for file in &plan.details.files {
             assert!(
@@ -1757,7 +1757,7 @@ fn changed_action_builder_output_refuses_existing_approval() {
         admin: true,
     };
     let plan = stage_core::helper::preview_helper_op(op.clone(), 1_000, None).unwrap();
-    let request = stage_core::helper::HelperApprovalRequest::from_plan(&op, &plan, 1_000);
+    let request = stage_core::helper::HelperApprovalRequest::from_plan(&op, &plan, 1_000).expect("pending");
     let mut store = HelperApprovalStore {
         schema_version: 1,
         records: vec![HelperApprovalRecord {

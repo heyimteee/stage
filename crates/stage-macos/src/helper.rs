@@ -272,7 +272,13 @@ impl MacHelperClient {
                 "helper channel success response is missing a platform receipt",
             )
         })?;
-        let expected_digest = helper_op_binding_digest(operation);
+        let expected_digest = helper_op_binding_digest(operation).map_err(|error| {
+            StageError::new(
+                ErrorCode::HarnessInternalError,
+                phase,
+                format!("compute helper operation binding digest: {error}"),
+            )
+        })?;
         if !receipt.executed || !receipt.verified || receipt.op_digest != expected_digest {
             return Err(StageError::new(
                 ErrorCode::HarnessInvariantViolation,
