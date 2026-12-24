@@ -690,6 +690,27 @@ impl stage_helper::HomeResetFs for FakeHomeResetFs {
         );
         Ok(())
     }
+
+    fn remove_tree_if_exists_no_follow(&self, path: &Path) -> anyhow::Result<()> {
+        self.record(
+            "remove-tree-if-exists-no-follow",
+            &[String::from("--path"), path.display().to_string()],
+        );
+        Ok(())
+    }
+
+    fn restore_quarantined_home(&self, home: &Path, quarantine_home: &Path) -> anyhow::Result<()> {
+        self.record(
+            "restore-quarantined-home",
+            &[
+                String::from("--home"),
+                home.display().to_string(),
+                String::from("--quarantine-home"),
+                quarantine_home.display().to_string(),
+            ],
+        );
+        Ok(())
+    }
 }
 
 fn test_config(root: &Path) -> HelperConfig {
@@ -2419,5 +2440,334 @@ fn restore_baseline_plan_refuses_malformed_print_disabled_observation() {
     );
     assert!(!response.ok, "{response:?}");
     assert_eq!(response.code.as_deref(), Some("host.command_failed"));
+    cleanup(&root);
+}
+
+#[derive(Clone)]
+struct SimResetState {
+    home: PathBuf,
+    quarantine_dir: PathBuf,
+    quarantine_home: PathBuf,
+    staging_dir: PathBuf,
+    home_exists: bool,
+    home_fresh: bool,
+    staging_dir_exists: bool,
+    staging_populated: bool,
+    staging_owned: bool,
+    staging_mode_set: bool,
+    quarantine_dir_exists: bool,
+    quarantine_home_exists: bool,
+    steps: usize,
+    fail_after: Option<usize>,
+}
+
+impl SimResetState {
+    fn record(&mut self) -> anyhow::Result<()> {
+        let current = self.steps;
+        self.steps += 1;
+        if self.fail_after == Some(current) {
+            return Err(anyhow::anyhow!("injected crash after step {current}"));
+        }
+        Ok(())
+    }
+}
+
+struct SimResetHost {
+    state: std::sync::Arc<Mutex<SimResetState>>,
+}
+
+impl HelperHost for SimResetHost {
+    fn is_macos(&self) -> bool {
+        true
+    }
+
+    fn euid(&self) -> u32 {
+        0
+    }
+
+    fn now_unix(&self) -> u64 {
+        1_000
+    }
+
+    fn console(&self) -> anyhow::Result<stage_core::helper::ConsoleIdentity> {
+        Ok(stage_core::helper::ConsoleIdentity {
+            account: String::from("consoleowner"),
+            uid: 501,
+        })
+    }
+
+    fn run(&self, argv: &[String], _timeout_ms: u64) -> anyhow::Result<CommandOutput> {
+        let mut state = self.state.lock().unwrap();
+        match argv.first().map(String::as_str) {
+            Some("/bin/ps") => {
+                state.record()?;
+                Ok(CommandOutput::succeed("0 /sbin/init\n"))
+            }
+            Some("/usr/bin/ditto") => {
+                if !state.staging_dir_exists {
+                    return Err(anyhow::anyhow!("ditto target staging dir missing"));
+                }
+                state.staging_populated = true;
+                state.record()?;
+                Ok(CommandOutput::succeed(String::new()))
+            }
+            other => Err(anyhow::anyhow!("unexpected sim command {other:?}")),
+        }
+    }
+
+    fn run_as_uid(
+        &self,
+        _argv: &[String],
+        _timeout_ms: u64,
+        _uid: u32,
+        _gid: u32,
+    ) -> anyhow::Result<CommandOutput> {
+        Err(anyhow::anyhow!("run_as_uid not part of home reset"))
+    }
+}
+
+struct SimResetFs {
+    state: std::sync::Arc<Mutex<SimResetState>>,
+}
+
+impl stage_helper::HomeResetFs for SimResetFs {
+    fn ensure_private_dir(&self, _path: &Path, _owner_uid: u32) -> anyhow::Result<()> {
+        self.state.lock().unwrap().record()
+    }
+
+    fn create_fresh_private_dir(&self, path: &Path, _owner_uid: u32) -> anyhow::Result<()> {
+        let mut state = self.state.lock().unwrap();
+        if path == state.quarantine_dir {
+            if state.quarantine_dir_exists {
+                return Err(anyhow::anyhow!("quarantine dir already exists"));
+            }
+            state.quarantine_dir_exists = true;
+            state.quarantine_home_exists = false;
+        } else if path == state.staging_dir {
+            if state.staging_dir_exists {
+                return Err(anyhow::anyhow!("staging dir already exists"));
+            }
+            state.staging_dir_exists = true;
+            state.staging_populated = false;
+            state.staging_owned = false;
+            state.staging_mode_set = false;
+        } else {
+            return Err(anyhow::anyhow!("unexpected create dir {}", path.display()));
+        }
+        state.record()
+    }
+
+    fn rename_path(&self, src: &Path, dst: &Path) -> anyhow::Result<()> {
+        let mut state = self.state.lock().unwrap();
+        if src == state.home && dst == state.quarantine_home {
+            if !state.home_exists || !state.quarantine_dir_exists {
+                return Err(anyhow::anyhow!("cannot quarantine missing home"));
+            }
+            state.home_exists = false;
+            state.home_fresh = false;
+            state.quarantine_home_exists = true;
+        } else if src == state.staging_dir && dst == state.home {
+            if !state.staging_dir_exists
+                || !state.staging_populated
+                || !state.staging_owned
+                || !state.staging_mode_set
+            {
+                return Err(anyhow::anyhow!("staging not ready for install"));
+            }
+            if state.home_exists {
+                return Err(anyhow::anyhow!("home already exists before install"));
+            }
+            state.staging_dir_exists = false;
+            state.staging_populated = false;
+            state.staging_owned = false;
+            state.staging_mode_set = false;
+            state.home_exists = true;
+            state.home_fresh = true;
+        } else {
+            return Err(anyhow::anyhow!(
+                "unexpected rename {} -> {}",
+                src.display(),
+                dst.display()
+            ));
+        }
+        state.record()
+    }
+
+    fn verify_root_trusted_dir(&self, _path: &Path) -> anyhow::Result<()> {
+        self.state.lock().unwrap().record()
+    }
+
+    fn chown_tree_no_follow(&self, path: &Path, _uid: u32, _gid: u32) -> anyhow::Result<()> {
+        let mut state = self.state.lock().unwrap();
+        if path != state.staging_dir || !state.staging_dir_exists || !state.staging_populated {
+            return Err(anyhow::anyhow!("chown outside populated staging"));
+        }
+        state.staging_owned = true;
+        state.record()
+    }
+
+    fn chmod_dir_no_follow(&self, path: &Path, _mode: u32) -> anyhow::Result<()> {
+        let mut state = self.state.lock().unwrap();
+        if path != state.staging_dir || !state.staging_dir_exists || !state.staging_owned {
+            return Err(anyhow::anyhow!("chmod before staging ownership"));
+        }
+        state.staging_mode_set = true;
+        state.record()
+    }
+
+    fn remove_tree_no_follow(&self, path: &Path) -> anyhow::Result<()> {
+        let mut state = self.state.lock().unwrap();
+        if path != state.quarantine_dir || !state.quarantine_dir_exists {
+            return Err(anyhow::anyhow!("final remove of missing quarantine"));
+        }
+        state.quarantine_dir_exists = false;
+        state.quarantine_home_exists = false;
+        state.record()
+    }
+
+    fn remove_tree_if_exists_no_follow(&self, path: &Path) -> anyhow::Result<()> {
+        let mut state = self.state.lock().unwrap();
+        if path == state.staging_dir {
+            state.staging_dir_exists = false;
+            state.staging_populated = false;
+            state.staging_owned = false;
+            state.staging_mode_set = false;
+        } else if path == state.quarantine_dir {
+            state.quarantine_dir_exists = false;
+            state.quarantine_home_exists = false;
+        } else {
+            return Err(anyhow::anyhow!(
+                "unexpected stale cleanup {}",
+                path.display()
+            ));
+        }
+        state.record()
+    }
+
+    fn restore_quarantined_home(&self, home: &Path, quarantine_home: &Path) -> anyhow::Result<()> {
+        let mut state = self.state.lock().unwrap();
+        if home != state.home || quarantine_home != state.quarantine_home {
+            return Err(anyhow::anyhow!("unexpected recovery paths"));
+        }
+        if !state.home_exists && state.quarantine_home_exists {
+            state.home_exists = true;
+            state.home_fresh = false;
+            state.quarantine_home_exists = false;
+        }
+        state.record()
+    }
+}
+
+#[test]
+fn home_reset_recovers_after_a_crash_after_every_planned_step() {
+    use stage_core::helper::{preview_helper_op_with_context, HelperOp, HELPER_INTERNAL_PROGRAM};
+    use std::sync::Arc;
+
+    let root = short_root("reset-crash");
+    let state_dir = root.join("state");
+    stage_platform::store::create_private_dir_checked(
+        &state_dir,
+        stage_platform::unix::current_uid().unwrap(),
+    )
+    .unwrap();
+    let op = HelperOp::ResetHomeFromGolden {
+        account: String::from("stageaccount"),
+        uid: 502,
+        golden_home_tag: String::from("golden-1"),
+    };
+    let plan = preview_helper_op_with_context(op.clone(), 1_000, None, None, &state_dir, None)
+        .expect("plan");
+    let flag = |argv: &[String], name: &str| -> String {
+        let index = argv
+            .iter()
+            .position(|arg| arg == name)
+            .expect("flag present");
+        argv[index + 1].clone()
+    };
+    let mut quarantine_dir = None;
+    let mut staging_dir = None;
+    for argv in &plan.details.commands {
+        if argv.first().map(String::as_str) == Some(HELPER_INTERNAL_PROGRAM)
+            && argv.get(1).map(String::as_str) == Some("create-fresh-private-dir")
+        {
+            let path = PathBuf::from(flag(argv, "--path"));
+            if quarantine_dir.is_none() {
+                quarantine_dir = Some(path);
+            } else {
+                staging_dir = Some(path);
+            }
+        }
+    }
+    let restore = plan
+        .details
+        .commands
+        .iter()
+        .find(|argv| {
+            argv.first().map(String::as_str) == Some(HELPER_INTERNAL_PROGRAM)
+                && argv.get(1).map(String::as_str) == Some("restore-quarantined-home")
+        })
+        .expect("restore action");
+    let home = PathBuf::from(flag(restore, "--home"));
+    let quarantine_home = PathBuf::from(flag(restore, "--quarantine-home"));
+    let quarantine_dir = quarantine_dir.expect("quarantine dir");
+    let staging_dir = staging_dir.expect("staging dir");
+    let total_steps = plan.details.commands.len();
+    assert!(total_steps > 10);
+    for fail_after in 0..total_steps {
+        let state = Arc::new(Mutex::new(SimResetState {
+            home: home.clone(),
+            quarantine_dir: quarantine_dir.clone(),
+            quarantine_home: quarantine_home.clone(),
+            staging_dir: staging_dir.clone(),
+            home_exists: true,
+            home_fresh: false,
+            staging_dir_exists: false,
+            staging_populated: false,
+            staging_owned: false,
+            staging_mode_set: false,
+            quarantine_dir_exists: false,
+            quarantine_home_exists: false,
+            steps: 0,
+            fail_after: Some(fail_after),
+        }));
+        let host = SimResetHost {
+            state: state.clone(),
+        };
+        let fs = SimResetFs {
+            state: state.clone(),
+        };
+        let first =
+            stage_helper::execute_channel_op_with_fs(&host, &op, &plan, &state_dir, 1_000, &fs);
+        assert!(
+            first.is_err(),
+            "injected crash after step {fail_after} did not fail"
+        );
+        {
+            let mut guard = state.lock().unwrap();
+            guard.steps = 0;
+            guard.fail_after = None;
+        }
+        stage_helper::execute_channel_op_with_fs(&host, &op, &plan, &state_dir, 1_000, &fs)
+            .unwrap_or_else(|error| {
+                panic!("rerun after crash at step {fail_after} failed: {error:#}")
+            });
+        let final_state = state.lock().unwrap().clone();
+        assert!(
+            final_state.home_exists && final_state.home_fresh,
+            "crash at {fail_after}: missing fresh home: home_exists={} home_fresh={}",
+            final_state.home_exists,
+            final_state.home_fresh
+        );
+        assert!(
+            !final_state.staging_dir_exists
+                && !final_state.staging_populated
+                && !final_state.quarantine_dir_exists
+                && !final_state.quarantine_home_exists,
+            "crash at {fail_after}: leftovers staging={} qdir={} qhome={}",
+            final_state.staging_dir_exists,
+            final_state.quarantine_dir_exists,
+            final_state.quarantine_home_exists
+        );
+    }
     cleanup(&root);
 }

@@ -150,3 +150,35 @@ fn remove_tree_no_follow_unlinks_symlinks_without_following_and_renames_atomical
     );
     cleanup(&root);
 }
+
+#[test]
+fn stale_cleanup_is_idempotent_and_restores_missing_home_from_quarantine() {
+    let root = temp_root("recovery");
+    let missing = root.join("missing-tree");
+    secure_fs::remove_tree_if_exists_no_follow(&missing).expect("missing tree is no-op");
+
+    let home = root.join("home");
+    let quarantine_dir = root.join("quarantine-case");
+    let quarantine_home = quarantine_dir.join("home");
+    std::fs::create_dir(&quarantine_dir).expect("quarantine dir");
+    std::fs::create_dir(&quarantine_home).expect("quarantine home");
+    std::fs::write(quarantine_home.join("old"), b"old").expect("old file");
+    secure_fs::restore_quarantined_home(&home, &quarantine_home).expect("restore home");
+    assert_eq!(
+        std::fs::read(home.join("old")).expect("restored file"),
+        b"old"
+    );
+    assert!(!quarantine_home.exists());
+    secure_fs::remove_tree_if_exists_no_follow(&quarantine_dir).expect("remove empty quarantine");
+    assert!(!quarantine_dir.exists());
+
+    // An existing live home is never overwritten by recovery.
+    std::fs::write(home.join("new"), b"new").expect("new file");
+    std::fs::create_dir(&quarantine_dir).expect("recreate quarantine dir");
+    std::fs::create_dir(&quarantine_home).expect("stale quarantine home");
+    std::fs::write(quarantine_home.join("stale"), b"stale").expect("stale file");
+    secure_fs::restore_quarantined_home(&home, &quarantine_home).expect("no-op restore");
+    assert_eq!(std::fs::read(home.join("new")).expect("live file"), b"new");
+    assert!(!home.join("stale").exists());
+    cleanup(&root);
+}

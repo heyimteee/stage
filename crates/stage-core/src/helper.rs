@@ -1574,6 +1574,24 @@ pub fn helper_actions_with_context(
             details
                 .commands
                 .push(internal_action("ensure-private-dir", &quarantine_root_args));
+            let mut staging_root_args = flag_pair("--path", staging_root_text.clone());
+            staging_root_args.extend(flag_pair("--owner-uid", "0"));
+            details
+                .commands
+                .push(internal_action("ensure-private-dir", &staging_root_args));
+            details.commands.push(internal_action(
+                "remove-tree-if-exists-no-follow",
+                &flag_pair("--path", staging_dir_text.clone()),
+            ));
+            let mut restore_args = flag_pair("--home", home.clone());
+            restore_args.extend(flag_pair("--quarantine-home", quarantine_home_text.clone()));
+            details
+                .commands
+                .push(internal_action("restore-quarantined-home", &restore_args));
+            details.commands.push(internal_action(
+                "remove-tree-if-exists-no-follow",
+                &flag_pair("--path", quarantine_dir_text.clone()),
+            ));
             let mut quarantine_dir_args = flag_pair("--path", quarantine_dir_text.clone());
             quarantine_dir_args.extend(flag_pair("--owner-uid", "0"));
             details.commands.push(internal_action(
@@ -1585,11 +1603,6 @@ pub fn helper_actions_with_context(
             details
                 .commands
                 .push(internal_action("rename", &rename_home_args));
-            let mut staging_root_args = flag_pair("--path", staging_root_text.clone());
-            staging_root_args.extend(flag_pair("--owner-uid", "0"));
-            details
-                .commands
-                .push(internal_action("ensure-private-dir", &staging_root_args));
             let mut staging_dir_args = flag_pair("--path", staging_dir_text.clone());
             staging_dir_args.extend(flag_pair("--owner-uid", "0"));
             details.commands.push(internal_action(
@@ -2145,12 +2158,18 @@ mod tests {
             }
         }
         let home_only = format!("{home}/home");
+        fn internal_verb(argv: &[String]) -> Option<&str> {
+            (argv.first().map(String::as_str) == Some(HELPER_INTERNAL_PROGRAM))
+                .then(|| argv.get(1).map(String::as_str).unwrap_or(""))
+        }
         let quarantine_rename = plan
             .details
             .commands
             .iter()
             .position(|argv| {
-                argv.iter().any(|arg| arg == &home) && argv.iter().any(|arg| arg.ends_with("/home"))
+                internal_verb(argv) == Some("rename")
+                    && argv.get(2).map(String::as_str) == Some("--from")
+                    && argv.get(3).map(String::as_str) == Some(home.as_str())
             })
             .expect("home rename into quarantine");
         let copy = plan
@@ -2163,15 +2182,18 @@ mod tests {
             .details
             .commands
             .iter()
-            .position(|argv| argv.iter().any(|arg| arg.contains("chown")))
+            .position(|argv| internal_verb(argv) == Some("chown-tree-no-follow"))
             .expect("no-follow chown step");
         let install_rename = plan
             .details
             .commands
             .iter()
             .position(|argv| {
-                argv.iter().any(|arg| arg == &home)
+                internal_verb(argv) == Some("rename")
+                    && argv.get(2).map(String::as_str) == Some("--from")
                     && argv.iter().any(|arg| arg.contains("staging"))
+                    && argv.get(4).map(String::as_str) == Some("--to")
+                    && argv.get(5).map(String::as_str) == Some(home.as_str())
             })
             .expect("staging rename into home");
         let delete = plan
@@ -2179,7 +2201,7 @@ mod tests {
             .commands
             .iter()
             .position(|argv| {
-                argv.iter().any(|arg| arg.contains("remove-tree"))
+                internal_verb(argv) == Some("remove-tree-no-follow")
                     && argv.iter().any(|arg| arg.contains("quarantine"))
             })
             .expect("quarantine delete");
@@ -2196,6 +2218,71 @@ mod tests {
         assert!(rendered.contains("quarantine"), "{rendered}");
         assert!(rendered.contains("staging"), "{rendered}");
         assert!(rendered.contains(&golden), "{rendered}");
+    }
+
+    #[test]
+    fn reset_home_plan_clears_stale_staging_and_quarantine_before_reuse() {
+        let op = HelperOp::ResetHomeFromGolden {
+            account: String::from("stageaccount"),
+            uid: 502,
+            golden_home_tag: String::from("golden-1"),
+        };
+        let plan = preview_helper_op(op, 100, None).expect("reset plan");
+        let verbs: Vec<&str> = plan
+            .details
+            .commands
+            .iter()
+            .filter_map(|argv| {
+                (argv.first().map(String::as_str) == Some(HELPER_INTERNAL_PROGRAM))
+                    .then(|| argv.get(1).map(String::as_str).unwrap_or(""))
+            })
+            .collect();
+        let stale_staging = verbs
+            .iter()
+            .position(|verb| *verb == "remove-tree-if-exists-no-follow")
+            .expect("stale staging cleanup action");
+        let restore = verbs
+            .iter()
+            .position(|verb| *verb == "restore-quarantined-home")
+            .expect("stale quarantined home recovery action");
+        let create_count = verbs
+            .iter()
+            .take(stale_staging)
+            .filter(|verb| **verb == "create-fresh-private-dir")
+            .count();
+        assert_eq!(
+            create_count, 0,
+            "stale cleanup must run before fresh dirs: {verbs:?}"
+        );
+        let first_quarantine_create = verbs
+            .iter()
+            .position(|verb| *verb == "create-fresh-private-dir")
+            .expect("quarantine create");
+        let second_quarantine_create = verbs
+            .iter()
+            .enumerate()
+            .filter(|(_, verb)| **verb == "create-fresh-private-dir")
+            .map(|(index, _)| index)
+            .nth(1)
+            .expect("staging create");
+        assert!(stale_staging < first_quarantine_create, "{verbs:?}");
+        assert!(restore < second_quarantine_create, "{verbs:?}");
+        let remove_if_exists_indices: Vec<usize> = verbs
+            .iter()
+            .enumerate()
+            .filter(|(_, verb)| **verb == "remove-tree-if-exists-no-follow")
+            .map(|(index, _)| index)
+            .collect();
+        assert_eq!(
+            remove_if_exists_indices.len(),
+            2,
+            "stale staging and stale quarantine must both be cleared: {verbs:?}"
+        );
+        assert!(
+            remove_if_exists_indices[1] > restore
+                && remove_if_exists_indices[1] < first_quarantine_create,
+            "stale quarantine is restored then removed before fresh create: {verbs:?}"
+        );
     }
 
     #[test]

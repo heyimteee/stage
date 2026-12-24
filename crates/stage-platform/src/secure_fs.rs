@@ -429,6 +429,44 @@ pub fn remove_tree_no_follow(root: &Path) -> Result<(), StageError> {
     Ok(())
 }
 
+/// Recursively remove a stale tree if it exists; a missing path is a successful no-op.
+pub fn remove_tree_if_exists_no_follow(root: &Path) -> Result<(), StageError> {
+    match nix::sys::stat::lstat(root) {
+        Ok(_) => remove_tree_no_follow(root),
+        Err(Errno::ENOENT) => Ok(()),
+        Err(error) => Err(fs_error(
+            format!("lstat quarantined cleanup target {}", root.display()),
+            error,
+        )),
+    }
+}
+
+/// Restore a quarantined home back to the live home path when a crash left the live path
+/// missing. Refuses to overwrite an existing live home; no-op when neither path exists.
+pub fn restore_quarantined_home(home: &Path, quarantine_home: &Path) -> Result<(), StageError> {
+    match nix::sys::stat::lstat(home) {
+        Ok(_) => return Ok(()),
+        Err(Errno::ENOENT) => {}
+        Err(error) => {
+            return Err(fs_error(
+                format!("lstat home {} during recovery", home.display()),
+                error,
+            ))
+        }
+    }
+    match nix::sys::stat::lstat(quarantine_home) {
+        Ok(_) => rename_path(quarantine_home, home),
+        Err(Errno::ENOENT) => Ok(()),
+        Err(error) => Err(fs_error(
+            format!(
+                "lstat quarantined home {} during recovery",
+                quarantine_home.display()
+            ),
+            error,
+        )),
+    }
+}
+
 /// Atomically rename a path without following either final symlink.
 pub fn rename_path(src: &Path, dst: &Path) -> Result<(), StageError> {
     renameat(AT_FDCWD, src, AT_FDCWD, dst).map_err(|error| {

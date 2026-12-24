@@ -1016,6 +1016,8 @@ pub trait HomeResetFs: Send + Sync {
     fn chown_tree_no_follow(&self, path: &Path, uid: u32, gid: u32) -> Result<()>;
     fn chmod_dir_no_follow(&self, path: &Path, mode: u32) -> Result<()>;
     fn remove_tree_no_follow(&self, path: &Path) -> Result<()>;
+    fn remove_tree_if_exists_no_follow(&self, path: &Path) -> Result<()>;
+    fn restore_quarantined_home(&self, home: &Path, quarantine_home: &Path) -> Result<()>;
 }
 
 pub struct SystemHomeResetFs;
@@ -1047,6 +1049,15 @@ impl HomeResetFs for SystemHomeResetFs {
 
     fn remove_tree_no_follow(&self, path: &Path) -> Result<()> {
         stage_platform::secure_fs::remove_tree_no_follow(path).map_err(stage_failure)
+    }
+
+    fn remove_tree_if_exists_no_follow(&self, path: &Path) -> Result<()> {
+        stage_platform::secure_fs::remove_tree_if_exists_no_follow(path).map_err(stage_failure)
+    }
+
+    fn restore_quarantined_home(&self, home: &Path, quarantine_home: &Path) -> Result<()> {
+        stage_platform::secure_fs::restore_quarantined_home(home, quarantine_home)
+            .map_err(stage_failure)
     }
 }
 
@@ -1168,6 +1179,19 @@ fn execute_home_reset(
                     let flags = internal_flags(argv, &["--path"])?;
                     fs.remove_tree_no_follow(Path::new(&flags[0]))?;
                     outputs.push(format!("removed quarantined tree {}", flags[0]));
+                }
+                "remove-tree-if-exists-no-follow" => {
+                    let flags = internal_flags(argv, &["--path"])?;
+                    fs.remove_tree_if_exists_no_follow(Path::new(&flags[0]))?;
+                    outputs.push(format!("cleared stale tree {}", flags[0]));
+                }
+                "restore-quarantined-home" => {
+                    let flags = internal_flags(argv, &["--home", "--quarantine-home"])?;
+                    fs.restore_quarantined_home(Path::new(&flags[0]), Path::new(&flags[1]))?;
+                    outputs.push(format!(
+                        "recovered quarantined home {} to {}",
+                        flags[1], flags[0]
+                    ));
                 }
                 other => {
                     return Err(refusal(format!(
