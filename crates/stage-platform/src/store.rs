@@ -344,7 +344,110 @@ fn remove_file_if_exists_inner(path: &Path) -> Result<(), StageError> {
     }
 }
 
-/// Remove a directory tree if it exists.
+/// Restore private writable modes on a read-only tree (sealed evidence bundles).
+pub fn make_tree_writable(path: &Path) -> Result<(), StageError> {
+    durable::tag(
+        "store.make_tree_writable",
+        DurableWriteClass::Authoritative,
+        make_tree_writable_inner(path),
+    )
+}
+
+fn make_tree_writable_inner(path: &Path) -> Result<(), StageError> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(io_error("stat tree path", error)),
+    };
+    if metadata.file_type().is_symlink() {
+        return Ok(());
+    }
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        let metadata =
+            fs::symlink_metadata(&current).map_err(|error| io_error("stat tree path", error))?;
+        if metadata.file_type().is_symlink() {
+            continue;
+        }
+        if metadata.is_dir() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&current, fs::Permissions::from_mode(0o700))
+                    .map_err(|error| io_error("make directory writable", error))?;
+            }
+            let entries =
+                fs::read_dir(&current).map_err(|error| io_error("read tree directory", error))?;
+            for entry in entries {
+                let entry = entry.map_err(|error| io_error("read tree entry", error))?;
+                stack.push(entry.path());
+            }
+        } else if metadata.is_file() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&current, fs::Permissions::from_mode(0o600))
+                    .map_err(|error| io_error("make file writable", error))?;
+            }
+        }
+    }
+    durable::observe("store.make_tree_writable", DurableWriteClass::Authoritative)
+        .map_err(|error| io_error("make tree writable", error))?;
+    Ok(())
+}
+
+/// Seal a tree read-only (0500 directories / 0400 files) after publishing evidence.
+pub fn set_tree_read_only(path: &Path) -> Result<(), StageError> {
+    durable::tag(
+        "store.set_tree_read_only",
+        DurableWriteClass::Authoritative,
+        set_tree_read_only_inner(path),
+    )
+}
+
+fn set_tree_read_only_inner(path: &Path) -> Result<(), StageError> {
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        let metadata =
+            fs::symlink_metadata(&current).map_err(|error| io_error("stat sealed path", error))?;
+        if metadata.file_type().is_symlink() {
+            return Err(io_error(
+                "seal tree",
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("sealed tree contains symlink {}", current.display()),
+                ),
+            ));
+        }
+        if metadata.is_dir() {
+            let entries =
+                fs::read_dir(&current).map_err(|error| io_error("read sealed tree", error))?;
+            for entry in entries {
+                let entry = entry.map_err(|error| io_error("read sealed entry", error))?;
+                stack.push(entry.path());
+            }
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = if metadata.is_dir() { 0o500 } else { 0o400 };
+            fs::set_permissions(&current, fs::Permissions::from_mode(mode))
+                .map_err(|error| io_error("seal tree permissions", error))?;
+        }
+        #[cfg(not(unix))]
+        {
+            let mut permissions = metadata.permissions();
+            permissions.set_readonly(true);
+            fs::set_permissions(&current, permissions)
+                .map_err(|error| io_error("seal tree permissions", error))?;
+        }
+    }
+    durable::observe("store.set_tree_read_only", DurableWriteClass::Authoritative)
+        .map_err(|error| io_error("seal tree", error))?;
+    Ok(())
+}
+
+/// Remove a directory tree if it exists, making sealed read-only trees writable first.
 pub fn remove_dir_all_if_exists(path: &Path) -> Result<(), StageError> {
     durable::tag(
         "store.remove_dir_all",
@@ -354,6 +457,9 @@ pub fn remove_dir_all_if_exists(path: &Path) -> Result<(), StageError> {
 }
 
 fn remove_dir_all_if_exists_inner(path: &Path) -> Result<(), StageError> {
+    if path.exists() {
+        make_tree_writable(path)?;
+    }
     match fs::remove_dir_all(path) {
         Ok(()) => {
             if let Some(parent) = path.parent() {
@@ -521,20 +627,125 @@ fn open_lock_file_inner(path: &Path) -> Result<File, StageError> {
     Ok(file)
 }
 
-/// Functions in this module that own durable writes and emit exactly one observation per write.
+/// Single workspace durable-primitive allowlist. Every `(path, function)` listed here owns a
+/// durable write (or durable permission/mode transition) and calls the durable observation seam
+/// exactly once. `stage-policy` derives its allowlist from this one list instead of per-crate copies.
 #[doc(hidden)]
-pub const DURABLE_PRIMITIVES: &[&str] = &[
-    "ensure_private_dir_inner",
-    "write_atomic_private_inner",
-    "write_atomic_user_inner",
-    "append_bytes_private_inner",
-    "sync_file_inner",
-    "remove_file_if_exists_inner",
-    "remove_dir_all_if_exists_inner",
-    "rename_file_inner",
-    "truncate_file_inner",
-    "lock_exclusive_inner",
-    "try_lock_exclusive_inner",
-    "lock_shared_inner",
-    "open_lock_file_inner",
+pub const DURABLE_PRIMITIVES: &[(&str, &str)] = &[
+    (
+        "crates/stage-platform/src/store.rs",
+        "ensure_private_dir_inner",
+    ),
+    (
+        "crates/stage-platform/src/store.rs",
+        "write_atomic_private_inner",
+    ),
+    (
+        "crates/stage-platform/src/store.rs",
+        "write_atomic_user_inner",
+    ),
+    (
+        "crates/stage-platform/src/store.rs",
+        "append_bytes_private_inner",
+    ),
+    ("crates/stage-platform/src/store.rs", "sync_file_inner"),
+    (
+        "crates/stage-platform/src/store.rs",
+        "remove_file_if_exists_inner",
+    ),
+    (
+        "crates/stage-platform/src/store.rs",
+        "make_tree_writable_inner",
+    ),
+    (
+        "crates/stage-platform/src/store.rs",
+        "set_tree_read_only_inner",
+    ),
+    (
+        "crates/stage-platform/src/store.rs",
+        "remove_dir_all_if_exists_inner",
+    ),
+    ("crates/stage-platform/src/store.rs", "rename_file_inner"),
+    ("crates/stage-platform/src/store.rs", "truncate_file_inner"),
+    ("crates/stage-platform/src/store.rs", "lock_exclusive_inner"),
+    (
+        "crates/stage-platform/src/store.rs",
+        "try_lock_exclusive_inner",
+    ),
+    ("crates/stage-platform/src/store.rs", "lock_shared_inner"),
+    ("crates/stage-platform/src/store.rs", "open_lock_file_inner"),
+    (
+        "crates/stage-platform/src/unix.rs",
+        "set_file_permissions_inner",
+    ),
+    ("crates/stage-core/src/evidence_v2.rs", "ensure_dir_inner"),
+    ("crates/stage-core/src/evidence_v2.rs", "write_atomic_inner"),
+    ("crates/stage-core/src/evidence_v2.rs", "flush_events_inner"),
+    ("crates/stage-core/src/evidence_v2.rs", "seal_inner"),
+    (
+        "crates/stage-core/src/evidence_v2.rs",
+        "mark_read_only_tree_inner",
+    ),
+    (
+        "crates/stage-core/src/evidence_v2.rs",
+        "recover_one_staging_inner",
+    ),
+    (
+        "crates/stage-engine/src/journal.rs",
+        "repair_journal_tail_inner",
+    ),
+    (
+        "crates/stage-engine/src/journal.rs",
+        "ensure_journal_generation_unlocked",
+    ),
+    (
+        "crates/stage-engine/src/journal.rs",
+        "append_synced_unlocked",
+    ),
+    ("crates/stage-engine/src/journal.rs", "append"),
+    ("crates/stage-engine/src/journal.rs", "sync"),
+    (
+        "crates/stage-engine/src/journal.rs",
+        "compact_loaded_unlocked",
+    ),
+    (
+        "crates/stage-engine/src/journal.rs",
+        "materialize_from_journal",
+    ),
+    ("crates/stage-engine/src/journal.rs", "write_map"),
+    (
+        "crates/stage-engine/src/locks.rs",
+        "open_private_file_inner",
+    ),
+    (
+        "crates/stage-engine/src/locks.rs",
+        "write_holder_atomic_inner",
+    ),
+    (
+        "crates/stage-engine/src/locks.rs",
+        "remove_file_if_present_inner",
+    ),
+    (
+        "crates/stage-engine/src/locks.rs",
+        "write_lock_holder_inner",
+    ),
+    ("crates/stage-engine/src/locks.rs", "clear_lock_file_inner"),
+    (
+        "crates/stage-engine/src/supervisor.rs",
+        "repair_ledger_tail_inner",
+    ),
+    ("crates/stage-engine/src/supervisor.rs", "append_inner"),
+    (
+        "crates/stage-engine/src/supervisor.rs",
+        "stop_live_with_records",
+    ),
+    (
+        "crates/stage-engine/src/supervisor.rs",
+        "create_output_inner",
+    ),
+    (
+        "crates/stage-engine/src/supervisor.rs",
+        "write_output_inner",
+    ),
+    ("crates/stage-engine/src/state.rs", "save_inner"),
 ];

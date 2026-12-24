@@ -11,6 +11,8 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::store;
+
 use stage_core::error::{ErrorCode, Phase, StageError};
 use stage_core::evidence_v2::{
     self, format_timestamp, parse_timestamp, BundleSummary, MeasurementsDocument, RunResult,
@@ -1180,7 +1182,7 @@ fn write_pins(root: &Path, pins: &PinsFile) -> Result<(), StageError> {
         .map_err(|error| schema_error(format!("serialize pins.json: {error}")))?;
     text.push('\n');
     let path = pins_path(root);
-    evidence_v2::write_atomic(&path, text.as_bytes())
+    store::write_atomic_private(&path, text.as_bytes(), 0o600)
 }
 
 fn parse_until(until: &str) -> Result<u64, StageError> {
@@ -1583,7 +1585,7 @@ fn append_tombstone(root: &Path, entry: &Value) -> Result<(), StageError> {
             .map_err(|error| schema_error(format!("serialize prune tombstone: {error}")))?,
     );
     next.push('\n');
-    evidence_v2::write_atomic(&path, next.as_bytes())
+    store::write_atomic_private(&path, next.as_bytes(), 0o600)
 }
 
 fn clean_trash(root: &Path) -> Result<usize, StageError> {
@@ -1600,9 +1602,9 @@ fn clean_trash(root: &Path) -> Result<usize, StageError> {
         let meta = fs::symlink_metadata(&path)
             .map_err(|error| io_error(format!("stat evidence trash entry: {error}")))?;
         if meta.is_dir() {
-            evidence_v2::remove_dir_path(&path)?;
+            store::remove_dir_all_if_exists(&path)?;
         } else {
-            evidence_v2::remove_file_path(&path)?;
+            store::remove_file_if_exists(&path)?;
         }
         cleaned += 1;
     }
@@ -1625,7 +1627,7 @@ fn trash_name(kind: &str, id: &str) -> String {
 
 fn prune_one(root: &Path, candidate: &Candidate) -> Result<(), StageError> {
     let trash_dir = root.join(".trash");
-    evidence_v2::ensure_dir_path(&trash_dir)?;
+    store::ensure_private_dir(&trash_dir)?;
     let mut name = trash_name(&candidate.kind, &candidate.id);
     let mut target = trash_dir.join(&name);
     let mut suffix = 0u32;
@@ -1636,13 +1638,13 @@ fn prune_one(root: &Path, candidate: &Candidate) -> Result<(), StageError> {
     }
     let was_dir = candidate.path.is_dir();
     if was_dir {
-        evidence_v2::make_tree_writable_path(&candidate.path)?;
+        store::make_tree_writable(&candidate.path)?;
     }
-    evidence_v2::rename_path(&candidate.path, &target)?;
+    store::rename_file(&candidate.path, &target)?;
     if was_dir {
-        evidence_v2::remove_dir_path(&target)?;
+        store::remove_dir_all_if_exists(&target)?;
     } else {
-        evidence_v2::remove_file_path(&target)?;
+        store::remove_file_if_exists(&target)?;
     }
     Ok(())
 }
@@ -1932,7 +1934,7 @@ pub fn prune_doctor_bundles(root: &Path, keep: usize) -> Result<usize, StageErro
     files.sort();
     let remove = files.len().saturating_sub(keep);
     for path in files.into_iter().take(remove) {
-        evidence_v2::remove_file_path(&path)?;
+        store::remove_file_if_exists(&path)?;
     }
     Ok(remove)
 }
@@ -1942,7 +1944,7 @@ pub fn prune_doctor_bundles(root: &Path, keep: usize) -> Result<usize, StageErro
 pub fn safe_user_scope_fixes(root: &Path, now_unix: u64) -> Result<Vec<Value>, StageError> {
     let mut fixes = Vec::new();
     if !root.exists() {
-        evidence_v2::ensure_dir_path(root)?;
+        store::ensure_private_dir(root)?;
         fixes.push(json!({"action": "ensure_evidence_root", "path": "evidence"}));
     }
     let trash_cleaned = clean_trash(root)?;

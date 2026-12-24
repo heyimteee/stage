@@ -444,7 +444,7 @@ pub(crate) fn handle_evidence_export(
         text.push('\n');
         let byte_len = u64::try_from(text.len()).unwrap_or(u64::MAX);
         if let Some(path) = &out_path {
-            stage_core::evidence_v2::write_output_file(path, text.as_bytes())?;
+            stage_platform::store::write_atomic_user(path, text.as_bytes())?;
         }
         (json_value, byte_len)
     } else if format == "bundle" {
@@ -463,7 +463,7 @@ pub(crate) fn handle_evidence_export(
             now,
         )?;
         if let Some(path) = &out_path {
-            stage_core::evidence_v2::write_output_file(path, &archive_bytes)?;
+            stage_platform::store::write_atomic_user(path, &archive_bytes)?;
         }
         (
             export_value,

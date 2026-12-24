@@ -1,15 +1,5 @@
 #![allow(clippy::result_large_err)]
 
-/// Functions in this module that own durable writes and emit exactly one observation per write.
-#[doc(hidden)]
-pub const DURABLE_PRIMITIVES: &[&str] = &[
-    "open_private_file_inner",
-    "write_holder_atomic_inner",
-    "remove_file_if_present_inner",
-    "write_lock_holder_inner",
-    "clear_lock_file_inner",
-];
-
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{Seek, SeekFrom, Write};

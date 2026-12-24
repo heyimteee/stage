@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use stage_core::error::{ErrorCode, Phase, StageError};
 use stage_core::evidence_v2::{
@@ -16,6 +16,8 @@ use stage_core::evidence_v2::{
     ArtifactPrivacy, ImportRecord, RunRecord, EVIDENCE_SCHEMA_VERSION,
 };
 use stage_core::redact::{RedactionReport, Redactor, REDACTION_RULES_VERSION};
+
+use crate::store;
 
 pub const EXPORT_SCHEMA_VERSION: u32 = 2;
 pub const EXPORT_MAX_ARCHIVE_BYTES: u64 = 64 * 1024 * 1024;
@@ -710,7 +712,7 @@ pub fn write_export_file(
 ) -> Result<Value, StageError> {
     let (bytes, export_json) =
         build_export_archive(evidence_root, run_id, options, redactor, now_unix)?;
-    evidence_v2::write_output_file(out, &bytes)?;
+    store::write_atomic_user(out, &bytes)?;
     Ok(export_json)
 }
 
@@ -971,7 +973,7 @@ pub fn import_evidence_archive(
         } else {
             bytes
         };
-        evidence_v2::write_atomic(&staging_dir.join(&relative), &rewritten)?;
+        store::write_atomic_private(&staging_dir.join(&relative), &rewritten, 0o600)?;
     }
     // Normalize run.files to include measurements when present.
     let mut run_value: Value = serde_json::from_slice(
@@ -989,7 +991,7 @@ pub fn import_evidence_archive(
     let mut run_text = serde_json::to_string_pretty(&run_value)
         .map_err(|error| schema_error(format!("serialize staged run.json: {error}")))?;
     run_text.push('\n');
-    evidence_v2::write_atomic(&staging_dir.join("run.json"), run_text.as_bytes())?;
+    store::write_atomic_private(&staging_dir.join("run.json"), run_text.as_bytes(), 0o600)?;
     let import_record = ImportRecord {
         schema_version: EVIDENCE_SCHEMA_VERSION,
         kind: String::from("import"),
@@ -1003,10 +1005,13 @@ pub fn import_evidence_archive(
     let mut import_text = serde_json::to_string_pretty(&import_record)
         .map_err(|error| schema_error(format!("serialize import.json: {error}")))?;
     import_text.push('\n');
-    evidence_v2::write_atomic(&staging_dir.join("import.json"), import_text.as_bytes())?;
+    store::write_atomic_private(
+        &staging_dir.join("import.json"),
+        import_text.as_bytes(),
+        0o600,
+    )?;
 
-    let published =
-        evidence_v2::publish_staging_bundle(target_root, &staging_dir, &new_run_id, run.mode)?;
+    let published = publish_staging_bundle(target_root, &staging_dir, &new_run_id, run.mode)?;
     let verified = verify_bundle(&published)?;
     Ok(json!({
         "schema_version": EXPORT_SCHEMA_VERSION,
@@ -1057,6 +1062,71 @@ pub fn write_diagnostic_archive(
         .into_bytes(),
     ));
     let bytes = deterministic_tar_gz(&entries)?;
-    evidence_v2::write_output_file(out_path, &bytes)?;
+    store::write_atomic_user(out_path, &bytes)?;
     Ok(u64::try_from(bytes.len()).unwrap_or(u64::MAX))
+}
+
+fn publish_staging_bundle(
+    evidence_root: &Path,
+    staging_dir: &Path,
+    run_id: &str,
+    mode: stage_core::mode::ModeId,
+) -> Result<PathBuf, StageError> {
+    if run_id.is_empty()
+        || run_id.contains('/')
+        || run_id.contains('\\')
+        || run_id == "."
+        || run_id == ".."
+    {
+        return Err(integrity_error("invalid run_id for staging bundle"));
+    }
+    let mode_marker = staging_dir.join(".mode");
+    if mode_marker.exists() {
+        store::remove_file_if_exists(&mode_marker)?;
+    }
+    let mut entries = Vec::new();
+    let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    collect_bundle_files(staging_dir, "", &mut files)?;
+    for relative in files.keys() {
+        if relative == "integrity.json" {
+            continue;
+        }
+        let bytes = fs::read(staging_dir.join(relative))
+            .map_err(|error| integrity_error(format!("read staged file: {error}")))?;
+        entries.push(json!({
+            "path": relative,
+            "bytes": bytes.len(),
+            "sha256": evidence_v2::sha256_hex(&bytes),
+        }));
+    }
+    entries.sort_by(|a, b| {
+        a.get("path")
+            .and_then(Value::as_str)
+            .cmp(&b.get("path").and_then(Value::as_str))
+    });
+    let integrity = json!({
+        "schema_version": EVIDENCE_SCHEMA_VERSION,
+        "kind": "integrity",
+        "algorithm": "sha256",
+        "signature": null,
+        "files": entries,
+    });
+    let mut text = serde_json::to_string_pretty(&integrity)
+        .map_err(|error| schema_error(format!("serialize integrity.json: {error}")))?;
+    text.push('\n');
+    store::write_atomic_private(&staging_dir.join("integrity.json"), text.as_bytes(), 0o600)?;
+    for file in files.keys() {
+        store::sync_file(&staging_dir.join(file))?;
+    }
+    let parent = evidence_root.join("runs").join(mode.as_str());
+    store::ensure_private_dir(&parent)?;
+    let destination = parent.join(run_id);
+    if destination.exists() {
+        return Err(integrity_error(format!(
+            "sealed evidence bundle already exists for {run_id}"
+        )));
+    }
+    store::rename_file(staging_dir, &destination)?;
+    store::set_tree_read_only(&destination)?;
+    Ok(destination)
 }

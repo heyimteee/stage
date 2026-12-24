@@ -1126,7 +1126,7 @@ fn rule_broken_relative_link(repo: &Repo, file: &RepoFile) -> Vec<String> {
     match_broken_links(&file.path, &file.text, &repo.paths)
 }
 
-fn rule_durable_writes(_repo: &Repo, file: &RepoFile) -> Vec<String> {
+fn rule_durable_writes(repo: &Repo, file: &RepoFile) -> Vec<String> {
     if !file.path.starts_with("crates/")
         || !file.path.contains("/src/")
         || file.path.starts_with("crates/stage-testkit/")
@@ -1145,7 +1145,15 @@ fn rule_durable_writes(_repo: &Repo, file: &RepoFile) -> Vec<String> {
             collect_use_globs("", &item_use.tree, &mut glob_imports);
         }
     }
-    let primitives = declared_durable_primitives(&parsed);
+    let primitives = centralized_durable_primitives(repo)
+        .map(|entries| {
+            entries
+                .into_iter()
+                .filter(|(path, _)| path == &file.path)
+                .map(|(_, function)| function)
+                .collect::<BTreeSet<_>>()
+        })
+        .unwrap_or_else(|| declared_durable_primitives(&parsed));
     let mut visitor = DurableWriteVisitor {
         aliases,
         glob_imports,
@@ -1221,7 +1229,24 @@ fn collect_use_aliases(prefix: &str, tree: &syn::UseTree, out: &mut BTreeMap<Str
     }
 }
 
+fn centralized_durable_primitives(repo: &Repo) -> Option<BTreeSet<(String, String)>> {
+    let store = repo
+        .files
+        .iter()
+        .find(|file| file.path == "crates/stage-platform/src/store.rs")?;
+    let parsed = syn::parse_file(&store.text).ok()?;
+    let entries = declared_durable_primitive_entries(&parsed);
+    if entries.is_empty() {
+        None
+    } else {
+        Some(entries)
+    }
+}
+
 pub fn durable_primitives(repo: &Repo) -> BTreeSet<(String, String)> {
+    if let Some(entries) = centralized_durable_primitives(repo) {
+        return entries;
+    }
     let mut primitives = BTreeSet::new();
     for file in &repo.files {
         if !file.path.contains("/src/") || !file.path.starts_with("crates/") {
@@ -1282,6 +1307,61 @@ pub fn declared_durable_primitives(parsed: &syn::File) -> BTreeSet<String> {
         }
     }
     names
+}
+
+pub fn declared_durable_primitive_entries(parsed: &syn::File) -> BTreeSet<(String, String)> {
+    let mut entries = BTreeSet::new();
+    for item in &parsed.items {
+        let syn::Item::Const(item) = item else {
+            continue;
+        };
+        if item.ident != "DURABLE_PRIMITIVES" {
+            continue;
+        }
+        let mut expr = item.expr.as_ref();
+        loop {
+            expr = match expr {
+                syn::Expr::Reference(reference) => reference.expr.as_ref(),
+                syn::Expr::Group(group) => group.expr.as_ref(),
+                syn::Expr::Paren(paren) => paren.expr.as_ref(),
+                syn::Expr::Try(try_expr) => try_expr.expr.as_ref(),
+                other => other,
+            };
+            if matches!(expr, syn::Expr::Array(_)) {
+                break;
+            }
+            if matches!(
+                expr,
+                syn::Expr::Reference(_)
+                    | syn::Expr::Group(_)
+                    | syn::Expr::Paren(_)
+                    | syn::Expr::Try(_)
+            ) {
+                continue;
+            }
+            break;
+        }
+        let syn::Expr::Array(array) = expr else {
+            continue;
+        };
+        for element in &array.elems {
+            if let syn::Expr::Tuple(tuple) = element {
+                let mut parts = tuple.elems.iter().filter_map(|part| match part {
+                    syn::Expr::Lit(syn::ExprLit {
+                        lit: syn::Lit::Str(text),
+                        ..
+                    }) => Some(text.value()),
+                    _ => None,
+                });
+                if let (Some(path), Some(function), None) =
+                    (parts.next(), parts.next(), parts.next())
+                {
+                    entries.insert((path, function));
+                }
+            }
+        }
+    }
+    entries
 }
 
 pub fn durable_primitive_functions(parsed: &syn::File) -> BTreeSet<String> {

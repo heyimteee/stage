@@ -4149,7 +4149,7 @@ fn matrix_fixture_tracked(
                 now,
             )
             .unwrap();
-            stage_core::evidence_v2::write_output_file(
+            stage_platform::store::write_atomic_user(
                 &fixture.roots.evidence_root.join("source-export.tar.gz"),
                 &bytes,
             )

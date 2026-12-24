@@ -200,7 +200,7 @@ pub(crate) fn cmd_evidence(
                     )
                 })?;
                 text.push('\n');
-                stage_core::evidence_v2::write_output_file(out, text.as_bytes())?;
+                stage_platform::store::write_atomic_user(out, text.as_bytes())?;
                 return Ok(json!({
                     "schema_version": 1,
                     "format": "json",
