@@ -5324,6 +5324,42 @@ fn matrix_state_snapshot(
     matrix_normalize(fixture, &serde_json::to_string(&view).unwrap_or_default())
 }
 
+/// `write` equals `crash` except that the one bundle the crash left published is absent.
+fn matrix_assert_import_seal_rolled_back(write_state: &str, crash_state: &str) {
+    let mut write: Value = serde_json::from_str(write_state).unwrap();
+    let mut crash: Value = serde_json::from_str(crash_state).unwrap();
+    let write_files = write["evidence_files"].as_object().unwrap().clone();
+    let crash_files = crash["evidence_files"].as_object().unwrap().clone();
+    let mut prefixes = std::collections::BTreeSet::new();
+    for (path, value) in &crash_files {
+        match write_files.get(path) {
+            Some(written) => assert_eq!(written, value, "evidence file {path} differs"),
+            None => {
+                let parts: Vec<&str> = path.split('/').collect();
+                assert!(
+                    parts.len() > 3 && parts[0] == "runs",
+                    "only a published bundle may be missing after rollback: {path}"
+                );
+                prefixes.insert(parts[..3].join("/"));
+            }
+        }
+    }
+    assert_eq!(
+        prefixes.len(),
+        1,
+        "exactly one published bundle must be rolled back: {prefixes:?}"
+    );
+    for path in write_files.keys() {
+        assert!(
+            crash_files.contains_key(path),
+            "write-only evidence file {path}"
+        );
+    }
+    write["evidence_files"] = Value::Null;
+    crash["evidence_files"] = Value::Null;
+    assert_eq!(write, crash, "state outside evidence_files differs");
+}
+
 fn matrix_recovered_semantic_state(fixture: &MatrixFixture, now: u64) -> String {
     matrix_normalize(
         fixture,
@@ -5757,7 +5793,14 @@ fn generated_write_failure_matrix_covers_every_observed_boundary() {
                     MatrixFamily::EvidenceOps => {
                         let write_state = matrix_recovered_semantic_state(&write_fixture, now);
                         let crash_state = matrix_recovered_semantic_state(&crash_fixture, now);
-                        if write_state != crash_state {
+                        if scenario == MatrixScenario::EvidenceImport
+                            && boundary == "store.set_tree_read_only"
+                        {
+                            // A crash after the publishing rename cannot clean up, so the
+                            // complete (unsealed) bundle remains. A write failure rolls the
+                            // published bundle back; every other byte of state must agree.
+                            matrix_assert_import_seal_rolled_back(&write_state, &crash_state);
+                        } else if write_state != crash_state {
                             panic!(
                                 "write failure state differs from crash state: {}",
                                 matrix_diff_summary(&write_state, &crash_state)
