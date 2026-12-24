@@ -62,16 +62,25 @@ fn now_unix() -> u64 {
 
 #[expect(clippy::result_large_err, reason = "stage error envelope is shared")]
 fn run(cli: Cli) -> Result<(), stage_core::error::StageError> {
-    let password = std::fs::read_to_string(&cli.password_file).map_err(|error| {
+    let euid = stage_platform::unix::current_uid().map_err(|error| {
         stage_core::error::StageError::new(
             stage_core::error::ErrorCode::ConfigSecretMissing,
             stage_core::error::Phase::Viewer,
-            format!(
-                "read stage credential file {}: {error}",
-                cli.password_file.display()
-            ),
+            format!("observe viewer effective uid: {}", error.message),
         )
     })?;
+    let password = stage_platform::unix::read_private_secret_file(&cli.password_file, euid)
+        .map_err(|error| {
+            stage_core::error::StageError::new(
+                stage_core::error::ErrorCode::ConfigSecretMissing,
+                stage_core::error::Phase::Viewer,
+                format!(
+                    "read stage credential file {}: {}",
+                    cli.password_file.display(),
+                    error.message
+                ),
+            )
+        })?;
     let password = password.trim_end_matches(['\r', '\n']).to_owned();
     let transport = RfbTransport::connect(
         &cli.rfb_host,

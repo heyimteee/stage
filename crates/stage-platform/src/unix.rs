@@ -154,3 +154,131 @@ pub fn socket_identity(path: &std::path::Path) -> Result<Option<SocketIdentity>,
 /// Functions in this module that own durable writes and emit exactly one observation per write.
 #[doc(hidden)]
 pub const DURABLE_PRIMITIVES: &[&str] = &["set_file_permissions_inner"];
+
+/// Read a private secret file opened without following symlinks. The file must be a regular
+/// file owned by `expected_uid` with no group/other access bits (mode & 0o077 == 0).
+pub fn read_private_secret_file(
+    path: &std::path::Path,
+    expected_uid: u32,
+) -> Result<String, StageError> {
+    use std::io::Read;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let flags = nix::fcntl::OFlag::O_RDONLY
+        | nix::fcntl::OFlag::O_CLOEXEC
+        | nix::fcntl::OFlag::O_NOFOLLOW;
+    let fd = nix::fcntl::open(path, flags, nix::sys::stat::Mode::empty()).map_err(|error| {
+        StageError::new(
+            ErrorCode::ConfigSecretMissing,
+            Phase::Preflight,
+            format!(
+                "open private secret {} without following symlinks: {error}",
+                path.display()
+            ),
+        )
+    })?;
+    let mut file = std::fs::File::from(fd);
+    let metadata = file.metadata().map_err(|error| {
+        StageError::new(
+            ErrorCode::ConfigSecretMissing,
+            Phase::Preflight,
+            format!("stat private secret {}: {error}", path.display()),
+        )
+    })?;
+    if !metadata.file_type().is_file() {
+        return Err(StageError::new(
+            ErrorCode::ConfigSecretMissing,
+            Phase::Preflight,
+            format!("private secret {} must be a regular file", path.display()),
+        ));
+    }
+    let mode = metadata.permissions().mode() & 0o777;
+    if metadata.uid() != expected_uid {
+        return Err(StageError::new(
+            ErrorCode::ConfigSecretMissing,
+            Phase::Preflight,
+            format!(
+                "private secret {} must be owned by euid {expected_uid} (found uid {})",
+                path.display(),
+                metadata.uid()
+            ),
+        ));
+    }
+    if mode & 0o077 != 0 {
+        return Err(StageError::new(
+            ErrorCode::ConfigSecretMissing,
+            Phase::Preflight,
+            format!(
+                "private secret {} must not be group/other accessible (mode {mode:04o})",
+                path.display()
+            ),
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).map_err(|error| {
+        StageError::new(
+            ErrorCode::ConfigSecretMissing,
+            Phase::Preflight,
+            format!("read private secret {}: {error}", path.display()),
+        )
+    })?;
+    String::from_utf8(bytes).map_err(|_| {
+        StageError::new(
+            ErrorCode::ConfigSecretMissing,
+            Phase::Preflight,
+            format!("private secret {} is not UTF-8", path.display()),
+        )
+    })
+}
+
+#[cfg(test)]
+mod private_secret_tests {
+    use super::read_private_secret_file;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+
+    fn fixture(name: &str, mode: u32, contents: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "stage-private-secret-{}-{}-{name}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::SeqCst)
+        ));
+        std::fs::write(&path, contents).expect("write secret fixture");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode))
+            .expect("chmod secret fixture");
+        path
+    }
+
+    #[test]
+    fn private_secret_requires_nofollow_owner_and_no_group_other_bits() {
+        let uid = crate::unix::current_uid().expect("current uid");
+        let good = fixture("good", 0o600, "secret\n");
+        assert_eq!(
+            read_private_secret_file(&good, uid).expect("valid secret"),
+            "secret\n"
+        );
+
+        let link = good.with_extension("link");
+        symlink(&good, &link).expect("symlink secret");
+        assert!(read_private_secret_file(&link, uid).is_err(), "symlink must be refused");
+        std::fs::remove_file(&link).expect("remove link");
+
+        for mode in [0o640, 0o604, 0o660, 0o644] {
+            let loose = fixture("loose", mode, "secret\n");
+            assert!(
+                read_private_secret_file(&loose, uid).is_err(),
+                "mode {mode:o} must be refused"
+            );
+            std::fs::remove_file(&loose).expect("remove loose fixture");
+        }
+
+        assert!(
+            read_private_secret_file(&good, uid.wrapping_add(1)).is_err(),
+            "owner mismatch must be refused"
+        );
+        std::fs::remove_file(&good).expect("remove good fixture");
+    }
+}
