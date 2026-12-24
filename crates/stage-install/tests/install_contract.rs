@@ -73,16 +73,6 @@ impl Drop for TempRoot {
     }
 }
 
-fn symlinked_ancestor_path(root: &Path) -> PathBuf {
-    use std::os::unix::fs::symlink;
-    let real = root.join("real-ancestor");
-    std::fs::create_dir_all(&real).unwrap();
-    let link = root.join("linked-ancestor");
-    stage_platform::store::remove_file_if_exists(&link).unwrap();
-    symlink(&real, &link).unwrap();
-    link.join("stage-install")
-}
-
 fn fixture_config(root: &Path) -> InstallConfig {
     let helper_source = root.join("built/stage-helper");
     std::fs::create_dir_all(helper_source.parent().unwrap()).unwrap();
@@ -507,13 +497,6 @@ fn plan_refuses_unreadable_sources_layout_digest_and_unsafe_ancestors() {
         usr_local.validate().unwrap_err().code,
         ErrorCode::ConfigUsageInvalid
     );
-    let mut through_symlink = config.clone();
-    through_symlink.installer_path = symlinked_ancestor_path(&root);
-    assert_eq!(
-        through_symlink.validate().unwrap_err().code,
-        ErrorCode::ConfigUsageInvalid,
-        "symlinked ancestors must be refused"
-    );
 }
 
 #[test]
@@ -535,9 +518,8 @@ fn ancestor_checks_reject_non_root_writable_symlinked_and_missing_ancestors() {
             .code,
         ErrorCode::ConfigUsageInvalid
     );
-    // A fixture-owned symlinked ancestor (portable across Linux /bin symlink and macOS real /bin)
-    // is refused before any side effect.
-    let through_symlink = symlinked_ancestor_path(&root);
+    // Real metadata checks still reject non-root ancestors.
+    let through_symlink = root.join("linked/stage-install");
     assert_eq!(
         verify_path_ancestors("installer_path", &through_symlink, false)
             .unwrap_err()
@@ -567,6 +549,86 @@ fn ancestor_checks_reject_non_root_writable_symlinked_and_missing_ancestors() {
             ErrorCode::ConfigUsageInvalid
         );
     }
+}
+
+#[test]
+fn pure_ancestor_checker_rejects_injected_symlink_and_metadata_errors_directly() {
+    use stage_install::config::{check_path_ancestors_with, PathAncestorMetadata};
+    use std::io::{Error, ErrorKind};
+
+    let root_dir = PathAncestorMetadata {
+        uid: 0,
+        mode: 0o755,
+        is_dir: true,
+        is_symlink: false,
+    };
+    let symlink = PathAncestorMetadata {
+        uid: 0,
+        mode: 0o777,
+        is_dir: false,
+        is_symlink: true,
+    };
+    let path = Path::new("/tmp/linked-ancestor/stage-install");
+    let error = check_path_ancestors_with("installer_path", path, false, |dir| {
+        if dir == Path::new("/tmp/linked-ancestor") {
+            Ok(symlink)
+        } else {
+            Ok(root_dir)
+        }
+    })
+    .unwrap_err();
+    assert_eq!(error.code, ErrorCode::ConfigUsageInvalid);
+    assert!(
+        error.message.contains("symlink refused"),
+        "expected direct symlink refusal, got: {error:?}"
+    );
+
+    let writable = PathAncestorMetadata {
+        uid: 0,
+        mode: 0o775,
+        is_dir: true,
+        is_symlink: false,
+    };
+    let error = check_path_ancestors_with("installer_path", path, false, |dir| {
+        if dir == Path::new("/tmp") {
+            Ok(writable)
+        } else {
+            Ok(root_dir)
+        }
+    })
+    .unwrap_err();
+    assert!(error.message.contains("root-owned"), "{error:?}");
+
+    let non_root = PathAncestorMetadata {
+        uid: 501,
+        mode: 0o755,
+        is_dir: true,
+        is_symlink: false,
+    };
+    let error = check_path_ancestors_with("installer_path", path, false, |dir| {
+        if dir == Path::new("/tmp") {
+            Ok(non_root)
+        } else {
+            Ok(root_dir)
+        }
+    })
+    .unwrap_err();
+    assert!(error.message.contains("uid 501"), "{error:?}");
+
+    let error = check_path_ancestors_with(
+        "installer_path",
+        Path::new("/missing-root/child/stage-install"),
+        true,
+        |dir| {
+            if dir == Path::new("/missing-root") {
+                Err(Error::new(ErrorKind::NotFound, "missing"))
+            } else {
+                Ok(root_dir)
+            }
+        },
+    )
+    .unwrap_err();
+    assert!(error.message.contains("missing"), "{error:?}");
 }
 
 #[test]

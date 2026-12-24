@@ -147,15 +147,23 @@ fn reject_non_root_install_root(name: &str, path: &Path) -> Result<(), StageErro
     Ok(())
 }
 
-/// Validate every existing component of an artifact's ancestry with lstat: real directories
-/// (symlinks refused), root-owned, and not group/other writable. Missing trailing components are
-/// allowed only when `require_ancestors` is false (plan/bootstrap validates before creating them).
-pub fn verify_path_ancestors(
+/// Pure metadata observation for an artifact ancestor (injectable for tests).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PathAncestorMetadata {
+    pub uid: u32,
+    pub mode: u32,
+    pub is_dir: bool,
+    pub is_symlink: bool,
+}
+
+/// Pure ancestor/symlink checker over observed metadata. It does not reject path prefixes or
+/// touch the filesystem; [`verify_path_ancestors`] adds the system-tree policy and real lstat.
+pub fn check_path_ancestors_with(
     name: &str,
     path: &Path,
     require_ancestors: bool,
+    mut observe: impl FnMut(&Path) -> std::io::Result<PathAncestorMetadata>,
 ) -> Result<(), StageError> {
-    reject_non_root_install_root(name, path)?;
     let parent = path
         .parent()
         .ok_or_else(|| config_error(format!("{name} must have a parent directory")))?;
@@ -174,25 +182,21 @@ pub fn verify_path_ancestors(
     }
     ancestors.reverse();
     for dir in ancestors {
-        match std::fs::symlink_metadata(&dir) {
+        match observe(&dir) {
             Ok(metadata) => {
-                if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                if metadata.is_symlink || !metadata.is_dir {
                     return Err(config_error(format!(
                         "{name} ancestor '{}' must be a real directory (symlink refused)",
                         dir.display()
                     )));
                 }
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::{MetadataExt, PermissionsExt};
-                    if metadata.uid() != 0 || metadata.permissions().mode() & 0o022 != 0 {
-                        return Err(config_error(format!(
-                            "{name} ancestor '{}' must be root-owned and not group/world writable (uid {}, mode {:04o})",
-                            dir.display(),
-                            metadata.uid(),
-                            metadata.permissions().mode() & 0o777
-                        )));
-                    }
+                if metadata.uid != 0 || metadata.mode & 0o022 != 0 {
+                    return Err(config_error(format!(
+                        "{name} ancestor '{}' must be root-owned and not group/world writable (uid {}, mode {:04o})",
+                        dir.display(),
+                        metadata.uid,
+                        metadata.mode & 0o777
+                    )));
                 }
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -215,6 +219,40 @@ pub fn verify_path_ancestors(
     Ok(())
 }
 
+fn observe_real_ancestor(dir: &Path) -> std::io::Result<PathAncestorMetadata> {
+    let metadata = std::fs::symlink_metadata(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        Ok(PathAncestorMetadata {
+            uid: metadata.uid(),
+            mode: metadata.permissions().mode(),
+            is_dir: metadata.is_dir(),
+            is_symlink: metadata.file_type().is_symlink(),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(PathAncestorMetadata {
+            uid: 0,
+            mode: 0o755,
+            is_dir: metadata.is_dir(),
+            is_symlink: metadata.file_type().is_symlink(),
+        })
+    }
+}
+
+/// Validate every existing component of an artifact's ancestry: system-tree path policy,
+/// real directories (symlinks refused), root-owned, and not group/other writable. Missing
+/// trailing components are allowed only when `require_ancestors` is false.
+pub fn verify_path_ancestors(
+    name: &str,
+    path: &Path,
+    require_ancestors: bool,
+) -> Result<(), StageError> {
+    reject_non_root_install_root(name, path)?;
+    check_path_ancestors_with(name, path, require_ancestors, observe_real_ancestor)
+}
 fn validate_stage_account(name: &str) -> Result<(), StageError> {
     if name.is_empty()
         || !name
