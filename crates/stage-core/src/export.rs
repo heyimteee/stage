@@ -84,11 +84,20 @@ pub fn build_export_bundle_with_identity(
     let artifact_path = resolve_artifact_path(cfg, id_or_path)?;
     let artifact = read_evidence_verdict(cfg, id_or_path)?;
     let mut known_secrets = Vec::new();
-    if let Ok(text) = std::fs::read_to_string(&cfg.stage.secret_file) {
+    let configured_secret = cfg.stage.secret_file.trim();
+    if !configured_secret.is_empty() {
+        let text = std::fs::read_to_string(configured_secret).map_err(|error| {
+            Error::Config(format!(
+                "configured stage secret file could not be read: {error}"
+            ))
+        })?;
         let trimmed = text.trim_end_matches(['\r', '\n']);
-        if !trimmed.is_empty() {
-            known_secrets.push(trimmed.to_owned());
+        if trimmed.trim().is_empty() {
+            return Err(Error::Config(String::from(
+                "configured stage secret file is empty",
+            )));
         }
+        known_secrets.push(trimmed.to_owned());
     }
     let redactor =
         Redactor::for_observed_identities(identity, Vec::new()).with_known_secrets(&known_secrets);
@@ -186,7 +195,7 @@ mod tests {
                 name: String::from("glance"),
                 account: String::from("glance-stage"),
                 uid: 502,
-                secret_file: String::from("~/.secret"),
+                secret_file: String::new(),
                 shared: String::from("/Users/Shared/glance-lab"),
                 evidence: root.to_string_lossy().into_owned(),
                 idle_down_minutes: None,
@@ -496,6 +505,60 @@ mod tests {
         assert!(!text.contains("consoleowner"), "{text}");
         assert!(!text.contains("stageaccount"), "{text}");
         assert!(!text.contains(&users_home), "{text}");
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "test cleanup of the temporary directory is best-effort and has no error channel"
+        )]
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn export_refuses_missing_or_empty_configured_secret_file_only_unconfigured_is_allowed() {
+        let root = temp_root("secret-config");
+        let mut cfg = cfg_with_root(&root);
+        let run_dir = root.join("runs/20261219-100000-demo");
+        std::fs::create_dir_all(&run_dir).expect("run dir");
+        std::fs::write(run_dir.join("verdict.json"), r#"{"output":"safe text"}"#)
+            .expect("artifact");
+
+        let missing = root.join("missing-secret");
+        cfg.stage.secret_file = missing.to_string_lossy().into_owned();
+        let error = build_export_bundle(&cfg, "20261219-100000-demo", 1, 42).unwrap_err();
+        assert!(
+            matches!(error, Error::Config(_)),
+            "missing configured secret must be a canonical config error: {error:?}"
+        );
+        assert!(error.to_string().contains("secret"));
+
+        let empty = root.join("empty-secret");
+        std::fs::write(&empty, "\n\r\n").expect("empty secret");
+        cfg.stage.secret_file = empty.to_string_lossy().into_owned();
+        let error = build_export_bundle(&cfg, "20261219-100000-demo", 1, 42).unwrap_err();
+        assert!(
+            matches!(error, Error::Config(_)),
+            "empty configured secret must be a canonical config error: {error:?}"
+        );
+        assert!(error.to_string().contains("empty"));
+
+        cfg.stage.secret_file = String::new();
+        let bundle = build_export_bundle(&cfg, "20261219-100000-demo", 1, 42)
+            .expect("unconfigured secret file means no secret rule");
+        assert_eq!(bundle["artifact"]["output"], "safe text");
+
+        let valid_secret = root.join("valid-secret");
+        std::fs::write(&valid_secret, "configured-value-no-newline").expect("valid secret");
+        cfg.stage.secret_file = valid_secret.to_string_lossy().into_owned();
+        std::fs::write(
+            run_dir.join("verdict.json"),
+            r#"{"output":"contains configured-value-no-newline"}"#,
+        )
+        .expect("artifact with secret");
+        let bundle = build_export_bundle(&cfg, "20261219-100000-demo", 1, 42)
+            .expect("configured secret loads");
+        let text = serde_json::to_string(&bundle).unwrap();
+        assert!(!text.contains("configured-value-no-newline"), "{text}");
+        assert!(text.contains("<REDACTED>"), "{text}");
+
         #[expect(
             clippy::let_underscore_must_use,
             reason = "test cleanup of the temporary directory is best-effort and has no error channel"
