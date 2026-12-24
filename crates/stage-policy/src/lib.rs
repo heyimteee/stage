@@ -188,6 +188,18 @@ pub const RULES: &[Rule] = &[
         matcher: rule_durable_seam_state,
     },
     Rule {
+        id: "test-socket-timeouts",
+        description: "tests configure socket timeouts only in connect/accept helpers before any request or read",
+        include_policy_crate: false,
+        matcher: rule_test_socket_timeouts,
+    },
+    Rule {
+        id: "test-sleep-sync",
+        description: "tests must not use recv_timeout/recv_deadline waits as disguised sleeps",
+        include_policy_crate: false,
+        matcher: rule_test_sleep_sync,
+    },
+    Rule {
         id: "workspace-lints",
         description: "every workspace crate uses [lints] workspace = true",
         include_policy_crate: true,
@@ -2906,6 +2918,175 @@ fn rule_durable_seam_state(_repo: &Repo, file: &RepoFile) -> Vec<String> {
     finder.findings.into_iter().collect()
 }
 
+fn test_file_scope(path: &str) -> Option<bool> {
+    if !path.starts_with("crates/") || !path.ends_with(".rs") {
+        return None;
+    }
+    let mut parts = path.split('/');
+    let _ = parts.next();
+    let _ = parts.next();
+    match parts.next() {
+        Some("tests") => Some(true),
+        Some("src") => Some(false),
+        _ => None,
+    }
+}
+
+fn meta_marks_test(meta: &syn::Meta) -> bool {
+    match meta {
+        syn::Meta::Path(path) => path.is_ident("test"),
+        syn::Meta::List(list) if list.path.is_ident("any") || list.path.is_ident("all") => list
+            .parse_args_with(
+                syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+            )
+            .map(|metas| metas.iter().any(meta_marks_test))
+            .unwrap_or(false),
+        _ => false,
+    }
+}
+
+fn attrs_mark_test(attrs: &[syn::Attribute]) -> bool {
+    attrs.iter().any(|attr| {
+        if attr.path().is_ident("test") {
+            return true;
+        }
+        if attr.path().is_ident("cfg") {
+            return attr
+                .parse_args::<syn::Meta>()
+                .map(|meta| meta_marks_test(&meta))
+                .unwrap_or(false);
+        }
+        false
+    })
+}
+
+fn shared_socket_helper(name: &str) -> bool {
+    matches!(name, "connect" | "accept")
+        || name.starts_with("connect_")
+        || name.starts_with("accept_")
+}
+
+fn no_test_helper(_name: &str) -> bool {
+    false
+}
+
+fn find_test_method_calls(
+    file: &RepoFile,
+    methods: &[&str],
+    allowed_helper: fn(&str) -> bool,
+) -> Vec<String> {
+    let Some(integration) = test_file_scope(&file.path) else {
+        return Vec::new();
+    };
+    if !methods.iter().any(|name| file.text.contains(name)) {
+        return Vec::new();
+    }
+    let Ok(parsed) = syn::parse_file(&file.text) else {
+        return vec![String::from("parse-error")];
+    };
+    struct Finder<'a> {
+        methods: &'a [&'a str],
+        findings: &'a mut BTreeSet<String>,
+    }
+    impl<'ast> syn::visit::Visit<'ast> for Finder<'_> {
+        fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
+            let name = node.method.to_string();
+            if self.methods.contains(&name.as_str()) {
+                self.findings.insert(name);
+            }
+            syn::visit::visit_expr_method_call(self, node);
+        }
+        fn visit_expr_call(&mut self, node: &'ast syn::ExprCall) {
+            if let syn::Expr::Path(path) = node.func.as_ref() {
+                if let Some(last) = path.path.segments.last() {
+                    let name = last.ident.to_string();
+                    if self.methods.contains(&name.as_str()) {
+                        self.findings.insert(name);
+                    }
+                }
+            }
+            syn::visit::visit_expr_call(self, node);
+        }
+    }
+    fn inspect_block(block: &syn::Block, methods: &[&str], findings: &mut BTreeSet<String>) {
+        let mut finder = Finder { methods, findings };
+        syn::visit::Visit::visit_block(&mut finder, block);
+    }
+    fn inspect_items(
+        items: &[syn::Item],
+        test_scope: bool,
+        methods: &[&str],
+        allowed_helper: fn(&str) -> bool,
+        findings: &mut BTreeSet<String>,
+    ) {
+        for item in items {
+            match item {
+                syn::Item::Mod(module) => {
+                    let child_test = test_scope || attrs_mark_test(&module.attrs);
+                    if let Some((_, items)) = &module.content {
+                        inspect_items(items, child_test, methods, allowed_helper, findings);
+                    }
+                }
+                syn::Item::Fn(function) => {
+                    let in_test = test_scope || attrs_mark_test(&function.attrs);
+                    let name = function.sig.ident.to_string();
+                    if in_test && !allowed_helper(&name) {
+                        inspect_block(&function.block, methods, findings);
+                    }
+                }
+                syn::Item::Impl(item_impl) => {
+                    let impl_test = test_scope || attrs_mark_test(&item_impl.attrs);
+                    for impl_item in &item_impl.items {
+                        if let syn::ImplItem::Fn(method) = impl_item {
+                            let in_test = impl_test || attrs_mark_test(&method.attrs);
+                            let name = method.sig.ident.to_string();
+                            if in_test && !allowed_helper(&name) {
+                                inspect_block(&method.block, methods, findings);
+                            }
+                        }
+                    }
+                }
+                syn::Item::Trait(item_trait) => {
+                    let trait_test = test_scope || attrs_mark_test(&item_trait.attrs);
+                    for trait_item in &item_trait.items {
+                        if let syn::TraitItem::Fn(method) = trait_item {
+                            let in_test = trait_test || attrs_mark_test(&method.attrs);
+                            let name = method.sig.ident.to_string();
+                            if in_test && !allowed_helper(&name) {
+                                if let Some(block) = &method.default {
+                                    inspect_block(block, methods, findings);
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut findings = BTreeSet::new();
+    inspect_items(
+        &parsed.items,
+        integration,
+        methods,
+        allowed_helper,
+        &mut findings,
+    );
+    findings.into_iter().collect()
+}
+
+fn rule_test_socket_timeouts(_repo: &Repo, file: &RepoFile) -> Vec<String> {
+    find_test_method_calls(
+        file,
+        &["set_read_timeout", "set_write_timeout"],
+        shared_socket_helper,
+    )
+}
+
+fn rule_test_sleep_sync(_repo: &Repo, file: &RepoFile) -> Vec<String> {
+    find_test_method_calls(file, &["recv_timeout", "recv_deadline"], no_test_helper)
+}
+
 fn rule_workspace_lints(_repo: &Repo, file: &RepoFile) -> Vec<String> {
     match_workspace_lints(&file.path, &file.text)
 }
@@ -3764,5 +3945,130 @@ mod private_dir_policy_tests {
             "fn x(){ std::fs::create_dir_all(\"a\").unwrap(); }"
         )
         .is_empty());
+    }
+}
+
+#[cfg(test)]
+mod test_hygiene_policy_tests {
+    use super::*;
+
+    fn repo() -> Repo {
+        Repo {
+            files: Vec::new(),
+            paths: BTreeSet::new(),
+        }
+    }
+
+    #[test]
+    fn test_socket_timeout_rule_rejects_late_timeouts_and_allows_shared_helpers() {
+        let repo = repo();
+        let late = RepoFile {
+            path: String::from("crates/foo/tests/contract.rs"),
+            text: String::from(
+                "fn late(stream: &UnixStream) { stream.set_read_timeout(Some(Duration::from_secs(1))).unwrap(); }",
+            ),
+        };
+        assert_eq!(
+            rule_test_socket_timeouts(&repo, &late),
+            vec![String::from("set_read_timeout")],
+            "integration test calls outside connect/accept helpers must be flagged"
+        );
+        let late_module = RepoFile {
+            path: String::from("crates/foo/src/main.rs"),
+            text: String::from(
+                "#[cfg(test)] mod tests { fn late(s: &UnixStream) { s.set_write_timeout(Some(Duration::from_secs(1))).unwrap(); } }",
+            ),
+        };
+        assert_eq!(
+            rule_test_socket_timeouts(&repo, &late_module),
+            vec![String::from("set_write_timeout")],
+            "test module calls outside shared helpers must be flagged"
+        );
+        let late_test_fn = RepoFile {
+            path: String::from("crates/foo/src/main.rs"),
+            text: String::from(
+                "#[test] fn late(s: &UnixStream) { s.set_read_timeout(None).unwrap(); }",
+            ),
+        };
+        assert_eq!(
+            rule_test_socket_timeouts(&repo, &late_test_fn),
+            vec![String::from("set_read_timeout")],
+            "#[test] calls outside shared helpers must be flagged"
+        );
+        let helper = RepoFile {
+            path: String::from("crates/foo/tests/contract.rs"),
+            text: String::from(
+                "fn connect(p: &Path) -> UnixStream { let stream = UnixStream::connect(p).unwrap(); stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap(); stream.set_write_timeout(Some(Duration::from_secs(5))).unwrap(); stream }",
+            ),
+        };
+        assert!(
+            rule_test_socket_timeouts(&repo, &helper).is_empty(),
+            "connect helper is the shared timeout setup point"
+        );
+        let accept = RepoFile {
+            path: String::from("crates/foo/tests/contract.rs"),
+            text: String::from(
+                "fn accept_with_timeouts(l: &UnixListener) -> Option<UnixStream> { let (s, _) = l.accept().ok()?; s.set_read_timeout(Some(Duration::from_secs(5))).ok()?; s.set_write_timeout(Some(Duration::from_secs(5))).ok()?; Some(s) }",
+            ),
+        };
+        assert!(
+            rule_test_socket_timeouts(&repo, &accept).is_empty(),
+            "accept helper is the shared timeout setup point"
+        );
+        let production = RepoFile {
+            path: String::from("crates/foo/src/client.rs"),
+            text: String::from(
+                "fn call(s: &UnixStream) { s.set_read_timeout(Some(Duration::from_secs(5))).unwrap(); }",
+            ),
+        };
+        assert!(
+            rule_test_socket_timeouts(&repo, &production).is_empty(),
+            "production socket setup is outside the test policy"
+        );
+    }
+
+    #[test]
+    fn test_sleep_sync_rule_rejects_disguised_channel_waits() {
+        let repo = repo();
+        let late = RepoFile {
+            path: String::from("crates/foo/tests/contract.rs"),
+            text: String::from(
+                "fn wait(receiver: Receiver<()>) { let _ = receiver.recv_timeout(Duration::from_millis(400)); }",
+            ),
+        };
+        assert_eq!(
+            rule_test_sleep_sync(&repo, &late),
+            vec![String::from("recv_timeout")],
+            "recv_timeout on a test channel must be flagged as a disguised sleep"
+        );
+        let module = RepoFile {
+            path: String::from("crates/foo/src/lib.rs"),
+            text: String::from(
+                "#[cfg(test)] mod tests { fn wait(rx: Receiver<()>) { let _ = rx.recv_deadline(Instant::now()); } }",
+            ),
+        };
+        assert_eq!(
+            rule_test_sleep_sync(&repo, &module),
+            vec![String::from("recv_deadline")],
+            "recv_deadline in a test module must be flagged"
+        );
+        let blocking = RepoFile {
+            path: String::from("crates/foo/tests/contract.rs"),
+            text: String::from("fn wait(receiver: Receiver<()>) { let _ = receiver.recv(); }"),
+        };
+        assert!(
+            rule_test_sleep_sync(&repo, &blocking).is_empty(),
+            "blocking channel synchronization on an observable sender is allowed"
+        );
+        let production = RepoFile {
+            path: String::from("crates/foo/src/lib.rs"),
+            text: String::from(
+                "fn wait(rx: &Receiver<()>) { let _ = rx.recv_timeout(Duration::from_millis(400)); }",
+            ),
+        };
+        assert!(
+            rule_test_sleep_sync(&repo, &production).is_empty(),
+            "production code is outside the test policy"
+        );
     }
 }

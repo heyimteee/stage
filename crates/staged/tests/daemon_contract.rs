@@ -16,11 +16,11 @@ use stage_engine::roots::EngineRoots;
 use staged::daemon::{Daemon, DaemonConfig, PlatformFactory};
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 struct Harness {
@@ -70,8 +70,10 @@ fn temp_root(name: &str) -> PathBuf {
     root
 }
 
-fn factory_for_modes(modes: &[ModeId]) -> (PlatformFactory, Vec<stage_testkit::FakePlatform>) {
-    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+fn factory_for_modes_with_clock(
+    modes: &[ModeId],
+    clock: Arc<dyn Clock>,
+) -> (PlatformFactory, Vec<stage_testkit::FakePlatform>) {
     let mut bundles = BTreeMap::new();
     let mut platforms = Vec::new();
     for mode in modes {
@@ -90,6 +92,49 @@ fn factory_for_modes(modes: &[ModeId]) -> (PlatformFactory, Vec<stage_testkit::F
         })
     });
     (factory, platforms)
+}
+
+fn factory_for_modes(modes: &[ModeId]) -> (PlatformFactory, Vec<stage_testkit::FakePlatform>) {
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    factory_for_modes_with_clock(modes, clock)
+}
+
+struct ManualClock {
+    start_unix: u64,
+    elapsed_ms: AtomicU64,
+}
+
+impl ManualClock {
+    fn new(start_unix: u64) -> Self {
+        Self {
+            start_unix,
+            elapsed_ms: AtomicU64::new(0),
+        }
+    }
+
+    fn advance_ms(&self, ms: u64) {
+        self.elapsed_ms.fetch_add(ms, Ordering::SeqCst);
+    }
+}
+
+impl Clock for ManualClock {
+    fn now_unix(&self) -> u64 {
+        self.now_unix_ms() / 1000
+    }
+
+    fn now_unix_ms(&self) -> u64 {
+        self.start_unix
+            .saturating_mul(1000)
+            .saturating_add(self.elapsed_ms.load(Ordering::SeqCst))
+    }
+
+    fn sleep_ms(&self, ms: u64) {
+        self.advance_ms(ms);
+    }
+
+    fn monotonic_ms(&self) -> u64 {
+        self.elapsed_ms.load(Ordering::SeqCst)
+    }
 }
 
 fn start_harness(name: &str) -> Harness {
@@ -128,7 +173,7 @@ fn start_harness_config(
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let mut config = DaemonConfig::default();
     configure(&mut config);
-    let (factory, platforms) = factory_for_modes(modes);
+    let (factory, platforms) = factory_for_modes_with_clock(modes, clock.clone());
     let daemon = Daemon::new(roots.clone(), factory, clock, config).unwrap();
     let running = daemon.start(None).unwrap();
     let socket = running.socket_path().to_path_buf();
@@ -142,8 +187,41 @@ fn start_harness_config(
     }
 }
 
+fn start_harness_with_manual_clock(
+    name: &str,
+    modes: &[ModeId],
+    configure: impl FnOnce(&mut DaemonConfig),
+) -> (Harness, Arc<ManualClock>) {
+    let root = temp_root(name);
+    let root_guard = stage_testkit::TempRootGuard::new(root.clone());
+    let roots = EngineRoots::under(&root);
+    let manual = Arc::new(ManualClock::new(1_700_000_000));
+    let clock: Arc<dyn Clock> = manual.clone();
+    let mut config = DaemonConfig::default();
+    configure(&mut config);
+    let (factory, platforms) = factory_for_modes_with_clock(modes, clock.clone());
+    let daemon = Daemon::new(roots.clone(), factory, clock, config).unwrap();
+    let running = daemon.start(None).unwrap();
+    let socket = running.socket_path().to_path_buf();
+    (
+        Harness {
+            root,
+            roots,
+            running: Some(running),
+            socket,
+            platforms,
+            _root_guard: root_guard,
+        },
+        manual,
+    )
+}
+
+const SOCKET_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 fn connect(socket: &Path) -> (UnixStream, BufReader<UnixStream>) {
     let stream = UnixStream::connect(socket).unwrap();
+    stream.set_read_timeout(Some(SOCKET_TIMEOUT)).unwrap();
+    stream.set_write_timeout(Some(SOCKET_TIMEOUT)).unwrap();
     let reader = BufReader::new(stream.try_clone().unwrap());
     (stream, reader)
 }
@@ -810,8 +888,14 @@ fn event_stream_supports_replay_subscription_heartbeat_end_and_cursor_expiry() {
         }),
     );
     assert_eq!(response["ok"], true);
-    let frame = read_line(&mut reader);
-    assert_eq!(frame["type"], "event");
+    let frame = loop {
+        let frame = read_line(&mut reader);
+        match frame["type"].as_str().unwrap_or("") {
+            "heartbeat" => continue,
+            "event" => break frame,
+            other => panic!("unexpected live frame before event: {other}: {frame}"),
+        }
+    };
     assert_eq!(frame["event"]["type"], "approval.requested");
     drop(stream);
     let (mut stream, mut reader) = connect(&h.socket);
@@ -949,10 +1033,11 @@ fn rate_limits_bound_subscriptions_and_input_ops() {
 
 #[test]
 fn slow_subscriber_is_disconnected_with_cursor_expired_and_expired_subscribe_fails_closed() {
-    let h = start_harness_with("slow", &[ModeId::Twin], |config| {
+    let (h, clock) = start_harness_with_manual_clock("slow", &[ModeId::Twin], |config| {
         config.limits.max_subscriptions = 2;
         config.limits.max_wait_ms = 5000;
         config.limits.subscriber_queue_frames = 1;
+        config.limits.subscriber_write_stall_ms = stage_core::api::MAX_SUBSCRIBER_WRITE_STALL_MS;
         config.event_log.subscriber_queue_frames = 1;
     });
     let up = call(
@@ -971,6 +1056,19 @@ fn slow_subscriber_is_disconnected_with_cursor_expired_and_expired_subscribe_fai
     );
     assert_eq!(listed["ok"], true, "{listed}");
     let cursor = listed["result"]["next_seq"].as_u64().unwrap();
+    // Preload a large frame before subscribing so its blocked write does not depend on
+    // producing more large events inside the short wait_ms window.
+    let text = "x".repeat(300 * 1024);
+    let typed = call(
+        &h.socket,
+        json!({
+            "op": "input.type",
+            "id": "large-event",
+            "owner": "agent-a",
+            "params": {"stage": "demo", "text": text},
+        }),
+    );
+    assert_eq!(typed["ok"], true, "{typed}");
     let (mut stream, mut reader) = connect(&h.socket);
     assert_eq!(hello(&mut stream, &mut reader, 2)["ok"], true);
     send(
@@ -982,19 +1080,32 @@ fn slow_subscriber_is_disconnected_with_cursor_expired_and_expired_subscribe_fai
         }),
     );
     assert_eq!(read_line(&mut reader)["type"], "ack");
-    let text = "x".repeat(300 * 1024);
+    let frame_started = !reader.fill_buf().unwrap().is_empty();
+    assert!(
+        frame_started,
+        "the large event frame must begin before the consumer stops reading"
+    );
+    // Two small live events overflow the capacity-1 queue while the subscriber is blocked.
     for attempt in 0..2 {
-        let typed = call(
+        let response = call(
             &h.socket,
             json!({
-                "op": "input.type",
-                "id": format!("type-{attempt}"),
+                "op": "approvals.request",
+                "id": format!("overflow-{attempt}"),
                 "owner": "agent-a",
-                "params": {"stage": "demo", "text": text},
+                "params": {
+                    "kind": "helper_action",
+                    "summary": format!("overflow event {attempt}"),
+                },
             }),
         );
-        assert_eq!(typed["ok"], true, "{typed}");
+        assert_eq!(response["ok"], true, "{response}");
     }
+    // The daemon clock controls the subscription deadline: advance it past wait_ms while
+    // the subscriber is stopped mid-frame.
+    clock.advance_ms(200);
+
+    let mut events = 0usize;
     let mut saw_error = false;
     for _ in 0..20 {
         let frame = read_line(&mut reader);
@@ -1003,13 +1114,21 @@ fn slow_subscriber_is_disconnected_with_cursor_expired_and_expired_subscribe_fai
             kind == "event" || kind == "error",
             "unexpected frame while draining slow subscriber: {frame}"
         );
-        if kind == "error" {
-            assert_eq!(frame["errors"][0]["code"], "events.cursor_expired");
-            assert!(frame["retry_after_ms"].as_u64().is_some());
-            saw_error = true;
-            break;
+        if kind == "event" {
+            assert!(frame["event"].is_object(), "{frame}");
+            assert!(frame["seq"].as_u64().is_some(), "{frame}");
+            events += 1;
+            continue;
         }
+        assert_eq!(frame["errors"][0]["code"], "events.cursor_expired");
+        assert!(frame["retry_after_ms"].as_u64().is_some());
+        saw_error = true;
+        break;
     }
+    assert!(
+        events > 0,
+        "the blocked large frame must complete before the overflow error"
+    );
     assert!(
         saw_error,
         "slow subscriber was not disconnected with cursor_expired"
@@ -1067,9 +1186,9 @@ fn slow_subscriber_is_disconnected_with_cursor_expired_and_expired_subscribe_fai
 
 #[test]
 fn subscription_deadline_expires_after_blocked_large_frame_then_sends_end() {
-    let h = start_harness_with("deadline-frame", &[ModeId::Twin], |config| {
+    let (h, clock) = start_harness_with_manual_clock("deadline-frame", &[ModeId::Twin], |config| {
         config.limits.max_wait_ms = 5000;
-        config.limits.subscriber_write_stall_ms = 5000;
+        config.limits.subscriber_write_stall_ms = stage_core::api::MAX_SUBSCRIBER_WRITE_STALL_MS;
     });
     let up = call(
         &h.socket,
@@ -1109,12 +1228,13 @@ fn subscription_deadline_expires_after_blocked_large_frame_then_sends_end() {
         }),
     );
     assert_eq!(read_line(&mut reader)["type"], "ack");
-    let (sender, receiver) = std::sync::mpsc::channel::<()>();
-    assert!(matches!(
-        receiver.recv_timeout(std::time::Duration::from_millis(500)),
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout)
-    ));
-    drop(sender);
+    let frame_started = !reader.fill_buf().unwrap().is_empty();
+    assert!(
+        frame_started,
+        "the large event frame must begin before the consumer stops reading"
+    );
+    // Advance the daemon clock past wait_ms while the consumer is stopped mid-frame.
+    clock.advance_ms(400);
 
     let mut events = 0usize;
     let mut saw_end = false;
@@ -1138,12 +1258,14 @@ fn subscription_deadline_expires_after_blocked_large_frame_then_sends_end() {
     assert!(saw_end, "deadline end frame must follow the complete frame");
     let mut trailing = String::new();
     assert_eq!(reader.read_line(&mut trailing).unwrap(), 0);
+    assert_eq!(h.inner().subscriptions.load(Ordering::SeqCst), 0);
+    drop(stream);
 }
 
 #[test]
 fn stalled_subscriber_is_closed_after_write_stall_and_records_event() {
     let h = start_harness_with("stall-close", &[ModeId::Twin], |config| {
-        config.limits.max_wait_ms = 5000;
+        config.limits.max_wait_ms = 30_000;
         config.limits.subscriber_write_stall_ms = 100;
         config.limits.max_subscriptions = 2;
     });
@@ -1173,6 +1295,12 @@ fn stalled_subscriber_is_closed_after_write_stall_and_records_event() {
         }),
     );
     assert_eq!(typed["ok"], true, "{typed}");
+    let after_event = call(
+        &h.socket,
+        json!({"op": "events.list", "id": "stall-cursor", "params": {"limit": 200}}),
+    );
+    assert_eq!(after_event["ok"], true, "{after_event}");
+    let after_cursor = after_event["result"]["next_seq"].as_u64().unwrap();
 
     let (mut stream, mut reader) = connect(&h.socket);
     assert_eq!(hello(&mut stream, &mut reader, 2)["ok"], true);
@@ -1181,37 +1309,88 @@ fn stalled_subscriber_is_closed_after_write_stall_and_records_event() {
         &json!({
             "op": "events.subscribe",
             "id": "stall-close",
-            "params": {"since_seq": cursor, "wait_ms": 5000, "heartbeat_ms": 3000},
+            "params": {"since_seq": cursor, "wait_ms": 30_000, "heartbeat_ms": 3000},
         }),
     );
     assert_eq!(read_line(&mut reader)["type"], "ack");
 
-    // The consumer stops reading. The daemon must close the connection after the stall bound.
-    let (sender, receiver) = std::sync::mpsc::channel::<()>();
-    assert!(matches!(
-        receiver.recv_timeout(std::time::Duration::from_millis(400)),
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout)
-    ));
-    drop(sender);
-    stream
-        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
-        .unwrap();
-    use std::io::Read as _;
-    let mut received = 0usize;
+    // The consumer stops reading, so the daemon blocks mid-frame and eventually closes this
+    // connection after the write stall bound. Watch the event log over a second subscription
+    // instead of waiting on a dummy timer.
+    let (mut watch_stream, mut watch_reader) = connect(&h.socket);
+    assert_eq!(hello(&mut watch_stream, &mut watch_reader, 2)["ok"], true);
+    send(
+        &mut watch_stream,
+        &json!({
+            "op": "events.subscribe",
+            "id": "stall-watch",
+            "params": {
+                "since_seq": after_cursor,
+                "wait_ms": 30_000,
+                "heartbeat_ms": 3000,
+            },
+        }),
+    );
+    assert_eq!(read_line(&mut watch_reader)["type"], "ack");
+    let stalled_event = loop {
+        let frame = read_line(&mut watch_reader);
+        let kind = frame["type"].as_str().unwrap_or("");
+        match kind {
+            "event" if frame["event"]["type"] == "daemon.subscriber_write_stalled" => {
+                break frame["event"].clone();
+            }
+            "event" | "heartbeat" => continue,
+            _ => panic!("unexpected watch frame while waiting for stall event: {frame}"),
+        }
+    };
+    assert_eq!(stalled_event["ok"], false, "{stalled_event}");
+    assert_eq!(stalled_event["data"]["stall_ms"], 100, "{stalled_event}");
+    assert_eq!(
+        stalled_event["data"]["operation"], "events.subscribe",
+        "{stalled_event}"
+    );
+    let mut received = Vec::new();
     let mut buffer = [0u8; 16 * 1024];
     loop {
-        match stream.read(&mut buffer) {
+        match reader.read(&mut buffer) {
             Ok(0) => break,
-            Ok(count) => received += count,
+            Ok(count) => received.extend_from_slice(&buffer[..count]),
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(error) => panic!("daemon did not close stalled subscriber: {error}"),
         }
     }
     assert!(
-        received > 0,
+        !received.is_empty(),
         "a partial frame is expected when the stall closes the connection"
     );
-    assert_eq!(h.inner().subscriptions.load(Ordering::SeqCst), 0);
+    assert!(
+        received.len() < text.len(),
+        "stalled frame must be partial, got {} bytes",
+        received.len()
+    );
+    // Close the watcher and wake its stream with an event so its daemon subscription guard
+    // releases before checking the active subscription count.
+    drop(watch_reader);
+    drop(watch_stream);
+    let wake = call(
+        &h.socket,
+        json!({
+            "op": "approvals.request",
+            "id": "wake-watch",
+            "owner": "agent-a",
+            "params": {"kind": "helper_action", "summary": "release watch subscription"},
+        }),
+    );
+    assert_eq!(wake["ok"], true, "{wake}");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while h.inner().subscriptions.load(Ordering::SeqCst) != 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "watcher subscription did not release after close"
+        );
+        std::thread::yield_now();
+    }
+    drop(stream);
 
     let listed = call(
         &h.socket,

@@ -15,6 +15,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::time::Duration;
 
 fn temp_root(name: &str) -> PathBuf {
     let nanos = std::time::SystemTime::now()
@@ -72,10 +73,20 @@ fn read_line(reader: &mut BufReader<UnixStream>) -> Value {
     serde_json::from_str(line.trim()).unwrap()
 }
 
+fn connect(socket: &Path) -> (UnixStream, BufReader<UnixStream>) {
+    let stream = UnixStream::connect(socket).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(20)))
+        .unwrap();
+    stream
+        .set_write_timeout(Some(Duration::from_secs(20)))
+        .unwrap();
+    let reader = BufReader::new(stream.try_clone().unwrap());
+    (stream, reader)
+}
+
 fn call(socket: &Path, request: Value) -> Value {
-    let mut stream = UnixStream::connect(socket).unwrap();
-    let reader_stream = stream.try_clone().unwrap();
-    let mut reader = BufReader::new(reader_stream);
+    let (mut stream, mut reader) = connect(socket);
     send(
         &mut stream,
         &json!({"op": "hello", "protocol": 2, "client": {"name": "restart-test"}}),

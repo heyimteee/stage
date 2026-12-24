@@ -159,15 +159,19 @@ fn send_update(stream: &mut TcpStream, rects: &[(u16, u16, u16, u16)]) -> bool {
     stream.write_all(&out).is_ok()
 }
 
-fn server_thread(stream: TcpStream, state: Arc<ServerState>, opts: ServerOptions) {
-    if stream
+fn accept_with_timeouts(listener: &TcpListener) -> Option<TcpStream> {
+    let (stream, _) = listener.accept().ok()?;
+    // Configure timeouts immediately after accept, before any request or read.
+    stream
         .set_read_timeout(Some(Duration::from_secs(15)))
-        .is_err()
-    {
-        return;
-    }
-    let mut stream = stream;
+        .ok()?;
+    stream
+        .set_write_timeout(Some(Duration::from_secs(15)))
+        .ok()?;
+    Some(stream)
+}
 
+fn server_thread(mut stream: TcpStream, state: Arc<ServerState>, opts: ServerOptions) {
     // ProtocolVersion.
     if stream.write_all(b"RFB 003.889\n").is_err() {
         return;
@@ -352,7 +356,7 @@ impl FakeServer {
         let state = Arc::new(ServerState::default());
         let thread_state = Arc::clone(&state);
         let handle = thread::spawn(move || {
-            if let Ok((stream, _)) = listener.accept() {
+            if let Some(stream) = accept_with_timeouts(&listener) {
                 server_thread(stream, thread_state, opts);
             }
         });

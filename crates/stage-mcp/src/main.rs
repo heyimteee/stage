@@ -605,6 +605,16 @@ mod tests {
         }
     }
 
+    fn accept_with_timeouts(listener: &UnixListener) -> Option<UnixStream> {
+        let (stream, _) = listener.accept().ok()?;
+        // Configure timeouts immediately after accept, before any request or read.
+        stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
+        stream
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .ok()?;
+        Some(stream)
+    }
+
     #[test]
     fn foreign_daemon_peer_returns_canonical_policy_peer_denied_without_sending_requests() {
         let root = safe_temp_base().join(format!(
@@ -621,13 +631,11 @@ mod tests {
         let received = Arc::new(Mutex::new(Vec::new()));
         let server_received = Arc::clone(&received);
         let server = thread::spawn(move || {
-            let (stream, _) = listener.accept().expect("accept probe");
-            let mut stream = stream;
-            let mut buffer = [0u8; 64];
-            let read = match stream.set_read_timeout(Some(Duration::from_secs(5))) {
-                Ok(()) => std::io::Read::read(&mut stream, &mut buffer).unwrap_or(0),
-                Err(_) => 0,
+            let Some(mut stream) = accept_with_timeouts(&listener) else {
+                return;
             };
+            let mut buffer = [0u8; 64];
+            let read = std::io::Read::read(&mut stream, &mut buffer).unwrap_or(0);
             server_received
                 .lock()
                 .expect("received lock")

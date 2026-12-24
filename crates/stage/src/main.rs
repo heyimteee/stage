@@ -5323,6 +5323,16 @@ mod peer_tests {
     use super::*;
     use std::sync::Mutex;
 
+    fn accept_with_timeouts(listener: &UnixListener) -> Option<UnixStream> {
+        let (stream, _) = listener.accept().ok()?;
+        // Configure timeouts immediately after accept, before any request or read.
+        stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
+        stream
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .ok()?;
+        Some(stream)
+    }
+
     #[test]
     fn foreign_daemon_peer_is_canonical_policy_peer_denied_without_local_fallback() {
         let root = PathBuf::from("/tmp").join(format!(
@@ -5339,13 +5349,11 @@ mod peer_tests {
         let received: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
         let server_received = Arc::clone(&received);
         let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut buffer = [0u8; 64];
-            let read = match stream.set_read_timeout(Some(Duration::from_secs(5))) {
-                Ok(()) => stream.read(&mut buffer).unwrap_or(0),
-                // macOS reports EINVAL once the client has already closed: nothing was sent.
-                Err(_) => 0,
+            let Some(mut stream) = accept_with_timeouts(&listener) else {
+                return;
             };
+            let mut buffer = [0u8; 64];
+            let read = stream.read(&mut buffer).unwrap_or(0);
             server_received
                 .lock()
                 .unwrap()

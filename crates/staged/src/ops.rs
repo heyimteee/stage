@@ -4419,7 +4419,7 @@ pub fn serve_subscription(inner: &Arc<DaemonInner>, stream: &mut UnixStream, req
         .and_then(Value::as_u64)
         .unwrap_or(inner.config.limits.max_wait_ms)
         .min(inner.config.limits.max_wait_ms);
-    let deadline = Instant::now() + Duration::from_millis(wait_ms);
+    let deadline_ms = inner.clock.monotonic_ms().saturating_add(wait_ms);
     let stall_ms = inner.config.limits.subscriber_write_stall_ms;
     if let Err(reason) = api::validate_params(descriptor, &request.params) {
         let mut error = request_error(ErrorCode::RequestInvalid, reason);
@@ -4477,7 +4477,7 @@ pub fn serve_subscription(inner: &Arc<DaemonInner>, stream: &mut UnixStream, req
             send_subscription_error(inner, stream, request, error, stall_ms);
             return;
         }
-        if Instant::now() >= deadline {
+        if inner.clock.monotonic_ms() >= deadline_ms {
             send_subscription_end(inner, stream, last_sent, stall_ms);
             return;
         }
@@ -4501,7 +4501,7 @@ pub fn serve_subscription(inner: &Arc<DaemonInner>, stream: &mut UnixStream, req
                 send_subscription_error(inner, stream, request, error, stall_ms);
                 return;
             }
-            if Instant::now() >= deadline {
+            if inner.clock.monotonic_ms() >= deadline_ms {
                 send_subscription_end(inner, stream, last_sent, stall_ms);
                 return;
             }
@@ -4520,18 +4520,18 @@ pub fn serve_subscription(inner: &Arc<DaemonInner>, stream: &mut UnixStream, req
             send_subscription_error(inner, stream, request, error, stall_ms);
             return;
         }
-        let now = Instant::now();
-        if now >= deadline {
+        let now_ms = inner.clock.monotonic_ms();
+        if now_ms >= deadline_ms {
             send_subscription_end(inner, stream, last_sent, stall_ms);
             return;
         }
-        let remaining = deadline.saturating_duration_since(now);
-        let slice = if heartbeat_ms > 0 {
-            remaining.min(Duration::from_millis(heartbeat_ms))
+        let remaining_ms = deadline_ms.saturating_sub(now_ms);
+        let slice_ms = if heartbeat_ms > 0 {
+            remaining_ms.min(heartbeat_ms)
         } else {
-            remaining
+            remaining_ms
         };
-        match subscription.next(slice) {
+        match subscription.next(Duration::from_millis(slice_ms)) {
             SubscriptionNext::Event(event) => {
                 if event.seq > last_sent {
                     if let Some(error) = subscription.overflow_error() {
@@ -4549,7 +4549,7 @@ pub fn serve_subscription(inner: &Arc<DaemonInner>, stream: &mut UnixStream, req
                     send_subscription_error(inner, stream, request, error, stall_ms);
                     return;
                 }
-                if Instant::now() >= deadline {
+                if inner.clock.monotonic_ms() >= deadline_ms {
                     send_subscription_end(inner, stream, last_sent, stall_ms);
                     return;
                 }
