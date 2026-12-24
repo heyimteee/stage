@@ -493,21 +493,10 @@ impl HelperApprovalRequest {
         fn escape(value: &str) -> String {
             let mut out = String::new();
             for ch in value.chars() {
-                let code = u32::from(ch);
-                let forbidden_format = matches!(
-                    code,
-                    0x200E
-                        | 0x200F
-                        | 0x2028
-                        | 0x2029
-                        | 0x202A..=0x202E
-                        | 0x2066..=0x2069
-                        | 0xFEFF
-                );
-                if ch.is_control() || forbidden_format {
-                    out.push_str(&format!("\\u{{{code:x}}}"));
-                } else {
+                if matches!(ch, ' '..='~') {
                     out.push(ch);
+                } else {
+                    out.push_str(&format!("\\u{{{:x}}}", u32::from(ch)));
                 }
             }
             out
@@ -2084,15 +2073,38 @@ mod tests {
         assert!(tampered_argv.rederive_verified().is_err());
 
         let mut malicious = request;
-        malicious.summary = String::from("safe\u{1b}[2J\u{202e}spoof");
+        malicious.summary = String::from(
+            "safe\u{1b}[2J\u{202e}\u{200b}\u{200c}\u{200d}\u{2060}\u{feff}\u{00ad}\u{e9}\tspoof",
+        );
         malicious.effects.users = vec![String::from("user\u{0007}bell")];
         let rendered = malicious.render_summary();
-        assert!(!rendered.contains('\u{1b}'), "{rendered}");
-        assert!(!rendered.contains('\u{202e}'), "{rendered}");
-        assert!(!rendered.contains('\u{0007}'), "{rendered}");
-        assert!(rendered.contains("\\u{1b}[2J"), "{rendered}");
-        assert!(rendered.contains("\\u{202e}"), "{rendered}");
-        assert!(rendered.contains("\\u{7}"), "{rendered}");
+        for forbidden in [
+            '\u{1b}', '\u{202e}', '\u{200b}', '\u{200c}', '\u{200d}', '\u{2060}', '\u{feff}',
+            '\u{00ad}', '\u{e9}', '\t', '\u{0007}',
+        ] {
+            assert!(
+                !rendered.contains(forbidden),
+                "unprintable {forbidden:?} leaked: {rendered}"
+            );
+        }
+        for expected in [
+            "\\u{1b}[2J",
+            "\\u{202e}",
+            "\\u{200b}",
+            "\\u{200c}",
+            "\\u{200d}",
+            "\\u{2060}",
+            "\\u{feff}",
+            "\\u{ad}",
+            "\\u{e9}",
+            "\\u{9}",
+            "\\u{7}",
+        ] {
+            assert!(
+                rendered.contains(expected),
+                "missing escaped {expected:?}: {rendered}"
+            );
+        }
     }
 
     #[test]
