@@ -1,0 +1,14 @@
+[[finding]]
+path = "crates/stage-install/src/config.rs"
+pattern = "public-security-expectation-override"
+count = 1
+
+[[finding]]
+path = "crates/stage-install/src/plan.rs"
+pattern = "public-security-expectation-override"
+count = 1
+
+[[finding]]
+path = "crates/stage-install/src/runtime.rs"
+pattern = "public-security-expectation-override"
+count = 1

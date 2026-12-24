@@ -91,13 +91,78 @@ fn resolved_feature_graph_has_no_fault_injection_for_non_test_binaries() {
             args.push(feature.clone());
         }
         let output = run_cargo(&root, &args);
+        for forbidden in ["fault-injection", "test-seams"] {
+            let hits: Vec<&str> = output
+                .lines()
+                .filter(|line| line.contains(forbidden))
+                .collect();
+            assert!(
+                hits.is_empty(),
+                "resolved graph for package '{package}' feature {feature:?} enables {forbidden}:\n{}",
+                hits.join("\n")
+            );
+        }
+    }
+
+    // Explicit release graphs for the production binaries: test-seams must never enter even
+    // with the fake-backend feature enabled on stage/staged.
+    let stage_macos = metadata["packages"]
+        .as_array()
+        .expect("packages array")
+        .iter()
+        .find(|package| package["name"] == "stage-macos")
+        .expect("stage-macos package");
+    assert!(
+        stage_macos["features"]
+            .as_object()
+            .expect("features object")
+            .contains_key("test-seams"),
+        "stage-macos must define the non-default test-seams feature"
+    );
+    assert!(
+        !stage_macos["features"]["default"]
+            .as_array()
+            .expect("default features array")
+            .iter()
+            .any(|feature| feature == "test-seams"),
+        "test-seams must not be a default stage-macos feature"
+    );
+
+    for (label, features) in [
+        ("default", None),
+        (
+            "fake-backend",
+            Some(String::from("stage/fake-backend,staged/fake-backend")),
+        ),
+    ] {
+        let mut args = vec![
+            String::from("tree"),
+            String::from("-p"),
+            String::from("stage"),
+            String::from("-p"),
+            String::from("staged"),
+            String::from("-p"),
+            String::from("stage-helper"),
+            String::from("-p"),
+            String::from("stage-install"),
+            String::from("-e"),
+            String::from("features"),
+            String::from("--edges"),
+            String::from("normal"),
+            String::from("--offline"),
+        ];
+        if let Some(features) = &features {
+            args.push(String::from("--features"));
+            args.push(features.clone());
+        }
+        let output = run_cargo(&root, &args);
         let hits: Vec<&str> = output
             .lines()
-            .filter(|line| line.contains("fault-injection"))
+            .filter(|line| line.contains("test-seams"))
             .collect();
         assert!(
             hits.is_empty(),
-            "resolved graph for package '{package}' feature {feature:?} enables fault-injection:\n{}",
+            "{label} release graphs for staged/stage/stage-helper/stage-install enabled test-seams:\n{}",
             hits.join("\n")
         );
     }

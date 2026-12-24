@@ -870,6 +870,7 @@ dependencies = [
  "serde_json",
  "stage-core",
  "stage-engine",
+ "stage-macos",
  "stage-platform",
  "stage-rfb",
  "stage-viewerd",

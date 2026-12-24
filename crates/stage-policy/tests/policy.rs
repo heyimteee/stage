@@ -80,7 +80,7 @@ fn repository_complies_with_policy_baseline() {
 }
 
 #[test]
-fn production_test_seam_rule_catches_for_tests_and_doc_hidden_trust_fixtures() {
+fn production_test_seam_rule_catches_security_overrides_and_doc_hidden_pub_items() {
     let rule = RULES
         .iter()
         .find(|rule| rule.id == "production-test-seams")
@@ -89,22 +89,69 @@ fn production_test_seam_rule_catches_for_tests_and_doc_hidden_trust_fixtures() {
         files: vec![RepoFile {
             path: String::from("crates/demo/src/lib.rs"),
             text: String::from(
-                "pub fn verify_fixture_for_tests() {}\n#[doc(hidden)]\npub fn verify_with_trusted_root() {}\n",
+                r#"
+pub fn with_expected_server_uid(uid: u32) {}
+pub fn skip_verify_peer() {}
+pub fn allow_insecure_tls() {}
+pub fn trust_override() {}
+pub fn fixture_for_tests() {}
+pub struct Config {
+    pub expected_peer_uid: u32,
+    pub trusted_root: bool,
+    pub ordinary: u32,
+}
+#[doc(hidden)]
+pub fn hidden_helper() {}
+"#,
             ),
         }],
         paths: BTreeSet::new(),
     };
     let findings = scan_rule(rule, &repo);
-    assert!(
+    assert_eq!(
         findings
-            .keys()
-            .any(|(_, pattern)| pattern == "pub-fn-for-tests"),
-        "pub fn ...for_tests fixture must be flagged: {findings:?}"
+            .get(&(
+                String::from("crates/demo/src/lib.rs"),
+                String::from("public-security-expectation-override")
+            ))
+            .copied(),
+        Some(7),
+        "expected all public override fixtures flagged: {findings:?}"
     );
-    assert!(
+    assert_eq!(
         findings
-            .keys()
-            .any(|(_, pattern)| pattern == "doc-hidden-trust-or-verification-pub-fn"),
-        "#[doc(hidden)] trust/verification fixture must be flagged: {findings:?}"
+            .get(&(
+                String::from("crates/demo/src/lib.rs"),
+                String::from("doc-hidden-pub-item")
+            ))
+            .copied(),
+        Some(1),
+        "expected doc(hidden) pub fn flagged: {findings:?}"
+    );
+
+    let allowed_repo = Repo {
+        files: vec![RepoFile {
+            path: String::from("crates/stage-platform/src/store.rs"),
+            text: String::from(
+                r#"
+#[cfg(test)]
+pub fn with_expected_server_uid_for_tests() {}
+#[cfg(feature = "test-seams")]
+pub fn allow_insecure_tls() {}
+#[cfg(feature = "test-seams")]
+pub struct TestConfig {
+    pub trusted_root: bool,
+}
+#[doc(hidden)]
+pub const DURABLE_PRIMITIVES: &[&str] = &[];
+"#,
+            ),
+        }],
+        paths: BTreeSet::new(),
+    };
+    let allowed = scan_rule(rule, &allowed_repo);
+    assert!(
+        allowed.is_empty(),
+        "cfg(test)/test-seams seams and allowlisted DURABLE_PRIMITIVES must pass: {allowed:?}"
     );
 }

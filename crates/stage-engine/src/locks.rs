@@ -655,7 +655,6 @@ impl HostLease {
         self.path.is_file()
     }
 
-    #[doc(hidden)]
     pub fn claim_handle(&self) -> Option<File> {
         self.claim
             .lock()
@@ -931,7 +930,6 @@ impl StageLock {
         &self.path
     }
 
-    #[doc(hidden)]
     pub fn held_handle(&self) -> Option<File> {
         self.held
             .lock()

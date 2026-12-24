@@ -42,8 +42,9 @@ pub struct MacHostConfig {
     pub panel_probe: Option<Vec<String>>,
     pub helper_bin: PathBuf,
     pub helper_socket: PathBuf,
-    /// Production clients require the helper server peer uid to be root (0); in-process tests
-    /// override this to the test uid.
+    /// Test-only seam (stage-macos dev-dependency `test-seams` feature): in-process tests
+    /// override the helper server peer uid; production always requires root uid 0.
+    #[cfg(feature = "test-seams")]
     pub helper_expected_server_uid: u32,
     pub viewerd_bin: PathBuf,
     pub golden_home_tag: Option<String>,
@@ -75,6 +76,7 @@ impl MacHostConfig {
             panel_probe: None,
             helper_bin: PathBuf::from(DEFAULT_HELPER_BIN),
             helper_socket: PathBuf::from(DEFAULT_HELPER_SOCKET),
+            #[cfg(feature = "test-seams")]
             helper_expected_server_uid: 0,
             viewerd_bin: default_viewerd_bin(),
             golden_home_tag: None,
@@ -347,15 +349,16 @@ impl MacPlatform {
             backing_scale,
         ));
         let console = crate::console::probe_console_identity(runner.as_ref()).ok();
-        let helper = Arc::new(
-            MacHelperClient::new(
-                config.helper_socket.clone(),
-                config.account.clone(),
-                config.uid,
-                config.helper_timeout_ms,
-            )
-            .with_expected_server_uid(config.helper_expected_server_uid),
+        let helper_client = MacHelperClient::new(
+            config.helper_socket.clone(),
+            config.account.clone(),
+            config.uid,
+            config.helper_timeout_ms,
         );
+        #[cfg(feature = "test-seams")]
+        let helper_client =
+            helper_client.with_expected_server_uid(config.helper_expected_server_uid);
+        let helper = Arc::new(helper_client);
         let account = Arc::new(MacAccountProvider {
             config: config.clone(),
             helper: helper.clone(),

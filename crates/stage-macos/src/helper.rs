@@ -17,6 +17,9 @@ use stage_engine::platform::{
 /// allocating an unbounded line buffer.
 pub const MAX_HELPER_REPLY_BYTES: usize = 64 * 1024;
 
+/// Production helper server peer uid requirement: the root-owned helper always runs as root.
+const HELPER_SERVER_PEER_UID: u32 = 0;
+
 /// Send one typed request to the root-owned helper channel socket and parse its response.
 /// The server authenticates the peer uid; the client requires a real Unix socket (no symlink).
 pub fn send_helper_request(
@@ -24,12 +27,10 @@ pub fn send_helper_request(
     request: &HelperChannelRequest,
     timeout_ms: u64,
 ) -> Result<HelperChannelResponse, StageError> {
-    send_helper_request_expecting_peer(socket, request, timeout_ms, 0)
+    send_helper_request_with_expected_peer(socket, request, timeout_ms, HELPER_SERVER_PEER_UID)
 }
 
-/// Send a typed request and require the connected helper server's peer uid to equal
-/// `expected_peer_uid` (production always requires root uid 0; tests use an in-process server).
-pub fn send_helper_request_expecting_peer(
+fn send_helper_request_with_expected_peer(
     socket: &Path,
     request: &HelperChannelRequest,
     timeout_ms: u64,
@@ -148,6 +149,17 @@ fn helper_timeout_or_io(context: &str, error: std::io::Error, timeout_ms: u64) -
     }
 }
 
+/// Test-only seam for in-process helper servers running as the test uid.
+#[cfg(feature = "test-seams")]
+pub fn send_helper_request_expecting_peer(
+    socket: &Path,
+    request: &HelperChannelRequest,
+    timeout_ms: u64,
+    expected_peer_uid: u32,
+) -> Result<HelperChannelResponse, StageError> {
+    send_helper_request_with_expected_peer(socket, request, timeout_ms, expected_peer_uid)
+}
+
 /// Shell-free channel client for the allowlisted root `stage-helper` LaunchDaemon. The helper
 /// independently validates the typed operation, console identity and root approval store.
 pub struct MacHelperClient {
@@ -155,6 +167,7 @@ pub struct MacHelperClient {
     account: String,
     uid: u32,
     timeout_ms: u64,
+    #[cfg(feature = "test-seams")]
     expected_server_uid: u32,
 }
 
@@ -176,6 +189,7 @@ impl MacHelperClient {
             account,
             uid,
             timeout_ms,
+            #[cfg(feature = "test-seams")]
             expected_server_uid: 0,
         }
     }
@@ -184,9 +198,9 @@ impl MacHelperClient {
         &self.socket
     }
 
-    /// Test seam for in-process fake helper servers running as the test uid; production clients
-    /// require the helper server peer uid to be root (0).
-    #[doc(hidden)]
+    /// Test-only seam for in-process fake helper servers running as the test uid; production
+    /// clients always require the helper server peer uid to be root (0).
+    #[cfg(feature = "test-seams")]
     pub fn with_expected_server_uid(mut self, uid: u32) -> Self {
         self.expected_server_uid = uid;
         self
@@ -224,11 +238,15 @@ impl MacHelperClient {
                 op: operation.clone(),
             },
         };
-        let response = send_helper_request_expecting_peer(
+        #[cfg(feature = "test-seams")]
+        let expected_peer_uid = self.expected_server_uid;
+        #[cfg(not(feature = "test-seams"))]
+        let expected_peer_uid = HELPER_SERVER_PEER_UID;
+        let response = send_helper_request_with_expected_peer(
             &self.socket,
             &request,
             self.timeout_ms,
-            self.expected_server_uid,
+            expected_peer_uid,
         )
         .map_err(|error| remap_phase(error, phase))?;
         if !response.ok {
@@ -305,17 +323,30 @@ pub fn helper_channel_plan(
     op: &HelperOp,
     timeout_ms: u64,
 ) -> Result<HelperChannelResponse, StageError> {
-    helper_channel_plan_expecting_peer(socket, op, timeout_ms, 0)
+    send_helper_request_with_expected_peer(
+        socket,
+        &HelperChannelRequest {
+            request_id: format!(
+                "helper-plan-{}-{}",
+                std::process::id(),
+                SystemClock.now_unix()
+            ),
+            action: HelperChannelAction::Plan { op: op.clone() },
+        },
+        timeout_ms,
+        HELPER_SERVER_PEER_UID,
+    )
 }
 
-#[doc(hidden)]
+/// Test-only seam for in-process helper plan servers running as the test uid.
+#[cfg(feature = "test-seams")]
 pub fn helper_channel_plan_expecting_peer(
     socket: &Path,
     op: &HelperOp,
     timeout_ms: u64,
     expected_peer_uid: u32,
 ) -> Result<HelperChannelResponse, StageError> {
-    send_helper_request_expecting_peer(
+    send_helper_request_with_expected_peer(
         socket,
         &HelperChannelRequest {
             request_id: format!(
@@ -338,17 +369,30 @@ pub fn helper_channel_execute(
     op: &HelperOp,
     timeout_ms: u64,
 ) -> Result<HelperChannelResponse, StageError> {
-    helper_channel_execute_expecting_peer(socket, op, timeout_ms, 0)
+    send_helper_request_with_expected_peer(
+        socket,
+        &HelperChannelRequest {
+            request_id: format!(
+                "helper-exec-{}-{}",
+                std::process::id(),
+                SystemClock.now_unix()
+            ),
+            action: HelperChannelAction::Execute { op: op.clone() },
+        },
+        timeout_ms,
+        HELPER_SERVER_PEER_UID,
+    )
 }
 
-#[doc(hidden)]
+/// Test-only seam for in-process helper execute servers running as the test uid.
+#[cfg(feature = "test-seams")]
 pub fn helper_channel_execute_expecting_peer(
     socket: &Path,
     op: &HelperOp,
     timeout_ms: u64,
     expected_peer_uid: u32,
 ) -> Result<HelperChannelResponse, StageError> {
-    send_helper_request_expecting_peer(
+    send_helper_request_with_expected_peer(
         socket,
         &HelperChannelRequest {
             request_id: format!(

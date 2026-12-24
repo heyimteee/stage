@@ -1482,12 +1482,8 @@ pub fn execute_status(
                 request_id: format!("installer-status-{}", std::process::id()),
                 action: stage_core::helper::HelperChannelAction::Ping,
             };
-            let response = stage_macos::send_helper_request_expecting_peer(
-                &config.helper_socket_path,
-                &request,
-                5_000,
-                0,
-            )?;
+            let response =
+                stage_macos::send_helper_request(&config.helper_socket_path, &request, 5_000)?;
             validate_helper_ping_response(&response, config)
         })(),
     );
