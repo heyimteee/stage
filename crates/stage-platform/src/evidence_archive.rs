@@ -29,6 +29,11 @@ pub const EXPORT_MAX_JSON_BYTES: u64 = 8 * 1024 * 1024;
 const STREAM_READ_CHUNK_BYTES: usize = 32 * 1024;
 const STREAM_BLOCK_BYTES: usize = 32 * 1024;
 const STREAM_CARRY_BYTES: usize = 16 * 1024;
+/// Default validated cap on unflushed text held while looking for a safe cut.
+pub const STREAM_MAX_PENDING_BYTES_DEFAULT: usize = 1024 * 1024;
+const STREAM_MAX_PENDING_BYTES_MIN: usize =
+    STREAM_BLOCK_BYTES + STREAM_CARRY_BYTES + STREAM_READ_CHUNK_BYTES;
+const STREAM_MAX_PENDING_BYTES_MAX: usize = 64 * 1024 * 1024;
 const NDJSON_MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
 
 fn archive_error(code: ErrorCode, message: impl Into<String>) -> StageError {
@@ -60,6 +65,22 @@ pub struct ExportOptions {
     pub include_artifacts: bool,
     pub include_visual: bool,
     pub include_events: usize,
+    /// Cap on unflushed text held while streaming redaction (validated on use).
+    pub stream_max_pending_bytes: usize,
+}
+
+impl ExportOptions {
+    fn validate(&self) -> Result<(), StageError> {
+        if !(STREAM_MAX_PENDING_BYTES_MIN..=STREAM_MAX_PENDING_BYTES_MAX)
+            .contains(&self.stream_max_pending_bytes)
+        {
+            return Err(config_error(format!(
+                "stream_max_pending_bytes {} is outside {STREAM_MAX_PENDING_BYTES_MIN}..={STREAM_MAX_PENDING_BYTES_MAX}",
+                self.stream_max_pending_bytes
+            )));
+        }
+        Ok(())
+    }
 }
 
 impl Default for ExportOptions {
@@ -70,6 +91,7 @@ impl Default for ExportOptions {
             include_artifacts: false,
             include_visual: false,
             include_events: EXPORT_MAX_EVENTS_DEFAULT,
+            stream_max_pending_bytes: STREAM_MAX_PENDING_BYTES_DEFAULT,
         }
     }
 }
@@ -777,69 +799,172 @@ fn read_json_bounded(path: &Path, label: &str) -> Result<Vec<u8>, StageError> {
     Ok(bytes)
 }
 
-fn fold_safe_text(
-    text: &str,
-    redactor: &Redactor,
-    paths: Option<&BTreeMap<String, String>>,
-) -> String {
-    let rewritten = match paths {
-        Some(map) => rewrite_paths_in_text(text, map),
-        None => text.to_owned(),
-    };
-    redactor.scrub_str(&rewritten)
+/// Incremental scan that records positions where the pending text may be cut without
+/// changing the redaction result.
+///
+/// Every redaction rule is line-local, so a cut right after `\n` is always safe. Inside a
+/// line a cut is offered only at the start of a whitespace-separated token when: no quote is
+/// open (quoted values may contain spaces), the preceding token cannot be the key half of a
+/// `key value` / `key: value` / `bearer token` rule, and (checked at cut time) no literal
+/// needle (known secret, home path, rewritten path) straddles the position.
+#[derive(Default)]
+struct CutScan {
+    pos: usize,
+    in_dq: bool,
+    in_sq: bool,
+    in_ws: bool,
+    tok_start: Option<usize>,
+    prev_keyish: bool,
+    cuts: std::collections::VecDeque<usize>,
+}
+
+fn token_is_keyish(token: &[u8]) -> bool {
+    if matches!(token.last(), Some(b':' | b'=')) {
+        return true;
+    }
+    let lower = token.to_ascii_lowercase();
+    const WORDS: [&[u8]; 8] = [
+        b"password",
+        b"passwd",
+        b"secret",
+        b"token",
+        b"bearer",
+        b"authorization",
+        b"api",
+        b"key",
+    ];
+    WORDS
+        .iter()
+        .any(|word| lower.windows(word.len()).any(|window| window == *word))
+}
+
+impl CutScan {
+    fn advance(&mut self, pending: &[u8]) {
+        while self.pos < pending.len() {
+            let i = self.pos;
+            let byte = pending[i];
+            if byte == b'\n' {
+                if let Some(start) = self.tok_start.take() {
+                    self.prev_keyish = token_is_keyish(&pending[start..i]);
+                }
+                self.in_dq = false;
+                self.in_sq = false;
+                self.in_ws = true;
+                self.prev_keyish = false;
+                self.cuts.push_back(i + 1);
+            } else if byte.is_ascii_whitespace() {
+                if let Some(start) = self.tok_start.take() {
+                    self.prev_keyish = token_is_keyish(&pending[start..i]);
+                }
+                self.in_ws = true;
+            } else {
+                if self.tok_start.is_none() {
+                    if self.in_ws && !self.in_dq && !self.in_sq && !self.prev_keyish {
+                        self.cuts.push_back(i);
+                    }
+                    self.tok_start = Some(i);
+                }
+                self.in_ws = false;
+                match byte {
+                    b'"' => self.in_dq = !self.in_dq,
+                    b'\'' => self.in_sq = !self.in_sq,
+                    _ => {}
+                }
+            }
+            self.pos += 1;
+        }
+    }
+
+    fn rebase(&mut self, cut: usize) {
+        self.pos = self.pos.saturating_sub(cut);
+        self.tok_start = self.tok_start.map(|start| start.saturating_sub(cut));
+        while self.cuts.front().is_some_and(|front| *front <= cut) {
+            self.cuts.pop_front();
+        }
+        for entry in &mut self.cuts {
+            *entry -= cut;
+        }
+    }
 }
 
 struct StreamTextRedactor<'a> {
     redactor: &'a Redactor,
     paths: Option<&'a BTreeMap<String, String>>,
     pending: Vec<u8>,
+    scan: CutScan,
+    carried_names: BTreeSet<String>,
+    max_pending: usize,
+    needle_window: usize,
 }
 
 impl<'a> StreamTextRedactor<'a> {
-    fn new(redactor: &'a Redactor, paths: Option<&'a BTreeMap<String, String>>) -> Self {
+    fn new(
+        redactor: &'a Redactor,
+        paths: Option<&'a BTreeMap<String, String>>,
+        max_pending: usize,
+    ) -> Self {
+        let path_needle = paths
+            .map(|map| map.keys().map(String::len).max().unwrap_or(0))
+            .unwrap_or(0);
         Self {
             redactor,
             paths,
             pending: Vec::new(),
+            scan: CutScan::default(),
+            carried_names: BTreeSet::new(),
+            max_pending,
+            needle_window: redactor.max_literal_len().max(path_needle),
         }
     }
 
-    fn transform_counted(&self, text: &str, counts: &mut BTreeMap<String, u64>) -> String {
+    fn transform_counted(&mut self, text: &str, counts: &mut BTreeMap<String, u64>) -> String {
         let rewritten = match self.paths {
             Some(map) => rewrite_paths_in_text(text, map),
             None => text.to_owned(),
         };
-        let (out, local) = self.redactor.scrub_str_counted(&rewritten);
+        let (out, local) = self
+            .redactor
+            .scrub_str_counted_carrying(&rewritten, &mut self.carried_names);
         merge_counts(counts, local);
         out
     }
 
-    fn transform_plain(&self, text: &str) -> String {
-        fold_safe_text(text, self.redactor, self.paths)
+    /// True when a literal needle (which may contain whitespace) covers the cut position.
+    fn needle_straddles(&self, cut: usize) -> bool {
+        let reach = self.needle_window;
+        if reach == 0 {
+            return false;
+        }
+        let start = cut.saturating_sub(reach);
+        let end = (cut + reach).min(self.pending.len());
+        let window = String::from_utf8_lossy(&self.pending[start..end]).into_owned();
+        let split = cut - start;
+        let mut needles: Vec<&str> = self.redactor.literal_needles();
+        if let Some(map) = self.paths {
+            needles.extend(map.keys().map(String::as_str));
+        }
+        needles.iter().any(|needle| {
+            !needle.is_empty()
+                && window
+                    .match_indices(needle)
+                    .any(|(at, found)| at < split && at + found.len() > split)
+        })
     }
 
-    fn find_safe_cut(&self, candidate: usize) -> Option<usize> {
-        if let Some(index) = self.pending[..candidate]
-            .iter()
-            .rposition(|byte| *byte == b'\n')
-        {
-            return Some(index + 1);
+    fn next_cut(&mut self, candidate: usize) -> Option<usize> {
+        // Keep one cut at or below the candidate (the best) plus every later one.
+        while self.scan.cuts.len() > 1 && self.scan.cuts.get(1).is_some_and(|c| *c <= candidate) {
+            self.scan.cuts.pop_front();
         }
-        let whole = String::from_utf8_lossy(&self.pending);
-        let whole_out = self.transform_plain(&whole);
-        let mut cut = candidate.min(self.pending.len());
-        while cut > 0 {
-            let left = String::from_utf8_lossy(&self.pending[..cut]);
-            let right = String::from_utf8_lossy(&self.pending[cut..]);
-            let mut combined = self.transform_plain(&left);
-            combined.push_str(&self.transform_plain(&right));
-            if combined == whole_out {
-                return Some(cut);
-            }
-            let next = cut.saturating_sub(STREAM_CARRY_BYTES);
-            cut = if next >= cut { 0 } else { next };
+        let best = *self.scan.cuts.front()?;
+        if best == 0 || best > candidate {
+            return None;
         }
-        None
+        if self.needle_straddles(best) {
+            self.scan.cuts.pop_front();
+            return None;
+        }
+        Some(best)
     }
 
     fn push_bytes<W: Write>(
@@ -849,20 +974,25 @@ impl<'a> StreamTextRedactor<'a> {
         writer: &mut W,
     ) -> Result<(), StageError> {
         self.pending.extend_from_slice(chunk);
+        self.scan.advance(&self.pending);
         while self.pending.len() >= STREAM_BLOCK_BYTES + STREAM_CARRY_BYTES {
             let candidate = self.pending.len() - STREAM_CARRY_BYTES;
-            let Some(cut) = self.find_safe_cut(candidate) else {
+            let Some(cut) = self.next_cut(candidate) else {
                 break;
             };
-            if cut == 0 {
-                break;
-            }
             let left = String::from_utf8_lossy(&self.pending[..cut]).into_owned();
             let out = self.transform_counted(&left, counts);
             writer
                 .write_all(out.as_bytes())
                 .map_err(|error| archive_io_error("write streamed redacted text", error))?;
             self.pending.drain(..cut);
+            self.scan.rebase(cut);
+        }
+        if self.pending.len() > self.max_pending {
+            return Err(integrity_error(format!(
+                "text without a safe redaction boundary exceeds the validated size limit of {} bytes",
+                self.max_pending
+            )));
         }
         Ok(())
     }
@@ -890,9 +1020,10 @@ fn stream_text_redacted<R: Read, W: Write>(
     writer: &mut W,
     redactor: &Redactor,
     paths: Option<&BTreeMap<String, String>>,
+    max_pending: usize,
     counts: &mut BTreeMap<String, u64>,
 ) -> Result<(), StageError> {
-    let mut state = StreamTextRedactor::new(redactor, paths);
+    let mut state = StreamTextRedactor::new(redactor, paths, max_pending);
     let mut buffer = [0u8; STREAM_READ_CHUNK_BYTES];
     loop {
         let read = reader
@@ -1052,6 +1183,7 @@ struct ExportStreamContext<'a> {
     redactor: &'a Redactor,
     path_map: &'a BTreeMap<String, String>,
     now_unix: u64,
+    max_pending: usize,
 }
 
 enum ExportStreamKind {
@@ -1083,6 +1215,7 @@ struct ExportPlan {
     export_json: Value,
     path_map: BTreeMap<String, String>,
     now_unix: u64,
+    max_pending: usize,
 }
 
 struct MeasureWriter {
@@ -1190,6 +1323,7 @@ fn measure_export_stream(
                 &mut sink,
                 ctx.redactor,
                 Some(ctx.path_map),
+                ctx.max_pending,
                 counts,
             )?;
         }
@@ -1256,6 +1390,7 @@ fn write_export_stream<W: Write>(
                 &mut counted,
                 ctx.redactor,
                 Some(ctx.path_map),
+                ctx.max_pending,
                 &mut ignored_counts,
             )?;
         }
@@ -1322,6 +1457,7 @@ fn build_export_plan(
     redactor: &Redactor,
     now_unix: u64,
 ) -> Result<ExportPlan, StageError> {
+    options.validate()?;
     let verified = find_v2_bundle(evidence_root, run_id)?;
     let bundle_dir = verified.path.clone();
     let original_run_id = verified.run_id.clone();
@@ -1475,6 +1611,7 @@ fn build_export_plan(
         redactor,
         path_map: &path_map,
         now_unix: source_timestamp,
+        max_pending: options.stream_max_pending_bytes,
     };
     let mut measured: BTreeMap<String, (u64, String)> = BTreeMap::new();
     for (archive_path, entry) in &stream_entries {
@@ -1649,6 +1786,7 @@ fn build_export_plan(
         export_json,
         path_map,
         now_unix: source_timestamp,
+        max_pending: options.stream_max_pending_bytes,
     })
 }
 
@@ -1678,6 +1816,7 @@ fn write_export_plan<W: Write>(
         redactor,
         path_map: &plan.path_map,
         now_unix: plan.now_unix,
+        max_pending: plan.max_pending,
     };
     let mut seen = BTreeSet::new();
     for entry in &plan.entries {
@@ -2304,7 +2443,11 @@ pub fn import_evidence_archive(
                         })?;
                     } else {
                         store::write_atomic_private_stream(&destination, 0o600, |out| {
-                            let mut state = StreamTextRedactor::new(redactor, None);
+                            let mut state = StreamTextRedactor::new(
+                                redactor,
+                                None,
+                                STREAM_MAX_PENDING_BYTES_DEFAULT,
+                            );
                             let (_, sha) = stream.stream_entry(&path, size, |chunk| {
                                 state.push_bytes(chunk, &mut counts, out)
                             })?;
@@ -2691,4 +2834,106 @@ fn publish_staging_bundle(
         return Err(rollback_published_bundle(&destination, error));
     }
     Ok(destination)
+}
+
+#[cfg(test)]
+mod stream_redaction_tests {
+    use super::*;
+
+    const SECRET: &str = "correct horse battery staple";
+
+    fn redactor() -> Redactor {
+        Redactor::for_single_user("local-user", "/tmp/local-home")
+            .with_known_secrets(&[String::from(SECRET)])
+    }
+
+    fn stream(text: &str, redactor: &Redactor, max_pending: usize) -> Result<String, StageError> {
+        let mut out = Vec::new();
+        let mut counts = BTreeMap::new();
+        stream_text_redacted(
+            &mut text.as_bytes(),
+            &mut out,
+            redactor,
+            None,
+            max_pending,
+            &mut counts,
+        )?;
+        Ok(String::from_utf8(out).unwrap())
+    }
+
+    /// Text whose first cut candidate (`BLOCK` bytes in) lands exactly after `head`.
+    fn boundary_text(head: &str, tail: &str) -> String {
+        let mut filler = STREAM_BLOCK_BYTES - head.len();
+        let mut text = String::new();
+        if filler % 2 == 1 {
+            text.push_str("aa\n");
+            filler -= 3;
+        }
+        text.push_str(&"a\n".repeat(filler / 2));
+        text.push_str(head);
+        assert_eq!(text.len(), STREAM_BLOCK_BYTES);
+        text.push_str(tail);
+        let mut rest = STREAM_BLOCK_BYTES + STREAM_CARRY_BYTES - text.len();
+        if rest % 2 == 1 {
+            text.push_str("bb\n");
+            rest -= 3;
+        }
+        text.push_str(&"b\n".repeat(rest / 2));
+        assert_eq!(text.len(), STREAM_BLOCK_BYTES + STREAM_CARRY_BYTES);
+        text
+    }
+
+    #[test]
+    fn cut_exactly_at_a_newline_never_splits_a_multi_line_rule() {
+        let redactor = redactor();
+        let cases = [
+            ("Password:\n", "hunter2\n"),
+            ("api key\n", "sk_not_matched_but_value_x9\n"),
+            ("Authorization: Bearer\n", "tok_ABCDEF123456\n"),
+            ("bearer\n", "tok_ABCDEF123456\n"),
+            ("secret = \n", "hunter2\n"),
+            ("token \n", "hunter2\n"),
+        ];
+        for (head, tail) in cases {
+            let text = boundary_text(head, tail);
+            let streamed = stream(&text, &redactor, STREAM_MAX_PENDING_BYTES_DEFAULT).unwrap();
+            let whole = redactor.scrub_str(&text);
+            assert_eq!(
+                streamed, whole,
+                "streamed differs from whole-text for {head:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn single_line_text_streams_with_straddling_secret_and_bounded_pending() {
+        let redactor = redactor();
+        let word = "lorem ipsum dolor sit amet ";
+        let mut text = String::new();
+        // A multi-MB single line; the multi-word secret recurs so some occurrence straddles
+        // every kind of candidate cut.
+        while text.len() < 3 * 1024 * 1024 {
+            text.push_str(word);
+            if text.len().is_multiple_of(7) || text.len().is_multiple_of(5) {
+                text.push_str(SECRET);
+                text.push(' ');
+            }
+        }
+        let streamed = stream(&text, &redactor, STREAM_MAX_PENDING_BYTES_DEFAULT).unwrap();
+        assert_eq!(streamed, redactor.scrub_str(&text));
+        assert!(!streamed.contains(SECRET));
+    }
+
+    #[test]
+    fn no_safe_cut_is_a_bounded_size_limit_error() {
+        let redactor = redactor();
+        let mut text = String::from("token=");
+        text.push_str(&"x".repeat(3 * 1024 * 1024));
+        let error = stream(&text, &redactor, 256 * 1024).unwrap_err();
+        assert!(
+            error.message.contains("validated size limit"),
+            "{}",
+            error.message
+        );
+    }
 }

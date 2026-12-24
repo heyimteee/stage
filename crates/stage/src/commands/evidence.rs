@@ -181,6 +181,7 @@ pub(crate) fn cmd_evidence(
                 include_artifacts: *include_artifacts,
                 include_visual: *include_visual,
                 include_events: *include_events,
+                ..stage_platform::evidence_archive::ExportOptions::default()
             };
             let export = stage_platform::evidence_archive::write_export_file(
                 &evidence_root,

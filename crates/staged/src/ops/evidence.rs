@@ -422,6 +422,7 @@ pub(crate) fn handle_evidence_export(
             include_artifacts,
             include_visual,
             include_events,
+            ..evidence_archive::ExportOptions::default()
         };
         if let Some(path) = &out_path {
             evidence_archive::write_export_file_counted(

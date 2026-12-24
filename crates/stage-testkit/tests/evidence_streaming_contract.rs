@@ -162,6 +162,7 @@ fn metadata(run_id: &str) -> stage_core::mode::ModeMetadata {
 }
 
 const SECRET: &str = "stream-secret-canary-0123456789";
+const SPACED_SECRET: &str = "spaced secret canary phrase";
 
 fn write_large_fixture(staging_dir: &Path, log_bytes: usize, ndjson_lines: usize) -> (u64, u64) {
     let logs_dir = staging_dir.join("logs/tests");
@@ -180,6 +181,26 @@ fn write_large_fixture(staging_dir: &Path, log_bytes: usize, ndjson_lines: usize
     }
     log.flush().unwrap();
     drop(log);
+
+    // One multi-MB line with no newline: the secrets recur at every kind of offset, so some
+    // straddle every candidate cut.
+    let one_path = logs_dir.join("oneline.log");
+    let mut one = BufWriter::new(File::create(&one_path).unwrap());
+    let mut one_written = 0u64;
+    let mut word = 0u64;
+    while one_written < 3 * 1024 * 1024 {
+        let text = match word % 997 {
+            0 => format!("token={SECRET} "),
+            1 => format!("{SPACED_SECRET} "),
+            _ => String::from("alpha beta gamma delta "),
+        };
+        one.write_all(text.as_bytes()).unwrap();
+        one_written += text.len() as u64;
+        word += 1;
+    }
+    one.flush().unwrap();
+    drop(one);
+    log_written += one_written;
 
     let nd_path = staging_dir.join("logs/tests/huge.ndjson");
     let mut ndjson = BufWriter::new(File::create(&nd_path).unwrap());
@@ -217,7 +238,7 @@ fn export_and_import_stream_large_text_archive_with_bounded_peak_heap() {
         Selection::default(),
     );
     let redactor = Redactor::for_single_user("local-user", "/tmp/local-home")
-        .with_known_secrets(&[String::from(SECRET)]);
+        .with_known_secrets(&[String::from(SECRET), String::from(SPACED_SECRET)]);
     let writer = BundleWriter::create(&root.0, run_id, ModeId::Twin, &run, &redactor).unwrap();
     let meta = metadata(run_id);
     let provenance = Provenance::new(run_id, "0.1.0", "sha256:manifest", None, None);
@@ -252,7 +273,10 @@ fn export_and_import_stream_large_text_archive_with_bounded_peak_heap() {
         .unwrap();
     let (log_bytes, ndjson_bytes) = write_large_fixture(writer.staging_dir(), 2 * 1024 * 1024, 300);
     let total_text = log_bytes + ndjson_bytes;
-    assert!(total_text > 4 * 1024 * 1024, "{total_text}");
+    assert!(
+        total_text >= 10 * PEAK_BOUND_BYTES as u64,
+        "fixture must be at least 10x the peak bound: {total_text}"
+    );
     let cleanup = CleanupReport::not_required();
     let verdict = Verdict::new(
         &run,
@@ -310,13 +334,21 @@ fn export_and_import_stream_large_text_archive_with_bounded_peak_heap() {
         .join(imported["run_id"].as_str().unwrap());
     let verified = verify_bundle(&imported_dir).unwrap();
     assert_eq!(verified.result, RunResult::Pass);
-    for relative in ["logs/tests/huge.log", "logs/tests/huge.ndjson"] {
+    for relative in [
+        "logs/tests/huge.log",
+        "logs/tests/huge.ndjson",
+        "logs/tests/oneline.log",
+    ] {
         let file = File::open(imported_dir.join(relative)).unwrap();
         let reader = BufReader::new(file);
         let mut saw_redacted = false;
         for line in reader.lines() {
             let line = line.unwrap();
             assert!(!line.contains(SECRET), "leaked secret in {relative}");
+            assert!(
+                !line.contains(SPACED_SECRET),
+                "leaked spaced secret in {relative}"
+            );
             assert!(
                 !line.contains("/tmp/local-home"),
                 "leaked home in {relative}"

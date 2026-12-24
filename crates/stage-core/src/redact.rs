@@ -24,13 +24,15 @@ pub struct Redactor {
 
 fn bearer_header_re() -> Option<&'static Regex> {
     static RE: OnceLock<Option<Regex>> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?i)(authorization\s*[:=]\s*bearer\s+)[A-Za-z0-9._~+/=-]+").ok())
-        .as_ref()
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)(authorization[^\S\n]*[:=][^\S\n]*bearer[^\S\n]+)[A-Za-z0-9._~+/=-]+").ok()
+    })
+    .as_ref()
 }
 
 fn bearer_any_re() -> Option<&'static Regex> {
     static RE: OnceLock<Option<Regex>> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]+").ok())
+    RE.get_or_init(|| Regex::new(r"(?i)\bbearer[^\S\n]+[A-Za-z0-9._~+/=-]+").ok())
         .as_ref()
 }
 
@@ -43,7 +45,7 @@ fn sk_secret_re() -> Option<&'static Regex> {
 fn secret_kv_re() -> Option<&'static Regex> {
     static RE: OnceLock<Option<Regex>> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r#"(?i)\b([A-Za-z0-9_-]*(?:password|passwd|secret|token)[A-Za-z0-9_-]*)("?)(\s*[:=]\s*|\s+)("[^"]*"|'[^']*'|[^\s,;}\]]+)"#)
+        Regex::new(r#"(?i)\b([A-Za-z0-9_-]*(?:password|passwd|secret|token)[A-Za-z0-9_-]*)("?)([^\S\n]*[:=][^\S\n]*|[^\S\n]+)("[^"\n]*"|'[^'\n]*'|[^\s,;}\]]+)"#)
             .ok()
     })
     .as_ref()
@@ -52,7 +54,7 @@ fn secret_kv_re() -> Option<&'static Regex> {
 fn api_key_re() -> Option<&'static Regex> {
     static RE: OnceLock<Option<Regex>> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r#"(?i)\b(x[-_]?api[-_]?key|api[ _-]?key|apikey)\b("?)(\s*[:=]\s*|\s+)("[^"]*"|'[^']*'|[^\s,;}\]]+)"#)
+        Regex::new(r#"(?i)\b(x[-_]?api[-_]?key|api[ _-]?key|apikey)\b("?)([^\S\n]*[:=][^\S\n]*|[^\S\n]+)("[^"\n]*"|'[^'\n]*'|[^\s,;}\]]+)"#)
             .ok()
     })
     .as_ref()
@@ -256,16 +258,37 @@ impl Redactor {
     }
 
     pub fn with_known_secrets(mut self, secrets: &[String]) -> Self {
+        // Every redaction rule is line-local (no pattern or literal contains `\n`), which is
+        // what makes per-line and whole-text scrubbing identical. A multi-line secret is
+        // therefore registered line by line.
         self.known_secrets.extend(
             secrets
                 .iter()
-                .map(|secret| secret.trim().to_owned())
-                .filter(|secret| !secret.is_empty()),
+                .flat_map(|secret| secret.lines())
+                .map(|line| line.trim().to_owned())
+                .filter(|line| !line.is_empty()),
         );
         self.known_secrets
             .sort_by_key(|secret| std::cmp::Reverse(secret.len()));
         self.known_secrets.dedup();
         self
+    }
+
+    /// Literal strings (known secrets, home paths) this redactor replaces verbatim.
+    pub fn literal_needles(&self) -> Vec<&str> {
+        self.known_secrets
+            .iter()
+            .chain(self.home_paths.iter())
+            .map(String::as_str)
+            .collect()
+    }
+
+    pub fn max_literal_len(&self) -> usize {
+        self.literal_needles()
+            .iter()
+            .map(|needle| needle.len())
+            .max()
+            .unwrap_or(0)
     }
 
     pub fn scrub_str(&self, text: &str) -> String {
@@ -319,10 +342,30 @@ impl Redactor {
             .collect()
     }
 
+    /// Scrub one block of a larger text. Account names discovered through `/Users/<name>` or
+    /// `/home/<name>` paths are recorded in `carried_names` and redacted in this and every
+    /// later block; names are never redacted retroactively in blocks already emitted.
+    pub fn scrub_str_counted_carrying(
+        &self,
+        text: &str,
+        carried_names: &mut std::collections::BTreeSet<String>,
+    ) -> (String, BTreeMap<String, u64>) {
+        self.scrub_inner(text, &[], Some(carried_names))
+    }
+
     fn scrub_str_counted_with_extra(
         &self,
         text: &str,
         extra_users: &[Regex],
+    ) -> (String, BTreeMap<String, u64>) {
+        self.scrub_inner(text, extra_users, None)
+    }
+
+    fn scrub_inner(
+        &self,
+        text: &str,
+        extra_users: &[Regex],
+        mut carried: Option<&mut std::collections::BTreeSet<String>>,
     ) -> (String, BTreeMap<String, u64>) {
         let mut counts = BTreeMap::new();
         let mut out = text.to_owned();
@@ -340,8 +383,8 @@ impl Redactor {
                 *counts.entry(String::from("home_path")).or_insert(0) += occurrences;
             }
         }
+        let mut discovered_users = Vec::new();
         if let Some(path_re) = generic_user_path_re() {
-            let mut discovered_users = Vec::new();
             let replaced = path_re.replace_all(&out, |caps: &regex::Captures| {
                 let path = &caps[0];
                 let name = &caps[1];
@@ -359,13 +402,17 @@ impl Redactor {
                 *counts.entry(String::from("generic_user_path")).or_insert(0) +=
                     occurrences.max(1) as u64;
             }
-            for name in discovered_users {
-                if let Ok(re) = Regex::new(&format!(r"(?i)\b{}\b", regex::escape(&name))) {
-                    if re.is_match(&out) {
-                        let found = re.find_iter(&out).count() as u64;
-                        out = re.replace_all(&out, "<USER>").into_owned();
-                        *counts.entry(String::from("user")).or_insert(0) += found;
-                    }
+        }
+        if let Some(carry) = carried.as_mut() {
+            carry.extend(discovered_users.iter().cloned());
+            discovered_users = carry.iter().cloned().collect();
+        }
+        for name in discovered_users {
+            if let Ok(re) = Regex::new(&format!(r"(?i)\b{}\b", regex::escape(&name))) {
+                if re.is_match(&out) {
+                    let found = re.find_iter(&out).count() as u64;
+                    out = re.replace_all(&out, "<USER>").into_owned();
+                    *counts.entry(String::from("user")).or_insert(0) += found;
                 }
             }
         }
