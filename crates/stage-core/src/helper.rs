@@ -189,6 +189,34 @@ pub fn valid_golden_home_tag(tag: &str) -> bool {
             .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_'))
 }
 
+fn valid_account_display_name(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value.trim() == value
+        && value
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, ' ' | '.' | '\'' | '-' | '_'))
+}
+
+fn valid_profile_hash(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_'))
+}
+
+fn valid_tcc_bundle_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 255
+        && !value.starts_with('.')
+        && !value.ends_with('.')
+        && !value.contains("..")
+        && value
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-'))
+}
+
 pub fn is_protected_label(label: &str) -> bool {
     PROTECTED_LABELS.contains(&label)
 }
@@ -280,6 +308,15 @@ pub fn helper_op_kind(op: &HelperOp) -> &'static str {
 /// Digest of the helper allowlist/policy contract. Approval records pin this so a policy change
 /// invalidates previously issued approvals.
 pub const HELPER_POLICY_VERSION: &str = "stage-helper-policy-v1";
+
+/// Root-private approval store and its persistent flock companion (never unlinked).
+pub fn helper_approval_store_path(state_dir: &std::path::Path) -> std::path::PathBuf {
+    state_dir.join("helper-approvals.json")
+}
+
+pub fn helper_approval_lock_path(state_dir: &std::path::Path) -> std::path::PathBuf {
+    state_dir.join("helper-approvals.lock")
+}
 pub const HELPER_APPROVAL_TTL_SECS: u64 = 600;
 
 pub fn helper_policy_digest() -> String {
@@ -416,62 +453,95 @@ impl HelperApprovalRequest {
         }
     }
 
+    /// Re-derive every display field from `op` with the same shared plan builder the helper
+    /// executes from, and refuse any stored prose/metadata drift.
+    pub fn rederive_verified(&self) -> std::result::Result<Self, String> {
+        let plan = preview_helper_op(self.op.clone(), self.requested_at_unix, None)
+            .map_err(|error| format!("re-derive helper approval plan: {error}"))?;
+        let expected = Self::from_plan(&self.op, &plan, self.requested_at_unix);
+        if self.digest != expected.digest
+            || self.policy_version != expected.policy_version
+            || self.policy_digest != expected.policy_digest
+            || self.op_kind != expected.op_kind
+            || self.target_account != expected.target_account
+            || self.target_uid != expected.target_uid
+            || self.summary != expected.summary
+            || self.effects != expected.effects
+            || self.argv != expected.argv
+            || self.expires_at_unix != expected.expires_at_unix
+        {
+            return Err(String::from(
+                "stored approval request differs from the re-derived operation plan",
+            ));
+        }
+        Ok(expected)
+    }
+
     /// Shared human-readable rendering used by both the requesting CLI and the passworded
-    /// installer approve confirmation.
+    /// installer approve confirmation. Every dynamic value is escaped so control/bidi characters
+    /// cannot inject terminal commands or spoof prompt lines.
     pub fn render_summary(&self) -> String {
+        fn escape(value: &str) -> String {
+            let mut out = String::new();
+            for ch in value.chars() {
+                let code = u32::from(ch);
+                let forbidden_format = matches!(
+                    code,
+                    0x200E
+                        | 0x200F
+                        | 0x2028
+                        | 0x2029
+                        | 0x202A..=0x202E
+                        | 0x2066..=0x2069
+                        | 0xFEFF
+                );
+                if ch.is_control() || forbidden_format {
+                    out.push_str(&format!("\\u{{{code:x}}}"));
+                } else {
+                    out.push(ch);
+                }
+            }
+            out
+        }
+        fn joined(values: &[String]) -> String {
+            if values.is_empty() {
+                String::from("<none>")
+            } else {
+                escape(&values.join(", "))
+            }
+        }
         let mut out = String::new();
-        out.push_str(&format!("Approval request {}\n", self.digest));
+        out.push_str(&format!("Approval request {}\n", escape(&self.digest)));
         out.push_str(&format!(
             "  operation: {} ({})\n",
-            self.op_kind,
-            serde_json::to_string(&self.op).unwrap_or_else(|_| String::from("{}"))
+            escape(&self.op_kind),
+            escape(&serde_json::to_string(&self.op).unwrap_or_else(|_| String::from("{}")))
         ));
         out.push_str(&format!(
             "  target account: {}\n",
-            self.target_account.as_deref().unwrap_or("<none>")
+            escape(self.target_account.as_deref().unwrap_or("<none>"))
         ));
         out.push_str(&format!("  target uid: {}\n", self.target_uid));
-        out.push_str(&format!("  summary: {}\n", self.summary));
+        out.push_str(&format!("  summary: {}\n", escape(&self.summary)));
         out.push_str("  effects:\n");
-        out.push_str(&format!(
-            "    users: {}\n",
-            if self.effects.users.is_empty() {
-                String::from("<none>")
-            } else {
-                self.effects.users.join(", ")
-            }
-        ));
-        out.push_str(&format!(
-            "    files: {}\n",
-            if self.effects.files.is_empty() {
-                String::from("<none>")
-            } else {
-                self.effects.files.join(", ")
-            }
-        ));
+        out.push_str(&format!("    users: {}\n", joined(&self.effects.users)));
+        out.push_str(&format!("    files: {}\n", joined(&self.effects.files)));
         out.push_str(&format!(
             "    launchd_labels: {}\n",
-            if self.effects.launchd_labels.is_empty() {
-                String::from("<none>")
-            } else {
-                self.effects.launchd_labels.join(", ")
-            }
+            joined(&self.effects.launchd_labels)
         ));
         out.push_str(&format!(
             "    privileges: {}\n",
-            if self.effects.privileges.is_empty() {
-                String::from("<none>")
-            } else {
-                self.effects.privileges.join(", ")
-            }
+            joined(&self.effects.privileges)
         ));
         out.push_str(&format!(
             "  argv: {}\n",
-            serde_json::to_string(&self.argv).unwrap_or_else(|_| String::from("[]"))
+            escape(&serde_json::to_string(&self.argv).unwrap_or_else(|_| String::from("[]")))
         ));
         out.push_str(&format!(
             "  policy: {} ({})\n",
-            self.policy_version, self.policy_digest
+            escape(&self.policy_version),
+            escape(&self.policy_digest)
         ));
         out.push_str(&format!("  expires_at_unix: {}\n", self.expires_at_unix));
         out.push_str("  confirmation: type the approval digest at /dev/tty\n");
@@ -1021,6 +1091,26 @@ fn build_helper_plan(
             )]));
         }
     }
+    match &op {
+        HelperOp::CreateStageAccount { full_name, .. }
+            if !valid_account_display_name(full_name) =>
+        {
+            return Err(Error::Refused(vec![format!(
+                "invalid account full name {full_name:?} (1-128 printable ASCII letters/digits/spaces . ' - _)"
+            )]));
+        }
+        HelperOp::SeedGoldenHome { profile_hash, .. } if !valid_profile_hash(profile_hash) => {
+            return Err(Error::Refused(vec![format!(
+                "invalid profile hash {profile_hash:?} (1-128 ASCII letters/digits . - _)"
+            )]));
+        }
+        HelperOp::SeedTccApproval { bundle_id, .. } if !valid_tcc_bundle_id(bundle_id) => {
+            return Err(Error::Refused(vec![format!(
+                "invalid TCC bundle_id {bundle_id:?} (1-255 ASCII reverse-DNS letters/digits . -)"
+            )]));
+        }
+        _ => {}
+    }
     if let HelperOp::SeedGoldenHome {
         prelogin_disable_labels,
         ..
@@ -1061,11 +1151,6 @@ fn build_helper_plan(
         if !TCC_SERVICES.contains(&service.as_str()) {
             return Err(Error::Refused(vec![format!(
                 "unknown TCC service '{service}' (allowed: accessibility, listen_event, screen_capture)"
-            )]));
-        }
-        if bundle_id.trim().is_empty() {
-            return Err(Error::Refused(vec![String::from(
-                "TCC approval bundle_id must not be empty",
             )]));
         }
         if PROTECTED_BUNDLES.contains(&bundle_id.as_str()) {
@@ -1707,6 +1792,88 @@ mod tests {
                 ],
             ]
         );
+    }
+
+    #[test]
+    fn approval_owner_fields_reject_ansi_bidi_and_invalid_charsets() {
+        for full_name in [
+            "Stage \u{1b}[31mRed",
+            "Stage \u{202e}spoof",
+            "Stage\u{0007}Bell",
+            "Stage / Name",
+            "",
+        ] {
+            let op = HelperOp::CreateStageAccount {
+                account: String::from("stageaccount"),
+                uid: 502,
+                full_name: full_name.to_owned(),
+                admin: false,
+            };
+            assert!(
+                preview_helper_op(op, 100, None).is_err(),
+                "full_name {full_name:?} must be refused"
+            );
+        }
+        for profile in ["bad\u{1b}", "bad\u{202e}", "", "bad/hash"] {
+            let op = HelperOp::SeedGoldenHome {
+                account: String::from("stageaccount"),
+                uid: 502,
+                profile_hash: profile.to_owned(),
+                prelogin_disable_labels: Vec::new(),
+            };
+            assert!(
+                preview_helper_op(op, 100, None).is_err(),
+                "profile_hash {profile:?} must be refused"
+            );
+        }
+        for bundle in [
+            "com.\u{1b}bad",
+            "com.\u{202e}bad",
+            "",
+            ".com.example",
+            "com..example",
+        ] {
+            let op = HelperOp::SeedTccApproval {
+                account: String::from("stageaccount"),
+                uid: 502,
+                service: String::from("accessibility"),
+                bundle_id: bundle.to_owned(),
+            };
+            assert!(
+                preview_helper_op(op, 100, None).is_err(),
+                "bundle_id {bundle:?} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn approval_render_and_rederive_reject_tampered_plan_and_escape_controls() {
+        let op = HelperOp::CreateStageAccount {
+            account: String::from("stageaccount"),
+            uid: 502,
+            full_name: String::from("Stage Account"),
+            admin: true,
+        };
+        let plan = preview_helper_op(op.clone(), 100, None).unwrap();
+        let request = HelperApprovalRequest::from_plan(&op, &plan, 100);
+        assert_eq!(request.rederive_verified().unwrap(), request);
+        let mut tampered = request.clone();
+        tampered.summary = String::from("injected summary");
+        assert!(tampered.rederive_verified().is_err());
+        let mut tampered_argv = request.clone();
+        tampered_argv.argv.push(String::from("--extra"));
+        assert!(tampered_argv.rederive_verified().is_err());
+
+        let mut malicious = request;
+        malicious.summary = String::from("safe\u{1b}[2J\u{202e}spoof");
+        malicious.effects.users = vec![String::from("user\u{0007}bell")];
+        let rendered = malicious.render_summary();
+        assert!(!rendered.contains('\u{1b}'), "{rendered}");
+        assert!(!rendered.contains('\u{202e}'), "{rendered}");
+        assert!(!rendered.contains('\u{0007}'), "{rendered}");
+        assert!(rendered.contains("\\u{1b}[2J"), "{rendered}");
+        assert!(rendered.contains("\\u{202e}"), "{rendered}");
+        assert!(rendered.contains("\\u{7}"), "{rendered}");
     }
 
     #[test]

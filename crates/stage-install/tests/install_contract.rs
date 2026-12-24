@@ -866,6 +866,80 @@ fn approve_loads_pending_plan_requires_tty_digest_and_consumes_pending() {
 }
 
 #[test]
+fn approve_refuses_tampered_stored_summary_effects_argv_or_expiry() {
+    let root = TempRoot::new("approve-tamper");
+    let state_dir = root.join("state");
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::create_dir_all(&state_dir).unwrap();
+    std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let uid = stage_platform::unix::current_uid().unwrap();
+    let op = stage_core::helper::HelperOp::CreateStageAccount {
+        account: String::from("stageaccount"),
+        uid: 503,
+        full_name: String::from("Stage Account"),
+        admin: true,
+    };
+    let preview = stage_core::helper::preview_helper_op(op.clone(), 1_000, None).unwrap();
+    let pending = stage_core::helper::HelperApprovalRequest::from_plan(&op, &preview, 1_000);
+    let digest = pending.digest.clone();
+    let store_path = state_dir.join("helper-approvals.json");
+    for (name, mutate) in [
+        (
+            "summary",
+            (|request: &mut stage_core::helper::HelperApprovalRequest| {
+                request.summary = String::from("tampered summary");
+            }) as fn(&mut stage_core::helper::HelperApprovalRequest),
+        ),
+        ("effects", |request| {
+            request.effects.users.push(String::from("other"));
+        }),
+        ("argv", |request| {
+            request.argv.push(String::from("--extra"));
+        }),
+        ("expiry", |request| {
+            request.expires_at_unix = 9_999;
+        }),
+        ("op-kind", |request| {
+            request.op_kind = String::from("other-op");
+        }),
+    ] {
+        let mut tampered = pending.clone();
+        mutate(&mut tampered);
+        let store = stage_core::helper::HelperApprovalStore {
+            schema_version: 1,
+            records: Vec::new(),
+            pending: vec![tampered],
+        };
+        std::fs::write(&store_path, serde_json::to_string_pretty(&store).unwrap()).unwrap();
+        std::fs::set_permissions(&store_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let error = stage_install::load_pending_approval_request_in_state_dir(
+            &state_dir, &digest, 1_000, uid,
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.code,
+            ErrorCode::PolicyApprovalRequired,
+            "{name}: {error:?}"
+        );
+        assert_eq!(
+            error.details["reason"], "pending_approval_drift",
+            "{name}: {error:?}"
+        );
+        let error =
+            stage_install::approve_digest_in_state_dir(&state_dir, &digest, 501, 1_000, uid)
+                .unwrap_err();
+        assert_eq!(
+            error.code,
+            ErrorCode::PolicyApprovalRequired,
+            "{name}: {error:?}"
+        );
+        let after: stage_core::helper::HelperApprovalStore =
+            serde_json::from_str(&std::fs::read_to_string(&store_path).unwrap()).unwrap();
+        assert!(after.records.is_empty(), "{name} must not write approval");
+    }
+}
+
+#[test]
 fn explicit_config_layout_check_requires_root_owned_read_only_metadata() {
     let root = TempRoot::new("explicit-layout");
     let config = fixture_config(&root);

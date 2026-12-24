@@ -531,7 +531,23 @@ pub fn load_pending_approval_request_in_state_dir(
         )
         .with_details(serde_json::json!({"reason": "pending_request_digest_mismatch"})));
     }
-    Ok(request.clone())
+    let canonical = request.rederive_verified().map_err(|message| {
+        StageError::new(
+            ErrorCode::PolicyApprovalRequired,
+            Phase::Preflight,
+            format!("pending approval request failed plan re-derivation: {message}"),
+        )
+        .with_details(serde_json::json!({"reason": "pending_approval_drift"}))
+    })?;
+    if !canonical.digest.eq_ignore_ascii_case(&digest) {
+        return Err(StageError::new(
+            ErrorCode::PolicyApprovalRequired,
+            Phase::Preflight,
+            "pending approval request re-derived a different digest",
+        )
+        .with_details(serde_json::json!({"reason": "pending_approval_drift"})));
+    }
+    Ok(canonical)
 }
 
 /// Write a single-use approval bound to `digest` into the root-private helper store. Only
