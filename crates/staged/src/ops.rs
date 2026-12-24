@@ -4260,7 +4260,7 @@ fn handle_input(
                 })?
         }
     };
-    let now = Instant::now();
+    let now_ms = inner.clock.monotonic_ms();
     {
         let max = inner.config.limits.max_input_ops_per_sec as usize;
         let mut times = inner
@@ -4268,7 +4268,7 @@ fn handle_input(
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         while let Some(front) = times.front() {
-            if now.duration_since(*front) >= Duration::from_secs(1) {
+            if now_ms.saturating_sub(*front) >= 1000 {
                 times.pop_front();
             } else {
                 break;
@@ -4277,11 +4277,7 @@ fn handle_input(
         if times.len() >= max.max(1) {
             let retry_after_ms = times
                 .front()
-                .map(|front| {
-                    1000u64
-                        .saturating_sub(now.duration_since(*front).as_millis() as u64)
-                        .max(1)
-                })
+                .map(|front| 1000u64.saturating_sub(now_ms.saturating_sub(*front)).max(1))
                 .unwrap_or(1000);
             let mut error = request_error(
                 ErrorCode::DaemonRateLimited,
@@ -4298,7 +4294,7 @@ fn handle_input(
             });
             return Err(error);
         }
-        times.push_back(now);
+        times.push_back(now_ms);
     }
     let (mode, engine) = engine_for_runtime(inner, &stage)?;
     let runtime = engine.lifecycle_status(&stage)?;

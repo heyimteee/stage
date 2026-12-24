@@ -91,13 +91,18 @@ fn kill_9_restart_reconciles_persisted_run_without_duplicate_side_effects() {
     fs::write(project.join("fixtures/profile/prefs.txt"), "seed\n").unwrap();
     let counter = root.join("counter.txt");
     let started = root.join("started.pipe");
-    let mkfifo = Command::new("mkfifo").arg(&started).status().unwrap();
+    let release = root.join("release.pipe");
+    let mkfifo = Command::new("mkfifo")
+        .arg(&started)
+        .arg(&release)
+        .status()
+        .unwrap();
     assert!(mkfifo.success(), "mkfifo failed");
     let pid_file = root.join("pid.txt");
     let script = project.join("tests/slow.sh");
     fs::write(
         &script,
-        "#!/bin/sh\nset -eu\necho $$ > \"$PID_FILE\"\necho start >> \"$COUNTER_FILE\"\necho started > \"$MARKER_FILE\"\nsleep 5\necho done >> \"$COUNTER_FILE\"\n",
+        "#!/bin/sh\nset -eu\necho $$ > \"$PID_FILE\"\necho start >> \"$COUNTER_FILE\"\necho started > \"$MARKER_FILE\"\nIFS= read -r _line < \"$RELEASE_FILE\"\necho done >> \"$COUNTER_FILE\"\n",
     )
     .unwrap();
     fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
@@ -117,6 +122,7 @@ environment:
     COUNTER_FILE: {}
     MARKER_FILE: {}
     PID_FILE: {}
+    RELEASE_FILE: {}
 tests:
   - name: slow
     run: ./tests/slow.sh
@@ -124,7 +130,8 @@ tests:
 "#,
         counter.to_string_lossy(),
         started.to_string_lossy(),
-        pid_file.to_string_lossy()
+        pid_file.to_string_lossy(),
+        release.to_string_lossy()
     );
     let stagefile = project.join("Stagefile.yaml");
     fs::write(&stagefile, yaml).unwrap();
@@ -162,6 +169,7 @@ tests:
     let mut started_line = String::new();
     pipe.read_to_string(&mut started_line).unwrap();
     assert_eq!(started_line.trim(), "started");
+    let mut orphan = OrphanScriptGuard::new(pid_file.clone());
     child.kill().unwrap();
     let _ignored = child.wait();
 
@@ -274,7 +282,63 @@ tests:
         !text.contains("done"),
         "orphaned script completed after restart: {text:?}"
     );
+    orphan.release(&release, &counter);
+    let released = fs::read_to_string(&counter).unwrap_or_default();
+    assert!(
+        released.contains("done"),
+        "released orphaned script must complete: {released:?}"
+    );
     let _ignored = child2.kill();
     let _ignored = child2.wait();
     let _ignored = fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700));
+}
+
+struct OrphanScriptGuard {
+    pid_file: std::path::PathBuf,
+    released: bool,
+}
+
+impl OrphanScriptGuard {
+    fn new(pid_file: std::path::PathBuf) -> Self {
+        Self {
+            pid_file,
+            released: false,
+        }
+    }
+
+    fn release(&mut self, release_pipe: &Path, counter: &Path) {
+        let mut pipe = fs::OpenOptions::new()
+            .write(true)
+            .open(release_pipe)
+            .unwrap();
+        pipe.write_all(b"release\n").unwrap();
+        drop(pipe);
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while !fs::read_to_string(counter)
+            .map(|text| text.contains("done"))
+            .unwrap_or(false)
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "released orphaned script did not finish"
+            );
+            std::thread::yield_now();
+        }
+        self.released = true;
+    }
+}
+
+impl Drop for OrphanScriptGuard {
+    fn drop(&mut self) {
+        if self.released {
+            return;
+        }
+        let Ok(text) = fs::read_to_string(&self.pid_file) else {
+            return;
+        };
+        let Ok(pid) = text.trim().parse::<u32>() else {
+            return;
+        };
+        let _ignored = Command::new("kill").arg(pid.to_string()).status();
+    }
 }

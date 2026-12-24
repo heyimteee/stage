@@ -268,6 +268,7 @@ fn stagefile(counter: &Path, extra_test: bool) -> String {
     } else {
         ""
     };
+    let block_file = counter.with_file_name("block.pipe");
     format!(
         r#"
 version: 1
@@ -282,13 +283,15 @@ environment:
   fixture_home: ./fixtures/profile
   env:
     COUNTER_FILE: {}
+    BLOCK_FILE: {}
 tests:
   - name: smoke
     run: ./tests/smoke.sh
     timeout: 10s
     requires: [gui, clipboard]
 {extra}"#,
-        counter.to_string_lossy()
+        counter.to_string_lossy(),
+        block_file.to_string_lossy()
     )
 }
 
@@ -579,6 +582,12 @@ fn explicit_lifecycle_ops_and_capture_input_work_over_socket() {
 fn managed_tests_run_supports_detach_wait_cancel_timeout_and_matrix() {
     let h = start_harness("detach");
     let project = h.root.join("project");
+    let block_pipe = h.root.join("block.pipe");
+    let mkfifo = std::process::Command::new("mkfifo")
+        .arg(&block_pipe)
+        .status()
+        .unwrap();
+    assert!(mkfifo.success(), "mkfifo failed");
     write_fixture(
         &project,
         &[
@@ -588,7 +597,7 @@ fn managed_tests_run_supports_detach_wait_cancel_timeout_and_matrix() {
             ),
             (
                 "tests/sleep.sh",
-                "#!/bin/sh\nset -eu\necho run >> \"$COUNTER_FILE\"\nsleep 5\nexit 0\n",
+                "#!/bin/sh\nset -eu\necho run >> \"$COUNTER_FILE\"\ncat \"$BLOCK_FILE\"\n",
             ),
         ],
     );
@@ -785,7 +794,7 @@ fn managed_tests_run_supports_detach_wait_cancel_timeout_and_matrix() {
 
 #[test]
 fn event_stream_supports_replay_subscription_heartbeat_end_and_cursor_expiry() {
-    let h = start_harness_with("events", &[ModeId::Twin], |config| {
+    let (h, clock) = start_harness_with_manual_clock("events", &[ModeId::Twin], |config| {
         config.limits.max_subscriptions = 2;
         config.limits.max_wait_ms = 5000;
         config.event_log.max_active_bytes = 600;
@@ -841,6 +850,8 @@ fn event_stream_supports_replay_subscription_heartbeat_end_and_cursor_expiry() {
             "heartbeat" => {
                 saw_heartbeat = true;
                 assert!(frame["next_seq"].as_u64().is_some());
+                // Armed only after the heartbeat is actually observed, then past wait_ms.
+                clock.advance_ms(200);
             }
             "event" => assert!(frame["event"]["seq"].as_u64().is_some()),
             "end" => break,
@@ -881,7 +892,17 @@ fn event_stream_supports_replay_subscription_heartbeat_end_and_cursor_expiry() {
         }
     };
     assert_eq!(frame["event"]["type"], "approval.requested");
+    clock.advance_ms(900);
+    loop {
+        let frame = read_line(&mut reader);
+        match frame["type"].as_str().unwrap_or("") {
+            "heartbeat" => continue,
+            "end" => break,
+            other => panic!("unexpected live frame after event: {other}: {frame}"),
+        }
+    }
     drop(stream);
+
     let (mut stream, mut reader) = connect(&h.socket);
     let hello_response = hello(&mut stream, &mut reader, 2);
     assert_eq!(hello_response["ok"], true);
@@ -894,7 +915,15 @@ fn event_stream_supports_replay_subscription_heartbeat_end_and_cursor_expiry() {
         }),
     );
     assert_eq!(read_line(&mut reader)["type"], "ack");
-    assert_eq!(read_line(&mut reader)["type"], "end");
+    clock.advance_ms(20);
+    loop {
+        let frame = read_line(&mut reader);
+        match frame["type"].as_str().unwrap_or("") {
+            "heartbeat" => continue,
+            "end" => break,
+            other => panic!("unexpected short-deadline frame: {other}: {frame}"),
+        }
+    }
 }
 
 #[test]
@@ -941,7 +970,7 @@ fn event_log_failure_fails_closed_before_mutation_side_effects() {
 
 #[test]
 fn rate_limits_bound_subscriptions_and_input_ops() {
-    let h = start_harness_with("rate", &[ModeId::Twin], |config| {
+    let (h, clock) = start_harness_with_manual_clock("rate", &[ModeId::Twin], |config| {
         config.limits.max_subscriptions = 1;
         config.limits.max_input_ops_per_sec = 2;
     });
@@ -952,7 +981,7 @@ fn rate_limits_bound_subscriptions_and_input_ops() {
         &json!({
             "op": "events.subscribe",
             "id": "s1",
-            "params": {"since_seq": 0, "wait_ms": 2000},
+            "params": {"since_seq": 0, "wait_ms": 2000, "heartbeat_ms": 40},
         }),
     );
     assert_eq!(read_line(&mut reader1)["type"], "ack");
@@ -972,6 +1001,15 @@ fn rate_limits_bound_subscriptions_and_input_ops() {
             .unwrap()
             >= 1
     );
+    clock.advance_ms(3000);
+    loop {
+        let frame = read_line(&mut reader1);
+        match frame["type"].as_str().unwrap_or("") {
+            "heartbeat" | "event" => continue,
+            "end" => break,
+            other => panic!("unexpected first-subscription frame: {other}: {frame}"),
+        }
+    }
     drop(stream1);
 
     let up = call(
@@ -1126,10 +1164,11 @@ fn slow_subscriber_is_disconnected_with_cursor_expired_and_expired_subscribe_fai
     drop(stream);
 
     // Initial cursor below the retained floor is rejected on subscribe.
-    let h2 = start_harness_with("subscribe-expired", &[ModeId::Twin], |config| {
-        config.event_log.max_active_bytes = 600;
-        config.event_log.max_archives = 1;
-    });
+    let (h2, _clock2) =
+        start_harness_with_manual_clock("subscribe-expired", &[ModeId::Twin], |config| {
+            config.event_log.max_active_bytes = 600;
+            config.event_log.max_archives = 1;
+        });
     for index in 0..6 {
         let response = call(
             &h2.socket,

@@ -200,6 +200,12 @@ pub const RULES: &[Rule] = &[
         matcher: rule_test_sleep_sync,
     },
     Rule {
+        id: "test-subscription-clock",
+        description: "wait_ms/heartbeat_ms JSON literals below 2000 ms are only allowed in tests using the manual-clock harness",
+        include_policy_crate: false,
+        matcher: rule_test_subscription_clock,
+    },
+    Rule {
         id: "test-runtime-dir",
         description: "test code sets XDG_RUNTIME_DIR only from the shared short runtime-root helper output",
         include_policy_crate: false,
@@ -396,6 +402,7 @@ static RE_OS_SYSTEM: OnceLock<Option<Regex>> = OnceLock::new();
 static RE_FORMAT: OnceLock<Option<Regex>> = OnceLock::new();
 static RE_BUNDLE: OnceLock<Option<Regex>> = OnceLock::new();
 static RE_GLANCE: OnceLock<Option<Regex>> = OnceLock::new();
+static RE_WAIT_LITERAL: OnceLock<Option<Regex>> = OnceLock::new();
 
 pub fn match_email(text: &str) -> Vec<String> {
     let Some(re) = static_regex(&RE_EMAIL, r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
@@ -3140,6 +3147,141 @@ fn runtime_dir_literal(expr: &syn::Expr) -> bool {
     }
 }
 
+fn block_uses_manual_clock(block: &syn::Block) -> bool {
+    struct Finder {
+        found: bool,
+    }
+    impl<'ast> syn::visit::Visit<'ast> for Finder {
+        fn visit_expr_call(&mut self, node: &'ast syn::ExprCall) {
+            if let syn::Expr::Path(path) = node.func.as_ref() {
+                if path
+                    .path
+                    .segments
+                    .last()
+                    .is_some_and(|segment| segment.ident.to_string().contains("manual_clock"))
+                {
+                    self.found = true;
+                }
+            }
+            syn::visit::visit_expr_call(self, node);
+        }
+        fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
+            if node.method.to_string().contains("manual_clock") {
+                self.found = true;
+            }
+            syn::visit::visit_expr_method_call(self, node);
+        }
+    }
+    let mut finder = Finder { found: false };
+    syn::visit::Visit::visit_block(&mut finder, block);
+    finder.found
+}
+
+fn low_wait_json_literals(block: &syn::Block) -> BTreeSet<String> {
+    const MIN_REAL_WAIT_MS: u64 = 2000;
+    struct Finder {
+        findings: BTreeSet<String>,
+    }
+    impl<'ast> syn::visit::Visit<'ast> for Finder {
+        fn visit_expr_macro(&mut self, node: &'ast syn::ExprMacro) {
+            if node
+                .mac
+                .path
+                .segments
+                .last()
+                .is_some_and(|segment| segment.ident == "json")
+            {
+                let text = node.mac.tokens.to_string();
+                if let Some(re) = static_regex(
+                    &RE_WAIT_LITERAL,
+                    r#""(wait_ms|heartbeat_ms)"\s*:\s*([0-9][0-9_]*)"#,
+                ) {
+                    for captures in re.captures_iter(&text) {
+                        let key = &captures[1];
+                        let raw = captures[2].replace('_', "");
+                        if raw
+                            .parse::<u64>()
+                            .is_ok_and(|value| value < MIN_REAL_WAIT_MS)
+                        {
+                            self.findings.insert(format!("{key}<{MIN_REAL_WAIT_MS}"));
+                        }
+                    }
+                }
+            }
+            syn::visit::visit_expr_macro(self, node);
+        }
+    }
+    let mut finder = Finder {
+        findings: BTreeSet::new(),
+    };
+    syn::visit::Visit::visit_block(&mut finder, block);
+    finder.findings
+}
+
+fn rule_test_subscription_clock(_repo: &Repo, file: &RepoFile) -> Vec<String> {
+    let Some(integration) = test_file_scope(&file.path) else {
+        return Vec::new();
+    };
+    if !file.text.contains("wait_ms") && !file.text.contains("heartbeat_ms") {
+        return Vec::new();
+    }
+    let Ok(parsed) = syn::parse_file(&file.text) else {
+        return vec![String::from("parse-error")];
+    };
+    fn inspect_block(block: &syn::Block, findings: &mut BTreeSet<String>) {
+        let literals = low_wait_json_literals(block);
+        if !literals.is_empty() && !block_uses_manual_clock(block) {
+            findings.extend(literals);
+        }
+    }
+    fn inspect_items(items: &[syn::Item], test_scope: bool, findings: &mut BTreeSet<String>) {
+        for item in items {
+            match item {
+                syn::Item::Mod(module) => {
+                    let child_test = test_scope || attrs_mark_test(&module.attrs);
+                    if let Some((_, items)) = &module.content {
+                        inspect_items(items, child_test, findings);
+                    }
+                }
+                syn::Item::Fn(function) => {
+                    let in_test = test_scope || attrs_mark_test(&function.attrs);
+                    if in_test {
+                        inspect_block(&function.block, findings);
+                    }
+                }
+                syn::Item::Impl(item_impl) => {
+                    let impl_test = test_scope || attrs_mark_test(&item_impl.attrs);
+                    for impl_item in &item_impl.items {
+                        if let syn::ImplItem::Fn(method) = impl_item {
+                            let in_test = impl_test || attrs_mark_test(&method.attrs);
+                            if in_test {
+                                inspect_block(&method.block, findings);
+                            }
+                        }
+                    }
+                }
+                syn::Item::Trait(item_trait) => {
+                    let trait_test = test_scope || attrs_mark_test(&item_trait.attrs);
+                    for trait_item in &item_trait.items {
+                        if let syn::TraitItem::Fn(method) = trait_item {
+                            let in_test = trait_test || attrs_mark_test(&method.attrs);
+                            if in_test {
+                                if let Some(block) = &method.default {
+                                    inspect_block(block, findings);
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut findings = BTreeSet::new();
+    inspect_items(&parsed.items, integration, &mut findings);
+    findings.into_iter().collect()
+}
+
 fn rule_test_runtime_dir(_repo: &Repo, file: &RepoFile) -> Vec<String> {
     let Some(integration) = test_file_scope(&file.path) else {
         return Vec::new();
@@ -4307,6 +4449,78 @@ mod test_runtime_dir_policy_tests {
         };
         assert!(
             rule_test_runtime_dir(&repo, &production).is_empty(),
+            "production code is outside the test policy"
+        );
+    }
+}
+
+#[cfg(test)]
+mod test_subscription_clock_policy_tests {
+    use super::*;
+
+    fn repo() -> Repo {
+        Repo {
+            files: Vec::new(),
+            paths: BTreeSet::new(),
+        }
+    }
+
+    #[test]
+    fn subscription_clock_rule_requires_manual_clock_below_threshold() {
+        let repo = repo();
+        let real = RepoFile {
+            path: String::from("crates/foo/tests/contract.rs"),
+            text: String::from(
+                "fn real_test() { let _request = json!({\"op\":\"events.subscribe\",\"params\":{\"wait_ms\":150,\"heartbeat_ms\":40}}); }",
+            ),
+        };
+        assert_eq!(
+            rule_test_subscription_clock(&repo, &real),
+            vec![
+                String::from("heartbeat_ms<2000"),
+                String::from("wait_ms<2000"),
+            ],
+            "short real-clock wait/heartbeat literals must be rejected"
+        );
+        let module = RepoFile {
+            path: String::from("crates/foo/src/main.rs"),
+            text: String::from(
+                "#[cfg(test)] mod tests { #[test] fn real() { let _ = serde_json::json!({\"params\":{\"wait_ms\": 100}}); } }",
+            ),
+        };
+        assert_eq!(
+            rule_test_subscription_clock(&repo, &module),
+            vec![String::from("wait_ms<2000")],
+            "test module short wait literal without manual clock must be rejected"
+        );
+        let manual = RepoFile {
+            path: String::from("crates/foo/tests/contract.rs"),
+            text: String::from(
+                "fn manual_test() { let (_h, _clock) = start_harness_with_manual_clock(\"x\"); let _ = json!({\"params\":{\"wait_ms\":150,\"heartbeat_ms\":40}}); }",
+            ),
+        };
+        assert!(
+            rule_test_subscription_clock(&repo, &manual).is_empty(),
+            "manual-clock harness allows short wait/heartbeat literals"
+        );
+        let high = RepoFile {
+            path: String::from("crates/foo/tests/contract.rs"),
+            text: String::from(
+                "fn long_test() { let _ = json!({\"params\":{\"wait_ms\":2000,\"heartbeat_ms\":2000}}); }",
+            ),
+        };
+        assert!(
+            rule_test_subscription_clock(&repo, &high).is_empty(),
+            "threshold values are not flagged for real-clock tests"
+        );
+        let production = RepoFile {
+            path: String::from("crates/foo/src/main.rs"),
+            text: String::from(
+                "fn production() { let _ = json!({\"params\":{\"wait_ms\":150}}); }",
+            ),
+        };
+        assert!(
+            rule_test_subscription_clock(&repo, &production).is_empty(),
             "production code is outside the test policy"
         );
     }

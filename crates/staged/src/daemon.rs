@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use stage_core::api::{
     self, HelloPayload, Limits, OperationDescriptor, RpcRequest, PROTOCOL_VERSION,
@@ -116,7 +116,7 @@ pub struct DaemonInner {
     pub subscriptions: AtomicUsize,
     pub inflight_mutations: Mutex<BTreeSet<String>>,
     pub inflight_cond: Condvar,
-    pub input_times: Mutex<VecDeque<Instant>>,
+    pub input_times: Mutex<VecDeque<u64>>,
     pub shutdown: AtomicBool,
     pub recovery_summary: Mutex<Value>,
     pub pending_recovery: Mutex<BTreeMap<String, PendingRecovery>>,
