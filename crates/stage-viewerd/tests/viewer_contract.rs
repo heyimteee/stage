@@ -325,11 +325,10 @@ fn viewer_serves_concurrent_clients_and_enforces_connection_limit() {
         .unwrap();
     if ninth.write_all(b"{\"op\":\"status\"}\n").is_ok() {
         let mut line = String::new();
-        drop(
-            BufReader::new(ninth.try_clone().unwrap())
-                .read_line(&mut line)
-                .unwrap(),
-        );
+        let read = BufReader::new(ninth.try_clone().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        assert!(read > 0 || line.is_empty());
         assert!(
             line.contains("daemon.busy")
                 || line.contains("DaemonBusy")

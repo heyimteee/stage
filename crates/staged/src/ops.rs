@@ -30,6 +30,7 @@ use stage_engine::journal::{
     IdempotencyScope, Journal, JournalIdempotencyRecord, MutationBegin, PendingOperation,
 };
 use stage_engine::locks::{inspect_runtime_locks, HostLease, RuntimeLockInspection, StageLock};
+use stage_engine::platform::{OpContext, ViewerBinding};
 use stage_platform::events_v2::{EventFilter, EventV2, SubscriptionNext};
 use stage_platform::store;
 
@@ -1902,10 +1903,39 @@ fn handle_doctor(
             "inspect journal state and restore write access before retrying",
         )),
     }
-    let health_runtimes = any_engine(inner)
-        .ok()
-        .and_then(|engine| engine.lifecycle_stages().ok())
-        .unwrap_or_default();
+    let mut diagnostic_checks: Vec<DoctorCheck> = Vec::new();
+    let (health_runtimes, probe_engine) = match any_engine(inner) {
+        Ok(engine) => match engine.lifecycle_stages() {
+            Ok(runtimes) => (runtimes, Some(engine)),
+            Err(error) => {
+                diagnostic_checks.push(DoctorCheck::fail_summary(
+                    "journal.state",
+                    "runtime",
+                    error.code,
+                    format!(
+                        "engine/journal lifecycle state could not be read: {}",
+                        error.message
+                    ),
+                    "Inspect journal state, restore write access, and recover pending operations before retrying.",
+                ));
+                (Vec::new(), Some(engine))
+            }
+        },
+        Err(error) => {
+            diagnostic_checks.push(DoctorCheck::fail_summary(
+                "journal.state",
+                "runtime",
+                error.code,
+                format!(
+                    "engine/journal lifecycle state could not be read: {}",
+                    error.message
+                ),
+                "Verify the selected platform backend and journal state.",
+            ));
+            (Vec::new(), None)
+        }
+    };
+    checks.extend(diagnostic_checks);
     if health_runtimes.is_empty() {
         checks.push(
             DoctorCheck::pass("session.state", "runtime", "no stage session is active")
@@ -1920,6 +1950,7 @@ fn handle_doctor(
         let mut present = false;
         let mut viewer_wanted = false;
         let mut viewer_connected = false;
+        let mut viewer_probe_failures: Vec<(String, StageError)> = Vec::new();
         let mut stage_views = Vec::new();
         for runtime in &health_runtimes {
             let active = matches!(
@@ -1929,8 +1960,36 @@ fn handle_doctor(
             );
             present |= active;
             viewer_wanted |= active;
-            let connected =
+            let mut connected =
                 active && runtime.viewer().generation > 0 && runtime.viewer().owner_pid.is_some();
+            let mut probe_error: Option<String> = None;
+            if connected {
+                if let Some(engine) = probe_engine.as_ref() {
+                    let mode = runtime
+                        .mode()
+                        .unwrap_or_else(|| engine.platform().mode_id());
+                    let ctx = OpContext::new(
+                        "doctor-viewer-probe",
+                        "doctor-viewer-probe",
+                        runtime.stage.clone(),
+                        mode,
+                        inner.roots.run_root_base.join("doctor-viewer-probe"),
+                    );
+                    let binding = ViewerBinding {
+                        generation: runtime.viewer().generation,
+                        owner_pid: runtime.viewer().owner_pid.unwrap_or(0),
+                        connected_since: runtime.viewer().connected_since.unwrap_or(0),
+                    };
+                    match engine.platform().viewer.verify_ready(&ctx, &binding) {
+                        Ok(()) => {}
+                        Err(error) => {
+                            connected = false;
+                            probe_error = Some(error.message.clone());
+                            viewer_probe_failures.push((runtime.stage.clone(), error));
+                        }
+                    }
+                }
+            }
             viewer_connected |= connected;
             taints.extend(runtime.session().taint.iter().cloned());
             stage_views.push(json!({
@@ -1940,10 +1999,14 @@ fn handle_doctor(
                 "viewer_wanted": active,
                 "viewer_connected": connected,
                 "viewer_generation": runtime.viewer().generation,
+                "viewer_probe_error": probe_error,
                 "tainted": runtime.session().taint,
             }));
         }
-        if taints.is_empty() && (!viewer_wanted || viewer_connected) {
+        if taints.is_empty()
+            && viewer_probe_failures.is_empty()
+            && (!viewer_wanted || viewer_connected)
+        {
             checks.push(
                 DoctorCheck::pass("session.state", "runtime", "stage session state is healthy")
                     .with_details(json!({
@@ -1972,6 +2035,10 @@ fn handle_doctor(
             let tainted_details = json!({
                 "present": present,
                 "tainted": taints,
+                "viewer_probe_failures": viewer_probe_failures
+                    .iter()
+                    .map(|(stage, error)| json!({"stage": stage, "code": error.code.as_str(), "message": error.message}))
+                    .collect::<Vec<_>>(),
                 "stages": stage_views,
             });
             checks.push(
@@ -1979,10 +2046,17 @@ fn handle_doctor(
                     "session.state",
                     "runtime",
                     ErrorCode::SessionTainted,
-                    format!(
-                        "tainted session or dropped viewer requires reset (taints: {})",
-                        taints.join(", ")
-                    ),
+                    if taints.is_empty() {
+                        format!(
+                            "stage session/viewer requires reset ({} viewer probe failure(s))",
+                            viewer_probe_failures.len()
+                        )
+                    } else {
+                        format!(
+                            "tainted session or dropped viewer requires reset (taints: {})",
+                            taints.join(", ")
+                        )
+                    },
                     Remediation::for_code(
                         ErrorCode::SessionTainted,
                         "Run `stage down` and `stage up` (or `stage reset`) after fixing the viewer/session fault.",
@@ -1990,15 +2064,30 @@ fn handle_doctor(
                 )
                 .with_details(tainted_details),
             );
+            let (viewer_code, viewer_message) = viewer_probe_failures
+                .first()
+                .map(|(stage, error)| {
+                    (
+                        error.code,
+                        format!(
+                            "persistent viewer probe failed for stage '{stage}': {}",
+                            error.message
+                        ),
+                    )
+                })
+                .unwrap_or((
+                    ErrorCode::ViewerDropped,
+                    String::from("persistent viewer is wanted but not connected"),
+                ));
             checks.push(
                 DoctorCheck::fail(
                     "viewer.state",
                     "runtime",
-                    ErrorCode::ViewerDropped,
-                    "persistent viewer is wanted but not connected",
+                    viewer_code,
+                    viewer_message,
                     Remediation::for_code(
-                        ErrorCode::ViewerDropped,
-                        "Reset the stage session; a dropped viewer must not be silently reattached.",
+                        viewer_code,
+                        "Reset the stage session; a dropped or unverifiable viewer must not be silently reattached.",
                     ),
                 )
                 .with_details(json!({
@@ -2050,6 +2139,7 @@ fn handle_health(
     request: &RpcRequest,
 ) -> Result<ErrorEnvelope, StageError> {
     let now = inner.now();
+    let mut checks: Vec<Value> = Vec::new();
     let (lease_held, lease_ok, lease_stale, lease_inspection) =
         match HostLease::new(inner.roots.host_lease_path()).inspect() {
             Ok(info) => (
@@ -2058,9 +2148,30 @@ fn handle_health(
                 info.stale || (info.claim_held && info.holder_file_corrupt),
                 serde_json::to_value(&info).unwrap_or(Value::Null),
             ),
-            Err(_) => (false, false, false, Value::Null),
+            Err(error) => {
+                checks.push(json!({
+                    "id": "lease.state",
+                    "status": "fail",
+                    "code": error.code.as_str(),
+                    "message": error.message,
+                }));
+                (false, false, false, Value::Null)
+            }
         };
-    let pending_recovery = pending_recovery_snapshot(inner).unwrap_or_default();
+    let mut journal_ok = true;
+    let pending_recovery = match pending_recovery_snapshot(inner) {
+        Ok(pending) => pending,
+        Err(error) => {
+            journal_ok = false;
+            checks.push(json!({
+                "id": "recovery.state",
+                "status": "fail",
+                "code": error.code.as_str(),
+                "message": error.message,
+            }));
+            Vec::new()
+        }
+    };
     let stale_locks: Vec<RuntimeLockInspection> = inspect_runtime_locks(&inner.roots.runtime_root)
         .into_iter()
         .filter(|lock| lock.stale || lock.problem.is_some())
@@ -2072,25 +2183,60 @@ fn handle_health(
         .values()
         .filter(|handle| !handle.is_finished())
         .count();
-    let event_ok = inner
-        .events
-        .read_after(None, &EventFilter::default(), Some(0), 200)
-        .is_ok();
+    let event_ok = match inner.events.validate_all().and_then(|()| {
+        inner
+            .events
+            .read_after(None, &EventFilter::default(), Some(0), 200)
+    }) {
+        Ok(_) => true,
+        Err(error) => {
+            checks.push(json!({
+                "id": "events.state",
+                "status": "fail",
+                "code": error.code.as_str(),
+                "message": error.message,
+            }));
+            false
+        }
+    };
     let recovery = inner
         .recovery_summary
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clone();
-    let runtimes = any_engine(inner)
-        .ok()
-        .and_then(|engine| engine.lifecycle_stages().ok())
-        .unwrap_or_default();
+    let mut engine_ok = true;
+    let (runtimes, probe_engine) = match any_engine(inner) {
+        Ok(engine) => match engine.lifecycle_stages() {
+            Ok(runtimes) => (runtimes, Some(engine)),
+            Err(error) => {
+                engine_ok = false;
+                checks.push(json!({
+                    "id": "journal.state",
+                    "status": "fail",
+                    "code": error.code.as_str(),
+                    "message": error.message,
+                }));
+                (Vec::new(), Some(engine))
+            }
+        },
+        Err(error) => {
+            engine_ok = false;
+            checks.push(json!({
+                "id": "journal.state",
+                "status": "fail",
+                "code": error.code.as_str(),
+                "message": error.message,
+            }));
+            (Vec::new(), None)
+        }
+    };
     let mut stage_views = Vec::new();
     let mut viewer_wanted = false;
     let mut viewer_connected = false;
     let mut viewer_generation = 0u64;
     let mut viewer_connected_since = None;
     let mut viewer_capture_ok = true;
+    let mut viewer_probe_failed = false;
     let mut session_present = false;
     let mut session_login_epoch = None;
     let mut session_taint: Vec<String> = Vec::new();
@@ -2102,13 +2248,50 @@ fn handle_health(
             stage_core::lifecycle::StageState::Ready | stage_core::lifecycle::StageState::Running
         );
         let viewer = runtime.viewer();
-        let connected = active && viewer.generation > 0 && viewer.owner_pid.is_some();
+        let mut connected = active && viewer.generation > 0 && viewer.owner_pid.is_some();
+        let mut view_capture_ok = connected && viewer.capture_ok;
+        let mut probe_error: Option<String> = None;
+        if connected {
+            if let Some(engine) = probe_engine.as_ref() {
+                let mode = runtime
+                    .mode()
+                    .unwrap_or_else(|| engine.platform().mode_id());
+                let ctx = OpContext::new(
+                    "health-viewer-probe",
+                    "health-viewer-probe",
+                    runtime.stage.clone(),
+                    mode,
+                    inner.roots.run_root_base.join("health-viewer-probe"),
+                );
+                let binding = ViewerBinding {
+                    generation: viewer.generation,
+                    owner_pid: viewer.owner_pid.unwrap_or(0),
+                    connected_since: viewer.connected_since.unwrap_or(0),
+                };
+                match engine.platform().viewer.verify_ready(&ctx, &binding) {
+                    Ok(()) => {}
+                    Err(error) => {
+                        connected = false;
+                        view_capture_ok = false;
+                        viewer_probe_failed = true;
+                        probe_error = Some(error.message.clone());
+                        checks.push(json!({
+                            "id": "viewer.state",
+                            "status": "fail",
+                            "stage": runtime.stage,
+                            "code": error.code.as_str(),
+                            "message": error.message,
+                        }));
+                    }
+                }
+            }
+        }
         if active {
             viewer_wanted = true;
             viewer_connected = connected;
             viewer_generation = viewer.generation;
             viewer_connected_since = viewer.connected_since;
-            viewer_capture_ok = viewer.capture_ok;
+            viewer_capture_ok = view_capture_ok;
             session_present = true;
             session_login_epoch = runtime.session().login_epoch;
             stage_state = state_text;
@@ -2116,6 +2299,7 @@ fn handle_health(
         if !runtime.session().taint.is_empty() {
             session_taint.extend(runtime.session().taint.clone());
             viewer_capture_ok = false;
+            view_capture_ok = false;
             if stage_state == "down" {
                 stage_state = state_text;
             }
@@ -2136,13 +2320,14 @@ fn handle_health(
                 "generation": viewer.generation,
                 "owner_pid": viewer.owner_pid,
                 "connected_since": viewer.connected_since,
-                "capture_ok": viewer.capture_ok && runtime.session().taint.is_empty(),
+                "capture_ok": view_capture_ok && runtime.session().taint.is_empty(),
+                "probe_error": probe_error,
             },
             "last_error": runtime.last_error(),
         }));
     }
     let viewer_reconnecting = viewer_wanted && !viewer_connected;
-    let status = if !event_ok {
+    let status = if !event_ok || !journal_ok || !engine_ok {
         "unhealthy"
     } else if lease_held
         || !lease_ok
@@ -2150,6 +2335,7 @@ fn handle_health(
         || !pending_recovery.is_empty()
         || !stale_locks.is_empty()
         || viewer_reconnecting
+        || viewer_probe_failed
         || !session_taint.is_empty()
     {
         "degraded"
@@ -2194,6 +2380,8 @@ fn handle_health(
         "uptime_s": now.saturating_sub(inner.started_at_unix),
         "socket_ok": true,
         "events_ok": event_ok,
+        "journal_ok": journal_ok,
+        "engine_ok": engine_ok,
         "last_event_seq": inner.events.last_seq(),
         "active_runs": active_runs,
         "host_lease_held": lease_held,
@@ -2204,7 +2392,7 @@ fn handle_health(
         "pending_recovery": pending_recovery,
         "stale_locks": stale_locks.len(),
         "recovery": recovery,
-        "checks": [],
+        "checks": checks,
         "stale_after_ms": inner.config.limits.max_wait_ms.saturating_mul(2),
     });
     Ok(inner.success_envelope("daemon.health", request, None, result))

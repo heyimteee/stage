@@ -2195,3 +2195,120 @@ fn doctor_warns_when_live_flock_holder_is_alive_past_ttl() {
         .expect("lease.state check");
     assert_eq!(lease_check["status"], "pass", "{lease_check}");
 }
+
+#[test]
+fn health_and_doctor_probe_viewer_fail_closed_and_surface_journal_errors() {
+    let doctor_check = |doctor: &Value, id: &str| {
+        doctor["result"]["checks"]
+            .as_array()
+            .and_then(|checks| {
+                checks
+                    .iter()
+                    .find(|check| check.get("id").and_then(Value::as_str) == Some(id))
+            })
+            .cloned()
+            .unwrap_or(Value::Null)
+    };
+    let h = start_harness("health-viewer-probe");
+    let up = call(
+        &h.socket,
+        json!({"op":"stages.up","id":"up","owner":"agent-a","params":{"stage":"demo","mode":"twin"}}),
+    );
+    assert_eq!(up["ok"], true, "{up}");
+    let healthy = call(
+        &h.socket,
+        json!({"op":"daemon.health","id":"health","params":{}}),
+    );
+    assert_eq!(healthy["result"]["status"], "ok", "{healthy}");
+    assert_eq!(healthy["result"]["viewer"]["connected"], true, "{healthy}");
+    assert_eq!(healthy["result"]["viewer"]["capture_ok"], true, "{healthy}");
+
+    for platform in &h.platforms {
+        let mut faults = platform.faults();
+        faults.fail_viewer_ready = true;
+        platform.set_faults(faults);
+    }
+    let degraded = call(
+        &h.socket,
+        json!({"op":"daemon.health","id":"health-degraded","params":{}}),
+    );
+    assert_eq!(degraded["result"]["status"], "degraded", "{degraded}");
+    assert_eq!(
+        degraded["result"]["viewer"]["connected"], false,
+        "health must probe viewer readiness/capture and fail closed: {degraded}"
+    );
+    assert_eq!(
+        degraded["result"]["viewer"]["capture_ok"], false,
+        "{degraded}"
+    );
+    assert!(
+        degraded["result"]["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|check| check["id"] == "viewer.state" && check["code"] == "viewer.capture_broken"),
+        "{degraded}"
+    );
+    let doctor = call(
+        &h.socket,
+        json!({"op":"doctor","id":"doctor-degraded","params":{"offline":true}}),
+    );
+    assert_eq!(doctor["ok"], false, "{doctor}");
+    let viewer_check = doctor_check(&doctor, "viewer.state");
+    assert_eq!(viewer_check["status"], "fail", "{viewer_check}");
+    assert_eq!(
+        viewer_check["code"], "viewer.capture_broken",
+        "{viewer_check}"
+    );
+
+    for platform in &h.platforms {
+        let mut faults = platform.faults();
+        faults.fail_viewer_ready = false;
+        platform.set_faults(faults);
+    }
+    let recovered = call(
+        &h.socket,
+        json!({"op":"daemon.health","id":"health-recovered","params":{}}),
+    );
+    assert_eq!(recovered["result"]["status"], "ok", "{recovered}");
+    drop(h);
+
+    let h = start_harness("health-journal-corrupt");
+    let journal_path = h.roots.journal_path();
+    if let Some(parent) = journal_path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    {
+        use std::io::Write as _;
+        let mut file = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&journal_path)
+            .unwrap();
+        file.write_all(b"this-is-not-a-journal-line\n").unwrap();
+        file.sync_all().unwrap();
+    }
+    let unhealthy = call(
+        &h.socket,
+        json!({"op":"daemon.health","id":"health-journal","params":{}}),
+    );
+    assert_eq!(unhealthy["ok"], true, "{unhealthy}");
+    assert_eq!(unhealthy["result"]["status"], "unhealthy", "{unhealthy}");
+    assert_eq!(unhealthy["result"]["journal_ok"], false, "{unhealthy}");
+    assert!(
+        unhealthy["result"]["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|check| check["status"] == "fail"
+                && (check["id"] == "journal.state" || check["id"] == "recovery.state")),
+        "journal error must surface as failed check: {unhealthy}"
+    );
+    let doctor = call(
+        &h.socket,
+        json!({"op":"doctor","id":"doctor-journal","params":{"offline":true}}),
+    );
+    assert_eq!(doctor["ok"], false, "{doctor}");
+    let journal_check = doctor_check(&doctor, "journal.state");
+    assert_eq!(journal_check["status"], "fail", "{journal_check}");
+}
