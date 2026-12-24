@@ -527,10 +527,10 @@ pub fn preflight_stage_target(
         ));
     }
     match op {
-        HelperOp::CreateStageAccount { account, .. } => {
+        HelperOp::CreateStageAccount { account, .. }
+        | HelperOp::VerifyStageAccountAbsent { account, .. } => {
             observe_stage_account_absent(host, account, uid, console)
         }
-        HelperOp::VerifyStageAccountAbsent { .. } => Ok(()),
         HelperOp::RemoveStageAccount { account, .. } => {
             observe_stage_account_bound(host, account, uid, console, false).map(|_| ())
         }

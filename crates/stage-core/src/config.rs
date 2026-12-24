@@ -243,7 +243,12 @@ impl Config {
             }
         }
         if let Some(tag) = &self.stage.golden_home_tag {
-            validate_safe_token("stage.golden_home_tag", tag)?;
+            if !crate::helper::valid_golden_home_tag(tag) {
+                return Err(Error::Config(
+                    "stage.golden_home_tag must be a safe golden-home tag without dot-only components"
+                        .into(),
+                ));
+            }
         }
         if let Some(hash) = &self.stage.profile_hash {
             validate_safe_token("stage.profile_hash", hash)?;
@@ -342,6 +347,10 @@ install_layout = \"/Library/PrivilegedHelperTools/io.stage/stage-install.layout.
             "golden_home_tag = \"../escape\"",
             "prelogin_disable_labels = [\"bad label\"]",
             "viewer_grace_ms = 0",
+            "golden_home_tag = \".\"",
+            "golden_home_tag = \"..\"",
+            "golden_home_tag = \"golden..tag\"",
+            "golden_home_tag = \".hidden\"",
         ] {
             let text = format!("{OLD}\n{invalid}\n");
             let cfg: Config = toml::from_str(&text).expect("parse invalid case");

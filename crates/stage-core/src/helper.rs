@@ -177,6 +177,18 @@ fn valid_label(label: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
 }
 
+/// Strict golden-home tag: safe charset, bounded, and no dot-only/empty path component.
+pub fn valid_golden_home_tag(tag: &str) -> bool {
+    !tag.is_empty()
+        && tag.len() <= 128
+        && !tag.starts_with('.')
+        && !tag.ends_with('.')
+        && !tag.contains("..")
+        && tag
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_'))
+}
+
 pub fn is_protected_label(label: &str) -> bool {
     PROTECTED_LABELS.contains(&label)
 }
@@ -1036,11 +1048,7 @@ fn build_helper_plan(
         } => Some(golden_home_tag),
         _ => None,
     } {
-        if label.is_empty()
-            || !label
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-        {
+        if !valid_golden_home_tag(label) {
             return Err(Error::Refused(vec![format!(
                 "invalid golden-home tag '{label}'"
             )]));
@@ -1726,6 +1734,43 @@ mod tests {
                 parse_launchctl_disabled(output).is_err(),
                 "{name} must be rejected: {output:?}"
             );
+        }
+    }
+
+    #[test]
+    fn golden_home_tag_rejects_dot_components_and_unsafe_charset() {
+        for valid in ["golden-1", "golden_deadbeef", "golden.v2"] {
+            assert!(valid_golden_home_tag(valid), "{valid}");
+        }
+        for invalid in [
+            "",
+            ".",
+            "..",
+            ".hidden",
+            "golden..tag",
+            "golden.",
+            "a/b",
+            "a b",
+            "a\nb",
+        ] {
+            assert!(!valid_golden_home_tag(invalid), "{invalid:?}");
+        }
+        for tag in [
+            ".",
+            "..",
+            ".hidden",
+            "golden..tag",
+            "golden.",
+            "a/b",
+            "a b",
+            "a\nb",
+        ] {
+            let op = HelperOp::VerifyGoldenHome {
+                account: String::from("glance-stage"),
+                uid: 502,
+                golden_home_tag: tag.to_owned(),
+            };
+            assert!(preview_helper_op(op, 100, None).is_err(), "{tag:?}");
         }
     }
 

@@ -1147,6 +1147,48 @@ fn channel_absence_operation_round_trips_without_side_effects() {
 }
 
 #[test]
+fn channel_absence_verification_pre_observes_configured_account_and_bound_uid() {
+    let root = short_root("absentbind");
+    let config = test_config(&root);
+    let host = FakeHost::new(true, 0);
+    host.add_account("consoleowner", 501, false);
+    host.add_account("stageaccount", 502, false);
+    let present = handle_channel_request(
+        request(HelperChannelAction::Plan {
+            op: HelperOp::VerifyStageAccountAbsent {
+                account: String::from("stageaccount"),
+                uid: 502,
+            },
+        }),
+        &config,
+        &host,
+        1000,
+    );
+    assert!(
+        !present.ok,
+        "present stage account must fail pre-observation"
+    );
+    assert_eq!(present.code.as_deref(), Some("session.account_locked"));
+    let wrong_target = handle_channel_request(
+        request(HelperChannelAction::Plan {
+            op: HelperOp::VerifyStageAccountAbsent {
+                account: String::from("other"),
+                uid: 502,
+            },
+        }),
+        &config,
+        &host,
+        1000,
+    );
+    assert!(!wrong_target.ok);
+    assert_eq!(
+        wrong_target.code.as_deref(),
+        Some("policy.helper_op_unapproved")
+    );
+    cleanup(&root);
+}
+
+#[test]
 fn helper_tool_output_parsers_reject_empty_malformed_and_truncated_outputs() {
     for (name, payload) in [
         ("empty", ""),
