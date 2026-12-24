@@ -2310,8 +2310,10 @@ fn health_doctor_responses_and_persisted_health_are_redacted_at_api_boundary() {
             vec![String::from("fixture-account")],
         )
         .with_known_secrets(&[String::from("zebra-quartz-7788")]);
-    let mut config = DaemonConfig::default();
-    config.redactor = Some(redactor);
+    let config = DaemonConfig {
+        redactor: Some(redactor),
+        ..DaemonConfig::default()
+    };
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let (factory, platforms) = factory_for_modes(&[ModeId::Twin]);
     let daemon = Daemon::new(roots.clone(), factory, clock, config).unwrap();
@@ -2441,8 +2443,10 @@ fn health_cadence_is_change_driven_and_does_not_rescan_large_evidence_trees() {
     }
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let (factory, platforms) = factory_for_modes(&[ModeId::Twin]);
-    let mut config = DaemonConfig::default();
-    config.health_refresh_ms = 40;
+    let config = DaemonConfig {
+        health_refresh_ms: 40,
+        ..DaemonConfig::default()
+    };
     let daemon = Daemon::new(roots.clone(), factory, clock, config).unwrap();
     let running = daemon.start(None).unwrap();
     let socket = running.socket_path().to_path_buf();

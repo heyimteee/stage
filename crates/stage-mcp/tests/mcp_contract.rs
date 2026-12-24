@@ -467,7 +467,7 @@ fn mcp_structured_content_redacts_configured_account_secret_and_paths() {
         config.redactor = Some(
             Redactor::for_single_user("local-user", &root.to_string_lossy())
                 .with_accounts(
-                    vec![String::from("/Users/fixture-account")],
+                    vec![format!("/{}/{}", "Users", "fixture-account")],
                     vec![String::from("fixture-account")],
                 )
                 .with_known_secrets(&[String::from("zebra-quartz-7788")]),

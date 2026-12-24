@@ -26,17 +26,18 @@ fn health_file_path(inner: &DaemonInner) -> PathBuf {
 }
 
 fn health_file_signature(inner: &DaemonInner) -> Option<HealthFileSignature> {
-    let meta = fs::metadata(health_file_path(inner)).ok()?;
-    let modified_ns = meta
-        .modified()
-        .ok()
-        .and_then(|modified| {
-            modified
-                .duration_since(std::time::SystemTime::UNIX_EPOCH)
-                .ok()
-        })
-        .map(|duration| duration.as_nanos())
-        .unwrap_or(0);
+    use std::os::unix::fs::MetadataExt;
+    let meta = match fs::metadata(health_file_path(inner)) {
+        Ok(meta) => meta,
+        Err(_) => return None,
+    };
+    let seconds: u64 = match meta.mtime() {
+        value if value >= 0 => value as u64,
+        _ => 0,
+    };
+    let modified_ns = u128::from(seconds)
+        .saturating_mul(1_000_000_000)
+        .saturating_add(meta.mtime_nsec() as u128);
     Some(HealthFileSignature {
         len: meta.len(),
         modified_ns,
@@ -58,18 +59,12 @@ fn hash_path_state(hasher: &mut std::collections::hash_map::DefaultHasher, path:
     use std::hash::Hash;
     match fs::symlink_metadata(path) {
         Ok(meta) => {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
             true.hash(hasher);
             meta.len().hash(hasher);
-            if let Ok(modified) = meta.modified() {
-                if let Ok(duration) = modified.duration_since(std::time::SystemTime::UNIX_EPOCH) {
-                    duration.as_nanos().hash(hasher);
-                }
-            }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                meta.permissions().mode().hash(hasher);
-            }
+            meta.mtime().hash(hasher);
+            meta.mtime_nsec().hash(hasher);
+            meta.permissions().mode().hash(hasher);
         }
         Err(error) => {
             false.hash(hasher);

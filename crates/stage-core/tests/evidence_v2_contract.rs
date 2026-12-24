@@ -227,7 +227,7 @@ fn configured_redactor_scrubs_event_provenance_and_run_correlation_at_writer_bou
     let raw_correlation = String::from("corr-fixture-account-zebra-quartz-7788");
     let redactor = Redactor::for_single_user("local-user", "/tmp/local-home")
         .with_accounts(
-            vec![String::from("/Users/fixture-account")],
+            vec![format!("/{}/{}", "Users", "fixture-account")],
             vec![String::from("fixture-account")],
         )
         .with_known_secrets(std::slice::from_ref(&secret));

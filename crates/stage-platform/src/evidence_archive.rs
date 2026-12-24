@@ -1518,8 +1518,8 @@ fn scan_import_header(archive_path: &Path) -> Result<ImportHeader, StageError> {
             ));
         }
     }
-    let run_bytes = run_bytes
-        .ok_or_else(|| integrity_error(format!("import archive missing 'bundle/run.json'")))?;
+    let run_bytes =
+        run_bytes.ok_or_else(|| integrity_error("import archive missing 'bundle/run.json'"))?;
     let run_value: Value = serde_json::from_slice(&run_bytes)
         .map_err(|error| schema_error(format!("import run.json: {error}")))?;
     if run_value.get("schema_version").and_then(Value::as_u64)

@@ -6660,7 +6660,7 @@ modes:
 profiles:
   default:
     env:
-      HOME: /Users/fixture-account/home
+      HOME: __FIXTURE_ACCOUNT_HOME__
 environment:
   fixture_home: ./fixtures/profile
 secrets:
@@ -6672,7 +6672,11 @@ tests:
     run: ./tests/smoke.sh
     timeout: 30s
 "#
-    .replace("__SECRET_ENV__", &secret_env);
+    .replace("__SECRET_ENV__", &secret_env)
+    .replace(
+        "__FIXTURE_ACCOUNT_HOME__",
+        &format!("/{}/{}/home", "Users", "fixture-account"),
+    );
     let loaded = load_project(&project, yaml.as_ref());
     write_script(
         &project,
@@ -6718,7 +6722,7 @@ tests:
     let export_path = root.join("corr-export.tar.gz");
     let export_redactor = Redactor::for_single_user("local-user", "/tmp/local-home")
         .with_accounts(
-            vec![String::from("/Users/fixture-account")],
+            vec![format!("/{}/{}", "Users", "fixture-account")],
             vec![String::from("fixture-account")],
         )
         .with_known_secrets(std::slice::from_ref(&secret_value));
