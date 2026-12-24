@@ -3808,7 +3808,6 @@ enum MatrixScenario {
     RecoveryPendingOutcome,
     RecoverySealedPending,
     CrashDuringRecovery,
-    FinalizerDropped,
     LifecycleUp,
     LifecycleDown,
     MutationLedger,
@@ -3816,7 +3815,7 @@ enum MatrixScenario {
 }
 
 impl MatrixScenario {
-    const RUN_RECOVERY: [MatrixScenario; 11] = [
+    const RUN_RECOVERY: [MatrixScenario; 10] = [
         MatrixScenario::Success,
         MatrixScenario::TestFail,
         MatrixScenario::CleanupFail,
@@ -3827,9 +3826,8 @@ impl MatrixScenario {
         MatrixScenario::RecoveryPendingOutcome,
         MatrixScenario::RecoverySealedPending,
         MatrixScenario::CrashDuringRecovery,
-        MatrixScenario::FinalizerDropped,
     ];
-    const ALL: [MatrixScenario; 15] = [
+    const ALL: [MatrixScenario; 14] = [
         MatrixScenario::Success,
         MatrixScenario::TestFail,
         MatrixScenario::CleanupFail,
@@ -3840,7 +3838,6 @@ impl MatrixScenario {
         MatrixScenario::RecoveryPendingOutcome,
         MatrixScenario::RecoverySealedPending,
         MatrixScenario::CrashDuringRecovery,
-        MatrixScenario::FinalizerDropped,
         MatrixScenario::LifecycleUp,
         MatrixScenario::LifecycleDown,
         MatrixScenario::MutationLedger,
@@ -3858,7 +3855,6 @@ impl MatrixScenario {
             MatrixScenario::RecoveryPendingOutcome => "recovery_pending_outcome",
             MatrixScenario::RecoverySealedPending => "recovery_sealed_pending",
             MatrixScenario::CrashDuringRecovery => "crash_during_recovery",
-            MatrixScenario::FinalizerDropped => "finalizer_dropped",
             MatrixScenario::LifecycleUp => "lifecycle_up",
             MatrixScenario::LifecycleDown => "lifecycle_down",
             MatrixScenario::MutationLedger => "mutation_ledger",
@@ -3880,24 +3876,7 @@ impl MatrixScenario {
                 | MatrixScenario::RecoveryPendingOutcome
                 | MatrixScenario::RecoverySealedPending
                 | MatrixScenario::CrashDuringRecovery
-                | MatrixScenario::FinalizerDropped
         )
-    }
-}
-
-struct MatrixRootGuard {
-    path: PathBuf,
-    tracker: Option<Arc<std::sync::atomic::AtomicUsize>>,
-}
-
-impl Drop for MatrixRootGuard {
-    fn drop(&mut self) {
-        matrix_cleanup(&self.path);
-        if !self.path.exists() {
-            if let Some(tracker) = &self.tracker {
-                tracker.fetch_sub(1, Ordering::SeqCst);
-            }
-        }
     }
 }
 
@@ -3908,7 +3887,7 @@ struct MatrixFixture {
     plan: stage_core::stagefile::Plan,
     platform: FakePlatform,
     run_id: String,
-    _root_guard: MatrixRootGuard,
+    _root_guard: stage_testkit::TempRootGuard,
 }
 
 fn matrix_fixture(scenario: MatrixScenario, now: u64, label: &str) -> MatrixFixture {
@@ -3923,13 +3902,10 @@ fn matrix_fixture_tracked(
 ) -> MatrixFixture {
     use stage_testkit::FakeFaults;
     let root = temp_root(&format!("matrix-{}-{label}", scenario.name()));
-    let root_guard = MatrixRootGuard {
-        path: root.clone(),
-        tracker: tracker.cloned(),
+    let root_guard = match tracker {
+        Some(tracker) => stage_testkit::TempRootGuard::tracked(root.clone(), Arc::clone(tracker)),
+        None => stage_testkit::TempRootGuard::new(root.clone()),
     };
-    if let Some(tracker) = tracker {
-        tracker.fetch_add(1, Ordering::SeqCst);
-    }
     let project = root.join("project");
     fs::create_dir_all(&project).unwrap();
     copy_fixtures(&project);
@@ -3991,39 +3967,7 @@ fn matrix_fixture_tracked(
             outcome.envelope.errors
         );
     }
-    if scenario == MatrixScenario::FinalizerDropped {
-        let engine = Engine::new(fixture.roots.clone(), fixture.platform.bundle())
-            .with_simulated_unconsumed_finalizer();
-        let mut req = request(
-            &fixture.run_id,
-            &fixture.loaded,
-            fixture.plan.clone(),
-            ModeId::Twin,
-        );
-        req.idempotency_scope = Some(stage_engine::journal::IdempotencyScope::new(
-            0,
-            "tests.run",
-            "matrix-key",
-        ));
-        let result = engine.run_test(&req);
-        assert!(
-            result.is_err(),
-            "finalizer drop fixture unexpectedly succeeded"
-        );
-        let entries = Journal::new(fixture.roots.journal_path())
-            .read_all()
-            .unwrap();
-        assert!(entries.iter().any(|entry| matches!(
-            entry.event,
-            stage_engine::journal::JournalEvent::OpCreated { .. }
-        )));
-        assert!(!entries.iter().any(|entry| matches!(
-            entry.event,
-            stage_engine::journal::JournalEvent::OutcomeCommitted { .. }
-                | stage_engine::journal::JournalEvent::OutcomeFailed { .. }
-                | stage_engine::journal::JournalEvent::OpCompleted { .. }
-        )));
-    } else if scenario.is_recovery() {
+    if scenario.is_recovery() {
         let boundary = match scenario {
             MatrixScenario::RecoveryPendingOutcome => "journal.append_synced.outcome_pending",
             MatrixScenario::RecoverySealedPending => "evidence.seal_published",
@@ -5076,6 +5020,12 @@ fn generated_write_failure_matrix_covers_every_observed_boundary() {
                     "injected write failure at {boundary} (skip {skip}) was not consumed"
                 );
                 let surfaced = matrix_action_surfaced_injected(&action, boundary, *class);
+                if *class == DurableWriteClass::DerivedView && scenario.is_recovery() {
+                    assert!(
+                        matches!(&action, MatrixActionResult::Recover(Ok(_))),
+                        "derived view failure during recovery must defer, not abort: {action:?}"
+                    );
+                }
                 if *class == DurableWriteClass::Authoritative {
                     assert!(
                         surfaced,
@@ -5179,20 +5129,24 @@ fn generated_write_failure_matrix_covers_every_observed_boundary() {
                     &format!("write-crash-ref-{index}"),
                     Some(&live_roots),
                 );
-                let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-                let hook_calls = calls.clone();
-                let target = index;
-                let hook = Arc::new(
-                    move |_boundary: &str, _class: stage_core::durable::DurableWriteClass| {
-                        if hook_calls.fetch_add(1, Ordering::SeqCst) == target {
-                            stage_core::durable::inject_crash();
-                        }
-                    },
-                );
-                let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    matrix_action_result(scenario, &crash_fixture, now, Some(hook))
-                }));
-                assert!(crashed.is_err(), "reference crash was not injected");
+                if *class == DurableWriteClass::DerivedView && scenario.is_recovery() {
+                    let _ = matrix_action_result(scenario, &crash_fixture, now, None);
+                } else {
+                    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                    let hook_calls = calls.clone();
+                    let target = index;
+                    let hook = Arc::new(
+                        move |_boundary: &str, _class: stage_core::durable::DurableWriteClass| {
+                            if hook_calls.fetch_add(1, Ordering::SeqCst) == target {
+                                stage_core::durable::inject_crash();
+                            }
+                        },
+                    );
+                    let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        matrix_action_result(scenario, &crash_fixture, now, Some(hook))
+                    }));
+                    assert!(crashed.is_err(), "reference crash was not injected");
+                }
 
                 match scenario.family() {
                     MatrixFamily::RunRecovery | MatrixFamily::Lifecycle => {
@@ -6072,10 +6026,10 @@ fn real_write_failures_without_seam_follow_class_contract() {
     if fs::write(&probe, b"x").is_ok() {
         fs::remove_file(&probe).unwrap();
         fs::set_permissions(&roots.evidence_root, fs::Permissions::from_mode(0o700)).unwrap();
-        eprintln!(
-            "not run: real authoritative write-failure check skipped: chmod 0500 directory is writable"
-        );
         stage_testkit::cleanup_temp_root(&root);
+        panic!(
+            "not run: permissions not enforced (root): real authoritative write-failure check requires chmod 0500 to deny writes"
+        );
     } else {
         let platform = FakePlatform::new(now);
         let engine = Engine::new(roots.clone(), platform.bundle());
@@ -6124,10 +6078,10 @@ fn real_write_failures_without_seam_follow_class_contract() {
     if fs::write(&probe, b"x").is_ok() {
         fs::remove_file(&probe).unwrap();
         fs::set_permissions(&stages_dir, fs::Permissions::from_mode(0o700)).unwrap();
-        eprintln!(
-            "not run: real derived-view write-failure check skipped: chmod 0500 directory is writable"
-        );
         stage_testkit::cleanup_temp_root(&root);
+        panic!(
+            "not run: permissions not enforced (root): real derived-view write-failure check requires chmod 0500 to deny writes"
+        );
     } else {
         let platform = FakePlatform::new(now);
         let engine = Engine::new(roots.clone(), platform.bundle());

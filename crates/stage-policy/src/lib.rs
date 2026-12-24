@@ -2279,11 +2279,36 @@ fn rule_durable_seam_state(_repo: &Repo, file: &RepoFile) -> Vec<String> {
         if !attr.path().is_ident("cfg") {
             return false;
         }
-        let syn::Meta::List(list) = &attr.meta else {
-            return false;
-        };
-        let tokens = list.tokens.to_string();
-        tokens.contains("fault-injection") || (tokens.contains("test") && !tokens.contains("not"))
+        fn requires_test_only(meta: &syn::Meta) -> bool {
+            match meta {
+                syn::Meta::Path(path) => path.is_ident("test"),
+                syn::Meta::NameValue(name_value) if name_value.path.is_ident("feature") => {
+                    matches!(
+                        &name_value.value,
+                        syn::Expr::Lit(syn::ExprLit {
+                            lit: syn::Lit::Str(text),
+                            ..
+                        }) if text.value() == "fault-injection"
+                    )
+                }
+                syn::Meta::List(list) if list.path.is_ident("any") => list
+                    .parse_args_with(
+                        syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+                    )
+                    .map(|metas| !metas.is_empty() && metas.iter().all(requires_test_only))
+                    .unwrap_or(false),
+                syn::Meta::List(list) if list.path.is_ident("all") => list
+                    .parse_args_with(
+                        syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+                    )
+                    .map(|metas| metas.iter().any(requires_test_only))
+                    .unwrap_or(false),
+                _ => false,
+            }
+        }
+        attr.parse_args::<syn::Meta>()
+            .map(|meta| requires_test_only(&meta))
+            .unwrap_or(false)
     }
     fn attrs_are_test_only(attrs: &[syn::Attribute]) -> bool {
         attrs.iter().any(cfg_meta_is_test_only)
@@ -2341,6 +2366,37 @@ fn rule_durable_seam_state(_repo: &Repo, file: &RepoFile) -> Vec<String> {
     };
     if file.path == "crates/stage-core/src/durable.rs" {
         let mut findings = BTreeSet::new();
+        struct BodyRefs<'a> {
+            findings: &'a mut BTreeSet<String>,
+        }
+        impl<'ast> syn::visit::Visit<'ast> for BodyRefs<'_> {
+            fn visit_path(&mut self, node: &'ast syn::Path) {
+                let segments: Vec<String> = node
+                    .segments
+                    .iter()
+                    .map(|segment| segment.ident.to_string())
+                    .collect();
+                if segments.iter().any(|segment| segment == "seam") {
+                    self.findings
+                        .insert(String::from("durable-seam-state:seam"));
+                }
+                if let Some(last) = segments.last() {
+                    if is_seam_name(last) {
+                        self.findings.insert(format!("durable-seam-state:{last}"));
+                    }
+                    if last.starts_with("take_")
+                        && (segments.iter().any(|segment| segment == "durable")
+                            || matches!(
+                                last.as_str(),
+                                "take_failure" | "take_unconsumed_finalizer_allowed"
+                            ))
+                    {
+                        self.findings.insert(format!("durable-seam-state:{last}"));
+                    }
+                }
+                syn::visit::visit_path(self, node);
+            }
+        }
         fn inspect_items(
             items: &[syn::Item],
             test_only_scope: bool,
@@ -2359,7 +2415,16 @@ fn rule_durable_seam_state(_repo: &Repo, file: &RepoFile) -> Vec<String> {
                     }
                     syn::Item::Fn(function) => {
                         let test_only = test_only_scope || attrs_are_test_only(&function.attrs);
-                        if test_only || !is_public(&function.vis) {
+                        if test_only {
+                            continue;
+                        }
+                        {
+                            let mut refs = BodyRefs {
+                                findings: &mut *findings,
+                            };
+                            syn::visit::Visit::visit_block(&mut refs, &function.block);
+                        }
+                        if !is_public(&function.vis) {
                             continue;
                         }
                         let name = function.sig.ident.to_string();
@@ -3077,6 +3142,42 @@ mod durable_policy_tests {
             ),
         };
         assert!(rule_durable_seam_state(&repo, &gated).is_empty());
+        let negated = RepoFile {
+            path: String::from("crates/stage-core/src/durable.rs"),
+            text: String::from(
+                "#[cfg(not(any(test, feature = \"fault-injection\")))]\npub fn failure_armed() -> bool { false }",
+            ),
+        };
+        let findings = rule_durable_seam_state(&repo, &negated);
+        assert!(
+            findings.contains(&String::from("durable-seam-api:failure_armed")),
+            "negated cfg must not count as test-only: {findings:?}"
+        );
+        let helper = RepoFile {
+            path: String::from("crates/stage-core/src/durable.rs"),
+            text: String::from("fn helper() -> bool { seam::failure_armed() }"),
+        };
+        let findings = rule_durable_seam_state(&repo, &helper);
+        assert!(findings.contains(&String::from("durable-seam-state:seam")));
+        assert!(findings.contains(&String::from("durable-seam-state:failure_armed")));
+        let negated_helper = RepoFile {
+            path: String::from("crates/stage-core/src/durable.rs"),
+            text: String::from(
+                "#[cfg(not(any(test, feature = \"fault-injection\")))]\nfn helper() -> bool { seam::failure_armed() }",
+            ),
+        };
+        let findings = rule_durable_seam_state(&repo, &negated_helper);
+        assert!(findings.contains(&String::from("durable-seam-state:failure_armed")));
+        let gated_helper = RepoFile {
+            path: String::from("crates/stage-core/src/durable.rs"),
+            text: String::from(
+                "#[cfg(any(test, feature = \"fault-injection\"))]\nfn helper() -> bool { seam::failure_armed() }",
+            ),
+        };
+        assert!(
+            rule_durable_seam_state(&repo, &gated_helper).is_empty(),
+            "gated private helper must stay allowed"
+        );
     }
 
     #[test]

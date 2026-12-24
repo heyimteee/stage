@@ -2109,10 +2109,14 @@ fn recover_one_staging(
     now_unix: u64,
     stale_after_secs: u64,
 ) -> Result<Option<RecoveredStaging>, StageError> {
-    durable::tag(
+    recover_one_staging_inner(evidence_root, staging, run_id, now_unix, stale_after_secs)
+}
+
+fn recover_write_error(error: StageError) -> StageError {
+    durable::tag_error(
+        error,
         "evidence.recover_rename",
         DurableWriteClass::Authoritative,
-        recover_one_staging_inner(evidence_root, staging, run_id, now_unix, stale_after_secs),
     )
 }
 
@@ -2299,37 +2303,63 @@ fn recover_one_staging_inner(
 
     let mode_marker = staging.join(".mode");
     if mode_marker.exists() {
-        fs::remove_file(&mode_marker)
-            .map_err(|error| write_error(format!("remove staging mode marker: {error}")))?;
+        fs::remove_file(&mode_marker).map_err(|error| {
+            recover_write_error(write_error(format!("remove staging mode marker: {error}")))
+        })?;
     }
     let existing_integrity = staging.join("integrity.json");
     if existing_integrity.exists() {
         fs::remove_file(&existing_integrity).map_err(|error| {
-            write_error(format!(
+            recover_write_error(write_error(format!(
                 "remove previous staging integrity manifest: {error}"
-            ))
+            )))
         })?;
     }
     let integrity = compute_integrity(staging)?;
     write_json_atomic(&existing_integrity, &integrity)?;
-    sync_bundle_files(staging)?;
-    fsync_dir(staging)?;
+    durable::tag(
+        "evidence.recover_rename",
+        DurableWriteClass::Authoritative,
+        sync_bundle_files(staging),
+    )?;
+    durable::tag(
+        "evidence.recover_rename",
+        DurableWriteClass::Authoritative,
+        fsync_dir(staging),
+    )?;
     ensure_dir(&destination_dir)?;
     if let Err(error) = fs::rename(staging, &destination) {
-        return Err(write_error(format!(
+        return Err(recover_write_error(write_error(format!(
             "publish recovered staging bundle: {error}"
-        )));
+        ))));
     }
-    durable::observe("evidence.recover_rename", DurableWriteClass::Authoritative)
-        .map_err(|error| write_error(format!("publish recovered staging bundle: {error}")))?;
+    durable::observe("evidence.recover_rename", DurableWriteClass::Authoritative).map_err(
+        |error| {
+            recover_write_error(write_error(format!(
+                "publish recovered staging bundle: {error}"
+            )))
+        },
+    )?;
     mark_read_only_tree(&destination)?;
-    fsync_dir(&destination_dir)?;
+    durable::tag(
+        "evidence.recover_rename",
+        DurableWriteClass::Authoritative,
+        fsync_dir(&destination_dir),
+    )?;
     if let Some(parent) = destination_dir.parent() {
-        fsync_dir(parent)?;
+        durable::tag(
+            "evidence.recover_rename",
+            DurableWriteClass::Authoritative,
+            fsync_dir(parent),
+        )?;
     }
     if let Some(staging_parent) = staging.parent() {
         if staging_parent.exists() {
-            fsync_dir(staging_parent)?;
+            durable::tag(
+                "evidence.recover_rename",
+                DurableWriteClass::Authoritative,
+                fsync_dir(staging_parent),
+            )?;
         }
     }
     Ok(Some(RecoveredStaging {

@@ -20,6 +20,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 struct Harness {
@@ -28,6 +29,7 @@ struct Harness {
     running: Option<staged::daemon::RunningDaemon>,
     socket: PathBuf,
     platforms: Vec<stage_testkit::FakePlatform>,
+    _root_guard: stage_testkit::TempRootGuard,
 }
 
 impl Harness {
@@ -41,7 +43,6 @@ impl Drop for Harness {
         if let Some(running) = self.running.take() {
             running.stop();
         }
-        stage_testkit::cleanup_temp_root(&self.root);
     }
 }
 
@@ -84,12 +85,34 @@ fn start_harness(name: &str) -> Harness {
     start_harness_with(name, &[ModeId::Shadow, ModeId::Twin, ModeId::Bare], |_| {})
 }
 
+fn start_harness_tracked(name: &str, tracker: &Arc<AtomicUsize>) -> Harness {
+    start_harness_config(
+        name,
+        &[ModeId::Shadow, ModeId::Twin, ModeId::Bare],
+        |_| {},
+        Some(Arc::clone(tracker)),
+    )
+}
+
 fn start_harness_with(
     name: &str,
     modes: &[ModeId],
     configure: impl FnOnce(&mut DaemonConfig),
 ) -> Harness {
+    start_harness_config(name, modes, configure, None)
+}
+
+fn start_harness_config(
+    name: &str,
+    modes: &[ModeId],
+    configure: impl FnOnce(&mut DaemonConfig),
+    tracker: Option<Arc<AtomicUsize>>,
+) -> Harness {
     let root = temp_root(name);
+    let root_guard = match tracker {
+        Some(tracker) => stage_testkit::TempRootGuard::tracked(root.clone(), tracker),
+        None => stage_testkit::TempRootGuard::new(root.clone()),
+    };
     let roots = EngineRoots::under(&root);
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let mut config = DaemonConfig::default();
@@ -104,6 +127,7 @@ fn start_harness_with(
         running: Some(running),
         socket,
         platforms,
+        _root_guard: root_guard,
     }
 }
 
@@ -1872,7 +1896,8 @@ fn doctor_reports_middle_event_log_corruption_and_unknown_ops_are_stamped() {
 
 #[test]
 fn fake_backend_refuses_native_fidelity_requirements() {
-    let h = start_harness("fake-native-requirement");
+    let live_roots = Arc::new(AtomicUsize::new(0));
+    let h = start_harness_tracked("fake-native-requirement", &live_roots);
     let project = h.root.join("project");
     write_fixture(
         &project,
@@ -1944,10 +1969,16 @@ tests:
         !counter.exists(),
         "native refusal must happen before execution"
     );
+    drop(h);
+    assert_eq!(
+        live_roots.load(Ordering::SeqCst),
+        0,
+        "fake-native-requirement leaked its temp root"
+    );
 }
 
 #[test]
-fn real_chmod_failure_recovers_in_process_or_reports_recovery_required() {
+fn real_chmod_failure_recovers_in_process_and_defers_derived_view() {
     struct RestoreMode {
         path: PathBuf,
     }
@@ -2001,10 +2032,10 @@ fn real_chmod_failure_recovers_in_process_or_reports_recovery_required() {
         path: stages_dir.clone(),
     };
     if fs::write(&probe, b"x").is_ok() {
-        let _ignored = fs::remove_file(&probe);
         drop(guard);
-        eprintln!("not run: daemon chmod recovery check skipped: chmod 0500 directory is writable");
-        return;
+        panic!(
+            "not run: permissions not enforced (root): daemon chmod recovery check requires chmod 0500 to deny writes"
+        );
     }
     let failed = call(&h.socket, request(&file, "failed"));
     assert_eq!(failed["ok"], false, "{failed}");
@@ -2031,15 +2062,18 @@ fn real_chmod_failure_recovers_in_process_or_reports_recovery_required() {
     assert_eq!(doctor["ok"], true, "{doctor}");
     drop(h);
 
-    // Failure -> keep permissions -> next op refuses with daemon.recovery_required,
-    // doctor fails with remediation, health is degraded; restore still recovers.
+    // Failure -> keep permissions -> in-process recovery reconciles the pending
+    // operation from the authoritative journal while the derived-view write
+    // stays deferred; the next operation fails on the view until access returns.
     let h = start_harness("chmod-stuck");
     let project = h.root.join("project");
     write_fixture(
         &project,
         &[(
             "tests/smoke.sh",
-            "#!/bin/sh\nset -eu\necho run >> \"$COUNTER_FILE\"\nexit 0\n",
+            "#!/bin/sh
+set -eu
+echo run >> \"$COUNTER_FILE\"\nexit 0\n",
         )],
     );
     let counter = h.root.join("counter.txt");
@@ -2063,66 +2097,46 @@ fn real_chmod_failure_recovers_in_process_or_reports_recovery_required() {
 
     let refused = call(&h.socket, request(&file, "refused"));
     assert_eq!(refused["ok"], false, "{refused}");
+    assert_eq!(refused["errors"][0]["code"], "host.io_error", "{refused}");
     assert_eq!(
-        refused["errors"][0]["code"], "daemon.recovery_required",
-        "{refused}"
-    );
-    assert_eq!(refused["errors"][0]["class"], "environment_failure");
-    assert_eq!(
-        refused["errors"][0]["details"]["op_id"],
-        Value::String(pending_op.clone()),
+        refused["errors"][0]["class"], "environment_failure",
         "{refused}"
     );
     assert_eq!(
-        refused["errors"][0]["details"]["boundary"], "runtime.view.save",
+        refused["errors"][0]["durable_write"]["boundary"], "runtime.view.save",
         "{refused}"
     );
     assert_eq!(
-        refused["errors"][0]["details"]["stage"], "demo",
+        refused["errors"][0]["durable_write"]["class"], "derived_view",
         "{refused}"
     );
-    assert_eq!(refused["errors"][0]["retryable"], true, "{refused}");
+    assert!(Journal::new(h.roots.journal_path())
+        .pending_operations()
+        .unwrap()
+        .is_empty());
+    assert!(!h.roots.host_lease_path().exists());
 
     let doctor = call(
         &h.socket,
         json!({"op": "doctor", "id": "doctor-stuck", "params": {"offline": true}}),
     );
-    assert_eq!(doctor["ok"], false, "{doctor}");
+    assert_eq!(doctor["ok"], true, "{doctor}");
+    let recovery_check = doctor_check(&doctor, "recovery.state");
+    assert_eq!(recovery_check["status"], "pass", "{recovery_check}");
     assert_eq!(
-        doctor["errors"][0]["code"], "daemon.recovery_required",
-        "{doctor}"
-    );
-    let pending_check = doctor_check(&doctor, "recovery.state");
-    assert_eq!(pending_check["status"], "fail", "{pending_check}");
-    assert_eq!(
-        pending_check["code"], "daemon.recovery_required",
-        "{pending_check}"
-    );
-    assert!(
-        pending_check.get("remediation").is_some(),
-        "{pending_check}"
+        recovery_check["details"]["recovery_required"], false,
+        "{recovery_check}"
     );
     let lease_check = doctor_check(&doctor, "lease.state");
-    assert_eq!(lease_check["status"], "fail", "{lease_check}");
-    assert_eq!(
-        lease_check["code"], "daemon.recovery_required",
-        "{lease_check}"
-    );
-    assert!(lease_check.get("remediation").is_some(), "{lease_check}");
+    assert_eq!(lease_check["status"], "pass", "{lease_check}");
     let health = call(
         &h.socket,
         json!({"op": "daemon.health", "id": "health-stuck", "params": {}}),
     );
     assert_eq!(health["ok"], true, "{health}");
-    assert_eq!(health["result"]["status"], "degraded", "{health}");
-    assert!(
-        health["result"]["pending_recovery_ops"]
-            .as_u64()
-            .unwrap_or(0)
-            >= 1,
-        "{health}"
-    );
-    assert_eq!(health["result"]["lease_stale"], true, "{health}");
+    assert_eq!(health["result"]["status"], "ok", "{health}");
+    assert_eq!(health["result"]["pending_recovery_ops"], 0, "{health}");
+    assert_eq!(health["result"]["lease_stale"], false, "{health}");
 
     fs::set_permissions(&stages_dir, fs::Permissions::from_mode(0o700)).unwrap();
     let recovered = call(&h.socket, request(&file, "recovered-after-stuck"));

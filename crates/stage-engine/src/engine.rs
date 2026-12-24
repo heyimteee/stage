@@ -320,8 +320,6 @@ pub struct Engine {
     journal_limits: JournalLimits,
     #[cfg(any(test, feature = "fault-injection"))]
     durable_write_hook: Option<DurableWriteHook>,
-    #[cfg(any(test, feature = "fault-injection"))]
-    simulate_unconsumed_finalizer: bool,
 }
 
 fn cleanup_allows_release(verdict: &CleanupVerdict) -> bool {
@@ -1066,8 +1064,6 @@ impl Engine {
             journal_limits: JournalLimits::default(),
             #[cfg(any(test, feature = "fault-injection"))]
             durable_write_hook: None,
-            #[cfg(any(test, feature = "fault-injection"))]
-            simulate_unconsumed_finalizer: false,
         }
     }
 
@@ -1084,8 +1080,6 @@ impl Engine {
             journal_limits: JournalLimits::default(),
             #[cfg(any(test, feature = "fault-injection"))]
             durable_write_hook: None,
-            #[cfg(any(test, feature = "fault-injection"))]
-            simulate_unconsumed_finalizer: false,
         }
     }
 
@@ -1105,8 +1099,6 @@ impl Engine {
             journal_limits: JournalLimits::default(),
             #[cfg(any(test, feature = "fault-injection"))]
             durable_write_hook: None,
-            #[cfg(any(test, feature = "fault-injection"))]
-            simulate_unconsumed_finalizer: false,
         }
     }
 
@@ -1127,12 +1119,6 @@ impl Engine {
     #[cfg(any(test, feature = "fault-injection"))]
     pub fn with_durable_write_hook(mut self, hook: DurableWriteHook) -> Self {
         self.durable_write_hook = Some(hook);
-        self
-    }
-
-    #[cfg(any(test, feature = "fault-injection"))]
-    pub fn with_simulated_unconsumed_finalizer(mut self) -> Self {
-        self.simulate_unconsumed_finalizer = true;
         self
     }
 
@@ -1158,6 +1144,28 @@ impl Engine {
                     if stale_view {
                         store.save(&runtime)?;
                     }
+                }
+                Ok(runtime)
+            }
+            None => store.load(stage, now),
+        }
+    }
+
+    fn load_runtime_for_recovery(
+        &self,
+        journal: &Journal,
+        store: &RuntimeStore,
+        stage: &str,
+        now: u64,
+    ) -> Result<StageRuntime, StageError> {
+        match journal.replay_stage(stage, now)? {
+            Some(runtime) => {
+                let stale_view = match store.load(stage, now) {
+                    Ok(view) => view != runtime,
+                    Err(_) => true,
+                };
+                if stale_view {
+                    handle_derived_view_result("runtime.view.save", store.save(&runtime))?;
                 }
                 Ok(runtime)
             }
@@ -1864,14 +1872,6 @@ impl Engine {
             .filter(|test| selected.iter().any(|name| name == &test.name))
             .cloned()
             .collect();
-        #[cfg(any(test, feature = "fault-injection"))]
-        if self.simulate_unconsumed_finalizer {
-            return Err(error(
-                ErrorCode::HarnessInternalError,
-                Phase::Report,
-                "simulated early return before terminal outcome",
-            ));
-        }
         let run_name = if selected_plan_tests.len() == 1 {
             selected_plan_tests[0].name.clone()
         } else {
@@ -4476,7 +4476,7 @@ impl Engine {
                 match self.roots.stage_runtime_path(stage) {
                     Ok(runtime_path) => {
                         let store = RuntimeStore::new(runtime_path);
-                        match self.load_runtime(&journal, &store, stage, now_unix, true) {
+                        match self.load_runtime_for_recovery(&journal, &store, stage, now_unix) {
                             Ok(runtime) => {
                                 if matches!(
                                     runtime.state,
@@ -4522,11 +4522,10 @@ impl Engine {
                                                     "terminal_repair_transition",
                                                     err,
                                                 )?;
-                                            } else if let Err(err) = store.save(&next) {
-                                                record_durable_error(
-                                                    &mut repair_errors,
-                                                    "terminal_repair_runtime_save",
-                                                    err,
+                                            } else {
+                                                handle_derived_view_result(
+                                                    "runtime.view.save",
+                                                    store.save(&next),
                                                 )?;
                                             }
                                         }
@@ -4688,9 +4687,10 @@ impl Engine {
         {
             let runtime_path = self.roots.stage_runtime_path(stage)?;
             let store = RuntimeStore::new(runtime_path);
-            self.load_runtime(&journal, &store, stage, now_unix, true)?;
+            self.load_runtime_for_recovery(&journal, &store, stage, now_unix)?;
         }
-        idempotency_ledger.materialize_from_journal(&journal)?;
+        let idempotency_result = idempotency_ledger.materialize_from_journal(&journal);
+        handle_derived_view_result("idempotency.view.materialize", idempotency_result)?;
         let recovered_staging = stage_core::evidence_v2::recover_staging(
             &self.roots.evidence_root,
             now_unix,
@@ -4740,7 +4740,7 @@ impl Engine {
         }
         let runtime_path = self.roots.stage_runtime_path(&op.stage)?;
         let store = RuntimeStore::new(runtime_path);
-        let mut runtime = self.load_runtime(journal, &store, &op.stage, now_unix, true)?;
+        let mut runtime = self.load_runtime_for_recovery(journal, &store, &op.stage, now_unix)?;
         let from_state = runtime.state;
         let run_root = self.roots.run_root(&op.run_id)?;
         let ctx = OpContext::new(&op.op_id, &op.run_id, &op.stage, op.mode, run_root);
@@ -4950,9 +4950,7 @@ impl Engine {
                                     )?,
                                 }
                             }
-                            if let Err(err) = store.save(&runtime) {
-                                record_durable_error(&mut errors, "recovery_runtime_save", err)?;
-                            }
+                            handle_derived_view_result("runtime.view.save", store.save(&runtime))?;
                             let mut actions = vec![String::from("commit_pending_outcome")];
                             if !cleanup_verified {
                                 actions.push(String::from("cleanup_unverified"));
@@ -5023,7 +5021,7 @@ impl Engine {
                 ),
             )?;
             *runtime = snapshot.clone();
-            store.save(&snapshot)?;
+            handle_derived_view_result("runtime.view.save", store.save(&snapshot))?;
             Ok(())
         };
         if from_state != stage_core::lifecycle::StageState::Stopping
@@ -5257,7 +5255,7 @@ impl Engine {
                 }
             }
         }
-        if let Err(err) = self.load_runtime(journal, &store, &op.stage, now_unix, true) {
+        if let Err(err) = self.load_runtime_for_recovery(journal, &store, &op.stage, now_unix) {
             record_durable_error(&mut errors, "recovery_runtime_save", err)?;
         }
         Ok(Some(RecoveredOperation {

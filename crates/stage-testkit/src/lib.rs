@@ -2,6 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use stage_core::error::{ErrorCode, Phase, RunContext, StageError};
@@ -1169,4 +1171,42 @@ pub fn cleanup_temp_root(root: &std::path::Path) {
     }
     make_writable(root);
     stage_core::error::best_effort(std::fs::remove_dir_all(root), "testkit.cleanup_remove_root");
+}
+
+/// RAII test-root owner that removes the root on drop and optionally tracks leaks.
+pub struct TempRootGuard {
+    path: PathBuf,
+    tracker: Option<Arc<AtomicUsize>>,
+}
+
+impl TempRootGuard {
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self {
+            path: path.into(),
+            tracker: None,
+        }
+    }
+
+    pub fn tracked(path: impl Into<PathBuf>, tracker: Arc<AtomicUsize>) -> Self {
+        tracker.fetch_add(1, Ordering::SeqCst);
+        Self {
+            path: path.into(),
+            tracker: Some(tracker),
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempRootGuard {
+    fn drop(&mut self) {
+        cleanup_temp_root(&self.path);
+        if !self.path.exists() {
+            if let Some(tracker) = &self.tracker {
+                tracker.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+    }
 }

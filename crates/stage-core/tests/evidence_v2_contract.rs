@@ -831,3 +831,29 @@ fn bundle_writer_enforces_single_bundle_count_limits_for_all_artifact_kinds() {
     assert_eq!(verify_bundle(&sealed.path).unwrap().result, RunResult::Pass);
     cleanup(&root);
 }
+
+#[test]
+fn recover_staging_read_errors_are_not_labeled_durable_writes() {
+    let root = temp_root("recover-read-error");
+    let run_id = "run-20261220T153011Z-a1b2c3d4";
+    let staging = root.join("staging").join(run_id);
+    fs::create_dir_all(&staging).unwrap();
+    fs::write(staging.join(".mode"), "twin\n").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(
+        staging.join("missing-target"),
+        staging.join("unexpected-link"),
+    )
+    .unwrap();
+    let error = recover_staging(&root, u64::MAX / 2, 0).unwrap_err();
+    assert_eq!(
+        error.code,
+        stage_core::error::ErrorCode::HarnessEvidenceIntegrityFailed,
+        "{error:?}"
+    );
+    assert!(
+        error.durable_write.is_none(),
+        "read errors must not be labeled durable writes: {error:?}"
+    );
+    cleanup(&root);
+}
