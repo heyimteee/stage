@@ -26,9 +26,11 @@ fn boundaries<T>(body: impl FnOnce() -> T) -> (T, Vec<String>) {
     let recorded = Arc::new(Mutex::new(Vec::new()));
     let sink = recorded.clone();
     let value = durable::with_observer(
-        Some(Arc::new(move |boundary: &str| {
-            sink.lock().unwrap().push(boundary.to_owned());
-        })),
+        Some(Arc::new(
+            move |boundary: &str, _class: stage_core::durable::DurableWriteClass| {
+                sink.lock().unwrap().push(boundary.to_owned());
+            },
+        )),
         body,
     );
     let events = recorded.lock().unwrap().clone();

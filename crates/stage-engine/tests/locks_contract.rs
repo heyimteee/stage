@@ -521,11 +521,13 @@ fn unwind_during_lock_release_releases_locks_despite_inherited_fds() {
     let lock = StageLock::new(&root, "demo").unwrap();
     lock.acquire("op-1", "op-1", 4242, 100, &probe).unwrap();
     let inherited_lock_fd = lock.held_handle().expect("stage lock handle");
-    let hook = Arc::new(|boundary: &str| {
-        if boundary == "lock.clear_lock_file" {
-            stage_core::durable::inject_crash();
-        }
-    });
+    let hook = Arc::new(
+        |boundary: &str, _class: stage_core::durable::DurableWriteClass| {
+            if boundary == "lock.clear_lock_file" {
+                stage_core::durable::inject_crash();
+            }
+        },
+    );
     let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
         stage_core::durable::with_observer(Some(hook), || {
             lock.release("op-1", "op-1").unwrap();
@@ -547,11 +549,13 @@ fn unwind_during_lock_release_releases_locks_despite_inherited_fds() {
         .acquire("alpha:op-1", "op-1", "alpha", "stage.test", 60, 100, &probe)
         .unwrap();
     let inherited_lease_fd = lease.claim_handle().expect("host lease claim handle");
-    let hook = Arc::new(|boundary: &str| {
-        if boundary == "lock.remove_file_if_present" {
-            stage_core::durable::inject_crash();
-        }
-    });
+    let hook = Arc::new(
+        |boundary: &str, _class: stage_core::durable::DurableWriteClass| {
+            if boundary == "lock.remove_file_if_present" {
+                stage_core::durable::inject_crash();
+            }
+        },
+    );
     let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
         stage_core::durable::with_observer(Some(hook), || {
             lease.release("alpha:op-1", "op-1").unwrap();

@@ -1886,24 +1886,19 @@ fn journal_write_failure_mid_run_is_recorded_as_harness_error() {
         .unwrap_err();
     assert_eq!(
         error.code,
-        stage_core::error::ErrorCode::HarnessInternalError,
+        stage_core::error::ErrorCode::HostIoError,
         "{error:?}"
     );
-    assert!(
-        error.message.contains("journal_outcome_failed"),
-        "fallback durable write error must be surfaced: {error:?}"
+    let durable = error.durable_write.as_ref().expect("typed durable error");
+    assert_eq!(
+        durable.class,
+        stage_core::durable::DurableWriteClass::Authoritative
     );
+    assert_eq!(durable.boundary, "journal.tail_repair");
     assert!(
-        error.details["primary_message"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("journal_outcome_committed"),
-        "primary durable write error must be preserved: {error:?}"
+        error.message.contains("open journal for repair"),
+        "real durable write error must be surfaced: {error:?}"
     );
-    let snapshot = platform.snapshot();
-    assert!(!snapshot.session_present);
-    assert!(!snapshot.viewer_connected);
-    assert!(!roots.host_lease_path().exists());
     stage_testkit::cleanup_temp_root(&root);
 }
 
@@ -1933,16 +1928,20 @@ fn event_write_failure_is_recorded_not_ignored() {
     let plan = plan_for(&loaded, ModeId::Twin);
     let platform = FakePlatform::new(1_790_003_400);
     let engine = Engine::new(roots.clone(), platform.bundle());
-    let outcome = engine
+    let error = engine
         .run_test(&request(run_id, &loaded, plan, ModeId::Twin))
-        .unwrap();
-    assert!(!outcome.envelope.ok);
-    assert!(outcome
-        .envelope
-        .errors
-        .iter()
-        .any(|error| error.code == stage_core::error::ErrorCode::HostEvidenceWriteFailed));
-    assert_eq!(outcome.verdict.rc, i32::from(outcome.envelope.exit_code()));
+        .unwrap_err();
+    assert_eq!(
+        error.code,
+        stage_core::error::ErrorCode::HostEvidenceWriteFailed,
+        "{error:?}"
+    );
+    let durable = error.durable_write.as_ref().expect("typed durable error");
+    assert_eq!(
+        durable.class,
+        stage_core::durable::DurableWriteClass::Authoritative
+    );
+    assert_eq!(durable.boundary, "evidence.append_event");
     stage_testkit::cleanup_temp_root(&root);
 }
 
@@ -2514,10 +2513,14 @@ fn injected_outcome_failed_append_surfaces_both_errors_and_requires_recovery() {
             .contains("not declared in the Stagefile"),
         "{error:?}"
     );
+    let durable = error.durable_write.as_ref().expect("typed durable error");
+    assert_eq!(
+        durable.class,
+        stage_core::durable::DurableWriteClass::Authoritative
+    );
+    assert_eq!(durable.boundary, "journal.append_synced.outcome_failed");
     assert!(
-        error.message.contains(
-            "injected durable write failure at boundary 'journal.append_synced.outcome_failed'"
-        ),
+        error.message.contains("No space left on device"),
         "{error:?}"
     );
     let pending = stage_engine::journal::Journal::new(roots.journal_path())
@@ -2569,12 +2572,31 @@ fn injected_outcome_failed_append_surfaces_both_errors_and_requires_recovery() {
     );
 
     let recovery = engine.recover(now + 1000, 600).unwrap();
-    assert!(
-        recovery
-            .recovered_operations
+    assert!(recovery.errors.is_empty(), "{recovery:?}");
+    let entries = stage_engine::journal::Journal::new(roots.journal_path())
+        .read_all()
+        .unwrap();
+    assert_eq!(
+        entries
             .iter()
-            .any(|op| op.op_id == "op-low-1"),
-        "{recovery:?}"
+            .filter(|entry| entry.op_id == "op-low-1"
+                && matches!(
+                    entry.event,
+                    stage_engine::journal::JournalEvent::OutcomeFailed { .. }
+                ))
+            .count(),
+        1
+    );
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|entry| entry.op_id == "op-low-1"
+                && matches!(
+                    entry.event,
+                    stage_engine::journal::JournalEvent::OpCompleted { .. }
+                ))
+            .count(),
+        1
     );
     assert!(stage_engine::journal::Journal::new(roots.journal_path())
         .pending_operations()
@@ -2963,7 +2985,7 @@ fn crash_between_every_durable_write_recovers_and_replays_consistently() {
     let recorded = Arc::new(Mutex::new(Vec::new()));
     let recorded_hook = recorded.clone();
     let engine = Engine::new(roots.clone(), platform.bundle()).with_durable_write_hook(Arc::new(
-        move |boundary: &str| {
+        move |boundary: &str, _class: stage_core::durable::DurableWriteClass| {
             recorded_hook.lock().unwrap().push(boundary.to_owned());
         },
     ));
@@ -3003,12 +3025,14 @@ fn crash_between_every_durable_write_recovers_and_replays_consistently() {
         let calls = Arc::new(AtomicUsize::new(0));
         let hook_calls = calls.clone();
         let target = index;
-        let hook = Arc::new(move |_boundary: &str| {
-            let call = hook_calls.fetch_add(1, Ordering::SeqCst);
-            if call == target {
-                stage_core::durable::inject_crash();
-            }
-        });
+        let hook = Arc::new(
+            move |_boundary: &str, _class: stage_core::durable::DurableWriteClass| {
+                let call = hook_calls.fetch_add(1, Ordering::SeqCst);
+                if call == target {
+                    stage_core::durable::inject_crash();
+                }
+            },
+        );
         let crash_engine =
             Engine::new(roots.clone(), platform.bundle()).with_durable_write_hook(hook);
         let mut req = request(&run_id, &loaded, plan.clone(), ModeId::Twin);
@@ -3128,11 +3152,13 @@ fn crash_during_cleanup_failure_recovers_failed_retains_lease_and_marker() {
         ..FakeFaults::default()
     });
     let roots = EngineRoots::under(&root);
-    let hook = Arc::new(|boundary: &str| {
-        if boundary == "journal.append_synced.phase.execute" {
-            stage_core::durable::inject_crash();
-        }
-    });
+    let hook = Arc::new(
+        |boundary: &str, _class: stage_core::durable::DurableWriteClass| {
+            if boundary == "journal.append_synced.phase.execute" {
+                stage_core::durable::inject_crash();
+            }
+        },
+    );
     let engine = Engine::new(roots.clone(), platform.bundle()).with_durable_write_hook(hook);
     let run_id = "run-20261220T162000Z-a1b2c3d4";
     let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -3163,11 +3189,13 @@ fn recovery_skips_pending_operation_while_host_claim_is_held_live() {
     let (root, roots, loaded, plan, _counter, platform) = crash_fixture("recover-live-claim", now);
     let run_id = "run-20261220T162100Z-a1b2c3d4";
     let op_id = format!("{run_id}:stage.test");
-    let hook = Arc::new(|boundary: &str| {
-        if boundary == "journal.append_synced.phase.execute" {
-            stage_core::durable::inject_crash();
-        }
-    });
+    let hook = Arc::new(
+        |boundary: &str, _class: stage_core::durable::DurableWriteClass| {
+            if boundary == "journal.append_synced.phase.execute" {
+                stage_core::durable::inject_crash();
+            }
+        },
+    );
     let engine = Engine::new(roots.clone(), platform.bundle()).with_durable_write_hook(hook);
     let mut req = request(run_id, &loaded, plan.clone(), ModeId::Twin);
     req.idempotency_scope = Some(stage_engine::journal::IdempotencyScope::new(
@@ -3227,11 +3255,13 @@ fn concurrent_recovery_is_serialized_by_claim_and_locks_with_single_winner() {
     let now = 1_790_005_300;
     let (root, roots, loaded, plan, _counter, platform) = crash_fixture("recover-concurrent", now);
     let run_id = "run-20261220T162200Z-a1b2c3d4";
-    let hook = Arc::new(|boundary: &str| {
-        if boundary == "journal.append_synced.phase.execute" {
-            stage_core::durable::inject_crash();
-        }
-    });
+    let hook = Arc::new(
+        |boundary: &str, _class: stage_core::durable::DurableWriteClass| {
+            if boundary == "journal.append_synced.phase.execute" {
+                stage_core::durable::inject_crash();
+            }
+        },
+    );
     let engine = Engine::new(roots.clone(), platform.bundle()).with_durable_write_hook(hook);
     let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         engine.run_test(&request(run_id, &loaded, plan, ModeId::Twin))
@@ -3322,11 +3352,13 @@ fn replay_of_pending_uncommitted_outcome_reports_incomplete_without_rerun() {
     let now = 1_790_005_500;
     let (root, roots, loaded, plan, counter, platform) = crash_fixture("pending-replay", now);
     let run_id = "run-20261220T162400Z-a1b2c3d4";
-    let hook = Arc::new(|boundary: &str| {
-        if boundary == "journal.append_synced.outcome_pending" {
-            stage_core::durable::inject_crash();
-        }
-    });
+    let hook = Arc::new(
+        |boundary: &str, _class: stage_core::durable::DurableWriteClass| {
+            if boundary == "journal.append_synced.outcome_pending" {
+                stage_core::durable::inject_crash();
+            }
+        },
+    );
     let engine = Engine::new(roots.clone(), platform.bundle()).with_durable_write_hook(hook);
     let mut req = request(run_id, &loaded, plan.clone(), ModeId::Twin);
     req.idempotency_scope = Some(stage_engine::journal::IdempotencyScope::new(
@@ -3418,11 +3450,13 @@ fn recovery_global_sweep_holds_host_claim_and_stage_locks() {
     use std::sync::Mutex;
     let now = 1_790_005_700;
     let (root, roots, loaded, plan, _counter, platform) = crash_fixture("recover-sweep-lock", now);
-    let crash_hook = Arc::new(|boundary: &str| {
-        if boundary == "journal.append_synced.phase.execute" {
-            stage_core::durable::inject_crash();
-        }
-    });
+    let crash_hook = Arc::new(
+        |boundary: &str, _class: stage_core::durable::DurableWriteClass| {
+            if boundary == "journal.append_synced.phase.execute" {
+                stage_core::durable::inject_crash();
+            }
+        },
+    );
     let engine = Engine::new(roots.clone(), platform.bundle()).with_durable_write_hook(crash_hook);
     let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         engine.run_test(&request(
@@ -3436,19 +3470,21 @@ fn recovery_global_sweep_holds_host_claim_and_stage_locks() {
     let observed = Arc::new(Mutex::new(Vec::new()));
     let observed_hook = observed.clone();
     let hook_roots = roots.clone();
-    let recovery_hook = Arc::new(move |boundary: &str| {
-        if boundary == "process_ledger.stop_live" {
-            let claim = stage_engine::locks::HostLease::new(hook_roots.host_lease_path())
-                .claim_held()
-                .unwrap();
-            let holder = stage_engine::locks::StageLock::new(&hook_roots.runtime_root, "demo")
-                .unwrap()
-                .holder()
-                .unwrap()
-                .map(|value| value.owner);
-            observed_hook.lock().unwrap().push((claim, holder));
-        }
-    });
+    let recovery_hook = Arc::new(
+        move |boundary: &str, _class: stage_core::durable::DurableWriteClass| {
+            if boundary == "process_ledger.stop_live" {
+                let claim = stage_engine::locks::HostLease::new(hook_roots.host_lease_path())
+                    .claim_held()
+                    .unwrap();
+                let holder = stage_engine::locks::StageLock::new(&hook_roots.runtime_root, "demo")
+                    .unwrap()
+                    .holder()
+                    .unwrap()
+                    .map(|value| value.owner);
+                observed_hook.lock().unwrap().push((claim, holder));
+            }
+        },
+    );
     let recovery =
         Engine::new(roots.clone(), platform.bundle()).with_durable_write_hook(recovery_hook);
     let report = recovery.recover(now + 1000, 600).unwrap();
@@ -3541,7 +3577,9 @@ fn fault_injection_primitives_observe_failure_and_recovery_boundaries() {
     let recorded = Arc::new(Mutex::new(Vec::new()));
     let rec = recorded.clone();
     let engine = Engine::new(roots.clone(), platform.bundle()).with_durable_write_hook(Arc::new(
-        move |boundary: &str| rec.lock().unwrap().push(boundary.to_owned()),
+        move |boundary: &str, _class: stage_core::durable::DurableWriteClass| {
+            rec.lock().unwrap().push(boundary.to_owned())
+        },
     ));
     let outcome = engine
         .run_test(&request(
@@ -3582,7 +3620,9 @@ fn fault_injection_primitives_observe_failure_and_recovery_boundaries() {
     let recorded = Arc::new(Mutex::new(Vec::new()));
     let rec = recorded.clone();
     let engine = Engine::new(roots.clone(), platform.bundle()).with_durable_write_hook(Arc::new(
-        move |boundary: &str| rec.lock().unwrap().push(boundary.to_owned()),
+        move |boundary: &str, _class: stage_core::durable::DurableWriteClass| {
+            rec.lock().unwrap().push(boundary.to_owned())
+        },
     ));
     let outcome = engine
         .run_test(&request(
@@ -3604,11 +3644,13 @@ fn fault_injection_primitives_observe_failure_and_recovery_boundaries() {
 
     // Crash during recovery: recover again after a second injected crash succeeds.
     let (root, roots, loaded, plan, _counter, platform) = crash_fixture("recover-crash", now);
-    let first = Arc::new(|boundary: &str| {
-        if boundary == "journal.append_synced.phase.execute" {
-            stage_core::durable::inject_crash();
-        }
-    });
+    let first = Arc::new(
+        |boundary: &str, _class: stage_core::durable::DurableWriteClass| {
+            if boundary == "journal.append_synced.phase.execute" {
+                stage_core::durable::inject_crash();
+            }
+        },
+    );
     let engine = Engine::new(roots.clone(), platform.bundle()).with_durable_write_hook(first);
     let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         engine.run_test(&request(
@@ -3621,11 +3663,13 @@ fn fault_injection_primitives_observe_failure_and_recovery_boundaries() {
     assert!(crashed.is_err());
     let recovery_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let counter = recovery_calls.clone();
-    let recovery_crash = Arc::new(move |_boundary: &str| {
-        if counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
-            stage_core::durable::inject_crash();
-        }
-    });
+    let recovery_crash = Arc::new(
+        move |_boundary: &str, _class: stage_core::durable::DurableWriteClass| {
+            if counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                stage_core::durable::inject_crash();
+            }
+        },
+    );
     let recovering =
         Engine::new(roots.clone(), platform.bundle()).with_durable_write_hook(recovery_crash);
     let crashed_recovery = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -3659,11 +3703,13 @@ fn recovery_of_sealed_pending_outcome_respects_cleanup_verification() {
             });
         }
         let roots = EngineRoots::under(&root);
-        let hook = Arc::new(|boundary: &str| {
-            if boundary == "evidence.seal_published" {
-                stage_core::durable::inject_crash();
-            }
-        });
+        let hook = Arc::new(
+            |boundary: &str, _class: stage_core::durable::DurableWriteClass| {
+                if boundary == "evidence.seal_published" {
+                    stage_core::durable::inject_crash();
+                }
+            },
+        );
         let run_id = format!(
             "run-20261220T163100Z-a1b2c3d{}",
             if fail_cleanup { 5 } else { 4 }
@@ -3713,6 +3759,32 @@ fn recovery_of_sealed_pending_outcome_respects_cleanup_verification() {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum MatrixFamily {
+    RunRecovery,
+    Lifecycle,
+    MutationLedger,
+    ApprovalsWal,
+}
+
+impl MatrixFamily {
+    const ALL: [MatrixFamily; 4] = [
+        MatrixFamily::RunRecovery,
+        MatrixFamily::Lifecycle,
+        MatrixFamily::MutationLedger,
+        MatrixFamily::ApprovalsWal,
+    ];
+
+    fn name(self) -> &'static str {
+        match self {
+            MatrixFamily::RunRecovery => "run_recovery",
+            MatrixFamily::Lifecycle => "lifecycle",
+            MatrixFamily::MutationLedger => "mutation_ledger",
+            MatrixFamily::ApprovalsWal => "approvals_wal",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MatrixScenario {
     Success,
@@ -3726,10 +3798,14 @@ enum MatrixScenario {
     RecoverySealedPending,
     CrashDuringRecovery,
     FinalizerDropped,
+    LifecycleUp,
+    LifecycleDown,
+    MutationLedger,
+    ApprovalsWal,
 }
 
 impl MatrixScenario {
-    const ALL: [MatrixScenario; 11] = [
+    const RUN_RECOVERY: [MatrixScenario; 11] = [
         MatrixScenario::Success,
         MatrixScenario::TestFail,
         MatrixScenario::CleanupFail,
@@ -3741,6 +3817,23 @@ impl MatrixScenario {
         MatrixScenario::RecoverySealedPending,
         MatrixScenario::CrashDuringRecovery,
         MatrixScenario::FinalizerDropped,
+    ];
+    const ALL: [MatrixScenario; 15] = [
+        MatrixScenario::Success,
+        MatrixScenario::TestFail,
+        MatrixScenario::CleanupFail,
+        MatrixScenario::SealFail,
+        MatrixScenario::WriterCreateFail,
+        MatrixScenario::Replay,
+        MatrixScenario::RecoveryNoOutcome,
+        MatrixScenario::RecoveryPendingOutcome,
+        MatrixScenario::RecoverySealedPending,
+        MatrixScenario::CrashDuringRecovery,
+        MatrixScenario::FinalizerDropped,
+        MatrixScenario::LifecycleUp,
+        MatrixScenario::LifecycleDown,
+        MatrixScenario::MutationLedger,
+        MatrixScenario::ApprovalsWal,
     ];
     fn name(self) -> &'static str {
         match self {
@@ -3755,6 +3848,18 @@ impl MatrixScenario {
             MatrixScenario::RecoverySealedPending => "recovery_sealed_pending",
             MatrixScenario::CrashDuringRecovery => "crash_during_recovery",
             MatrixScenario::FinalizerDropped => "finalizer_dropped",
+            MatrixScenario::LifecycleUp => "lifecycle_up",
+            MatrixScenario::LifecycleDown => "lifecycle_down",
+            MatrixScenario::MutationLedger => "mutation_ledger",
+            MatrixScenario::ApprovalsWal => "approvals_wal",
+        }
+    }
+    fn family(self) -> MatrixFamily {
+        match self {
+            MatrixScenario::LifecycleUp | MatrixScenario::LifecycleDown => MatrixFamily::Lifecycle,
+            MatrixScenario::MutationLedger => MatrixFamily::MutationLedger,
+            MatrixScenario::ApprovalsWal => MatrixFamily::ApprovalsWal,
+            _ => MatrixFamily::RunRecovery,
         }
     }
     fn is_recovery(self) -> bool {
@@ -3913,11 +4018,13 @@ fn matrix_fixture_tracked(
             MatrixScenario::RecoverySealedPending => "evidence.seal_published",
             _ => "journal.append_synced.phase.execute",
         };
-        let hook = Arc::new(move |observed: &str| {
-            if observed == boundary {
-                stage_core::durable::inject_crash();
-            }
-        });
+        let hook = Arc::new(
+            move |observed: &str, _class: stage_core::durable::DurableWriteClass| {
+                if observed == boundary {
+                    stage_core::durable::inject_crash();
+                }
+            },
+        );
         let engine = Engine::new(fixture.roots.clone(), fixture.platform.bundle())
             .with_durable_write_hook(hook);
         let mut req = request(
@@ -3939,16 +4046,121 @@ fn matrix_fixture_tracked(
             scenario.name()
         );
     }
+    if scenario == MatrixScenario::LifecycleDown {
+        let request = matrix_lifecycle_request(&format!("{}-setup-up", fixture.run_id), "setup-up");
+        let outcome = Engine::new(fixture.roots.clone(), fixture.platform.bundle())
+            .lifecycle_up(&request)
+            .unwrap();
+        assert_eq!(
+            outcome.state,
+            stage_core::lifecycle::StageState::Ready,
+            "lifecycle down setup failed"
+        );
+    }
     fixture
 }
 
-type MatrixHook = Arc<dyn Fn(&str) + Send + Sync>;
+type MatrixHook = Arc<dyn Fn(&str, stage_core::durable::DurableWriteClass) + Send + Sync>;
 
 #[derive(Debug)]
 #[allow(clippy::large_enum_variant)]
 enum MatrixActionResult {
     Run(Result<stage_engine::engine::RunOutcome, stage_core::error::StageError>),
     Recover(Result<stage_engine::engine::RecoveryReport, stage_core::error::StageError>),
+    Lifecycle(Result<stage_engine::engine::LifecycleOutcome, stage_core::error::StageError>),
+    Mutation(Result<(), stage_core::error::StageError>),
+    Approvals(Result<(), stage_core::error::StageError>),
+}
+
+fn matrix_lifecycle_request(
+    op_id: &str,
+    params_hash: &str,
+) -> stage_engine::engine::LifecycleRequest {
+    stage_engine::engine::LifecycleRequest {
+        op_id: op_id.to_owned(),
+        stage: String::from("demo"),
+        mode: ModeId::Twin,
+        owner: String::from("test-owner"),
+        idempotency_scope: None,
+        params_hash: params_hash.to_owned(),
+        lease_ttl_secs: 60,
+    }
+}
+
+fn matrix_mutation_scope() -> stage_core::api::IdempotencyScope {
+    stage_core::api::IdempotencyScope::new(501, "tests.run", "matrix-ledger-key")
+}
+
+fn matrix_mutation_outcome() -> Value {
+    serde_json::json!({"ok": false, "errors": [{"code": "daemon.state_stale"}]})
+}
+
+fn matrix_run_mutation(journal: &Journal) -> Result<(), stage_core::error::StageError> {
+    let scope = matrix_mutation_scope();
+    let outcome = matrix_mutation_outcome();
+    match journal.mutation_begin(&scope, "mutation-hash", 100)? {
+        stage_engine::journal::MutationBegin::Execute { .. } => {}
+        stage_engine::journal::MutationBegin::Replay(stored) => {
+            if stored != outcome {
+                return Err(stage_core::error::StageError::new(
+                    stage_core::error::ErrorCode::DaemonStateStale,
+                    stage_core::error::Phase::Preflight,
+                    "replayed mutation outcome does not match seeded outcome",
+                ));
+            }
+        }
+        stage_engine::journal::MutationBegin::Pending { .. } => {
+            return Err(stage_core::error::StageError::new(
+                stage_core::error::ErrorCode::DaemonStateStale,
+                stage_core::error::Phase::Preflight,
+                "pending mutation has no terminal outcome",
+            ));
+        }
+    }
+    journal.mutation_link_run(
+        &scope,
+        "run-mutation",
+        Some("demo"),
+        Some(ModeId::Twin),
+        101,
+    )?;
+    journal.mutation_complete(&scope, outcome, 102)
+}
+
+fn matrix_approval_record(id: &str, status: &str) -> stage_platform::approvals::ApprovalRecord {
+    stage_platform::approvals::ApprovalRecord {
+        id: id.to_owned(),
+        kind: String::from("root_action"),
+        summary: format!("approval {id}"),
+        stage: Some(String::from("demo")),
+        mode: None,
+        requester: String::from("test-owner"),
+        status: status.to_owned(),
+        created_at_unix: 100,
+    }
+}
+
+fn matrix_run_approvals(fixture: &MatrixFixture) -> Result<(), stage_core::error::StageError> {
+    let root = &fixture.roots.state_root;
+    stage_platform::approvals::append_wal(root, &matrix_approval_record("apr-1", "pending"))?;
+    stage_platform::approvals::publish_snapshot(
+        root,
+        &[matrix_approval_record("apr-1", "denied")],
+    )?;
+    stage_platform::approvals::compact_wal(root)?;
+    stage_platform::approvals::append_wal(root, &matrix_approval_record("apr-2", "pending"))?;
+    Ok(())
+}
+
+fn matrix_mutation_recover(
+    fixture: &MatrixFixture,
+    now: u64,
+) -> Result<(), stage_core::error::StageError> {
+    let journal = Journal::new(fixture.roots.journal_path());
+    for item in journal.pending_mutations()? {
+        journal.mutation_complete(&item.scope, matrix_mutation_outcome(), now)?;
+    }
+    Ok(())
 }
 
 fn matrix_action_result(
@@ -3957,25 +4169,69 @@ fn matrix_action_result(
     now: u64,
     hook: Option<MatrixHook>,
 ) -> MatrixActionResult {
-    let mut engine = Engine::new(fixture.roots.clone(), fixture.platform.bundle());
-    if let Some(hook) = hook {
-        engine = engine.with_durable_write_hook(hook);
+    match scenario {
+        MatrixScenario::LifecycleUp | MatrixScenario::LifecycleDown => {
+            let engine = Engine::new(fixture.roots.clone(), fixture.platform.bundle());
+            let request = matrix_lifecycle_request(
+                &fixture.run_id,
+                if scenario == MatrixScenario::LifecycleUp {
+                    "lifecycle-up-hash"
+                } else {
+                    "lifecycle-down-hash"
+                },
+            );
+            let run = || {
+                if scenario == MatrixScenario::LifecycleUp {
+                    engine.lifecycle_up(&request)
+                } else {
+                    engine.lifecycle_down(&request)
+                }
+            };
+            let result = match hook {
+                Some(hook) => stage_core::durable::with_observer(Some(hook), run),
+                None => run(),
+            };
+            MatrixActionResult::Lifecycle(result)
+        }
+        MatrixScenario::MutationLedger => {
+            let journal = Journal::new(fixture.roots.journal_path());
+            let run = || matrix_run_mutation(&journal);
+            let result = match hook {
+                Some(hook) => stage_core::durable::with_observer(Some(hook), run),
+                None => run(),
+            };
+            MatrixActionResult::Mutation(result)
+        }
+        MatrixScenario::ApprovalsWal => {
+            let run = || matrix_run_approvals(fixture);
+            let result = match hook {
+                Some(hook) => stage_core::durable::with_observer(Some(hook), run),
+                None => run(),
+            };
+            MatrixActionResult::Approvals(result)
+        }
+        _ => {
+            let mut engine = Engine::new(fixture.roots.clone(), fixture.platform.bundle());
+            if let Some(hook) = hook {
+                engine = engine.with_durable_write_hook(hook);
+            }
+            if scenario.is_recovery() {
+                return MatrixActionResult::Recover(engine.recover(now + 1000, 600));
+            }
+            let mut req = request(
+                &fixture.run_id,
+                &fixture.loaded,
+                fixture.plan.clone(),
+                ModeId::Twin,
+            );
+            req.idempotency_scope = Some(stage_engine::journal::IdempotencyScope::new(
+                0,
+                "tests.run",
+                "matrix-key",
+            ));
+            MatrixActionResult::Run(engine.run_test(&req))
+        }
     }
-    if scenario.is_recovery() {
-        return MatrixActionResult::Recover(engine.recover(now + 1000, 600));
-    }
-    let mut req = request(
-        &fixture.run_id,
-        &fixture.loaded,
-        fixture.plan.clone(),
-        ModeId::Twin,
-    );
-    req.idempotency_scope = Some(stage_engine::journal::IdempotencyScope::new(
-        0,
-        "tests.run",
-        "matrix-key",
-    ));
-    MatrixActionResult::Run(engine.run_test(&req))
 }
 
 fn matrix_action(
@@ -3984,26 +4240,7 @@ fn matrix_action(
     now: u64,
     hook: Option<MatrixHook>,
 ) {
-    let mut engine = Engine::new(fixture.roots.clone(), fixture.platform.bundle());
-    if let Some(hook) = hook {
-        engine = engine.with_durable_write_hook(hook);
-    }
-    if scenario.is_recovery() {
-        let _ignored = engine.recover(now + 1000, 600);
-        return;
-    }
-    let mut req = request(
-        &fixture.run_id,
-        &fixture.loaded,
-        fixture.plan.clone(),
-        ModeId::Twin,
-    );
-    req.idempotency_scope = Some(stage_engine::journal::IdempotencyScope::new(
-        0,
-        "tests.run",
-        "matrix-key",
-    ));
-    let _ignored = engine.run_test(&req);
+    let _ignored = matrix_action_result(scenario, fixture, now, hook);
 }
 
 fn matrix_replay(
@@ -4050,7 +4287,7 @@ fn generated_crash_matrix_covers_every_observed_boundary() {
     let now = 1_790_006_100;
     let started = std::time::Instant::now();
     let mut total_boundaries = 0usize;
-    for scenario in MatrixScenario::ALL {
+    for scenario in MatrixScenario::RUN_RECOVERY {
         let fixture = matrix_fixture(scenario, now, "observe");
         let recorded = Arc::new(Mutex::new(Vec::new()));
         let rec = recorded.clone();
@@ -4058,9 +4295,11 @@ fn generated_crash_matrix_covers_every_observed_boundary() {
             scenario,
             &fixture,
             now,
-            Some(Arc::new(move |boundary: &str| {
-                rec.lock().unwrap().push(boundary.to_owned());
-            })),
+            Some(Arc::new(
+                move |boundary: &str, _class: stage_core::durable::DurableWriteClass| {
+                    rec.lock().unwrap().push(boundary.to_owned());
+                },
+            )),
         );
         let boundaries = recorded.lock().unwrap().clone();
         assert!(
@@ -4076,11 +4315,13 @@ fn generated_crash_matrix_covers_every_observed_boundary() {
             let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let hook_calls = calls.clone();
             let target = index;
-            let hook = Arc::new(move |_boundary: &str| {
-                if hook_calls.fetch_add(1, Ordering::SeqCst) == target {
-                    stage_core::durable::inject_crash();
-                }
-            });
+            let hook = Arc::new(
+                move |_boundary: &str, _class: stage_core::durable::DurableWriteClass| {
+                    if hook_calls.fetch_add(1, Ordering::SeqCst) == target {
+                        stage_core::durable::inject_crash();
+                    }
+                },
+            );
             let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 matrix_action(scenario, &fixture, now, Some(hook));
             }));
@@ -4313,7 +4554,7 @@ fn generated_crash_matrix_covers_every_observed_boundary() {
     }
     eprintln!(
         "crash matrix: scenarios={} boundaries={} runtime={:?}",
-        MatrixScenario::ALL.len(),
+        MatrixScenario::RUN_RECOVERY.len(),
         total_boundaries,
         started.elapsed()
     );
@@ -4324,13 +4565,206 @@ fn matrix_normalize(fixture: &MatrixFixture, text: &str) -> String {
     text.replace(&*root, "<ROOT>")
 }
 
-fn matrix_state_snapshot(
-    fixture: &MatrixFixture,
-    report: &stage_engine::engine::RecoveryReport,
-    now: u64,
-) -> String {
+fn matrix_scrub_volatile(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            if let Some(slot) = map.get_mut("duration_ms") {
+                *slot = serde_json::json!(0);
+            }
+            if map.contains_key("path") && map.contains_key("bytes") && map.contains_key("sha256") {
+                map.insert(String::from("sha256"), serde_json::json!("<scrubbed>"));
+            }
+            for item in map.values_mut() {
+                matrix_scrub_volatile(item);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                matrix_scrub_volatile(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn matrix_scrub_text(text: &str) -> String {
+    if let Ok(mut value) = serde_json::from_str::<Value>(text) {
+        matrix_scrub_volatile(&mut value);
+        return serde_json::to_string(&value).unwrap_or_else(|_| text.to_owned());
+    }
+    if text.lines().count() > 1 {
+        let mut lines = Vec::new();
+        for line in text.lines() {
+            if let Ok(mut value) = serde_json::from_str::<Value>(line) {
+                matrix_scrub_volatile(&mut value);
+                lines.push(serde_json::to_string(&value).unwrap_or_else(|_| line.to_owned()));
+            } else {
+                lines.push(line.to_owned());
+            }
+        }
+        let mut out = lines.join("\n");
+        if text.ends_with('\n') {
+            out.push('\n');
+        }
+        return out;
+    }
+    text.to_owned()
+}
+
+fn matrix_diff_summary(write: &str, crash: &str) -> String {
+    let (Ok(write_value), Ok(crash_value)) = (
+        serde_json::from_str::<Value>(write),
+        serde_json::from_str::<Value>(crash),
+    ) else {
+        return String::from("state is not valid JSON");
+    };
+    fn truncate(value: &Value) -> String {
+        let text = serde_json::to_string(value).unwrap_or_default();
+        if text.chars().count() > 240 {
+            format!("{}...", text.chars().take(240).collect::<String>())
+        } else {
+            text
+        }
+    }
+    fn find(a: &Value, b: &Value, path: &str, out: &mut Vec<String>) {
+        if out.len() >= 4 {
+            return;
+        }
+        match (a, b) {
+            (Value::Object(left), Value::Object(right)) => {
+                let mut keys: Vec<&String> = left.keys().chain(right.keys()).collect();
+                keys.sort();
+                keys.dedup();
+                for key in keys {
+                    let next = format!("{path}.{key}");
+                    match (left.get(key), right.get(key)) {
+                        (Some(x), Some(y)) => find(x, y, &next, out),
+                        (Some(x), None) => {
+                            out.push(format!("{next}: write={} crash=<missing>", truncate(x)));
+                        }
+                        (None, Some(y)) => {
+                            out.push(format!("{next}: write=<missing> crash={}", truncate(y)));
+                        }
+                        (None, None) => {}
+                    }
+                    if out.len() >= 4 {
+                        return;
+                    }
+                }
+            }
+            (Value::Array(left), Value::Array(right)) => {
+                if left.len() != right.len() {
+                    out.push(format!(
+                        "{path}: write length {} crash length {}",
+                        left.len(),
+                        right.len()
+                    ));
+                    // still compare shared prefix for context
+                }
+                for (index, (x, y)) in left.iter().zip(right.iter()).enumerate() {
+                    find(x, y, &format!("{path}[{index}]"), out);
+                    if out.len() >= 4 {
+                        return;
+                    }
+                }
+            }
+            _ => {
+                if a != b {
+                    out.push(format!(
+                        "{path}: write={} crash={}",
+                        truncate(a),
+                        truncate(b)
+                    ));
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    find(&write_value, &crash_value, "$", &mut out);
+    if out.is_empty() {
+        String::from("states are equal after parsing")
+    } else {
+        out.join(" | ")
+    }
+}
+
+fn matrix_tree_snapshot(fixture: &MatrixFixture, root: &Path) -> Value {
+    fn walk(
+        fixture: &MatrixFixture,
+        root: &Path,
+        path: &Path,
+        out: &mut serde_json::Map<String, Value>,
+    ) {
+        let Ok(meta) = fs::symlink_metadata(path) else {
+            return;
+        };
+        if meta.is_dir() {
+            let mut entries: Vec<PathBuf> = fs::read_dir(path)
+                .map(|entries| entries.flatten().map(|entry| entry.path()).collect())
+                .unwrap_or_default();
+            entries.sort();
+            for entry in entries {
+                walk(fixture, root, &entry, out);
+            }
+        } else if meta.is_file() {
+            let relative = path
+                .strip_prefix(root)
+                .unwrap_or(path)
+                .to_string_lossy()
+                .into_owned();
+            if relative.starts_with("pending-cleanup/") {
+                return;
+            }
+            let bytes = fs::read(path).unwrap_or_default();
+            let value = match String::from_utf8(bytes) {
+                Ok(text) => {
+                    let normalized = matrix_normalize(fixture, &text);
+                    let scrubbed = if relative.ends_with(".json")
+                        || relative.ends_with(".ndjson")
+                        || relative.ends_with(".jsonl")
+                    {
+                        matrix_scrub_text(&normalized)
+                    } else {
+                        normalized
+                    };
+                    Value::String(scrubbed)
+                }
+                Err(error) => {
+                    let bytes = error.into_bytes();
+                    Value::String(format!(
+                        "bytes:{}:{}",
+                        bytes.len(),
+                        stage_core::evidence_v2::sha256_hex(&bytes)
+                    ))
+                }
+            };
+            out.insert(relative, value);
+        }
+    }
+    let mut out = serde_json::Map::new();
+    if root.exists() {
+        walk(fixture, root, root, &mut out);
+    }
+    Value::Object(out)
+}
+
+fn matrix_host_holder(fixture: &MatrixFixture) -> Value {
+    let path = fixture.roots.host_lease_path();
+    match fs::read_to_string(&path) {
+        Ok(text) if !text.trim().is_empty() => serde_json::json!({
+            "present": true,
+            "holder": matrix_normalize(fixture, &text),
+        }),
+        Ok(_) => serde_json::json!({"present": false, "empty_file": true}),
+        Err(_) => serde_json::json!({"present": false}),
+    }
+}
+
+fn matrix_snapshot_value(fixture: &MatrixFixture, now: u64) -> Value {
     let journal = Journal::new(fixture.roots.journal_path());
     let entries = journal.read_all().unwrap_or_default();
+    let pending_operations = journal.pending_operations().unwrap_or_default();
+    let pending_mutations = journal.pending_mutations().unwrap_or_default();
     let runtime =
         stage_engine::state::RuntimeStore::new(fixture.roots.stage_runtime_path("demo").unwrap())
             .load("demo", now + 1000)
@@ -4339,48 +4773,102 @@ fn matrix_state_snapshot(
     let idempotency = fs::read_to_string(fixture.roots.idempotency_path())
         .ok()
         .and_then(|text| serde_json::from_str::<Value>(&text).ok());
-    let view = serde_json::json!({
-        "report": serde_json::to_value(report).unwrap_or(Value::Null),
+    let approvals = stage_platform::approvals::load_approvals(&fixture.roots.state_root)
+        .ok()
+        .and_then(|records| serde_json::to_value(records).ok());
+    let marker_path = fixture.roots.pending_cleanup_path(&fixture.run_id).ok();
+    let marker = marker_path.as_ref().and_then(|path| {
+        fs::read_to_string(path).ok().map(|text| {
+            let text = matrix_normalize(fixture, &text);
+            if let Ok(mut value) = serde_json::from_str::<Value>(&text) {
+                if let Some(object) = value.as_object_mut() {
+                    object.remove("created_at");
+                    if let Some(Value::Array(errors)) = object.get_mut("errors") {
+                        for error in errors {
+                            if let Some(error) = error.as_object_mut() {
+                                error.remove("message");
+                            }
+                        }
+                    }
+                    if let Some(partial_state) = object
+                        .get_mut("partial_state")
+                        .and_then(Value::as_object_mut)
+                    {
+                        partial_state.remove("summary");
+                        partial_state.remove("recovery");
+                    }
+                }
+                value
+            } else {
+                Value::String(text)
+            }
+        })
+    });
+    let approvals_store = fs::read_to_string(stage_platform::approvals::approvals_path(
+        &fixture.roots.state_root,
+    ))
+    .ok()
+    .map(|text| matrix_normalize(fixture, &text));
+    let approvals_wal = fs::read_to_string(stage_platform::approvals::approvals_wal_path(
+        &fixture.roots.state_root,
+    ))
+    .ok()
+    .map(|text| matrix_normalize(fixture, &text));
+    let mut snapshot = serde_json::json!({
         "journal": serde_json::to_value(&entries).unwrap_or(Value::Null),
+        "pending_operation_count": pending_operations.len(),
+        "pending_operations": matrix_normalize(fixture, &format!("{pending_operations:?}")),
+        "pending_mutations": serde_json::to_value(&pending_mutations).unwrap_or(Value::Null),
         "runtime": runtime,
         "idempotency_view": idempotency,
+        "approvals": approvals,
+        "approvals_store": approvals_store,
+        "approvals_wal": approvals_wal,
         "host_lease_exists": fixture.roots.host_lease_path().exists(),
-        "pending_cleanup": fixture
-            .roots
-            .pending_cleanup_path(&fixture.run_id)
-            .map(|path| path.exists())
-            .unwrap_or(false),
+        "host_holder": matrix_host_holder(fixture),
+        "pending_cleanup_exists": marker_path.as_ref().is_some_and(|path| path.exists()),
+        "pending_cleanup": marker,
+        "evidence_files": matrix_tree_snapshot(fixture, &fixture.roots.evidence_root),
     });
+    matrix_scrub_volatile(&mut snapshot);
+    snapshot
+}
+
+fn matrix_state_snapshot(
+    fixture: &MatrixFixture,
+    report: &stage_engine::engine::RecoveryReport,
+    now: u64,
+) -> String {
+    let mut view = serde_json::json!({
+        "report": serde_json::to_value(report).unwrap_or(Value::Null),
+        "state": matrix_snapshot_value(fixture, now),
+    });
+    matrix_scrub_volatile(&mut view);
     matrix_normalize(fixture, &serde_json::to_string(&view).unwrap_or_default())
 }
 
 fn matrix_recovered_semantic_state(fixture: &MatrixFixture, now: u64) -> String {
-    let journal = Journal::new(fixture.roots.journal_path());
-    let pending = journal.pending_operations().unwrap_or_default();
-    let runtime =
-        stage_engine::state::RuntimeStore::new(fixture.roots.stage_runtime_path("demo").unwrap())
-            .load("demo", now + 1000)
-            .ok()
-            .and_then(|value| serde_json::to_value(&value).ok())
-            .unwrap_or(Value::Null);
-    let view = serde_json::json!({
-        "runtime_state": runtime["state"],
-        "runtime_active_op": runtime["active_op"],
-        "runtime_mode": runtime["mode"],
-        "runtime_session_epoch": runtime["session"]["login_epoch"],
-        "runtime_viewer_generation": runtime["viewer"]["generation"],
-        "host_lease_exists": fixture.roots.host_lease_path().exists(),
-        "pending_cleanup": fixture
-            .roots
-            .pending_cleanup_path(&fixture.run_id)
-            .map(|path| path.exists())
-            .unwrap_or(false),
-        "pending_operation_count": pending.len(),
-    });
-    matrix_normalize(fixture, &serde_json::to_string(&view).unwrap_or_default())
+    matrix_normalize(
+        fixture,
+        &serde_json::to_string(&matrix_snapshot_value(fixture, now)).unwrap_or_default(),
+    )
 }
 
-fn matrix_assert_no_held_locks(fixture: &MatrixFixture, context: &str) {
+fn matrix_host_holder_present(fixture: &MatrixFixture) -> bool {
+    fs::read_to_string(fixture.roots.host_lease_path())
+        .map(|text| !text.trim().is_empty())
+        .unwrap_or(false)
+}
+
+fn matrix_pending_marker_exists(fixture: &MatrixFixture) -> bool {
+    fixture
+        .roots
+        .pending_cleanup_path(&fixture.run_id)
+        .map(|path| path.exists())
+        .unwrap_or(false)
+}
+
+fn matrix_assert_no_held_locks(fixture: &MatrixFixture, context: &str, allow_host_holder: bool) {
     let lease = stage_engine::locks::HostLease::new(fixture.roots.host_lease_path());
     assert!(
         !lease.claim_held().unwrap_or(true),
@@ -4400,54 +4888,85 @@ fn matrix_assert_no_held_locks(fixture: &MatrixFixture, context: &str) {
             .is_none(),
         "{context}: workspace lock holder record still present"
     );
+    let holder_path = fixture.roots.host_lease_path();
+    if holder_path.exists() {
+        let text = fs::read_to_string(&holder_path).unwrap_or_default();
+        assert!(
+            !text.trim().is_empty(),
+            "{context}: empty host lease holder file remains"
+        );
+        let holder: stage_engine::locks::LeaseHolder =
+            serde_json::from_str(&text).unwrap_or_else(|error| {
+                panic!("{context}: unreadable host lease holder file: {error}")
+            });
+        assert_eq!(
+            holder.stage, "demo",
+            "{context}: unexpected host lease holder stage"
+        );
+        assert!(
+            allow_host_holder,
+            "{context}: host lease holder file still present: {holder:?}"
+        );
+    }
 }
 
-fn matrix_action_surfaced_injected(action: &MatrixActionResult, boundary: &str) -> bool {
-    let text = match action {
-        MatrixActionResult::Run(Ok(outcome)) => {
-            if outcome.envelope.ok {
-                return false;
-            }
-            format!("{:?}", outcome.envelope.errors)
-        }
-        MatrixActionResult::Run(Err(error)) => format!("{error:?}"),
+fn matrix_action_errors(action: &MatrixActionResult) -> Vec<stage_core::error::StageError> {
+    match action {
+        MatrixActionResult::Run(Ok(outcome)) => outcome.envelope.errors.clone(),
+        MatrixActionResult::Run(Err(error)) => vec![error.clone()],
         MatrixActionResult::Recover(Ok(report)) => {
-            let nested_error = report
-                .recovered_operations
-                .iter()
-                .any(|operation| !operation.errors.is_empty());
-            if report.errors.is_empty() && !nested_error {
-                return false;
+            let mut errors = report.errors.clone();
+            for operation in &report.recovered_operations {
+                errors.extend(operation.errors.clone());
             }
-            format!("{report:?}")
+            errors
         }
-        MatrixActionResult::Recover(Err(error)) => format!("{error:?}"),
-    };
-    let _ = boundary;
-    text.contains("injected durable write failure")
+        MatrixActionResult::Recover(Err(error)) => vec![error.clone()],
+        MatrixActionResult::Lifecycle(Ok(_)) => Vec::new(),
+        MatrixActionResult::Lifecycle(Err(error)) => vec![error.clone()],
+        MatrixActionResult::Mutation(Ok(())) => Vec::new(),
+        MatrixActionResult::Mutation(Err(error)) => vec![error.clone()],
+        MatrixActionResult::Approvals(Ok(())) => Vec::new(),
+        MatrixActionResult::Approvals(Err(error)) => vec![error.clone()],
+    }
+}
+
+fn matrix_action_surfaced_injected(
+    action: &MatrixActionResult,
+    boundary: &str,
+    class: stage_core::durable::DurableWriteClass,
+) -> bool {
+    matrix_action_errors(action).iter().any(|error| {
+        error
+            .durable_write
+            .as_ref()
+            .is_some_and(|write| write.boundary == boundary && write.class == class)
+    })
 }
 
 fn matrix_assert_derived_views_rebuilt(fixture: &MatrixFixture, now: u64) {
     let journal = Journal::new(fixture.roots.journal_path());
     let records = journal.committed_idempotency_records().unwrap();
-    if !records.is_empty() {
-        match fs::remove_file(fixture.roots.idempotency_path()) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => panic!("remove idempotency view: {error}"),
-        }
-        let ledger =
-            stage_engine::journal::IdempotencyLedger::new(fixture.roots.idempotency_path());
-        ledger.materialize_from_journal(&journal).unwrap();
-        let view: Value =
-            serde_json::from_str(&fs::read_to_string(fixture.roots.idempotency_path()).unwrap())
-                .unwrap();
-        assert_eq!(
-            view.as_object().map(|object| object.len()),
-            Some(records.len()),
-            "idempotency view must be rebuilt from authoritative journal"
+    let mut expected = serde_json::Map::new();
+    for record in records {
+        expected.insert(
+            record.scope.ledger_key(),
+            serde_json::to_value(&record).unwrap(),
         );
     }
+    let expected = Value::Object(expected);
+    let view_path = fixture.roots.idempotency_path();
+    let actual = match fs::read_to_string(&view_path) {
+        Ok(text) => serde_json::from_str::<Value>(&text).unwrap(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Value::Object(serde_json::Map::new())
+        }
+        Err(error) => panic!("read idempotency view: {error}"),
+    };
+    assert_eq!(
+        actual, expected,
+        "idempotency view must be rebuilt from the authoritative journal by normal recovery"
+    );
     if let Some(replayed) = journal.replay_stage("demo", now + 1000).unwrap() {
         let runtime = stage_engine::state::RuntimeStore::new(
             fixture.roots.stage_runtime_path("demo").unwrap(),
@@ -4455,8 +4974,9 @@ fn matrix_assert_derived_views_rebuilt(fixture: &MatrixFixture, now: u64) {
         .load("demo", now + 1000)
         .unwrap();
         assert_eq!(
-            runtime.state, replayed.state,
-            "runtime view must agree with authoritative journal"
+            serde_json::to_value(&runtime).unwrap(),
+            serde_json::to_value(&replayed).unwrap(),
+            "runtime view must agree with the authoritative journal"
         );
     }
 }
@@ -4470,6 +4990,10 @@ fn generated_write_failure_matrix_covers_every_observed_boundary() {
     let mut total_boundaries = 0usize;
     let mut derived_boundaries = 0usize;
     let mut failures: Vec<String> = Vec::new();
+    let mut failures_by_family: std::collections::BTreeMap<MatrixFamily, usize> =
+        std::collections::BTreeMap::new();
+    let mut boundaries_by_family: std::collections::BTreeMap<MatrixFamily, (usize, usize)> =
+        std::collections::BTreeMap::new();
     let live_roots = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     for scenario in MatrixScenario::ALL {
         let observe_fixture =
@@ -4481,10 +5005,11 @@ fn generated_write_failure_matrix_covers_every_observed_boundary() {
             scenario,
             &observe_fixture,
             now,
-            Some(Arc::new(move |boundary: &str| {
-                let class = stage_core::durable::boundary_class(boundary);
-                rec.lock().unwrap().push((boundary.to_owned(), class));
-            })),
+            Some(Arc::new(
+                move |boundary: &str, class: stage_core::durable::DurableWriteClass| {
+                    rec.lock().unwrap().push((boundary.to_owned(), class));
+                },
+            )),
         );
         let boundaries = recorded.lock().unwrap().clone();
         assert!(
@@ -4492,11 +5017,17 @@ fn generated_write_failure_matrix_covers_every_observed_boundary() {
             "scenario {} observed no write boundaries",
             scenario.name()
         );
-        total_boundaries += boundaries.len();
-        derived_boundaries += boundaries
+        let scenario_derived = boundaries
             .iter()
             .filter(|(_, class)| *class == DurableWriteClass::DerivedView)
             .count();
+        total_boundaries += boundaries.len();
+        derived_boundaries += scenario_derived;
+        let family_entry = boundaries_by_family
+            .entry(scenario.family())
+            .or_insert((0, 0));
+        family_entry.0 += boundaries.len();
+        family_entry.1 += scenario_derived;
         matrix_cleanup(&observe_fixture.root);
         drop(observe_fixture);
         assert_eq!(
@@ -4508,8 +5039,9 @@ fn generated_write_failure_matrix_covers_every_observed_boundary() {
 
         for (index, (boundary, class)) in boundaries.iter().enumerate() {
             let label = format!(
-                "scenario {} boundary {index} ({boundary}, {class:?})",
-                scenario.name()
+                "scenario {} family={} boundary {index} ({boundary}, {class:?})",
+                scenario.name(),
+                scenario.family().name()
             );
             let check = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let skip = boundaries[..index]
@@ -4528,42 +5060,93 @@ fn generated_write_failure_matrix_covers_every_observed_boundary() {
                     !stage_core::durable::failure_armed(),
                     "injected write failure at {boundary} (skip {skip}) was not consumed"
                 );
-                let surfaced = matrix_action_surfaced_injected(&action, boundary);
+                let surfaced = matrix_action_surfaced_injected(&action, boundary, *class);
                 if *class == DurableWriteClass::Authoritative {
                     assert!(
                         surfaced,
-                        "authoritative boundary failure was not surfaced by operation"
+                        "authoritative boundary failure was not surfaced by operation: {action:?}"
                     );
                 }
-                matrix_assert_no_held_locks(&write_fixture, &label);
                 let journal = Journal::new(write_fixture.roots.journal_path());
-                let pending = journal.pending_operations().unwrap();
-                if !pending.is_empty() {
-                    let before = journal.read_all().unwrap();
-                    let next =
-                        Engine::new(write_fixture.roots.clone(), write_fixture.platform.bundle())
+                let pending = journal.pending_operations().unwrap_or_default();
+                let pending_mutations = journal.pending_mutations().unwrap_or_default();
+                let marker_exists = matrix_pending_marker_exists(&write_fixture);
+                let cleanup_fault = matches!(
+                    scenario,
+                    MatrixScenario::CleanupFail | MatrixScenario::CrashDuringRecovery
+                );
+                let allow_host_holder = cleanup_fault
+                    || scenario.is_recovery()
+                    || !pending.is_empty()
+                    || !pending_mutations.is_empty()
+                    || marker_exists;
+                matrix_assert_no_held_locks(&write_fixture, &label, allow_host_holder);
+
+                match scenario.family() {
+                    MatrixFamily::RunRecovery | MatrixFamily::Lifecycle => {
+                        if !pending.is_empty() {
+                            let before = journal.read_all().unwrap();
+                            let next = Engine::new(
+                                write_fixture.roots.clone(),
+                                write_fixture.platform.bundle(),
+                            )
                             .run_test(&request(
                                 &format!("{}-next-{index}", write_fixture.run_id),
                                 &write_fixture.loaded,
                                 write_fixture.plan.clone(),
                                 ModeId::Twin,
                             ));
-                    let error = next.expect_err(
-                        "next operation must refuse or reconcile before touching a pending journal",
-                    );
-                    assert!(
-                        matches!(
-                            error.code,
-                            stage_core::error::ErrorCode::DaemonStateStale
-                                | stage_core::error::ErrorCode::PolicyLeaseConflict
-                        ),
-                        "unexpected next-operation refusal code: {error:?}"
-                    );
-                    assert_eq!(
-                        journal.read_all().unwrap(),
-                        before,
-                        "refused next operation must not mutate the journal"
-                    );
+                            let error = next.expect_err(
+                                "next operation must refuse or reconcile before touching a pending journal",
+                            );
+                            assert!(
+                                matches!(
+                                    error.code,
+                                    stage_core::error::ErrorCode::DaemonStateStale
+                                        | stage_core::error::ErrorCode::PolicyLeaseConflict
+                                ),
+                                "unexpected next-operation refusal code: {error:?}"
+                            );
+                            assert_eq!(
+                                journal.read_all().unwrap(),
+                                before,
+                                "refused next operation must not mutate the journal"
+                            );
+                        }
+                    }
+                    MatrixFamily::MutationLedger => {
+                        if !pending_mutations.is_empty() {
+                            let before = journal.read_all().unwrap();
+                            let next = journal.mutation_begin(
+                                &matrix_mutation_scope(),
+                                "mutation-hash",
+                                now + 200,
+                            );
+                            assert!(
+                                matches!(
+                                    next,
+                                    Ok(stage_engine::journal::MutationBegin::Pending { .. })
+                                ),
+                                "pending mutation must refuse execution before reconciliation: {next:?}"
+                            );
+                            assert_eq!(
+                                journal.read_all().unwrap(),
+                                before,
+                                "refused mutation must not mutate the journal"
+                            );
+                        } else {
+                            let _ = stage_platform::approvals::load_approvals(
+                                &write_fixture.roots.state_root,
+                            )
+                            .unwrap();
+                        }
+                    }
+                    MatrixFamily::ApprovalsWal => {
+                        let _ = stage_platform::approvals::load_approvals(
+                            &write_fixture.roots.state_root,
+                        )
+                        .unwrap();
+                    }
                 }
 
                 let crash_fixture = matrix_fixture_tracked(
@@ -4575,48 +5158,150 @@ fn generated_write_failure_matrix_covers_every_observed_boundary() {
                 let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
                 let hook_calls = calls.clone();
                 let target = index;
-                let hook = Arc::new(move |_boundary: &str| {
-                    if hook_calls.fetch_add(1, Ordering::SeqCst) == target {
-                        stage_core::durable::inject_crash();
-                    }
-                });
+                let hook = Arc::new(
+                    move |_boundary: &str, _class: stage_core::durable::DurableWriteClass| {
+                        if hook_calls.fetch_add(1, Ordering::SeqCst) == target {
+                            stage_core::durable::inject_crash();
+                        }
+                    },
+                );
                 let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     matrix_action_result(scenario, &crash_fixture, now, Some(hook))
                 }));
                 assert!(crashed.is_err(), "reference crash was not injected");
 
-                let write_engine =
-                    Engine::new(write_fixture.roots.clone(), write_fixture.platform.bundle());
-                write_engine
-                    .recover(now + 1000, 600)
-                    .unwrap_or_else(|error| panic!("recovery failed: {error:?}"));
-                let crash_engine =
-                    Engine::new(crash_fixture.roots.clone(), crash_fixture.platform.bundle());
-                crash_engine
-                    .recover(now + 1000, 600)
-                    .unwrap_or_else(|error| panic!("reference recovery failed: {error:?}"));
-                let write_state = matrix_recovered_semantic_state(&write_fixture, now);
-                let crash_state = matrix_recovered_semantic_state(&crash_fixture, now);
-                if write_state != crash_state {
-                    panic!(
-                        "write failure recovered stage state differs from crash recovery state: write={write_state} crash={crash_state}"
-                    );
-                }
-                assert!(Journal::new(write_fixture.roots.journal_path())
-                    .pending_operations()
-                    .unwrap()
-                    .is_empty());
-                let report2 = write_engine.recover(now + 1001, 600).unwrap();
-                let report3 = write_engine.recover(now + 1002, 600).unwrap();
-                assert_eq!(report2, report3, "repeated recovery not idempotent");
-                assert_eq!(
-                    matrix_state_snapshot(&write_fixture, &report2, now),
-                    matrix_state_snapshot(&write_fixture, &report3, now),
-                    "journal/runtime/views changed on repeated recovery"
-                );
-                matrix_assert_no_held_locks(&write_fixture, &format!("{label} after recovery"));
-                if *class == DurableWriteClass::DerivedView {
-                    matrix_assert_derived_views_rebuilt(&write_fixture, now);
+                match scenario.family() {
+                    MatrixFamily::RunRecovery | MatrixFamily::Lifecycle => {
+                        let write_engine = Engine::new(
+                            write_fixture.roots.clone(),
+                            write_fixture.platform.bundle(),
+                        );
+                        let write_report = write_engine
+                            .recover(now + 1000, 600)
+                            .unwrap_or_else(|error| panic!("recovery failed: {error:?}"));
+                        let crash_engine = Engine::new(
+                            crash_fixture.roots.clone(),
+                            crash_fixture.platform.bundle(),
+                        );
+                        let crash_report = crash_engine
+                            .recover(now + 1000, 600)
+                            .unwrap_or_else(|error| panic!("reference recovery failed: {error:?}"));
+                        let write_state = matrix_recovered_semantic_state(&write_fixture, now);
+                        let crash_state = matrix_recovered_semantic_state(&crash_fixture, now);
+                        if write_state != crash_state {
+                            panic!(
+                                "write failure recovered state differs from crash recovery state: {}",
+                                matrix_diff_summary(&write_state, &crash_state)
+                            );
+                        }
+                        assert!(Journal::new(write_fixture.roots.journal_path())
+                            .pending_operations()
+                            .unwrap()
+                            .is_empty());
+                        let marker_exists = matrix_pending_marker_exists(&write_fixture);
+                        assert_eq!(
+                            matrix_host_holder_present(&write_fixture),
+                            marker_exists,
+                            "host-lease holder file must match pending-cleanup marker"
+                        );
+                        assert_eq!(
+                            matrix_host_holder_present(&crash_fixture),
+                            matrix_pending_marker_exists(&crash_fixture),
+                            "crash reference host-lease holder file must match pending-cleanup marker"
+                        );
+                        matrix_assert_no_held_locks(
+                            &write_fixture,
+                            &format!("{label} after recovery"),
+                            marker_exists,
+                        );
+                        let report2 = write_engine.recover(now + 1001, 600).unwrap();
+                        let report3 = write_engine.recover(now + 1002, 600).unwrap();
+                        assert_eq!(report2, report3, "repeated recovery not idempotent");
+                        assert_eq!(
+                            matrix_state_snapshot(&write_fixture, &report2, now),
+                            matrix_state_snapshot(&write_fixture, &report3, now),
+                            "journal/runtime/views changed on repeated recovery"
+                        );
+                        let crash_report2 = crash_engine.recover(now + 1001, 600).unwrap();
+                        let crash_report3 = crash_engine.recover(now + 1002, 600).unwrap();
+                        assert_eq!(
+                            crash_report2, crash_report3,
+                            "crash reference repeated recovery not idempotent"
+                        );
+                        let _ = (write_report, crash_report);
+                        if *class == DurableWriteClass::DerivedView {
+                            matrix_assert_derived_views_rebuilt(&write_fixture, now);
+                        }
+                    }
+                    MatrixFamily::MutationLedger => {
+                        matrix_mutation_recover(&write_fixture, now + 1000)
+                            .unwrap_or_else(|error| panic!("mutation recovery failed: {error:?}"));
+                        matrix_mutation_recover(&crash_fixture, now + 1000).unwrap_or_else(
+                            |error| panic!("crash mutation recovery failed: {error:?}"),
+                        );
+                        let write_state = matrix_recovered_semantic_state(&write_fixture, now);
+                        let crash_state = matrix_recovered_semantic_state(&crash_fixture, now);
+                        if write_state != crash_state {
+                            panic!(
+                                "write failure recovered mutation state differs from crash recovery state: {}",
+                                matrix_diff_summary(&write_state, &crash_state)
+                            );
+                        }
+                        assert!(Journal::new(write_fixture.roots.journal_path())
+                            .pending_mutations()
+                            .unwrap()
+                            .is_empty());
+                        matrix_mutation_recover(&write_fixture, now + 1001).unwrap();
+                        let snapshot_a = matrix_recovered_semantic_state(&write_fixture, now);
+                        matrix_mutation_recover(&write_fixture, now + 1002).unwrap();
+                        let snapshot_b = matrix_recovered_semantic_state(&write_fixture, now);
+                        assert_eq!(
+                            snapshot_a, snapshot_b,
+                            "repeated mutation recovery changed state"
+                        );
+                        matrix_assert_no_held_locks(
+                            &write_fixture,
+                            &format!("{label} after recovery"),
+                            false,
+                        );
+                    }
+                    MatrixFamily::ApprovalsWal => {
+                        let write_records = stage_platform::approvals::load_approvals(
+                            &write_fixture.roots.state_root,
+                        )
+                        .unwrap_or_else(|error| panic!("approvals recovery failed: {error:?}"));
+                        let crash_records = stage_platform::approvals::load_approvals(
+                            &crash_fixture.roots.state_root,
+                        )
+                        .unwrap_or_else(|error| {
+                            panic!("crash approvals recovery failed: {error:?}")
+                        });
+                        assert_eq!(write_records, crash_records, "approvals recovery mismatch");
+                        let write_state = matrix_recovered_semantic_state(&write_fixture, now);
+                        let crash_state = matrix_recovered_semantic_state(&crash_fixture, now);
+                        if write_state != crash_state {
+                            panic!(
+                                "write failure recovered approvals state differs from crash recovery state: {}",
+                                matrix_diff_summary(&write_state, &crash_state)
+                            );
+                        }
+                        let first = matrix_recovered_semantic_state(&write_fixture, now);
+                        let again = stage_platform::approvals::load_approvals(
+                            &write_fixture.roots.state_root,
+                        )
+                        .unwrap();
+                        assert_eq!(write_records, again);
+                        assert_eq!(
+                            first,
+                            matrix_recovered_semantic_state(&write_fixture, now),
+                            "repeated approvals recovery changed state"
+                        );
+                        matrix_assert_no_held_locks(
+                            &write_fixture,
+                            &format!("{label} after recovery"),
+                            false,
+                        );
+                    }
                 }
                 matrix_cleanup(&write_fixture.root);
                 matrix_cleanup(&crash_fixture.root);
@@ -4628,15 +5313,33 @@ fn generated_write_failure_matrix_covers_every_observed_boundary() {
                     .or_else(|| panic.downcast_ref::<&str>().map(|text| (*text).to_owned()))
                     .unwrap_or_else(|| String::from("non-string panic"));
                 failures.push(format!("{label}: {message}"));
+                *failures_by_family.entry(scenario.family()).or_insert(0) += 1;
                 eprintln!("FAIL {label}: {message}");
             }
             let live = live_roots.load(Ordering::SeqCst);
             if live != 0 {
                 let message = format!("{label}: leaked {live} matrix root(s)");
                 failures.push(message.clone());
+                *failures_by_family.entry(scenario.family()).or_insert(0) += 1;
                 eprintln!("FAIL {message}");
             }
         }
+    }
+    for family in MatrixFamily::ALL {
+        let scenarios = MatrixScenario::ALL
+            .iter()
+            .filter(|scenario| scenario.family() == family)
+            .count();
+        let (boundaries, derived) = boundaries_by_family.get(&family).copied().unwrap_or((0, 0));
+        let failures_count = failures_by_family.get(&family).copied().unwrap_or(0);
+        eprintln!(
+            "write-failure matrix family {}: scenarios={} boundaries={} derived={} failures={}",
+            family.name(),
+            scenarios,
+            boundaries,
+            derived,
+            failures_count
+        );
     }
     eprintln!(
         "write-failure matrix: scenarios={} boundaries={} derived={} failures={} runtime={:?}",
@@ -4661,11 +5364,13 @@ fn recovery_report_skips_busy_stage_with_holder_and_errors_on_unreadable_busy_lo
     let (root, roots, loaded, plan, _counter, platform) =
         crash_fixture("recovery-skip-report", now);
     let run_id = "run-20261220T165000Z-a1b2c3d4";
-    let hook = Arc::new(|boundary: &str| {
-        if boundary == "journal.append_synced.phase.execute" {
-            stage_core::durable::inject_crash();
-        }
-    });
+    let hook = Arc::new(
+        |boundary: &str, _class: stage_core::durable::DurableWriteClass| {
+            if boundary == "journal.append_synced.phase.execute" {
+                stage_core::durable::inject_crash();
+            }
+        },
+    );
     let engine = Engine::new(roots.clone(), platform.bundle()).with_durable_write_hook(hook);
     let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         engine.run_test(&request(run_id, &loaded, plan, ModeId::Twin))
@@ -4697,11 +5402,13 @@ fn recovery_report_skips_busy_stage_with_holder_and_errors_on_unreadable_busy_lo
     let (root, roots, loaded, plan, _counter, platform) =
         crash_fixture("recovery-skip-unreadable", now);
     let run_id = "run-20261220T165001Z-b1b2c3d4";
-    let hook = Arc::new(|boundary: &str| {
-        if boundary == "journal.append_synced.phase.execute" {
-            stage_core::durable::inject_crash();
-        }
-    });
+    let hook = Arc::new(
+        |boundary: &str, _class: stage_core::durable::DurableWriteClass| {
+            if boundary == "journal.append_synced.phase.execute" {
+                stage_core::durable::inject_crash();
+            }
+        },
+    );
     let engine = Engine::new(roots.clone(), platform.bundle()).with_durable_write_hook(hook);
     let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         engine.run_test(&request(run_id, &loaded, plan, ModeId::Twin))
@@ -4836,11 +5543,13 @@ fn recovery_skips_workspace_lock_busy_and_sweep_spares_skipped_process() {
     let (root, roots, loaded, plan, _counter, platform) =
         crash_fixture("recover-workspace-busy", now);
     let run_id = "run-20261220T162150Z-a1b2c3d4";
-    let hook = Arc::new(|boundary: &str| {
-        if boundary == "journal.append_synced.phase.execute" {
-            stage_core::durable::inject_crash();
-        }
-    });
+    let hook = Arc::new(
+        |boundary: &str, _class: stage_core::durable::DurableWriteClass| {
+            if boundary == "journal.append_synced.phase.execute" {
+                stage_core::durable::inject_crash();
+            }
+        },
+    );
     let engine = Engine::new(roots.clone(), platform.bundle()).with_durable_write_hook(hook);
     let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         engine.run_test(&request(run_id, &loaded, plan.clone(), ModeId::Twin))
@@ -4913,11 +5622,13 @@ fn recovery_skips_busy_stage_while_other_stages_continue() {
     let now = 1_790_005_270;
     let (root, roots, loaded, plan, _counter, platform) = crash_fixture("recover-other-stage", now);
     let run_id = "run-20261220T162250Z-a1b2c3d4";
-    let hook = Arc::new(|boundary: &str| {
-        if boundary == "journal.append_synced.phase.execute" {
-            stage_core::durable::inject_crash();
-        }
-    });
+    let hook = Arc::new(
+        |boundary: &str, _class: stage_core::durable::DurableWriteClass| {
+            if boundary == "journal.append_synced.phase.execute" {
+                stage_core::durable::inject_crash();
+            }
+        },
+    );
     let engine = Engine::new(roots.clone(), platform.bundle()).with_durable_write_hook(hook);
     let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         engine.run_test(&request(run_id, &loaded, plan, ModeId::Twin))
@@ -5032,9 +5743,11 @@ fn generated_crash_matrix_covers_compaction_boundaries() {
     let rec = recorded.clone();
     let engine = Engine::new(roots.clone(), platform.bundle())
         .with_journal_limits(limits)
-        .with_durable_write_hook(Arc::new(move |boundary: &str| {
-            rec.lock().unwrap().push(boundary.to_owned());
-        }));
+        .with_durable_write_hook(Arc::new(
+            move |boundary: &str, _class: stage_core::durable::DurableWriteClass| {
+                rec.lock().unwrap().push(boundary.to_owned());
+            },
+        ));
     let req = run_request("run-20261220T170000Z-a1b2c3d4", &loaded, &plan);
     let outcome = engine.run_test(&req).unwrap();
     assert!(outcome.envelope.ok, "{:?}", outcome.envelope.errors);
@@ -5066,11 +5779,13 @@ fn generated_crash_matrix_covers_compaction_boundaries() {
         let calls = Arc::new(AtomicU64::new(0));
         let hook_calls = calls.clone();
         let target = index as u64;
-        let hook = Arc::new(move |_boundary: &str| {
-            if hook_calls.fetch_add(1, Ordering::SeqCst) == target {
-                stage_core::durable::inject_crash();
-            }
-        });
+        let hook = Arc::new(
+            move |_boundary: &str, _class: stage_core::durable::DurableWriteClass| {
+                if hook_calls.fetch_add(1, Ordering::SeqCst) == target {
+                    stage_core::durable::inject_crash();
+                }
+            },
+        );
         let crashing = Engine::new(roots.clone(), platform.bundle())
             .with_journal_limits(limits)
             .with_durable_write_hook(hook);

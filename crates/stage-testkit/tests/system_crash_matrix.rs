@@ -64,9 +64,11 @@ fn crash_matrix_covers_journal_mutation_ledger_writes() {
     let recorded = Arc::new(Mutex::new(Vec::new()));
     let rec = recorded.clone();
     durable::with_observer(
-        Some(Arc::new(move |boundary: &str| {
-            rec.lock().unwrap().push(boundary.to_owned());
-        })),
+        Some(Arc::new(
+            move |boundary: &str, _class: stage_core::durable::DurableWriteClass| {
+                rec.lock().unwrap().push(boundary.to_owned());
+            },
+        )),
         || {
             journal.mutation_begin(&scope, "hash", 100).unwrap();
             journal
@@ -104,11 +106,13 @@ fn crash_matrix_covers_journal_mutation_ledger_writes() {
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let hook_calls = calls.clone();
         let target = index;
-        let hook = Arc::new(move |_boundary: &str| {
-            if hook_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == target {
-                durable::inject_crash();
-            }
-        });
+        let hook = Arc::new(
+            move |_boundary: &str, _class: stage_core::durable::DurableWriteClass| {
+                if hook_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == target {
+                    durable::inject_crash();
+                }
+            },
+        );
         let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             durable::with_observer(Some(hook), || {
                 let journal = Journal::new(&path);
@@ -197,9 +201,11 @@ fn crash_matrix_covers_approval_wal_snapshot_and_compaction_writes() {
     let recorded = Arc::new(Mutex::new(Vec::new()));
     let rec = recorded.clone();
     durable::with_observer(
-        Some(Arc::new(move |boundary: &str| {
-            rec.lock().unwrap().push(boundary.to_owned());
-        })),
+        Some(Arc::new(
+            move |boundary: &str, _class: stage_core::durable::DurableWriteClass| {
+                rec.lock().unwrap().push(boundary.to_owned());
+            },
+        )),
         || exercise(&record_root),
     );
     let boundaries = recorded.lock().unwrap().clone();
@@ -220,11 +226,13 @@ fn crash_matrix_covers_approval_wal_snapshot_and_compaction_writes() {
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let hook_calls = calls.clone();
         let target = index;
-        let hook = Arc::new(move |_boundary: &str| {
-            if hook_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == target {
-                durable::inject_crash();
-            }
-        });
+        let hook = Arc::new(
+            move |_boundary: &str, _class: stage_core::durable::DurableWriteClass| {
+                if hook_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == target {
+                    durable::inject_crash();
+                }
+            },
+        );
         let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             durable::with_observer(Some(hook), || exercise(&root));
         }));
@@ -293,9 +301,11 @@ fn crash_matrix_covers_event_log_append_rotation_and_state_writes() {
     let recorded = Arc::new(Mutex::new(Vec::new()));
     let rec = recorded.clone();
     durable::with_observer(
-        Some(Arc::new(move |boundary: &str| {
-            rec.lock().unwrap().push(boundary.to_owned());
-        })),
+        Some(Arc::new(
+            move |boundary: &str, _class: stage_core::durable::DurableWriteClass| {
+                rec.lock().unwrap().push(boundary.to_owned());
+            },
+        )),
         || exercise(&log),
     );
     let boundaries = recorded.lock().unwrap().clone();
@@ -317,11 +327,13 @@ fn crash_matrix_covers_event_log_append_rotation_and_state_writes() {
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let hook_calls = calls.clone();
         let target = index;
-        let hook = Arc::new(move |_boundary: &str| {
-            if hook_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == target {
-                durable::inject_crash();
-            }
-        });
+        let hook = Arc::new(
+            move |_boundary: &str, _class: stage_core::durable::DurableWriteClass| {
+                if hook_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == target {
+                    durable::inject_crash();
+                }
+            },
+        );
         let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             durable::with_observer(Some(hook), || {
                 let log = EventLog::with_config(&root, config);
@@ -431,9 +443,11 @@ fn event_append_io_is_independent_of_existing_archives() {
         let appends = 60u64;
         reset();
         durable::with_observer(
-            Some(Arc::new(move |boundary: &str| {
-                rec.lock().unwrap().push(boundary.to_owned());
-            })),
+            Some(Arc::new(
+                move |boundary: &str, _class: stage_core::durable::DurableWriteClass| {
+                    rec.lock().unwrap().push(boundary.to_owned());
+                },
+            )),
             || {
                 for index in 1..=appends {
                     let mut event = EventV2::new(
