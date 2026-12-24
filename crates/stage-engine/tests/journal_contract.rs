@@ -11,6 +11,14 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+fn safe_temp_base() -> PathBuf {
+    if cfg!(target_os = "macos") {
+        PathBuf::from("/private/tmp")
+    } else {
+        PathBuf::from("/tmp")
+    }
+}
+
 fn temp_root(name: &str) -> PathBuf {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let nanos = std::time::SystemTime::now()
@@ -18,12 +26,10 @@ fn temp_root(name: &str) -> PathBuf {
         .unwrap()
         .as_nanos();
     let seq = COUNTER.fetch_add(1, Ordering::SeqCst);
-    let root = std::fs::canonicalize(std::env::temp_dir())
-        .unwrap_or_else(|_| std::env::temp_dir())
-        .join(format!(
-            "stage-journal-{name}-{}-{nanos}-{seq}",
-            std::process::id()
-        ));
+    let root = safe_temp_base().join(format!(
+        "stage-journal-{name}-{}-{nanos}-{seq}",
+        std::process::id()
+    ));
     fs::create_dir_all(&root).unwrap();
     {
         use std::os::unix::fs::PermissionsExt;

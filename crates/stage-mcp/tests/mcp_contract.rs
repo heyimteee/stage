@@ -62,15 +62,10 @@ fn start_mcp(name: &str) -> McpHarness {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let base = std::fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir());
-    let base = if base.as_os_str().as_encoded_bytes().len() > 16 {
-        if cfg!(target_os = "macos") {
-            PathBuf::from("/private/tmp")
-        } else {
-            PathBuf::from("/tmp")
-        }
+    let base = if cfg!(target_os = "macos") {
+        PathBuf::from("/private/tmp")
     } else {
-        base
+        PathBuf::from("/tmp")
     };
     let root = base.join(format!("sm-{name}-{}-{nanos}", std::process::id()));
     fs::create_dir_all(&root).unwrap();

@@ -144,9 +144,9 @@ fn validate_private_dir(
     Ok(())
 }
 
-/// Existing parents may be normal user directories (owned by euid and not other-writable,
-/// or root-owned and not group/other writable) or shared sticky directories such as `/tmp`.
-/// They are never chmodded; a foreign-owned or attacker-writable directory is not trusted.
+/// The ancestor invariant: every ancestor of a private root must be owned by root or euid and
+/// must not be group/other-writable unless sticky. Then no other user can swap a component, so
+/// later path-based writes and binds are safe. Existing ancestors are never chmodded.
 #[cfg(unix)]
 fn validate_private_ancestor(
     input: &Path,
@@ -171,21 +171,14 @@ fn validate_private_ancestor(
     }
     let owner = metadata.uid();
     let mode = metadata.mode() & 0o7777;
-    let sticky = mode & 0o1000 != 0;
-    if owner == euid {
-        if mode & 0o002 == 0 || sticky {
-            return Ok(());
-        }
+    if owner != euid && owner != 0 {
         return Err(private_dir_violation(
             input,
             component,
-            format!("has world-write permission bits without sticky protection (mode {mode:04o})"),
+            format!("is owned by uid {owner}, not euid {euid} or root"),
         ));
     }
-    if owner == 0 {
-        if mode & 0o022 == 0 || sticky {
-            return Ok(());
-        }
+    if mode & 0o022 != 0 && mode & 0o1000 == 0 {
         return Err(private_dir_violation(
             input,
             component,
@@ -194,11 +187,7 @@ fn validate_private_ancestor(
             ),
         ));
     }
-    Err(private_dir_violation(
-        input,
-        component,
-        format!("is owned by uid {owner}, not euid {euid} or root"),
-    ))
+    Ok(())
 }
 
 #[cfg(unix)]

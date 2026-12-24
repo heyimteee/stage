@@ -20,18 +20,24 @@ fn binary() -> &'static str {
     env!("CARGO_BIN_EXE_stage")
 }
 
+fn safe_temp_base() -> PathBuf {
+    if cfg!(target_os = "macos") {
+        PathBuf::from("/private/tmp")
+    } else {
+        PathBuf::from("/tmp")
+    }
+}
+
 fn temp_root(name: &str) -> PathBuf {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_nanos())
         .unwrap_or(0);
     let seq = COUNTER.fetch_add(1, Ordering::SeqCst);
-    let root = std::fs::canonicalize(std::env::temp_dir())
-        .unwrap_or_else(|_| std::env::temp_dir())
-        .join(format!(
-            "stage-cli-{name}-{}-{nanos}-{seq}",
-            std::process::id()
-        ));
+    let root = safe_temp_base().join(format!(
+        "stage-cli-{name}-{}-{nanos}-{seq}",
+        std::process::id()
+    ));
     fs::create_dir_all(&root).expect("temp root");
     root
 }

@@ -11,14 +11,20 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
+fn safe_temp_base() -> PathBuf {
+    if cfg!(target_os = "macos") {
+        PathBuf::from("/private/tmp")
+    } else {
+        PathBuf::from("/tmp")
+    }
+}
+
 fn temp_root(name: &str) -> PathBuf {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let root = std::fs::canonicalize(std::env::temp_dir())
-        .unwrap_or_else(|_| std::env::temp_dir())
-        .join(format!("stage-store-{name}-{}-{nanos}", std::process::id()));
+    let root = safe_temp_base().join(format!("stage-store-{name}-{}-{nanos}", std::process::id()));
     fs::create_dir_all(&root).unwrap();
     fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
     root
@@ -143,27 +149,29 @@ fn ensure_private_dir_rejects_non_private_writable_and_foreign_like_roots() {
         );
     }
 
-    let shared = root.join("attacker-simulated");
-    fs::create_dir_all(&shared).unwrap();
-    fs::set_permissions(&shared, fs::Permissions::from_mode(0o777)).unwrap();
-    let child = shared.join("child");
-    let error =
-        store::ensure_private_dir(&child).expect_err("writable non-sticky parent must be refused");
-    assert!(
-        error.message.contains(&shared.display().to_string()),
-        "{}",
-        error.message
-    );
-    assert!(
-        error.message.contains("write permission bits"),
-        "{}",
-        error.message
-    );
-    assert_eq!(
-        fs::metadata(&shared).unwrap().permissions().mode() & 0o777,
-        0o777
-    );
-    assert!(!child.exists());
+    for (index, mode) in [0o777, 0o770, 0o775, 0o774].into_iter().enumerate() {
+        let shared = root.join(format!("attacker-simulated-{index}"));
+        fs::create_dir_all(&shared).unwrap();
+        fs::set_permissions(&shared, fs::Permissions::from_mode(mode)).unwrap();
+        let child = shared.join("child");
+        let error = store::ensure_private_dir(&child)
+            .expect_err("group/other-writable non-sticky parent must be refused");
+        assert!(
+            error.message.contains(&shared.display().to_string()),
+            "{}",
+            error.message
+        );
+        assert!(
+            error.message.contains("write permission bits"),
+            "{}",
+            error.message
+        );
+        assert_eq!(
+            fs::metadata(&shared).unwrap().permissions().mode() & 0o7777,
+            mode
+        );
+        assert!(!child.exists());
+    }
 
     let sticky_root = root.join("sticky-root");
     fs::create_dir_all(&sticky_root).unwrap();

@@ -18,6 +18,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
+fn safe_temp_base() -> PathBuf {
+    if cfg!(target_os = "macos") {
+        PathBuf::from("/private/tmp")
+    } else {
+        PathBuf::from("/tmp")
+    }
+}
+
 fn binary() -> &'static str {
     env!("CARGO_BIN_EXE_stage")
 }
@@ -37,12 +45,10 @@ impl Env {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let root = std::fs::canonicalize(std::env::temp_dir())
-            .unwrap_or_else(|_| std::env::temp_dir())
-            .join(format!(
-                "stage-cli-test-{name}-{}-{nanos}-{seq}",
-                std::process::id()
-            ));
+        let root = safe_temp_base().join(format!(
+            "stage-cli-test-{name}-{}-{nanos}-{seq}",
+            std::process::id()
+        ));
         let project = root.join("project");
         let xdg = root.join("xdg");
         fs::create_dir_all(&project).unwrap();
