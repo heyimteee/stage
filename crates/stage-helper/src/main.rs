@@ -6,14 +6,16 @@
 #![forbid(unsafe_code)]
 
 use anyhow::{anyhow, Result};
-use clap::{Parser, Subcommand};
+use clap::Parser;
 use serde_json::json;
 use std::path::PathBuf;
 use std::process::Command as ProcessCommand;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use stage_core::approvals::{verify_executable, ApprovalRequest};
-use stage_core::helper::{plan_helper_op_with_console, ConsoleIdentity, HelperOp, HelperPlan};
+use stage_core::helper::{
+    parse_helper_op_args, plan_helper_op_with_console, ConsoleIdentity, HelperOp, HelperPlan,
+};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -36,112 +38,9 @@ struct Cli {
     /// Structured JSON output
     #[arg(long, global = true)]
     json: bool,
-    #[command(subcommand)]
-    command: HelperCommand,
-}
-
-#[derive(Subcommand, Debug)]
-enum HelperCommand {
-    /// Create a hidden non-admin (or admin) stage account
-    CreateAccount {
-        #[arg(long)]
-        account: String,
-        #[arg(long)]
-        uid: u32,
-        #[arg(long, default_value = "")]
-        full_name: String,
-        #[arg(long)]
-        admin: bool,
-    },
-    /// Remove a stage account and its home
-    RemoveAccount {
-        #[arg(long)]
-        account: String,
-        #[arg(long)]
-        uid: u32,
-    },
-    /// Seed a golden home and pre-login disable labels
-    SeedGoldenHome {
-        #[arg(long)]
-        account: String,
-        #[arg(long)]
-        uid: u32,
-        #[arg(long)]
-        profile_hash: String,
-        #[arg(long = "disable-label", alias = "prelogin-disable-label")]
-        disable_labels: Vec<String>,
-    },
-    /// Verify a provisioned stage account is present, non-admin and matches the uid
-    VerifyAccount {
-        #[arg(long)]
-        account: String,
-        #[arg(long)]
-        uid: u32,
-    },
-    /// Verify a stage golden-home snapshot exists
-    VerifyGoldenHome {
-        #[arg(long)]
-        account: String,
-        #[arg(long)]
-        uid: u32,
-        #[arg(long = "golden-tag", alias = "golden-home-tag")]
-        golden_tag: String,
-    },
-    /// Snapshot the stage account baseline label state
-    SnapshotBaseline {
-        #[arg(long)]
-        account: String,
-        #[arg(long)]
-        uid: u32,
-    },
-    /// Restore the stage account baseline label state
-    RestoreBaseline {
-        #[arg(long)]
-        account: String,
-        #[arg(long)]
-        uid: u32,
-    },
-    /// Verify the stage account baseline label state
-    VerifyBaseline {
-        #[arg(long)]
-        account: String,
-        #[arg(long)]
-        uid: u32,
-    },
-    /// Log out only the stage account GUI session (never the console user)
-    LogoutStageSession {
-        #[arg(long)]
-        account: String,
-        #[arg(long)]
-        uid: u32,
-    },
-    /// Reset a stage home from its golden snapshot
-    ResetHome {
-        #[arg(long)]
-        account: String,
-        #[arg(long)]
-        uid: u32,
-        #[arg(long = "golden-tag", alias = "golden-home-tag")]
-        golden_tag: String,
-    },
-    /// Apply per-stage pf firewall rules
-    ApplyFirewall {
-        #[arg(long)]
-        uid: u32,
-        #[arg(long)]
-        allow_localhost_only: bool,
-    },
-    /// Seed one allowlisted TCC approval into a stage user's TCC database
-    SeedTcc {
-        #[arg(long)]
-        account: String,
-        #[arg(long)]
-        uid: u32,
-        #[arg(long)]
-        service: String,
-        #[arg(long)]
-        bundle_id: String,
-    },
+    /// Operation verb and flags, parsed by the shared typed helper parser
+    #[arg(trailing_var_arg = true, required = true)]
+    operation: Vec<String>,
 }
 
 fn now_unix() -> u64 {
@@ -153,93 +52,6 @@ fn now_unix() -> u64 {
 
 fn refusal(message: impl Into<String>) -> anyhow::Error {
     stage_core::Error::Refused(vec![message.into()]).into()
-}
-
-fn to_helper_op(command: &HelperCommand) -> HelperOp {
-    match command {
-        HelperCommand::CreateAccount {
-            account,
-            uid,
-            full_name,
-            admin,
-        } => HelperOp::CreateStageAccount {
-            account: account.clone(),
-            uid: *uid,
-            full_name: full_name.clone(),
-            admin: *admin,
-        },
-        HelperCommand::RemoveAccount { account, uid } => HelperOp::RemoveStageAccount {
-            account: account.clone(),
-            uid: *uid,
-        },
-        HelperCommand::SeedGoldenHome {
-            account,
-            uid,
-            profile_hash,
-            disable_labels,
-        } => HelperOp::SeedGoldenHome {
-            account: account.clone(),
-            uid: *uid,
-            profile_hash: profile_hash.clone(),
-            prelogin_disable_labels: disable_labels.clone(),
-        },
-        HelperCommand::ResetHome {
-            account,
-            uid,
-            golden_tag,
-        } => HelperOp::ResetHomeFromGolden {
-            account: account.clone(),
-            uid: *uid,
-            golden_home_tag: golden_tag.clone(),
-        },
-        HelperCommand::VerifyAccount { account, uid } => HelperOp::VerifyStageAccount {
-            account: account.clone(),
-            uid: *uid,
-        },
-        HelperCommand::VerifyGoldenHome {
-            account,
-            uid,
-            golden_tag,
-        } => HelperOp::VerifyGoldenHome {
-            account: account.clone(),
-            uid: *uid,
-            golden_home_tag: golden_tag.clone(),
-        },
-        HelperCommand::SnapshotBaseline { account, uid } => HelperOp::SnapshotBaseline {
-            account: account.clone(),
-            uid: *uid,
-        },
-        HelperCommand::RestoreBaseline { account, uid } => HelperOp::RestoreBaseline {
-            account: account.clone(),
-            uid: *uid,
-        },
-        HelperCommand::VerifyBaseline { account, uid } => HelperOp::VerifyBaseline {
-            account: account.clone(),
-            uid: *uid,
-        },
-        HelperCommand::LogoutStageSession { account, uid } => HelperOp::LogoutStageSession {
-            account: account.clone(),
-            uid: *uid,
-        },
-        HelperCommand::ApplyFirewall {
-            uid,
-            allow_localhost_only,
-        } => HelperOp::ApplyFirewallRules {
-            uid: *uid,
-            allow_localhost_only: *allow_localhost_only,
-        },
-        HelperCommand::SeedTcc {
-            account,
-            uid,
-            service,
-            bundle_id,
-        } => HelperOp::SeedTccApproval {
-            account: account.clone(),
-            uid: *uid,
-            service: service.clone(),
-            bundle_id: bundle_id.clone(),
-        },
-    }
 }
 
 fn requires_approval(op: &HelperOp) -> bool {
@@ -713,7 +525,7 @@ fn run(cli: Cli) -> Result<i32> {
         ));
     }
 
-    let op = to_helper_op(&cli.command);
+    let op = parse_helper_op_args(&cli.operation).map_err(refusal)?;
     let now = now_unix();
     let approval = load_approval(&cli, &op, now)?;
     let console = console_probe()?;

@@ -179,11 +179,6 @@ pub fn protected_labels() -> &'static [&'static str] {
     &PROTECTED_LABELS
 }
 
-fn push_flag(argv: &mut Vec<String>, flag: &str, value: impl Into<String>) {
-    argv.push(flag.to_owned());
-    argv.push(value.into());
-}
-
 fn require_approval(
     op_name: &str,
     approval: Option<&ApprovalRequest>,
@@ -220,6 +215,310 @@ fn require_approval(
         )]));
     }
     Ok(request.id.trim().to_owned())
+}
+
+/// Canonical shell-free argv tail for one typed helper operation. `plan_helper_op` renders from
+/// this and `parse_helper_op_args` parses the exact same tokens, so plan argv always round-trips
+/// through the real helper binary parser.
+pub fn helper_op_argv_tail(op: &HelperOp) -> Vec<String> {
+    fn flag(argv: &mut Vec<String>, name: &str, value: String) {
+        argv.push(name.to_owned());
+        argv.push(value);
+    }
+    let mut argv = Vec::new();
+    match op {
+        HelperOp::CreateStageAccount {
+            account,
+            uid,
+            full_name,
+            admin,
+        } => {
+            argv.push(String::from("create-account"));
+            flag(&mut argv, "--account", account.clone());
+            flag(&mut argv, "--uid", uid.to_string());
+            flag(&mut argv, "--full-name", full_name.clone());
+            flag(
+                &mut argv,
+                "--admin",
+                if *admin {
+                    String::from("true")
+                } else {
+                    String::from("false")
+                },
+            );
+        }
+        HelperOp::RemoveStageAccount { account, uid } => {
+            argv.push(String::from("remove-account"));
+            flag(&mut argv, "--account", account.clone());
+            flag(&mut argv, "--uid", uid.to_string());
+        }
+        HelperOp::SeedGoldenHome {
+            account,
+            uid,
+            profile_hash,
+            prelogin_disable_labels,
+        } => {
+            argv.push(String::from("seed-golden-home"));
+            flag(&mut argv, "--account", account.clone());
+            flag(&mut argv, "--uid", uid.to_string());
+            flag(&mut argv, "--profile-hash", profile_hash.clone());
+            for label in prelogin_disable_labels {
+                flag(&mut argv, "--prelogin-disable-label", label.clone());
+            }
+        }
+        HelperOp::ResetHomeFromGolden {
+            account,
+            uid,
+            golden_home_tag,
+        } => {
+            argv.push(String::from("reset-home-from-golden"));
+            flag(&mut argv, "--account", account.clone());
+            flag(&mut argv, "--uid", uid.to_string());
+            flag(&mut argv, "--golden-home-tag", golden_home_tag.clone());
+        }
+        HelperOp::VerifyStageAccount { account, uid } => {
+            argv.push(String::from("verify-account"));
+            flag(&mut argv, "--account", account.clone());
+            flag(&mut argv, "--uid", uid.to_string());
+        }
+        HelperOp::VerifyGoldenHome {
+            account,
+            uid,
+            golden_home_tag,
+        } => {
+            argv.push(String::from("verify-golden-home"));
+            flag(&mut argv, "--account", account.clone());
+            flag(&mut argv, "--uid", uid.to_string());
+            flag(&mut argv, "--golden-home-tag", golden_home_tag.clone());
+        }
+        HelperOp::SnapshotBaseline { account, uid }
+        | HelperOp::RestoreBaseline { account, uid }
+        | HelperOp::VerifyBaseline { account, uid }
+        | HelperOp::LogoutStageSession { account, uid } => {
+            argv.push(match op {
+                HelperOp::SnapshotBaseline { .. } => String::from("snapshot-baseline"),
+                HelperOp::RestoreBaseline { .. } => String::from("restore-baseline"),
+                HelperOp::VerifyBaseline { .. } => String::from("verify-baseline"),
+                _ => String::from("logout-stage-session"),
+            });
+            flag(&mut argv, "--account", account.clone());
+            flag(&mut argv, "--uid", uid.to_string());
+        }
+        HelperOp::ApplyFirewallRules {
+            uid,
+            allow_localhost_only,
+        } => {
+            argv.push(String::from("apply-firewall-rules"));
+            flag(&mut argv, "--uid", uid.to_string());
+            flag(
+                &mut argv,
+                "--allow-localhost-only",
+                if *allow_localhost_only {
+                    String::from("true")
+                } else {
+                    String::from("false")
+                },
+            );
+        }
+        HelperOp::SeedTccApproval {
+            account,
+            uid,
+            service,
+            bundle_id,
+        } => {
+            argv.push(String::from("seed-tcc-approval"));
+            flag(&mut argv, "--account", account.clone());
+            flag(&mut argv, "--uid", uid.to_string());
+            flag(&mut argv, "--service", service.clone());
+            flag(&mut argv, "--bundle-id", bundle_id.clone());
+        }
+    }
+    argv
+}
+
+fn parse_bool_flag(value: &str) -> std::result::Result<bool, String> {
+    match value {
+        "true" | "1" | "yes" => Ok(true),
+        "false" | "0" | "no" => Ok(false),
+        other => Err(format!("invalid boolean flag value '{other}'")),
+    }
+}
+
+/// Parse the canonical argv tail produced by `helper_op_argv_tail` (plus documented legacy
+/// aliases) into the same typed operation. Unknown verbs/flags or malformed values are refused.
+pub fn parse_helper_op_args(args: &[String]) -> std::result::Result<HelperOp, String> {
+    let Some(verb) = args.first() else {
+        return Err(String::from("missing helper operation verb"));
+    };
+    let mut flags: Vec<(String, String)> = Vec::new();
+    let mut index = 1;
+    while index < args.len() {
+        let token = &args[index];
+        if !token.starts_with("--") || token.len() <= 2 {
+            return Err(format!("unexpected helper argument '{token}'"));
+        }
+        let name = token.trim_start_matches("--").to_owned();
+        let bool_flag = matches!(
+            name.as_str(),
+            "admin" | "allow-localhost-only" | "allow_localhost_only"
+        );
+        if let Some(value) = args.get(index + 1) {
+            if !value.starts_with("--") {
+                flags.push((name, value.clone()));
+                index += 2;
+                continue;
+            }
+        }
+        if bool_flag {
+            flags.push((name, String::from("true")));
+            index += 1;
+        } else {
+            return Err(format!("flag --{name} requires a value"));
+        }
+    }
+    let allowed: &[&str] = match verb.as_str() {
+        "create-account" => &["account", "uid", "full-name", "admin"],
+        "remove-account"
+        | "verify-account"
+        | "snapshot-baseline"
+        | "restore-baseline"
+        | "verify-baseline"
+        | "logout-stage-session" => &["account", "uid"],
+        "seed-golden-home" => &[
+            "account",
+            "uid",
+            "profile-hash",
+            "prelogin-disable-label",
+            "prelogin-disable",
+            "disable-label",
+        ],
+        "reset-home-from-golden" | "reset-home" => {
+            &["account", "uid", "golden-home-tag", "golden-tag"]
+        }
+        "verify-golden-home" => &["account", "uid", "golden-home-tag", "golden-tag"],
+        "apply-firewall-rules" | "apply-firewall" => {
+            &["uid", "allow-localhost-only", "allow_localhost_only"]
+        }
+        "seed-tcc-approval" | "seed-tcc" => &["account", "uid", "service", "bundle-id"],
+        other => return Err(format!("unknown helper operation '{other}'")),
+    };
+    for (name, _) in &flags {
+        if !allowed.contains(&name.as_str()) {
+            return Err(format!("unknown flag --{name} for operation '{verb}'"));
+        }
+    }
+    let take = |names: &[&str]| -> std::result::Result<Option<String>, String> {
+        let mut found: Option<String> = None;
+        for (name, value) in &flags {
+            if names.contains(&name.as_str()) {
+                if found.is_some() {
+                    return Err(format!("duplicate flag --{name}"));
+                }
+                found = Some(value.clone());
+            }
+        }
+        Ok(found)
+    };
+    let required = |names: &[&str]| -> std::result::Result<String, String> {
+        take(names)?.ok_or_else(|| format!("missing required flag --{}", names[0]))
+    };
+    let account = || required(&["account"]);
+    let uid = || -> std::result::Result<u32, String> {
+        let raw = required(&["uid"])?;
+        raw.parse::<u32>()
+            .map_err(|_| format!("invalid --uid '{raw}'"))
+    };
+    let op = match verb.as_str() {
+        "create-account" => {
+            let account = account()?;
+            let uid = uid()?;
+            let full_name = take(&["full-name"])?.unwrap_or_default();
+            let admin = take(&["admin"])?
+                .map(|value| parse_bool_flag(&value))
+                .transpose()?
+                .unwrap_or(false);
+            HelperOp::CreateStageAccount {
+                account,
+                uid,
+                full_name,
+                admin,
+            }
+        }
+        "remove-account" => HelperOp::RemoveStageAccount {
+            account: account()?,
+            uid: uid()?,
+        },
+        "seed-golden-home" => {
+            let account = account()?;
+            let uid = uid()?;
+            let profile_hash = required(&["profile-hash"])?;
+            let labels = flags
+                .iter()
+                .filter(|(name, _)| {
+                    matches!(
+                        name.as_str(),
+                        "prelogin-disable-label" | "prelogin-disable" | "disable-label"
+                    )
+                })
+                .map(|(_, value)| value.clone())
+                .collect();
+            HelperOp::SeedGoldenHome {
+                account,
+                uid,
+                profile_hash,
+                prelogin_disable_labels: labels,
+            }
+        }
+        "reset-home-from-golden" | "reset-home" => HelperOp::ResetHomeFromGolden {
+            account: account()?,
+            uid: uid()?,
+            golden_home_tag: required(&["golden-home-tag", "golden-tag"])?,
+        },
+        "verify-account" => HelperOp::VerifyStageAccount {
+            account: account()?,
+            uid: uid()?,
+        },
+        "verify-golden-home" => HelperOp::VerifyGoldenHome {
+            account: account()?,
+            uid: uid()?,
+            golden_home_tag: required(&["golden-home-tag", "golden-tag"])?,
+        },
+        "snapshot-baseline" => HelperOp::SnapshotBaseline {
+            account: account()?,
+            uid: uid()?,
+        },
+        "restore-baseline" => HelperOp::RestoreBaseline {
+            account: account()?,
+            uid: uid()?,
+        },
+        "verify-baseline" => HelperOp::VerifyBaseline {
+            account: account()?,
+            uid: uid()?,
+        },
+        "logout-stage-session" => HelperOp::LogoutStageSession {
+            account: account()?,
+            uid: uid()?,
+        },
+        "apply-firewall-rules" | "apply-firewall" => {
+            let uid = uid()?;
+            let allow = take(&["allow-localhost-only", "allow_localhost_only"])?
+                .map(|value| parse_bool_flag(&value))
+                .transpose()?
+                .unwrap_or(false);
+            HelperOp::ApplyFirewallRules {
+                uid,
+                allow_localhost_only: allow,
+            }
+        }
+        "seed-tcc-approval" | "seed-tcc" => HelperOp::SeedTccApproval {
+            account: account()?,
+            uid: uid()?,
+            service: required(&["service"])?,
+            bundle_id: required(&["bundle-id"])?,
+        },
+        other => return Err(format!("unknown helper operation '{other}'")),
+    };
+    Ok(op)
 }
 
 pub fn plan_helper_op(
@@ -359,130 +658,35 @@ fn build_helper_plan(
     };
 
     let mut argv = vec![HELPER_BIN.to_owned()];
+    argv.extend(helper_op_argv_tail(&op));
     let summary = match &op {
-        HelperOp::CreateStageAccount {
-            account,
-            uid,
-            full_name,
-            admin,
-        } => {
-            argv.push(String::from("create-account"));
-            push_flag(&mut argv, "--account", account.clone());
-            push_flag(&mut argv, "--uid", uid.to_string());
-            push_flag(&mut argv, "--full-name", full_name.clone());
-            push_flag(&mut argv, "--admin", if *admin { "true" } else { "false" });
-            format!(
-                "create stage account {account} (uid {uid}, full name {full_name}, admin={admin})"
-            )
-        }
-        HelperOp::RemoveStageAccount { account, uid } => {
-            argv.push(String::from("remove-account"));
-            push_flag(&mut argv, "--account", account.clone());
-            push_flag(&mut argv, "--uid", uid.to_string());
-            format!("remove stage account {account} (uid {uid})")
-        }
-        HelperOp::SeedGoldenHome {
-            account,
-            uid,
-            profile_hash,
-            prelogin_disable_labels,
-        } => {
-            argv.push(String::from("seed-golden-home"));
-            push_flag(&mut argv, "--account", account.clone());
-            push_flag(&mut argv, "--uid", uid.to_string());
-            push_flag(&mut argv, "--profile-hash", profile_hash.clone());
-            for label in prelogin_disable_labels {
-                push_flag(&mut argv, "--prelogin-disable", label.clone());
-            }
-            format!(
-                "seed golden home for {account} (uid {uid}, profile {profile_hash}, {} prelogin disable labels)",
-                prelogin_disable_labels.len()
-            )
-        }
-        HelperOp::ResetHomeFromGolden {
-            account,
-            uid,
-            golden_home_tag,
-        } => {
-            argv.push(String::from("reset-home-from-golden"));
-            push_flag(&mut argv, "--account", account.clone());
-            push_flag(&mut argv, "--uid", uid.to_string());
-            push_flag(&mut argv, "--golden-home-tag", golden_home_tag.clone());
-            format!("reset home for {account} (uid {uid}) from {golden_home_tag}")
-        }
-        HelperOp::VerifyStageAccount { account, uid } => {
-            argv.push(String::from("verify-account"));
-            push_flag(&mut argv, "--account", account.clone());
-            push_flag(&mut argv, "--uid", uid.to_string());
-            format!("verify stage account {account} (uid {uid}) is provisioned and non-admin")
-        }
-        HelperOp::VerifyGoldenHome {
-            account,
-            uid,
-            golden_home_tag,
-        } => {
-            argv.push(String::from("verify-golden-home"));
-            push_flag(&mut argv, "--account", account.clone());
-            push_flag(&mut argv, "--uid", uid.to_string());
-            push_flag(&mut argv, "--golden-home-tag", golden_home_tag.clone());
-            format!("verify golden home {golden_home_tag} for {account} (uid {uid})")
-        }
-        HelperOp::SnapshotBaseline { account, uid } => {
-            argv.push(String::from("snapshot-baseline"));
-            push_flag(&mut argv, "--account", account.clone());
-            push_flag(&mut argv, "--uid", uid.to_string());
-            format!("snapshot baseline labels for {account} (uid {uid})")
-        }
-        HelperOp::RestoreBaseline { account, uid } => {
-            argv.push(String::from("restore-baseline"));
-            push_flag(&mut argv, "--account", account.clone());
-            push_flag(&mut argv, "--uid", uid.to_string());
-            format!("restore baseline labels for {account} (uid {uid})")
-        }
-        HelperOp::VerifyBaseline { account, uid } => {
-            argv.push(String::from("verify-baseline"));
-            push_flag(&mut argv, "--account", account.clone());
-            push_flag(&mut argv, "--uid", uid.to_string());
-            format!("verify baseline labels for {account} (uid {uid})")
-        }
-        HelperOp::LogoutStageSession { account, uid } => {
-            argv.push(String::from("logout-stage-session"));
-            push_flag(&mut argv, "--account", account.clone());
-            push_flag(&mut argv, "--uid", uid.to_string());
-            format!("log out only the stage GUI session for {account} (uid {uid})")
-        }
-        HelperOp::ApplyFirewallRules {
-            uid,
-            allow_localhost_only,
-        } => {
-            argv.push(String::from("apply-firewall-rules"));
-            push_flag(&mut argv, "--uid", uid.to_string());
-            push_flag(
-                &mut argv,
-                "--allow-localhost-only",
-                if *allow_localhost_only {
-                    "true"
-                } else {
-                    "false"
-                },
-            );
-            format!(
-                "apply firewall rules for uid {uid} (allow_localhost_only={allow_localhost_only})"
-            )
-        }
-        HelperOp::SeedTccApproval {
-            account,
-            uid,
-            service,
-            bundle_id,
-        } => {
-            argv.push(String::from("seed-tcc-approval"));
-            push_flag(&mut argv, "--account", account.clone());
-            push_flag(&mut argv, "--uid", uid.to_string());
-            push_flag(&mut argv, "--service", service.clone());
-            push_flag(&mut argv, "--bundle-id", bundle_id.clone());
-            format!("seed TCC approval {service} for {bundle_id} into {account} (uid {uid})")
-        }
+        HelperOp::CreateStageAccount { account, uid, full_name, admin } => format!(
+            "create stage account {account} (uid {uid}, full name {full_name}, admin={admin})"
+        ),
+        HelperOp::RemoveStageAccount { account, uid } => format!("remove stage account {account} (uid {uid})"),
+        HelperOp::SeedGoldenHome { account, uid, profile_hash, prelogin_disable_labels } => format!(
+            "seed golden home for {account} (uid {uid}, profile {profile_hash}, {} prelogin disable labels)",
+            prelogin_disable_labels.len()
+        ),
+        HelperOp::ResetHomeFromGolden { account, uid, golden_home_tag } => format!(
+            "reset home for {account} (uid {uid}) from {golden_home_tag}"
+        ),
+        HelperOp::VerifyStageAccount { account, uid } => format!(
+            "verify stage account {account} (uid {uid}) is provisioned and non-admin"
+        ),
+        HelperOp::VerifyGoldenHome { account, uid, golden_home_tag } => format!(
+            "verify golden home {golden_home_tag} for {account} (uid {uid})"
+        ),
+        HelperOp::SnapshotBaseline { account, uid } => format!("snapshot baseline labels for {account} (uid {uid})"),
+        HelperOp::RestoreBaseline { account, uid } => format!("restore baseline labels for {account} (uid {uid})"),
+        HelperOp::VerifyBaseline { account, uid } => format!("verify baseline labels for {account} (uid {uid})"),
+        HelperOp::LogoutStageSession { account, uid } => format!("log out only the stage GUI session for {account} (uid {uid})"),
+        HelperOp::ApplyFirewallRules { uid, allow_localhost_only } => format!(
+            "apply firewall rules for uid {uid} (allow_localhost_only={allow_localhost_only})"
+        ),
+        HelperOp::SeedTccApproval { account, uid, service, bundle_id } => format!(
+            "seed TCC approval {service} for {bundle_id} into {account} (uid {uid})"
+        ),
     };
 
     let details = plan_details(&op);
@@ -762,9 +966,9 @@ mod tests {
                 "502",
                 "--profile-hash",
                 "deadbeef",
-                "--prelogin-disable",
+                "--prelogin-disable-label",
                 "com.apple.Siri.agent",
-                "--prelogin-disable",
+                "--prelogin-disable-label",
                 "com.apple.spotlight",
             ]
         );

@@ -553,3 +553,119 @@ fn seed_tcc_plan_targets_only_stage_user_db_without_global_tccutil() {
     assert_eq!(value["privileges"].as_array().unwrap().len(), 1);
     cleanup(&root);
 }
+
+#[test]
+fn every_planned_helper_argv_round_trips_through_real_helper_parser() {
+    use stage_core::helper::{helper_op_argv_tail, preview_helper_op, HelperOp};
+
+    let root = temp_root("round-trip");
+    let (approval_file, approval_id) = approved_request(&root, "smoke");
+    let _ = (&approval_file, &approval_id);
+    let now = now_secs();
+    let account = String::from("smoke");
+    let ops = vec![
+        HelperOp::CreateStageAccount {
+            account: account.clone(),
+            uid: 502,
+            full_name: String::from("Stage Smoke"),
+            admin: false,
+        },
+        HelperOp::CreateStageAccount {
+            account: account.clone(),
+            uid: 502,
+            full_name: String::from("Stage Smoke"),
+            admin: true,
+        },
+        HelperOp::RemoveStageAccount {
+            account: account.clone(),
+            uid: 502,
+        },
+        HelperOp::SeedGoldenHome {
+            account: account.clone(),
+            uid: 502,
+            profile_hash: String::from("abc123"),
+            prelogin_disable_labels: vec![String::from("com.example.stage.prelogin")],
+        },
+        HelperOp::ResetHomeFromGolden {
+            account: account.clone(),
+            uid: 502,
+            golden_home_tag: String::from("golden-1"),
+        },
+        HelperOp::VerifyStageAccount {
+            account: account.clone(),
+            uid: 502,
+        },
+        HelperOp::VerifyGoldenHome {
+            account: account.clone(),
+            uid: 502,
+            golden_home_tag: String::from("golden-1"),
+        },
+        HelperOp::SnapshotBaseline {
+            account: account.clone(),
+            uid: 502,
+        },
+        HelperOp::RestoreBaseline {
+            account: account.clone(),
+            uid: 502,
+        },
+        HelperOp::VerifyBaseline {
+            account: account.clone(),
+            uid: 502,
+        },
+        HelperOp::LogoutStageSession {
+            account: account.clone(),
+            uid: 502,
+        },
+        HelperOp::ApplyFirewallRules {
+            uid: 502,
+            allow_localhost_only: true,
+        },
+        HelperOp::SeedTccApproval {
+            account: account.clone(),
+            uid: 502,
+            service: String::from("screen_capture"),
+            bundle_id: String::from("com.example.app"),
+        },
+    ];
+    for op in &ops {
+        let approval = if matches!(
+            op,
+            HelperOp::RemoveStageAccount { .. }
+                | HelperOp::SeedTccApproval { .. }
+                | HelperOp::CreateStageAccount { admin: true, .. }
+        ) {
+            approved_request(&root, "smoke")
+        } else {
+            (approval_file.clone(), approval_id.clone())
+        };
+        let plan = preview_helper_op(op.clone(), now, None).expect("plan render");
+        assert_eq!(&plan.argv[1..], helper_op_argv_tail(op).as_slice());
+        let tail = &plan.argv[1..];
+        let mut argv = vec![
+            String::from("--json"),
+            String::from("--plan"),
+            String::from("--approvals-file"),
+            approval.0.to_string_lossy().into_owned(),
+            String::from("--approval-id"),
+            approval.1,
+        ];
+        argv.extend(tail.iter().cloned());
+        let output = Command::new(binary())
+            .args(&argv)
+            .output()
+            .expect("run helper");
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "op {op:?} argv {tail:?} stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let value: Value = serde_json::from_slice(&output.stdout).expect("json");
+        assert_eq!(
+            value["op"],
+            serde_json::to_value(op).expect("op json"),
+            "op {op:?}"
+        );
+    }
+    cleanup(&root);
+}
