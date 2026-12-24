@@ -3099,12 +3099,61 @@ fn machine_state(cfg: &Config) -> Result<std::collections::BTreeMap<String, Stri
          echo \"~brightness_millinits=$(ioreg -r -c AppleARMBacklight -w0 2>/dev/null | grep -oE '\"BrightnessMilliNits\"=\\{{[^}}]*\\}}' | grep -oE '\"value\"=[0-9]+' | head -1)\"\n",
         uid = cfg.stage.uid
     );
-    let (_, out) = stage_core::mac::ssh(cfg, &script)?;
-    Ok(out
-        .lines()
-        .filter_map(|l| l.split_once('='))
-        .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
-        .collect())
+    let (rc, out) = stage_core::mac::ssh(cfg, &script)?;
+    if rc != 0 {
+        return Err(stage_core::Error::Command(format!(
+            "machine state observation failed (rc {rc}): {}",
+            out.trim()
+        ))
+        .into());
+    }
+    parse_machine_state_output(&out).map_err(|error| anyhow!(error))
+}
+
+fn parse_machine_state_output(
+    output: &str,
+) -> std::result::Result<std::collections::BTreeMap<String, String>, String> {
+    const KEYS: [&str; 8] = [
+        "volume",
+        "audio_out",
+        "audio_in",
+        "key_mapping",
+        "trackpad_driver",
+        "keyboard_backlight",
+        "stage_display_assertions",
+        "~brightness_millinits",
+    ];
+    let mut state = std::collections::BTreeMap::new();
+    for line in output.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            return Err(format!(
+                "parse machine state output: malformed line '{line}'"
+            ));
+        };
+        let key = key.trim();
+        if !KEYS.contains(&key) {
+            return Err(format!(
+                "parse machine state output: unrecognized key '{key}'"
+            ));
+        }
+        if state
+            .insert(key.to_owned(), value.trim().to_owned())
+            .is_some()
+        {
+            return Err(format!("parse machine state output: duplicate key '{key}'"));
+        }
+    }
+    for key in KEYS {
+        if !state.contains_key(key) {
+            return Err(format!(
+                "parse machine state output: missing key '{key}' (truncated output)"
+            ));
+        }
+    }
+    Ok(state)
 }
 
 /// Keys that changed between two machine-state snapshots (keys starting with `~` are recorded
@@ -5578,6 +5627,24 @@ mod include_tests {
             reason = "test cleanup of the temporary directory is best-effort and has no error channel"
         )]
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn machine_state_parser_rejects_empty_malformed_and_truncated_outputs() {
+        let valid = "volume=50\naudio_out=Built-in\naudio_in=BuiltIn\nkey_mapping=\ntrackpad_driver=\nkeyboard_backlight=1\nstage_display_assertions=\n~brightness_millinits=500\n";
+        let parsed = super::parse_machine_state_output(valid).expect("valid machine state");
+        assert_eq!(parsed.get("volume").map(String::as_str), Some("50"));
+        for (name, output) in [
+            ("empty", ""),
+            ("truncated", "volume=50\naudio_out=BuiltIn\n"),
+            ("malformed", "volume=50\nnot-a-key-value\n"),
+            ("unknown", format!("{valid}extra=1\n").as_str()),
+        ] {
+            assert!(
+                super::parse_machine_state_output(output).is_err(),
+                "machine state {name} must be rejected"
+            );
+        }
     }
 
     #[test]

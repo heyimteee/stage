@@ -534,33 +534,91 @@ pub fn baseline_restore_commands(
     commands
 }
 
-/// Parse disabled labels from `launchctl print-disabled gui/<uid>` output.
-pub fn parse_launchctl_disabled(output: &str) -> Vec<String> {
+/// Strictly parse disabled labels from `launchctl print-disabled gui/<uid>` output. A recognized
+/// header and closing brace are required; any malformed/truncated line is a parse error instead
+/// of silently yielding zero disabled labels.
+pub fn parse_launchctl_disabled(output: &str) -> Result<Vec<String>> {
+    let trimmed = output.trim();
+    if trimmed.is_empty() {
+        return Err(Error::Command(String::from(
+            "parse launchctl print-disabled output: empty output",
+        )));
+    }
+    let mut lines = trimmed.lines().map(str::trim);
+    let Some(header) = lines.next() else {
+        return Err(Error::Command(String::from(
+            "parse launchctl print-disabled output: missing header",
+        )));
+    };
+    if header != "disabled services = {" {
+        return Err(Error::Command(format!(
+            "parse launchctl print-disabled output: unrecognized header '{header}'"
+        )));
+    }
+    let mut closed = false;
     let mut labels = Vec::new();
-    for line in output.lines() {
-        let trimmed = line.trim();
-        let Some(first_quote) = trimmed.find('"') else {
+    for line in lines {
+        if line.is_empty() {
             continue;
+        }
+        if line == "}" {
+            if closed {
+                return Err(Error::Command(String::from(
+                    "parse launchctl print-disabled output: duplicate closing brace",
+                )));
+            }
+            closed = true;
+            continue;
+        }
+        if closed {
+            return Err(Error::Command(format!(
+                "parse launchctl print-disabled output: trailing content after closing brace: '{line}'"
+            )));
+        }
+        let Some(rest) = line.strip_prefix('"') else {
+            return Err(Error::Command(format!(
+                "parse launchctl print-disabled output: expected quoted service label, got '{line}'"
+            )));
         };
-        let rest = &trimmed[first_quote + 1..];
         let Some(second_quote) = rest.find('"') else {
-            continue;
+            return Err(Error::Command(format!(
+                "parse launchctl print-disabled output: unterminated service label in '{line}'"
+            )));
         };
         let label = &rest[..second_quote];
         if !valid_label(label) {
-            continue;
+            return Err(Error::Command(format!(
+                "parse launchctl print-disabled output: invalid service label '{label}'"
+            )));
         }
         let tail = rest[second_quote + 1..].trim();
-        if (tail.starts_with("=> true") || tail.starts_with("=> disabled"))
-            && !labels.iter().any(|existing| existing == label)
-        {
+        let Some(value) = tail.strip_prefix("=>").map(str::trim) else {
+            return Err(Error::Command(format!(
+                "parse launchctl print-disabled output: expected '=> state' for '{label}', got '{tail}'"
+            )));
+        };
+        let disabled = match value {
+            "true" | "disabled" => true,
+            "false" | "enabled" => false,
+            other => {
+                return Err(Error::Command(format!(
+                "parse launchctl print-disabled output: unrecognized state '{other}' for '{label}'"
+            )))
+            }
+        };
+        if disabled {
             labels.push(label.to_owned());
         }
     }
+    if !closed {
+        return Err(Error::Command(String::from(
+            "parse launchctl print-disabled output: missing closing brace (truncated output)",
+        )));
+    }
     labels.sort();
-    labels
+    labels.dedup();
+    Ok(labels)
 }
-
 /// Validate that protected labels are enabled (not in the disabled set).
 pub fn ensure_protected_labels_enabled(disabled: &[String]) -> std::result::Result<(), String> {
     for label in PROTECTED_LABELS {
@@ -1611,7 +1669,7 @@ mod tests {
     #[test]
     fn baseline_parsing_and_restore_commands_are_observed_and_deterministic() {
         let output = "disabled services = {\n\t\"com.apple.Finder\" => false\n\t\"com.example.prelogin\" => true\n\t\"com.example.old\" => disabled\n}\n";
-        let disabled = parse_launchctl_disabled(output);
+        let disabled = parse_launchctl_disabled(output).expect("valid launchctl output");
         assert_eq!(
             disabled,
             vec![
@@ -1641,6 +1699,34 @@ mod tests {
                 ],
             ]
         );
+    }
+
+    #[test]
+    fn launchctl_disabled_parser_rejects_empty_malformed_and_truncated_outputs() {
+        let valid = "disabled services = {\n\t\"com.example.prelogin\" => true\n\t\"com.apple.Finder\" => false\n}\n";
+        assert_eq!(
+            parse_launchctl_disabled(valid).unwrap(),
+            vec![String::from("com.example.prelogin")]
+        );
+        for (name, output) in [
+            ("empty", ""),
+            ("truncated-header", "disabled services = {\n"),
+            ("wrong-header", "{\n}\n"),
+            (
+                "missing-quote",
+                "disabled services = {\ncom.example.foo => true\n}\n",
+            ),
+            (
+                "bad-state",
+                "disabled services = {\n\"com.example.foo\" => maybe\n}\n",
+            ),
+            ("trailing", "disabled services = {\n}\nextra\n"),
+        ] {
+            assert!(
+                parse_launchctl_disabled(output).is_err(),
+                "{name} must be rejected: {output:?}"
+            );
+        }
     }
 
     #[test]

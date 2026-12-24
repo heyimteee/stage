@@ -357,48 +357,78 @@ pub struct CodeSignMetadata {
     pub cdhash: Option<String>,
 }
 
-pub fn parse_codesign_metadata(text: &str) -> CodeSignMetadata {
+pub fn parse_codesign_metadata(text: &str) -> Result<CodeSignMetadata, String> {
+    if text.trim().is_empty() {
+        return Err(String::from("empty codesign metadata output"));
+    }
     let mut metadata = CodeSignMetadata::default();
+    let mut saw_signature = false;
     for line in text.lines() {
         let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
         if let Some(value) = trimmed.strip_prefix("Identifier=") {
             let value = value.trim();
-            if !value.is_empty() {
-                metadata.identifier = Some(value.to_owned());
+            if value.is_empty() {
+                return Err(String::from("empty Identifier= value in codesign output"));
             }
+            metadata.identifier = Some(value.to_owned());
         } else if let Some(value) = trimmed.strip_prefix("Authority=") {
             let value = value.trim();
-            if !value.is_empty() {
-                metadata.authorities.push(value.to_owned());
+            if value.is_empty() {
+                return Err(String::from("empty Authority= value in codesign output"));
             }
+            metadata.authorities.push(value.to_owned());
         } else if let Some(value) = trimmed.strip_prefix("CDHash=") {
             let value = value.trim();
-            if !value.is_empty() {
-                metadata.cdhash = Some(value.to_owned());
+            if value.is_empty() {
+                return Err(String::from("empty CDHash= value in codesign output"));
             }
+            metadata.cdhash = Some(value.to_owned());
         } else if let Some(value) = trimmed.strip_prefix("Signature=") {
+            saw_signature = true;
             if value.trim().eq_ignore_ascii_case("unsigned") {
                 metadata.identity_name = None;
             }
         }
     }
-    metadata.identity_name = metadata.authorities.first().cloned();
-    metadata
-}
-
-pub fn parse_designated_requirement(text: &str) -> Option<String> {
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if let Some(value) = trimmed.strip_prefix("designated =>") {
-            let value = value.trim();
-            if !value.is_empty() {
-                return Some(value.to_owned());
-            }
-        }
+    if metadata.identifier.is_none() && metadata.cdhash.is_none() && !saw_signature {
+        return Err(String::from(
+            "codesign metadata has no recognized Identifier/CDHash/Signature fields",
+        ));
     }
-    None
+    if metadata.identifier.is_none() {
+        return Err(String::from("codesign metadata is missing Identifier="));
+    }
+    if metadata.cdhash.is_none() {
+        return Err(String::from("codesign metadata is missing CDHash="));
+    }
+    metadata.identity_name = metadata.authorities.first().cloned();
+    Ok(metadata)
 }
 
+pub fn parse_designated_requirement(text: &str) -> Result<String, String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err(String::from("empty codesign requirement output"));
+    }
+    for line in trimmed.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Some(value) = line.strip_prefix("designated =>") else {
+            return Err(format!("unrecognized codesign requirement line '{line}'"));
+        };
+        let value = value.trim();
+        if value.is_empty() {
+            return Err(String::from("empty designated requirement value"));
+        }
+        return Ok(value.to_owned());
+    }
+    Err(String::from("missing designated => requirement line"))
+}
 static SIGNING_TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 /// macOS `codesign`/Security verification adapter. Pure parsing lives in
@@ -445,24 +475,29 @@ impl MacSignatureVerifier {
             path_text.clone(),
         ])?;
         let metadata_text = Self::combined(&metadata_output);
-        if !metadata_output.success
-            && (metadata_text.contains("not signed")
-                || metadata_text.contains("code object is not signed"))
-        {
-            return Ok(SignatureRecord::unsigned());
+        if !metadata_output.success {
+            if metadata_text.contains("not signed")
+                || metadata_text.contains("code object is not signed")
+            {
+                return Ok(SignatureRecord::unsigned());
+            }
+            return Err(StageError::new(
+                ErrorCode::HostCommandFailed,
+                Phase::Preflight,
+                format!(
+                    "codesign metadata query failed (exit {:?}): {}",
+                    metadata_output.exit_code,
+                    metadata_text.trim()
+                ),
+            ));
         }
-        let metadata = parse_codesign_metadata(&metadata_text);
-        let signed = metadata_output.success
-            || metadata.identifier.is_some()
-            || !metadata.authorities.is_empty();
-        if !signed {
-            return Ok(SignatureRecord {
-                signed: false,
-                valid: false,
-                failure: Some(String::from("codesign did not report a signature")),
-                ..SignatureRecord::unsigned()
-            });
-        }
+        let metadata = parse_codesign_metadata(&metadata_text).map_err(|error| {
+            StageError::new(
+                ErrorCode::HostCommandFailed,
+                Phase::Preflight,
+                format!("parse codesign metadata output: {error}"),
+            )
+        })?;
         let mut verify_argv = vec![
             String::from("/usr/bin/codesign"),
             String::from("--verify"),
@@ -486,15 +521,34 @@ impl MacSignatureVerifier {
             String::from("-r-"),
             path_text.clone(),
         ])?;
-        let observed_requirement =
-            parse_designated_requirement(&Self::combined(&requirement_output));
+        if !requirement_output.success {
+            return Err(StageError::new(
+                ErrorCode::HostCommandFailed,
+                Phase::Preflight,
+                format!(
+                    "codesign requirement query failed (exit {:?}): {}",
+                    requirement_output.exit_code,
+                    Self::combined(&requirement_output).trim()
+                ),
+            ));
+        }
+        let observed_requirement = parse_designated_requirement(&Self::combined(
+            &requirement_output,
+        ))
+        .map_err(|error| {
+            StageError::new(
+                ErrorCode::HostCommandFailed,
+                Phase::Preflight,
+                format!("parse codesign requirement output: {error}"),
+            )
+        })?;
         let certificate_sha256 = self.extract_certificate_hashes(&path_text)?;
         Ok(SignatureRecord {
             signed: true,
             valid,
             identifier: metadata.identifier,
             identity_name: metadata.identity_name,
-            designated_requirement: observed_requirement,
+            designated_requirement: Some(observed_requirement),
             certificate_sha256,
             cdhash: metadata.cdhash,
             requirement_verified,
@@ -519,7 +573,15 @@ impl MacSignatureVerifier {
                 path.to_owned(),
             ])?;
             if !output.success {
-                return Ok(Vec::new());
+                return Err(StageError::new(
+                    ErrorCode::HostCommandFailed,
+                    Phase::Preflight,
+                    format!(
+                        "codesign certificate extraction failed (exit {:?}): {}",
+                        output.exit_code,
+                        output.stderr.trim()
+                    ),
+                ));
             }
             let mut hashes = Vec::new();
             for index in 0..8u32 {

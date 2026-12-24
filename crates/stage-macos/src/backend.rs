@@ -698,7 +698,7 @@ impl MacSessionProvider {
                 format!("session probe failed: {}", output.stderr.trim()),
             ));
         }
-        Ok(parse_ps_sessions(&output.stdout, self.config.uid))
+        parse_ps_sessions(&output.stdout, self.config.uid)
     }
 
     fn observed_console(&self) -> Result<ConsoleIdentity, StageError> {

@@ -508,6 +508,7 @@ struct FakeHost {
     accounts: Mutex<BTreeMap<String, (u32, bool)>>,
     commands: Mutex<Vec<Vec<String>>>,
     disabled: Mutex<BTreeMap<u32, String>>,
+    overrides: Mutex<BTreeMap<String, CommandOutput>>,
 }
 
 impl FakeHost {
@@ -520,7 +521,15 @@ impl FakeHost {
             accounts: Mutex::new(BTreeMap::new()),
             commands: Mutex::new(Vec::new()),
             disabled: Mutex::new(BTreeMap::new()),
+            overrides: Mutex::new(BTreeMap::new()),
         }
+    }
+
+    fn override_command(&self, program: &str, flag: &str, output: CommandOutput) {
+        self.overrides
+            .lock()
+            .unwrap()
+            .insert(format!("{program} {flag}"), output);
     }
 
     fn add_account(&self, name: &str, uid: u32, admin: bool) {
@@ -559,6 +568,23 @@ impl HelperHost for FakeHost {
     fn run(&self, argv: &[String], _timeout_ms: u64) -> anyhow::Result<CommandOutput> {
         self.commands.lock().unwrap().push(argv.to_vec());
         let program = argv.first().map(String::as_str).unwrap_or("");
+        let matched_override = self
+            .overrides
+            .lock()
+            .unwrap()
+            .iter()
+            .find_map(|(key, output)| {
+                let mut parts = key.split_whitespace();
+                if parts.next() != Some(program) {
+                    return None;
+                }
+                parts
+                    .all(|token| argv.iter().any(|arg| arg == token))
+                    .then(|| output.clone())
+            });
+        if let Some(output) = matched_override {
+            return Ok(output);
+        }
         if program == "/usr/bin/id" {
             let flag = argv.get(1).map(String::as_str).unwrap_or("");
             let value = argv.get(2).cloned().unwrap_or_default();
@@ -1099,6 +1125,7 @@ fn channel_absence_operation_round_trips_without_side_effects() {
     let root = short_root("absent");
     let config = test_config(&root);
     let host = FakeHost::new(true, 501);
+    host.add_account("consoleowner", 501, false);
     let op = HelperOp::VerifyStageAccountAbsent {
         account: String::from("stageaccount"),
         uid: 502,
@@ -1117,6 +1144,113 @@ fn channel_absence_operation_round_trips_without_side_effects() {
         Some("/usr/sbin/sysadminctl" | "/bin/rm")
     )));
     cleanup(&root);
+}
+
+#[test]
+fn helper_tool_output_parsers_reject_empty_malformed_and_truncated_outputs() {
+    for (name, payload) in [
+        ("empty", ""),
+        ("malformed", "not launchctl output\n"),
+        (
+            "truncated",
+            "disabled services = {\n\t\"com.example.x\" => true\n",
+        ),
+        (
+            "bad-state",
+            "disabled services = {\n\t\"com.example.x\" => maybe\n}\n",
+        ),
+    ] {
+        let root = short_root("parse");
+        let config = test_config(&root);
+        let host = FakeHost::new(true, 0);
+        host.add_account("stageaccount", 502, false);
+        host.override_command(
+            "/bin/launchctl",
+            "print-disabled",
+            CommandOutput::succeed(payload),
+        );
+        let response = handle_channel_request(
+            request(HelperChannelAction::Execute {
+                op: HelperOp::SnapshotBaseline {
+                    account: String::from("stageaccount"),
+                    uid: 502,
+                },
+            }),
+            &config,
+            &host,
+            1000,
+        );
+        assert!(!response.ok, "launchctl {name} must fail: {response:?}");
+        assert_eq!(response.code.as_deref(), Some("host.command_failed"));
+        assert!(
+            !config.state_dir.join("baseline-502.json").exists(),
+            "malformed launchctl output must not persist a zero-label baseline"
+        );
+        cleanup(&root);
+    }
+    for (name, groups) in [("empty", ""), ("malformed", "staff bad/group\n")] {
+        let root = short_root("idparse");
+        let config = test_config(&root);
+        let host = FakeHost::new(true, 0);
+        host.add_account("stageaccount", 502, false);
+        host.override_command("/usr/bin/id", "-Gn", CommandOutput::succeed(groups));
+        let response = handle_channel_request(
+            request(HelperChannelAction::Plan {
+                op: HelperOp::SnapshotBaseline {
+                    account: String::from("stageaccount"),
+                    uid: 502,
+                },
+            }),
+            &config,
+            &host,
+            1000,
+        );
+        assert!(!response.ok, "id -Gn {name} must fail: {response:?}");
+        assert_eq!(response.code.as_deref(), Some("host.command_failed"));
+        cleanup(&root);
+    }
+    for (name, payload) in [("empty", ""), ("truncated", "not-a-uid /bin/x\n")] {
+        let root = short_root("psparse");
+        let config = test_config(&root);
+        let host = FakeHost::new(true, 0);
+        host.add_account("stageaccount", 502, false);
+        host.override_command("/bin/ps", "-axo", CommandOutput::succeed(payload));
+        let response = handle_channel_request(
+            request(HelperChannelAction::Execute {
+                op: HelperOp::LogoutStageSession {
+                    account: String::from("stageaccount"),
+                    uid: 502,
+                },
+            }),
+            &config,
+            &host,
+            1000,
+        );
+        assert!(!response.ok, "ps {name} must fail: {response:?}");
+        assert_eq!(response.code.as_deref(), Some("host.command_failed"));
+        cleanup(&root);
+    }
+    for (name, payload) in [("empty", ""), ("malformed", "bad record line\n")] {
+        let root = short_root("dsclparse");
+        let config = test_config(&root);
+        let host = FakeHost::new(true, 0);
+        host.add_account("consoleowner", 501, false);
+        host.override_command("/usr/bin/dscl", "-list", CommandOutput::succeed(payload));
+        let response = handle_channel_request(
+            request(HelperChannelAction::Execute {
+                op: HelperOp::VerifyStageAccountAbsent {
+                    account: String::from("stageaccount"),
+                    uid: 502,
+                },
+            }),
+            &config,
+            &host,
+            1000,
+        );
+        assert!(!response.ok, "dscl {name} must fail: {response:?}");
+        assert_eq!(response.code.as_deref(), Some("host.command_failed"));
+        cleanup(&root);
+    }
 }
 
 #[test]

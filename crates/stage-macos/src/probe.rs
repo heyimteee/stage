@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use serde_json::Value;
 
+use stage_core::error::{ErrorCode, Phase, StageError};
 use stage_core::mode::{DisplayDescriptor, DisplayKind, HostFacts, PhysicalPanelFacts};
 use stage_core::observe::{Observation, ObservationSource};
 use stage_core::sip::{parse_sip_status, SIP_CHECK_ARGV};
@@ -25,24 +26,46 @@ pub struct SessionProbe {
     pub loginwindow_processes: Vec<String>,
 }
 
-/// Parse `ps -axo uid=,lstart=,comm=` output. Login epoch comes from the loginwindow process
-/// start timestamp (`lstart`), never from a wall-clock `now - etime` estimate that drifts by a
-/// second across calls. Lines for other users and non-loginwindow processes are ignored.
-pub fn parse_ps_sessions(output: &str, uid: u32) -> SessionProbe {
+fn ps_parse_error(message: impl Into<String>) -> StageError {
+    StageError::new(
+        ErrorCode::HostCommandFailed,
+        Phase::Preflight,
+        format!("parse ps output: {}", message.into()),
+    )
+}
+
+/// Parse `ps -axo uid=,lstart=,comm=` output strictly. Empty/truncated/malformed lines are a
+/// parse error instead of looking like an absent session. Login epoch comes from the
+/// loginwindow process start timestamp (`lstart`), never from a wall-clock estimate.
+pub fn parse_ps_sessions(output: &str, uid: u32) -> Result<SessionProbe, StageError> {
+    let trimmed = output.trim();
+    if trimmed.is_empty() {
+        return Err(ps_parse_error("empty output"));
+    }
     let mut probe = SessionProbe::default();
-    for line in output.lines() {
-        let tokens: Vec<&str> = line.split_whitespace().collect();
-        if tokens.len() < 7 {
+    let mut parsed_lines = 0usize;
+    for line in trimmed.lines() {
+        let line = line.trim();
+        if line.is_empty() {
             continue;
         }
-        let Some(line_uid) = tokens[0].parse::<u32>().ok() else {
-            continue;
-        };
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        if tokens.len() < 7 {
+            return Err(ps_parse_error(format!(
+                "truncated process line with {} fields: '{line}'",
+                tokens.len()
+            )));
+        }
+        let line_uid = tokens[0].parse::<u32>().map_err(|_| {
+            ps_parse_error(format!("invalid process uid '{}' in '{line}'", tokens[0]))
+        })?;
+        let epoch = parse_lstart_epoch(&tokens[1..6]).ok_or_else(|| {
+            ps_parse_error(format!("invalid lstart date in process line '{line}'"))
+        })?;
+        parsed_lines += 1;
         if line_uid != uid {
             continue;
         }
-        // lstart is five tokens: "Mon Dec 23 10:00:00 2026".
-        let lstart = &tokens[1..6];
         let comm = tokens[6..].join(" ");
         let base = comm.rsplit('/').next().unwrap_or(&comm);
         if base.trim() != "loginwindow" {
@@ -50,14 +73,84 @@ pub fn parse_ps_sessions(output: &str, uid: u32) -> SessionProbe {
         }
         probe.present = true;
         probe.loginwindow_processes.push(comm);
-        if let Some(epoch) = parse_lstart_epoch(lstart) {
-            probe.login_epoch = Some(match probe.login_epoch {
-                Some(existing) => existing.min(epoch),
-                None => epoch,
-            });
-        }
+        probe.login_epoch = Some(match probe.login_epoch {
+            Some(existing) => existing.min(epoch),
+            None => epoch,
+        });
     }
-    probe
+    if parsed_lines == 0 {
+        return Err(ps_parse_error("no process lines observed"));
+    }
+    Ok(probe)
+}
+
+/// Parse `ps -axo uid=,comm=` output strictly.
+pub fn parse_ps_uid_comm(output: &str) -> Result<Vec<(u32, String)>, StageError> {
+    let mut processes = Vec::new();
+    for line in output
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+    {
+        let mut parts = line.split_whitespace();
+        let uid_text = parts
+            .next()
+            .ok_or_else(|| ps_parse_error(format!("truncated process line '{line}'")))?;
+        let uid = uid_text
+            .parse::<u32>()
+            .map_err(|_| ps_parse_error(format!("invalid process uid '{uid_text}' in '{line}'")))?;
+        let comm = parts.collect::<Vec<_>>().join(" ");
+        if comm.is_empty() {
+            return Err(ps_parse_error(format!(
+                "missing process command in '{line}'"
+            )));
+        }
+        processes.push((uid, comm));
+    }
+    if processes.is_empty() {
+        return Err(ps_parse_error("empty output"));
+    }
+    Ok(processes)
+}
+
+/// One process row parsed from `ps -axo uid=,pid=,args=`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PsProcess {
+    pub uid: u32,
+    pub pid: u32,
+    pub args: String,
+}
+
+/// Parse `ps -axo uid=,pid=,args=` output strictly.
+pub fn parse_ps_processes(output: &str) -> Result<Vec<PsProcess>, StageError> {
+    let mut processes = Vec::new();
+    for line in output
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+    {
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        if tokens.len() < 3 {
+            return Err(ps_parse_error(format!("truncated process line '{line}'")));
+        }
+        let uid = tokens[0]
+            .parse::<u32>()
+            .map_err(|_| ps_parse_error(format!("invalid process uid '{}'", tokens[0])))?;
+        let pid = tokens[1]
+            .parse::<u32>()
+            .map_err(|_| ps_parse_error(format!("invalid process pid '{}'", tokens[1])))?;
+        let args = tokens[2..].join(" ");
+        if args.is_empty() {
+            return Err(ps_parse_error(format!(
+                "missing process arguments in '{line}'"
+            )));
+        }
+        processes.push(PsProcess { uid, pid, args });
+    }
+    if processes.is_empty() {
+        return Err(ps_parse_error("empty output"));
+    }
+    Ok(processes)
 }
 
 fn parse_lstart_epoch(tokens: &[&str]) -> Option<u64> {
@@ -71,7 +164,6 @@ fn parse_lstart_epoch(tokens: &[&str]) -> Option<u64> {
     let local = chrono::Local.from_local_datetime(&naive).earliest()?;
     u64::try_from(local.timestamp()).ok()
 }
-
 /// Optional probe output field reporting that the configured display tool can create and verify
 /// the virtual display. Absent or false never claims support.
 pub fn parse_virtual_display_support(output: &str) -> Option<bool> {
@@ -257,21 +349,14 @@ impl CommandProbeSource {
         if let Some(console) = console.as_ref() {
             if let Some(output) = self.run(&["/bin/ps", "-axo", "uid=,comm="]) {
                 if output.success {
-                    let gui = output.stdout.lines().any(|line| {
-                        let mut parts = line.split_whitespace();
-                        let Some(line_uid) =
-                            parts.next().and_then(|value| value.parse::<u32>().ok())
-                        else {
-                            return false;
-                        };
-                        if line_uid != console.uid {
-                            return false;
-                        }
-                        let comm = parts.collect::<Vec<_>>().join(" ");
-                        comm.rsplit('/').next().map(str::trim) == Some("loginwindow")
-                    });
-                    facts.gui_session =
-                        Observation::observed(gui, ObservationSource::HostProbe, now);
+                    if let Ok(processes) = parse_ps_uid_comm(&output.stdout) {
+                        let gui = processes.iter().any(|(line_uid, comm)| {
+                            *line_uid == console.uid
+                                && comm.rsplit('/').next().map(str::trim) == Some("loginwindow")
+                        });
+                        facts.gui_session =
+                            Observation::observed(gui, ObservationSource::HostProbe, now);
+                    }
                 }
             }
         }

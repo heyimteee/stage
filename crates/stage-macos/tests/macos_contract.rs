@@ -168,7 +168,7 @@ fn fixture_runner(panel: &str, id_output: &str, console_uid: &str) -> FakeRunner
         )
         .on(
             &["/bin/ps", "-axo", "uid=,pid=,args="],
-            CommandOutput::succeed(""),
+            CommandOutput::succeed("501 1 /sbin/launchd\n"),
         )
         .on(
             &["/bin/launchctl", "list"],
@@ -861,7 +861,9 @@ impl ProcessRunner for LogoutRunner {
         self.calls.lock().unwrap().push(argv.to_vec());
         if argv.first().map(String::as_str) == Some("/bin/ps") {
             if self.logged_out.load(std::sync::atomic::Ordering::SeqCst) {
-                return Ok(CommandOutput::succeed(""));
+                return Ok(CommandOutput::succeed(
+                    "501 Mon Dec 23 10:00:00 2026 /sbin/launchd\n",
+                ));
             }
             return Ok(CommandOutput::succeed(
                 "502 Mon Dec 23 10:00:00 2026 /System/Library/CoreServices/loginwindow\n",
@@ -1067,7 +1069,7 @@ fn login_epoch_comes_from_lstart_not_etime_and_windowserver_lines_are_irrelevant
         "501 Thu Dec 19 08:00:00 2026 /System/Library/CoreServices/loginwindow\n",
         "502 Mon Dec 23 09:00:00 2026 /System/Library/CoreServices/WindowServer\n",
     );
-    let probe = stage_macos::parse_ps_sessions(output, 502);
+    let probe = stage_macos::parse_ps_sessions(output, 502).expect("valid ps output");
     assert!(probe.present);
     assert_eq!(probe.loginwindow_processes.len(), 2);
     let early =
@@ -1083,9 +1085,107 @@ fn login_epoch_comes_from_lstart_not_etime_and_windowserver_lines_are_irrelevant
     let window_only = stage_macos::parse_ps_sessions(
         "502 Mon Dec 23 09:00:00 2026 /System/Library/CoreServices/WindowServer\n",
         502,
-    );
+    )
+    .expect("valid window-only ps output");
     assert!(!window_only.present);
     assert_eq!(window_only.login_epoch, None);
+}
+
+#[test]
+fn macos_tool_parsers_reject_empty_malformed_and_truncated_outputs() {
+    for (name, output) in [
+        ("empty", ""),
+        ("malformed", "not a process line\n"),
+        ("truncated", "502 Mon Dec 23 09:59:58\n"),
+        ("bad-date", "502 someday 99:99:99 2026 /bin/loginwindow\n"),
+    ] {
+        assert!(
+            stage_macos::parse_ps_sessions(output, 502).is_err(),
+            "ps sessions {name} must fail: {output:?}"
+        );
+    }
+    for (name, output) in [
+        ("empty", ""),
+        ("malformed", "uid pid\n"),
+        ("bad-uid", "x 1 /sbin/launchd\n"),
+    ] {
+        assert!(
+            stage_macos::parse_ps_uid_comm(output).is_err(),
+            "ps uid/comm {name} must fail: {output:?}"
+        );
+        assert!(
+            stage_macos::parse_ps_processes(output).is_err(),
+            "ps uid/pid/args {name} must fail: {output:?}"
+        );
+    }
+    for (name, output) in [
+        ("empty", ""),
+        ("truncated", "{\"width\":1728"),
+        ("malformed", "not json"),
+    ] {
+        assert!(
+            stage_macos::parse_panel_probe(output).is_none(),
+            "panel probe {name} must fail closed"
+        );
+        assert!(
+            stage_macos::parse_virtual_display_support(output).is_none(),
+            "virtual display {name} must fail closed"
+        );
+    }
+    for (name, output) in [
+        ("empty", ""),
+        ("truncated", "{\"virtual_display_ready\""),
+        ("not-bool", "{\"virtual_display_ready\":\"yes\"}"),
+    ] {
+        assert!(
+            stage_macos::parse_virtual_display_support(output).is_none(),
+            "virtual display {name} must fail closed"
+        );
+    }
+    let console = ConsoleIdentity {
+        account: String::from("consoleowner"),
+        uid: 501,
+    };
+    for (name, groups) in [("empty", ""), ("malformed", "staff bad/group\n")] {
+        let runner = FakeRunner::new()
+            .on(
+                &["/usr/bin/id", "-u", "stageaccount"],
+                CommandOutput::succeed("502\n"),
+            )
+            .on(
+                &["/usr/bin/id", "-un", "502"],
+                CommandOutput::succeed("stageaccount\n"),
+            )
+            .on(
+                &["/usr/bin/id", "-Gn", "stageaccount"],
+                CommandOutput::succeed(groups),
+            );
+        assert!(
+            stage_macos::observe_stage_account(&runner, "stageaccount", 502, Some(&console))
+                .is_err(),
+            "id group observation {name} must fail"
+        );
+    }
+    for (name, uid_output, account_output) in [
+        ("empty-stat", "", "501\nconsoleowner\n"),
+        ("bad-stat", "not-a-uid\n", "501\nconsoleowner\n"),
+        ("empty-account", "501\n", "\n"),
+        ("malformed-account", "501\n", "bad/name\n"),
+    ] {
+        let runner = FakeRunner::new()
+            .on_owned(
+                &stage_macos::console_uid_probe_argv(),
+                CommandOutput::succeed(uid_output),
+            )
+            .on(
+                &["/usr/bin/id", "-un", "501"],
+                CommandOutput::succeed(account_output),
+            );
+        assert!(
+            stage_macos::probe_console_identity(&runner).is_err(),
+            "console probe {name} must fail"
+        );
+    }
 }
 
 #[test]

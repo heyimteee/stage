@@ -30,7 +30,45 @@ fn run_text(runner: &dyn ProcessRunner, argv: &[&str]) -> Result<String, StageEr
             format!("read-only observation '{}' failed", argv.join(" ")),
         ));
     }
-    Ok(output.stdout.trim().to_owned())
+    let trimmed = output.stdout.trim();
+    if trimmed.is_empty() {
+        return Err(console_error(
+            "console_identity_unobserved",
+            format!(
+                "read-only observation '{}' returned empty output",
+                argv.join(" ")
+            ),
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+pub fn parse_id_groups(output: &str) -> Result<Vec<String>, StageError> {
+    let groups: Vec<String> = output
+        .split_whitespace()
+        .filter(|token| !token.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if groups.is_empty() {
+        return Err(StageError::new(
+            ErrorCode::HostCommandFailed,
+            Phase::Preflight,
+            "parse id -Gn output: empty group list",
+        ));
+    }
+    for group in &groups {
+        if !group
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.' | '$' | '+' | '@'))
+        {
+            return Err(StageError::new(
+                ErrorCode::HostCommandFailed,
+                Phase::Preflight,
+                format!("parse id -Gn output: invalid group token '{group}'"),
+            ));
+        }
+    }
+    Ok(groups)
 }
 
 pub fn console_uid_probe_argv() -> Vec<String> {
@@ -158,7 +196,8 @@ pub fn observe_stage_account(
         ));
     }
     let groups = run_text(runner, &["/usr/bin/id", "-Gn", account])?;
-    let admin = groups.split_whitespace().any(|group| group == "admin");
+    let groups = parse_id_groups(&groups)?;
+    let admin = groups.iter().any(|group| group == "admin");
     if admin {
         return Err(StageError::new(
             ErrorCode::PolicyHelperOpUnapproved,

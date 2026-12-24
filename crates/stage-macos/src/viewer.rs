@@ -279,16 +279,16 @@ impl MacViewerDriver {
             ));
         }
         let expected_socket = socket.to_string_lossy().into_owned();
+        let processes = crate::probe::parse_ps_processes(&output.stdout).map_err(|error| {
+            viewer_error(
+                ErrorCode::HostCommandFailed,
+                Phase::Cleanup,
+                format!("parse viewer process probe output: {}", error.message),
+            )
+        })?;
         let mut orphans = Vec::new();
-        for line in output.stdout.lines() {
-            let tokens: Vec<&str> = line.split_whitespace().collect();
-            if tokens.len() < 4 {
-                continue;
-            }
-            let Some(pid) = tokens[1].parse::<u32>().ok() else {
-                continue;
-            };
-            let args = tokens[2..].join(" ");
+        for process in processes {
+            let args = process.args;
             if !args.contains("stage-viewerd") {
                 continue;
             }
@@ -298,8 +298,8 @@ impl MacViewerDriver {
                 .windows(2)
                 .any(|pair| pair == ["--stage", ctx.stage.as_str()]);
             let socket_match = args.contains(&expected_socket);
-            if stage_match && socket_match && pid != std::process::id() {
-                orphans.push(pid);
+            if stage_match && socket_match && process.pid != std::process::id() {
+                orphans.push(process.pid);
             }
         }
         orphans.sort_unstable();

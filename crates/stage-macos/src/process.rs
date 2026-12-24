@@ -96,8 +96,14 @@ impl ProcessRunner for SystemProcessRunner {
                 }
             }
         };
-        let stdout_text = stdout_reader.join().unwrap_or_default();
-        let stderr_text = stderr_reader.join().unwrap_or_default();
+        let stdout_text = stdout_reader
+            .join()
+            .map_err(|_| command_error(format!("stdout reader for {program} panicked")))?
+            .map_err(|error| command_error(format!("read stdout for {program}: {error}")))?;
+        let stderr_text = stderr_reader
+            .join()
+            .map_err(|_| command_error(format!("stderr reader for {program} panicked")))?
+            .map_err(|error| command_error(format!("read stderr for {program}: {error}")))?;
         if timed_out {
             let mut error = StageError::new(
                 ErrorCode::TimeoutOperation,
@@ -122,13 +128,11 @@ impl ProcessRunner for SystemProcessRunner {
     }
 }
 
-fn read_pipe(pipe: Option<impl Read>) -> String {
+fn read_pipe(pipe: Option<impl Read>) -> std::io::Result<String> {
     let Some(mut pipe) = pipe else {
-        return String::new();
+        return Ok(String::new());
     };
     let mut bytes = Vec::new();
-    if pipe.read_to_end(&mut bytes).is_err() {
-        return String::new();
-    }
-    String::from_utf8_lossy(&bytes).into_owned()
+    pipe.read_to_end(&mut bytes)?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }

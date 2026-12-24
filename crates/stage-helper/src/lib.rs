@@ -15,9 +15,9 @@ use stage_core::error::{ErrorCode, StageError};
 use stage_core::helper::{
     ensure_protected_labels_enabled, helper_is_mutating, helper_op_account,
     helper_op_binding_digest, helper_op_kind, helper_op_uid, helper_policy_digest,
-    helper_requires_approval, parse_launchctl_disabled, preview_helper_op, ConsoleIdentity,
-    HelperApprovalRequest, HelperApprovalStore, HelperBaselineRecord, HelperChannelAction,
-    HelperChannelRequest, HelperChannelResponse, HelperOp, HelperPlan, HelperReceipt,
+    helper_requires_approval, preview_helper_op, ConsoleIdentity, HelperApprovalRequest,
+    HelperApprovalStore, HelperBaselineRecord, HelperChannelAction, HelperChannelRequest,
+    HelperChannelResponse, HelperOp, HelperPlan, HelperReceipt,
 };
 use stage_macos::process::{CommandOutput, ProcessRunner};
 
@@ -180,6 +180,167 @@ fn absent_text(output: &CommandOutput) -> bool {
         || combined.contains("no such process")
 }
 
+fn parse_launchctl_disabled_text(output: &str) -> Result<Vec<String>> {
+    stage_core::helper::parse_launchctl_disabled(output).map_err(|error| {
+        failure(
+            ErrorCode::HostCommandFailed,
+            format!("parse launchctl print-disabled output: {error}"),
+        )
+    })
+}
+
+fn parse_id_uid_text(text: &str) -> std::result::Result<u32, String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.lines().count() != 1 {
+        return Err(format!(
+            "expected one numeric id observation, got '{trimmed}'"
+        ));
+    }
+    trimmed
+        .parse::<u32>()
+        .map_err(|_| format!("expected a numeric uid, got '{trimmed}'"))
+}
+
+fn parse_id_account_text(text: &str) -> std::result::Result<String, String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty()
+        || trimmed.lines().count() != 1
+        || trimmed
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control() || matches!(ch, '/' | ':' | ',' | '\0'))
+    {
+        return Err(format!("expected one account name, got '{trimmed}'"));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn parse_id_groups_text(text: &str) -> std::result::Result<Vec<String>, String> {
+    let groups: Vec<String> = text
+        .split_whitespace()
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if groups.is_empty() {
+        return Err(String::from("expected at least one group from id -Gn"));
+    }
+    for group in &groups {
+        if !group
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.' | '$' | '+' | '@'))
+        {
+            return Err(format!("invalid group token '{group}'"));
+        }
+    }
+    Ok(groups)
+}
+
+fn parse_dscl_unique_id(output: &str) -> std::result::Result<u32, String> {
+    let lines: Vec<&str> = output
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    if lines.len() != 1 {
+        return Err(format!(
+            "expected one UniqueID line from dscl, got {} line(s)",
+            lines.len()
+        ));
+    }
+    let Some(value) = lines[0].strip_prefix("UniqueID:") else {
+        return Err(format!(
+            "missing UniqueID: prefix in '{line}'",
+            line = lines[0]
+        ));
+    };
+    value
+        .trim()
+        .parse::<u32>()
+        .map_err(|_| format!("invalid UniqueID value '{}'", value.trim()))
+}
+
+fn parse_dscl_group_membership(output: &str) -> std::result::Result<Vec<String>, String> {
+    let mut members = Vec::new();
+    let mut saw_header = false;
+    for line in output
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+    {
+        let Some(rest) = line.strip_prefix("GroupMembership:") else {
+            return Err(format!(
+                "expected GroupMembership: line from dscl, got '{line}'"
+            ));
+        };
+        saw_header = true;
+        for member in rest
+            .split(|ch: char| ch.is_whitespace() || ch == ',')
+            .filter(|token| !token.is_empty())
+        {
+            if !member
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.' | '$' | '+'))
+            {
+                return Err(format!("invalid group member token '{member}'"));
+            }
+            members.push(member.to_owned());
+        }
+    }
+    if !saw_header {
+        return Err(String::from("missing GroupMembership: line from dscl"));
+    }
+    Ok(members)
+}
+
+fn parse_dscl_user_list(output: &str) -> std::result::Result<Vec<(String, u32)>, String> {
+    let mut users = Vec::new();
+    for line in output
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+    {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.len() != 2 {
+            return Err(format!("expected '<account> <uid>' record, got '{line}'"));
+        }
+        let account = parse_id_account_text(fields[0])?;
+        let uid = fields[1]
+            .parse::<u32>()
+            .map_err(|_| format!("invalid uid '{}' in user list", fields[1]))?;
+        users.push((account, uid));
+    }
+    if users.is_empty() {
+        return Err(String::from("empty dscl /Users list output"));
+    }
+    Ok(users)
+}
+
+fn parse_ps_uid_comm(output: &str) -> std::result::Result<Vec<(u32, String)>, String> {
+    let mut processes = Vec::new();
+    for line in output
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+    {
+        let mut parts = line.split_whitespace();
+        let Some(uid_text) = parts.next() else {
+            return Err(format!("truncated ps line '{line}'"));
+        };
+        let uid = uid_text
+            .parse::<u32>()
+            .map_err(|_| format!("invalid uid '{uid_text}' in ps output"))?;
+        let comm = parts.collect::<Vec<_>>().join(" ");
+        if comm.is_empty() {
+            return Err(format!("missing command in ps line '{line}'"));
+        }
+        processes.push((uid, comm));
+    }
+    if processes.is_empty() {
+        return Err(String::from("empty ps output"));
+    }
+    Ok(processes)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AccountObservation {
     pub admin: bool,
@@ -213,10 +374,10 @@ pub fn observe_stage_account_bound(
             format!("configured stage account '{account}' is not present"),
         )
     })?;
-    let observed_uid = observed_uid.parse::<u32>().map_err(|_| {
+    let observed_uid = parse_id_uid_text(&observed_uid).map_err(|error| {
         failure(
             ErrorCode::SessionAccountLocked,
-            format!("stage account '{account}' uid observation is invalid"),
+            format!("stage account '{account}' uid observation is invalid: {error}"),
         )
     })?;
     if observed_uid != uid {
@@ -234,6 +395,12 @@ pub fn observe_stage_account_bound(
                 format!("uid {uid} name could not be observed"),
             )
         })?;
+    let resolved_account = parse_id_account_text(&resolved_account).map_err(|error| {
+        failure(
+            ErrorCode::SessionAccountLocked,
+            format!("uid {uid} name observation is invalid: {error}"),
+        )
+    })?;
     if resolved_account != account {
         return Err(failure(
             ErrorCode::SessionAccountLocked,
@@ -248,7 +415,13 @@ pub fn observe_stage_account_bound(
             format!("stage account '{account}' group membership could not be observed"),
         )
     })?;
-    let admin = groups.split_whitespace().any(|group| group == "admin");
+    let groups = parse_id_groups_text(&groups).map_err(|error| {
+        failure(
+            ErrorCode::HostCommandFailed,
+            format!("stage account '{account}' group membership observation is invalid: {error}"),
+        )
+    })?;
+    let admin = groups.iter().any(|group| group == "admin");
     if admin && !allow_admin {
         return Err(failure(
             ErrorCode::PolicyHelperOpUnapproved,
@@ -544,7 +717,7 @@ fn execute_baseline_op(
             ensure_shell_free(std::slice::from_ref(&argv))?;
             let outputs = execute_commands(host, &[argv])?;
             let raw = outputs.first().cloned().unwrap_or_default();
-            let disabled = parse_launchctl_disabled(&raw);
+            let disabled = parse_launchctl_disabled_text(&raw)?;
             ensure_protected_labels_enabled(&disabled).map_err(|message| anyhow!(message))?;
             let record = HelperBaselineRecord {
                 schema_version: 1,
@@ -574,7 +747,8 @@ fn execute_baseline_op(
             let print_argv = launchctl_print_disabled_argv(*uid);
             ensure_shell_free(std::slice::from_ref(&print_argv))?;
             let first = execute_commands(host, std::slice::from_ref(&print_argv))?;
-            let current = parse_launchctl_disabled(first.first().map(String::as_str).unwrap_or(""));
+            let current =
+                parse_launchctl_disabled_text(first.first().map(String::as_str).unwrap_or(""))?;
             let commands = stage_core::helper::baseline_restore_commands(
                 *uid,
                 &baseline.disabled_labels,
@@ -586,8 +760,9 @@ fn execute_baseline_op(
                 outputs.extend(execute_commands(host, &commands)?);
             }
             let after_outputs = execute_commands(host, std::slice::from_ref(&print_argv))?;
-            let observed =
-                parse_launchctl_disabled(after_outputs.first().map(String::as_str).unwrap_or(""));
+            let observed = parse_launchctl_disabled_text(
+                after_outputs.first().map(String::as_str).unwrap_or(""),
+            )?;
             ensure_protected_labels_enabled(&observed).map_err(|message| anyhow!(message))?;
             let mut expected = baseline.disabled_labels.clone();
             expected.sort();
@@ -612,7 +787,7 @@ fn execute_baseline_op(
             ensure_shell_free(std::slice::from_ref(&print_argv))?;
             let outputs = execute_commands(host, &[print_argv])?;
             let observed =
-                parse_launchctl_disabled(outputs.first().map(String::as_str).unwrap_or(""));
+                parse_launchctl_disabled_text(outputs.first().map(String::as_str).unwrap_or(""))?;
             ensure_protected_labels_enabled(&observed).map_err(|message| anyhow!(message))?;
             let mut expected = baseline.disabled_labels.clone();
             expected.sort();
@@ -892,25 +1067,27 @@ fn ensure_shell_free(commands: &[Vec<String>]) -> Result<()> {
 pub fn validate_execution(op: &HelperOp, outputs: &[String]) -> Result<()> {
     match op {
         HelperOp::VerifyStageAccount { account, uid } => {
-            let reported_uid = outputs
-                .first()
-                .map(|value| value.trim().to_owned())
-                .unwrap_or_default();
-            if reported_uid != uid.to_string() {
+            let reported_uid_raw = outputs.first().map(String::as_str).unwrap_or("");
+            let reported_uid = parse_id_uid_text(reported_uid_raw).map_err(|error| {
+                failure(
+                    ErrorCode::HostCommandFailed,
+                    format!("parse id -u output for {account}: {error}"),
+                )
+            })?;
+            if reported_uid != *uid {
                 return Err(failure(
                     ErrorCode::SessionAccountLocked,
                     format!("stage account {account} uid mismatch: expected {uid}, found '{reported_uid}'"),
                 ));
             }
-            let unique_id_observed = outputs
-                .get(1)
-                .map(|value| {
-                    value
-                        .lines()
-                        .any(|line| line.trim() == format!("UniqueID: {uid}"))
-                })
-                .unwrap_or(false);
-            if !unique_id_observed {
+            let unique_id = outputs.get(1).map(String::as_str).unwrap_or("");
+            let observed_unique_id = parse_dscl_unique_id(unique_id).map_err(|error| {
+                failure(
+                    ErrorCode::HostCommandFailed,
+                    format!("parse dscl UniqueID output for {account}: {error}"),
+                )
+            })?;
+            if observed_unique_id != *uid {
                 return Err(failure(
                     ErrorCode::SessionAccountLocked,
                     format!(
@@ -918,15 +1095,14 @@ pub fn validate_execution(op: &HelperOp, outputs: &[String]) -> Result<()> {
                     ),
                 ));
             }
-            if outputs
-                .get(2)
-                .map(|membership| {
-                    membership
-                        .split(|ch: char| ch.is_whitespace() || ch == ',')
-                        .any(|member| member == account)
-                })
-                .unwrap_or(false)
-            {
+            let membership = outputs.get(2).map(String::as_str).unwrap_or("");
+            let members = parse_dscl_group_membership(membership).map_err(|error| {
+                failure(
+                    ErrorCode::HostCommandFailed,
+                    format!("parse dscl GroupMembership output: {error}"),
+                )
+            })?;
+            if members.iter().any(|member| member == account) {
                 return Err(failure(
                     ErrorCode::PolicyHelperOpUnapproved,
                     format!("stage account {account} must not be a member of the admin group"),
@@ -935,41 +1111,68 @@ pub fn validate_execution(op: &HelperOp, outputs: &[String]) -> Result<()> {
         }
         HelperOp::VerifyStageAccountAbsent { account, uid } => {
             let users = outputs.first().map(String::as_str).unwrap_or("");
-            for line in users.lines() {
-                let mut fields = line.split_whitespace();
-                if fields.next() == Some(account.as_str()) {
-                    return Err(failure(
-                        ErrorCode::CleanupVerificationFailed,
-                        format!("stage account {account} (uid {uid}) still exists after removal"),
-                    ));
-                }
-            }
-            if let Some(home) = outputs.get(1).filter(|value| !value.trim().is_empty()) {
+            let parsed_users = parse_dscl_user_list(users).map_err(|error| {
+                failure(
+                    ErrorCode::HostCommandFailed,
+                    format!("parse dscl /Users list output: {error}"),
+                )
+            })?;
+            if parsed_users.iter().any(|(name, _)| name == account) {
                 return Err(failure(
                     ErrorCode::CleanupVerificationFailed,
-                    format!("stage home {home} still exists after removal"),
+                    format!("stage account {account} (uid {uid}) still exists after removal"),
+                ));
+            }
+            let home_output = outputs.get(1).map(String::as_str).unwrap_or("");
+            if let Some(line) = home_output
+                .lines()
+                .map(str::trim)
+                .find(|line| !line.is_empty())
+            {
+                if !line.starts_with("/Users/") || line.len() <= "/Users/".len() {
+                    return Err(failure(
+                        ErrorCode::HostCommandFailed,
+                        format!("parse find stage-home output: unexpected line '{line}'"),
+                    ));
+                }
+                return Err(failure(
+                    ErrorCode::CleanupVerificationFailed,
+                    format!("stage home {line} still exists after removal"),
                 ));
             }
         }
         HelperOp::VerifyGoldenHome {
             golden_home_tag, ..
         } => {
-            if outputs.is_empty() {
+            if outputs.len() != 2 {
                 return Err(failure(
                     ErrorCode::HostCommandFailed,
                     format!(
-                        "golden-home verification returned no observed paths for {golden_home_tag}"
+                        "golden-home verification for {golden_home_tag} returned {} outputs, expected 2",
+                        outputs.len()
                     ),
                 ));
+            }
+            for (label, output) in ["golden-home", "stage-home"].iter().zip(outputs) {
+                let line = output.trim();
+                if line.is_empty() || line.lines().count() != 1 || !line.contains('/') {
+                    return Err(failure(
+                        ErrorCode::HostCommandFailed,
+                        format!("parse ls -ld {label} output: malformed or truncated output"),
+                    ));
+                }
             }
         }
         HelperOp::LogoutStageSession { uid, .. } => {
             let processes = outputs.last().map(String::as_str).unwrap_or("");
-            for line in processes.lines() {
-                let mut parts = line.split_whitespace();
-                let line_uid = parts.next().and_then(|value| value.parse::<u32>().ok());
-                let comm = parts.collect::<Vec<_>>().join(" ");
-                if line_uid == Some(*uid) && comm.trim_end().ends_with("/loginwindow") {
+            let parsed = parse_ps_uid_comm(processes).map_err(|error| {
+                failure(
+                    ErrorCode::HostCommandFailed,
+                    format!("parse ps output after logout: {error}"),
+                )
+            })?;
+            for (line_uid, comm) in parsed {
+                if line_uid == *uid && comm.trim_end().ends_with("/loginwindow") {
                     return Err(failure(
                         ErrorCode::CleanupLogoutFailed,
                         format!("stage session for uid {uid} is still present after logout"),
@@ -981,7 +1184,6 @@ pub fn validate_execution(op: &HelperOp, outputs: &[String]) -> Result<()> {
     }
     Ok(())
 }
-
 pub fn execute_channel_op(
     host: &dyn HelperHost,
     op: &HelperOp,

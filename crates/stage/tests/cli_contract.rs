@@ -1213,6 +1213,7 @@ fn write_fake_remote_tools(root: &Path) -> (PathBuf, PathBuf, String) {
 printf 'ssh %s\n' "$*" >> "$STAGE_FAKE_REMOTE_LOG"
 IFS= read -r input || input=""
 case "$input" in
+  "set +e"*) printf 'volume=\naudio_out=\naudio_in=\nkey_mapping=\ntrackpad_driver=\nkeyboard_backlight=\nstage_display_assertions=\n~brightness_millinits=\n' ;;
   *"stage-session"*) printf '0\n' ;;
   *"report "*) printf '{"windows":0,"problems":[],"console_input_windows":0,"verdict":"clean"}\n' ;;
   *"snap "*) printf '{"ok":true}\n' ;;

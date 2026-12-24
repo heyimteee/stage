@@ -178,7 +178,7 @@ fn wrong_identity_or_requirement_is_rejected() {
 #[test]
 fn observed_macos_codesign_output_parses_into_metadata_and_requirement() {
     let text = "Executable=/bin/stage-helper\nIdentifier=stage-helper\nFormat=Mach-O thin (arm64)\nCodeDirectory v=20500 size=1 flags=0x10000(runtime) hashes=1\nSignature size=1\nAuthority=Stage Local Signing\nAuthority=Local Root\nTeamIdentifier=not set\nSealed Resources=none\nInternal requirements count=1 size=1\nCDHash=abcdef0123456789abcdef0123456789abcdef01\n";
-    let metadata = parse_codesign_metadata(text);
+    let metadata = parse_codesign_metadata(text).expect("valid codesign metadata");
     assert_eq!(metadata.identifier.as_deref(), Some("stage-helper"));
     assert_eq!(
         metadata.identity_name.as_deref(),
@@ -192,9 +192,38 @@ fn observed_macos_codesign_output_parses_into_metadata_and_requirement() {
     let requirement = "designated => identifier \"stage-helper\" and certificate leaf = H\"abc\"\n";
     assert_eq!(
         parse_designated_requirement(requirement).as_deref(),
-        Some(REQUIREMENT)
+        Ok(REQUIREMENT)
     );
-    assert!(parse_designated_requirement("no requirement here").is_none());
+    assert!(parse_designated_requirement("no requirement here").is_err());
+}
+
+#[test]
+fn codesign_parsers_reject_empty_malformed_and_truncated_outputs() {
+    for (name, output) in [
+        ("empty", ""),
+        ("malformed", "not codesign output at all\n"),
+        ("truncated", "Identifier=stage-helper\n"),
+        (
+            "missing-id",
+            "CDHash=abcdef0123456789abcdef0123456789abcdef01\n",
+        ),
+    ] {
+        assert!(
+            parse_codesign_metadata(output).is_err(),
+            "codesign metadata {name} must be rejected"
+        );
+    }
+    for (name, output) in [
+        ("empty", ""),
+        ("malformed", "no requirement here\n"),
+        ("truncated", "designated =>\n"),
+        ("wrong-field", "Identifier=stage-helper\n"),
+    ] {
+        assert!(
+            parse_designated_requirement(output).is_err(),
+            "codesign requirement {name} must be rejected"
+        );
+    }
 }
 
 #[test]

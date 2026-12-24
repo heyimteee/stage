@@ -35,8 +35,8 @@ pub use plan::{
     DaemonPlanInputs, SetupPlan, SetupPlanStep,
 };
 pub use probe::{
-    parse_panel_probe, parse_ps_sessions, parse_virtual_display_support, probe_host_facts,
-    sip_probe_argv, SessionProbe,
+    parse_panel_probe, parse_ps_processes, parse_ps_sessions, parse_ps_uid_comm,
+    parse_virtual_display_support, probe_host_facts, sip_probe_argv, PsProcess, SessionProbe,
 };
 pub use process::{CommandOutput, ProcessRunner, SystemProcessRunner};
 pub use signing::{
