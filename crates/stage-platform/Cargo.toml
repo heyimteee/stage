@@ -9,6 +9,9 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+test-hooks = []
+
 [dependencies]
 stage-core = { path = "../stage-core" }
 nix = { version = "0.32", features = ["fs", "socket", "user"] }

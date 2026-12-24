@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use stage_policy::{durable_primitives, Repo};
+use stage_policy::{durable_primitive_functions, durable_primitives, Repo};
 
 struct ObserveVisitor {
     found: bool,
@@ -92,7 +92,28 @@ fn every_allowlisted_durable_primitive_calls_the_observe_seam() {
     }
     assert!(
         missing.is_empty(),
-        "allowlisted durable primitives without durable::observe seam: {}",
+        "declared durable primitives without durable::observe seam: {}",
         missing.join(", ")
+    );
+    let mut undeclared = Vec::new();
+    for file in &repo.files {
+        if !file.path.contains("/src/") || !file.path.starts_with("crates/") {
+            continue;
+        }
+        if !file.text.contains("durable::observe") {
+            continue;
+        }
+        let parsed =
+            syn::parse_file(&file.text).unwrap_or_else(|error| panic!("parse {}: {error}", file.path));
+        for function in durable_primitive_functions(&parsed) {
+            if !checked.contains(&(file.path.clone(), function.clone())) {
+                undeclared.push(format!("{}::{function}", file.path));
+            }
+        }
+    }
+    assert!(
+        undeclared.is_empty(),
+        "functions observing the durable seam without primitive declaration: {}",
+        undeclared.join(", ")
     );
 }

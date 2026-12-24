@@ -509,3 +509,76 @@ fn live_flock_without_metadata_is_reported_as_conflict_not_transient() {
     let _ignored = held.unlock();
     cleanup(&root);
 }
+
+#[cfg(feature = "fault-injection")]
+#[test]
+fn unwind_during_lock_release_releases_locks_despite_inherited_fds() {
+    use std::sync::Arc;
+
+    let probe = Probe::default();
+
+    let root = temp_root("unwind-stage-lock");
+    let lock = StageLock::new(&root, "demo").unwrap();
+    lock.acquire("op-1", "op-1", 4242, 100, &probe).unwrap();
+    let inherited_lock_fd = lock.held_handle().expect("stage lock handle");
+    let hook = Arc::new(|boundary: &str| {
+        if boundary == "lock.clear_lock_file" {
+            stage_core::durable::inject_crash();
+        }
+    });
+    let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        stage_core::durable::with_observer(Some(hook), || {
+            lock.release("op-1", "op-1").unwrap();
+        });
+    }));
+    assert!(crashed.is_err(), "stage lock release should have unwound");
+    let relocked = StageLock::new(&root, "demo").unwrap();
+    relocked
+        .acquire("op-2", "op-2", 4243, 101, &probe)
+        .expect("stage lock must be reacquirable after unwind with inherited fd");
+    relocked.release("op-2", "op-2").unwrap();
+    drop(inherited_lock_fd);
+    cleanup(&root);
+
+    let root = temp_root("unwind-host-lease");
+    let host_path = root.join("host.lease.json");
+    let lease = HostLease::new(&host_path);
+    lease
+        .acquire(
+            "alpha:op-1",
+            "op-1",
+            "alpha",
+            "stage.test",
+            60,
+            100,
+            &probe,
+        )
+        .unwrap();
+    let inherited_lease_fd = lease.claim_handle().expect("host lease claim handle");
+    let hook = Arc::new(|boundary: &str| {
+        if boundary == "lock.remove_file_if_present" {
+            stage_core::durable::inject_crash();
+        }
+    });
+    let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        stage_core::durable::with_observer(Some(hook), || {
+            lease.release("alpha:op-1", "op-1").unwrap();
+        });
+    }));
+    assert!(crashed.is_err(), "host lease release should have unwound");
+    let renewed = HostLease::new(&host_path);
+    renewed
+        .acquire(
+            "alpha:op-2",
+            "op-2",
+            "alpha",
+            "stage.test",
+            60,
+            101,
+            &probe,
+        )
+        .expect("host lease must be reacquirable after unwind with inherited fd");
+    renewed.release("alpha:op-2", "op-2").unwrap();
+    drop(inherited_lease_fd);
+    cleanup(&root);
+}

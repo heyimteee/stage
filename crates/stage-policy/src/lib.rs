@@ -1115,7 +1115,7 @@ fn rule_durable_writes(_repo: &Repo, file: &RepoFile) -> Vec<String> {
             collect_use_globs("", &item_use.tree, &mut glob_imports);
         }
     }
-    let primitives = durable_primitive_functions(&parsed);
+    let primitives = declared_durable_primitives(&parsed);
     let mut visitor = DurableWriteVisitor {
         aliases,
         glob_imports,
@@ -1197,17 +1197,61 @@ pub fn durable_primitives(repo: &Repo) -> BTreeSet<(String, String)> {
         if !file.path.contains("/src/") || !file.path.starts_with("crates/") {
             continue;
         }
-        if !file.text.contains("durable::observe") {
+        if !file.text.contains("DURABLE_PRIMITIVES") {
             continue;
         }
         let Ok(parsed) = syn::parse_file(&file.text) else {
             continue;
         };
-        for function in durable_primitive_functions(&parsed) {
+        for function in declared_durable_primitives(&parsed) {
             primitives.insert((file.path.clone(), function));
         }
     }
     primitives
+}
+
+pub fn declared_durable_primitives(parsed: &syn::File) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    for item in &parsed.items {
+        let syn::Item::Const(item) = item else {
+            continue;
+        };
+        if item.ident != "DURABLE_PRIMITIVES" {
+            continue;
+        }
+        let mut expr = item.expr.as_ref();
+        loop {
+            expr = match expr {
+                syn::Expr::Reference(reference) => reference.expr.as_ref(),
+                syn::Expr::Group(group) => group.expr.as_ref(),
+                syn::Expr::Paren(paren) => paren.expr.as_ref(),
+                other => other,
+            };
+            if matches!(expr, syn::Expr::Array(_)) {
+                break;
+            }
+            if matches!(
+                expr,
+                syn::Expr::Reference(_) | syn::Expr::Group(_) | syn::Expr::Paren(_)
+            ) {
+                continue;
+            }
+            break;
+        }
+        let syn::Expr::Array(array) = expr else {
+            continue;
+        };
+        for element in &array.elems {
+            if let syn::Expr::Lit(syn::ExprLit {
+                lit: syn::Lit::Str(text),
+                ..
+            }) = element
+            {
+                names.insert(text.value());
+            }
+        }
+    }
+    names
 }
 
 pub fn durable_primitive_functions(parsed: &syn::File) -> BTreeSet<String> {
@@ -2118,6 +2162,25 @@ mod durable_policy_tests {
     }
 
     #[test]
+    fn raw_write_helper_calling_observe_is_not_exempt() {
+        let repo = Repo {
+            files: Vec::new(),
+            paths: BTreeSet::new(),
+        };
+        let helper = RepoFile {
+            path: String::from("crates/stage-engine/src/engine.rs"),
+            text: String::from(
+                "fn sneaky(){ crate::durable::observe(\"fake\"); let _ = std::fs::write(\"a\", b\"x\"); }",
+            ),
+        };
+        let findings = rule_durable_writes(&repo, &helper);
+        assert!(
+            findings.contains(&String::from("std::fs::write")),
+            "raw write helper that calls observe must still be flagged: {findings:?}"
+        );
+    }
+
+    #[test]
     fn durable_write_rule_allows_only_primitive_items() {
         let repo = Repo {
             files: Vec::new(),
@@ -2125,7 +2188,7 @@ mod durable_policy_tests {
         };
         let primitive = RepoFile {
             path: String::from("crates/stage-core/src/evidence_v2.rs"),
-            text: String::from("fn write_atomic(){ let _ = std::fs::rename(\"a\", \"b\"); let _ = std::fs::File::create(\"c\"); crate::durable::observe(\"evidence.write_atomic\"); }"),
+            text: String::from("const DURABLE_PRIMITIVES: &[&str] = &[\"write_atomic\"]; fn write_atomic(){ let _ = std::fs::rename(\"a\", \"b\"); let _ = std::fs::File::create(\"c\"); crate::durable::observe(\"evidence.write_atomic\"); }"),
         };
         assert!(rule_durable_writes(&repo, &primitive).is_empty());
         let sibling = RepoFile {

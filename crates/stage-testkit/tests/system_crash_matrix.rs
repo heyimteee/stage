@@ -46,13 +46,13 @@ fn crash_matrix_covers_journal_mutation_ledger_writes() {
                 let _ = (run_id, stage, mode);
             }
         }
-        let _ignored = journal.mutation_link_run(
+        journal.mutation_link_run(
             &scope,
             "run-crash",
             Some("demo"),
             Some(stage_core::mode::ModeId::Twin),
             101,
-        );
+        )?;
         if complete {
             journal.mutation_complete(&scope, outcome.clone(), 102)?;
         }
@@ -239,10 +239,28 @@ fn crash_matrix_covers_approval_wal_snapshot_and_compaction_writes() {
             "unexpected approval count after {boundary}: {loaded:?}"
         );
         for item in &loaded {
-            assert!(
-                item.id == "apr-1" || item.id == "apr-2",
-                "unexpected approval record after {boundary}: {item:?}"
+            assert_eq!(item.kind, "root_action", "after {boundary}: {item:?}");
+            assert_eq!(
+                item.summary,
+                format!("approval {}", item.id),
+                "after {boundary}: {item:?}"
             );
+            assert_eq!(item.requester, "agent-a", "after {boundary}: {item:?}");
+            assert_eq!(item.created_at_unix, 100, "after {boundary}: {item:?}");
+            match item.id.as_str() {
+                "apr-1" => assert!(
+                    matches!(item.status.as_str(), "pending" | "denied"),
+                    "unexpected apr-1 status after {boundary}: {item:?}"
+                ),
+                "apr-2" => assert_eq!(
+                    item.status, "pending",
+                    "unexpected apr-2 status after {boundary}: {item:?}"
+                ),
+                other => panic!("unexpected approval record '{other}' after {boundary}: {item:?}"),
+            }
+        }
+        if let Some(apr2) = loaded.iter().find(|item| item.id == "apr-2") {
+            assert_eq!(apr2.status, "pending", "after {boundary}");
         }
         cleanup(&root);
     }
@@ -356,97 +374,112 @@ fn journal_events_helpers_stay_serializable() {
 }
 
 #[test]
-fn event_append_observations_are_independent_of_existing_archives() {
-    let root = temp_root("events-perf");
-    let rotating = EventLog::with_config(
-        &root,
-        EventLogConfig {
-            max_active_bytes: 320,
-            max_archives: 64,
-            archive_retention_secs: 10_000_000,
-            subscriber_queue_frames: 4,
-        },
-    );
-    let mut seq_index = 0u64;
-    loop {
-        let mut event = EventV2::new(
-            1000 + seq_index,
-            seq_index,
-            "run.finished",
-            EventCategoryV2::Run,
-            "perf archive",
-        );
-        event.data = json!({"padding": "x".repeat(180), "index": seq_index});
-        rotating.append(event, 1000 + seq_index).unwrap();
-        seq_index += 1;
-        let archives = fs::read_dir(&root)
+fn event_append_io_is_independent_of_existing_archives() {
+    use stage_platform::test_io::{reset, snapshot, IoCounts};
+
+    fn archive_count(root: &Path) -> usize {
+        fs::read_dir(root)
             .unwrap()
             .flatten()
             .filter(|entry| {
                 let name = entry.file_name().to_string_lossy().into_owned();
                 name.starts_with("events.") && name.contains('-')
             })
-            .count();
-        if archives >= 12 || seq_index > 400 {
-            break;
-        }
+            .count()
     }
-    let archives_before = fs::read_dir(&root)
-        .unwrap()
-        .flatten()
-        .filter(|entry| {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            name.starts_with("events.") && name.contains('-')
-        })
-        .count();
-    assert!(
-        archives_before >= 12,
-        "expected many archives, got {archives_before}"
-    );
 
-    let steady = EventLog::with_config(
-        &root,
-        EventLogConfig {
-            max_active_bytes: 50 * 1024 * 1024,
-            max_archives: 64,
-            archive_retention_secs: 10_000_000,
-            subscriber_queue_frames: 4,
-        },
-    );
-    let boundaries = Arc::new(Mutex::new(Vec::new()));
-    let rec = boundaries.clone();
-    let appends = 200u64;
-    durable::with_observer(
-        Some(Arc::new(move |boundary: &str| {
-            rec.lock().unwrap().push(boundary.to_owned());
-        })),
-        || {
-            for index in 0..appends {
+    fn profile(root: &Path, archives_target: usize) -> (IoCounts, Vec<String>) {
+        let rotating = EventLog::with_config(
+            root,
+            EventLogConfig {
+                max_active_bytes: 320,
+                max_archives: 64,
+                archive_retention_secs: 10_000_000,
+                subscriber_queue_frames: 4,
+            },
+        );
+        if archives_target > 0 {
+            let mut index = 0u64;
+            while archive_count(root) < archives_target && index < 500 {
                 let mut event = EventV2::new(
-                    5000 + index,
+                    1000 + index,
                     index,
                     "run.finished",
                     EventCategoryV2::Run,
-                    "steady append",
+                    "perf archive",
                 );
-                event.data = json!({"index": index});
-                steady.append(event, 5000 + index).unwrap();
+                event.data = json!({"padding": "x".repeat(180), "index": index});
+                rotating.append(event, 1000 + index).unwrap();
+                index += 1;
             }
-        },
-    );
-    let recorded = boundaries.lock().unwrap().clone();
-    let expected = vec![
-        String::from("store.lock_exclusive"),
-        String::from("store.append_bytes_private"),
-        String::from("store.sync_file"),
-    ];
-    assert_eq!(
-        recorded.len() as u64,
-        appends * expected.len() as u64,
-        "per-append boundaries must stay constant independent of archives: {recorded:?}"
-    );
-    for chunk in recorded.chunks(expected.len()) {
-        assert_eq!(chunk, expected.as_slice());
+        }
+        assert!(
+            archive_count(root) >= archives_target,
+            "expected {archives_target} archives, got {}",
+            archive_count(root)
+        );
+        let steady = EventLog::with_config(
+            root,
+            EventLogConfig {
+                max_active_bytes: 50 * 1024 * 1024,
+                max_archives: 64,
+                archive_retention_secs: 10_000_000,
+                subscriber_queue_frames: 4,
+            },
+        );
+        let warmup = EventV2::new(
+            5000,
+            0,
+            "run.finished",
+            EventCategoryV2::Run,
+            "warmup",
+        );
+        steady.append(warmup, 5000).unwrap();
+        let boundaries = Arc::new(Mutex::new(Vec::new()));
+        let rec = boundaries.clone();
+        let appends = 60u64;
+        reset();
+        durable::with_observer(
+            Some(Arc::new(move |boundary: &str| {
+                rec.lock().unwrap().push(boundary.to_owned());
+            })),
+            || {
+                for index in 1..=appends {
+                    let mut event = EventV2::new(
+                        5000 + index,
+                        index,
+                        "run.finished",
+                        EventCategoryV2::Run,
+                        "steady append",
+                    );
+                    event.data = json!({"index": index});
+                    steady.append(event, 5000 + index).unwrap();
+                }
+            },
+        );
+        let counts = snapshot();
+        let recorded = boundaries.lock().unwrap().clone();
+        assert!(
+            counts.opens >= appends && counts.stats >= appends,
+            "append must perform real file IO: {counts:?}"
+        );
+        (counts, recorded)
     }
-    cleanup(&root);
+
+    let zero_root = temp_root("events-perf-zero");
+    let (zero_counts, zero_boundaries) = profile(&zero_root, 0);
+    cleanup(&zero_root);
+
+    let many_root = temp_root("events-perf-many");
+    let (many_counts, many_boundaries) = profile(&many_root, 50);
+    cleanup(&many_root);
+
+    assert_eq!(
+        zero_counts, many_counts,
+        "per-append file IO counts must be identical with 0 vs 50 archives"
+    );
+    assert_eq!(
+        zero_boundaries, many_boundaries,
+        "per-append durable observations must be identical with 0 vs 50 archives"
+    );
 }

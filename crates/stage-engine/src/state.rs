@@ -129,3 +129,9 @@ impl RuntimeStore {
         Ok(())
     }
 }
+
+/// Functions in this module that own durable writes and emit exactly one observation per write.
+#[doc(hidden)]
+pub const DURABLE_PRIMITIVES: &[&str] = &[
+    "save",
+];

@@ -131,3 +131,9 @@ pub fn socket_identity(path: &std::path::Path) -> Result<Option<SocketIdentity>,
         uid: metadata.uid(),
     }))
 }
+
+/// Functions in this module that own durable writes and emit exactly one observation per write.
+#[doc(hidden)]
+pub const DURABLE_PRIMITIVES: &[&str] = &[
+    "set_file_permissions",
+];

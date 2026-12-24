@@ -1735,3 +1735,16 @@ impl IdempotencyLedger {
         Ok(())
     }
 }
+
+/// Functions in this module that own durable writes and emit exactly one observation per write.
+#[doc(hidden)]
+pub const DURABLE_PRIMITIVES: &[&str] = &[
+    "repair_journal_tail",
+    "ensure_journal_generation_unlocked",
+    "append_synced_unlocked",
+    "append",
+    "sync",
+    "compact_loaded_unlocked",
+    "materialize_from_journal",
+    "write_map",
+];

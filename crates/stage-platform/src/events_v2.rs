@@ -324,6 +324,41 @@ pub struct EventLog {
     operation: Arc<Mutex<()>>,
 }
 
+fn probe_open(path: &Path) -> std::io::Result<File> {
+    crate::test_io::record_open();
+    File::open(path)
+}
+
+fn probe_metadata(path: &Path) -> std::io::Result<fs::Metadata> {
+    crate::test_io::record_stat();
+    fs::metadata(path)
+}
+
+fn probe_read_dir(path: &Path) -> std::io::Result<fs::ReadDir> {
+    crate::test_io::record_read_dir();
+    fs::read_dir(path)
+}
+
+fn probe_read_to_string(path: &Path) -> std::io::Result<String> {
+    crate::test_io::record_open();
+    crate::test_io::record_read();
+    fs::read_to_string(path)
+}
+
+fn probe_read_line(reader: &mut BufReader<File>, line: &mut String) -> std::io::Result<usize> {
+    let read = reader.read_line(line)?;
+    if read > 0 {
+        crate::test_io::record_read();
+    }
+    Ok(read)
+}
+
+fn probe_read_exact(file: &mut File, buffer: &mut [u8]) -> std::io::Result<()> {
+    file.read_exact(buffer)?;
+    crate::test_io::record_read();
+    Ok(())
+}
+
 fn event_log_error(context: &str, message: impl Into<String>) -> StageError {
     StageError::new(
         ErrorCode::DaemonEventLogUnavailable,
@@ -420,74 +455,6 @@ impl Drop for Subscription {
     fn drop(&mut self) {
         self.log.unsubscribe(self.id);
     }
-}
-
-fn utf8_tail_line(file: &mut File, len: u64) -> Result<Option<String>, StageError> {
-    if len == 0 {
-        return Ok(None);
-    }
-    let window = len.min(4 * 1024 * 1024);
-    let start = len - window;
-    file.seek(SeekFrom::Start(start))
-        .map_err(|error| event_log_error("seek event tail", error.to_string()))?;
-    let mut buffer = vec![0u8; window as usize];
-    file.read_exact(&mut buffer)
-        .map_err(|error| event_log_error("read event tail", error.to_string()))?;
-    let mut end = buffer.len();
-    while end > 0 && matches!(buffer[end - 1], b'\n' | b'\r') {
-        end -= 1;
-    }
-    if end == 0 {
-        return Ok(None);
-    }
-    let line_start = if let Some(index) = buffer[..end].iter().rposition(|byte| *byte == b'\n') {
-        index + 1
-    } else if start == 0 {
-        0
-    } else {
-        return Err(event_log_error(
-            "read event tail",
-            "event line exceeds tail scan window",
-        ));
-    };
-    String::from_utf8(buffer[line_start..end].to_vec())
-        .map(Some)
-        .map_err(|error| event_log_error("event tail is not utf8", error.to_string()))
-}
-
-fn read_first_line_strict(path: &Path) -> Result<Option<String>, StageError> {
-    let file = match File::open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(event_log_error("open event head", error.to_string())),
-    };
-    let mut reader = BufReader::new(file);
-    loop {
-        let mut line = String::new();
-        let read = reader
-            .read_line(&mut line)
-            .map_err(|error| event_log_error("read event head", error.to_string()))?;
-        if read == 0 {
-            return Ok(None);
-        }
-        let trimmed = line.trim();
-        if !trimmed.is_empty() {
-            return Ok(Some(trimmed.to_owned()));
-        }
-    }
-}
-
-fn read_last_line_strict(path: &Path) -> Result<Option<String>, StageError> {
-    let mut file = match File::open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(event_log_error("open event tail", error.to_string())),
-    };
-    let len = file
-        .metadata()
-        .map_err(|error| event_log_error("stat event tail", error.to_string()))?
-        .len();
-    utf8_tail_line(&mut file, len)
 }
 
 fn validate_event_value(value: &Value) -> Result<(), StageError> {
@@ -700,7 +667,7 @@ impl EventLog {
     }
 
     fn list_archive_paths(&self) -> Result<Vec<ArchivePathEntry>, StageError> {
-        let entries = match fs::read_dir(&self.root) {
+        let entries = match probe_read_dir(&self.root) {
             Ok(entries) => entries,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(error) => return Err(event_log_error("read archive dir", error.to_string())),
@@ -720,7 +687,7 @@ impl EventLog {
             let (Ok(from_seq), Ok(to_seq)) = (from.parse::<u64>(), to.parse::<u64>()) else {
                 continue;
             };
-            let size = fs::metadata(entry.path())
+            let size = probe_metadata(&entry.path())
                 .map(|meta| meta.len())
                 .unwrap_or(0);
             archives.push((name, entry.path(), from_seq, to_seq, size));
@@ -730,7 +697,7 @@ impl EventLog {
     }
 
     fn read_state_file(&self) -> Result<Option<EventState>, StageError> {
-        let text = match fs::read_to_string(self.state_path()) {
+        let text = match probe_read_to_string(&self.state_path()) {
             Ok(text) => text,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(event_log_error("read event state", error.to_string())),
@@ -923,7 +890,7 @@ impl EventLog {
 
     fn repair_torn_tail_locked(&self, ts_unix: u64) -> Result<Option<EventV2>, StageError> {
         let path = self.active_path();
-        let mut file = match File::open(&path) {
+        let mut file = match probe_open(&path) {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(event_log_error("open active event log", error.to_string())),
@@ -938,7 +905,7 @@ impl EventLog {
         file.seek(SeekFrom::Start(len - 1))
             .map_err(|error| event_log_error("seek active tail", error.to_string()))?;
         let mut last = [0u8; 1];
-        file.read_exact(&mut last)
+        probe_read_exact(&mut file, &mut last)
             .map_err(|error| event_log_error("read active tail", error.to_string()))?;
         if last[0] == b'\n' {
             return Ok(None);
@@ -951,7 +918,7 @@ impl EventLog {
             let size = (scan_end - start) as usize;
             file.seek(SeekFrom::Start(start))
                 .map_err(|error| event_log_error("seek event tail repair", error.to_string()))?;
-            file.read_exact(&mut chunk[..size])
+            probe_read_exact(&mut file, &mut chunk[..size])
                 .map_err(|error| event_log_error("read event tail repair", error.to_string()))?;
             if let Some(index) = chunk[..size].iter().rposition(|byte| *byte == b'\n') {
                 boundary = start + index as u64 + 1;
@@ -962,7 +929,7 @@ impl EventLog {
         let mut tail = vec![0u8; (len - boundary) as usize];
         file.seek(SeekFrom::Start(boundary))
             .map_err(|error| event_log_error("seek preserve event tail", error.to_string()))?;
-        file.read_exact(&mut tail)
+        probe_read_exact(&mut file, &mut tail)
             .map_err(|error| event_log_error("read preserve event tail", error.to_string()))?;
         let corrupt_name = format!("events.corrupt-{ts_unix}.jsonl");
         let corrupt_path = self.root.join(&corrupt_name);
@@ -1134,7 +1101,7 @@ impl EventLog {
         let _guard = store::lock_exclusive(&self.lock_path())
             .map_err(|error| map_store_error("lock event log", error))?;
         let active_path = self.active_path();
-        let disk_len = fs::metadata(&active_path)
+        let disk_len = probe_metadata(&active_path)
             .map(|meta| meta.len())
             .unwrap_or(0);
         let cached_len = self
@@ -1369,7 +1336,7 @@ impl EventLog {
                 .unwrap_or(0)
         };
         let path = self.root.join(&meta.name);
-        let mut file = match File::open(&path) {
+        let mut file = match probe_open(&path) {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(error) => {
@@ -1381,11 +1348,16 @@ impl EventLog {
         };
         file.seek(SeekFrom::Start(start_offset))
             .map_err(|error| event_log_error("seek event file", error.to_string()))?;
-        let reader = BufReader::new(file);
-        for line in reader.lines() {
-            let line = line.map_err(|error| {
-                event_log_error("read event line", format!("{}: {error}", path.display()))
-            })?;
+        let mut reader = BufReader::new(file);
+        loop {
+            let mut line = String::new();
+            let read = probe_read_line(&mut reader, &mut line)
+                .map_err(|error| {
+                    event_log_error("read event line", format!("{}: {error}", path.display()))
+                })?;
+            if read == 0 {
+                break;
+            }
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 continue;
@@ -1414,6 +1386,19 @@ impl EventLog {
             .operation
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let disk_len = probe_metadata(&self.active_path())
+            .map(|meta| meta.len())
+            .unwrap_or(0);
+        {
+            let mut cache = self.cache();
+            if cache
+                .loaded
+                .as_ref()
+                .is_some_and(|loaded| loaded.active.size != disk_len)
+            {
+                cache.loaded = None;
+            }
+        }
         let mut cache = self.cache();
         if cache.loaded.is_none() {
             let loaded = self.load_from_disk()?;

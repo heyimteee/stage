@@ -879,3 +879,13 @@ impl ProcessSupervisor for LocalSupervisor {
         })
     }
 }
+
+/// Functions in this module that own durable writes and emit exactly one observation per write.
+#[doc(hidden)]
+pub const DURABLE_PRIMITIVES: &[&str] = &[
+    "repair_ledger_tail",
+    "append",
+    "stop_live_with_records",
+    "create_output",
+    "write_output",
+];

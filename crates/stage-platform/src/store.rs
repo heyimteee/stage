@@ -121,6 +121,7 @@ pub fn write_atomic_private(path: &Path, bytes: &[u8], mode: u32) -> Result<(), 
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(mode);
         }
+        crate::test_io::record_open();
         let mut file = options
             .open(&tmp)
             .map_err(|error| io_error("create atomic temp file", error))?;
@@ -171,6 +172,7 @@ pub fn write_atomic_user(path: &Path, bytes: &[u8]) -> Result<(), StageError> {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
+        crate::test_io::record_open();
         let mut file = options
             .open(&tmp)
             .map_err(|error| io_error("create atomic temp file", error))?;
@@ -209,6 +211,7 @@ pub fn append_bytes_private(path: &Path, bytes: &[u8], mode: u32) -> Result<(), 
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(mode);
     }
+    crate::test_io::record_open();
     let mut file = options
         .open(path)
         .map_err(|error| io_error("open append file", error))?;
@@ -220,6 +223,7 @@ pub fn append_bytes_private(path: &Path, bytes: &[u8], mode: u32) -> Result<(), 
 
 /// Sync a file and its parent directory after external appends.
 pub fn sync_file(path: &Path) -> Result<(), StageError> {
+    crate::test_io::record_open();
     let file = OpenOptions::new()
         .append(true)
         .open(path)
@@ -294,6 +298,7 @@ pub fn rename_file(from: &Path, to: &Path) -> Result<(), StageError> {
 
 /// Truncate an existing file to an exact byte length and sync it.
 pub fn truncate_file(path: &Path, len: u64) -> Result<(), StageError> {
+    crate::test_io::record_open();
     let file = OpenOptions::new()
         .write(true)
         .open(path)
@@ -355,6 +360,7 @@ fn open_lock_file(path: &Path) -> Result<File, StageError> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
+    crate::test_io::record_open();
     let file = options
         .open(path)
         .map_err(|error| io_error("open lock file", error))?;
@@ -363,3 +369,21 @@ fn open_lock_file(path: &Path) -> Result<File, StageError> {
     }
     Ok(file)
 }
+
+/// Functions in this module that own durable writes and emit exactly one observation per write.
+#[doc(hidden)]
+pub const DURABLE_PRIMITIVES: &[&str] = &[
+    "ensure_private_dir",
+    "write_atomic_private",
+    "write_atomic_user",
+    "append_bytes_private",
+    "sync_file",
+    "remove_file_if_exists",
+    "remove_dir_all_if_exists",
+    "rename_file",
+    "truncate_file",
+    "lock_exclusive",
+    "try_lock_exclusive",
+    "lock_shared",
+    "open_lock_file",
+];

@@ -2261,3 +2261,14 @@ pub fn recover_staging(
     }
     Ok(recovered)
 }
+
+/// Functions in this module that own durable writes and emit exactly one observation per write.
+#[doc(hidden)]
+pub const DURABLE_PRIMITIVES: &[&str] = &[
+    "ensure_dir",
+    "write_atomic",
+    "flush_events",
+    "seal",
+    "mark_read_only_tree",
+    "recover_one_staging",
+];
