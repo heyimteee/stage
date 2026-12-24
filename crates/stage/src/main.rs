@@ -3567,11 +3567,21 @@ fn try_daemon_command(cli: &Cli) -> Result<Option<i32>> {
                 )
             })))
         }
-        Cmd::Doctor { offline, mode, .. } => {
+        Cmd::Doctor {
+            offline,
+            mode,
+            install_layout,
+        } => {
             let mut params = serde_json::Map::new();
             params.insert(String::from("offline"), json!(offline));
             if let Some(mode) = mode {
                 params.insert(String::from("mode"), json!(mode));
+            }
+            if let Some(layout) = install_layout {
+                params.insert(
+                    String::from("install_layout"),
+                    json!(layout.to_string_lossy().into_owned()),
+                );
             }
             let value = client.call("doctor", Value::Object(params));
             Ok(Some(print_daemon_response(cli, value, |result| {
@@ -4241,6 +4251,18 @@ fn real_main(cli: &Cli) -> Result<i32> {
         );
     }
     let cfg = stage_platform::config::load(cli.config.as_deref())?;
+    if !cfg.stage.legacy_v0 {
+        let error = StageError::new(
+            ErrorCode::DaemonUnavailable,
+            Phase::Preflight,
+            format!(
+                "staged daemon is not running; {} requires the v2 daemon (set [stage].legacy_v0 = true only to run the explicitly selected legacy Linux-to-Mac v0 mode)",
+                command_operation(&cli.cmd)
+            ),
+        );
+        let envelope = failure_envelope(command_operation(&cli.cmd), None, vec![error], None);
+        return Ok(print_envelope(cli, &envelope, |_| String::new()));
+    }
     match &cli.cmd {
         Cmd::Profile { .. } => bail!("profile command must be handled before loading config"),
         Cmd::Doctor { .. } => bail!("doctor command must be handled before loading config"),

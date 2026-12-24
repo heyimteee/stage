@@ -1201,3 +1201,69 @@ fn existing_v0_profile_commands_still_work() {
     assert!(value.as_array().is_some_and(|items| !items.is_empty()));
     cleanup(&root);
 }
+
+#[test]
+fn v2_cli_without_daemon_returns_daemon_unavailable_unless_legacy_explicitly_selected() {
+    let root = temp_root("v0-gate");
+    let config = root.join("stage.toml");
+    fs::write(
+        &config,
+        r#"
+[mac]
+ssh_host = "labhost"
+vnc_host = "127.0.0.1"
+vnc_port = 5900
+console_user = "consoleuser"
+lab_dir = "dev/stage-lab"
+
+[stage]
+name = "demo"
+account = "stageaccount"
+uid = 502
+secret_file = "~/.secret"
+shared = "/Users/Shared/stage"
+evidence = "~/.stage/evidence"
+"#,
+    )
+    .unwrap();
+    let config_text = config.to_string_lossy().into_owned();
+    let (code, value, _stdout, _stderr) = run_with_env(
+        &root,
+        &["down", "--json"],
+        &[("STAGE_CONFIG", &config_text)],
+    );
+    assert_ne!(code, 0);
+    assert_eq!(value["ok"], false, "{value}");
+    assert_eq!(value["errors"][0]["code"], "daemon.unavailable", "{value}");
+    assert!(
+        value["errors"][0]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("staged daemon is not running"),
+        "{value}"
+    );
+
+    // Explicit legacy opt-in is represented in config and documented in one tracker.
+    let legacy_config = fs::read_to_string(&config).unwrap() + "\n# explicit legacy selection\n";
+    let legacy = legacy_config.replace(
+        "evidence = \"~/.stage/evidence\"",
+        "evidence = \"~/.stage/evidence\"\nlegacy_v0 = true",
+    );
+    fs::write(&config, legacy).unwrap();
+    let (legacy_code, legacy_value, _stdout, _stderr) = run_with_env(
+        &root,
+        &["modes", "--json"],
+        &[("STAGE_CONFIG", &config_text)],
+    );
+    // Local v2 commands still work with a legacy-opt-in config; the v0 gate only applies to
+    // daemon-dependent fallback paths.
+    assert_eq!(legacy_code, 0, "{legacy_value}");
+    assert_eq!(legacy_value["ok"], true);
+    let tracker = fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/plan/legacy-v0-removal.md"),
+    )
+    .unwrap();
+    assert!(tracker.contains("console-session-invocation"));
+    assert!(tracker.contains("after v2 lab acceptance"));
+    cleanup(&root);
+}

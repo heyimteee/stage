@@ -23,6 +23,7 @@ evidence = "~/.local/share/stage/evidence"
 # prelogin_disable_labels = ["com.example.prelogin"]
 # viewer_grace_ms = 5000
 # install_layout = "/Library/PrivilegedHelperTools/io.stage/stage-install.layout.json"
+# legacy_v0 = false  # explicit opt-in for legacy SSH/osascript v0 fallback when v2 daemon is absent
 
 # Shadow stage (Phase 1 spec in docs/SHADOW-SPEC.md). Off by default; a per-run consent of at
 # least four non-whitespace characters is required on top of enabled = true.

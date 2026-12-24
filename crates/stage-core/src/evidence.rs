@@ -393,6 +393,7 @@ mod tests {
                 prelogin_disable_labels: Vec::new(),
                 viewer_grace_ms: None,
                 install_layout: None,
+                legacy_v0: false,
             },
             shadow: crate::config::ShadowConfig::default(),
         }

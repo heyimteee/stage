@@ -96,6 +96,11 @@ pub struct Stage {
     /// Absolute path to the root-owned install layout JSON used by installer trust checks.
     #[serde(default)]
     pub install_layout: Option<String>,
+    /// Explicit opt-in for the legacy Linux-to-Mac v0 fallback paths when the v2 daemon is
+    /// absent. Off by default so v2 commands fail with `daemon.unavailable` instead of silently
+    /// running legacy SSH/script-event flows.
+    #[serde(default)]
+    pub legacy_v0: bool,
 }
 
 fn validate_safe_token(name: &str, value: &str) -> Result<()> {

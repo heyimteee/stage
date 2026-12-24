@@ -246,11 +246,18 @@ copy (`codesign --verify --strict -R=<pinned requirement>`, identifier, leaf-cer
 and observed CDHash), writes the same bytes and re-verifies installed artifacts. It installs the
 installer/helper (`0555 root:wheel`), pins trust anchor/layout (`0444`, layout digest pinned in
 the trust anchor), LaunchDaemon plist (`0644`) and a `visudo -cf`-validated
-`/etc/sudoers.d/<label>` drop-in (`0440 root:wheel`, atomic move) granting the configured owner
-NOPASSWD only for that installer binary with those three verbs. The LaunchDaemon starts the
-helper channel with `--serve --socket <root-owned helper.sock> --owner-uid <owner_uid>`; clients
-use that typed channel (peer uid must equal the configured owner) instead of running the helper
-binary or passing approval files. Subsequent `sudo` maintenance uses those verbs without a
+`/private/etc/sudoers.d/<label>` drop-in (`0440 root:wheel`, atomic move; macOS `/etc` is a
+symlink to `/private/etc` and ancestor checks require the real path) granting the configured owner
+NOPASSWD only for that installer binary with those three verbs. A high-risk approval requires the
+owner's password via the separate `sudo <stage-install> approve <digest>` verb, deliberately NOT
+listed in the NOPASSWD drop-in; it writes a bound single-use approval into the root-only helper
+store. The LaunchDaemon starts the helper channel with `--serve --socket <root-owned helper.sock>
+--owner-uid <owner_uid> --state-dir <root-only state dir> --stage-account <name> --stage-uid
+<uid>`; clients verify the server peer uid is root, and the helper authorizes owner/root peers,
+binds every account-targeting operation to the configured stage account/uid and re-observes
+name↔uid/non-admin/console-distinct directory state per request. The helper state dir chain is
+created root-owned 0700 by the install plan and verified by status, which also pings the helper
+channel and checks the policy/stage binding receipt. Subsequent `sudo` maintenance uses those verbs without a
 password; `uninstall-helper` boots out the label, removes helper/installer/trust anchor/layout
 /plist/drop-in/socket and verifies absence, and `status`/`doctor` (via `--install-layout`,
 `[stage].install_layout`, or `--config`) check installer/helper signatures, ownership, modes and
@@ -261,11 +268,15 @@ package/self-update using the same `SignedArtifactPolicy` and removes the sudoer
 accepts an existing local self-signed identity by config and does not create one.
 
 **Helper channel, approvals, baseline and local setup (ticket #5):** the helper accepts only
-typed allowlisted operations over its root-owned Unix socket; `Plan` is read-only, `Approve`
-records a single-use approval in a root-private store bound to the operation's normalized
-arguments and the helper policy digest after a human confirms the exact phrase on a local TTY,
-and `Execute` consumes the approval before side effects and returns a verified platform receipt.
-Caller-supplied approvals files/ids are removed. `snapshot-baseline` persists the observed
+typed allowlisted operations over its root-owned Unix socket (owner-only 0600); `Plan` is
+read-only and returns an `approval_digest` for high-risk operations, and `Execute` consumes an
+unused approval record bound to the operation's normalized arguments and helper policy digest
+before side effects and returns a verified platform receipt. There is no approval action on the
+channel: approvals are granted only by the password-gated `sudo <stage-install> approve <digest>`
+verb, which writes the root-private store. Caller-supplied approvals files/ids are removed.
+`lifecycle up` snapshots the baseline before mutating via the helper and persists its epoch in the
+journal; `down` restores/verifies against that snapshot and refuses with `daemon.recovery_required`
+when no snapshot exists for the session epoch. `snapshot-baseline` persists the observed
 disabled-label set under the root-private helper state dir; `restore-baseline` enables/disables
 only the delta and verifies the exact observed set before returning; `verify-baseline` confirms
 protected labels are enabled and observed overrides equal the snapshot. Account uninstall and
@@ -278,6 +289,12 @@ home and console session/uid are unchanged via host probes, and persists evidenc
 well as success. Host config `[stage]` carries helper/viewer paths, panel probe argv, golden/
 profile tokens, prelogin labels, viewer grace and install layout; `STAGE_*` behavior/path env
 reads are policy-banned outside the documented selector allowlist.
+
+**Legacy v0 fallback gate:** v2 commands that need the daemon never silently fall back to the
+legacy Linux-to-Mac SSH/loginwindow flows. They run only when host config explicitly sets
+`[stage].legacy_v0 = true`; otherwise an absent daemon returns canonical `daemon.unavailable`.
+The legacy paths and policy baseline entries are tracked for removal after v2 lab acceptance in
+`docs/plan/legacy-v0-removal.md`.
 
 `stage uninstall`:
 

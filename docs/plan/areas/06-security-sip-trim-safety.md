@@ -191,13 +191,21 @@ closed with `policy.helper_identity_mismatch`. Ticket #5 accepts an existing loc
 identity by config; creation/management of that identity belongs to #13 and reuses the same
 policy.
 
-The helper execution boundary is a root-owned Unix socket in a root-only tree launched by the
-helper LaunchDaemon. Every connection is authorized by peer uid equal to the configured owner;
-requests are typed allowlisted operations, responses carry verified receipts, and the helper
-re-validates console identity and policy in-process. High-risk operations consume single-use
-approvals from the root-private helper store bound to normalized operation arguments and the
-helper policy digest, recorded only after local human TTY confirmation. Baseline snapshot/restore
-and verification persist/observe launchd label state under the root-private state dir. The
+The helper execution boundary is an owner-only 0600 Unix socket in a root-only tree launched by
+the helper LaunchDaemon; clients verify the server peer uid is root, and the helper authorizes
+only the configured owner (or root for installer status). Requests are typed allowlisted
+operations with bounded frame reads, responses carry verified receipts, and the helper
+re-validates console identity and policy in-process. Every account-targeting operation is bound
+to the configured stage account/uid from the root-owned install/helper config and re-verified per
+request by directory-service observation (name↔uid, non-admin unless an approved admin grant,
+not console); other accounts/uids and mismatched name↔uid are refused. High-risk operations
+consume single-use approvals from the root-private helper store bound to normalized operation
+arguments and the helper policy digest; approvals are granted only by the password-gated
+`sudo <stage-install> approve <digest>` installer verb that is deliberately excluded from the
+three-verb NOPASSWD sudoers drop-in (the helper socket has no approve action). Baseline
+snapshot/restore and verification persist/observe launchd label state under the root-private
+state dir; lifecycle up snapshots before mutating and persists the snapshot epoch in the journal,
+and down refuses restore with `daemon.recovery_required` if no snapshot exists for that epoch. The
 viewer control socket likewise verifies peer credentials on both ends and cleans/observes its
 socket, metadata and process on stop/failure; capture/input capabilities are only available from
 authenticated viewer receipts recorded for the active generation.
