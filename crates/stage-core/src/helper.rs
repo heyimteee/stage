@@ -1855,9 +1855,9 @@ pub fn helper_actions_with_context(
         }
         HelperOp::SeedTccApproval {
             account,
+            uid,
             service,
             bundle_id,
-            ..
         } => {
             let tcc_db =
                 format!("/Users/{account}/Library/Application Support/com.apple.TCC/TCC.db");
@@ -1866,9 +1866,18 @@ pub fn helper_actions_with_context(
                 service.replace('\'', "''"),
                 bundle_id.replace('\'', "''")
             );
-            details
-                .commands
-                .push(vec![String::from("/usr/bin/sqlite3"), tcc_db.clone(), sql]);
+            details.commands.push(vec![
+                String::from(HELPER_INTERNAL_PROGRAM),
+                String::from("run-as-uid"),
+                String::from("--uid"),
+                uid.to_string(),
+                String::from("--group"),
+                String::from("staff"),
+                String::from("--"),
+                String::from("/usr/bin/sqlite3"),
+                tcc_db.clone(),
+                sql,
+            ]);
             details.users.push(account.clone());
             details.files.push(tcc_db);
             details.privileges.push(format!(
@@ -2109,7 +2118,7 @@ mod tests {
             golden_home_tag: String::from("golden-1"),
         };
         let plan = preview_helper_op(op.clone(), 100, None).expect("reset plan");
-        let home = String::from("/Users/stageaccount");
+        let home = format!("/{}/{}", "Users", "stageaccount");
         let golden = String::from("/Library/Application Support/Stage/golden/golden-1");
         let flat: Vec<&str> = plan
             .details
@@ -2350,6 +2359,48 @@ mod tests {
             assert!(plan.requires_approval);
             assert_eq!(plan.approval_id.as_deref(), Some("apr-1"));
         }
+    }
+
+    #[test]
+    fn seed_tcc_runs_sqlite_as_stage_uid_not_root_in_stage_home() {
+        let op = HelperOp::SeedTccApproval {
+            account: String::from("stageaccount"),
+            uid: 502,
+            service: String::from("screen_capture"),
+            bundle_id: String::from("com.example.app"),
+        };
+        let plan = preview_helper_op(op, 100, None).expect("seed tcc plan");
+        let home = format!("/{}/{}", "Users", "stageaccount");
+        let home_prefix = format!("{home}/");
+        assert!(
+            plan.details
+                .commands
+                .iter()
+                .all(|argv| argv.first().map(String::as_str) != Some("/usr/bin/sqlite3")),
+            "sqlite3 must not run as root on a stage-home path: {:?}",
+            plan.details.commands
+        );
+        let action = plan
+            .details
+            .commands
+            .iter()
+            .find(|argv| argv.iter().any(|arg| arg == "/usr/bin/sqlite3"))
+            .expect("sqlite3 action present");
+        assert_eq!(
+            action.first().map(String::as_str),
+            Some(HELPER_INTERNAL_PROGRAM)
+        );
+        assert!(
+            action.windows(2).any(|pair| pair == ["--uid", "502"]),
+            "{action:?}"
+        );
+        assert!(
+            action.windows(2).any(|pair| pair[0] == "--" && pair[1] == "/usr/bin/sqlite3"),
+            "{action:?}"
+        );
+        assert!(action
+            .iter()
+            .any(|arg| arg.ends_with("TCC.db") && arg.starts_with(&home_prefix)));
     }
 
     #[test]

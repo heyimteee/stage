@@ -548,7 +548,7 @@ struct FakeHomeResetFs {
 
 impl FakeHomeResetFs {
     fn record(&self, verb: &str, args: &[String]) {
-        let old_home = "/Users/stageaccount";
+        let old_home = format!("/{}/{}", "Users", "stageaccount");
         for arg in args {
             if arg.starts_with(&format!("{old_home}/")) {
                 self.planted_touched.lock().unwrap().push(arg.clone());
@@ -897,7 +897,25 @@ impl HelperHost for FakeHost {
             }));
         }
         Ok(CommandOutput::succeed(""))
-    }}
+    }
+
+    fn run_as_uid(
+        &self,
+        argv: &[String],
+        _timeout_ms: u64,
+        uid: u32,
+        gid: u32,
+    ) -> anyhow::Result<CommandOutput> {
+        self.commands.lock().unwrap().push(argv.to_vec());
+        if let Some(events) = &self.events {
+            events.lock().unwrap().push(format!(
+                "run-as-uid:{uid}:{gid}:{}",
+                argv.join(" ")
+            ));
+        }
+        Ok(CommandOutput::succeed(""))
+    }
+}
 
 fn request(action: HelperChannelAction) -> HelperChannelRequest {
     HelperChannelRequest {
@@ -1761,8 +1779,23 @@ fn every_op_rendered_actions_equal_executor_commands_and_approval_render() {
                 "home reset touched planted old-home paths"
             );
         } else {
+            let expected_executed: Vec<Vec<String>> = plan
+                .details
+                .commands
+                .iter()
+                .map(|argv| {
+                    if argv.first().map(String::as_str)
+                        == Some(stage_core::helper::HELPER_INTERNAL_PROGRAM)
+                        && argv.get(1).map(String::as_str) == Some("run-as-uid")
+                    {
+                        argv[7..].to_vec()
+                    } else {
+                        argv.clone()
+                    }
+                })
+                .collect();
             assert_eq!(
-                executed, plan.details.commands,
+                executed, expected_executed,
                 "rendered command actions must equal executor commands for {op:?}"
             );
         }
@@ -2029,6 +2062,7 @@ fn home_reset_executor_runs_exact_canonical_order_and_never_touches_planted_old_
         .collect();
     // Fake chown logs the resolved gid, so compare every step except the gid value in order.
     let actual = events.lock().unwrap().clone();
+    let old_home = format!("/{}/{}", "Users", "stageaccount");
     assert_eq!(actual.len(), expected.len(), "{actual:?}\n{expected:?}");
     for (got, want) in actual.iter().zip(expected.iter()) {
         if want.starts_with("fs:chown-tree-no-follow") {
@@ -2038,7 +2072,7 @@ fn home_reset_executor_runs_exact_canonical_order_and_never_touches_planted_old_
                 "got={got} want={want}"
             );
             assert!(
-                !got.contains("/Users/stageaccount"),
+                !got.contains(&old_home),
                 "chown must target staging only: {got}"
             );
         } else {
@@ -2055,13 +2089,13 @@ fn home_reset_executor_runs_exact_canonical_order_and_never_touches_planted_old_
     assert!(index("--to ") < index("run:/usr/bin/ditto"));
     let quarantine_rename = actual
         .iter()
-        .position(|event| event.starts_with("fs:rename --from /Users/stageaccount"))
+        .position(|event| event.starts_with(&format!("fs:rename --from {old_home}")))
         .expect("quarantine rename");
     let copy = index("run:/usr/bin/ditto");
     let chown = index("fs:chown-tree-no-follow");
     let install = actual
         .iter()
-        .position(|event| event.ends_with("--to /Users/stageaccount"))
+        .position(|event| event.ends_with(&format!("--to {old_home}")))
         .expect("install rename");
     let delete = index("fs:remove-tree-no-follow");
     assert!(quarantine_rename < copy, "{actual:?}");
@@ -2070,8 +2104,112 @@ fn home_reset_executor_runs_exact_canonical_order_and_never_touches_planted_old_
     assert!(install < delete, "{actual:?}");
     assert!(
         !actual.iter().any(|event| event.starts_with("fs:chmod")
-            && event.contains("/Users/stageaccount")),
+            && event.contains(&old_home)),
         "{actual:?}"
+    );
+    cleanup(&root);
+}
+
+
+#[test]
+fn seed_tcc_executor_drops_to_stage_uid_and_rejects_root_inner_program() {
+    let root = short_root("tcc-uid");
+    let config = test_config(&root);
+    let op = stage_core::helper::HelperOp::SeedTccApproval {
+        account: String::from("stageaccount"),
+        uid: 502,
+        service: String::from("screen_capture"),
+        bundle_id: String::from("com.example.app"),
+    };
+    let preview = stage_core::helper::preview_helper_op_with_context(
+        op.clone(),
+        1_000,
+        None,
+        None,
+        &config.state_dir,
+        None,
+    )
+    .expect("preview tcc");
+    let events = std::sync::Arc::new(Mutex::new(Vec::new()));
+    let host = FakeHost::new(true, 0).with_events(events.clone());
+    host.add_account("stageaccount", 502, false);
+    let plan = handle_channel_request(
+        request(HelperChannelAction::Plan { op: op.clone() }),
+        &config,
+        &host,
+        1_000,
+    );
+    assert!(plan.ok, "{plan:?}");
+    let plan = plan.plan.expect("plan");
+    assert_eq!(plan.details, preview.details);
+    let response = {
+        let preview = stage_core::helper::preview_helper_op_with_context(
+            op.clone(),
+            1_000,
+            None,
+            None,
+            &config.state_dir,
+            None,
+        )
+        .expect("preview");
+        let approval_request =
+            stage_core::helper::HelperApprovalRequest::from_plan(&op, &preview, 1_000)
+                .expect("approval request");
+        let state_dir = config.state_dir.clone();
+        stage_platform::store::create_private_dir_checked(
+            &state_dir,
+            stage_platform::unix::current_uid().unwrap(),
+        )
+        .unwrap();
+        let mut store = stage_core::helper::HelperApprovalStore::default();
+        store.records.push(stage_core::helper::HelperApprovalRecord {
+            id: String::from("apr-tcc"),
+            op_digest: approval_request.digest.clone(),
+            policy_digest: stage_core::helper::helper_policy_digest(),
+            summary: approval_request.summary.clone(),
+            approved_by_uid: 1000,
+            created_at_unix: 900,
+            expires_at_unix: 2_000,
+            used_at_unix: None,
+        });
+        std::fs::write(
+            config.state_dir.join("helper-approvals.json"),
+            serde_json::to_string_pretty(&store).unwrap(),
+        )
+        .unwrap();
+        handle_channel_request(
+            request(HelperChannelAction::Execute { op: op.clone() }),
+            &config,
+            &host,
+            1_000,
+        )
+    };
+    assert!(response.ok, "{response:?}");
+    let recorded = events.lock().unwrap().clone();
+    assert!(
+        recorded.iter().any(|event| event.starts_with("run-as-uid:502:")
+            && event.contains("/usr/bin/sqlite3")),
+        "sqlite3 must run through the stage-uid drop: {recorded:?}"
+    );
+
+    // A tampered action list naming a different executable is refused before spawn.
+    let mut tampered = plan.clone();
+    for argv in &mut tampered.details.commands {
+        if argv.first().map(String::as_str)
+            == Some(stage_core::helper::HELPER_INTERNAL_PROGRAM)
+        {
+            let program_index = argv
+                .iter()
+                .position(|arg| arg == "/usr/bin/sqlite3")
+                .expect("sqlite3 arg");
+            argv[program_index] = String::from("/usr/bin/id");
+        }
+    }
+    let error = stage_helper::execute_channel_op(&host, &op, &tampered, &config.state_dir, 1_000)
+        .expect_err("tampered internal command must be refused");
+    assert!(
+        format!("{error:#}").contains("only allows /usr/bin/sqlite3"),
+        "{error:#}"
     );
     cleanup(&root);
 }

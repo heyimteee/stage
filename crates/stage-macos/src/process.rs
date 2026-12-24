@@ -52,8 +52,26 @@ fn command_error(message: impl Into<String>) -> StageError {
     StageError::new(ErrorCode::HostCommandFailed, Phase::Execute, message)
 }
 
-impl ProcessRunner for SystemProcessRunner {
-    fn run(&self, argv: &[String], timeout_ms: u64) -> Result<CommandOutput, StageError> {
+impl SystemProcessRunner {
+    /// Run one shell-free argv after dropping the child to `uid:gid` (and clearing supplemental
+    /// groups) before exec. Used for helper actions touching stage-owned trees.
+    pub fn run_as_uid(
+        &self,
+        argv: &[String],
+        timeout_ms: u64,
+        uid: u32,
+        gid: u32,
+    ) -> Result<CommandOutput, StageError> {
+        self.run_with_identity(argv, timeout_ms, Some((uid, gid)))
+    }
+
+    fn run_with_identity(
+        &self,
+        argv: &[String],
+        timeout_ms: u64,
+        identity: Option<(u32, u32)>,
+    ) -> Result<CommandOutput, StageError> {
+        use std::os::unix::process::CommandExt;
         let Some(program) = argv.first() else {
             return Err(StageError::new(
                 ErrorCode::ConfigUsageInvalid,
@@ -69,6 +87,9 @@ impl ProcessRunner for SystemProcessRunner {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        if let Some((uid, gid)) = identity {
+            command.gid(gid).uid(uid);
+        }
         let mut child = command
             .spawn()
             .map_err(|error| command_error(format!("spawn {program}: {error}")))?;
@@ -128,6 +149,12 @@ impl ProcessRunner for SystemProcessRunner {
     }
 }
 
+impl ProcessRunner for SystemProcessRunner {
+    fn run(&self, argv: &[String], timeout_ms: u64) -> Result<CommandOutput, StageError> {
+        self.run_with_identity(argv, timeout_ms, None)
+    }
+}
+
 fn read_pipe(pipe: Option<impl Read>) -> std::io::Result<String> {
     let Some(mut pipe) = pipe else {
         return Ok(String::new());
@@ -135,4 +162,31 @@ fn read_pipe(pipe: Option<impl Read>) -> std::io::Result<String> {
     let mut bytes = Vec::new();
     pipe.read_to_end(&mut bytes)?;
     Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::SystemProcessRunner;
+    use stage_engine::platform::SystemClock;
+    use std::os::unix::fs::MetadataExt;
+    use std::sync::Arc;
+
+    #[test]
+    fn run_as_uid_executes_child_as_requested_identity() {
+        let runner = SystemProcessRunner::new(Arc::new(SystemClock));
+        let metadata = std::fs::metadata(".").expect("cwd metadata");
+        let uid = metadata.uid();
+        let gid = metadata.gid();
+        let output = runner
+            .run_as_uid(
+                &[String::from("/usr/bin/id"), String::from("-u")],
+                5_000,
+                uid,
+                gid,
+            )
+            .expect("run id as current uid");
+        assert!(output.success, "stderr: {}", output.stderr);
+        assert_eq!(output.stdout.trim(), uid.to_string());
+    }
 }

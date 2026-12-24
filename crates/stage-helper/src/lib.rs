@@ -114,6 +114,13 @@ pub trait HelperHost: Send + Sync {
     fn now_unix(&self) -> u64;
     fn console(&self) -> Result<ConsoleIdentity>;
     fn run(&self, argv: &[String], timeout_ms: u64) -> Result<CommandOutput>;
+    fn run_as_uid(
+        &self,
+        argv: &[String],
+        timeout_ms: u64,
+        uid: u32,
+        gid: u32,
+    ) -> Result<CommandOutput>;
 }
 
 pub struct SystemHost {
@@ -157,6 +164,18 @@ impl HelperHost for SystemHost {
 
     fn run(&self, argv: &[String], timeout_ms: u64) -> Result<CommandOutput> {
         self.runner.run(argv, timeout_ms).map_err(stage_failure)
+    }
+
+    fn run_as_uid(
+        &self,
+        argv: &[String],
+        timeout_ms: u64,
+        uid: u32,
+        gid: u32,
+    ) -> Result<CommandOutput> {
+        self.runner
+            .run_as_uid(argv, timeout_ms, uid, gid)
+            .map_err(stage_failure)
     }
 }
 
@@ -683,11 +702,47 @@ fn write_baseline(path: &Path, record: &HelperBaselineRecord) -> Result<()> {
     Ok(())
 }
 
+fn execute_run_as_uid_action(host: &dyn HelperHost, argv: &[String]) -> Result<CommandOutput> {
+    if argv.len() < 9 || argv[2] != "--uid" || argv[4] != "--group" || argv[6] != "--" {
+        return Err(refusal(format!(
+            "malformed run-as-uid helper action: {argv:?}"
+        )));
+    }
+    let uid = argv[3]
+        .parse::<u32>()
+        .map_err(|_| refusal(format!("invalid run-as-uid uid in helper action: {argv:?}")))?;
+    if uid < 502 {
+        return Err(refusal(format!(
+            "run-as-uid helper action refuses uid below 502: {uid}"
+        )));
+    }
+    let group = &argv[5];
+    let gid = stage_platform::unix::group_gid(group).map_err(stage_failure)?;
+    let inner = &argv[7..];
+    if inner.first().map(String::as_str) != Some("/usr/bin/sqlite3") {
+        return Err(refusal(format!(
+            "run-as-uid helper action only allows /usr/bin/sqlite3, got {inner:?}"
+        )));
+    }
+    ensure_shell_free(std::slice::from_ref(&inner.to_vec()))?;
+    host.run_as_uid(inner, 30_000, uid, gid)
+}
+
 fn execute_commands(host: &dyn HelperHost, commands: &[Vec<String>]) -> Result<Vec<String>> {
     ensure_shell_free(commands)?;
     let mut outputs = Vec::new();
     for argv in commands {
-        let output = host.run(argv, 30_000)?;
+        let output = if argv.first().map(String::as_str) == Some(HELPER_INTERNAL_PROGRAM) {
+            let verb = argv.get(1).map(String::as_str).unwrap_or("");
+            if verb != "run-as-uid" {
+                return Err(refusal(format!(
+                    "unsupported internal helper action '{verb}'"
+                )));
+            }
+            execute_run_as_uid_action(host, argv)?
+        } else {
+            host.run(argv, 30_000)?
+        };
         if !output.success {
             return Err(failure(
                 ErrorCode::HostCommandFailed,
@@ -1107,7 +1162,7 @@ fn execute_home_reset(
                         refusal(format!("invalid octal mode in helper action: {argv:?}"))
                     })?;
                     fs.chmod_dir_no_follow(Path::new(&flags[0]), mode)?;
-                    outputs.push(format!("set directory mode on {}", flags[0]));
+                    outputs.push(format!("changed directory mode on {}", flags[0]));
                 }
                 "remove-tree-no-follow" => {
                     let flags = internal_flags(argv, &["--path"])?;
