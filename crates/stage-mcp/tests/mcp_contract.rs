@@ -305,6 +305,26 @@ fn mcp_stdio_initialize_tools_pagination_schemas_annotations_and_exclusions() {
         json!({"kind": "helper_action", "summary": "no approvals via MCP"}),
     );
     assert_eq!(approval["error"]["code"], -32601, "{approval}");
+
+    let doctor = tools
+        .iter()
+        .find(|tool| tool["name"] == "stage_doctor")
+        .unwrap();
+    let props = doctor["inputSchema"]["properties"].as_object().unwrap();
+    assert!(!props.contains_key("fix"), "{doctor}");
+    assert!(!props.contains_key("bundle"), "{doctor}");
+    for excluded_arg in ["fix", "bundle"] {
+        let call = h.call_tool(
+            25,
+            "stage_doctor",
+            json!({ excluded_arg: if excluded_arg == "fix" { json!(true) } else { json!("out.tar.gz") } }),
+        );
+        assert_eq!(call["error"]["code"], -32602, "{excluded_arg}: {call}");
+    }
+    for excluded_tool in ["doctor.fix", "doctor.bundle"] {
+        let call = h.call_tool(26, excluded_tool, json!({}));
+        assert_eq!(call["error"]["code"], -32601, "{excluded_tool}: {call}");
+    }
 }
 
 #[test]

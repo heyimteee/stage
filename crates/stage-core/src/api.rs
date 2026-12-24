@@ -379,7 +379,32 @@ const DOCTOR_SCHEMA: &str = r#"{
     "offline": {"type": "boolean"},
     "online": {"type": "boolean"},
     "deep": {"type": "boolean"},
+    "mode": {"type": "string", "enum": ["shadow", "twin", "bare"]}
+  }
+}"#;
+
+const DOCTOR_FIX_SCHEMA: &str = r#"{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "cwd": {"type": "string", "minLength": 1, "maxLength": 4096},
+    "offline": {"type": "boolean"},
+    "online": {"type": "boolean"},
+    "deep": {"type": "boolean"},
     "fix": {"type": "boolean"},
+    "mode": {"type": "string", "enum": ["shadow", "twin", "bare"]}
+  }
+}"#;
+
+const DOCTOR_BUNDLE_SCHEMA: &str = r#"{
+  "type": "object",
+  "required": ["bundle"],
+  "additionalProperties": false,
+  "properties": {
+    "cwd": {"type": "string", "minLength": 1, "maxLength": 4096},
+    "offline": {"type": "boolean"},
+    "online": {"type": "boolean"},
+    "deep": {"type": "boolean"},
     "bundle": {"type": "string", "minLength": 1},
     "mode": {"type": "string", "enum": ["shadow", "twin", "bare"]}
   }
@@ -837,15 +862,28 @@ pub const OPERATIONS: &[OperationDescriptor] = &[
         output_schema: ENVELOPE_SCHEMA,
     },
     OperationDescriptor {
-        name: "doctor.bundle",
-        title: "Doctor bundle",
-        description: "Write a deterministic redacted doctor diagnostic bundle.",
-        policy: OpPolicy::Read,
-        mutating: false,
+        name: "doctor.fix",
+        title: "Doctor fix",
+        description:
+            "Apply safe user-scope evidence repairs (trash, expired pins, doctor bundle trim).",
+        policy: OpPolicy::AgentMutate,
+        mutating: true,
         idempotent: true,
         stream: false,
         mcp: None,
-        input_schema: DOCTOR_SCHEMA,
+        input_schema: DOCTOR_FIX_SCHEMA,
+        output_schema: ENVELOPE_SCHEMA,
+    },
+    OperationDescriptor {
+        name: "doctor.bundle",
+        title: "Doctor bundle",
+        description: "Write a deterministic redacted doctor diagnostic bundle.",
+        policy: OpPolicy::AgentMutate,
+        mutating: true,
+        idempotent: true,
+        stream: false,
+        mcp: None,
+        input_schema: DOCTOR_BUNDLE_SCHEMA,
         output_schema: ENVELOPE_SCHEMA,
     },
     OperationDescriptor {
@@ -1489,6 +1527,8 @@ pub fn manifest_operation(name: &str) -> bool {
         name,
         "plan.resolve"
             | "doctor"
+            | "doctor.fix"
+            | "doctor.bundle"
             | "stages.up"
             | "stages.down"
             | "stages.reset"

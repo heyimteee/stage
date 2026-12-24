@@ -1023,6 +1023,7 @@ fn execute_op(
         "modes.list" => handle_modes_list(inner, request),
         "plan.resolve" => handle_plan_resolve(inner, request),
         "doctor" | "doctor.run" => handle_doctor(inner, request),
+        "doctor.fix" => handle_doctor_fix(inner, request),
         "doctor.bundle" => handle_doctor_bundle(inner, request),
         "daemon.health" => handle_health(inner, request),
         "daemon.metrics" => handle_metrics(inner, request),

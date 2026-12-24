@@ -58,6 +58,13 @@ pub(crate) fn handle_doctor_bundle(
     handle_doctor_named(inner, request, "doctor.bundle")
 }
 
+pub(crate) fn handle_doctor_fix(
+    inner: &Arc<DaemonInner>,
+    request: &RpcRequest,
+) -> Result<ErrorEnvelope, StageError> {
+    handle_doctor_named(inner, request, "doctor.fix")
+}
+
 pub(crate) fn doctor_check_json(check: &DoctorCheck) -> Value {
     let mut value = serde_json::to_value(check).unwrap_or(Value::Null);
     if let Some(object) = value.as_object_mut() {
@@ -88,11 +95,12 @@ pub(crate) fn handle_doctor_named(
         .get("deep")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let fix = request
-        .params
-        .get("fix")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let fix = operation == "doctor.fix"
+        || request
+            .params
+            .get("fix")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
     let mode = match request.params.get("mode").and_then(Value::as_str) {
         Some(text) => Some(parse_mode(text)?),
         None => None,
@@ -886,22 +894,19 @@ pub(crate) fn handle_doctor_named(
         }
         object.insert(String::from("deep"), json!(deep));
     }
-    let bundle_param = request
-        .params
-        .get("bundle")
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-        .or_else(|| {
-            request
-                .params
-                .get("out")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-        });
+    let bundle_param = if operation == "doctor.bundle" {
+        request
+            .params
+            .get("bundle")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    } else {
+        None
+    };
     if operation == "doctor.bundle" && bundle_param.is_none() {
         return Err(request_error(
             ErrorCode::RequestInvalid,
-            "doctor.bundle requires bundle (or out) path",
+            "doctor.bundle requires bundle path",
         ));
     }
     if let Some(out) = bundle_param {

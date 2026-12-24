@@ -171,11 +171,31 @@ pub(crate) fn try_daemon_command(cli: &Cli) -> Result<Option<i32>> {
             bundle,
             fix,
         } => {
+            let operation = if *fix && bundle.is_none() {
+                "doctor.fix"
+            } else if *fix && bundle.is_some() {
+                // Apply safe fixes first, then emit a read-only diagnostic bundle report.
+                let mut fix_params = serde_json::Map::new();
+                fix_params.insert(String::from("offline"), json!(*offline));
+                fix_params.insert(String::from("online"), json!(*online));
+                fix_params.insert(String::from("deep"), json!(*deep));
+                if let Some(mode) = mode {
+                    fix_params.insert(String::from("mode"), json!(mode));
+                }
+                let _ = client.call("doctor.fix", Value::Object(fix_params));
+                "doctor.bundle"
+            } else if bundle.is_some() {
+                "doctor.bundle"
+            } else {
+                "doctor"
+            };
             let mut params = serde_json::Map::new();
             params.insert(String::from("offline"), json!(*offline));
             params.insert(String::from("online"), json!(*online));
             params.insert(String::from("deep"), json!(*deep));
-            params.insert(String::from("fix"), json!(*fix));
+            if operation == "doctor.fix" {
+                params.insert(String::from("fix"), json!(true));
+            }
             if let Some(mode) = mode {
                 params.insert(String::from("mode"), json!(mode));
             }
@@ -190,7 +210,7 @@ pub(crate) fn try_daemon_command(cli: &Cli) -> Result<Option<i32>> {
                     json!(resolved.to_string_lossy().into_owned()),
                 );
             }
-            let value = client.call("doctor", Value::Object(params));
+            let value = client.call(operation, Value::Object(params));
             Ok(Some(print_daemon_response(cli, value, |result| {
                 result["checks"]
                     .as_array()

@@ -257,6 +257,18 @@ impl McpServer {
                 });
             }
         }
+        if descriptor.name == "doctor" {
+            for excluded in ["fix", "bundle"] {
+                if arguments.contains_key(excluded) {
+                    return Err(RpcError {
+                        code: -32602,
+                        message: format!(
+                            "argument '{excluded}' is excluded from stage_doctor (use the separate mutating doctor.{excluded} operation locally)"
+                        ),
+                    });
+                }
+            }
+        }
         let schema = descriptor.mcp_input_schema();
         let args_value = Value::Object(arguments.clone());
         if let Err(reason) = api::validate_schema(&schema, &args_value, "arguments") {
