@@ -170,6 +170,12 @@ pub const RULES: &[Rule] = &[
         matcher: rule_ignored_results,
     },
     Rule {
+        id: "durable-best-effort",
+        description: "best_effort must not wrap durable journal or store writes",
+        include_policy_crate: false,
+        matcher: rule_durable_best_effort,
+    },
+    Rule {
         id: "workspace-lints",
         description: "every workspace crate uses [lints] workspace = true",
         include_policy_crate: true,
@@ -2159,6 +2165,87 @@ fn rule_ignored_results(_repo: &Repo, file: &RepoFile) -> Vec<String> {
     finder.findings
 }
 
+fn rule_durable_best_effort(_repo: &Repo, file: &RepoFile) -> Vec<String> {
+    if !file.path.starts_with("crates/") || !file.path.contains("/src/") {
+        return Vec::new();
+    }
+    let Ok(parsed) = syn::parse_file(&file.text) else {
+        return vec![String::from("parse-error")];
+    };
+    fn is_durable(name: &str) -> bool {
+        name.starts_with("commit_")
+            || matches!(
+                name,
+                "append_wal"
+                    | "append_synced"
+                    | "lifecycle_transition"
+                    | "ensure_private_dir"
+                    | "write_atomic_private"
+                    | "write_atomic_user"
+                    | "append_bytes_private"
+                    | "sync_file"
+                    | "remove_file_if_exists"
+                    | "remove_dir_all_if_exists"
+                    | "rename_file"
+                    | "truncate_file"
+                    | "lock_exclusive"
+                    | "try_lock_exclusive"
+                    | "lock_shared"
+            )
+    }
+    struct Inspector<'a> {
+        findings: &'a mut BTreeSet<String>,
+    }
+    impl<'ast> syn::visit::Visit<'ast> for Inspector<'_> {
+        fn visit_expr_call(&mut self, node: &'ast syn::ExprCall) {
+            if let syn::Expr::Path(path) = node.func.as_ref() {
+                if let Some(segment) = path.path.segments.last() {
+                    let name = segment.ident.to_string();
+                    if is_durable(&name) {
+                        self.findings.insert(name);
+                    }
+                }
+            }
+            syn::visit::visit_expr_call(self, node);
+        }
+        fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
+            let name = node.method.to_string();
+            if is_durable(&name) {
+                self.findings.insert(name);
+            }
+            syn::visit::visit_expr_method_call(self, node);
+        }
+    }
+    struct Finder {
+        findings: BTreeSet<String>,
+    }
+    impl<'ast> syn::visit::Visit<'ast> for Finder {
+        fn visit_expr_call(&mut self, node: &'ast syn::ExprCall) {
+            if let syn::Expr::Path(path) = node.func.as_ref() {
+                if path
+                    .path
+                    .segments
+                    .last()
+                    .is_some_and(|segment| segment.ident == "best_effort")
+                {
+                    if let Some(first) = node.args.first() {
+                        let mut inspector = Inspector {
+                            findings: &mut self.findings,
+                        };
+                        inspector.visit_expr(first);
+                    }
+                }
+            }
+            syn::visit::visit_expr_call(self, node);
+        }
+    }
+    let mut finder = Finder {
+        findings: BTreeSet::new(),
+    };
+    syn::visit::Visit::visit_file(&mut finder, &parsed);
+    finder.findings.into_iter().collect()
+}
+
 fn rule_workspace_lints(_repo: &Repo, file: &RepoFile) -> Vec<String> {
     match_workspace_lints(&file.path, &file.text)
 }
@@ -2608,6 +2695,29 @@ mod durable_policy_tests {
             text: String::from("fn other(){ let _ = std::fs::write(\"a\", b\"x\"); }"),
         };
         assert!(!rule_durable_writes(&repo, &sibling).is_empty());
+    }
+
+    #[test]
+    fn durable_best_effort_fixture_flags_journal_and_store_writes() {
+        let repo = Repo {
+            files: Vec::new(),
+            paths: BTreeSet::new(),
+        };
+        let file = RepoFile {
+            path: String::from("crates/stage-engine/src/fixture.rs"),
+            text: String::from(
+                "fn x() {\n    stage_core::error::best_effort(self.append_wal(&journal, &entry), \"journal\");\n    stage_core::error::best_effort(stage_platform::store::write_atomic_private(&path, b\"x\", 0o600), \"store\");\n    stage_core::error::best_effort(file.unlock(), \"lock\");\n}",
+            ),
+        };
+        let findings = rule_durable_best_effort(&repo, &file);
+        assert_eq!(
+            findings,
+            vec![
+                String::from("append_wal"),
+                String::from("write_atomic_private"),
+            ],
+            "only durable writes wrapped in best_effort must be flagged"
+        );
     }
 
     #[test]

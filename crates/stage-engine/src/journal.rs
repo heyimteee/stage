@@ -980,12 +980,13 @@ impl Journal {
         cache: &mut JournalCache,
         entry: &JournalEntry,
     ) -> Result<(), StageError> {
+        let kind = Self::journal_entry_kind(entry);
+        stage_core::durable::fail_if_requested(&format!("journal.append_synced.{kind}"))?;
         self.append_unlocked(cache, entry)?;
         crate::durable::observe("journal.append");
         self.sync_unlocked()?;
         cache.journal_sig = file_sig(&self.path);
         crate::durable::observe("journal.sync");
-        let kind = Self::journal_entry_kind(entry);
         crate::durable::observe(&format!("journal.append_synced.{kind}"));
         self.maybe_compact_unlocked(cache, entry.ts_unix)
     }

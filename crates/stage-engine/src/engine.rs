@@ -274,35 +274,42 @@ impl<'a> OpFinalizer<'a> {
                     error_code,
                 },
             )),
-            Err(_err) if fallback_on_commit_error => {
+            Err(first_err) if fallback_on_commit_error => {
                 let failure = error(
                     ErrorCode::HostEvidenceWriteFailed,
                     Phase::Report,
                     "sealed bundle could not be committed after pending outcome failure",
                 );
-                stage_core::error::best_effort(
-                    self.journal.append_synced(&JournalEntry::new(
-                        self.clock.now_unix(),
-                        &self.op_id,
-                        JournalEvent::OutcomeFailed {
-                            error: failure.clone(),
-                            cleanup: cleanup.clone(),
-                        },
-                    )),
-                    "finalizer.outcome_failed",
-                );
-                stage_core::error::best_effort(
-                    self.journal.append_synced(&JournalEntry::new(
-                        self.clock.now_unix(),
-                        &self.op_id,
-                        JournalEvent::OpCompleted {
-                            status: String::from("failed"),
-                            error_code: Some(failure.code),
-                        },
-                    )),
-                    "finalizer.op_completed",
-                );
-                Ok(())
+                let mut terminal = durable_write_error("journal_outcome_committed", first_err);
+                if let Err(err) = self.journal.append_synced(&JournalEntry::new(
+                    self.clock.now_unix(),
+                    &self.op_id,
+                    JournalEvent::OutcomeFailed {
+                        error: failure.clone(),
+                        cleanup: cleanup.clone(),
+                    },
+                )) {
+                    terminal = merge_release_errors(
+                        terminal,
+                        Some(durable_write_error("journal_outcome_failed", err)),
+                    );
+                    return Err(terminal);
+                }
+                if let Err(err) = self.journal.append_synced(&JournalEntry::new(
+                    self.clock.now_unix(),
+                    &self.op_id,
+                    JournalEvent::OpCompleted {
+                        status: String::from("failed"),
+                        error_code: Some(failure.code),
+                    },
+                )) {
+                    terminal = merge_release_errors(
+                        terminal,
+                        Some(durable_write_error("journal_op_completed", err)),
+                    );
+                    return Err(terminal);
+                }
+                Err(terminal)
             }
             Err(err) => Err(err),
         }
@@ -1513,6 +1520,34 @@ impl Engine {
         Ok(stage_lock)
     }
 
+    fn ensure_no_pending_operation(
+        &self,
+        journal: &Journal,
+        operation: &str,
+    ) -> Result<(), StageError> {
+        let pending = journal.pending_operations()?;
+        let Some(op) = pending.first() else {
+            return Ok(());
+        };
+        let mut error = error(
+            ErrorCode::DaemonStateStale,
+            Phase::Preflight,
+            format!(
+                "journal has incomplete operation '{}' on stage '{}'; run recovery before {operation}",
+                op.op_id, op.stage
+            ),
+        );
+        error.details = json!({
+            "reason": "recovery_required",
+            "pending_op_id": op.op_id,
+            "pending_operation": op.op_kind,
+            "stage": op.stage,
+            "status": "incomplete",
+            "recoverable": true,
+        });
+        Err(error)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn precheck_locked(
         &self,
@@ -1523,6 +1558,7 @@ impl Engine {
         op_id: &str,
         lease_owner: &str,
     ) -> Result<Precheck, StageError> {
+        self.ensure_no_pending_operation(journal, "tests.run")?;
         let precheck_runtime =
             self.load_runtime(journal, &runtime_store, &request.stage, now, false)?;
         if let Some(active) = precheck_runtime.active_op.as_deref() {
@@ -1717,7 +1753,10 @@ impl Engine {
                     if let Err(journal_err) =
                         finalizer.commit_failure(&err, CleanupVerdict::not_required())
                     {
-                        err = durable_write_error("journal", journal_err);
+                        err = merge_release_errors(
+                            err,
+                            Some(durable_write_error("journal", journal_err)),
+                        );
                     }
                     return Err(merge_release_errors(err, release_error));
                 }
@@ -1880,7 +1919,10 @@ impl Engine {
             if let Err(journal_err) =
                 finalizer.commit_failure(&terminal_error, CleanupVerdict::not_required())
             {
-                terminal_error = durable_write_error("journal", journal_err);
+                terminal_error = merge_release_errors(
+                    terminal_error,
+                    Some(durable_write_error("journal", journal_err)),
+                );
             }
             return Err(merge_release_errors(terminal_error, release_error));
         }
@@ -3275,7 +3317,10 @@ impl Engine {
                         &terminal_error,
                         CleanupVerdict::from_residual(residual.clone()),
                     ) {
-                        terminal_error = durable_write_error("journal", journal_err);
+                        terminal_error = merge_release_errors(
+                            terminal_error,
+                            Some(durable_write_error("journal", journal_err)),
+                        );
                     }
                     return Err(terminal_error);
                 }
@@ -3325,7 +3370,7 @@ impl Engine {
             let marker_path = match self.roots.pending_cleanup_path(&run_id) {
                 Ok(path) => path,
                 Err(err) => {
-                    let terminal_error = durable_write_error(
+                    let mut terminal_error = durable_write_error(
                         "pending_cleanup_marker",
                         error(
                             ErrorCode::HostIoError,
@@ -3333,13 +3378,15 @@ impl Engine {
                             format!("invalid pending cleanup marker path: {}", err.message),
                         ),
                     );
-                    stage_core::error::best_effort(
-                        finalizer.commit_failure(
-                            &terminal_error,
-                            CleanupVerdict::from_residual(residual.clone()),
-                        ),
-                        "run.pending_cleanup_path",
-                    );
+                    if let Err(journal_err) = finalizer.commit_failure(
+                        &terminal_error,
+                        CleanupVerdict::from_residual(residual.clone()),
+                    ) {
+                        terminal_error = merge_release_errors(
+                            terminal_error,
+                            Some(durable_write_error("journal", journal_err)),
+                        );
+                    }
                     return Err(terminal_error);
                 }
             };
@@ -5626,6 +5673,7 @@ impl Engine {
         let runtime_path = self.roots.stage_runtime_path(&request.stage)?;
         let store = RuntimeStore::new(runtime_path);
         let precheck = self.load_runtime(&journal, &store, &request.stage, now_unix, false)?;
+        self.ensure_no_pending_operation(&journal, "stages.up")?;
         if precheck.state == StageState::Ready || precheck.state == StageState::Running {
             if let Some(existing) = precheck.mode() {
                 if existing != request.mode {
@@ -5806,7 +5854,8 @@ impl Engine {
         if let Err(operation_error) = operation {
             let (cleanup_error, residual) =
                 self.lifecycle_failure_cleanup(&ctx, session.as_ref(), viewer.as_ref());
-            let failing = cleanup_error.unwrap_or_else(|| operation_error.clone());
+            let mut terminal_error = operation_error;
+            let failing = cleanup_error.unwrap_or_else(|| terminal_error.clone());
             let failure_payload = TransitionPayload {
                 last_error: Some(RuntimeError {
                     code: failing.code,
@@ -5816,18 +5865,20 @@ impl Engine {
                 }),
                 ..TransitionPayload::default()
             };
-            stage_core::error::best_effort(
-                self.lifecycle_transition(
-                    &journal,
-                    &store,
-                    &mut runtime,
-                    LifecycleEvent::SessionFailed,
-                    &request.op_id,
-                    now_unix,
-                    failure_payload,
-                ),
-                "lifecycle.up.session_failed",
-            );
+            if let Err(err) = self.lifecycle_transition(
+                &journal,
+                &store,
+                &mut runtime,
+                LifecycleEvent::SessionFailed,
+                &request.op_id,
+                now_unix,
+                failure_payload,
+            ) {
+                terminal_error = merge_release_errors(
+                    terminal_error,
+                    Some(durable_write_error("lifecycle_transition", err)),
+                );
+            }
             let cleaned = residual.verified_clean();
             if cleaned {
                 stage_core::error::best_effort(
@@ -5845,35 +5896,38 @@ impl Engine {
                 lease_held: Some(host_lease.exists()),
                 ..residual
             });
-            stage_core::error::best_effort(
-                self.append_wal(
-                    &journal,
-                    &JournalEntry::new(
-                        now_unix,
-                        &request.op_id,
-                        JournalEvent::OutcomeFailed {
-                            error: operation_error.clone(),
-                            cleanup: cleanup_verdict,
-                        },
-                    ),
+            if let Err(err) = self.append_wal(
+                &journal,
+                &JournalEntry::new(
+                    now_unix,
+                    &request.op_id,
+                    JournalEvent::OutcomeFailed {
+                        error: terminal_error.clone(),
+                        cleanup: cleanup_verdict,
+                    },
                 ),
-                "lifecycle.up.outcome_failed",
-            );
-            stage_core::error::best_effort(
-                self.append_wal(
-                    &journal,
-                    &JournalEntry::new(
-                        now_unix,
-                        &request.op_id,
-                        JournalEvent::OpCompleted {
-                            status: String::from("failed"),
-                            error_code: Some(operation_error.code),
-                        },
-                    ),
+            ) {
+                terminal_error = merge_release_errors(
+                    terminal_error,
+                    Some(durable_write_error("journal_outcome_failed", err)),
+                );
+            } else if let Err(err) = self.append_wal(
+                &journal,
+                &JournalEntry::new(
+                    now_unix,
+                    &request.op_id,
+                    JournalEvent::OpCompleted {
+                        status: String::from("failed"),
+                        error_code: Some(terminal_error.code),
+                    },
                 ),
-                "lifecycle.up.op_completed",
-            );
-            return Err(operation_error);
+            ) {
+                terminal_error = merge_release_errors(
+                    terminal_error,
+                    Some(durable_write_error("journal_op_completed", err)),
+                );
+            }
+            return Err(terminal_error);
         }
         let outcome = LifecycleOutcome {
             schema_version: 1,
@@ -5946,6 +6000,7 @@ impl Engine {
         let runtime_path = self.roots.stage_runtime_path(&request.stage)?;
         let store = RuntimeStore::new(runtime_path);
         let precheck = self.load_runtime(&journal, &store, &request.stage, now_unix, false)?;
+        self.ensure_no_pending_operation(&journal, "stages.down")?;
         if precheck.state == StageState::Idle || precheck.state == StageState::Down {
             return Ok(LifecycleOutcome {
                 schema_version: 1,
@@ -6353,26 +6408,29 @@ impl Engine {
                 "cleanup did not verify clean residual state",
             )
         });
-        stage_core::error::best_effort(
-            self.lifecycle_transition(
-                &journal,
-                &store,
-                &mut runtime,
-                LifecycleEvent::CleanupFailed,
-                &request.op_id,
-                now_unix,
-                TransitionPayload {
-                    last_error: Some(RuntimeError {
-                        code: failure.code,
-                        step: String::from("cleanup"),
-                        message: failure.message.clone(),
-                        retryable: false,
-                    }),
-                    ..TransitionPayload::default()
-                },
-            ),
-            "lifecycle.down.cleanup_failed",
-        );
+        let mut terminal_error = failure.clone();
+        if let Err(err) = self.lifecycle_transition(
+            &journal,
+            &store,
+            &mut runtime,
+            LifecycleEvent::CleanupFailed,
+            &request.op_id,
+            now_unix,
+            TransitionPayload {
+                last_error: Some(RuntimeError {
+                    code: failure.code,
+                    step: String::from("cleanup"),
+                    message: failure.message.clone(),
+                    retryable: false,
+                }),
+                ..TransitionPayload::default()
+            },
+        ) {
+            terminal_error = merge_release_errors(
+                terminal_error,
+                Some(durable_write_error("lifecycle_transition", err)),
+            );
+        }
         let marker_path = self.roots.pending_cleanup_path(&request.op_id)?;
         let marker = json!({
             "schema_version": 1,
@@ -6394,35 +6452,38 @@ impl Engine {
         let marker_text =
             serde_json::to_string_pretty(&marker).unwrap_or_else(|_| String::from("{}"));
         stage_platform::store::write_atomic_private(&marker_path, marker_text.as_bytes(), 0o600)?;
-        stage_core::error::best_effort(
-            self.append_wal(
-                &journal,
-                &JournalEntry::new(
-                    now_unix,
-                    &request.op_id,
-                    JournalEvent::OutcomeFailed {
-                        error: failure.clone(),
-                        cleanup: CleanupVerdict::from_residual(residual),
-                    },
-                ),
+        if let Err(err) = self.append_wal(
+            &journal,
+            &JournalEntry::new(
+                now_unix,
+                &request.op_id,
+                JournalEvent::OutcomeFailed {
+                    error: failure.clone(),
+                    cleanup: CleanupVerdict::from_residual(residual),
+                },
             ),
-            "lifecycle.down.outcome_failed",
-        );
-        stage_core::error::best_effort(
-            self.append_wal(
-                &journal,
-                &JournalEntry::new(
-                    now_unix,
-                    &request.op_id,
-                    JournalEvent::OpCompleted {
-                        status: String::from("failed"),
-                        error_code: Some(failure.code),
-                    },
-                ),
+        ) {
+            terminal_error = merge_release_errors(
+                terminal_error,
+                Some(durable_write_error("journal_outcome_failed", err)),
+            );
+        } else if let Err(err) = self.append_wal(
+            &journal,
+            &JournalEntry::new(
+                now_unix,
+                &request.op_id,
+                JournalEvent::OpCompleted {
+                    status: String::from("failed"),
+                    error_code: Some(failure.code),
+                },
             ),
-            "lifecycle.down.op_completed",
-        );
-        Err(failure)
+        ) {
+            terminal_error = merge_release_errors(
+                terminal_error,
+                Some(durable_write_error("journal_op_completed", err)),
+            );
+        }
+        Err(terminal_error)
     }
 
     pub fn lifecycle_status(&self, stage: &str) -> Result<StageRuntime, StageError> {
@@ -6673,6 +6734,7 @@ impl Engine {
         )? {
             return Ok(outcome);
         }
+        self.ensure_no_pending_operation(&self.journal(), "runs.start")?;
         let now_unix = self.platform.clock.now_unix();
         let runtime = self.lifecycle_status(&request.stage)?;
         if runtime.state == StageState::Running {
@@ -6810,8 +6872,9 @@ impl Engine {
         let mode_metadata = match self.platform.mode.metadata(&run_ctx, &env_metadata) {
             Ok(metadata) => metadata,
             Err(err) => {
-                self.record_low_level_failure(&journal, &request.op_id, &err, now_unix);
-                return Err(merge_release_error(err, release()));
+                let terminal =
+                    self.low_level_record_failure(&journal, &request.op_id, err, now_unix);
+                return Err(merge_release_error(terminal, release()));
             }
         };
         if let Err(err) = self.lifecycle_transition(
@@ -6823,36 +6886,36 @@ impl Engine {
             now_unix,
             TransitionPayload::default(),
         ) {
-            self.record_low_level_failure(&journal, &request.op_id, &err, now_unix);
-            return Err(merge_release_error(err, release()));
+            let terminal = self.low_level_record_failure(&journal, &request.op_id, err, now_unix);
+            return Err(merge_release_error(terminal, release()));
         }
         let run_root = match self.roots.run_root(&request.run_id) {
             Ok(path) => path,
             Err(err) => {
-                self.finish_low_level_failure(
+                let terminal = self.low_level_failure(
                     &journal,
                     &store,
                     &mut runtime,
                     &request.op_id,
-                    &err,
+                    err,
                     now_unix,
                 );
-                return Err(merge_release_error(err, release()));
+                return Err(merge_release_error(terminal, release()));
             }
         };
         let paths = RunPaths::new(run_root.clone());
         let secrets = match resolve_secrets(&self.platform, &request.loaded) {
             Ok(secrets) => secrets,
             Err(err) => {
-                self.finish_low_level_failure(
+                let terminal = self.low_level_failure(
                     &journal,
                     &store,
                     &mut runtime,
                     &request.op_id,
-                    &err,
+                    err,
                     now_unix,
                 );
-                return Err(merge_release_error(err, release()));
+                return Err(merge_release_error(terminal, release()));
             }
         };
         if let Err(err) = prepare_workspace(
@@ -6861,15 +6924,15 @@ impl Engine {
             &request.loaded,
             &mode_metadata,
         ) {
-            self.finish_low_level_failure(
+            let terminal = self.low_level_failure(
                 &journal,
                 &store,
                 &mut runtime,
                 &request.op_id,
-                &err,
+                err,
                 now_unix,
             );
-            return Err(merge_release_error(err, release()));
+            return Err(merge_release_error(terminal, release()));
         }
         let cancel_closure: Arc<dyn Fn() -> bool + Send + Sync> = match &request.cancel {
             Some(cancel) => cancel.clone(),
@@ -6907,15 +6970,15 @@ impl Engine {
                     })
                     .collect(),
                 Err(err) => {
-                    self.finish_low_level_failure(
+                    let terminal = self.low_level_failure(
                         &journal,
                         &store,
                         &mut runtime,
                         &request.op_id,
-                        &err,
+                        err,
                         now_unix,
                     );
-                    return Err(merge_release_error(err, release()));
+                    return Err(merge_release_error(terminal, release()));
                 }
             }
         };
@@ -6997,15 +7060,15 @@ impl Engine {
                     }
                 }
                 Err(err) => {
-                    self.finish_low_level_failure(
+                    let terminal = self.low_level_failure(
                         &journal,
                         &store,
                         &mut runtime,
                         &request.op_id,
-                        &err,
+                        err,
                         now_unix,
                     );
-                    return Err(merge_release_error(err, release()));
+                    return Err(merge_release_error(terminal, release()));
                 }
             }
         }
@@ -7029,8 +7092,8 @@ impl Engine {
             self.platform.clock.now_unix(),
             TransitionPayload::default(),
         ) {
-            self.record_low_level_failure(&journal, &request.op_id, &err, now_unix);
-            return Err(merge_release_error(err, release()));
+            let terminal = self.low_level_record_failure(&journal, &request.op_id, err, now_unix);
+            return Err(merge_release_error(terminal, release()));
         }
         let outcome = LowLevelRunOutcome {
             schema_version: 1,
@@ -7084,35 +7147,51 @@ impl Engine {
         Ok(outcome)
     }
 
-    fn record_low_level_failure(&self, journal: &Journal, op_id: &str, err: &StageError, now: u64) {
-        stage_core::error::best_effort(
-            self.append_wal(
-                journal,
-                &JournalEntry::new(
-                    now,
-                    op_id,
-                    JournalEvent::OutcomeFailed {
-                        error: err.clone(),
-                        cleanup: CleanupVerdict::not_required(),
-                    },
-                ),
+    fn record_low_level_failure(
+        &self,
+        journal: &Journal,
+        op_id: &str,
+        err: &StageError,
+        now: u64,
+    ) -> Result<(), StageError> {
+        self.append_wal(
+            journal,
+            &JournalEntry::new(
+                now,
+                op_id,
+                JournalEvent::OutcomeFailed {
+                    error: err.clone(),
+                    cleanup: CleanupVerdict::not_required(),
+                },
             ),
-            "low_level.outcome_failed",
-        );
-        stage_core::error::best_effort(
-            self.append_wal(
-                journal,
-                &JournalEntry::new(
-                    now,
-                    op_id,
-                    JournalEvent::OpCompleted {
-                        status: String::from("failed"),
-                        error_code: Some(err.code),
-                    },
-                ),
+        )?;
+        self.append_wal(
+            journal,
+            &JournalEntry::new(
+                now,
+                op_id,
+                JournalEvent::OpCompleted {
+                    status: String::from("failed"),
+                    error_code: Some(err.code),
+                },
             ),
-            "low_level.op_completed",
-        );
+        )?;
+        Ok(())
+    }
+
+    fn low_level_record_failure(
+        &self,
+        journal: &Journal,
+        op_id: &str,
+        err: StageError,
+        now: u64,
+    ) -> StageError {
+        let mut terminal = err;
+        if let Err(journal_err) = self.record_low_level_failure(journal, op_id, &terminal, now) {
+            terminal =
+                merge_release_errors(terminal, Some(durable_write_error("journal", journal_err)));
+        }
+        terminal
     }
 
     fn finish_low_level_failure(
@@ -7123,21 +7202,50 @@ impl Engine {
         op_id: &str,
         err: &StageError,
         now: u64,
-    ) {
+    ) -> Result<(), StageError> {
+        let mut first: Option<StageError> = None;
         if runtime.state == StageState::Running {
-            stage_core::error::best_effort(
-                self.lifecycle_transition(
-                    journal,
-                    store,
-                    runtime,
-                    LifecycleEvent::JobFinished,
-                    op_id,
-                    now,
-                    TransitionPayload::default(),
-                ),
-                "low_level.finish_transition",
-            );
+            if let Err(transition_err) = self.lifecycle_transition(
+                journal,
+                store,
+                runtime,
+                LifecycleEvent::JobFinished,
+                op_id,
+                now,
+                TransitionPayload::default(),
+            ) {
+                first = Some(transition_err);
+            }
         }
-        self.record_low_level_failure(journal, op_id, err, now);
+        if let Err(journal_err) = self.record_low_level_failure(journal, op_id, err, now) {
+            if let Some(primary) = first.take() {
+                first = Some(merge_release_errors(primary, Some(journal_err)));
+            } else {
+                first = Some(journal_err);
+            }
+        }
+        match first {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
+
+    fn low_level_failure(
+        &self,
+        journal: &Journal,
+        store: &RuntimeStore,
+        runtime: &mut StageRuntime,
+        op_id: &str,
+        err: StageError,
+        now: u64,
+    ) -> StageError {
+        let mut terminal = err;
+        if let Err(journal_err) =
+            self.finish_low_level_failure(journal, store, runtime, op_id, &terminal, now)
+        {
+            terminal =
+                merge_release_errors(terminal, Some(durable_write_error("journal", journal_err)));
+        }
+        terminal
     }
 }

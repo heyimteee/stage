@@ -10,6 +10,7 @@ mod seam {
         static OBSERVER: RefCell<Option<DurableObserver>> = const { RefCell::new(None) };
         static CRASHING: Cell<bool> = const { Cell::new(false) };
         static ALLOW_UNCONSUMED_FINALIZER: Cell<bool> = const { Cell::new(false) };
+        static FAIL_NEXT: RefCell<Option<String>> = const { RefCell::new(None) };
     }
 
     #[derive(Debug)]
@@ -48,6 +49,20 @@ mod seam {
         ALLOW_UNCONSUMED_FINALIZER.with(|slot| slot.replace(false))
     }
 
+    pub fn fail_next(boundary: &str) {
+        FAIL_NEXT.with(|slot| *slot.borrow_mut() = Some(boundary.to_owned()));
+    }
+
+    pub fn take_failure(boundary: &str) -> bool {
+        FAIL_NEXT.with(|slot| {
+            let matches = slot.borrow().as_deref() == Some(boundary);
+            if matches {
+                slot.borrow_mut().take();
+            }
+            matches
+        })
+    }
+
     struct ObserverGuard {
         previous: Option<DurableObserver>,
         previous_crashing: bool,
@@ -79,9 +94,31 @@ mod seam {
 
 #[cfg(any(test, feature = "fault-injection"))]
 pub use seam::{
-    allow_unconsumed_finalizer_once, crashing, inject_crash, observe,
+    allow_unconsumed_finalizer_once, crashing, fail_next, inject_crash, observe,
     take_unconsumed_finalizer_allowed, with_observer, InjectedCrash,
 };
 
+#[cfg(any(test, feature = "fault-injection"))]
+#[allow(clippy::result_large_err)]
+pub fn fail_if_requested(boundary: &str) -> Result<(), crate::error::StageError> {
+    if seam::take_failure(boundary) {
+        return Err(crate::error::StageError::new(
+            crate::error::ErrorCode::HostIoError,
+            crate::error::Phase::Report,
+            format!("injected durable write failure at boundary '{boundary}'"),
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(not(any(test, feature = "fault-injection")))]
 pub fn observe(_boundary: &str) {}
+
+#[cfg(not(any(test, feature = "fault-injection")))]
+#[allow(clippy::result_large_err)]
+pub fn fail_if_requested(_boundary: &str) -> Result<(), crate::error::StageError> {
+    Ok(())
+}
+
+#[cfg(not(any(test, feature = "fault-injection")))]
+pub fn fail_next(_boundary: &str) {}

@@ -510,10 +510,9 @@ fn accept_loop(
         .flatten()
         == Some(identity)
     {
-        stage_core::error::best_effort(
-            stage_platform::store::remove_file_if_exists(&socket_path),
-            "daemon.cleanup_socket",
-        );
+        if let Err(error) = stage_platform::store::remove_file_if_exists(&socket_path) {
+            eprintln!("staged: best-effort daemon.cleanup_socket failed: {error:?}");
+        }
     }
 }
 

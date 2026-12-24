@@ -1881,22 +1881,24 @@ fn journal_write_failure_mid_run_is_recorded_as_harness_error() {
     let platform = FakePlatform::new(1_790_003_300);
     let engine = Engine::new(roots.clone(), platform.bundle());
     let run_id = "run-20261220T155500Z-a1b2c3d4";
-    let outcome = engine
+    let error = engine
         .run_test(&request(run_id, &loaded, plan, ModeId::Twin))
-        .unwrap();
-    assert!(!outcome.envelope.ok);
-    assert!(
-        outcome.envelope.errors.iter().any(|error| {
-            error.code == stage_core::error::ErrorCode::HarnessInternalError
-                || error.code == stage_core::error::ErrorCode::HostEvidenceWriteFailed
-        }),
-        "{:?}",
-        outcome.envelope.errors
-    );
+        .unwrap_err();
     assert_eq!(
-        outcome.verdict.rc,
-        i32::from(outcome.envelope.exit_code()),
-        "verdict rc must match envelope exit"
+        error.code,
+        stage_core::error::ErrorCode::HarnessInternalError,
+        "{error:?}"
+    );
+    assert!(
+        error.message.contains("journal_outcome_failed"),
+        "fallback durable write error must be surfaced: {error:?}"
+    );
+    assert!(
+        error.details["primary_message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("journal_outcome_committed"),
+        "primary durable write error must be preserved: {error:?}"
     );
     let snapshot = platform.snapshot();
     assert!(!snapshot.session_present);
@@ -2447,6 +2449,137 @@ fn challenger_first_tests_run_after_lease_acquire_blocks_holder_with_lease_confl
     );
     let outcome = challenger_result.expect("challenger run must finish after release");
     assert!(outcome.envelope.ok, "{:?}", outcome.envelope.errors);
+    stage_testkit::cleanup_temp_root(&root);
+}
+
+#[test]
+fn injected_outcome_failed_append_surfaces_both_errors_and_requires_recovery() {
+    use stage_engine::engine::{LifecycleRequest, LowLevelRunRequest};
+    let now = 1_790_005_700;
+    let (root, _project, loaded) = project_with(
+        "injected-outcome-failed",
+        &simple_yaml(""),
+        &[("tests/smoke.sh", SMOKE_PASS)],
+    );
+    let plan = plan_for(&loaded, ModeId::Twin);
+    let platform = FakePlatform::new(now);
+    let roots = EngineRoots::under(&root);
+    let engine = Engine::new(roots.clone(), platform.bundle());
+    let up = engine
+        .lifecycle_up(&LifecycleRequest {
+            op_id: String::from("op-up-1"),
+            stage: String::from("demo"),
+            mode: ModeId::Twin,
+            owner: String::from("owner-a"),
+            idempotency_scope: None,
+            params_hash: String::from("up-hash"),
+            lease_ttl_secs: 60,
+        })
+        .unwrap();
+    assert_eq!(up.state, stage_core::lifecycle::StageState::Ready);
+    assert!(!roots.host_lease_path().exists());
+
+    let low_request = LowLevelRunRequest {
+        run_id: String::from("run-20261220T170100Z-a1b2c3d4"),
+        op_id: String::from("op-low-1"),
+        stage: String::from("demo"),
+        mode: ModeId::Twin,
+        owner: String::from("owner-a"),
+        correlation_id: None,
+        idempotency_scope: None,
+        params_hash: String::from("low-hash"),
+        loaded: loaded.clone(),
+        plan: plan.clone(),
+        selection: vec![String::from("missing-test")],
+        exec: None,
+        timeout_ms: 1000,
+        cancel: None,
+    };
+    stage_core::durable::fail_next("journal.append_synced.outcome_failed");
+    let error = engine.low_level_run(&low_request).unwrap_err();
+    assert_eq!(
+        error.code,
+        stage_core::error::ErrorCode::HarnessInternalError,
+        "{error:?}"
+    );
+    assert_eq!(
+        error.details["primary_code"],
+        stage_core::error::ErrorCode::ConfigRunNotFound.as_str(),
+        "{error:?}"
+    );
+    assert!(
+        error.details["primary_message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("not declared in the Stagefile"),
+        "{error:?}"
+    );
+    assert!(
+        error.message.contains(
+            "injected durable write failure at boundary 'journal.append_synced.outcome_failed'"
+        ),
+        "{error:?}"
+    );
+    let pending = stage_engine::journal::Journal::new(roots.journal_path())
+        .pending_operations()
+        .unwrap();
+    assert!(
+        pending.iter().any(|op| op.op_id == "op-low-1"),
+        "{pending:?}"
+    );
+
+    let blocked = engine
+        .run_test(&request(
+            "run-20261220T170200Z-a1b2c3d4",
+            &loaded,
+            plan,
+            ModeId::Twin,
+        ))
+        .unwrap_err();
+    assert_eq!(
+        blocked.code,
+        stage_core::error::ErrorCode::DaemonStateStale,
+        "{blocked:?}"
+    );
+    assert_eq!(
+        blocked.details["reason"], "recovery_required",
+        "{blocked:?}"
+    );
+    assert_eq!(blocked.details["status"], "incomplete", "{blocked:?}");
+    assert_eq!(blocked.details["recoverable"], true, "{blocked:?}");
+    let blocked_up = engine
+        .lifecycle_up(&LifecycleRequest {
+            op_id: String::from("op-up-2"),
+            stage: String::from("demo"),
+            mode: ModeId::Twin,
+            owner: String::from("owner-a"),
+            idempotency_scope: None,
+            params_hash: String::from("up-hash-2"),
+            lease_ttl_secs: 60,
+        })
+        .unwrap_err();
+    assert_eq!(
+        blocked_up.code,
+        stage_core::error::ErrorCode::DaemonStateStale,
+        "{blocked_up:?}"
+    );
+    assert_eq!(
+        blocked_up.details["reason"], "recovery_required",
+        "{blocked_up:?}"
+    );
+
+    let recovery = engine.recover(now + 1000, 600).unwrap();
+    assert!(
+        recovery
+            .recovered_operations
+            .iter()
+            .any(|op| op.op_id == "op-low-1"),
+        "{recovery:?}"
+    );
+    assert!(stage_engine::journal::Journal::new(roots.journal_path())
+        .pending_operations()
+        .unwrap()
+        .is_empty());
     stage_testkit::cleanup_temp_root(&root);
 }
 
