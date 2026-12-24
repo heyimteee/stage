@@ -350,6 +350,24 @@ pub fn helper_op_binding_digest(op: &HelperOp) -> String {
     crate::evidence_v2::sha256_hex(format!("{normalized}\n{}", helper_policy_digest()).as_bytes())
 }
 
+/// Digest of the concrete action list (commands, files, launchd targets, users, privileges).
+/// Approval records bind this digest alongside the operation and policy digest so action drift
+/// from a baseline change or helper upgrade invalidates old approvals.
+pub fn helper_action_digest(details: &HelperPlanDetails) -> String {
+    let normalized = serde_json::to_string(details).unwrap_or_default();
+    crate::evidence_v2::sha256_hex(normalized.as_bytes())
+}
+
+/// Canonical approval digest: operation binding + current concrete action-list digest.
+pub fn helper_approval_digest(op: &HelperOp, details: &HelperPlanDetails) -> String {
+    let material = format!(
+        "{}\n{}",
+        helper_op_binding_digest(op),
+        helper_action_digest(details)
+    );
+    crate::evidence_v2::sha256_hex(material.as_bytes())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum HelperChannelAction {
@@ -447,7 +465,7 @@ pub struct HelperApprovalRequest {
 impl HelperApprovalRequest {
     pub fn from_plan(op: &HelperOp, plan: &HelperPlan, now_unix: u64) -> Self {
         Self {
-            digest: helper_op_binding_digest(op),
+            digest: helper_approval_digest(op, &plan.details),
             policy_version: HELPER_POLICY_VERSION.to_owned(),
             policy_digest: helper_policy_digest(),
             op_kind: helper_op_kind(op).to_owned(),
@@ -1927,6 +1945,33 @@ mod tests {
             prelogin_disable_labels: Vec::new(),
         };
         assert!(plan_helper_op(alice, None, 100).is_ok());
+    }
+
+    #[test]
+    fn approval_digest_binds_concrete_action_list_changes() {
+        let op = HelperOp::CreateStageAccount {
+            account: String::from("stageaccount"),
+            uid: 502,
+            full_name: String::from("Stage Account"),
+            admin: true,
+        };
+        let plan = preview_helper_op(op.clone(), 100, None).unwrap();
+        let base = helper_approval_digest(&op, &plan.details);
+        let mut changed_commands = plan.details.clone();
+        changed_commands.commands.push(vec![
+            String::from("/bin/launchctl"),
+            String::from("disable"),
+        ]);
+        assert_ne!(base, helper_approval_digest(&op, &changed_commands));
+        let mut changed_files = plan.details.clone();
+        changed_files.files.push(String::from("/Users/changed"));
+        assert_ne!(base, helper_approval_digest(&op, &changed_files));
+        let mut changed_targets = plan.details.clone();
+        changed_targets
+            .launchd_labels
+            .push(String::from("gui/502/changed"));
+        assert_ne!(base, helper_approval_digest(&op, &changed_targets));
+        assert_eq!(base, helper_approval_digest(&op, &plan.details));
     }
 
     #[test]

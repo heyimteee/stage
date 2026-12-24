@@ -14,7 +14,7 @@ use serde_json::json;
 
 use stage_core::error::{ErrorCode, StageError};
 use stage_core::helper::{
-    ensure_protected_labels_enabled, helper_is_mutating, helper_op_account,
+    ensure_protected_labels_enabled, helper_approval_digest, helper_is_mutating, helper_op_account,
     helper_op_binding_digest, helper_op_kind, helper_op_uid, helper_policy_digest,
     helper_requires_approval, preview_helper_op_with_baseline, ConsoleIdentity,
     HelperApprovalRequest, HelperApprovalStore, HelperBaselineRecord, HelperChannelAction,
@@ -1010,13 +1010,15 @@ fn preview_for_channel(
 }
 
 /// Consume exactly one unused, unexpired approval record bound to the operation + normalized
-/// arguments + current helper policy digest. Persisted as used before any side effect.
+/// arguments + concrete action list + current helper policy digest. Persisted as used before
+/// any side effect.
 pub fn consume_matching_approval(
     store: &mut HelperApprovalStore,
     op: &HelperOp,
+    details: &stage_core::helper::HelperPlanDetails,
     now_unix: u64,
 ) -> std::result::Result<(), (ErrorCode, String)> {
-    let digest = helper_op_binding_digest(op);
+    let digest = helper_approval_digest(op, details);
     let policy = helper_policy_digest();
     let Some(index) = store.records.iter().position(|record| {
         record.op_digest == digest
@@ -1151,7 +1153,9 @@ pub fn handle_channel_request(
                     Ok(store) => store,
                     Err(error) => return failure_from_error(error),
                 };
-                if let Err((code, message)) = consume_matching_approval(&mut store, &op, now) {
+                if let Err((code, message)) =
+                    consume_matching_approval(&mut store, &op, &plan.details, now)
+                {
                     return HelperChannelResponse::failure(code, message);
                 }
                 if let Err(error) = write_approval_store(&path, &store) {
@@ -1438,7 +1442,7 @@ pub fn print_dry_run_plan(
         "summary": plan.summary,
         "approval_id": plan.approval_id,
         "requires_approval": plan.requires_approval,
-        "approval_digest": helper_requires_approval(&plan.op).then(|| helper_op_binding_digest(&plan.op)),
+        "approval_digest": helper_requires_approval(&plan.op).then(|| helper_approval_digest(&plan.op, &plan.details)),
         "users": plan.details.users,
         "files": plan.details.files,
         "launchd_labels": plan.details.launchd_labels,

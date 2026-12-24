@@ -779,7 +779,7 @@ fn approve_digest_store_is_bound_single_use_and_plan_describes_password_gate() {
     };
     let preview = stage_core::helper::preview_helper_op(remove.clone(), 1_000, None).unwrap();
     let pending = stage_core::helper::HelperApprovalRequest::from_plan(&remove, &preview, 1_000);
-    let digest = stage_core::helper::helper_op_binding_digest(&remove);
+    let digest = pending.digest.clone();
     let store_path = state_dir.join("helper-approvals.json");
     use std::os::unix::fs::PermissionsExt as _;
     std::fs::create_dir_all(&state_dir).unwrap();

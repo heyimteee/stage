@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use stage_core::helper::{
-    helper_op_binding_digest, helper_policy_digest, HelperApprovalRecord, HelperApprovalStore,
-    HelperChannelAction, HelperChannelRequest, HelperOp,
+    helper_approval_digest, helper_op_binding_digest, helper_policy_digest, HelperApprovalRecord,
+    HelperApprovalStore, HelperChannelAction, HelperChannelRequest, HelperOp,
 };
 use stage_helper::{
     bind_helper_socket, handle_channel_request, read_channel_request_bounded, HelperConfig,
@@ -925,7 +925,9 @@ fn channel_never_approves_and_executes_only_with_bound_single_use_approval() {
         account: String::from("stageaccount"),
         uid: 502,
     };
-    let digest = helper_op_binding_digest(&remove);
+    let expected_op_digest = helper_op_binding_digest(&remove);
+    let preview = stage_core::helper::preview_helper_op(remove.clone(), 1_000, None).unwrap();
+    let digest = helper_approval_digest(&remove, &preview.details);
     let plan = handle_channel_request(
         request(HelperChannelAction::Plan { op: remove.clone() }),
         &config,
@@ -1018,7 +1020,7 @@ fn channel_never_approves_and_executes_only_with_bound_single_use_approval() {
     assert!(executed.ok, "{executed:?}");
     let receipt = executed.receipt.as_ref().expect("receipt");
     assert!(receipt.executed && receipt.verified);
-    assert_eq!(receipt.op_digest, digest);
+    assert_eq!(receipt.op_digest, expected_op_digest);
     assert!(!host.accounts.lock().unwrap().contains_key("stageaccount"));
     let persisted: HelperApprovalStore =
         serde_json::from_str(&std::fs::read_to_string(&store_path).unwrap()).unwrap();
@@ -1037,10 +1039,13 @@ fn channel_never_approves_and_executes_only_with_bound_single_use_approval() {
 
     // Approval bound to one operation/digest does not authorize another op.
     store.records[0].used_at_unix = None;
-    store.records[0].op_digest = helper_op_binding_digest(&HelperOp::RemoveStageAccount {
+    let other_op = HelperOp::RemoveStageAccount {
         account: String::from("stageaccount"),
         uid: 503,
-    });
+    };
+    let other_preview =
+        stage_core::helper::preview_helper_op(other_op.clone(), 1_000, None).unwrap();
+    store.records[0].op_digest = helper_approval_digest(&other_op, &other_preview.details);
     std::fs::write(&store_path, serde_json::to_string_pretty(&store).unwrap()).unwrap();
     let mismatch = handle_channel_request(
         request(HelperChannelAction::Execute {
@@ -1101,11 +1106,13 @@ fn channel_create_admin_grant_requires_approval_root_and_verifies_admin() {
             .unwrap();
     }
     let store_path = config.state_dir.join("helper-approvals.json");
+    let create_admin_preview =
+        stage_core::helper::preview_helper_op(create_admin.clone(), 1_000, None).unwrap();
     let store = HelperApprovalStore {
         schema_version: 1,
         records: vec![HelperApprovalRecord {
             id: String::from("apr-admin"),
-            op_digest: helper_op_binding_digest(&create_admin),
+            op_digest: helper_approval_digest(&create_admin, &create_admin_preview.details),
             policy_digest: helper_policy_digest(),
             summary: String::from("approved admin grant"),
             approved_by_uid: 1000,
@@ -1739,6 +1746,44 @@ fn restore_baseline_actions_are_concrete_from_snapshot_and_executor_uses_only_th
         assert!(preview_helper_op_with_baseline(op.clone(), now, None, Some(&bad)).is_err());
     }
     cleanup(&root);
+}
+
+#[test]
+fn changed_action_builder_output_refuses_existing_approval() {
+    let op = HelperOp::CreateStageAccount {
+        account: String::from("stageaccount"),
+        uid: 502,
+        full_name: String::from("Stage Account"),
+        admin: true,
+    };
+    let plan = stage_core::helper::preview_helper_op(op.clone(), 1_000, None).unwrap();
+    let request = stage_core::helper::HelperApprovalRequest::from_plan(&op, &plan, 1_000);
+    let mut store = HelperApprovalStore {
+        schema_version: 1,
+        records: vec![HelperApprovalRecord {
+            id: String::from("apr-action-digest"),
+            op_digest: request.digest.clone(),
+            policy_digest: helper_policy_digest(),
+            summary: String::from("approved"),
+            approved_by_uid: 1000,
+            created_at_unix: 900,
+            expires_at_unix: 2_000,
+            used_at_unix: None,
+        }],
+        pending: Vec::new(),
+    };
+    let mut changed = plan.details.clone();
+    changed.commands.push(vec![
+        String::from("/usr/sbin/dseditgroup"),
+        String::from("extra"),
+    ]);
+    let (code, message) =
+        stage_helper::consume_matching_approval(&mut store, &op, &changed, 1_000).unwrap_err();
+    assert_eq!(code, stage_core::error::ErrorCode::PolicyApprovalRequired);
+    assert!(message.contains("no unused approval"), "{message}");
+    assert!(store.records[0].used_at_unix.is_none());
+    stage_helper::consume_matching_approval(&mut store, &op, &plan.details, 1_000)
+        .expect("unchanged action list still matches approval");
 }
 
 #[test]

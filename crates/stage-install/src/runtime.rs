@@ -541,13 +541,13 @@ fn load_pending_approval_request_locked(
         )
         .with_details(serde_json::json!({"reason": "pending_approval_expired"})));
     }
-    if request.digest != stage_core::helper::helper_op_binding_digest(&request.op) {
+    if request.digest != stage_core::helper::helper_approval_digest(&request.op, &request.effects) {
         return Err(StageError::new(
-            ErrorCode::PolicyHelperIdentityMismatch,
+            ErrorCode::PolicyApprovalRequired,
             Phase::Preflight,
-            "pending approval request digest does not match its normalized operation",
+            "pending approval request digest does not match its bound operation and action list",
         )
-        .with_details(serde_json::json!({"reason": "pending_request_digest_mismatch"})));
+        .with_details(serde_json::json!({"reason": "pending_approval_drift"})));
     }
     let canonical = request.rederive_verified().map_err(|message| {
         StageError::new(
