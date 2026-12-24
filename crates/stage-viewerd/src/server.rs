@@ -3,9 +3,10 @@ use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use stage_core::error::{ErrorCode, Phase, StageError};
 use stage_core::observe::ObservationSource;
@@ -14,6 +15,8 @@ use crate::protocol::{InputCommand, ViewerStatus};
 use crate::transport::{ViewerTransport, ViewerTransportErrorKind};
 
 const STATE_SCHEMA_VERSION: u32 = 1;
+const MAX_VIEWER_CONNECTIONS: usize = 8;
+const CONNECTION_IO_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ViewerStateFile {
@@ -412,6 +415,7 @@ impl ViewerServer {
             captures: 0,
             inputs: 0,
         };
+        let metadata_path = self.config.metadata_path.clone();
         let inner = ViewerInner {
             status,
             config: self.config,
@@ -432,15 +436,21 @@ impl ViewerServer {
         let shutdown = Arc::new(AtomicBool::new(false));
         let shutdown_flag = shutdown.clone();
         let thread_socket = socket_path.clone();
+        let thread_metadata = shared
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .config
+            .metadata_path
+            .clone();
         let worker = shared.clone();
         let join = std::thread::Builder::new()
             .name(String::from("stage-viewerd"))
             .spawn(move || {
-                accept_loop(listener, worker, shutdown_flag);
-                cleanup_socket(&thread_socket);
+                accept_loop(listener, worker, shutdown_flag, owner_uid);
+                cleanup_artifacts(&thread_socket, &thread_metadata);
             })
             .map_err(|error| {
-                cleanup_socket(&socket_path);
+                cleanup_artifacts(&socket_path, &metadata_path);
                 StageError::new(
                     ErrorCode::HostIoError,
                     Phase::Viewer,
@@ -456,23 +466,42 @@ impl ViewerServer {
     }
 }
 
-fn cleanup_socket(path: &Path) {
+fn cleanup_file(path: &Path, what: &str) {
     if let Err(error) = stage_platform::store::remove_file_if_exists(path) {
         eprintln!(
-            "stage-viewerd: cleanup socket {} failed: {}",
+            "stage-viewerd: cleanup {what} {} failed: {}",
             path.display(),
             error.message
         );
     }
 }
 
-fn accept_loop(listener: UnixListener, state: Arc<Mutex<ViewerInner>>, shutdown: Arc<AtomicBool>) {
+fn cleanup_artifacts(socket_path: &Path, metadata_path: &Path) {
+    cleanup_file(socket_path, "socket");
+    cleanup_file(metadata_path, "metadata");
+}
+
+fn reject_connection(mut stream: UnixStream, error: StageError) {
+    if let Ok(text) = serde_json::to_string(&error_json(&error)) {
+        let _ignored = stream.write_all(text.as_bytes());
+        let _ignored = stream.write_all(b"\n");
+        let _ignored = stream.flush();
+    }
+}
+
+fn accept_loop(
+    listener: UnixListener,
+    state: Arc<Mutex<ViewerInner>>,
+    shutdown: Arc<AtomicBool>,
+    owner_uid: u32,
+) {
+    let active = Arc::new(AtomicUsize::new(0));
     loop {
         if shutdown.load(Ordering::SeqCst) {
             break;
         }
-        let stream = match listener.accept() {
-            Ok((stream, _)) => stream,
+        let (stream, _) = match listener.accept() {
+            Ok(accepted) => accepted,
             Err(_error) => {
                 if shutdown.load(Ordering::SeqCst) {
                     break;
@@ -483,13 +512,53 @@ fn accept_loop(listener: UnixListener, state: Arc<Mutex<ViewerInner>>, shutdown:
                 guard.status.capture_ok = false;
                 guard.status.connected = false;
                 guard.status.tainted = Some(ErrorCode::ViewerDropped.as_str().to_owned());
-                stage_core::error::best_effort(guard.persist(), "viewerd.accept_loop_persist");
+                let persist = guard.persist();
+                if let Err(error) = persist {
+                    eprintln!("stage-viewerd: accept loop failed: {}", error.message);
+                }
                 break;
             }
         };
-        serve_connection(stream, &state, &shutdown);
         if shutdown.load(Ordering::SeqCst) {
             break;
+        }
+        let peer_uid = match stage_platform::unix::peer_uid(&stream) {
+            Ok(uid) => uid,
+            Err(error) => {
+                reject_connection(stream, error);
+                continue;
+            }
+        };
+        if !stage_platform::unix::peer_allowed(peer_uid, owner_uid) {
+            let error = StageError::new(
+                ErrorCode::PolicyPeerDenied,
+                Phase::Viewer,
+                format!("viewer control peer uid {peer_uid} does not match owner uid {owner_uid}"),
+            );
+            reject_connection(stream, error);
+            continue;
+        }
+        if active.load(Ordering::SeqCst) >= MAX_VIEWER_CONNECTIONS {
+            let error = StageError::new(
+                ErrorCode::DaemonBusy,
+                Phase::Viewer,
+                format!("viewer control connection limit ({MAX_VIEWER_CONNECTIONS}) reached"),
+            );
+            reject_connection(stream, error);
+            continue;
+        }
+        active.fetch_add(1, Ordering::SeqCst);
+        let worker_state = state.clone();
+        let worker_shutdown = shutdown.clone();
+        let worker_active = active.clone();
+        let spawned = std::thread::Builder::new()
+            .name(String::from("stage-viewerd-conn"))
+            .spawn(move || {
+                serve_connection(stream, &worker_state, &worker_shutdown);
+                worker_active.fetch_sub(1, Ordering::SeqCst);
+            });
+        if spawned.is_err() {
+            active.fetch_sub(1, Ordering::SeqCst);
         }
     }
 }
@@ -499,6 +568,14 @@ fn serve_connection(
     state: &Arc<Mutex<ViewerInner>>,
     shutdown: &Arc<AtomicBool>,
 ) {
+    let socket_path = {
+        let guard = state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.config.socket_path.clone()
+    };
+    let _ignored = stream.set_read_timeout(Some(CONNECTION_IO_TIMEOUT));
+    let _ignored = stream.set_write_timeout(Some(CONNECTION_IO_TIMEOUT));
     let Ok(read_stream) = stream.try_clone() else {
         return;
     };
@@ -528,6 +605,7 @@ fn serve_connection(
                 drop(guard);
                 if stopping {
                     shutdown.store(true, Ordering::SeqCst);
+                    let _ignored = UnixStream::connect(&socket_path);
                 }
                 response
             }
@@ -599,6 +677,7 @@ impl RunningViewer {
         if let Some(join) = self.join.take() {
             stage_core::error::best_effort(join.join().map_err(|_| ()), "viewerd.join");
         }
-        cleanup_socket(&self.socket_path);
+        let metadata = self.metadata_path();
+        cleanup_artifacts(&self.socket_path, &metadata);
     }
 }

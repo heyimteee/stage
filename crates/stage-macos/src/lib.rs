@@ -31,11 +31,14 @@ pub use plan::{
     DaemonPlanInputs, SetupPlan, SetupPlanStep,
 };
 pub use probe::{
-    parse_panel_probe, parse_ps_sessions, probe_host_facts, sip_probe_argv, SessionProbe,
+    parse_panel_probe, parse_ps_sessions, parse_virtual_display_support, probe_host_facts,
+    sip_probe_argv, SessionProbe,
 };
 pub use process::{CommandOutput, ProcessRunner, SystemProcessRunner};
 pub use signing::{
     normalize_certificate_sha256, parse_codesign_metadata, parse_designated_requirement,
     MacSignatureVerifier, SignatureRecord, SignatureVerifier, SignedArtifactPolicy, TrustAnchor,
 };
-pub use viewer::{MacViewerDriver, SystemViewerSpawner, ViewerSpawner};
+pub use viewer::{
+    MacViewerDriver, SystemViewerSpawner, ViewerReceipt, ViewerReceipts, ViewerSpawner,
+};

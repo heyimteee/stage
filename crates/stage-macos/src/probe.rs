@@ -22,61 +22,64 @@ pub struct ProbeConfig {
 pub struct SessionProbe {
     pub present: bool,
     pub login_epoch: Option<u64>,
-    pub has_window_server: bool,
     pub loginwindow_processes: Vec<String>,
 }
 
-pub fn parse_ps_sessions(output: &str, uid: u32, now_unix: u64) -> SessionProbe {
+/// Parse `ps -axo uid=,lstart=,comm=` output. Login epoch comes from the loginwindow process
+/// start timestamp (`lstart`), never from a wall-clock `now - etime` estimate that drifts by a
+/// second across calls. Lines for other users and non-loginwindow processes are ignored.
+pub fn parse_ps_sessions(output: &str, uid: u32) -> SessionProbe {
     let mut probe = SessionProbe::default();
     for line in output.lines() {
-        let mut parts = line.split_whitespace();
-        let Some(line_uid) = parts.next().and_then(|value| value.parse::<u32>().ok()) else {
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        if tokens.len() < 7 {
+            continue;
+        }
+        let Some(line_uid) = tokens[0].parse::<u32>().ok() else {
             continue;
         };
         if line_uid != uid {
             continue;
         }
-        let Some(etime) = parts.next() else {
+        // lstart is five tokens: "Mon Dec 23 10:00:00 2026".
+        let lstart = &tokens[1..6];
+        let comm = tokens[6..].join(" ");
+        let base = comm.rsplit('/').next().unwrap_or(&comm);
+        if base.trim() != "loginwindow" {
             continue;
-        };
-        let rest = parts.collect::<Vec<_>>().join(" ");
-        let comm = rest.trim();
-        let base = comm.rsplit('/').next().unwrap_or(comm);
-        let base = base.trim();
-        if base == "loginwindow" {
-            probe.present = true;
-            probe.loginwindow_processes.push(comm.to_owned());
-            if let Some(seconds) = parse_etime_seconds(etime) {
-                let epoch = now_unix.saturating_sub(seconds);
-                probe.login_epoch = Some(match probe.login_epoch {
-                    Some(existing) => existing.min(epoch),
-                    None => epoch,
-                });
-            }
         }
-        if base == "WindowServer" {
-            probe.has_window_server = true;
+        probe.present = true;
+        probe.loginwindow_processes.push(comm);
+        if let Some(epoch) = parse_lstart_epoch(lstart) {
+            probe.login_epoch = Some(match probe.login_epoch {
+                Some(existing) => existing.min(epoch),
+                None => epoch,
+            });
         }
     }
     probe
 }
 
-fn parse_etime_seconds(text: &str) -> Option<u64> {
-    let (days, rest) = match text.split_once('-') {
-        Some((days, rest)) => (days.parse::<u64>().ok()?, rest),
-        None => (0, text),
-    };
-    let parts: Vec<u64> = rest
-        .split(':')
-        .map(|part| part.parse::<u64>().ok())
-        .collect::<Option<Vec<_>>>()?;
-    let seconds = match parts.as_slice() {
-        [hours, minutes, seconds] => hours * 3600 + minutes * 60 + seconds,
-        [minutes, seconds] => minutes * 60 + seconds,
-        [seconds] => *seconds,
-        _ => return None,
-    };
-    Some(days * 86_400 + seconds)
+fn parse_lstart_epoch(tokens: &[&str]) -> Option<u64> {
+    if tokens.len() != 5 {
+        return None;
+    }
+    // Drop the locale weekday and parse month/day/time/year in the host local timezone.
+    let text = format!("{} {} {} {}", tokens[1], tokens[2], tokens[3], tokens[4]);
+    let naive = chrono::NaiveDateTime::parse_from_str(&text, "%b %e %T %Y").ok()?;
+    use chrono::TimeZone as _;
+    let local = chrono::Local.from_local_datetime(&naive).earliest()?;
+    u64::try_from(local.timestamp()).ok()
+}
+
+/// Optional probe output field reporting that the configured display tool can create and verify
+/// the virtual display. Absent or false never claims support.
+pub fn parse_virtual_display_support(output: &str) -> Option<bool> {
+    let value: Value = serde_json::from_str(output.trim()).ok()?;
+    value
+        .get("virtual_display_ready")
+        .or_else(|| value.get("virtual_display_supported"))
+        .and_then(Value::as_bool)
 }
 
 /// Parse the read-only panel probe JSON (geometry, scale, cadence, notch safe area).
@@ -238,6 +241,7 @@ impl CommandProbeSource {
                     Observation::observed(posture, ObservationSource::HostProbe, now);
             }
         }
+        let console = crate::console::probe_console_identity(self.runner.as_ref()).ok();
         if let Some(argv) = &config.panel_probe {
             let borrowed: Vec<&str> = argv.iter().map(String::as_str).collect();
             if let Some(output) = self.run(&borrowed) {
@@ -246,36 +250,38 @@ impl CommandProbeSource {
                         facts.physical_panel =
                             Observation::observed(panel, ObservationSource::HostProbe, now);
                     }
+                    if let Some(ready) = parse_virtual_display_support(&output.stdout) {
+                        facts.virtual_display_support =
+                            Observation::observed(ready, ObservationSource::HostProbe, now);
+                    }
                 }
             }
         }
-        if let Some(output) = self.run(&["/bin/ps", "-axo", "comm="]) {
-            if output.success {
-                let gui = output
-                    .stdout
-                    .lines()
-                    .any(|line| line.trim().rsplit('/').next() == Some("WindowServer"));
-                facts.gui_session = Observation::observed(gui, ObservationSource::HostProbe, now);
+        if let Some(console) = console.as_ref() {
+            if let Some(output) = self.run(&["/bin/ps", "-axo", "uid=,comm="]) {
+                if output.success {
+                    let gui = output.stdout.lines().any(|line| {
+                        let mut parts = line.split_whitespace();
+                        let Some(line_uid) =
+                            parts.next().and_then(|value| value.parse::<u32>().ok())
+                        else {
+                            return false;
+                        };
+                        if line_uid != console.uid {
+                            return false;
+                        }
+                        let comm = parts.collect::<Vec<_>>().join(" ");
+                        comm.rsplit('/').next().map(str::trim) == Some("loginwindow")
+                    });
+                    facts.gui_session =
+                        Observation::observed(gui, ObservationSource::HostProbe, now);
+                }
             }
         }
         if let Some(output) = self.run(&["/bin/launchctl", "list"]) {
             if output.success {
                 facts.launch_services =
                     Observation::observed(true, ObservationSource::HostProbe, now);
-            }
-        }
-        if let Some(output) = self.run(&["/usr/bin/sw_vers", "-productVersion"]) {
-            if output.success {
-                let major = output
-                    .stdout
-                    .trim()
-                    .split('.')
-                    .next()
-                    .and_then(|value| value.parse::<u32>().ok());
-                if let Some(major) = major {
-                    facts.virtual_display_support =
-                        Observation::observed(major >= 14, ObservationSource::HostProbe, now);
-                }
             }
         }
         if let Some(output) = self.run(&["/sbin/route", "-n", "get", "default"]) {
@@ -290,7 +296,6 @@ impl CommandProbeSource {
                     Observation::observed(true, ObservationSource::HostProbe, now);
             }
         }
-        let console = crate::console::probe_console_identity(self.runner.as_ref()).ok();
         if let Some(console) = console.as_ref() {
             if !config.account.is_empty() && config.uid >= 502 {
                 let observed = crate::console::observe_stage_account(

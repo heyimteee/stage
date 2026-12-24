@@ -26,7 +26,7 @@ use stage_engine::supervisor::{LocalSupervisor, ProcessSupervisor};
 use crate::helper::MacHelperClient;
 use crate::probe::{parse_ps_sessions, CommandProbeSource, ProbeConfig, SessionProbe};
 use crate::process::{ProcessRunner, SystemProcessRunner};
-use crate::viewer::{MacViewerDriver, SystemViewerSpawner, ViewerSpawner};
+use crate::viewer::{MacViewerDriver, SystemViewerSpawner, ViewerReceipts, ViewerSpawner};
 
 pub const DEFAULT_HELPER_BIN: &str = "/Library/PrivilegedHelperTools/io.stage/stage-helper";
 pub const DEFAULT_VIEWER_GRACE_MS: u64 = 5_000;
@@ -260,7 +260,6 @@ pub struct MacPlatform {
     probe: Arc<CommandProbeSource>,
     facts: HostFacts,
     console: Option<ConsoleIdentity>,
-    observation: ModeObservation,
     viewer: Arc<MacViewerDriver>,
     helper: Arc<MacHelperClient>,
     account: Arc<MacAccountProvider>,
@@ -326,6 +325,7 @@ impl MacPlatform {
             config.clone(),
             roots.clone(),
             clock.clone(),
+            runner.clone(),
             spawner,
             backing_scale,
         ));
@@ -355,7 +355,8 @@ impl MacPlatform {
         });
         let backend = Arc::new(TwinBackend {
             config: config.clone(),
-            observation: observation.clone(),
+            facts: facts.clone(),
+            receipts: viewer.receipts(),
             account: account.clone(),
             session: session.clone(),
             viewer: viewer.clone(),
@@ -378,7 +379,6 @@ impl MacPlatform {
             probe,
             facts,
             console,
-            observation,
             viewer,
             helper,
             account,
@@ -415,8 +415,8 @@ impl MacPlatform {
         &self.roots
     }
 
-    pub fn observation(&self) -> &ModeObservation {
-        &self.observation
+    pub fn observation(&self) -> ModeObservation {
+        self.backend.observation()
     }
 
     pub fn host_facts(&self) -> &HostFacts {
@@ -678,7 +678,7 @@ impl MacSessionProvider {
         let argv = vec![
             String::from("/bin/ps"),
             String::from("-axo"),
-            String::from("uid=,etime=,comm="),
+            String::from("uid=,lstart=,comm="),
         ];
         let output = self.runner.run(&argv, 10_000)?;
         if !output.success {
@@ -688,11 +688,7 @@ impl MacSessionProvider {
                 format!("session probe failed: {}", output.stderr.trim()),
             ));
         }
-        Ok(parse_ps_sessions(
-            &output.stdout,
-            self.config.uid,
-            self.clock.now_unix(),
-        ))
+        Ok(parse_ps_sessions(&output.stdout, self.config.uid))
     }
 
     fn observed_console(&self) -> Result<ConsoleIdentity, StageError> {
@@ -924,7 +920,8 @@ impl SessionProvider for MacSessionProvider {
 
 pub struct TwinBackend {
     config: Arc<MacHostConfig>,
-    observation: ModeObservation,
+    facts: HostFacts,
+    receipts: Arc<ViewerReceipts>,
     account: Arc<MacAccountProvider>,
     session: Arc<MacSessionProvider>,
     viewer: Arc<MacViewerDriver>,
@@ -937,8 +934,35 @@ impl TwinBackend {
         &self.config
     }
 
-    pub fn observation_cached(&self) -> &ModeObservation {
-        &self.observation
+    fn current_observation(&self) -> ModeObservation {
+        let mut facts = self.facts.clone();
+        if let Some(receipt) = self.receipts.snapshot() {
+            if receipt.capture_ok {
+                facts.screenshot_capture = Observation::observed(
+                    true,
+                    ObservationSource::HostProbe,
+                    receipt.observed_at_unix,
+                );
+            }
+            if receipt.input_ok {
+                facts.pointer_input = Observation::observed(
+                    true,
+                    ObservationSource::HostProbe,
+                    receipt.observed_at_unix,
+                );
+                facts.keyboard_input = Observation::observed(
+                    true,
+                    ObservationSource::HostProbe,
+                    receipt.observed_at_unix,
+                );
+                facts.text_input = Observation::observed(
+                    true,
+                    ObservationSource::HostProbe,
+                    receipt.observed_at_unix,
+                );
+            }
+        }
+        mode::observe(ModeId::Twin, &facts, ObservationPolicy::Real)
     }
 
     fn require_supported_plan(&self, plan: &ModePlan) -> Result<(), Vec<RuleViolation>> {
@@ -952,7 +976,7 @@ impl ModeBackend for TwinBackend {
     }
 
     fn observation(&self) -> ModeObservation {
-        self.observation.clone()
+        self.current_observation()
     }
 
     fn check_plan(&self, plan: &ModePlan) -> Result<(), Vec<RuleViolation>> {
@@ -974,7 +998,7 @@ impl ModeBackend for TwinBackend {
                 "twin prepared for account {} (uid {}, display {})",
                 status.account,
                 status.uid,
-                self.observation
+                self.current_observation()
                     .display
                     .resolution()
                     .unwrap_or_else(|| String::from("virtual display"))
@@ -1013,10 +1037,13 @@ impl ModeBackend for TwinBackend {
         request: &InputRequest,
     ) -> Result<InputDelivery, StageError> {
         let capability = input_capability_for_operation(&request.operation);
-        let Some(result) = self.observation.capability(capability) else {
+        let observation = self.current_observation();
+        let Some(result) = observation.capability(capability) else {
             return Err(unsupported_input_error(request));
         };
-        if result.status() != mode::CapabilityStatus::Available {
+        if result.status() != mode::CapabilityStatus::Available
+            || !self.receipts.input_ready(&ctx.stage, viewer.generation)
+        {
             return Err(unsupported_input_error(request));
         }
         self.viewer.input(ctx, viewer, request)
@@ -1085,9 +1112,10 @@ impl ModeBackend for TwinBackend {
         run: &stage_core::error::RunContext,
         environment: &EnvironmentMetadata,
     ) -> Result<ModeMetadata, StageError> {
+        let observation = self.current_observation();
         stage_core::mode::BuiltinModeContract::new(ModeId::Twin).metadata(
             run,
-            &self.observation,
+            &observation,
             environment,
         )
     }
@@ -1157,18 +1185,19 @@ pub fn probe_summary(
     sip: SipPosture,
     console_uid: Option<u32>,
 ) -> serde_json::Value {
+    let observation = platform.observation();
     json!({
         "backend": platform.info.backend(),
         "sip_posture": sip,
         "console_uid": console_uid,
-        "display": platform.observation.display,
-        "capabilities": platform.observation.capability_results(),
+        "display": observation.display,
+        "capabilities": observation.capability_results(),
         "host_facts_observed": platform.facts.probed(ObservationPolicy::Real),
         "machine_state_clean": true,
         "console_untouched": true,
         "probes": {
             "source": ObservationSource::HostProbe.as_str(),
-            "session": platform.observation.isolation,
+            "session": observation.isolation,
         }
     })
 }

@@ -201,9 +201,14 @@ fn viewer_serves_private_socket_status_capture_and_input() {
     assert_eq!(state.status.generation, 7);
     assert_eq!(state.status.login_epoch, Some(42));
 
+    let metadata = running.metadata_path();
     client.shutdown().unwrap();
     running.wait();
     assert!(!socket.exists(), "viewer shutdown must remove its socket");
+    assert!(
+        !metadata.exists(),
+        "viewer shutdown must remove its state metadata"
+    );
     let after = client.status().unwrap_err();
     assert_eq!(after.code, ErrorCode::ViewerDropped);
 }
@@ -286,4 +291,82 @@ fn viewer_refuses_existing_live_socket_and_unsafe_paths() {
     // Shut the live server down via the protocol so the thread exits cleanly.
     ViewerClient::new(running.socket_path()).shutdown().unwrap();
     running.wait();
+}
+
+#[test]
+fn viewer_serves_concurrent_clients_and_enforces_connection_limit() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixStream;
+    use std::time::{Duration, Instant};
+
+    let root = TempRoot::new("concurrent");
+    let (running, client, _alive, _inputs) = start_viewer(&root, false, 9);
+    let socket = running.socket_path().to_path_buf();
+    let mut held = Vec::new();
+    for _ in 0..8 {
+        let mut stream = UnixStream::connect(&socket).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        stream.write_all(b"{\"op\":\"status\"}\n").unwrap();
+        let mut line = String::new();
+        BufReader::new(stream.try_clone().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        assert!(
+            line.contains("\"ok\":true"),
+            "concurrent status reply: {line}"
+        );
+        held.push(stream);
+    }
+    let mut ninth = UnixStream::connect(&socket).unwrap();
+    ninth
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    if ninth.write_all(b"{\"op\":\"status\"}\n").is_ok() {
+        let mut line = String::new();
+        drop(
+            BufReader::new(ninth.try_clone().unwrap())
+                .read_line(&mut line)
+                .unwrap(),
+        );
+        assert!(
+            line.contains("daemon.busy")
+                || line.contains("DaemonBusy")
+                || line.contains("\"ok\":false")
+                || line.is_empty(),
+            "over-limit connection must be refused: {line}"
+        );
+    }
+    drop(ninth);
+    drop(held);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match client.status() {
+            Ok(status) => {
+                assert_eq!(status.generation, 9);
+                break;
+            }
+            Err(error) => {
+                assert!(
+                    Instant::now() < deadline,
+                    "viewer did not recover after clients disconnected: {}",
+                    error.message
+                );
+                std::thread::yield_now();
+            }
+        }
+    }
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match client.shutdown() {
+            Ok(()) => break,
+            Err(error) if error.code == ErrorCode::DaemonBusy && Instant::now() < deadline => {
+                std::thread::yield_now();
+            }
+            Err(error) => panic!("viewer shutdown failed: {}", error.message),
+        }
+    }
+    running.wait();
+    assert!(!socket.exists());
 }

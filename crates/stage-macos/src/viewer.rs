@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 
@@ -11,6 +11,119 @@ use stage_engine::roots::{safe_component, EngineRoots};
 use stage_viewerd::{ViewerClient, ViewerStateFile};
 
 use crate::backend::MacHostConfig;
+use crate::process::ProcessRunner;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ViewerReceipt {
+    pub generation: u64,
+    pub capture_ok: bool,
+    pub input_ok: bool,
+    pub observed_at_unix: u64,
+}
+
+#[derive(Debug, Default)]
+struct ReceiptState {
+    stage: String,
+    generation: Option<u64>,
+    capture_ok: bool,
+    input_ok: bool,
+    observed_at_unix: u64,
+}
+
+/// Authenticated viewer receipts proven over the peer-verified control socket. Capabilities
+/// transition from unprobed only when these receipts exist for the current viewer generation.
+#[derive(Debug, Default)]
+pub struct ViewerReceipts {
+    inner: Mutex<ReceiptState>,
+}
+
+impl ViewerReceipts {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn clear(&self) {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        *guard = ReceiptState::default();
+    }
+
+    fn entry<'a>(
+        &self,
+        guard: &'a mut ReceiptState,
+        stage: &str,
+        generation: u64,
+    ) -> &'a mut ReceiptState {
+        if guard.stage != stage || guard.generation != Some(generation) {
+            *guard = ReceiptState {
+                stage: stage.to_owned(),
+                generation: Some(generation),
+                ..ReceiptState::default()
+            };
+        }
+        guard
+    }
+
+    fn record_transport(&self, stage: &str, generation: u64, now_unix: u64) {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let entry = self.entry(&mut guard, stage, generation);
+        entry.input_ok = true;
+        entry.observed_at_unix = now_unix;
+    }
+
+    fn record_capture(&self, stage: &str, generation: u64, now_unix: u64) {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let entry = self.entry(&mut guard, stage, generation);
+        entry.capture_ok = true;
+        entry.observed_at_unix = now_unix;
+    }
+
+    fn record_input(&self, stage: &str, generation: u64, now_unix: u64) {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let entry = self.entry(&mut guard, stage, generation);
+        entry.input_ok = true;
+        entry.observed_at_unix = now_unix;
+    }
+
+    pub fn snapshot(&self) -> Option<ViewerReceipt> {
+        let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let generation = guard.generation?;
+        Some(ViewerReceipt {
+            generation,
+            capture_ok: guard.capture_ok,
+            input_ok: guard.input_ok,
+            observed_at_unix: guard.observed_at_unix,
+        })
+    }
+
+    pub fn input_ready(&self, stage: &str, generation: u64) -> bool {
+        let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        guard.stage == stage && guard.generation == Some(generation) && guard.input_ok
+    }
+
+    pub fn capture_ready(&self, stage: &str, generation: u64) -> bool {
+        let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        guard.stage == stage && guard.generation == Some(generation) && guard.capture_ok
+    }
+}
+
+/// One bounded clock-driven wait helper for viewer lifecycle polling; no bare wall-clock sleeps.
+fn wait_bounded<T>(
+    clock: &dyn Clock,
+    timeout_ms: u64,
+    mut attempt: impl FnMut() -> Result<Option<T>, StageError>,
+) -> Result<Option<T>, StageError> {
+    let deadline = clock.now_unix_ms().saturating_add(timeout_ms);
+    loop {
+        if let Some(value) = attempt()? {
+            return Ok(Some(value));
+        }
+        let now = clock.now_unix_ms();
+        if now >= deadline {
+            return Ok(None);
+        }
+        clock.sleep_ms(deadline.saturating_sub(now).clamp(1, 25));
+    }
+}
 
 /// Handle to a spawned viewer process; lets the driver reap or kill only its own child.
 pub trait ViewerChild: Send {
@@ -86,9 +199,11 @@ pub struct MacViewerDriver {
     config: Arc<MacHostConfig>,
     roots: EngineRoots,
     clock: Arc<dyn Clock>,
+    runner: Arc<dyn ProcessRunner>,
     spawner: Arc<dyn ViewerSpawner>,
     backing_scale: u32,
     children: Mutex<Vec<Box<dyn ViewerChild>>>,
+    receipts: Arc<ViewerReceipts>,
 }
 
 impl MacViewerDriver {
@@ -96,6 +211,7 @@ impl MacViewerDriver {
         config: Arc<MacHostConfig>,
         roots: EngineRoots,
         clock: Arc<dyn Clock>,
+        runner: Arc<dyn ProcessRunner>,
         spawner: Arc<dyn ViewerSpawner>,
         backing_scale: u32,
     ) -> Self {
@@ -103,10 +219,59 @@ impl MacViewerDriver {
             config,
             roots,
             clock,
+            runner,
             spawner,
             backing_scale: backing_scale.max(1),
             children: Mutex::new(Vec::new()),
+            receipts: Arc::new(ViewerReceipts::new()),
         }
+    }
+
+    pub fn receipts(&self) -> Arc<ViewerReceipts> {
+        self.receipts.clone()
+    }
+
+    fn process_alive(&self, pid: u32) -> Result<bool, StageError> {
+        let argv = vec![
+            String::from("/bin/kill"),
+            String::from("-0"),
+            pid.to_string(),
+        ];
+        let output = self.runner.run(&argv, 5_000)?;
+        Ok(output.success)
+    }
+
+    fn remove_artifact(&self, path: &Path, what: &str) -> Result<(), StageError> {
+        stage_platform::store::remove_file_if_exists(path).map_err(|error| {
+            viewer_error(
+                ErrorCode::CleanupViewerDisconnectFailed,
+                Phase::Cleanup,
+                format!("remove viewer {what} {}: {}", path.display(), error.message),
+            )
+        })
+    }
+
+    fn verify_artifacts_absent(&self, socket: &Path, metadata: &Path) -> Result<(), StageError> {
+        for (path, what) in [(socket, "socket"), (metadata, "metadata")] {
+            match std::fs::symlink_metadata(path) {
+                Ok(_) => {
+                    return Err(viewer_error(
+                        ErrorCode::CleanupViewerDisconnectFailed,
+                        Phase::Cleanup,
+                        format!("viewer {what} {} is still present", path.display()),
+                    ))
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(viewer_error(
+                        ErrorCode::CleanupViewerDisconnectFailed,
+                        Phase::Cleanup,
+                        format!("stat viewer {what} {}: {error}", path.display()),
+                    ))
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn socket_path(&self, stage: &str) -> Result<PathBuf, StageError> {
@@ -207,6 +372,7 @@ impl MacViewerDriver {
                     ));
                 }
                 if let Some(tainted) = status.tainted.as_deref() {
+                    self.receipts.clear();
                     let code = if tainted == ErrorCode::ViewerDropped.as_str() {
                         ErrorCode::ViewerDropped
                     } else {
@@ -215,16 +381,25 @@ impl MacViewerDriver {
                     return Err(Self::taint_error(code, &ctx.stage, Some(tainted)));
                 }
                 if !status.connected {
+                    self.receipts.clear();
                     return Err(Self::taint_error(
                         ErrorCode::ViewerDropped,
                         &ctx.stage,
                         None,
                     ));
                 }
+                self.receipts.record_transport(
+                    &ctx.stage,
+                    status.generation,
+                    self.clock.now_unix(),
+                );
                 Ok(Some((Self::binding_from_status(&status), client)))
             }
-            Err(error) if error.code == ErrorCode::ViewerDropped => Ok(None),
-            Err(error) => Err(error),
+            Err(_error) if !socket.exists() => Ok(None),
+            Err(error) => {
+                self.receipts.clear();
+                Err(error)
+            }
         }
     }
 
@@ -236,6 +411,7 @@ impl MacViewerDriver {
         if let Some(existing) = self.existing_viewer(ctx)? {
             return Ok(existing);
         }
+        self.receipts.clear();
         let generation = self.next_generation(&ctx.stage)?;
         let socket = self.socket_path(&ctx.stage)?;
         let metadata = self.metadata_path(&ctx.stage)?;
@@ -265,12 +441,8 @@ impl MacViewerDriver {
         let mut child = self.spawner.spawn(&argv)?;
         let child_pid = child.pid();
         let client = self.client(&ctx.stage)?;
-        let deadline = self
-            .clock
-            .now_unix_ms()
-            .saturating_add(self.config.viewer_start_timeout_ms);
         let mut last_error: Option<StageError> = None;
-        let started = loop {
+        let started = wait_bounded(&*self.clock, self.config.viewer_start_timeout_ms, || {
             match client.status() {
                 Ok(status) if status.generation == generation && status.connected => {
                     if let Some(tainted) = status.tainted.as_deref() {
@@ -279,9 +451,13 @@ impl MacViewerDriver {
                         } else {
                             ErrorCode::ViewerCaptureBroken
                         };
-                        break Err(Self::taint_error(code, &ctx.stage, Some(tainted)));
+                        return Ok(Some(Err(Self::taint_error(
+                            code,
+                            &ctx.stage,
+                            Some(tainted),
+                        ))));
                     }
-                    break Ok(Self::binding_from_status(&status));
+                    return Ok(Some(Ok(Self::binding_from_status(&status))));
                 }
                 Ok(status) => {
                     last_error = Some(viewer_error(
@@ -294,30 +470,36 @@ impl MacViewerDriver {
                     ));
                 }
                 Err(error) if error.code == ErrorCode::ViewerCaptureBroken => {
-                    break Err(error);
+                    return Ok(Some(Err(error)));
                 }
                 Err(error) => {
                     last_error = Some(error);
                 }
             }
             if let Some(code) = child.try_wait().flatten() {
-                break Err(viewer_error(
+                return Ok(Some(Err(viewer_error(
                     ErrorCode::ViewerDropped,
                     Phase::Viewer,
                     format!("stage-viewerd exited with {code} before readiness"),
-                ));
+                ))));
             }
-            if self.clock.now_unix_ms() >= deadline {
-                break Err(Self::taint_error(
-                    ErrorCode::ViewerDropped,
-                    &ctx.stage,
-                    None,
-                ));
-            }
-            self.clock.sleep_ms(50);
+            Ok(None)
+        })?;
+        let started = match started {
+            Some(result) => result,
+            None => Err(Self::taint_error(
+                ErrorCode::ViewerDropped,
+                &ctx.stage,
+                None,
+            )),
         };
         match started {
             Ok(binding) => {
+                self.receipts.record_transport(
+                    &ctx.stage,
+                    binding.generation,
+                    self.clock.now_unix(),
+                );
                 self.children
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -326,18 +508,26 @@ impl MacViewerDriver {
             }
             Err(error) => {
                 child.kill();
-                let cleanup = stage_platform::store::remove_file_if_exists(&socket);
-                let mut combined = error;
+                self.receipts.clear();
+                let mut cleanup_errors = Vec::new();
+                for (path, what) in [(&socket, "socket"), (&metadata, "metadata")] {
+                    if let Err(cleanup) = self.remove_artifact(path, what) {
+                        cleanup_errors.push(cleanup.message);
+                    }
+                }
+                if cleanup_errors.is_empty() {
+                    if let Err(cleanup) = self.verify_artifacts_absent(&socket, &metadata) {
+                        cleanup_errors.push(cleanup.message);
+                    }
+                }
                 let mut details = serde_json::json!({
                     "last_probe_error": last_error.as_ref().map(|item| item.code.as_str()),
                     "last_probe_message": last_error.as_ref().map(|item| item.message.clone()),
                 });
-                if let Err(cleanup_error) = cleanup {
-                    details["cleanup_error"] = serde_json::json!({
-                        "code": cleanup_error.code.as_str(),
-                        "message": cleanup_error.message,
-                    });
+                if !cleanup_errors.is_empty() {
+                    details["cleanup_errors"] = serde_json::json!(cleanup_errors);
                 }
+                let mut combined = error;
                 combined.details = details;
                 Err(combined)
             }
@@ -389,6 +579,7 @@ impl ViewerDriver for MacViewerDriver {
         let client = self.client(&ctx.stage)?;
         let status = client.status()?;
         if status.generation != viewer.generation {
+            self.receipts.clear();
             return Err(Self::taint_error(
                 ErrorCode::ViewerDropped,
                 &ctx.stage,
@@ -396,6 +587,7 @@ impl ViewerDriver for MacViewerDriver {
             ));
         }
         if let Some(tainted) = status.tainted.as_deref() {
+            self.receipts.clear();
             let code = if tainted == ErrorCode::ViewerDropped.as_str() {
                 ErrorCode::ViewerDropped
             } else {
@@ -404,20 +596,38 @@ impl ViewerDriver for MacViewerDriver {
             return Err(Self::taint_error(code, &ctx.stage, Some(tainted)));
         }
         if !status.connected {
+            self.receipts.clear();
             return Err(Self::taint_error(
                 ErrorCode::ViewerDropped,
                 &ctx.stage,
                 None,
             ));
         }
-        let capture = client.capture("readiness", 1)?;
+        let capture = match client.capture("readiness", 1) {
+            Ok(capture) => capture,
+            Err(error) => {
+                if matches!(
+                    error.code,
+                    ErrorCode::ViewerDropped | ErrorCode::ViewerCaptureBroken
+                ) {
+                    self.receipts.clear();
+                }
+                return Err(error);
+            }
+        };
         if capture.bytes.is_empty() {
+            self.receipts.clear();
             return Err(Self::taint_error(
                 ErrorCode::ViewerCaptureBroken,
                 &ctx.stage,
                 Some("empty readiness capture"),
             ));
         }
+        let now = self.clock.now_unix();
+        self.receipts
+            .record_transport(&ctx.stage, viewer.generation, now);
+        self.receipts
+            .record_capture(&ctx.stage, viewer.generation, now);
         Ok(())
     }
 
@@ -428,11 +638,11 @@ impl ViewerDriver for MacViewerDriver {
         grace_ms: u64,
     ) -> Result<bool, StageError> {
         let client = self.client(&ctx.stage)?;
-        let deadline = self.clock.now_unix_ms().saturating_add(grace_ms);
-        loop {
+        let ready = wait_bounded(&*self.clock, grace_ms, || {
             match client.status() {
                 Ok(status) => {
                     if status.generation != viewer.generation {
+                        self.receipts.clear();
                         return Err(Self::taint_error(
                             ErrorCode::ViewerDropped,
                             &ctx.stage,
@@ -440,6 +650,7 @@ impl ViewerDriver for MacViewerDriver {
                         ));
                     }
                     if let Some(tainted) = status.tainted.as_deref() {
+                        self.receipts.clear();
                         let code = if tainted == ErrorCode::ViewerDropped.as_str() {
                             ErrorCode::ViewerDropped
                         } else {
@@ -449,13 +660,21 @@ impl ViewerDriver for MacViewerDriver {
                     }
                     if status.connected {
                         match client.capture("reattach", 1) {
-                            Ok(capture) if !capture.bytes.is_empty() => return Ok(true),
+                            Ok(capture) if !capture.bytes.is_empty() => {
+                                let now = self.clock.now_unix();
+                                self.receipts
+                                    .record_transport(&ctx.stage, viewer.generation, now);
+                                self.receipts
+                                    .record_capture(&ctx.stage, viewer.generation, now);
+                                return Ok(Some(true));
+                            }
                             Ok(_) => {
+                                self.receipts.clear();
                                 return Err(Self::taint_error(
                                     ErrorCode::ViewerCaptureBroken,
                                     &ctx.stage,
                                     Some("empty reattach capture"),
-                                ))
+                                ));
                             }
                             Err(error)
                                 if matches!(
@@ -463,6 +682,7 @@ impl ViewerDriver for MacViewerDriver {
                                     ErrorCode::ViewerDropped | ErrorCode::ViewerCaptureBroken
                                 ) =>
                             {
+                                self.receipts.clear();
                                 return Err(error);
                             }
                             Err(_) => {}
@@ -476,19 +696,24 @@ impl ViewerDriver for MacViewerDriver {
                     ) =>
                 {
                     if error.code == ErrorCode::ViewerCaptureBroken {
+                        self.receipts.clear();
                         return Err(error);
                     }
                 }
                 Err(error) => return Err(error),
             }
-            if self.clock.now_unix_ms() >= deadline {
-                return Err(Self::taint_error(
+            Ok(None)
+        })?;
+        match ready {
+            Some(true) => Ok(true),
+            _ => {
+                self.receipts.clear();
+                Err(Self::taint_error(
                     ErrorCode::ViewerDropped,
                     &ctx.stage,
                     Some("reattach grace expired"),
-                ));
+                ))
             }
-            self.clock.sleep_ms(100);
         }
     }
 
@@ -501,6 +726,7 @@ impl ViewerDriver for MacViewerDriver {
         let client = self.client(&ctx.stage)?;
         let status = client.status()?;
         if status.generation != viewer.generation {
+            self.receipts.clear();
             return Err(Self::taint_error(
                 ErrorCode::ViewerDropped,
                 &ctx.stage,
@@ -508,6 +734,7 @@ impl ViewerDriver for MacViewerDriver {
             ));
         }
         if let Some(tainted) = status.tainted.as_deref() {
+            self.receipts.clear();
             let code = if tainted == ErrorCode::ViewerDropped.as_str() {
                 ErrorCode::ViewerDropped
             } else {
@@ -515,7 +742,36 @@ impl ViewerDriver for MacViewerDriver {
             };
             return Err(Self::taint_error(code, &ctx.stage, Some(tainted)));
         }
-        let capture = client.capture(&request.selector, 1)?;
+        if !status.connected {
+            self.receipts.clear();
+            return Err(Self::taint_error(
+                ErrorCode::ViewerDropped,
+                &ctx.stage,
+                None,
+            ));
+        }
+        let capture = match client.capture(&request.selector, 1) {
+            Ok(capture) => capture,
+            Err(error) => {
+                if matches!(
+                    error.code,
+                    ErrorCode::ViewerDropped | ErrorCode::ViewerCaptureBroken
+                ) {
+                    self.receipts.clear();
+                }
+                return Err(error);
+            }
+        };
+        if capture.bytes.is_empty() {
+            self.receipts.clear();
+            return Err(Self::taint_error(
+                ErrorCode::ViewerCaptureBroken,
+                &ctx.stage,
+                Some("empty capture"),
+            ));
+        }
+        self.receipts
+            .record_capture(&ctx.stage, viewer.generation, self.clock.now_unix());
         Ok(CapturedBytes {
             media_type: capture.media_type,
             extension: capture.extension,
@@ -532,6 +788,7 @@ impl ViewerDriver for MacViewerDriver {
         let client = self.client(&ctx.stage)?;
         let status = client.status()?;
         if status.generation != viewer.generation {
+            self.receipts.clear();
             return Err(Self::taint_error(
                 ErrorCode::ViewerDropped,
                 &ctx.stage,
@@ -539,6 +796,7 @@ impl ViewerDriver for MacViewerDriver {
             ));
         }
         if let Some(tainted) = status.tainted.as_deref() {
+            self.receipts.clear();
             let code = if tainted == ErrorCode::ViewerDropped.as_str() {
                 ErrorCode::ViewerDropped
             } else {
@@ -546,7 +804,35 @@ impl ViewerDriver for MacViewerDriver {
             };
             return Err(Self::taint_error(code, &ctx.stage, Some(tainted)));
         }
-        let delivery = client.input(&request.operation, &request.action)?;
+        if !status.connected {
+            self.receipts.clear();
+            return Err(Self::taint_error(
+                ErrorCode::ViewerDropped,
+                &ctx.stage,
+                None,
+            ));
+        }
+        if !self.receipts.input_ready(&ctx.stage, viewer.generation) {
+            return Err(viewer_error(
+                ErrorCode::ViewerInputNotLive,
+                Phase::Execute,
+                "viewer input requires an authenticated connected viewer receipt",
+            ));
+        }
+        let delivery = match client.input(&request.operation, &request.action) {
+            Ok(delivery) => delivery,
+            Err(error) => {
+                if matches!(
+                    error.code,
+                    ErrorCode::ViewerDropped | ErrorCode::ViewerCaptureBroken
+                ) {
+                    self.receipts.clear();
+                }
+                return Err(error);
+            }
+        };
+        self.receipts
+            .record_input(&ctx.stage, viewer.generation, self.clock.now_unix());
         Ok(InputDelivery {
             operation: request.operation.clone(),
             action: request.action.clone(),
@@ -558,6 +844,12 @@ impl ViewerDriver for MacViewerDriver {
 
     fn stop(&self, ctx: &OpContext, _viewer: &ViewerBinding) -> Result<(), StageError> {
         let socket = self.socket_path(&ctx.stage)?;
+        let metadata = self.metadata_path(&ctx.stage)?;
+        self.receipts.clear();
+        let owner_pid = match stage_viewerd::ViewerStateFile::load(&metadata) {
+            Ok(state) => Some(state.status.owner_pid),
+            Err(_) => None,
+        };
         if socket.exists() {
             let client = self.client(&ctx.stage)?;
             match client.shutdown() {
@@ -574,47 +866,88 @@ impl ViewerDriver for MacViewerDriver {
                     ))
                 }
             }
-            let deadline = self
-                .clock
-                .now_unix_ms()
-                .saturating_add(self.config.viewer_start_timeout_ms);
-            while socket.exists() {
-                if self.clock.now_unix_ms() >= deadline {
-                    return Err(viewer_error(
-                        ErrorCode::CleanupViewerDisconnectFailed,
-                        Phase::Cleanup,
-                        format!("viewer socket {} remained after shutdown", socket.display()),
-                    ));
-                }
-                self.clock.sleep_ms(25);
+            let gone = wait_bounded(&*self.clock, self.config.viewer_start_timeout_ms, || {
+                Ok(if socket.exists() { None } else { Some(()) })
+            })?;
+            if gone.is_none() {
+                return Err(viewer_error(
+                    ErrorCode::CleanupViewerDisconnectFailed,
+                    Phase::Cleanup,
+                    format!("viewer socket {} remained after shutdown", socket.display()),
+                ));
             }
         }
-        // Give spawned children a bounded chance to exit, then reap/kill only our own children.
-        let deadline = self
-            .clock
-            .now_unix_ms()
-            .saturating_add(self.config.viewer_start_timeout_ms);
-        loop {
+        let drained = wait_bounded(&*self.clock, self.config.viewer_start_timeout_ms, || {
             self.reap_children();
             let alive = self
                 .children
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .len();
-            if alive == 0 {
-                break;
+            Ok(if alive == 0 { Some(()) } else { None })
+        })?;
+        if drained.is_none() {
+            self.kill_spawned_children();
+            self.reap_children();
+            let alive = self
+                .children
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .len();
+            if alive != 0 {
+                return Err(viewer_error(
+                    ErrorCode::CleanupViewerDisconnectFailed,
+                    Phase::Cleanup,
+                    format!("{alive} spawned viewer process(es) remained after stop"),
+                ));
             }
-            if self.clock.now_unix_ms() >= deadline {
-                self.kill_spawned_children();
-                break;
-            }
-            self.clock.sleep_ms(25);
         }
-        Ok(())
+        if let Some(pid) = owner_pid.filter(|pid| *pid != std::process::id()) {
+            let gone = wait_bounded(&*self.clock, self.config.viewer_start_timeout_ms, || {
+                Ok(if self.process_alive(pid)? {
+                    None
+                } else {
+                    Some(())
+                })
+            })?;
+            if gone.is_none() {
+                return Err(viewer_error(
+                    ErrorCode::CleanupViewerDisconnectFailed,
+                    Phase::Cleanup,
+                    format!("viewer process {pid} remained after stop"),
+                ));
+            }
+        }
+        self.remove_artifact(&socket, "socket")?;
+        self.remove_artifact(&metadata, "metadata")?;
+        self.verify_artifacts_absent(&socket, &metadata)
     }
 
     fn verify_absent(&self, ctx: &OpContext) -> Result<bool, StageError> {
         let socket = self.socket_path(&ctx.stage)?;
-        Ok(!socket.exists())
+        let metadata = self.metadata_path(&ctx.stage)?;
+        self.reap_children();
+        let alive = self
+            .children
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len();
+        if alive != 0 {
+            return Ok(false);
+        }
+        for path in [&socket, &metadata] {
+            match std::fs::symlink_metadata(path) {
+                Ok(_) => return Ok(false),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(viewer_error(
+                        ErrorCode::HostIoError,
+                        Phase::Cleanup,
+                        format!("stat viewer artifact {}: {error}", path.display()),
+                    ))
+                }
+            }
+        }
+        Ok(true)
     }
 }

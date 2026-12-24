@@ -123,6 +123,14 @@ impl ViewerClient {
                 ),
             )
         })?;
+        let peer_uid = stage_platform::unix::peer_uid(&stream)?;
+        if !stage_platform::unix::peer_allowed(peer_uid, owner_uid) {
+            return Err(StageError::new(
+                ErrorCode::PolicyPeerDenied,
+                Phase::Viewer,
+                format!("viewer control peer uid {peer_uid} does not match owner uid {owner_uid}"),
+            ));
+        }
         let timeout = Duration::from_millis(self.timeout_ms);
         stream
             .set_read_timeout(Some(timeout))

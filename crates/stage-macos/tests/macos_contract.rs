@@ -157,8 +157,10 @@ fn fixture_runner(panel: &str, id_output: &str, console_uid: &str) -> FakeRunner
             CommandOutput::succeed(SIP_FULL),
         )
         .on(
-            &["/bin/ps", "-axo", "comm="],
-            CommandOutput::succeed("/System/Library/CoreServices/WindowServer\n"),
+            &["/bin/ps", "-axo", "uid=,comm="],
+            CommandOutput::succeed(format!(
+                "{console_uid} /System/Library/CoreServices/loginwindow\n"
+            )),
         )
         .on(
             &["/bin/launchctl", "list"],
@@ -211,7 +213,8 @@ fn probe_config(uid: u32) -> ProbeConfig {
     }
 }
 
-const PANEL_JSON: &str = r#"{"is_builtin":true,"width":1728.0,"height":1117.0,"backing_scale":2,"max_fps":120,"safe_area_top":38}"#;
+const PANEL_JSON: &str = r#"{"is_builtin":true,"width":1728.0,"height":1117.0,"backing_scale":2,"max_fps":120,"safe_area_top":38,"virtual_display_ready":true}"#;
+const PANEL_JSON_NO_VIRTUAL_DISPLAY: &str = r#"{"is_builtin":true,"width":1728.0,"height":1117.0,"backing_scale":2,"max_fps":120,"safe_area_top":38}"#;
 
 #[test]
 fn probe_facts_are_tri_state_and_twin_presents_panel_virtual_display() {
@@ -755,7 +758,9 @@ impl ProcessRunner for LogoutRunner {
             if self.logged_out.load(std::sync::atomic::Ordering::SeqCst) {
                 return Ok(CommandOutput::succeed(""));
             }
-            return Ok(CommandOutput::succeed("502 00:10 loginwindow\n"));
+            return Ok(CommandOutput::succeed(
+                "502 Mon Dec 23 10:00:00 2026 /System/Library/CoreServices/loginwindow\n",
+            ));
         }
         if argv.first().map(String::as_str) == Some("/fake/helper") {
             self.helper_calls.lock().unwrap().push(argv.to_vec());
@@ -896,5 +901,373 @@ fn legacy_config_maps_lifecycle_fields_without_environment_selection() {
     assert_eq!(
         zero_grace.validate().unwrap_err().code,
         ErrorCode::ConfigUsageInvalid
+    );
+}
+
+#[test]
+fn login_epoch_comes_from_lstart_not_etime_and_windowserver_lines_are_irrelevant() {
+    let output = concat!(
+        "502 Mon Dec 23 09:59:58 2026 /System/Library/CoreServices/loginwindow\n",
+        "502 Mon Dec 23 10:00:00 2026 /System/Library/CoreServices/loginwindow\n",
+        "501 Thu Dec 19 08:00:00 2026 /System/Library/CoreServices/loginwindow\n",
+        "502 Mon Dec 23 09:00:00 2026 /System/Library/CoreServices/WindowServer\n",
+    );
+    let probe = stage_macos::parse_ps_sessions(output, 502);
+    assert!(probe.present);
+    assert_eq!(probe.loginwindow_processes.len(), 2);
+    let early =
+        chrono::NaiveDateTime::parse_from_str("Dec 23 09:59:58 2026", "%b %e %T %Y").unwrap();
+    use chrono::TimeZone as _;
+    let early_epoch = chrono::Local
+        .from_local_datetime(&early)
+        .earliest()
+        .unwrap()
+        .timestamp() as u64;
+    assert_eq!(probe.login_epoch, Some(early_epoch));
+    assert_eq!(probe.login_epoch, Some(early_epoch), "stable across calls");
+    let window_only = stage_macos::parse_ps_sessions(
+        "502 Mon Dec 23 09:00:00 2026 /System/Library/CoreServices/WindowServer\n",
+        502,
+    );
+    assert!(!window_only.present);
+    assert_eq!(window_only.login_epoch, None);
+}
+
+#[test]
+fn virtual_display_support_requires_explicit_probe_report_not_os_version() {
+    let clock = Arc::new(TestClock::new(1_000));
+    let runner: Arc<dyn ProcessRunner> =
+        Arc::new(fixture_runner(PANEL_JSON_NO_VIRTUAL_DISPLAY, "502", "501"));
+    let source = CommandProbeSource::new(runner, clock.clone(), true);
+    let facts = source.probe_facts(&probe_config(502), 1_000);
+    assert!(
+        facts.virtual_display_support.is_unprobed(),
+        "macOS version alone must not claim virtual display support"
+    );
+    let observation = stage_core::mode::observe(ModeId::Twin, &facts, ObservationPolicy::Real);
+    let virtual_display = observation
+        .capability(stage_core::mode::CapabilityId::VirtualDisplay)
+        .unwrap();
+    assert_eq!(virtual_display.status(), CapabilityStatus::Unprobed);
+
+    let runner: Arc<dyn ProcessRunner> = Arc::new(fixture_runner(PANEL_JSON, "502", "501"));
+    let source = CommandProbeSource::new(runner, clock, true);
+    let facts = source.probe_facts(&probe_config(502), 1_000);
+    assert_eq!(
+        facts.virtual_display_support.value(),
+        Some(&true),
+        "only the configured display probe can report virtual display readiness"
+    );
+    let observation = stage_core::mode::observe(ModeId::Twin, &facts, ObservationPolicy::Real);
+    let virtual_display = observation
+        .capability(stage_core::mode::CapabilityId::VirtualDisplay)
+        .unwrap();
+    assert_eq!(virtual_display.status(), CapabilityStatus::Available);
+    assert_eq!(virtual_display.fidelity(), Some(CapabilityFidelity::Native));
+}
+
+struct InProcessViewerChild {
+    pid: u32,
+    done: Arc<std::sync::atomic::AtomicBool>,
+    join: Option<std::thread::JoinHandle<()>>,
+    socket: PathBuf,
+}
+
+impl stage_macos::viewer::ViewerChild for InProcessViewerChild {
+    fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    fn try_wait(&mut self) -> Option<Option<i32>> {
+        if self.done.load(Ordering::SeqCst) {
+            Some(Some(0))
+        } else {
+            None
+        }
+    }
+
+    fn kill(&mut self) {
+        if !self.done.load(Ordering::SeqCst) {
+            drop(stage_viewerd::ViewerClient::new(&self.socket).shutdown());
+        }
+        if let Some(join) = self.join.take() {
+            drop(join.join());
+        }
+        self.done.store(true, Ordering::SeqCst);
+    }
+}
+
+struct FakeViewerTransport {
+    alive: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl stage_viewerd::ViewerTransport for FakeViewerTransport {
+    fn capture(
+        &mut self,
+        _timeout_ms: u64,
+    ) -> Result<stage_rfb::Frame, stage_viewerd::ViewerTransportError> {
+        if !self.alive.load(Ordering::SeqCst) {
+            return Err(stage_viewerd::ViewerTransportError::closed(
+                "fake viewer transport closed",
+            ));
+        }
+        Ok(stage_rfb::Frame {
+            width: 2,
+            height: 1,
+            rgb: vec![10, 20, 30, 40, 50, 60],
+        })
+    }
+
+    fn input(
+        &mut self,
+        _command: &stage_viewerd::InputCommand,
+    ) -> Result<u64, stage_viewerd::ViewerTransportError> {
+        if !self.alive.load(Ordering::SeqCst) {
+            return Err(stage_viewerd::ViewerTransportError::closed(
+                "fake viewer transport closed",
+            ));
+        }
+        Ok(1)
+    }
+
+    fn size(&self) -> (u32, u32) {
+        (2, 1)
+    }
+
+    fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::SeqCst)
+    }
+}
+
+struct FakeViewerSpawner {
+    spawns: Arc<std::sync::atomic::AtomicUsize>,
+    fail_start: bool,
+}
+
+impl stage_macos::ViewerSpawner for FakeViewerSpawner {
+    fn spawn(
+        &self,
+        argv: &[String],
+    ) -> Result<Box<dyn stage_macos::viewer::ViewerChild>, StageError> {
+        self.spawns.fetch_add(1, Ordering::SeqCst);
+        let mut socket = PathBuf::new();
+        let mut state = PathBuf::new();
+        let mut generation = 1u64;
+        let mut stage = String::new();
+        let mut index = 1;
+        while index + 1 < argv.len() {
+            let value = argv[index + 1].clone();
+            match argv[index].as_str() {
+                "--socket" => socket = PathBuf::from(value),
+                "--state" => state = PathBuf::from(value),
+                "--generation" => generation = value.parse().unwrap(),
+                "--stage" => stage = value,
+                _ => {}
+            }
+            index += 2;
+        }
+        if self.fail_start {
+            let child = InProcessViewerChild {
+                pid: 424242,
+                done: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                join: None,
+                socket,
+            };
+            return Ok(Box::new(child));
+        }
+        let alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let config = stage_viewerd::ViewerConfig {
+            socket_path: socket.clone(),
+            metadata_path: state,
+            generation,
+            stage,
+            login_epoch: None,
+            capture_timeout_ms: 1_000,
+            black_fraction_threshold: 0.001,
+            connected_since: 1,
+        };
+        let running =
+            stage_viewerd::ViewerServer::new(config, Box::new(FakeViewerTransport { alive }))
+                .start()?;
+        let bound_socket = running.socket_path().to_path_buf();
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done_thread = done.clone();
+        let join = std::thread::spawn(move || {
+            running.wait();
+            done_thread.store(true, Ordering::SeqCst);
+        });
+        Ok(Box::new(InProcessViewerChild {
+            pid: 424242,
+            done,
+            join: Some(join),
+            socket: bound_socket,
+        }))
+    }
+}
+
+fn viewer_test_platform(
+    root: &TempRoot,
+    clock: Arc<TestClock>,
+    fail_start: bool,
+) -> (MacPlatform, Arc<std::sync::atomic::AtomicUsize>) {
+    let runner: Arc<dyn ProcessRunner> = Arc::new(fixture_runner(PANEL_JSON, "502", "501"));
+    let probe = Arc::new(CommandProbeSource::new(runner.clone(), clock.clone(), true));
+    let mut config =
+        MacHostConfig::new("stageaccount", 502, root.join("secret"), "127.0.0.1", 5901);
+    config.panel_probe = Some(vec![String::from("/path/to/panelprobe")]);
+    config.viewerd_bin = root.join("stage-viewerd");
+    config.viewer_start_timeout_ms = 1_000;
+    let spawns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let spawner = FakeViewerSpawner {
+        spawns: spawns.clone(),
+        fail_start,
+    };
+    let platform = MacPlatform::build(
+        config,
+        EngineRoots::under(root),
+        clock,
+        runner,
+        probe,
+        Arc::new(spawner),
+    )
+    .unwrap();
+    (platform, spawns)
+}
+
+#[test]
+fn viewer_receipts_gate_capture_and_input_capabilities_before_input() {
+    use stage_core::mode::CapabilityStatus;
+    use stage_engine::platform::{
+        InputRequest, ModeBackend, OpContext, SessionBinding, ViewerDriver,
+    };
+
+    let root = TempRoot::new("viewer-receipts");
+    let clock = Arc::new(TestClock::new(1_000));
+    let (platform, spawns) = viewer_test_platform(&root, clock, false);
+    let ctx = OpContext::new(
+        "op-viewer",
+        "run-viewer",
+        "demo",
+        ModeId::Twin,
+        platform.roots().run_root("run-viewer").unwrap(),
+    );
+    let session = SessionBinding {
+        session_id: String::from("session-1"),
+        login_epoch: 1,
+    };
+    let before = platform.backend().observation();
+    assert_eq!(
+        before
+            .capability(stage_core::mode::CapabilityId::CaptureScreenshot)
+            .unwrap()
+            .status(),
+        CapabilityStatus::Unprobed
+    );
+    let refused = platform
+        .backend()
+        .deliver_input(
+            &ctx,
+            &stage_engine::platform::ViewerBinding {
+                generation: 1,
+                owner_pid: 1,
+                connected_since: 1,
+            },
+            &InputRequest {
+                operation: String::from("input.click"),
+                action: serde_json::json!({"x": 1, "y": 2}),
+            },
+        )
+        .unwrap_err();
+    assert_eq!(refused.code, ErrorCode::CapabilityModeUnavailable);
+
+    let binding = platform.viewer().start(&ctx, &session).unwrap();
+    platform.viewer().verify_ready(&ctx, &binding).unwrap();
+    assert_eq!(spawns.load(Ordering::SeqCst), 1);
+    let after = platform.backend().observation();
+    for capability in [
+        stage_core::mode::CapabilityId::CaptureScreenshot,
+        stage_core::mode::CapabilityId::PointerInput,
+        stage_core::mode::CapabilityId::KeyboardInput,
+    ] {
+        assert_eq!(
+            after.capability(capability).unwrap().status(),
+            CapabilityStatus::Available,
+            "capability {capability} must transition from authenticated viewer receipts"
+        );
+    }
+    let delivery = platform
+        .backend()
+        .deliver_input(
+            &ctx,
+            &binding,
+            &InputRequest {
+                operation: String::from("input.click"),
+                action: serde_json::json!({"x": 1, "y": 2}),
+            },
+        )
+        .unwrap();
+    assert_eq!(delivery.events, 1);
+    assert_eq!(delivery.mechanism, "viewer RFB HID");
+
+    // Starting again reattaches to the existing generation instead of spawning a duplicate.
+    let again = platform.viewer().start(&ctx, &session).unwrap();
+    assert_eq!(again.generation, binding.generation);
+    assert_eq!(spawns.load(Ordering::SeqCst), 1);
+
+    platform.viewer().stop(&ctx, &binding).unwrap();
+    assert!(platform.viewer().verify_absent(&ctx).unwrap());
+    let stopped = platform.backend().observation();
+    assert_eq!(
+        stopped
+            .capability(stage_core::mode::CapabilityId::CaptureScreenshot)
+            .unwrap()
+            .status(),
+        CapabilityStatus::Unprobed
+    );
+}
+
+#[test]
+fn viewer_start_failure_cleans_socket_metadata_and_keeps_capabilities_unprobed() {
+    use stage_core::mode::CapabilityStatus;
+    use stage_engine::platform::{ModeBackend, OpContext, ViewerDriver};
+
+    let root = TempRoot::new("viewer-start-failure");
+    let clock = Arc::new(TestClock::new(1_000));
+    let (platform, spawns) = viewer_test_platform(&root, clock, true);
+    let ctx = OpContext::new(
+        "op-viewer-fail",
+        "run-viewer-fail",
+        "demo",
+        ModeId::Twin,
+        platform.roots().run_root("run-viewer-fail").unwrap(),
+    );
+    let error = platform.viewer().ensure_running(&ctx).unwrap_err();
+    assert_eq!(error.code, ErrorCode::ViewerDropped);
+    assert_eq!(spawns.load(Ordering::SeqCst), 1);
+    let socket = platform.viewer().socket_path("demo").unwrap();
+    let metadata = platform.viewer().metadata_path("demo").unwrap();
+    assert!(
+        !socket.exists(),
+        "failed viewer start must not leave a socket"
+    );
+    assert!(
+        !metadata.exists(),
+        "failed viewer start must not leave metadata"
+    );
+    assert!(platform.viewer().verify_absent(&ctx).unwrap());
+    let after = platform.backend().observation();
+    assert_eq!(
+        after
+            .capability(stage_core::mode::CapabilityId::CaptureScreenshot)
+            .unwrap()
+            .status(),
+        CapabilityStatus::Unprobed
+    );
+    assert_eq!(
+        after
+            .capability(stage_core::mode::CapabilityId::PointerInput)
+            .unwrap()
+            .status(),
+        CapabilityStatus::Unprobed
     );
 }
