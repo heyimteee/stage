@@ -242,6 +242,30 @@ fn observe_real_ancestor(dir: &Path) -> std::io::Result<PathAncestorMetadata> {
     }
 }
 
+fn verify_path_ancestors_inner(
+    name: &str,
+    path: &Path,
+    require_ancestors: bool,
+    trusted_root: Option<&Path>,
+) -> Result<(), StageError> {
+    let path_trusted = trusted_root.is_some_and(|root| path.starts_with(root));
+    if !path_trusted {
+        reject_non_root_install_root(name, path)?;
+    }
+    check_path_ancestors_with(name, path, require_ancestors, |dir| {
+        let mut metadata = observe_real_ancestor(dir)?;
+        if path_trusted
+            && trusted_root.is_some_and(|root| dir.starts_with(root) || root.starts_with(dir))
+        {
+            // Test seam: trust the fixture root's ownership/mode while preserving the real
+            // lstat directory/symlink observation for every component.
+            metadata.uid = 0;
+            metadata.mode = 0o755;
+        }
+        Ok(metadata)
+    })
+}
+
 /// Validate every existing component of an artifact's ancestry: system-tree path policy,
 /// real directories (symlinks refused), root-owned, and not group/other writable. Missing
 /// trailing components are allowed only when `require_ancestors` is false.
@@ -250,8 +274,19 @@ pub fn verify_path_ancestors(
     path: &Path,
     require_ancestors: bool,
 ) -> Result<(), StageError> {
-    reject_non_root_install_root(name, path)?;
-    check_path_ancestors_with(name, path, require_ancestors, observe_real_ancestor)
+    verify_path_ancestors_inner(name, path, require_ancestors, None)
+}
+
+/// Test-only seam allowing a temporary fixture root to stand in for a root-owned system tree
+/// while still exercising the production lstat observation and symlink refusal path.
+#[doc(hidden)]
+pub fn verify_path_ancestors_with_trusted_root_for_tests(
+    name: &str,
+    path: &Path,
+    require_ancestors: bool,
+    trusted_root: &Path,
+) -> Result<(), StageError> {
+    verify_path_ancestors_inner(name, path, require_ancestors, Some(trusted_root))
 }
 fn validate_stage_account(name: &str) -> Result<(), StageError> {
     if name.is_empty()
