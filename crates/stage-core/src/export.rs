@@ -133,7 +133,7 @@ pub fn build_export_bundle_with_identity(
         "recent_events": recent_events,
     });
     // Redact the complete exported value so every string field (including artifact_path) goes
-    // through the observed-identity/home/secret redactor.
+    // through the observed-identity, home-path and secret redactor.
     Ok(redactor.scrub_value(&bundle))
 }
 
