@@ -73,6 +73,16 @@ impl Drop for TempRoot {
     }
 }
 
+fn symlinked_ancestor_path(root: &Path) -> PathBuf {
+    use std::os::unix::fs::symlink;
+    let real = root.join("real-ancestor");
+    std::fs::create_dir_all(&real).unwrap();
+    let link = root.join("linked-ancestor");
+    let _ = std::fs::remove_file(&link);
+    symlink(&real, &link).unwrap();
+    link.join("stage-install")
+}
+
 fn fixture_config(root: &Path) -> InstallConfig {
     let helper_source = root.join("built/stage-helper");
     std::fs::create_dir_all(helper_source.parent().unwrap()).unwrap();
@@ -497,16 +507,13 @@ fn plan_refuses_unreadable_sources_layout_digest_and_unsafe_ancestors() {
         usr_local.validate().unwrap_err().code,
         ErrorCode::ConfigUsageInvalid
     );
-    #[cfg(not(target_os = "macos"))]
-    {
-        let mut through_symlink = config.clone();
-        through_symlink.installer_path = PathBuf::from("/bin/stage-install");
-        assert_eq!(
-            through_symlink.validate().unwrap_err().code,
-            ErrorCode::ConfigUsageInvalid,
-            "symlinked ancestors must be refused"
-        );
-    }
+    let mut through_symlink = config.clone();
+    through_symlink.installer_path = symlinked_ancestor_path(&root);
+    assert_eq!(
+        through_symlink.validate().unwrap_err().code,
+        ErrorCode::ConfigUsageInvalid,
+        "symlinked ancestors must be refused"
+    );
 }
 
 #[test]
@@ -528,9 +535,11 @@ fn ancestor_checks_reject_non_root_writable_symlinked_and_missing_ancestors() {
             .code,
         ErrorCode::ConfigUsageInvalid
     );
-    // A symlinked ancestor (/bin -> /usr/bin on Linux) is refused before any side effect.
+    // A fixture-owned symlinked ancestor (portable across Linux /bin symlink and macOS real /bin)
+    // is refused before any side effect.
+    let through_symlink = symlinked_ancestor_path(&root);
     assert_eq!(
-        verify_path_ancestors("installer_path", Path::new("/bin/stage-install"), false)
+        verify_path_ancestors("installer_path", &through_symlink, false)
             .unwrap_err()
             .code,
         ErrorCode::ConfigUsageInvalid
