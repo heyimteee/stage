@@ -6026,3 +6026,136 @@ fn explicit_lifecycle_up_down_verifies_session_viewer_and_idempotence() {
     assert_eq!(again.state, StageState::Down);
     stage_testkit::cleanup_temp_root(&root);
 }
+
+#[test]
+fn real_write_failures_without_seam_follow_class_contract() {
+    use stage_core::durable::DurableWriteClass;
+    use stage_engine::engine::LifecycleRequest;
+    let now = 1_790_008_000;
+
+    // Authoritative class: a 0500 evidence root makes the real host-lease claim open fail.
+    let root = temp_root("real-fail-authoritative");
+    let project = root.join("project");
+    fs::create_dir_all(&project).unwrap();
+    copy_fixtures(&project);
+    let loaded = load_project(&project, &simple_yaml(""));
+    write_script(&project, "tests/smoke.sh", SMOKE_PASS);
+    let plan = plan_for(&loaded, ModeId::Twin);
+    let roots = EngineRoots::under(&root);
+    fs::create_dir_all(&roots.evidence_root).unwrap();
+    fs::set_permissions(&roots.evidence_root, fs::Permissions::from_mode(0o500)).unwrap();
+    let probe = roots.evidence_root.join(".permission-probe");
+    if fs::write(&probe, b"x").is_ok() {
+        fs::remove_file(&probe).unwrap();
+        fs::set_permissions(&roots.evidence_root, fs::Permissions::from_mode(0o700)).unwrap();
+        eprintln!(
+            "not run: real authoritative write-failure check skipped: chmod 0500 directory is writable"
+        );
+        stage_testkit::cleanup_temp_root(&root);
+    } else {
+        let platform = FakePlatform::new(now);
+        let engine = Engine::new(roots.clone(), platform.bundle());
+        let error = engine
+            .run_test(&request(
+                "run-20261220T165000Z-a1b2c3d4",
+                &loaded,
+                plan,
+                ModeId::Twin,
+            ))
+            .unwrap_err();
+        fs::set_permissions(&roots.evidence_root, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(
+            error.code,
+            stage_core::error::ErrorCode::HostIoError,
+            "{error:?}"
+        );
+        let durable = error
+            .durable_write
+            .as_ref()
+            .expect("typed durable write error");
+        assert_eq!(durable.class, DurableWriteClass::Authoritative);
+        assert_eq!(durable.boundary, "lock.open_private_file");
+        assert!(
+            error.message.contains("Permission denied") || error.message.contains("permission"),
+            "{error:?}"
+        );
+        assert!(!roots.host_lease_path().exists());
+        assert!(Journal::new(roots.journal_path())
+            .pending_operations()
+            .unwrap_or_default()
+            .is_empty());
+        assert!(stage_core::evidence_v2::list_bundles(&roots.evidence_root)
+            .unwrap()
+            .is_empty());
+        stage_testkit::cleanup_temp_root(&root);
+    }
+
+    // DerivedView class: a 0500 stage-view directory makes the real runtime view save fail.
+    let root = temp_root("real-fail-derived");
+    let roots = EngineRoots::under(&root);
+    let stages_dir = roots.state_root.join("stages");
+    fs::create_dir_all(&stages_dir).unwrap();
+    fs::set_permissions(&stages_dir, fs::Permissions::from_mode(0o500)).unwrap();
+    let probe = stages_dir.join(".permission-probe");
+    if fs::write(&probe, b"x").is_ok() {
+        fs::remove_file(&probe).unwrap();
+        fs::set_permissions(&stages_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        eprintln!(
+            "not run: real derived-view write-failure check skipped: chmod 0500 directory is writable"
+        );
+        stage_testkit::cleanup_temp_root(&root);
+    } else {
+        let platform = FakePlatform::new(now);
+        let engine = Engine::new(roots.clone(), platform.bundle());
+        let request = LifecycleRequest {
+            op_id: String::from("run-20261220T165001Z-b1b2c3d4"),
+            stage: String::from("demo"),
+            mode: ModeId::Twin,
+            owner: String::from("test-owner"),
+            idempotency_scope: None,
+            params_hash: String::from("real-derived"),
+            lease_ttl_secs: 60,
+        };
+        let error = engine.lifecycle_up(&request).unwrap_err();
+        fs::set_permissions(&stages_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(
+            error.code,
+            stage_core::error::ErrorCode::HostIoError,
+            "{error:?}"
+        );
+        let durable = error
+            .durable_write
+            .as_ref()
+            .expect("typed durable write error");
+        assert_eq!(durable.class, DurableWriteClass::DerivedView);
+        assert_eq!(durable.boundary, "runtime.view.save");
+        assert!(
+            error.message.contains("Permission denied") || error.message.contains("permission"),
+            "{error:?}"
+        );
+        let journal = Journal::new(roots.journal_path());
+        assert!(journal
+            .pending_operations()
+            .unwrap()
+            .iter()
+            .any(|operation| operation.op_id == request.op_id));
+        let recovery = engine.recover(now + 1000, 600).unwrap();
+        assert!(recovery.errors.is_empty(), "{recovery:?}");
+        assert!(journal.pending_operations().unwrap().is_empty());
+        assert!(!roots.host_lease_path().exists());
+        let replayed = journal
+            .replay_stage("demo", now + 1000)
+            .unwrap()
+            .expect("journal stage replay");
+        let view =
+            stage_engine::state::RuntimeStore::new(roots.stage_runtime_path("demo").unwrap())
+                .load("demo", now + 1000)
+                .unwrap();
+        assert_eq!(
+            serde_json::to_value(&view).unwrap(),
+            serde_json::to_value(&replayed).unwrap(),
+            "normal recovery must rebuild the runtime view from the authoritative journal"
+        );
+        stage_testkit::cleanup_temp_root(&root);
+    }
+}
