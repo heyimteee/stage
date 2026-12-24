@@ -1,4 +1,5 @@
 use crate::*;
+use std::os::unix::fs::FileTypeExt;
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn cmd_doctor(
@@ -46,8 +47,8 @@ pub(crate) fn cmd_doctor(
         .map(Path::to_path_buf)
         .unwrap_or_else(stage_platform::config::default_path);
     let mut loaded_config: Option<Config> = None;
-    if config_file.is_file() {
-        match stage_platform::config::load(Some(&config_file)) {
+    match std::fs::symlink_metadata(&config_file) {
+        Ok(meta) if meta.is_file() => match stage_platform::config::load(Some(&config_file)) {
             Ok(config) => {
                 checks.push(DoctorCheck::pass(
                     "config",
@@ -56,30 +57,71 @@ pub(crate) fn cmd_doctor(
                 ));
                 loaded_config = Some(config);
             }
-            Err(_) => checks.push(DoctorCheck::fail_summary(
+            Err(error) => checks.push(
+                DoctorCheck::fail_summary(
+                    "config",
+                    "config",
+                    ErrorCode::ConfigInvalidToml,
+                    format!(
+                        "host config {} could not be read or parsed: {error}",
+                        config_file.display()
+                    ),
+                    "Fix the user-scope config.toml, then re-run `stage doctor --json`.",
+                )
+                .with_details(json!({"path": config_file.display().to_string()})),
+            ),
+        },
+        Ok(_) => checks.push(
+            DoctorCheck::fail_summary(
                 "config",
                 "config",
                 ErrorCode::ConfigInvalidToml,
-                "host config failed to parse or validate",
-                "Fix the user-scope config.toml, then re-run `stage doctor --json`.",
-            )),
+                format!(
+                    "host config path {} is not a regular file",
+                    config_file.display()
+                ),
+                "Fix the user-scope config.toml path, then re-run `stage doctor --json`.",
+            )
+            .with_details(json!({"path": config_file.display().to_string()})),
+        ),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            if config_path.is_some() {
+                checks.push(
+                    DoctorCheck::fail_summary(
+                        "config",
+                        "config",
+                        ErrorCode::ConfigInvalidToml,
+                        format!(
+                            "explicit host config file {} was not found",
+                            config_file.display()
+                        ),
+                        "Pass an existing --config path or omit the flag to use the default host config.",
+                    )
+                    .with_details(json!({"path": config_file.display().to_string()})),
+                );
+            } else {
+                checks.push(DoctorCheck::warn_summary(
+                    "config",
+                    "config",
+                    Some(ErrorCode::ConfigNotInitialized),
+                    "host config not initialized; built-in safe defaults apply",
+                    Some("Run `stage setup` when host runtime configuration is needed."),
+                ));
+            }
         }
-    } else if config_path.is_some() {
-        checks.push(DoctorCheck::fail_summary(
-            "config",
-            "config",
-            ErrorCode::ConfigInvalidToml,
-            "explicit host config file was not found",
-            "Pass an existing --config path or omit the flag to use the default host config.",
-        ));
-    } else {
-        checks.push(DoctorCheck::warn_summary(
-            "config",
-            "config",
-            Some(ErrorCode::ConfigNotInitialized),
-            "host config not initialized; built-in safe defaults apply",
-            Some("Run `stage setup` when host runtime configuration is needed."),
-        ));
+        Err(error) => checks.push(
+            DoctorCheck::fail_summary(
+                "config",
+                "config",
+                ErrorCode::ConfigInvalidToml,
+                format!(
+                    "host config {} could not be inspected: {error}",
+                    config_file.display()
+                ),
+                "Inspect the config file permissions, then re-run `stage doctor --json`.",
+            )
+            .with_details(json!({"path": config_file.display().to_string()})),
+        ),
     }
 
     match discover_manifest(None) {
@@ -311,11 +353,14 @@ pub(crate) fn cmd_doctor(
                         );
                     }
                 }
-                Err(_) => checks.push(DoctorCheck::fail_summary(
+                Err(error) => checks.push(DoctorCheck::fail_summary(
                     "lease",
                     "lease",
-                    ErrorCode::ConfigInvalidToml,
-                    "host lease file is malformed",
+                    stage_core::error::from_legacy_error(&error).code,
+                    format!(
+                        "host lease file {} could not be read or is malformed: {error}",
+                        lease_path(config).display()
+                    ),
                     "Repair or remove only an expired/malformed lease through the documented lease workflow.",
                 )),
             }
@@ -358,20 +403,26 @@ pub(crate) fn cmd_doctor(
                                 );
                             }
                         }
-                        Err(_) => checks.push(DoctorCheck::fail_summary(
+                        Err(error) => checks.push(DoctorCheck::fail_summary(
                             "stages",
                             "registry",
-                            ErrorCode::ConfigInvalidToml,
-                            "stages registry budget could not be computed",
+                            stage_core::error::from_legacy_error(&error).code,
+                            format!(
+                                "stages registry budget could not be computed for {}: {error}",
+                                registry.display()
+                            ),
                             "Inspect the stages registry for malformed records.",
                         )),
                     }
                 }
-                Err(_) => checks.push(DoctorCheck::fail_summary(
+                Err(error) => checks.push(DoctorCheck::fail_summary(
                     "stages",
                     "registry",
-                    ErrorCode::ConfigInvalidToml,
-                    "stages registry could not be read",
+                    stage_core::error::from_legacy_error(&error).code,
+                    format!(
+                        "stages registry {} could not be read: {error}",
+                        registry.display()
+                    ),
                     "Inspect the stages registry file for malformed JSON.",
                 )),
             }
@@ -396,46 +447,66 @@ pub(crate) fn cmd_doctor(
                             .with_details(details),
                     );
                 }
-                Err(_) => checks.push(DoctorCheck::fail_summary(
+                Err(error) => checks.push(DoctorCheck::fail_summary(
                     "approvals",
                     "approvals",
-                    ErrorCode::ConfigInvalidToml,
-                    "approvals queue could not be read",
+                    stage_core::error::from_legacy_error(&error).code,
+                    format!(
+                        "approvals queue {} could not be read: {error}",
+                        approvals_path(config).display()
+                    ),
                     "Inspect the approvals queue file for malformed JSON.",
                 )),
             }
 
-            match list_evidence(config, None, None) {
-                Ok(items) => {
-                    let twin = items
-                        .iter()
-                        .filter(|item| item.kind == EvidenceKind::Twin)
-                        .count();
-                    let shadow = items
-                        .iter()
-                        .filter(|item| item.kind == EvidenceKind::Shadow)
-                        .count();
-                    let composite = items
-                        .iter()
-                        .filter(|item| item.kind == EvidenceKind::Composite)
-                        .count();
-                    let details = json!({
-                        "total": items.len(),
-                        "twin": twin,
-                        "shadow": shadow,
-                        "composite": composite,
-                    });
-                    checks.push(
-                        DoctorCheck::pass("evidence", "evidence", "evidence inventory readable")
-                            .with_details(details),
-                    );
+            match stage_platform::evidence_ops::audit_evidence_tree(&config.evidence_root(), false)
+            {
+                Ok(audit) => {
+                    let mut problems = audit.invalid.clone();
+                    problems.extend(audit.symlinks.iter().cloned());
+                    problems.extend(audit.unreadable.iter().cloned());
+                    if problems.is_empty() {
+                        checks.push(
+                            DoctorCheck::pass(
+                                "evidence",
+                                "evidence",
+                                format!(
+                                    "evidence inventory readable ({} bundles metadata scanned)",
+                                    audit.bundles
+                                ),
+                            )
+                            .with_details(json!({
+                                "total": audit.bundles,
+                                "twin": audit.twin,
+                                "shadow": audit.shadow,
+                                "bare": audit.bare,
+                                "composite": audit.composite,
+                                "bundles": audit.bundles,
+                                "root": config.evidence_root().display().to_string(),
+                            })),
+                        );
+                    } else {
+                        checks.push(
+                            DoctorCheck::fail_summary(
+                                "evidence",
+                                "evidence",
+                                ErrorCode::HarnessEvidenceIntegrityFailed,
+                                format!(
+                                    "evidence metadata unreadable or invalid: {}",
+                                    problems.join("; ")
+                                ),
+                                "Inspect the evidence directory permissions and malformed entries.",
+                            )
+                            .with_details(json!({"paths": problems})),
+                        );
+                    }
                 }
-                Err(_) => checks.push(DoctorCheck::fail_summary(
+                Err(error) => checks.push(DoctorCheck::fail_summary(
                     "evidence",
                     "evidence",
-                    ErrorCode::ConfigInvalidToml,
-                    "evidence inventory could not be read",
-                    "Inspect the evidence directory for malformed entries.",
+                    error.code,
+                    error.message,
+                    "Inspect the evidence directory permissions and malformed entries.",
                 )),
             }
 
@@ -446,31 +517,29 @@ pub(crate) fn cmd_doctor(
                             .with_details(json!({"count": events.len()})),
                     );
                 }
-                Err(_) => checks.push(DoctorCheck::fail_summary(
+                Err(error) => checks.push(DoctorCheck::fail_summary(
                     "events",
                     "events",
-                    ErrorCode::ConfigInvalidToml,
-                    "event stream could not be read",
+                    stage_core::error::from_legacy_error(&error).code,
+                    format!(
+                        "event stream {} could not be read: {error}",
+                        events_path(config).display()
+                    ),
                     "Inspect the events log for malformed lines.",
                 )),
             }
 
-            let pending_dir = config.evidence_root().join("pending-cleanup");
-            let pending = std::fs::read_dir(&pending_dir)
-                .map(|entries| {
-                    entries
-                        .filter_map(|entry| entry.ok())
-                        .filter(|entry| entry.path().is_file())
-                        .count()
-                })
-                .unwrap_or(0);
-            if pending > 0 {
-                checks.push(
+            match stage_platform::evidence_ops::pending_cleanup_markers(&config.evidence_root()) {
+                Ok(markers) if markers.is_empty() => checks.push(
+                    DoctorCheck::pass("evidence.cleanup", "evidence", "no pending cleanup markers")
+                        .with_details(json!({"pending_cleanup_markers": 0})),
+                ),
+                Ok(markers) => checks.push(
                     DoctorCheck::fail(
                         "evidence.cleanup",
                         "evidence",
                         ErrorCode::CleanupIncomplete,
-                        format!("{pending} pending cleanup marker(s) present"),
+                        format!("{} pending cleanup marker(s) present", markers.len()),
                         Remediation::for_code(
                             ErrorCode::CleanupIncomplete,
                             "Run `stage recover` and verify residual state before starting new work.",
@@ -480,32 +549,74 @@ pub(crate) fn cmd_doctor(
                             &["stage", "recover"],
                         )),
                     )
-                    .with_details(json!({"pending_cleanup_markers": pending})),
-                );
-            } else {
-                checks.push(
-                    DoctorCheck::pass("evidence.cleanup", "evidence", "no pending cleanup markers")
-                        .with_details(json!({"pending_cleanup_markers": 0})),
-                );
+                    .with_details(json!({
+                        "pending_cleanup_markers": markers.len(),
+                        "markers": markers,
+                    })),
+                ),
+                Err(error) => checks.push(DoctorCheck::fail_summary(
+                    "evidence.cleanup",
+                    "evidence",
+                    error.code,
+                    error.message,
+                    "Inspect pending-cleanup directory permissions.",
+                )),
             }
 
-            let socket_present = stage_platform::config::socket_path(config).exists();
-            if socket_present {
-                checks.push(
+            let socket_path = stage_platform::config::socket_path(config);
+            match std::fs::symlink_metadata(&socket_path) {
+                Ok(meta) if meta.file_type().is_socket() => checks.push(
                     DoctorCheck::pass("daemon.socket", "daemon", "daemon socket present")
-                        .with_details(json!({"present": true})),
-                );
-            } else {
-                checks.push(
+                        .with_details(json!({
+                            "present": true,
+                            "path": socket_path.display().to_string(),
+                        })),
+                ),
+                Ok(_) => checks.push(
+                    DoctorCheck::fail_summary(
+                        "daemon.socket",
+                        "daemon",
+                        ErrorCode::DaemonUnavailable,
+                        format!(
+                            "daemon socket path {} exists but is not a socket",
+                            socket_path.display()
+                        ),
+                        "Inspect and remove the stale path or restart `staged`.",
+                    )
+                    .with_details(json!({
+                        "present": true,
+                        "path": socket_path.display().to_string(),
+                    })),
+                ),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => checks.push(
                     DoctorCheck::warn_summary(
                         "daemon.socket",
                         "daemon",
                         Some(ErrorCode::DaemonUnavailable),
-                        "daemon socket not present",
+                        format!("daemon socket not present at {}", socket_path.display()),
                         Some("Run `stage setup daemon` when daemon functionality is needed."),
                     )
-                    .with_details(json!({"present": false})),
-                );
+                    .with_details(json!({
+                        "present": false,
+                        "path": socket_path.display().to_string(),
+                    })),
+                ),
+                Err(error) => checks.push(
+                    DoctorCheck::fail_summary(
+                        "daemon.socket",
+                        "daemon",
+                        ErrorCode::HostIoError,
+                        format!(
+                            "daemon socket {} could not be inspected: {error}",
+                            socket_path.display()
+                        ),
+                        "Inspect runtime directory permissions and restart `staged`.",
+                    )
+                    .with_details(json!({
+                        "present": false,
+                        "path": socket_path.display().to_string(),
+                    })),
+                ),
             }
         }
         None => {
@@ -615,90 +726,107 @@ pub(crate) fn cmd_doctor(
             "lockfile/provenance consistency not checked without a valid manifest",
         )),
     }
-    match stage_core::evidence_v2::list_bundles(&evidence_root) {
-        Ok(bundles) => {
-            let unverified = bundles.iter().filter(|item| !item.verified).count();
-            if unverified == 0 {
+    match stage_platform::evidence_ops::audit_evidence_tree(&evidence_root, deep) {
+        Ok(audit) => {
+            let mut problems = audit.invalid.clone();
+            problems.extend(audit.symlinks.iter().cloned());
+            problems.extend(audit.unreadable.iter().cloned());
+            problems.sort();
+            problems.dedup();
+            if !problems.is_empty() {
+                checks.push(
+                    DoctorCheck::fail_summary(
+                        "evidence.integrity",
+                        "evidence",
+                        ErrorCode::HarnessEvidenceIntegrityFailed,
+                        format!(
+                            "evidence integrity could not be established for: {}",
+                            problems.join("; ")
+                        ),
+                        "Restore corrupted/unreadable evidence from a trusted copy.",
+                    )
+                    .with_details(json!({"paths": problems, "deep": deep})),
+                );
+            } else if deep {
                 checks.push(
                     DoctorCheck::pass(
                         "evidence.integrity",
                         "evidence",
                         format!(
-                            "{} sealed evidence bundle(s) passed integrity verification",
-                            bundles.len()
+                            "{} sealed evidence bundle(s) passed deep byte integrity verification",
+                            audit.verified
                         ),
                     )
-                    .with_details(json!({"bundles": bundles.len()})),
+                    .with_details(json!({"bundles": audit.verified, "deep": true})),
                 );
             } else {
-                checks.push(DoctorCheck::fail_summary(
-                    "evidence.integrity",
-                    "evidence",
-                    ErrorCode::HarnessEvidenceIntegrityFailed,
-                    format!("{unverified} evidence bundle(s) failed verification"),
-                    "Restore corrupted evidence from a trusted copy; do not treat invalid bundles as trusted.",
-                ));
-            }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                fn collect_lax(path: &Path, lax: &mut Vec<String>) {
-                    let Ok(meta) = std::fs::symlink_metadata(path) else {
-                        return;
-                    };
-                    let mode = meta.permissions().mode() & 0o777;
-                    if mode & 0o077 != 0 {
-                        lax.push(format!(
-                            "{} mode={mode:o}",
-                            path.file_name()
-                                .map(|name| name.to_string_lossy())
-                                .unwrap_or_default()
-                        ));
-                    }
-                    if meta.is_dir() {
-                        if let Ok(entries) = std::fs::read_dir(path) {
-                            for entry in entries.flatten() {
-                                collect_lax(&entry.path(), lax);
-                            }
-                        }
-                    }
-                }
-                let mut lax = Vec::new();
-                for summary in &bundles {
-                    collect_lax(&summary.path, &mut lax);
-                }
-                if lax.is_empty() {
-                    checks.push(DoctorCheck::pass(
-                        "evidence.permissions",
+                checks.push(
+                    DoctorCheck::not_checked(
+                        "evidence.integrity",
                         "evidence",
-                        "evidence root and sealed bundles are private where present",
-                    ));
-                } else {
-                    checks.push(DoctorCheck::fail_summary(
+                        "byte-level evidence integrity not checked by default; run `stage evidence verify` or `stage doctor --deep`",
+                    )
+                    .with_details(json!({
+                        "bundles": audit.bundles,
+                        "deep": false,
+                        "reason": "deferred_to_verify_or_deep",
+                    })),
+                );
+            }
+            let mut permission_problems = audit.unreadable.clone();
+            permission_problems.extend(audit.symlinks.iter().cloned());
+            if !permission_problems.is_empty() {
+                checks.push(
+                    DoctorCheck::fail_summary(
                         "evidence.permissions",
                         "evidence",
                         ErrorCode::HarnessEvidenceIntegrityFailed,
-                        format!("evidence permissions are too broad: {}", lax.join(", ")),
-                        "Set evidence directories to 0700 and files to 0600.",
-                    ));
-                }
-            }
-            #[cfg(not(unix))]
-            {
+                        format!(
+                            "evidence paths unreadable or not private: {}",
+                            permission_problems.join("; ")
+                        ),
+                        "Set evidence directories to 0700 (or sealed 0500) and files to 0600 (or sealed 0400).",
+                    )
+                    .with_details(json!({"paths": permission_problems})),
+                );
+            } else if !audit.lax_permissions.is_empty() {
+                checks.push(
+                    DoctorCheck::fail_summary(
+                        "evidence.permissions",
+                        "evidence",
+                        ErrorCode::HarnessEvidenceIntegrityFailed,
+                        format!(
+                            "evidence permissions are too broad: {}",
+                            audit.lax_permissions.join(", ")
+                        ),
+                        "Set evidence directories to 0700 (or sealed 0500) and files to 0600 (or sealed 0400).",
+                    )
+                    .with_details(json!({"paths": audit.lax_permissions})),
+                );
+            } else {
                 checks.push(DoctorCheck::pass(
                     "evidence.permissions",
                     "evidence",
-                    "evidence permissions checked on POSIX hosts",
+                    "evidence paths are private and readable",
                 ));
             }
         }
-        Err(error) => checks.push(DoctorCheck::fail_summary(
-            "evidence.integrity",
-            "evidence",
-            error.code,
-            error.message,
-            "Inspect the evidence root for malformed entries.",
-        )),
+        Err(error) => {
+            checks.push(DoctorCheck::fail_summary(
+                "evidence.integrity",
+                "evidence",
+                error.code,
+                error.message.clone(),
+                "Inspect the evidence root permissions and malformed entries.",
+            ));
+            checks.push(DoctorCheck::fail_summary(
+                "evidence.permissions",
+                "evidence",
+                error.code,
+                error.message,
+                "Inspect the evidence root permissions and malformed entries.",
+            ));
+        }
     }
     match stage_platform::disk::free_bytes(&evidence_root) {
         Some(free) if free < 100 * 1024 * 1024 => checks.push(
@@ -735,39 +863,49 @@ pub(crate) fn cmd_doctor(
             "filesystem free-space probe unavailable",
         )),
     }
-    let staging = stage_platform::evidence_ops::stale_staging_dirs(
+    match stage_platform::evidence_ops::stale_staging_dirs(
         &evidence_root,
         now_unix,
         stage_platform::evidence_ops::RETENTION_STAGING_GRACE_SECS,
-    );
-    let stale_staging = staging
-        .iter()
-        .filter(|item| item.get("stale").and_then(Value::as_bool) == Some(true))
-        .count();
-    if stale_staging > 0 {
-        checks.push(
-            DoctorCheck::fail_summary(
-                "evidence.staging",
-                "evidence",
-                ErrorCode::DaemonStateStale,
-                format!("{stale_staging} stale staging run(s) require crash recovery"),
-                "Start or restart staged (or run `stage test`) so stale staging is recovered as incomplete evidence.",
-            )
-            .with_details(json!({"staging": staging})),
-        );
-    } else {
-        checks.push(
-            DoctorCheck::pass(
-                "evidence.staging",
-                "evidence",
-                if staging.is_empty() {
-                    "no staging entries present"
-                } else {
-                    "staging entries are fresh and owned"
-                },
-            )
-            .with_details(json!({"staging": staging})),
-        );
+    ) {
+        Ok(staging) => {
+            let stale_staging = staging
+                .iter()
+                .filter(|item| item.get("stale").and_then(Value::as_bool) == Some(true))
+                .count();
+            if stale_staging > 0 {
+                checks.push(
+                    DoctorCheck::fail_summary(
+                        "evidence.staging",
+                        "evidence",
+                        ErrorCode::DaemonStateStale,
+                        format!("{stale_staging} stale staging run(s) require crash recovery"),
+                        "Start or restart staged (or run `stage test`) so stale staging is recovered as incomplete evidence.",
+                    )
+                    .with_details(json!({"staging": staging})),
+                );
+            } else {
+                checks.push(
+                    DoctorCheck::pass(
+                        "evidence.staging",
+                        "evidence",
+                        if staging.is_empty() {
+                            "no staging entries present"
+                        } else {
+                            "staging entries are fresh and owned"
+                        },
+                    )
+                    .with_details(json!({"staging": staging})),
+                );
+            }
+        }
+        Err(error) => checks.push(DoctorCheck::fail_summary(
+            "evidence.staging",
+            "evidence",
+            error.code,
+            error.message,
+            "Inspect staging directory permissions.",
+        )),
     }
     match stage_platform::events_v2::EventLog::new(evidence_root.clone())
         .validate_all()
@@ -801,6 +939,112 @@ pub(crate) fn cmd_doctor(
             "Inspect the events log and state file for corruption.",
         )),
     }
+    let journal_path = state_root.join("journal.jsonl");
+    let journal_check: std::result::Result<(usize, bool), String> =
+        match std::fs::symlink_metadata(&journal_path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok((0, false)),
+            Err(error) => Err(format!(
+                "inspect journal {}: {error}",
+                journal_path.display()
+            )),
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => Err(format!(
+                "journal {} is not a regular file",
+                journal_path.display()
+            )),
+            Ok(_) => match std::fs::read_to_string(&journal_path) {
+                Err(error) => Err(format!("read journal {}: {error}", journal_path.display())),
+                Ok(text) => {
+                    let mut entries = 0usize;
+                    let mut parse_error: Option<String> = None;
+                    for (index, line) in text.lines().enumerate() {
+                        let trimmed = line.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        match serde_json::from_str::<stage_engine::journal::JournalEntry>(trimmed) {
+                            Ok(_) => entries += 1,
+                            Err(error) => {
+                                parse_error = Some(format!(
+                                    "journal {} line {} is invalid: {error}",
+                                    journal_path.display(),
+                                    index + 1
+                                ));
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(message) = parse_error {
+                        Err(message)
+                    } else {
+                        let mut sidecar_error: Option<String> = None;
+                        for name in ["journal.lock", "journal.snapshot.json"] {
+                            let side = state_root.join(name);
+                            match std::fs::symlink_metadata(&side) {
+                                Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+                                    sidecar_error = Some(format!(
+                                        "journal sidecar {} is not a regular file",
+                                        side.display()
+                                    ));
+                                    break;
+                                }
+                                Ok(_) => {
+                                    if let Err(error) = std::fs::File::open(&side) {
+                                        sidecar_error = Some(format!(
+                                            "read journal sidecar {}: {error}",
+                                            side.display()
+                                        ));
+                                        break;
+                                    }
+                                }
+                                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                                Err(error) => {
+                                    sidecar_error = Some(format!(
+                                        "inspect journal sidecar {}: {error}",
+                                        side.display()
+                                    ));
+                                    break;
+                                }
+                            }
+                        }
+                        match sidecar_error {
+                            Some(message) => Err(message),
+                            None => Ok((entries, true)),
+                        }
+                    }
+                }
+            },
+        };
+    match journal_check {
+        Ok((entries, present)) => checks.push(
+            DoctorCheck::pass(
+                "recovery.state",
+                "runtime",
+                if present {
+                    format!(
+                        "journal {} readable ({entries} entries); pending recovery is reconciled by staged",
+                        journal_path.display()
+                    )
+                } else {
+                    format!(
+                        "no journal present at {}; no pending recovery operations reported",
+                        journal_path.display()
+                    )
+                },
+            )
+            .with_details(json!({
+                "path": journal_path.display().to_string(),
+                "present": present,
+                "entries": entries,
+            })),
+        ),
+        Err(message) => checks.push(DoctorCheck::fail_summary(
+            "recovery.state",
+            "runtime",
+            ErrorCode::DaemonRecoveryRequired,
+            message,
+            "Inspect journal state and restore read access before retrying.",
+        )),
+    }
     let daemon_log_path = state_root.join("logs").join("daemon.ndjson");
     let daemon_logs = stage_platform::evidence_ops::read_ndjson_tail(&daemon_log_path, 50);
     match daemon_logs {
@@ -826,48 +1070,86 @@ pub(crate) fn cmd_doctor(
         )),
     }
     let health_path = state_root.join("health.json");
-    match std::fs::read_to_string(&health_path)
-        .ok()
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-    {
-        Some(value) => {
-            let status = value
-                .get("status")
-                .and_then(Value::as_str)
-                .unwrap_or("unknown");
-            if status == "ok" {
-                checks.push(
-                    DoctorCheck::pass("daemon.health", "daemon", "daemon health snapshot is ok")
-                        .with_details(json!({"status": status, "last_event_seq": value.get("last_event_seq")})),
-                );
-            } else if status == "degraded" {
-                checks.push(
-                    DoctorCheck::warn(
-                        "daemon.health",
-                        "daemon",
-                        Some(ErrorCode::DaemonRecoveryRequired),
-                        "daemon health snapshot is degraded",
-                        None,
-                    )
-                    .with_details(json!({"status": status})),
-                );
-            } else {
-                checks.push(
-                    DoctorCheck::fail_summary(
-                        "daemon.health",
-                        "daemon",
-                        ErrorCode::DaemonRecoveryRequired,
-                        format!("daemon health snapshot is {status}"),
-                        "Run `stage doctor --json` and inspect the daemon health checks.",
-                    )
-                    .with_details(json!({"status": status})),
-                );
+    match std::fs::read_to_string(&health_path) {
+        Ok(text) => match serde_json::from_str::<Value>(&text) {
+            Ok(value) => {
+                let status = value
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown");
+                if status == "ok" {
+                    checks.push(
+                        DoctorCheck::pass(
+                            "daemon.health",
+                            "daemon",
+                            "daemon health snapshot is ok",
+                        )
+                        .with_details(json!({
+                            "status": status,
+                            "last_event_seq": value.get("last_event_seq"),
+                            "path": health_path.display().to_string(),
+                        })),
+                    );
+                } else if status == "degraded" {
+                    checks.push(
+                        DoctorCheck::warn(
+                            "daemon.health",
+                            "daemon",
+                            Some(ErrorCode::DaemonRecoveryRequired),
+                            "daemon health snapshot is degraded",
+                            None,
+                        )
+                        .with_details(json!({
+                            "status": status,
+                            "path": health_path.display().to_string(),
+                        })),
+                    );
+                } else {
+                    checks.push(
+                        DoctorCheck::fail_summary(
+                            "daemon.health",
+                            "daemon",
+                            ErrorCode::DaemonRecoveryRequired,
+                            format!("daemon health snapshot is {status}"),
+                            "Run `stage doctor --json` and inspect the daemon health checks.",
+                        )
+                        .with_details(json!({
+                            "status": status,
+                            "path": health_path.display().to_string(),
+                        })),
+                    );
+                }
             }
+            Err(error) => checks.push(DoctorCheck::fail_summary(
+                "daemon.health",
+                "daemon",
+                ErrorCode::ConfigInvalidToml,
+                format!(
+                    "daemon health snapshot {} is invalid JSON: {error}",
+                    health_path.display()
+                ),
+                "Inspect or remove the malformed derived health snapshot and restart staged.",
+            )),
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            checks.push(DoctorCheck::not_checked(
+                "daemon.health",
+                "daemon",
+                format!(
+                    "no daemon health snapshot present at {}",
+                    health_path.display()
+                ),
+            ))
         }
-        None => checks.push(DoctorCheck::not_checked(
+        Err(error) => checks.push(DoctorCheck::fail_summary(
             "daemon.health",
             "daemon",
-            "no daemon health snapshot present",
+            ErrorCode::HostIoError,
+            format!(
+                "read daemon health snapshot {}: {error}",
+                health_path.display()
+            ),
+            "Inspect state directory permissions or restart staged to rewrite health.json.",
         )),
     }
     checks.push(
@@ -980,18 +1262,21 @@ pub(crate) fn cmd_doctor(
             "helper",
             "stage-helper install/signature probe requires the macOS helper boundary",
         ),
+        (
+            "protected.label_catalog",
+            "security",
+            "protected-label catalog validation requires the macOS host policy catalog",
+        ),
     ] {
         checks.push(DoctorCheck::not_checked(id, category, message));
     }
-    let failed_runs = stage_platform::evidence_ops::latest_failed_runs(&evidence_root, 10);
-    if failed_runs.is_empty() {
-        checks.push(DoctorCheck::pass(
+    match stage_platform::evidence_ops::latest_failed_runs(&evidence_root, 10) {
+        Ok(failed_runs) if failed_runs.is_empty() => checks.push(DoctorCheck::pass(
             "runs.recent_failed",
             "runs",
             "no recent failed/error/incomplete runs",
-        ));
-    } else {
-        checks.push(
+        )),
+        Ok(failed_runs) => checks.push(
             DoctorCheck::warn(
                 "runs.recent_failed",
                 "runs",
@@ -1003,7 +1288,14 @@ pub(crate) fn cmd_doctor(
                 None,
             )
             .with_details(json!({"runs": failed_runs})),
-        );
+        ),
+        Err(error) => checks.push(DoctorCheck::fail_summary(
+            "runs.recent_failed",
+            "runs",
+            error.code,
+            error.message,
+            "Inspect evidence metadata readability.",
+        )),
     }
     let mut fixes = Vec::new();
     if fix {
@@ -1039,11 +1331,12 @@ pub(crate) fn cmd_doctor(
         }
         object.insert(String::from("deep"), json!(deep));
         if let Some(out) = bundle_out {
-            let redactor = cli_redactor();
+            let redactor = cli_redactor_for(config_path);
             let log_tail = stage_platform::evidence_ops::read_ndjson_tail(&daemon_log_path, 50)
-                .unwrap_or_default();
+                .map_err(|error| anyhow!(error.message))?;
             let stable_timestamp =
-                stage_platform::evidence_ops::deterministic_evidence_timestamp(&evidence_root);
+                stage_platform::evidence_ops::deterministic_evidence_timestamp(&evidence_root)
+                    .map_err(|error| anyhow!(error.message))?;
             let (entries, redacted_fields) = stage_platform::evidence_ops::doctor_bundle_entries(
                 &report_for_bundle,
                 &redactor,

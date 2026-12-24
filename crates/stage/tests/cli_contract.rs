@@ -1114,6 +1114,8 @@ enabled = false
             "mode.capabilities",
             "modes.contract",
             "platform",
+            "protected.label_catalog",
+            "recovery.state",
             "runs.recent_failed",
             "shadow",
             "sip.posture",

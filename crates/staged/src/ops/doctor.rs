@@ -18,7 +18,7 @@ pub(crate) fn write_doctor_bundle(
     let log_tail = inner.daemon_log.tail(50)?;
     let redactor = stage_platform::config::boundary_redactor();
     let stable_timestamp =
-        evidence_ops::deterministic_evidence_timestamp(&inner.roots.evidence_root);
+        evidence_ops::deterministic_evidence_timestamp(&inner.roots.evidence_root)?;
     let (entries, redacted_fields) =
         evidence_ops::doctor_bundle_entries(report, &redactor, stable_timestamp, log_tail)?;
     let path = doctor_bundle_target(out);
@@ -256,7 +256,11 @@ pub(crate) fn handle_doctor_named(
             "lease.state",
             "runtime",
             ErrorCode::HostIoError,
-            error.message,
+            format!(
+                "{} ({})",
+                error.message,
+                inner.roots.host_lease_path().display()
+            ),
             "inspect lease files and recover the daemon",
         )),
     }
@@ -321,7 +325,12 @@ pub(crate) fn handle_doctor_named(
                 })),
             );
         }
-        Err(error) => {
+        Err(mut error) => {
+            error.message = format!(
+                "{} ({})",
+                error.message,
+                inner.roots.evidence_root.join("events.jsonl").display()
+            );
             checks.push(DoctorCheck::fail_summary(
                 "events.parse",
                 "events",
@@ -333,94 +342,127 @@ pub(crate) fn handle_doctor_named(
                 "events.retention",
                 "events",
                 error.code,
-                "event retention floor could not be validated",
+                format!(
+                    "event retention floor could not be validated: {}",
+                    error.message
+                ),
                 "inspect event log state and recover",
             ));
         }
     }
-    match stage_core::evidence_v2::list_bundles(&inner.roots.evidence_root) {
-        Ok(bundles) => {
-            let unverified = bundles.iter().filter(|item| !item.verified).count();
-            if unverified == 0 {
+    let evidence_audit = evidence_ops::audit_evidence_tree(&inner.roots.evidence_root, deep);
+    match &evidence_audit {
+        Ok(audit) => {
+            let mut problems = audit.invalid.clone();
+            problems.extend(audit.symlinks.iter().cloned());
+            problems.extend(audit.unreadable.iter().cloned());
+            problems.sort();
+            problems.dedup();
+            if problems.is_empty() {
                 checks.push(
                     DoctorCheck::pass(
                         "evidence.inventory",
                         "evidence",
-                        format!("{} sealed evidence bundle(s) verified", bundles.len()),
+                        format!(
+                            "{} evidence bundle metadata record(s) readable",
+                            audit.bundles
+                        ),
                     )
-                    .with_details(json!({"bundles": bundles.len(), "verified": bundles.len()})),
+                    .with_details(json!({
+                        "bundles": audit.bundles,
+                        "root": inner.roots.evidence_root.display().to_string(),
+                    })),
                 );
-                checks.push(DoctorCheck::pass(
-                    "evidence.integrity",
-                    "evidence",
-                    "all sealed evidence bundles passed integrity verification",
-                ));
             } else {
-                checks.push(DoctorCheck::fail_summary(
-                    "evidence.inventory",
-                    "evidence",
-                    ErrorCode::HarnessEvidenceIntegrityFailed,
-                    format!("{unverified} evidence bundle(s) failed verification"),
-                    "inspect evidence integrity and restore from a trusted copy",
-                ));
-                checks.push(DoctorCheck::fail_summary(
-                    "evidence.integrity",
-                    "evidence",
-                    ErrorCode::HarnessEvidenceIntegrityFailed,
-                    format!("{unverified} evidence bundle(s) failed schema/integrity verification"),
-                    "inspect evidence integrity and restore from a trusted copy",
-                ));
-            }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                fn collect_lax(path: &Path, lax: &mut Vec<String>) {
-                    let Ok(meta) = std::fs::symlink_metadata(path) else {
-                        return;
-                    };
-                    let mode = meta.permissions().mode() & 0o777;
-                    if mode & 0o077 != 0 {
-                        lax.push(format!(
-                            "{} mode={mode:o}",
-                            path.file_name()
-                                .map(|name| name.to_string_lossy())
-                                .unwrap_or_default()
-                        ));
-                    }
-                    if meta.is_dir() {
-                        if let Ok(entries) = std::fs::read_dir(path) {
-                            for entry in entries.flatten() {
-                                collect_lax(&entry.path(), lax);
-                            }
-                        }
-                    }
-                }
-                let mut lax = Vec::new();
-                for summary in &bundles {
-                    collect_lax(&summary.path, &mut lax);
-                }
-                if lax.is_empty() {
-                    checks.push(DoctorCheck::pass(
-                        "evidence.permissions",
+                checks.push(
+                    DoctorCheck::fail_summary(
+                        "evidence.inventory",
                         "evidence",
-                        "evidenced sealed bundles are private (no group/world access)",
-                    ));
-                } else {
-                    checks.push(DoctorCheck::fail_summary(
+                        ErrorCode::HarnessEvidenceIntegrityFailed,
+                        format!(
+                            "evidence metadata unreadable or invalid: {}",
+                            problems.join("; ")
+                        ),
+                        "inspect evidence root permissions and restore affected bundles",
+                    )
+                    .with_details(json!({"paths": problems})),
+                );
+            }
+            if !problems.is_empty() {
+                checks.push(
+                    DoctorCheck::fail_summary(
+                        "evidence.integrity",
+                        "evidence",
+                        ErrorCode::HarnessEvidenceIntegrityFailed,
+                        format!(
+                            "evidence integrity could not be established for: {}",
+                            problems.join("; ")
+                        ),
+                        "Restore corrupted/unreadable evidence from a trusted copy.",
+                    )
+                    .with_details(json!({"paths": problems, "deep": deep})),
+                );
+            } else if deep {
+                checks.push(
+                    DoctorCheck::pass(
+                        "evidence.integrity",
+                        "evidence",
+                        format!(
+                            "{} sealed evidence bundle(s) passed deep byte integrity verification",
+                            audit.verified
+                        ),
+                    )
+                    .with_details(json!({"bundles": audit.verified, "deep": true})),
+                );
+            } else {
+                checks.push(
+                    DoctorCheck::not_checked(
+                        "evidence.integrity",
+                        "evidence",
+                        "byte-level evidence integrity not checked by default; run `stage evidence verify` or `stage doctor --deep`",
+                    )
+                    .with_details(json!({
+                        "bundles": audit.bundles,
+                        "deep": false,
+                        "reason": "deferred_to_verify_or_deep",
+                    })),
+                );
+            }
+            let mut permission_problems = audit.unreadable.clone();
+            permission_problems.extend(audit.symlinks.iter().cloned());
+            if !permission_problems.is_empty() {
+                checks.push(
+                    DoctorCheck::fail_summary(
                         "evidence.permissions",
                         "evidence",
                         ErrorCode::HarnessEvidenceIntegrityFailed,
-                        format!("evidence permissions are too broad: {}", lax.join(", ")),
-                        "Set evidence directories to 0700 and files to 0600.",
-                    ));
-                }
-            }
-            #[cfg(not(unix))]
-            {
+                        format!(
+                            "evidence paths unreadable or not private: {}",
+                            permission_problems.join("; ")
+                        ),
+                        "Set evidence directories to 0700 (or sealed 0500) and files to 0600 (or sealed 0400).",
+                    )
+                    .with_details(json!({"paths": permission_problems})),
+                );
+            } else if !audit.lax_permissions.is_empty() {
+                checks.push(
+                    DoctorCheck::fail_summary(
+                        "evidence.permissions",
+                        "evidence",
+                        ErrorCode::HarnessEvidenceIntegrityFailed,
+                        format!(
+                            "evidence permissions are too broad: {}",
+                            audit.lax_permissions.join(", ")
+                        ),
+                        "Set evidence directories to 0700 (or sealed 0500) and files to 0600 (or sealed 0400).",
+                    )
+                    .with_details(json!({"paths": audit.lax_permissions})),
+                );
+            } else {
                 checks.push(DoctorCheck::pass(
                     "evidence.permissions",
                     "evidence",
-                    "evidence permissions checked on POSIX hosts",
+                    "evidence paths are private and readable",
                 ));
             }
         }
@@ -434,6 +476,13 @@ pub(crate) fn handle_doctor_named(
             ));
             checks.push(DoctorCheck::fail_summary(
                 "evidence.integrity",
+                "evidence",
+                error.code,
+                error.message.clone(),
+                "inspect evidence root permissions",
+            ));
+            checks.push(DoctorCheck::fail_summary(
+                "evidence.permissions",
                 "evidence",
                 error.code,
                 error.message.clone(),
@@ -476,48 +525,56 @@ pub(crate) fn handle_doctor_named(
             "filesystem free-space probe unavailable",
         )),
     }
-    let staging = evidence_ops::stale_staging_dirs(
+    match evidence_ops::stale_staging_dirs(
         &inner.roots.evidence_root,
         now_unix,
         inner.config.stale_staging_secs,
-    );
-    let stale_count = staging
-        .iter()
-        .filter(|item| item.get("stale").and_then(Value::as_bool) == Some(true))
-        .count();
-    if stale_count > 0 {
-        checks.push(
-            DoctorCheck::fail_summary(
-                "evidence.staging",
-                "evidence",
-                ErrorCode::DaemonStateStale,
-                format!("{stale_count} stale staging run(s) require crash recovery"),
-                "Start or restart staged so stale staging is recovered as incomplete evidence.",
-            )
-            .with_details(json!({"staging": staging})),
-        );
-    } else {
-        checks.push(
-            DoctorCheck::pass(
-                "evidence.staging",
-                "evidence",
-                if staging.is_empty() {
-                    "no staging entries present"
-                } else {
-                    "staging entries are fresh and owned"
-                },
-            )
-            .with_details(json!({"staging": staging})),
-        );
+    ) {
+        Ok(staging) => {
+            let stale_count = staging
+                .iter()
+                .filter(|item| item.get("stale").and_then(Value::as_bool) == Some(true))
+                .count();
+            if stale_count > 0 {
+                checks.push(
+                    DoctorCheck::fail_summary(
+                        "evidence.staging",
+                        "evidence",
+                        ErrorCode::DaemonStateStale,
+                        format!("{stale_count} stale staging run(s) require crash recovery"),
+                        "Start or restart staged so stale staging is recovered as incomplete evidence.",
+                    )
+                    .with_details(json!({"staging": staging})),
+                );
+            } else {
+                checks.push(
+                    DoctorCheck::pass(
+                        "evidence.staging",
+                        "evidence",
+                        if staging.is_empty() {
+                            "no staging entries present"
+                        } else {
+                            "staging entries are fresh and owned"
+                        },
+                    )
+                    .with_details(json!({"staging": staging})),
+                );
+            }
+        }
+        Err(error) => checks.push(DoctorCheck::fail_summary(
+            "evidence.staging",
+            "evidence",
+            error.code,
+            error.message,
+            "inspect staging directory permissions",
+        )),
     }
-    let markers = evidence_ops::pending_cleanup_markers(&inner.roots.evidence_root);
-    if markers.is_empty() {
-        checks.push(
+    match evidence_ops::pending_cleanup_markers(&inner.roots.evidence_root) {
+        Ok(markers) if markers.is_empty() => checks.push(
             DoctorCheck::pass("evidence.cleanup", "evidence", "no pending cleanup markers")
                 .with_details(json!({"pending_cleanup_markers": 0})),
-        );
-    } else {
-        checks.push(
+        ),
+        Ok(markers) => checks.push(
             DoctorCheck::fail_summary(
                 "evidence.cleanup",
                 "evidence",
@@ -529,7 +586,14 @@ pub(crate) fn handle_doctor_named(
                 "pending_cleanup_markers": markers.len(),
                 "markers": markers,
             })),
-        );
+        ),
+        Err(error) => checks.push(DoctorCheck::fail_summary(
+            "evidence.cleanup",
+            "evidence",
+            error.code,
+            error.message,
+            "inspect pending-cleanup directory permissions",
+        )),
     }
     match inner.daemon_log.tail(50) {
         Ok(lines) => checks.push(
@@ -640,7 +704,11 @@ pub(crate) fn handle_doctor_named(
             "recovery.state",
             "runtime",
             error.code,
-            error.message,
+            format!(
+                "{} ({})",
+                error.message,
+                inner.roots.journal_path().display()
+            ),
             "inspect journal state and restore write access before retrying",
         )),
     }
@@ -702,18 +770,21 @@ pub(crate) fn handle_doctor_named(
             "mode",
             "protected login-quorum profile validation requires the macOS login session",
         ),
+        (
+            "protected.label_catalog",
+            "security",
+            "protected-label catalog validation requires the macOS host policy catalog",
+        ),
     ] {
         checks.push(DoctorCheck::not_checked(id, category, message));
     }
-    let failed_runs = evidence_ops::latest_failed_runs(&inner.roots.evidence_root, 10);
-    if failed_runs.is_empty() {
-        checks.push(DoctorCheck::pass(
+    match evidence_ops::latest_failed_runs(&inner.roots.evidence_root, 10) {
+        Ok(failed_runs) if failed_runs.is_empty() => checks.push(DoctorCheck::pass(
             "runs.recent_failed",
             "runs",
             "no recent failed/error/incomplete runs",
-        ));
-    } else {
-        checks.push(
+        )),
+        Ok(failed_runs) => checks.push(
             DoctorCheck::warn(
                 "runs.recent_failed",
                 "runs",
@@ -725,7 +796,14 @@ pub(crate) fn handle_doctor_named(
                 None,
             )
             .with_details(json!({"runs": failed_runs})),
-        );
+        ),
+        Err(error) => checks.push(DoctorCheck::fail_summary(
+            "runs.recent_failed",
+            "runs",
+            error.code,
+            error.message,
+            "inspect evidence metadata readability",
+        )),
     }
     let mut fixes = Vec::new();
     if fix {
