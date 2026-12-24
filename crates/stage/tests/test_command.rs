@@ -23,6 +23,14 @@ struct Env {
     secret_value: String,
 }
 
+impl Drop for Env {
+    fn drop(&mut self) {
+        if self.root.exists() {
+            stage_core::error::best_effort(fs::remove_dir_all(&self.root), "test_command.env");
+        }
+    }
+}
+
 impl Env {
     fn new(name: &str) -> Self {
         let seq = COUNTER.fetch_add(1, Ordering::SeqCst);

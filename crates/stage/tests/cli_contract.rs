@@ -13,7 +13,31 @@ fn binary() -> &'static str {
     env!("CARGO_BIN_EXE_stage")
 }
 
-fn temp_root(name: &str) -> PathBuf {
+/// Owns a per-test root and removes it on drop, including when a test panics.
+struct TempRoot(PathBuf);
+
+impl std::ops::Deref for TempRoot {
+    type Target = PathBuf;
+    fn deref(&self) -> &PathBuf {
+        &self.0
+    }
+}
+
+impl AsRef<Path> for TempRoot {
+    fn as_ref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempRoot {
+    fn drop(&mut self) {
+        if self.0.exists() {
+            stage_core::error::best_effort(fs::remove_dir_all(&self.0), "cli_contract.temp_root");
+        }
+    }
+}
+
+fn temp_root(name: &str) -> TempRoot {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_nanos())
@@ -24,6 +48,7 @@ fn temp_root(name: &str) -> PathBuf {
         std::process::id()
     ));
     fs::create_dir_all(root.join("config")).expect("temp root");
+    let root = TempRoot(root);
     fs::write(
         root.join("config/stage.toml"),
         format!(
@@ -1455,4 +1480,10 @@ fn broken_stagefile_fails_commands_that_do_not_own_the_manifest() {
     let code_text = value["errors"][0]["code"].as_str().unwrap_or("");
     assert!(code_text.starts_with("config."), "{stdout}");
     cleanup(&root);
+}
+
+impl AsRef<std::ffi::OsStr> for TempRoot {
+    fn as_ref(&self) -> &std::ffi::OsStr {
+        self.0.as_os_str()
+    }
 }
