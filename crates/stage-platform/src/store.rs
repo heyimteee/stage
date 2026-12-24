@@ -682,22 +682,90 @@ fn open_lock_file_inner(path: &Path) -> Result<File, StageError> {
         .unwrap_or_else(|| Path::new("."));
     let expected_uid = crate::unix::current_uid()?;
     ensure_checked_private_dir_tree(parent, expected_uid)?;
-    let existed = std::fs::symlink_metadata(path).is_ok();
-    let mut options = OpenOptions::new();
-    options.read(true).write(true).create(true);
+    let file_name = path
+        .file_name()
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| {
+            io_error(
+                "open lock file",
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("lock path '{}' has no file name", path.display()),
+                ),
+            )
+        })?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-        options.custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits());
-    }
-    crate::test_io::record_open();
-    let file = options
-        .open(path)
-        .map_err(|error| io_error("open lock file", error))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+
+        let mut parent_options = OpenOptions::new();
+        parent_options.read(true).custom_flags(
+            nix::fcntl::OFlag::O_DIRECTORY.bits()
+                | nix::fcntl::OFlag::O_NOFOLLOW.bits()
+                | nix::fcntl::OFlag::O_CLOEXEC.bits(),
+        );
+        let parent_file = parent_options
+            .open(parent)
+            .map_err(|error| io_error("open lock parent directory", error))?;
+        let parent_metadata = parent_file
+            .metadata()
+            .map_err(|error| io_error("fstat lock parent directory", error))?;
+        let parent_mode = parent_metadata.permissions().mode() & 0o777;
+        if !parent_metadata.file_type().is_dir()
+            || parent_metadata.uid() != expected_uid
+            || parent_mode != 0o700
+        {
+            return Err(io_error(
+                "verify lock parent directory ownership/mode",
+                std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!(
+                        "lock parent '{}' must be a 0700 directory owned by uid {expected_uid} (found mode {parent_mode:04o} uid {})",
+                        parent.display(),
+                        parent_metadata.uid()
+                    ),
+                ),
+            ));
+        }
+
+        let no_create = nix::fcntl::OFlag::O_RDWR
+            | nix::fcntl::OFlag::O_CLOEXEC
+            | nix::fcntl::OFlag::O_NOFOLLOW;
+        crate::test_io::record_open();
+        let (file, existed) = match nix::fcntl::openat(
+            &parent_file,
+            file_name,
+            no_create,
+            nix::sys::stat::Mode::empty(),
+        ) {
+            Ok(fd) => (File::from(fd), true),
+            Err(nix::errno::Errno::ENOENT) => {
+                let create_flags =
+                    no_create | nix::fcntl::OFlag::O_CREAT | nix::fcntl::OFlag::O_EXCL;
+                match nix::fcntl::openat(
+                    &parent_file,
+                    file_name,
+                    create_flags,
+                    nix::sys::stat::Mode::from_bits_truncate(0o600),
+                ) {
+                    Ok(fd) => (File::from(fd), false),
+                    Err(nix::errno::Errno::EEXIST) => {
+                        let fd = nix::fcntl::openat(
+                            &parent_file,
+                            file_name,
+                            no_create,
+                            nix::sys::stat::Mode::empty(),
+                        )
+                        .map_err(|error| io_error("open lock file", std::io::Error::from(error)))?;
+                        (File::from(fd), true)
+                    }
+                    Err(error) => {
+                        return Err(io_error("create lock file", std::io::Error::from(error)))
+                    }
+                }
+            }
+            Err(error) => return Err(io_error("open lock file", std::io::Error::from(error))),
+        };
         let metadata = file
             .metadata()
             .map_err(|error| io_error("fstat lock file", error))?;
@@ -715,12 +783,21 @@ fn open_lock_file_inner(path: &Path) -> Result<File, StageError> {
                 ),
             ));
         }
+        if !existed {
+            durable::observe("store.open_lock_file", DurableWriteClass::Authoritative)
+                .map_err(|error| io_error("open lock file", error))?;
+        }
+        Ok(file)
     }
-    if !existed {
-        durable::observe("store.open_lock_file", DurableWriteClass::Authoritative)
-            .map_err(|error| io_error("open lock file", error))?;
+    #[cfg(not(unix))]
+    {
+        let _ = (file_name, expected_uid);
+        Err(StageError::new(
+            ErrorCode::CapabilityModeUnavailable,
+            Phase::Preflight,
+            "lock file operations require a Unix host",
+        ))
     }
-    Ok(file)
 }
 
 /// Functions in this module that own durable writes and emit exactly one observation per write.

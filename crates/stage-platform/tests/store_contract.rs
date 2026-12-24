@@ -119,6 +119,12 @@ fn lock_exclusive_requires_checked_private_parent_and_regular_owner_only_file() 
 
     let private = root.join("private");
     store::create_private_dir_checked(&private, uid).unwrap();
+    let parent_link = root.join("parent-link");
+    symlink(&private, &parent_link).unwrap();
+    assert!(
+        store::lock_exclusive(&parent_link.join("via-link.lock")).is_err(),
+        "symlink lock parent must be refused via openat/O_NOFOLLOW"
+    );
     let target = private.join("target");
     fs::write(&target, b"target").unwrap();
     fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
