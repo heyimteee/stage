@@ -22,10 +22,14 @@ fn state_runtime_root() -> PathBuf {
 }
 
 /// Short per-uid runtime root used as the macOS default when XDG_RUNTIME_DIR is unset.
+/// `/private/tmp` is the real sticky directory behind macOS's `/tmp` symlink, so the
+/// private-dir primitive never has to follow a symlink while validating it.
 pub fn short_socket_runtime_root(uid: u32) -> PathBuf {
-    PathBuf::from("/tmp")
-        .join(format!("stage-{uid}"))
-        .join("stage")
+    #[cfg(target_os = "macos")]
+    let base = PathBuf::from("/private/tmp");
+    #[cfg(not(target_os = "macos"))]
+    let base = PathBuf::from("/tmp");
+    base.join(format!("stage-{uid}")).join("stage")
 }
 
 /// Optional explicit socket override from the caller environment.
@@ -77,7 +81,15 @@ mod tests {
     fn short_macos_runtime_root_keeps_socket_paths_under_the_sun_path_limit() {
         let root = short_socket_runtime_root(501);
         let socket = stage_core::api::control_socket_path(&root);
-        assert_eq!(socket, PathBuf::from("/tmp/stage-501/stage/control.sock"));
+        let expected_base = if cfg!(target_os = "macos") {
+            "/private/tmp"
+        } else {
+            "/tmp"
+        };
+        assert_eq!(
+            socket,
+            PathBuf::from(format!("{expected_base}/stage-501/stage/control.sock"))
+        );
         assert!(validate_socket_path(&socket).is_ok());
         let too_long = PathBuf::from("/tmp")
             .join("x".repeat(120))
