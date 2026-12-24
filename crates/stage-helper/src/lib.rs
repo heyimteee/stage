@@ -619,7 +619,12 @@ pub fn ensure_private_state_dir(config: &HelperConfig) -> Result<()> {
 }
 
 pub fn approvals_store_path(state_dir: &Path) -> PathBuf {
-    state_dir.join("helper-approvals.json")
+    stage_core::helper::helper_approval_store_path(state_dir)
+}
+
+fn lock_approval_store(state_dir: &Path) -> Result<stage_platform::store::LockGuard> {
+    stage_platform::store::lock_exclusive(&stage_core::helper::helper_approval_lock_path(state_dir))
+        .map_err(stage_failure)
 }
 
 pub fn baseline_path(state_dir: &Path, uid: u32) -> PathBuf {
@@ -1318,6 +1323,10 @@ pub fn handle_channel_request(
             if helper_requires_approval(&op) {
                 let request = HelperApprovalRequest::from_plan(&op, &plan, now);
                 let path = approvals_store_path(state_dir_for(config));
+                let _lock = match lock_approval_store(state_dir_for(config)) {
+                    Ok(lock) => lock,
+                    Err(error) => return failure_from_error(error),
+                };
                 let mut store = match read_approval_store(&path) {
                     Ok(store) => store,
                     Err(error) => return failure_from_error(error),
@@ -1330,6 +1339,7 @@ pub fn handle_channel_request(
                 if let Err(error) = write_approval_store(&path, &store) {
                     return failure_from_error(error);
                 }
+                drop(_lock);
                 approval_digest = Some(request.digest.clone());
                 approval_request = Some(request);
             }
@@ -1365,6 +1375,10 @@ pub fn handle_channel_request(
             let binding_digest = helper_op_binding_digest(&op);
             if helper_requires_approval(&op) {
                 let path = approvals_store_path(state_dir_for(config));
+                let _lock = match lock_approval_store(state_dir_for(config)) {
+                    Ok(lock) => lock,
+                    Err(error) => return failure_from_error(error),
+                };
                 let mut store = match read_approval_store(&path) {
                     Ok(store) => store,
                     Err(error) => return failure_from_error(error),
@@ -1375,6 +1389,7 @@ pub fn handle_channel_request(
                 if let Err(error) = write_approval_store(&path, &store) {
                     return failure_from_error(error);
                 }
+                drop(_lock);
             }
             let (outputs, detail) =
                 match execute_channel_op(host, &op, &plan, state_dir_for(config), now) {

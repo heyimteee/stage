@@ -940,6 +940,67 @@ fn approve_refuses_tampered_stored_summary_effects_argv_or_expiry() {
 }
 
 #[test]
+fn approve_flocks_store_across_root_read_modify_write_and_never_unlinks_lock() {
+    let root = TempRoot::new("approve-lock");
+    let state_dir = root.join("state");
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::create_dir_all(&state_dir).unwrap();
+    std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let uid = stage_platform::unix::current_uid().unwrap();
+    let op = stage_core::helper::HelperOp::RemoveStageAccount {
+        account: String::from("stageaccount"),
+        uid: 503,
+    };
+    let plan = stage_core::helper::preview_helper_op(op.clone(), 1_000, None).unwrap();
+    let pending = stage_core::helper::HelperApprovalRequest::from_plan(&op, &plan, 1_000);
+    let digest = pending.digest.clone();
+    let store_path = state_dir.join("helper-approvals.json");
+    let store = stage_core::helper::HelperApprovalStore {
+        schema_version: 1,
+        records: Vec::new(),
+        pending: vec![pending],
+    };
+    std::fs::write(&store_path, serde_json::to_string_pretty(&store).unwrap()).unwrap();
+    std::fs::set_permissions(&store_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let lock_path = stage_core::helper::helper_approval_lock_path(&state_dir);
+    let held = stage_platform::store::lock_exclusive(&lock_path).unwrap();
+    let state_thread = state_dir.clone();
+    let digest_thread = digest.clone();
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (result_tx, result_rx) = std::sync::mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        started_tx.send(()).unwrap();
+        let result = stage_install::approve_digest_in_state_dir(
+            &state_thread,
+            &digest_thread,
+            501,
+            1_000,
+            uid,
+        );
+        result_tx.send(result).unwrap();
+    });
+    started_rx.recv().unwrap();
+    assert!(
+        result_rx
+            .recv_timeout(std::time::Duration::from_millis(100))
+            .is_err(),
+        "root approve must block while the approval store flock is held"
+    );
+    drop(held);
+    let result = result_rx
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .expect("approve completes after lock release")
+        .unwrap();
+    assert_eq!(result["verb"], "approve");
+    handle.join().unwrap();
+    let after: stage_core::helper::HelperApprovalStore =
+        serde_json::from_str(&std::fs::read_to_string(&store_path).unwrap()).unwrap();
+    assert_eq!(after.records.len(), 1);
+    assert!(after.pending.is_empty());
+    assert!(lock_path.exists(), "approval lock file is never unlinked");
+}
+
+#[test]
 fn explicit_config_layout_check_requires_root_owned_read_only_metadata() {
     let root = TempRoot::new("explicit-layout");
     let config = fixture_config(&root);

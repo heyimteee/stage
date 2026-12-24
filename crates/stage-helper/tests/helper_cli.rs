@@ -1189,6 +1189,61 @@ fn channel_absence_verification_pre_observes_configured_account_and_bound_uid() 
 }
 
 #[test]
+fn helper_channel_plan_and_execute_updates_flock_the_approval_store() {
+    let root = short_root("approval-lock");
+    let config = test_config(&root);
+    let host = FakeHost::new(true, 0);
+    host.add_account("stageaccount", 502, false);
+    let op = HelperOp::RemoveStageAccount {
+        account: String::from("stageaccount"),
+        uid: 502,
+    };
+    let lock_path = stage_core::helper::helper_approval_lock_path(&config.state_dir);
+    if let Some(parent) = lock_path.parent() {
+        stage_platform::store::create_private_dir_checked(parent, 1000).unwrap();
+    }
+    let held = stage_platform::store::lock_exclusive(&lock_path).unwrap();
+    let config_thread = config.clone();
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (result_tx, result_rx) = std::sync::mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        let host = FakeHost::new(true, 0);
+        host.add_account("stageaccount", 502, false);
+        started_tx.send(()).unwrap();
+        let result = handle_channel_request(
+            request(HelperChannelAction::Plan { op }),
+            &config_thread,
+            &host,
+            1000,
+        );
+        result_tx.send(result).unwrap();
+    });
+    started_rx.recv().unwrap();
+    assert!(
+        result_rx
+            .recv_timeout(std::time::Duration::from_millis(100))
+            .is_err(),
+        "approval store update must block while the store flock is held"
+    );
+    drop(held);
+    let response = result_rx
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .expect("plan completes after lock release");
+    assert!(response.ok, "{response:?}");
+    handle.join().unwrap();
+    let store: HelperApprovalStore = serde_json::from_str(
+        &std::fs::read_to_string(stage_core::helper::helper_approval_store_path(
+            &config.state_dir,
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(store.pending.len(), 1);
+    assert!(lock_path.exists(), "approval lock file is never unlinked");
+    cleanup(&root);
+}
+
+#[test]
 fn helper_tool_output_parsers_reject_empty_malformed_and_truncated_outputs() {
     for (name, payload) in [
         ("empty", ""),

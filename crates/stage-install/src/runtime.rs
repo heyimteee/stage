@@ -430,12 +430,20 @@ fn verify_existing_private_state_dir(
     Ok(())
 }
 
+fn lock_approval_store_checked(
+    state_dir: &Path,
+    expected_dir_uid: u32,
+) -> Result<stage_platform::store::LockGuard, StageError> {
+    verify_existing_private_state_dir(state_dir, expected_dir_uid)?;
+    stage_platform::store::lock_exclusive(&stage_core::helper::helper_approval_lock_path(state_dir))
+}
+
 fn read_approval_store_checked(
     state_dir: &Path,
     expected_dir_uid: u32,
 ) -> Result<stage_core::helper::HelperApprovalStore, StageError> {
     verify_existing_private_state_dir(state_dir, expected_dir_uid)?;
-    let path = state_dir.join("helper-approvals.json");
+    let path = stage_core::helper::helper_approval_store_path(state_dir);
     match std::fs::read_to_string(&path) {
         Ok(text) => serde_json::from_str::<stage_core::helper::HelperApprovalStore>(&text).map_err(
             |error| {
@@ -463,7 +471,7 @@ fn write_approval_store_checked(
     store: &stage_core::helper::HelperApprovalStore,
 ) -> Result<(), StageError> {
     stage_platform::store::create_private_dir_checked(state_dir, expected_dir_uid)?;
-    let path = state_dir.join("helper-approvals.json");
+    let path = stage_core::helper::helper_approval_store_path(state_dir);
     let mut text = serde_json::to_string_pretty(store).map_err(|error| {
         StageError::new(
             ErrorCode::HarnessInternalError,
@@ -478,6 +486,16 @@ fn write_approval_store_checked(
 /// Load the pending request persisted by the helper's read-only Plan action. The installer refuses
 /// to approve a bare digest with no matching current-policy, unexpired pending plan.
 pub fn load_pending_approval_request_in_state_dir(
+    state_dir: &Path,
+    digest: &str,
+    now_unix: u64,
+    expected_dir_uid: u32,
+) -> Result<stage_core::helper::HelperApprovalRequest, StageError> {
+    let _lock = lock_approval_store_checked(state_dir, expected_dir_uid)?;
+    load_pending_approval_request_locked(state_dir, digest, now_unix, expected_dir_uid)
+}
+
+fn load_pending_approval_request_locked(
     state_dir: &Path,
     digest: &str,
     now_unix: u64,
@@ -560,8 +578,9 @@ pub fn approve_digest_in_state_dir(
     now_unix: u64,
     expected_dir_uid: u32,
 ) -> Result<serde_json::Value, StageError> {
+    let _lock = lock_approval_store_checked(state_dir, expected_dir_uid)?;
     let request =
-        load_pending_approval_request_in_state_dir(state_dir, digest, now_unix, expected_dir_uid)?;
+        load_pending_approval_request_locked(state_dir, digest, now_unix, expected_dir_uid)?;
     let digest = request.digest.clone();
     let mut store = read_approval_store_checked(state_dir, expected_dir_uid)?;
     let id = format!("apr-approve-{now_unix}-{}", store.records.len() + 1);
@@ -581,6 +600,7 @@ pub fn approve_digest_in_state_dir(
         });
     store.pending.retain(|pending| pending.digest != digest);
     write_approval_store_checked(state_dir, expected_dir_uid, &store)?;
+    drop(_lock);
     Ok(json!({
         "verb": "approve",
         "digest": digest,
