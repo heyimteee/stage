@@ -2667,6 +2667,9 @@ fn rule_redactor_constructor(_repo: &Repo, file: &RepoFile) -> Vec<String> {
                     .map(|segment| segment.ident.to_string())
                     .collect();
                 let last = segments.last().map(String::as_str).unwrap_or("");
+                if matches!(last, "redact_value" | "redact_str") {
+                    self.findings.insert(format!("redactor-constructor:{last}"));
+                }
                 let receiver_is_redactor = segments
                     .iter()
                     .rev()
@@ -3317,7 +3320,7 @@ mod durable_policy_tests {
         let bad = RepoFile {
             path: String::from("crates/staged/src/daemon.rs"),
             text: String::from(
-                "fn x() { let _ = stage_core::redact::Redactor::from_env(); let _ = Redactor::new(vec![], vec![]); let _ = boundary_redactor(); crate::config::load_with_redactor(None); }",
+                "fn x() { let _ = stage_core::redact::Redactor::from_env(); let _ = Redactor::new(vec![], vec![]); let _ = boundary_redactor(); crate::config::load_with_redactor(None); let _ = redact_value(&v, \"u\", \"/h\"); let _ = stage_core::redact::redact_str(\"t\", \"u\", \"/h\"); }",
             ),
         };
         let findings = rule_redactor_constructor(&repo, &bad);
@@ -3327,6 +3330,8 @@ mod durable_policy_tests {
                 String::from("redactor-constructor:boundary_redactor"),
                 String::from("redactor-constructor:from_env"),
                 String::from("redactor-constructor:new"),
+                String::from("redactor-constructor:redact_str"),
+                String::from("redactor-constructor:redact_value"),
             ],
             "constructing or falling back to a redactor outside wiring must be flagged"
         );

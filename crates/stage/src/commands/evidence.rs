@@ -149,8 +149,9 @@ pub(crate) fn cmd_evidence(
                 }
             };
             if format == "json" {
-                let bundle = build_export_bundle(&config, id_or_path, *include_events, now_unix)
-                    .map_err(|error| {
+                let bundle =
+                    build_export_bundle(&config, id_or_path, *include_events, now_unix, redactor)
+                        .map_err(|error| {
                         StageError::new(
                             ErrorCode::ConfigBundleMissing,
                             Phase::Report,

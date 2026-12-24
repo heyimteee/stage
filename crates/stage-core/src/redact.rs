@@ -662,14 +662,6 @@ pub fn redact_envelope_value(redactor: &Redactor, value: Value) -> Value {
     scrubbed
 }
 
-pub fn redact_value(value: &Value, console_user: &str, home_dir: &str) -> Value {
-    Redactor::for_single_user(console_user, home_dir).scrub_value(value)
-}
-
-pub fn redact_str(text: &str, console_user: &str, home_dir: &str) -> String {
-    Redactor::for_single_user(console_user, home_dir).scrub_str(text)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
