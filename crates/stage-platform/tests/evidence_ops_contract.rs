@@ -1816,3 +1816,37 @@ fn export_write_pass_rejects_same_length_content_change_after_measure() {
     drop(root);
     TempRoot::check_no_leaks();
 }
+
+#[test]
+fn ndjson_tail_reads_only_the_end_of_a_large_log() {
+    let root = temp_root("ndjson-tail");
+    let log = root.join("big.ndjson");
+    let mut text = String::new();
+    for index in 0..60_000u32 {
+        text.push_str(&format!(
+            "{{\"n\":{index},\"pad\":\"{}\"}}\n",
+            "x".repeat(60)
+        ));
+    }
+    // Far larger than the read bound would allow if the whole file were read.
+    for _ in 0..4 {
+        text.push_str(&text.clone());
+    }
+    assert!(text.len() as u64 > 2 * stage_platform::evidence_ops::NDJSON_TAIL_MAX_BYTES);
+    text.push_str("{\"n\":\"last\"}\n");
+    fs::write(&log, &text).unwrap();
+    let tail = stage_platform::evidence_ops::read_ndjson_tail(&log, 3).unwrap();
+    assert_eq!(tail.len(), 3);
+    assert_eq!(tail[2]["n"], "last");
+    assert_eq!(tail[1]["n"], 59_999);
+    // A tail that cannot fit the bound is an error, not a shorter answer.
+    let huge_line = root.join("huge-line.ndjson");
+    let big = format!(
+        "{{\"x\":\"{}\"}}\n",
+        "y".repeat(stage_platform::evidence_ops::NDJSON_TAIL_MAX_BYTES as usize + 10)
+    );
+    fs::write(&huge_line, big).unwrap();
+    assert!(stage_platform::evidence_ops::read_ndjson_tail(&huge_line, 1).is_err());
+    drop(root);
+    TempRoot::check_no_leaks();
+}

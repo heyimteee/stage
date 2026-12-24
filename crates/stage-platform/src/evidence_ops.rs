@@ -2574,20 +2574,66 @@ pub fn stale_staging_dirs(
     Ok(out)
 }
 
-/// Read the tail of an NDJSON log file bounded to `max_lines`.
+/// Upper bound on bytes read from the end of a log to produce a tail.
+pub const NDJSON_TAIL_MAX_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Read the tail of an NDJSON log file bounded to `max_lines`, seeking from the end so the
+/// cost is independent of the log size. A tail that does not fit in
+/// [`NDJSON_TAIL_MAX_BYTES`] is an error, not a silently shorter tail.
 pub fn read_ndjson_tail(path: &Path, max_lines: usize) -> Result<Vec<Value>, StageError> {
-    let text = match fs::read_to_string(path) {
-        Ok(text) => text,
+    use std::io::{Read, Seek, SeekFrom};
+    let wanted = max_lines.max(1);
+    let mut file = match fs::File::open(path) {
+        Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(io_error(format!("read log {}: {error}", path.display()))),
     };
+    let len = file
+        .metadata()
+        .map_err(|error| io_error(format!("stat log {}: {error}", path.display())))?
+        .len();
+    let mut start = len;
+    let mut buffer: Vec<u8> = Vec::new();
+    const CHUNK: u64 = 64 * 1024;
+    loop {
+        // Non-empty lines found so far, excluding the first (possibly partial) one unless
+        // the whole file has been read.
+        let newlines = buffer.iter().filter(|byte| **byte == b'\n').count();
+        if start == 0 || newlines > wanted + 1 {
+            break;
+        }
+        if len - start >= NDJSON_TAIL_MAX_BYTES {
+            return Err(io_error(format!(
+                "log {} tail exceeds the {NDJSON_TAIL_MAX_BYTES}-byte read bound",
+                path.display()
+            )));
+        }
+        let step = CHUNK.min(start);
+        start -= step;
+        file.seek(SeekFrom::Start(start))
+            .map_err(|error| io_error(format!("seek log {}: {error}", path.display())))?;
+        let mut chunk = vec![0u8; step as usize];
+        file.read_exact(&mut chunk)
+            .map_err(|error| io_error(format!("read log {}: {error}", path.display())))?;
+        chunk.extend_from_slice(&buffer);
+        buffer = chunk;
+    }
+    let mut text = std::str::from_utf8(&buffer)
+        .map_err(|error| io_error(format!("read log {}: {error}", path.display())))?;
+    if start > 0 {
+        // The window begins mid-line: drop the partial first line.
+        text = match text.find('\n') {
+            Some(index) => &text[index + 1..],
+            None => "",
+        };
+    }
     let lines: Vec<&str> = text
         .lines()
         .filter(|line| !line.trim().is_empty())
         .collect();
-    let start = lines.len().saturating_sub(max_lines.max(1));
+    let first = lines.len().saturating_sub(wanted);
     let mut out = Vec::new();
-    for line in &lines[start..] {
+    for line in &lines[first..] {
         if let Ok(value) = serde_json::from_str::<Value>(line) {
             out.push(value);
         } else {
