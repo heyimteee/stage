@@ -73,6 +73,142 @@ fn run(root: &Path, args: &[&str]) -> (i32, Value, String, String) {
     run_with_env(root, args, &[])
 }
 
+fn assert_mode_status_contract(mode: &Value) {
+    let status = mode["status"].as_str().expect("mode status");
+    let available = mode["available"].as_bool().expect("mode available");
+    let reason = mode["reason"].as_str();
+    let reason_code = mode["reason_code"].as_str();
+    assert_eq!(available, status == "available", "{mode}");
+    match status {
+        "available" => {
+            assert!(reason_code.is_none(), "{mode}");
+            assert!(reason.is_none(), "{mode}");
+        }
+        "unavailable" => {
+            assert!(reason_code.is_some(), "{mode}");
+            assert!(
+                reason.is_some_and(|text| !text.is_empty()),
+                "unavailable mode must carry a reason: {mode}"
+            );
+        }
+        "unprobed" => {
+            assert!(reason_code.is_none(), "{mode}");
+            assert!(
+                reason.is_some_and(|text| !text.is_empty()),
+                "unprobed mode must carry a reason: {mode}"
+            );
+        }
+        other => panic!("unknown mode status {other}: {mode}"),
+    }
+}
+
+fn assert_full_sip_capability(mode: &Value) {
+    let sip = &mode["sip"];
+    let observed = sip["observed"].as_bool().expect("sip observed");
+    let posture = sip["posture"].as_str().expect("sip posture");
+    let cap = &mode["capabilities"]["full-sip"];
+    if observed {
+        match posture {
+            "full" => {
+                assert_eq!(cap["status"], "available", "{cap}");
+                assert_eq!(cap["fidelity"], "native", "{cap}");
+                assert_eq!(cap["observation_source"], "host_probe", "{cap}");
+                assert_eq!(cap["expected_fidelity"], Value::Null, "{cap}");
+                assert!(cap["reason"].is_null(), "{cap}");
+            }
+            "unknown" => {
+                assert_eq!(cap["status"], "unprobed", "{cap}");
+                assert_eq!(cap["fidelity"], Value::Null, "{cap}");
+                assert_eq!(cap["observation_source"], Value::Null, "{cap}");
+                assert!(
+                    cap["reason"].as_str().is_some_and(|text| !text.is_empty()),
+                    "{cap}"
+                );
+            }
+            other => {
+                assert!(
+                    matches!(other, "custom_without_fs" | "custom_other" | "disabled"),
+                    "{mode}"
+                );
+                assert_eq!(cap["status"], "unavailable", "{cap}");
+                assert_eq!(cap["fidelity"], Value::Null, "{cap}");
+                assert_eq!(cap["observation_source"], "host_probe", "{cap}");
+                assert_eq!(cap["expected_fidelity"], Value::Null, "{cap}");
+                assert!(
+                    cap["reason"].as_str().is_some_and(|text| !text.is_empty()),
+                    "{cap}"
+                );
+            }
+        }
+    } else {
+        assert_eq!(posture, "unknown", "{mode}");
+        assert_eq!(cap["status"], "unprobed", "{cap}");
+        assert_eq!(cap["fidelity"], Value::Null, "{cap}");
+        assert_eq!(cap["expected_fidelity"], "native", "{cap}");
+        assert_eq!(cap["observation_source"], Value::Null, "{cap}");
+    }
+}
+
+fn assert_modes_probe_contract(report: &Value) -> bool {
+    let probed = report["probed"].as_bool().expect("probed bool");
+    let modes = report["modes"].as_array().expect("modes array");
+    for mode in modes {
+        assert_mode_status_contract(mode);
+        let sip = &mode["sip"];
+        let observed = sip["observed"].as_bool().expect("sip observed");
+        let posture = sip["posture"].as_str().expect("sip posture");
+        if probed {
+            assert!(observed, "probed mode must carry observed SIP: {mode}");
+            assert!(
+                matches!(
+                    posture,
+                    "full" | "custom_without_fs" | "custom_other" | "disabled"
+                ),
+                "probed mode must carry a valid observed SIP posture: {mode}"
+            );
+        } else {
+            assert!(!observed, "{mode}");
+            assert_eq!(posture, "unknown", "{mode}");
+        }
+        assert_full_sip_capability(mode);
+    }
+    probed
+}
+
+fn assert_plan_probe_contract(probe: &Value) -> bool {
+    let probed = probe["probed"].as_bool().expect("probed bool");
+    let sip = &probe["sip_posture"];
+    if probed {
+        assert_eq!(sip["state"], "observed", "{sip}");
+        assert_eq!(sip["source"], "host_probe", "{sip}");
+        assert!(
+            matches!(
+                sip["value"].as_str(),
+                Some("full" | "custom_without_fs" | "custom_other" | "disabled")
+            ),
+            "probed mode must carry a valid observed SIP posture: {sip}"
+        );
+    } else {
+        assert_eq!(sip["state"], "unprobed", "{sip}");
+    }
+    for mode in probe["modes"].as_array().expect("probe modes") {
+        assert_mode_status_contract(mode);
+        assert_full_sip_capability(mode);
+        let observed = mode["sip"]["observed"]
+            .as_bool()
+            .expect("probe mode sip observed");
+        assert_eq!(observed, probed, "{mode}");
+        if !probed && mode["mode"] == "bare" {
+            assert_eq!(mode["status"], "unprobed", "{mode}");
+            assert!(
+                mode["reason"].as_str().is_some_and(|text| !text.is_empty()),
+                "{mode}"
+            );
+        }
+    }
+    probed
+}
+
 fn write_fixture(root: &Path) {
     fs::create_dir_all(root.join("tests")).expect("tests dir");
     fs::create_dir_all(root.join("fixtures/home")).expect("fixtures dir");
@@ -125,7 +261,7 @@ fn modes_json_reports_closed_catalog_metadata_availability_and_reasons() {
     let result = &value["result"];
     assert_eq!(result["schema_version"], 1);
     assert_eq!(result["capability_catalog_version"], "1");
-    assert_eq!(result["probed"], false);
+    let probed = assert_modes_probe_contract(result);
     let capabilities = result["capabilities"].as_array().expect("capabilities");
     let ids: Vec<&str> = capabilities
         .iter()
@@ -164,8 +300,15 @@ fn modes_json_reports_closed_catalog_metadata_availability_and_reasons() {
     assert_eq!(modes.len(), 3);
     let shadow = modes.iter().find(|mode| mode["id"] == "shadow").unwrap();
     assert_eq!(shadow["available"], false);
-    assert_eq!(shadow["status"], "unprobed");
-    assert_eq!(shadow["reason_code"], Value::Null);
+    if probed {
+        assert!(
+            matches!(shadow["status"].as_str(), Some("unprobed" | "unavailable")),
+            "{shadow}"
+        );
+    } else {
+        assert_eq!(shadow["status"], "unprobed", "{shadow}");
+        assert_eq!(shadow["reason_code"], Value::Null, "{shadow}");
+    }
     assert_eq!(shadow["isolation"]["level"], "console_session");
     assert_eq!(shadow["memory"]["class"], "incremental");
     assert_eq!(shadow["display"]["physical"], true);
@@ -195,18 +338,28 @@ fn modes_json_reports_closed_catalog_metadata_availability_and_reasons() {
     );
 
     let twin = modes.iter().find(|mode| mode["id"] == "twin").unwrap();
-    assert_eq!(twin["available"], false);
-    assert_eq!(twin["status"], "unprobed");
+    if probed {
+        assert_eq!(twin["available"], true, "{twin}");
+        assert_eq!(twin["status"], "available", "{twin}");
+    } else {
+        assert_eq!(twin["available"], false, "{twin}");
+        assert_eq!(twin["status"], "unprobed", "{twin}");
+    }
     assert_eq!(twin["isolation"]["level"], "dedicated_account");
     assert_eq!(twin["display"]["width_pt"], 1800);
     assert_eq!(twin["display"]["height_pt"], 1169);
     assert_eq!(twin["display"]["backing_scale"], 2);
     assert_eq!(twin["display"]["refresh_hz"], 120);
     assert_eq!(twin["memory"]["at_rest_mb"], 0);
-    assert_eq!(twin["capabilities"]["full-sip"]["status"], "unprobed");
+    assert_full_sip_capability(twin);
     assert_eq!(
         twin["capabilities"]["full-sip"]["expected_fidelity"],
-        "native"
+        if twin["capabilities"]["full-sip"]["status"] == "unprobed" {
+            Value::from("native")
+        } else {
+            Value::Null
+        },
+        "{twin}"
     );
     assert_eq!(twin["capabilities"]["physical-panel"]["status"], "unprobed");
     assert_eq!(
@@ -266,8 +419,19 @@ fn modes_json_reports_closed_catalog_metadata_availability_and_reasons() {
 
     let bare = modes.iter().find(|mode| mode["id"] == "bare").unwrap();
     assert_eq!(bare["available"], false);
-    assert_eq!(bare["status"], "unprobed");
-    assert_eq!(bare["reason_code"], Value::Null);
+    let bare_observed = bare["sip"]["observed"].as_bool().unwrap();
+    let bare_posture = bare["sip"]["posture"].as_str().unwrap();
+    let bare_mismatch = bare_observed && !matches!(bare_posture, "unknown" | "custom_without_fs");
+    if bare_mismatch {
+        assert_eq!(bare["status"], "unavailable", "{bare}");
+        assert_eq!(
+            bare["reason_code"], "capability.sip_posture_mismatch",
+            "{bare}"
+        );
+    } else {
+        assert_eq!(bare["status"], "unprobed", "{bare}");
+        assert_eq!(bare["reason_code"], Value::Null, "{bare}");
+    }
     assert_eq!(bare["memory"]["class"], "low");
     assert_eq!(bare["memory"]["target_active_mb"], 550);
     assert_eq!(bare["memory"]["measurement"], "not_measured");
@@ -282,17 +446,33 @@ fn modes_json_reports_closed_catalog_metadata_availability_and_reasons() {
         "emulated"
     );
     for mode in modes {
-        for (_, capability) in mode["capabilities"].as_object().expect("capabilities") {
+        for (id, capability) in mode["capabilities"].as_object().expect("capabilities") {
+            if id == "full-sip" {
+                continue;
+            }
             assert_eq!(capability["status"], "unprobed", "{capability}");
         }
     }
 
+    let expected_bare_code = if bare_mismatch {
+        "capability.sip_posture_mismatch"
+    } else {
+        "capability.mode_unavailable"
+    };
+    let expected_bare_status = if bare_mismatch {
+        "unavailable"
+    } else {
+        "unprobed"
+    };
     let (code, value, _, _) = run(&root, &["modes", "--mode", "bare", "--json"]);
     assert_eq!(code, 7);
     assert_eq!(value["ok"], false);
-    assert_eq!(value["errors"][0]["code"], "capability.mode_unavailable");
+    assert_eq!(value["errors"][0]["code"], expected_bare_code);
     assert_eq!(value["errors"][0]["class"], "capability_failure");
-    assert_eq!(value["result"]["modes"][2]["status"], "unprobed");
+    assert_eq!(
+        value["result"]["modes"][2]["status"], expected_bare_status,
+        "{value}"
+    );
     assert_eq!(value["error_code"], "error");
 
     let (code, value, _, _) = run(&root, &["modes", "--mode", "shadow", "--json"]);
@@ -327,6 +507,7 @@ tests:
     .expect("manifest");
     let (code, value, _, _) = run(&root, &["modes", "--json"]);
     assert_eq!(code, 0);
+    assert_modes_probe_contract(&value["result"]);
     let modes = value["result"]["modes"].as_array().expect("modes");
     let shadow = modes.iter().find(|mode| mode["id"] == "shadow").unwrap();
     assert_eq!(
@@ -349,10 +530,13 @@ tests:
     fs::remove_file(root.join("Stagefile.yaml")).expect("remove manifest");
     let (code, value, _, _) = run(&root, &["modes", "--json"]);
     assert_eq!(code, 0);
-    assert_eq!(value["result"]["probed"], false);
+    assert_modes_probe_contract(&value["result"]);
     let modes = value["result"]["modes"].as_array().expect("modes");
     for mode in modes {
-        for (_, capability) in mode["capabilities"].as_object().expect("capabilities") {
+        for (id, capability) in mode["capabilities"].as_object().expect("capabilities") {
+            if id == "full-sip" {
+                continue;
+            }
             assert_eq!(capability["status"], "unprobed", "{capability}");
             assert_eq!(capability["fidelity"], Value::Null);
             assert_eq!(capability["observation_source"], Value::Null);
@@ -563,8 +747,7 @@ fn plan_lock_frozen_probe_and_hashing_are_deterministic() {
     let (code, probed, _, _) = run(&root, &["plan", "--json", "--probe"]);
     assert_eq!(code, 0);
     assert_eq!(probed["result"]["plan_hash"], hash);
-    assert_eq!(probed["result"]["probe"]["probed"], false);
-    assert_eq!(probed["result"]["probe"]["modes"][2]["status"], "unprobed");
+    assert_plan_probe_contract(&probed["result"]["probe"]);
 
     fs::write(root.join("tests/smoke.sh"), "#!/bin/sh\necho changed\n").expect("change script");
     let (code, stale, _, _) = run(&root, &["plan", "--json", "--frozen"]);
@@ -718,11 +901,29 @@ tests:
     let (code, base, _, _) = run(&root, &["plan", "--mode", "bare", "--json"]);
     assert_eq!(code, 0);
     let (code, probed, _, _) = run(&root, &["plan", "--mode", "bare", "--probe", "--json"]);
-    assert_eq!(code, 0, "{probed}");
-    assert_eq!(probed["result"]["probe"]["probed"], false);
-    assert_eq!(probed["result"]["probe"]["modes"][2]["status"], "unprobed");
-    assert!(probed.get("errors").is_none());
+    assert_plan_probe_contract(&probed["result"]["probe"]);
+    let probe_modes = probed["result"]["probe"]["modes"]
+        .as_array()
+        .expect("probe modes");
+    let bare_probe = probe_modes
+        .iter()
+        .find(|mode| mode["mode"] == "bare")
+        .expect("bare probe entry");
     assert_eq!(probed["result"]["plan_hash"], base["result"]["plan_hash"]);
+    if bare_probe["status"] == "unavailable" {
+        assert_eq!(bare_probe["reason_code"], "capability.sip_posture_mismatch");
+        assert_eq!(code, 7, "{probed}");
+        assert_eq!(probed["ok"], false, "{probed}");
+        assert!(probed["errors"]
+            .as_array()
+            .expect("errors")
+            .iter()
+            .all(|error| error["code"] == "capability.sip_posture_mismatch"));
+    } else {
+        assert_eq!(bare_probe["status"], "unprobed", "{probed}");
+        assert_eq!(code, 0, "{probed}");
+        assert!(probed.get("errors").is_none(), "{probed}");
+    }
 
     let (code, value, _, _) = run(&root, &["plan", "--mode", "nope", "--json"]);
     assert_eq!(code, 2);
@@ -780,8 +981,43 @@ fn doctor_json_is_deterministic_read_only_and_redacted() {
         .as_object()
         .expect("capability summary")
     {
-        for (_, capability) in mode_caps.as_object().expect("mode capabilities") {
-            assert_eq!(capability["status"], "unprobed", "{capability}");
+        for (capability_id, capability) in mode_caps.as_object().expect("mode capabilities") {
+            if capability_id == "full-sip" {
+                match capability["status"].as_str().expect("full-sip status") {
+                    "available" => {
+                        assert_eq!(capability["fidelity"], "native", "{capability}");
+                        assert_eq!(
+                            capability["observation_source"], "host_probe",
+                            "{capability}"
+                        );
+                    }
+                    "unavailable" => {
+                        assert_eq!(capability["fidelity"], Value::Null, "{capability}");
+                        assert_eq!(
+                            capability["observation_source"], "host_probe",
+                            "{capability}"
+                        );
+                        assert!(
+                            capability["reason"]
+                                .as_str()
+                                .is_some_and(|text| !text.is_empty()),
+                            "{capability}"
+                        );
+                    }
+                    "unprobed" => {
+                        assert_eq!(capability["fidelity"], Value::Null, "{capability}");
+                        assert_eq!(
+                            capability["observation_source"],
+                            Value::Null,
+                            "{capability}"
+                        );
+                        assert_eq!(capability["expected_fidelity"], "native", "{capability}");
+                    }
+                    other => panic!("unknown full-sip status {other}: {capability}"),
+                }
+            } else {
+                assert_eq!(capability["status"], "unprobed", "{capability}");
+            }
         }
     }
     let after: Vec<_> = fs::read_dir(&root)
@@ -798,20 +1034,27 @@ fn doctor_json_is_deterministic_read_only_and_redacted() {
     assert_eq!(code, 7);
     assert_eq!(value["ok"], false);
     let error = &value["errors"][0];
-    assert_eq!(error["code"], "capability.mode_unavailable");
-    assert_eq!(error["class"], "capability_failure");
-    assert_eq!(error["retryable"], false);
-    assert_eq!(error["remediation"]["agent_action"], "escalate_human");
-    assert_eq!(error["remediation"]["human_required"], true);
-    assert!(!error["remediation"]["steps"].as_array().unwrap().is_empty());
     let check = value["result"]["checks"]
         .as_array()
         .unwrap()
         .iter()
         .find(|check| check["id"] == "mode.bare")
         .expect("mode.bare check");
+    let bare_status = check["details"]["status"].as_str().expect("bare status");
+    let expected_code = if bare_status == "unprobed" {
+        "capability.mode_unavailable"
+    } else {
+        assert_eq!(bare_status, "unavailable", "{check}");
+        "capability.sip_posture_mismatch"
+    };
+    assert_eq!(error["code"], expected_code);
+    assert_eq!(error["class"], "capability_failure");
+    assert_eq!(error["retryable"], false);
+    assert_eq!(error["remediation"]["agent_action"], "escalate_human");
+    assert_eq!(error["remediation"]["human_required"], true);
+    assert!(!error["remediation"]["steps"].as_array().unwrap().is_empty());
     assert_eq!(check["status"], "fail");
-    assert_eq!(check["code"], "capability.mode_unavailable");
+    assert_eq!(check["code"], expected_code);
     assert_eq!(check["remediation"]["agent_action"], "escalate_human");
     assert_eq!(check["remediation"]["steps"], error["remediation"]["steps"]);
     cleanup(&root);
