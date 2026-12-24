@@ -291,6 +291,74 @@ pub fn write_atomic_user(path: &Path, bytes: &[u8]) -> Result<(), StageError> {
     )
 }
 
+/// Atomically replace a user-requested output file with an explicit mode without chmodding
+/// existing user directories.
+pub fn write_atomic_user_with_mode(path: &Path, bytes: &[u8], mode: u32) -> Result<(), StageError> {
+    durable::tag(
+        "store.write_atomic_user_with_mode",
+        DurableWriteClass::Authoritative,
+        write_atomic_user_with_mode_inner(path, bytes, mode),
+    )
+}
+
+fn write_atomic_user_with_mode_inner(
+    path: &Path,
+    bytes: &[u8],
+    mode: u32,
+) -> Result<(), StageError> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    if !parent.as_os_str().is_empty() && !parent.exists() {
+        fs::create_dir_all(parent).map_err(|error| io_error("create output directory", error))?;
+    }
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| String::from("file"));
+    let tmp = parent.join(format!(
+        ".{file_name}.tmp-{}-{}",
+        std::process::id(),
+        temp_suffix()
+    ));
+    {
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(mode);
+        }
+        crate::test_io::record_open();
+        let mut file = options
+            .open(&tmp)
+            .map_err(|error| io_error("create atomic temp file", error))?;
+        file.write_all(bytes)
+            .map_err(|error| io_error("write atomic temp file", error))?;
+        file.sync_all()
+            .map_err(|error| io_error("sync atomic temp file", error))?;
+        set_file_mode(&file, mode)?;
+    }
+    if let Err(error) = fs::rename(&tmp, path) {
+        if let Err(cleanup) = fs::remove_file(&tmp) {
+            if cleanup.kind() != std::io::ErrorKind::NotFound {
+                return Err(io_error(
+                    &format!("replace atomically: {error}; clean temp: {cleanup}"),
+                    error,
+                ));
+            }
+        }
+        return Err(io_error("replace atomically", error));
+    }
+    if !parent.as_os_str().is_empty() {
+        dir_sync(parent)?;
+    }
+    durable::observe(
+        "store.write_atomic_user_with_mode",
+        DurableWriteClass::Authoritative,
+    )
+    .map_err(|error| io_error("write atomic user file", error))?;
+    Ok(())
+}
+
 fn write_atomic_user_inner(path: &Path, bytes: &[u8]) -> Result<(), StageError> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     if !parent.as_os_str().is_empty() && !parent.exists() {
@@ -612,6 +680,7 @@ pub const DURABLE_PRIMITIVES: &[&str] = &[
     "create_private_dir_checked_inner",
     "write_atomic_private_inner",
     "write_atomic_user_inner",
+    "write_atomic_user_with_mode_inner",
     "append_bytes_private_inner",
     "sync_file_inner",
     "remove_file_if_exists_inner",
