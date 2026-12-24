@@ -14,11 +14,12 @@ use serde_json::json;
 
 use stage_core::error::{ErrorCode, StageError};
 use stage_core::helper::{
-    ensure_protected_labels_enabled, helper_approval_digest, helper_is_mutating, helper_op_account,
-    helper_op_binding_digest, helper_op_kind, helper_op_uid, helper_policy_digest,
-    helper_requires_approval, preview_helper_op_with_baseline, ConsoleIdentity,
-    HelperApprovalRequest, HelperApprovalStore, HelperBaselineRecord, HelperChannelAction,
-    HelperChannelRequest, HelperChannelResponse, HelperOp, HelperPlan, HelperReceipt,
+    ensure_protected_labels_enabled, helper_actions_with_context, helper_approval_digest,
+    helper_is_mutating, helper_op_account, helper_op_binding_digest, helper_op_kind,
+    helper_op_uid, helper_policy_digest, helper_requires_approval,
+    preview_helper_op_with_context, ConsoleIdentity, HelperApprovalRequest, HelperApprovalStore,
+    HelperBaselineRecord, HelperChannelAction, HelperChannelRequest, HelperChannelResponse,
+    HelperOp, HelperPlan, HelperReceipt, HELPER_INTERNAL_PROGRAM,
 };
 use stage_macos::process::{CommandOutput, ProcessRunner};
 
@@ -951,12 +952,199 @@ pub fn validate_execution(op: &HelperOp, outputs: &[String]) -> Result<()> {
     }
     Ok(())
 }
-pub fn execute_channel_op(
+/// Test-only filesystem seam for in-process helper executor tests (enabled by dev-dependencies).
+pub trait HomeResetFs: Send + Sync {
+    fn ensure_private_dir(&self, path: &Path, owner_uid: u32) -> Result<()>;
+    fn create_fresh_private_dir(&self, path: &Path, owner_uid: u32) -> Result<()>;
+    fn rename_path(&self, src: &Path, dst: &Path) -> Result<()>;
+    fn verify_root_trusted_dir(&self, path: &Path) -> Result<()>;
+    fn chown_tree_no_follow(&self, path: &Path, uid: u32, gid: u32) -> Result<()>;
+    fn chmod_dir_no_follow(&self, path: &Path, mode: u32) -> Result<()>;
+    fn remove_tree_no_follow(&self, path: &Path) -> Result<()>;
+}
+
+pub struct SystemHomeResetFs;
+
+impl HomeResetFs for SystemHomeResetFs {
+    fn ensure_private_dir(&self, path: &Path, owner_uid: u32) -> Result<()> {
+        stage_platform::secure_fs::ensure_private_dir(path, owner_uid).map_err(stage_failure)
+    }
+
+    fn create_fresh_private_dir(&self, path: &Path, owner_uid: u32) -> Result<()> {
+        stage_platform::secure_fs::create_fresh_private_dir(path, owner_uid).map_err(stage_failure)
+    }
+
+    fn rename_path(&self, src: &Path, dst: &Path) -> Result<()> {
+        stage_platform::secure_fs::rename_path(src, dst).map_err(stage_failure)
+    }
+
+    fn verify_root_trusted_dir(&self, path: &Path) -> Result<()> {
+        stage_platform::secure_fs::verify_root_trusted_dir(path).map_err(stage_failure)
+    }
+
+    fn chown_tree_no_follow(&self, path: &Path, uid: u32, gid: u32) -> Result<()> {
+        stage_platform::secure_fs::chown_tree_no_follow(path, uid, gid).map_err(stage_failure)
+    }
+
+    fn chmod_dir_no_follow(&self, path: &Path, mode: u32) -> Result<()> {
+        stage_platform::secure_fs::chmod_dir_no_follow(path, mode).map_err(stage_failure)
+    }
+
+    fn remove_tree_no_follow(&self, path: &Path) -> Result<()> {
+        stage_platform::secure_fs::remove_tree_no_follow(path).map_err(stage_failure)
+    }
+}
+
+fn internal_flags(argv: &[String], names: &[&str]) -> Result<Vec<String>> {
+    if argv.len() != 2 + names.len() * 2 {
+        return Err(refusal(format!(
+            "malformed internal helper action argv: {argv:?}"
+        )));
+    }
+    let mut values = Vec::with_capacity(names.len());
+    for (index, name) in names.iter().enumerate() {
+        let flag_index = 2 + index * 2;
+        if argv[flag_index] != *name {
+            return Err(refusal(format!(
+                "internal helper action {argv:?} missing expected flag {name}"
+            )));
+        }
+        values.push(argv[flag_index + 1].clone());
+    }
+    Ok(values)
+}
+
+fn verify_session_logged_out(host: &dyn HelperHost, uid: u32, account: &str) -> Result<()> {
+    let text = run_text(host, &["/bin/ps", "-axo", "uid=,comm="])?;
+    let processes = parse_ps_uid_comm(&text).map_err(|error| {
+        failure(
+            ErrorCode::HostCommandFailed,
+            format!("parse ps output before home reset: {error}"),
+        )
+    })?;
+    for (line_uid, comm) in processes {
+        if line_uid == uid && comm.trim_end().ends_with("/loginwindow") {
+            return Err(failure(
+                ErrorCode::SessionLogoutFailed,
+                format!(
+                    "stage session for {account} (uid {uid}) is still logged in; refusing home reset"
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn execute_home_reset(
+    host: &dyn HelperHost,
+    op: &HelperOp,
+    plan: &HelperPlan,
+    state_dir: &Path,
+    fs: &dyn HomeResetFs,
+) -> Result<Vec<String>> {
+    let expected = helper_actions_with_context(op, None, state_dir, None)?;
+    if plan.details.commands != expected.commands {
+        return Err(refusal(
+            "home reset plan action list does not match the canonical validated plan",
+        ));
+    }
+    let commands = &plan.details.commands;
+    ensure_shell_free(commands)?;
+    let mut outputs = Vec::new();
+    for argv in commands {
+        if argv.first().map(String::as_str) == Some(HELPER_INTERNAL_PROGRAM) {
+            let verb = argv.get(1).map(String::as_str).unwrap_or("");
+            match verb {
+                "verify-session-logged-out" => {
+                    let flags = internal_flags(argv, &["--uid", "--account"])?;
+                    let uid = flags[0].parse::<u32>().map_err(|_| {
+                        refusal(format!("invalid uid in helper action: {argv:?}"))
+                    })?;
+                    verify_session_logged_out(host, uid, &flags[1])?;
+                    outputs.push(format!("verified session logged out for uid {uid}"));
+                }
+                "ensure-private-dir" => {
+                    let flags = internal_flags(argv, &["--path", "--owner-uid"])?;
+                    let owner = flags[1].parse::<u32>().map_err(|_| {
+                        refusal(format!("invalid owner uid in helper action: {argv:?}"))
+                    })?;
+                    fs.ensure_private_dir(Path::new(&flags[0]), owner)?;
+                    outputs.push(format!("ensured private dir {}", flags[0]));
+                }
+                "create-fresh-private-dir" => {
+                    let flags = internal_flags(argv, &["--path", "--owner-uid"])?;
+                    let owner = flags[1].parse::<u32>().map_err(|_| {
+                        refusal(format!("invalid owner uid in helper action: {argv:?}"))
+                    })?;
+                    fs.create_fresh_private_dir(Path::new(&flags[0]), owner)?;
+                    outputs.push(format!("created fresh private dir {}", flags[0]));
+                }
+                "rename" => {
+                    let flags = internal_flags(argv, &["--from", "--to"])?;
+                    fs.rename_path(Path::new(&flags[0]), Path::new(&flags[1]))?;
+                    outputs.push(format!("renamed {} to {}", flags[0], flags[1]));
+                }
+                "verify-root-trusted-dir" => {
+                    let flags = internal_flags(argv, &["--path"])?;
+                    fs.verify_root_trusted_dir(Path::new(&flags[0]))?;
+                    outputs.push(format!("verified root trusted dir {}", flags[0]));
+                }
+                "chown-tree-no-follow" => {
+                    let flags = internal_flags(argv, &["--path", "--uid", "--group"])?;
+                    let uid = flags[1].parse::<u32>().map_err(|_| {
+                        refusal(format!("invalid uid in helper action: {argv:?}"))
+                    })?;
+                    let gid = stage_platform::unix::group_gid(&flags[2]).map_err(stage_failure)?;
+                    fs.chown_tree_no_follow(Path::new(&flags[0]), uid, gid)?;
+                    outputs.push(format!(
+                        "changed ownership without following symlinks on {} to {uid}:{gid}",
+                        flags[0]
+                    ));
+                }
+                "chmod-dir-no-follow" => {
+                    let flags = internal_flags(argv, &["--path", "--mode"])?;
+                    let mode = u32::from_str_radix(&flags[1], 8).map_err(|_| {
+                        refusal(format!("invalid octal mode in helper action: {argv:?}"))
+                    })?;
+                    fs.chmod_dir_no_follow(Path::new(&flags[0]), mode)?;
+                    outputs.push(format!("set directory mode on {}", flags[0]));
+                }
+                "remove-tree-no-follow" => {
+                    let flags = internal_flags(argv, &["--path"])?;
+                    fs.remove_tree_no_follow(Path::new(&flags[0]))?;
+                    outputs.push(format!("removed quarantined tree {}", flags[0]));
+                }
+                other => {
+                    return Err(refusal(format!(
+                        "unknown internal helper action verb '{other}'"
+                    )))
+                }
+            }
+        } else if argv.first().map(String::as_str) == Some("/usr/bin/ditto") {
+            let output = host.run(argv, 30_000)?;
+            if !output.success {
+                return Err(failure(
+                    ErrorCode::HostCommandFailed,
+                    format!("command failed: {}", argv.join(" ")),
+                ));
+            }
+            outputs.push(output.stdout);
+        } else {
+            return Err(refusal(format!(
+                "unexpected command in home reset action list: {argv:?}"
+            )));
+        }
+    }
+    Ok(outputs)
+}
+
+fn execute_channel_op_inner(
     host: &dyn HelperHost,
     op: &HelperOp,
     plan: &HelperPlan,
     state_dir: &Path,
     now_unix: u64,
+    fs: &dyn HomeResetFs,
 ) -> Result<(Vec<String>, String)> {
     if matches!(
         op,
@@ -966,11 +1154,46 @@ pub fn execute_channel_op(
     ) {
         return execute_baseline_op(host, op, plan, state_dir, now_unix);
     }
+    if matches!(op, HelperOp::ResetHomeFromGolden { .. }) {
+        let outputs = execute_home_reset(host, op, plan, state_dir, fs)?;
+        return Ok((outputs, plan.summary.clone()));
+    }
     let commands = &plan.details.commands;
     ensure_shell_free(commands)?;
     let outputs = execute_commands(host, commands)?;
     validate_execution(op, &outputs)?;
     Ok((outputs, plan.summary.clone()))
+}
+
+pub fn execute_channel_op(
+    host: &dyn HelperHost,
+    op: &HelperOp,
+    plan: &HelperPlan,
+    state_dir: &Path,
+    now_unix: u64,
+) -> Result<(Vec<String>, String)> {
+    execute_channel_op_inner(
+        host,
+        op,
+        plan,
+        state_dir,
+        now_unix,
+        &SystemHomeResetFs,
+    )
+}
+
+/// Test-only executor entry point that injects a fake filesystem seam; the same action loop,
+/// ordering and validation run as production.
+#[cfg(feature = "test-seams")]
+pub fn execute_channel_op_with_fs(
+    host: &dyn HelperHost,
+    op: &HelperOp,
+    plan: &HelperPlan,
+    state_dir: &Path,
+    now_unix: u64,
+    fs: &dyn HomeResetFs,
+) -> Result<(Vec<String>, String)> {
+    execute_channel_op_inner(host, op, plan, state_dir, now_unix, fs)
 }
 
 fn core_error_response(error: stage_core::Error) -> HelperChannelResponse {
@@ -1002,9 +1225,15 @@ fn preview_for_channel(
         }
         _ => None,
     };
-    let plan =
-        preview_helper_op_with_baseline(op.clone(), now_unix, Some(&console), baseline.as_ref())
-            .map_err(core_error_response)?;
+    let plan = preview_helper_op_with_context(
+        op.clone(),
+        now_unix,
+        Some(&console),
+        baseline.as_ref(),
+        state_dir_for(config),
+        None,
+    )
+    .map_err(core_error_response)?;
     preflight_stage_target(op, config, host, &console).map_err(failure_from_error)?;
     Ok((plan, console))
 }
@@ -1098,16 +1327,16 @@ pub fn handle_channel_request(
             if helper_requires_approval(&op) {
                 let request = match HelperApprovalRequest::from_plan(&op, &plan, now) {
                     Ok(request) => request,
-                    Err(error) => return failure_from_error(error),
+                    Err(error) => return failure_from_error(error.into()),
                 };
                 let path = approvals_store_path(state_dir_for(config));
                 let _lock = match lock_approval_store(state_dir_for(config)) {
                     Ok(lock) => lock,
-                    Err(error) => return failure_from_error(error),
+                    Err(error) => return failure_from_error(error.into()),
                 };
                 let mut store = match read_approval_store(&path) {
                     Ok(store) => store,
-                    Err(error) => return failure_from_error(error),
+                    Err(error) => return failure_from_error(error.into()),
                 };
                 store.schema_version = 1;
                 store.pending.retain(|pending| {
@@ -1152,17 +1381,17 @@ pub fn handle_channel_request(
             }
             let binding_digest = match helper_op_binding_digest(&op) {
                 Ok(digest) => digest,
-                Err(error) => return failure_from_error(error),
+                Err(error) => return failure_from_error(error.into()),
             };
             if helper_requires_approval(&op) {
                 let path = approvals_store_path(state_dir_for(config));
                 let _lock = match lock_approval_store(state_dir_for(config)) {
                     Ok(lock) => lock,
-                    Err(error) => return failure_from_error(error),
+                    Err(error) => return failure_from_error(error.into()),
                 };
                 let mut store = match read_approval_store(&path) {
                     Ok(store) => store,
-                    Err(error) => return failure_from_error(error),
+                    Err(error) => return failure_from_error(error.into()),
                 };
                 if let Err((code, message)) =
                     consume_matching_approval(&mut store, &op, &plan.details, now)
@@ -1177,7 +1406,7 @@ pub fn handle_channel_request(
             let (outputs, detail) =
                 match execute_channel_op(host, &op, &plan, state_dir_for(config), now) {
                     Ok(value) => value,
-                    Err(error) => return failure_from_error(error),
+                    Err(error) => return failure_from_error(error.into()),
                 };
             if let Err(error) = post_verify_stage_target(&op, config, host, &console_before) {
                 return failure_from_error(error);

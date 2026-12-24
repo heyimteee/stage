@@ -6,6 +6,7 @@ pub mod config;
 pub mod events_v2;
 pub mod paths;
 pub mod rpc;
+pub mod secure_fs;
 pub mod store;
 pub mod unix;
 

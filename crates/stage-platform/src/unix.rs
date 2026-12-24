@@ -80,6 +80,26 @@ pub fn current_uid() -> Result<u32, StageError> {
     }
 }
 
+/// Resolve a local group name to its numeric gid.
+pub fn group_gid(name: &str) -> Result<u32, StageError> {
+    let group = nix::unistd::Group::from_name(name)
+        .map_err(|error| {
+            StageError::new(
+                ErrorCode::HostIoError,
+                Phase::Execute,
+                format!("resolve group '{name}': {error}"),
+            )
+        })?
+        .ok_or_else(|| {
+            StageError::new(
+                ErrorCode::HostIoError,
+                Phase::Execute,
+                format!("group '{name}' does not exist"),
+            )
+        })?;
+    Ok(group.gid.as_raw())
+}
+
 /// Set socket permissions without changing any directory permissions.
 pub fn set_file_permissions(path: &std::path::Path, mode: u32) -> Result<(), StageError> {
     durable::tag(

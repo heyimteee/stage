@@ -7,6 +7,12 @@ use crate::approvals::{ApprovalRequest, ApprovalStatus};
 use crate::{Error, Result};
 
 const HELPER_BIN: &str = "/Library/PrivilegedHelperTools/stage-helper";
+/// Default root-private helper state directory (same volume as /Users on macOS).
+pub const DEFAULT_HELPER_STATE_DIR: &str = "/Library/Application Support/Stage/helper";
+/// Internal helper filesystem action marker emitted in the concrete action list.
+pub const HELPER_INTERNAL_PROGRAM: &str = "/usr/libexec/stage-helper-internal";
+/// Golden-home template root (root-owned read-only).
+pub const GOLDEN_HOME_ROOT: &str = "/Library/Application Support/Stage/golden";
 const RESERVED_ACCOUNTS: [&str; 7] = [
     "root",
     "admin",
@@ -196,6 +202,35 @@ pub fn valid_golden_home_tag(tag: &str) -> bool {
         && tag
             .chars()
             .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_'))
+}
+
+fn valid_helper_state_dir(path: &std::path::Path) -> bool {
+    if !path.is_absolute() {
+        return false;
+    }
+    let text = path.to_string_lossy();
+    !text.is_empty()
+        && text.len() <= 512
+        && !text.contains('\n')
+        && !text.contains('\r')
+        && !text.contains('\0')
+        && path.components().all(|component| {
+            matches!(
+                component,
+                std::path::Component::RootDir | std::path::Component::Normal(_)
+            )
+        })
+        && path != std::path::Path::new("/")
+}
+
+fn internal_action(verb: &str, args: &[String]) -> Vec<String> {
+    let mut argv = vec![String::from(HELPER_INTERNAL_PROGRAM), String::from(verb)];
+    argv.extend(args.iter().cloned());
+    argv
+}
+
+fn flag_pair(name: &str, value: impl Into<String>) -> Vec<String> {
+    vec![String::from(name), value.into()]
 }
 
 fn valid_account_display_name(value: &str) -> bool {
@@ -1076,7 +1111,15 @@ pub fn plan_helper_op_with_console(
     now_unix: u64,
     console: Option<&ConsoleIdentity>,
 ) -> Result<HelperPlan> {
-    build_helper_plan(op, approval, now_unix, console, true, None)
+    plan_helper_op_with_context(
+        op,
+        approval,
+        now_unix,
+        console,
+        None,
+        std::path::Path::new(DEFAULT_HELPER_STATE_DIR),
+        None,
+    )
 }
 
 pub fn plan_helper_op_with_console_and_baseline(
@@ -1086,7 +1129,38 @@ pub fn plan_helper_op_with_console_and_baseline(
     console: Option<&ConsoleIdentity>,
     baseline: Option<&HelperBaselineRecord>,
 ) -> Result<HelperPlan> {
-    build_helper_plan(op, approval, now_unix, console, true, baseline)
+    plan_helper_op_with_context(
+        op,
+        approval,
+        now_unix,
+        console,
+        baseline,
+        std::path::Path::new(DEFAULT_HELPER_STATE_DIR),
+        None,
+    )
+}
+
+/// Plan one typed helper operation with the configured root-private helper state directory and
+/// any observations (currently launchctl disabled labels) gathered at plan time.
+pub fn plan_helper_op_with_context(
+    op: HelperOp,
+    approval: Option<&ApprovalRequest>,
+    now_unix: u64,
+    console: Option<&ConsoleIdentity>,
+    baseline: Option<&HelperBaselineRecord>,
+    state_dir: &std::path::Path,
+    observed_disabled: Option<&[String]>,
+) -> Result<HelperPlan> {
+    build_helper_plan(
+        op,
+        approval,
+        now_unix,
+        console,
+        true,
+        baseline,
+        state_dir,
+        observed_disabled,
+    )
 }
 
 /// Render an allowlisted helper plan without requiring an approval to exist yet; the
@@ -1096,7 +1170,16 @@ pub fn preview_helper_op(
     now_unix: u64,
     console: Option<&ConsoleIdentity>,
 ) -> Result<HelperPlan> {
-    build_helper_plan(op, None, now_unix, console, false, None)
+    build_helper_plan(
+        op,
+        None,
+        now_unix,
+        console,
+        false,
+        None,
+        std::path::Path::new(DEFAULT_HELPER_STATE_DIR),
+        None,
+    )
 }
 
 /// Render an allowlisted helper plan with the persisted baseline snapshot when the operation
@@ -1107,7 +1190,37 @@ pub fn preview_helper_op_with_baseline(
     console: Option<&ConsoleIdentity>,
     baseline: Option<&HelperBaselineRecord>,
 ) -> Result<HelperPlan> {
-    build_helper_plan(op, None, now_unix, console, false, baseline)
+    build_helper_plan(
+        op,
+        None,
+        now_unix,
+        console,
+        false,
+        baseline,
+        std::path::Path::new(DEFAULT_HELPER_STATE_DIR),
+        None,
+    )
+}
+
+/// Preview with an explicit state directory and plan-time disabled-label observation.
+pub fn preview_helper_op_with_context(
+    op: HelperOp,
+    now_unix: u64,
+    console: Option<&ConsoleIdentity>,
+    baseline: Option<&HelperBaselineRecord>,
+    state_dir: &std::path::Path,
+    observed_disabled: Option<&[String]>,
+) -> Result<HelperPlan> {
+    build_helper_plan(
+        op,
+        None,
+        now_unix,
+        console,
+        false,
+        baseline,
+        state_dir,
+        observed_disabled,
+    )
 }
 
 fn build_helper_plan(
@@ -1117,6 +1230,8 @@ fn build_helper_plan(
     console: Option<&ConsoleIdentity>,
     enforce_approval: bool,
     baseline: Option<&HelperBaselineRecord>,
+    state_dir: &std::path::Path,
+    observed_disabled: Option<&[String]>,
 ) -> Result<HelperPlan> {
     let uid = helper_op_uid(&op);
     if let Some(console) = console {
@@ -1273,7 +1388,8 @@ fn build_helper_plan(
         ),
     };
 
-    let details = helper_actions(&op, baseline)?;
+    let details =
+        helper_actions_with_context(&op, baseline, state_dir, observed_disabled)?;
     Ok(HelperPlan {
         op,
         approval_id,
@@ -1290,6 +1406,22 @@ fn build_helper_plan(
 pub fn helper_actions(
     op: &HelperOp,
     baseline: Option<&HelperBaselineRecord>,
+) -> Result<HelperPlanDetails> {
+    helper_actions_with_context(
+        op,
+        baseline,
+        std::path::Path::new(DEFAULT_HELPER_STATE_DIR),
+        None,
+    )
+}
+
+/// Canonical concrete action builder with an explicit helper state directory and optional
+/// plan-time observations (currently launchctl disabled labels for RestoreBaseline).
+pub fn helper_actions_with_context(
+    op: &HelperOp,
+    baseline: Option<&HelperBaselineRecord>,
+    state_dir: &std::path::Path,
+    observed_disabled: Option<&[String]>,
 ) -> Result<HelperPlanDetails> {
     let mut details = HelperPlanDetails::default();
     match op {
@@ -1411,28 +1543,103 @@ pub fn helper_actions(
         }
         HelperOp::ResetHomeFromGolden {
             account,
+            uid,
             golden_home_tag,
-            ..
         } => {
+            if !valid_helper_state_dir(state_dir) {
+                return Err(Error::Refused(vec![format!(
+                    "invalid helper state directory '{}' for home reset",
+                    state_dir.display()
+                )]));
+            }
             let home = format!("/Users/{account}");
-            let golden = format!("/Library/Application Support/Stage/golden/{golden_home_tag}");
+            let golden = format!("{GOLDEN_HOME_ROOT}/{golden_home_tag}");
+            let quarantine_root = state_dir.join("quarantine");
+            let quarantine_dir = quarantine_root.join(format!("{account}-{golden_home_tag}"));
+            let quarantine_home = quarantine_dir.join("home");
+            let staging_root = state_dir.join("staging");
+            let staging_dir = staging_root.join(format!("{account}-{golden_home_tag}"));
+            let quarantine_root_text = quarantine_root.to_string_lossy().into_owned();
+            let quarantine_dir_text = quarantine_dir.to_string_lossy().into_owned();
+            let quarantine_home_text = quarantine_home.to_string_lossy().into_owned();
+            let staging_root_text = staging_root.to_string_lossy().into_owned();
+            let staging_dir_text = staging_dir.to_string_lossy().into_owned();
+            let mut session_args = flag_pair("--uid", uid.to_string());
+            session_args.extend(flag_pair("--account", account.clone()));
+            details
+                .commands
+                .push(internal_action("verify-session-logged-out", &session_args));
+            let mut quarantine_root_args = flag_pair("--path", quarantine_root_text.clone());
+            quarantine_root_args.extend(flag_pair("--owner-uid", "0"));
+            details.commands.push(internal_action(
+                "ensure-private-dir",
+                &quarantine_root_args,
+            ));
+            let mut quarantine_dir_args = flag_pair("--path", quarantine_dir_text.clone());
+            quarantine_dir_args.extend(flag_pair("--owner-uid", "0"));
+            details.commands.push(internal_action(
+                "create-fresh-private-dir",
+                &quarantine_dir_args,
+            ));
+            let mut rename_home_args = flag_pair("--from", home.clone());
+            rename_home_args.extend(flag_pair("--to", quarantine_home_text.clone()));
+            details
+                .commands
+                .push(internal_action("rename", &rename_home_args));
+            let mut staging_root_args = flag_pair("--path", staging_root_text.clone());
+            staging_root_args.extend(flag_pair("--owner-uid", "0"));
+            details
+                .commands
+                .push(internal_action("ensure-private-dir", &staging_root_args));
+            let mut staging_dir_args = flag_pair("--path", staging_dir_text.clone());
+            staging_dir_args.extend(flag_pair("--owner-uid", "0"));
+            details
+                .commands
+                .push(internal_action("create-fresh-private-dir", &staging_dir_args));
+            details.commands.push(internal_action(
+                "verify-root-trusted-dir",
+                &flag_pair("--path", golden.clone()),
+            ));
             details.commands.push(vec![
                 String::from("/usr/bin/ditto"),
                 golden.clone(),
-                home.clone(),
+                staging_dir_text.clone(),
             ]);
-            details.commands.push(vec![
-                String::from("/usr/sbin/chown"),
-                String::from("-R"),
-                format!("{account}:staff"),
-                home.clone(),
-            ]);
-            details.users.push(account.clone());
-            details.files.push(home);
-            details.files.push(golden);
+            let mut chown_args = flag_pair("--path", staging_dir_text.clone());
+            chown_args.extend(flag_pair("--uid", uid.to_string()));
+            chown_args.extend(flag_pair("--group", String::from("staff")));
             details
-                .privileges
-                .push(String::from("root helper (golden home restore)"));
+                .commands
+                .push(internal_action("chown-tree-no-follow", &chown_args));
+            let mut chmod_args = flag_pair("--path", staging_dir_text.clone());
+            chmod_args.extend(flag_pair("--mode", "0750"));
+            details
+                .commands
+                .push(internal_action("chmod-dir-no-follow", &chmod_args));
+            let mut install_args = flag_pair("--from", staging_dir_text.clone());
+            install_args.extend(flag_pair("--to", home.clone()));
+            details
+                .commands
+                .push(internal_action("rename", &install_args));
+            details.commands.push(internal_action(
+                "remove-tree-no-follow",
+                &flag_pair("--path", quarantine_dir_text.clone()),
+            ));
+            details.users.push(account.clone());
+            for path in [
+                home,
+                golden,
+                quarantine_root_text,
+                quarantine_dir_text,
+                quarantine_home_text,
+                staging_root_text,
+                staging_dir_text,
+            ] {
+                details.files.push(path);
+            }
+            details.privileges.push(String::from(
+                "root helper (home quarantine + no-follow staging rebuild)",
+            ));
         }
         HelperOp::VerifyStageAccount { account, uid } => {
             let home = format!("/Users/{account}");
@@ -1559,6 +1766,28 @@ pub fn helper_actions(
                     target.clone(),
                 ]);
                 details.launchd_labels.push(target);
+            }
+            if let Some(observed) = observed_disabled {
+                let mut observed_labels = observed.to_vec();
+                observed_labels.sort();
+                observed_labels.dedup();
+                for label in &observed_labels {
+                    if !valid_label(label) {
+                        return Err(Error::Refused(vec![format!(
+                            "invalid label '{label}' observed in launchctl disabled set"
+                        )]));
+                    }
+                    if labels.iter().any(|baseline_label| baseline_label == label) {
+                        continue;
+                    }
+                    let target = format!("gui/{uid}/{label}");
+                    details.commands.push(vec![
+                        String::from("/bin/launchctl"),
+                        String::from("enable"),
+                        target.clone(),
+                    ]);
+                    details.launchd_labels.push(target);
+                }
             }
             let verify_target = format!("gui/{uid}");
             details.commands.push(vec![
@@ -1870,6 +2099,89 @@ mod tests {
             ]
         );
         assert_shell_free(&plan);
+    }
+
+    #[test]
+    fn reset_home_plan_quarantines_then_rebuilds_without_chowning_live_home() {
+        let op = HelperOp::ResetHomeFromGolden {
+            account: String::from("stageaccount"),
+            uid: 502,
+            golden_home_tag: String::from("golden-1"),
+        };
+        let plan = preview_helper_op(op.clone(), 100, None).expect("reset plan");
+        let home = String::from("/Users/stageaccount");
+        let golden = String::from("/Library/Application Support/Stage/golden/golden-1");
+        let flat: Vec<&str> = plan
+            .details
+            .commands
+            .iter()
+            .flat_map(|argv| argv.iter().map(String::as_str))
+            .collect();
+        assert!(
+            !flat.iter().any(|arg| arg.contains("/usr/sbin/chown")),
+            "no root recursive chown in home reset: {:?}",
+            plan.details.commands
+        );
+        for argv in &plan.details.commands {
+            if argv.first().map(String::as_str) == Some("/usr/bin/ditto") {
+                assert_eq!(argv.get(1).map(String::as_str), Some(golden.as_str()));
+                assert_ne!(
+                    argv.get(2).map(String::as_str),
+                    Some(home.as_str()),
+                    "ditto must never write directly into the live stage home"
+                );
+            }
+        }
+        let home_only = format!("{home}/home");
+        let quarantine_rename = plan
+            .details
+            .commands
+            .iter()
+            .position(|argv| argv.iter().any(|arg| arg == &home) && argv.iter().any(|arg| arg.ends_with("/home")))
+            .expect("home rename into quarantine");
+        let copy = plan
+            .details
+            .commands
+            .iter()
+            .position(|argv| argv.first().map(String::as_str) == Some("/usr/bin/ditto"))
+            .expect("ditto copy");
+        let chown = plan
+            .details
+            .commands
+            .iter()
+            .position(|argv| argv.iter().any(|arg| arg.contains("chown")))
+            .expect("no-follow chown step");
+        let install_rename = plan
+            .details
+            .commands
+            .iter()
+            .position(|argv| {
+                argv.iter().any(|arg| arg == &home)
+                    && argv.iter().any(|arg| arg.contains("staging"))
+            })
+            .expect("staging rename into home");
+        let delete = plan
+            .details
+            .commands
+            .iter()
+            .position(|argv| {
+                argv.iter().any(|arg| arg.contains("remove-tree"))
+                    && argv.iter().any(|arg| arg.contains("quarantine"))
+            })
+            .expect("quarantine delete");
+        assert!(quarantine_rename < copy, "{:?}", plan.details.commands);
+        assert!(copy < chown, "{:?}", plan.details.commands);
+        assert!(chown < install_rename, "{:?}", plan.details.commands);
+        assert!(install_rename < delete, "{:?}", plan.details.commands);
+        assert!(
+            !flat.iter().any(|arg| arg == &home_only),
+            "unexpected quarantine child path {home_only}"
+        );
+        let request = HelperApprovalRequest::from_plan(&op, &plan, 100).expect("request");
+        let rendered = request.render_summary();
+        assert!(rendered.contains("quarantine"), "{rendered}");
+        assert!(rendered.contains("staging"), "{rendered}");
+        assert!(rendered.contains(&golden), "{rendered}");
     }
 
     #[test]

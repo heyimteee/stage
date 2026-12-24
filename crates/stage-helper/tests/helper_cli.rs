@@ -540,6 +540,112 @@ fn every_planned_helper_argv_round_trips_through_real_helper_parser() {
     cleanup(&restore_root);
 }
 
+#[derive(Default)]
+struct FakeHomeResetFs {
+    events: std::sync::Arc<Mutex<Vec<String>>>,
+    planted_touched: Mutex<Vec<String>>,
+}
+
+impl FakeHomeResetFs {
+    fn record(&self, verb: &str, args: &[String]) {
+        let old_home = "/Users/stageaccount";
+        for arg in args {
+            if arg.starts_with(&format!("{old_home}/")) {
+                self.planted_touched.lock().unwrap().push(arg.clone());
+            }
+        }
+        self.events
+            .lock()
+            .unwrap()
+            .push(format!("fs:{} {}", verb, args.join(" ")));
+    }
+}
+
+impl stage_helper::HomeResetFs for FakeHomeResetFs {
+    fn ensure_private_dir(&self, path: &Path, owner_uid: u32) -> anyhow::Result<()> {
+        self.record(
+            "ensure-private-dir",
+            &[
+                String::from("--path"),
+                path.display().to_string(),
+                String::from("--owner-uid"),
+                owner_uid.to_string(),
+            ],
+        );
+        Ok(())
+    }
+
+    fn create_fresh_private_dir(&self, path: &Path, owner_uid: u32) -> anyhow::Result<()> {
+        self.record(
+            "create-fresh-private-dir",
+            &[
+                String::from("--path"),
+                path.display().to_string(),
+                String::from("--owner-uid"),
+                owner_uid.to_string(),
+            ],
+        );
+        Ok(())
+    }
+
+    fn rename_path(&self, src: &Path, dst: &Path) -> anyhow::Result<()> {
+        self.record(
+            "rename",
+            &[
+                String::from("--from"),
+                src.display().to_string(),
+                String::from("--to"),
+                dst.display().to_string(),
+            ],
+        );
+        Ok(())
+    }
+
+    fn verify_root_trusted_dir(&self, path: &Path) -> anyhow::Result<()> {
+        self.record(
+            "verify-root-trusted-dir",
+            &[String::from("--path"), path.display().to_string()],
+        );
+        Ok(())
+    }
+
+    fn chown_tree_no_follow(&self, path: &Path, uid: u32, gid: u32) -> anyhow::Result<()> {
+        self.record(
+            "chown-tree-no-follow",
+            &[
+                String::from("--path"),
+                path.display().to_string(),
+                String::from("--uid"),
+                uid.to_string(),
+                String::from("--gid"),
+                gid.to_string(),
+            ],
+        );
+        Ok(())
+    }
+
+    fn chmod_dir_no_follow(&self, path: &Path, mode: u32) -> anyhow::Result<()> {
+        self.record(
+            "chmod-dir-no-follow",
+            &[
+                String::from("--path"),
+                path.display().to_string(),
+                String::from("--mode"),
+                format!("{mode:04o}"),
+            ],
+        );
+        Ok(())
+    }
+
+    fn remove_tree_no_follow(&self, path: &Path) -> anyhow::Result<()> {
+        self.record(
+            "remove-tree-no-follow",
+            &[String::from("--path"), path.display().to_string()],
+        );
+        Ok(())
+    }
+}
+
 fn test_config(root: &Path) -> HelperConfig {
     HelperConfig {
         owner_uid: 1000,
@@ -561,6 +667,7 @@ struct FakeHost {
     commands: Mutex<Vec<Vec<String>>>,
     disabled: Mutex<BTreeMap<u32, String>>,
     overrides: Mutex<BTreeMap<String, CommandOutput>>,
+    events: Option<std::sync::Arc<Mutex<Vec<String>>>>,
 }
 
 impl FakeHost {
@@ -574,7 +681,13 @@ impl FakeHost {
             commands: Mutex::new(Vec::new()),
             disabled: Mutex::new(BTreeMap::new()),
             overrides: Mutex::new(BTreeMap::new()),
+            events: None,
         }
+    }
+
+    fn with_events(mut self, events: std::sync::Arc<Mutex<Vec<String>>>) -> Self {
+        self.events = Some(events);
+        self
     }
 
     fn override_command(&self, program: &str, flag: &str, output: CommandOutput) {
@@ -619,6 +732,12 @@ impl HelperHost for FakeHost {
 
     fn run(&self, argv: &[String], _timeout_ms: u64) -> anyhow::Result<CommandOutput> {
         self.commands.lock().unwrap().push(argv.to_vec());
+        if let Some(events) = &self.events {
+            events
+                .lock()
+                .unwrap()
+                .push(format!("run:{}", argv.join(" ")));
+        }
         let program = argv.first().map(String::as_str).unwrap_or("");
         let matched_override = self
             .overrides
@@ -732,6 +851,9 @@ impl HelperHost for FakeHost {
                 return Ok(CommandOutput::succeed(""));
             }
         }
+        if program == "/bin/ps" {
+            return Ok(CommandOutput::succeed("0 /sbin/init\n501 /System/Library/CoreServices/loginwindow\n"));
+        }
         if program == "/usr/bin/dscl" {
             if argv.iter().any(|arg| arg == "-list") {
                 let mut lines = String::new();
@@ -775,8 +897,7 @@ impl HelperHost for FakeHost {
             }));
         }
         Ok(CommandOutput::succeed(""))
-    }
-}
+    }}
 
 fn request(action: HelperChannelAction) -> HelperChannelRequest {
     HelperChannelRequest {
@@ -1447,8 +1568,7 @@ fn bounded_channel_reads_reject_oversize_and_socket_is_owner_only() {
 #[test]
 fn every_op_rendered_actions_equal_executor_commands_and_approval_render() {
     use stage_core::helper::{
-        helper_actions, preview_helper_op_with_baseline, HelperApprovalRequest,
-        HelperBaselineRecord,
+        HelperApprovalRequest, HelperBaselineRecord,
     };
 
     let account = String::from("stageaccount");
@@ -1535,9 +1655,24 @@ fn every_op_rendered_actions_equal_executor_commands_and_approval_render() {
                 disabled_labels: Vec::new(),
                 snapshot_at_unix: now,
             });
-        let plan = preview_helper_op_with_baseline(op.clone(), now, None, baseline_record.as_ref())
-            .expect("preview");
-        let actions = helper_actions(&op, baseline_record.as_ref()).expect("actions");
+        let state_dir_placeholder = root.join(format!("case-{index}-state-pre"));
+        let state_dir = root.join(format!("case-{index}-state"));
+        let plan = stage_core::helper::preview_helper_op_with_context(
+            op.clone(),
+            now,
+            None,
+            baseline_record.as_ref(),
+            &state_dir,
+            None,
+        )
+        .expect("preview");
+        let actions = stage_core::helper::helper_actions_with_context(
+            &op,
+            baseline_record.as_ref(),
+            &state_dir,
+            None,
+        )
+        .expect("actions");
         assert_eq!(
             plan.details, actions,
             "details must be the shared action list: {op:?}"
@@ -1567,7 +1702,7 @@ fn every_op_rendered_actions_equal_executor_commands_and_approval_render() {
             _ => {}
         }
 
-        let state_dir = root.join(format!("case-{index}-state"));
+        std::fs::remove_dir_all(&state_dir_placeholder).ok();
         stage_platform::store::create_private_dir_checked(
             &state_dir,
             stage_platform::unix::current_uid().unwrap(),
@@ -1600,13 +1735,37 @@ fn every_op_rendered_actions_equal_executor_commands_and_approval_render() {
             )
             .unwrap();
         }
-        stage_helper::execute_channel_op(&host, &op, &plan, &state_dir, now)
-            .unwrap_or_else(|error| panic!("execute {op:?}: {error:#}"));
+        let fake_fs = FakeHomeResetFs::default();
+        stage_helper::execute_channel_op_with_fs(
+            &host,
+            &op,
+            &plan,
+            &state_dir,
+            now,
+            &fake_fs,
+        )
+        .unwrap_or_else(|error| panic!("execute {op:?}: {error:#}"));
         let executed = host.commands();
-        assert_eq!(
-            executed, plan.details.commands,
-            "rendered command actions must equal executor commands for {op:?}"
-        );
+        if matches!(op, HelperOp::ResetHomeFromGolden { .. }) {
+            let fs_events = fake_fs.events.lock().unwrap().clone();
+            assert!(
+                fs_events.iter().any(|event| event.starts_with("fs:rename")),
+                "{fs_events:?}"
+            );
+            assert!(
+                executed.iter().any(|argv| argv.first().map(String::as_str) == Some("/usr/bin/ditto")),
+                "{executed:?}"
+            );
+            assert!(
+                fake_fs.planted_touched.lock().unwrap().is_empty(),
+                "home reset touched planted old-home paths"
+            );
+        } else {
+            assert_eq!(
+                executed, plan.details.commands,
+                "rendered command actions must equal executor commands for {op:?}"
+            );
+        }
         let request = HelperApprovalRequest::from_plan(&op, &plan, now).expect("approval request");
         let rendered = request.render_summary();
         for file in &plan.details.files {
@@ -1807,5 +1966,112 @@ fn helper_plan_and_execute_work_over_inprocess_channel_without_spawning_server()
         .receipt
         .as_ref()
         .is_some_and(|receipt| receipt.verified));
+    cleanup(&root);
+}
+
+
+#[test]
+fn home_reset_executor_runs_exact_canonical_order_and_never_touches_planted_old_home_entries() {
+    use stage_core::helper::{
+        preview_helper_op_with_context, HelperOp, HELPER_INTERNAL_PROGRAM,
+    };
+
+    let root = short_root("reset-order");
+    let state_dir = root.join("state");
+    stage_platform::store::create_private_dir_checked(
+        &state_dir,
+        stage_platform::unix::current_uid().unwrap(),
+    )
+    .unwrap();
+    let op = HelperOp::ResetHomeFromGolden {
+        account: String::from("stageaccount"),
+        uid: 502,
+        golden_home_tag: String::from("golden-1"),
+    };
+    let plan = preview_helper_op_with_context(
+        op.clone(),
+        1_000,
+        None,
+        None,
+        &state_dir,
+        None,
+    )
+    .expect("plan");
+    let events = std::sync::Arc::new(Mutex::new(Vec::new()));
+    let host = FakeHost::new(true, 0).with_events(events.clone());
+    host.add_account("stageaccount", 502, false);
+    host.add_account("consoleowner", 501, false);
+    let fs = FakeHomeResetFs {
+        events: events.clone(),
+        planted_touched: Mutex::new(Vec::new()),
+    };
+    stage_helper::execute_channel_op_with_fs(&host, &op, &plan, &state_dir, 1_000, &fs)
+        .expect("execute reset");
+    assert!(
+        fs.planted_touched.lock().unwrap().is_empty(),
+        "chown/chmod/ditto/delete must never target planted old-home entries"
+    );
+    let expected: Vec<String> = plan
+        .details
+        .commands
+        .iter()
+        .map(|argv| {
+            if argv.first().map(String::as_str) == Some(HELPER_INTERNAL_PROGRAM) {
+                if argv.get(1).map(String::as_str) == Some("verify-session-logged-out") {
+                    String::from("run:/bin/ps -axo uid=,comm=")
+                } else {
+                    format!("fs:{}", argv[1..].join(" "))
+                }
+            } else {
+                format!("run:{}", argv.join(" "))
+            }
+        })
+        .collect();
+    // Fake chown logs the resolved gid, so compare every step except the gid value in order.
+    let actual = events.lock().unwrap().clone();
+    assert_eq!(actual.len(), expected.len(), "{actual:?}\n{expected:?}");
+    for (got, want) in actual.iter().zip(expected.iter()) {
+        if want.starts_with("fs:chown-tree-no-follow") {
+            assert!(
+                got.starts_with("fs:chown-tree-no-follow --path ")
+                    && got.contains("--uid 502 --gid "),
+                "got={got} want={want}"
+            );
+            assert!(
+                !got.contains("/Users/stageaccount"),
+                "chown must target staging only: {got}"
+            );
+        } else {
+            assert_eq!(got, want);
+        }
+    }
+    // Quarantine rename precedes fresh copy, no-follow chown precedes install rename, delete last.
+    let index = |needle: &str| {
+        actual
+            .iter()
+            .position(|event| event.contains(needle))
+            .unwrap_or_else(|| panic!("missing {needle}: {actual:?}"))
+    };
+    assert!(index("--to ") < index("run:/usr/bin/ditto"));
+    let quarantine_rename = actual
+        .iter()
+        .position(|event| event.starts_with("fs:rename --from /Users/stageaccount"))
+        .expect("quarantine rename");
+    let copy = index("run:/usr/bin/ditto");
+    let chown = index("fs:chown-tree-no-follow");
+    let install = actual
+        .iter()
+        .position(|event| event.ends_with("--to /Users/stageaccount"))
+        .expect("install rename");
+    let delete = index("fs:remove-tree-no-follow");
+    assert!(quarantine_rename < copy, "{actual:?}");
+    assert!(copy < chown, "{actual:?}");
+    assert!(chown < install, "{actual:?}");
+    assert!(install < delete, "{actual:?}");
+    assert!(
+        !actual.iter().any(|event| event.starts_with("fs:chmod")
+            && event.contains("/Users/stageaccount")),
+        "{actual:?}"
+    );
     cleanup(&root);
 }

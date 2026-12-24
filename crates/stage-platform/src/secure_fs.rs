@@ -1,0 +1,435 @@
+#![allow(clippy::result_large_err)]
+//! No-follow filesystem primitives for root-owned quarantine, staging and ownership walks.
+//!
+//! Every operation anchors on directory file descriptors opened with `O_NOFOLLOW|O_DIRECTORY`
+//! and never follows a symlink in a caller-controlled tree.
+
+use std::ffi::OsStr;
+use std::os::fd::OwnedFd;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Component, Path, PathBuf};
+
+use nix::dir::Dir;
+use nix::errno::Errno;
+use nix::fcntl::{open, openat, renameat, AtFlags, OFlag, AT_FDCWD};
+use nix::sys::stat::{fchmod, fstat, fstatat, mkdirat, Mode, SFlag};
+use nix::unistd::{fchownat, unlinkat, Gid, Uid, UnlinkatFlags};
+
+use stage_core::error::{ErrorCode, Phase, StageError};
+
+fn fs_error(context: impl Into<String>, detail: impl std::fmt::Display) -> StageError {
+    StageError::new(
+        ErrorCode::HostIoError,
+        Phase::Execute,
+        format!("{}: {detail}", context.into()),
+    )
+}
+
+fn poly_error(context: impl Into<String>, detail: impl std::fmt::Display) -> StageError {
+    StageError::new(
+        ErrorCode::PolicyHelperOpUnapproved,
+        Phase::Execute,
+        format!("{}: {detail}", context.into()),
+    )
+}
+
+fn open_flags_dir() -> OFlag {
+    OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC
+}
+
+/// Open an absolute directory path one component at a time, refusing any symlink component.
+pub fn open_dir_path_nofollow(path: &Path) -> Result<OwnedFd, StageError> {
+    if !path.is_absolute() {
+        return Err(poly_error(
+            "open directory without symlinks",
+            format!("path '{}' is not absolute", path.display()),
+        ));
+    }
+    let mut current = open(
+        Path::new("/"),
+        open_flags_dir(),
+        Mode::empty(),
+    )
+    .map_err(|error| fs_error("open root directory", error))?;
+    for component in path.components() {
+        match component {
+            Component::RootDir => {}
+            Component::Normal(name) => {
+                current = openat(&current, Path::new(name), open_flags_dir(), Mode::empty())
+                    .map_err(|error| {
+                        poly_error(
+                            "open directory component without symlinks",
+                            format!("{} under {}: {error}", name.to_string_lossy(), path.display()),
+                        )
+                    })?;
+            }
+            Component::CurDir | Component::ParentDir | Component::Prefix(_) => {
+                return Err(poly_error(
+                    "open directory without symlinks",
+                    format!("non-normal component in '{}'", path.display()),
+                ))
+            }
+        }
+    }
+    Ok(current)
+}
+
+fn open_parent_private(path: &Path, owner_uid: u32) -> Result<(OwnedFd, PathBuf), StageError> {
+    let name = path
+        .file_name()
+        .filter(|name| !name.is_empty() && *name != OsStr::new(".") && *name != OsStr::new(".."))
+        .ok_or_else(|| {
+            poly_error(
+                "open private directory parent",
+                format!("path '{}' has no safe file name", path.display()),
+            )
+        })?;
+    let parent = path.parent().ok_or_else(|| {
+        poly_error(
+            "open private directory parent",
+            format!("path '{}' has no parent", path.display()),
+        )
+    })?;
+    let parent_fd = open_dir_path_nofollow(parent)?;
+    let stat = fstat(&parent_fd).map_err(|error| fs_error("stat private directory parent", error))?;
+    let mode = stat.st_mode & 0o777;
+    let kind = SFlag::from_bits_truncate(stat.st_mode & SFlag::S_IFMT.bits());
+    if kind != SFlag::S_IFDIR || stat.st_uid != owner_uid || mode != 0o700 {
+        return Err(poly_error(
+            "verify private directory parent",
+            format!(
+                "'{}' must be a real 0700 directory owned by uid {owner_uid} (found uid {}, mode {mode:04o})",
+                parent.display(),
+                stat.st_uid
+            ),
+        ));
+    }
+    Ok((parent_fd, PathBuf::from(name)))
+}
+
+/// Ensure a child directory exists as a real 0700 directory owned by `owner_uid`.
+pub fn ensure_private_dir(path: &Path, owner_uid: u32) -> Result<(), StageError> {
+    let (parent_fd, name) = open_parent_private(path, owner_uid)?;
+    match mkdirat(&parent_fd, &name, Mode::from_bits_truncate(0o700)) {
+        Ok(()) => {}
+        Err(Errno::EEXIST) => {}
+        Err(error) => return Err(fs_error("create private directory", error)),
+    }
+    verify_private_child(&parent_fd, &name, owner_uid, path)
+}
+
+/// Create a fresh empty 0700 directory owned by `owner_uid`; refuse an existing path.
+pub fn create_fresh_private_dir(path: &Path, owner_uid: u32) -> Result<(), StageError> {
+    let (parent_fd, name) = open_parent_private(path, owner_uid)?;
+    mkdirat(&parent_fd, &name, Mode::from_bits_truncate(0o700))
+        .map_err(|error| fs_error(format!("create fresh private directory {}", path.display()), error))?;
+    verify_private_child(&parent_fd, &name, owner_uid, path)
+}
+
+fn verify_private_child(
+    parent_fd: &OwnedFd,
+    name: &Path,
+    owner_uid: u32,
+    display_path: &Path,
+) -> Result<(), StageError> {
+    let stat = fstatat(parent_fd, name, AtFlags::AT_SYMLINK_NOFOLLOW)
+        .map_err(|error| fs_error(format!("stat private directory {}", display_path.display()), error))?;
+    let mode = stat.st_mode & 0o777;
+    let kind = SFlag::from_bits_truncate(stat.st_mode & SFlag::S_IFMT.bits());
+    if kind != SFlag::S_IFDIR || stat.st_uid != owner_uid || mode != 0o700 {
+        return Err(poly_error(
+            "verify private directory",
+            format!(
+                "'{}' must be a real 0700 directory owned by uid {owner_uid} (found uid {}, mode {mode:04o})",
+                display_path.display(),
+                stat.st_uid
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Verify an absolute path is a root-owned, non-writable directory tree with no symlink components.
+pub fn verify_root_trusted_dir(path: &Path) -> Result<(), StageError> {
+    if !path.is_absolute() {
+        return Err(poly_error(
+            "verify root trusted directory",
+            format!("path '{}' is not absolute", path.display()),
+        ));
+    }
+    let mut current = open(Path::new("/"), open_flags_dir(), Mode::empty())
+        .map_err(|error| fs_error("open root directory", error))?;
+    verify_root_dir_fd(&current, Path::new("/"))?;
+    let mut walked = PathBuf::from("/");
+    for component in path.components() {
+        match component {
+            Component::RootDir => {}
+            Component::Normal(name) => {
+                walked.push(name);
+                current = openat(&current, Path::new(name), open_flags_dir(), Mode::empty())
+                    .map_err(|error| {
+                        poly_error(
+                            "open root trusted directory",
+                            format!("{}: {error}", walked.display()),
+                        )
+                    })?;
+                verify_root_dir_fd(&current, &walked)?;
+            }
+            Component::CurDir | Component::ParentDir | Component::Prefix(_) => {
+                return Err(poly_error(
+                    "verify root trusted directory",
+                    format!("non-normal component in '{}'", path.display()),
+                ))
+            }
+        }
+    }
+    Ok(())
+}
+
+fn verify_root_dir_fd(fd: &OwnedFd, path: &Path) -> Result<(), StageError> {
+    let stat = fstat(fd).map_err(|error| fs_error("stat root trusted directory", error))?;
+    let kind = SFlag::from_bits_truncate(stat.st_mode & SFlag::S_IFMT.bits());
+    let mode = stat.st_mode & 0o777;
+    if kind != SFlag::S_IFDIR || stat.st_uid != 0 || mode & 0o022 != 0 {
+        return Err(poly_error(
+            "verify root trusted directory",
+            format!(
+                "'{}' must be a root-owned non-writable directory (uid {}, mode {mode:04o})",
+                path.display(),
+                stat.st_uid
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn check_entry_tree(dir: &mut Dir, display: &Path) -> Result<(), StageError> {
+    let mut names = Vec::new();
+    for entry in dir.iter() {
+        let entry = entry.map_err(|error| fs_error("read directory entry", error))?;
+        let bytes = entry.file_name().to_bytes();
+        if bytes == b"." || bytes == b".." {
+            continue;
+        }
+        names.push(PathBuf::from(OsStr::from_bytes(bytes)));
+    }
+    for name in names {
+        let stat = fstatat(&*dir, &name, AtFlags::AT_SYMLINK_NOFOLLOW).map_err(|error| {
+            fs_error(
+                format!("stat entry {}", display.join(&name).display()),
+                error,
+            )
+        })?;
+        let kind = SFlag::from_bits_truncate(stat.st_mode & SFlag::S_IFMT.bits());
+        if kind == SFlag::S_IFREG && stat.st_nlink > 1 {
+            return Err(poly_error(
+                "refuse hard-linked regular file in staged home",
+                format!(
+                    "{} has {} links; refusing ownership change",
+                    display.join(&name).display(),
+                    stat.st_nlink
+                ),
+            ));
+        }
+        if kind == SFlag::S_IFDIR {
+            let child_fd = openat(&*dir, &name, open_flags_dir(), Mode::empty()).map_err(|error| {
+                poly_error(
+                    "open staged directory without symlinks",
+                    format!("{}: {error}", display.join(&name).display()),
+                )
+            })?;
+            let mut child = Dir::from_fd(child_fd).map_err(|error| {
+                fs_error(
+                    format!("open staged directory {}", display.join(&name).display()),
+                    error,
+                )
+            })?;
+            check_entry_tree(&mut child, &display.join(&name))?;
+        }
+    }
+    Ok(())
+}
+
+fn chown_entry_tree(
+    dir: &mut Dir,
+    display: &Path,
+    uid: Uid,
+    gid: Gid,
+) -> Result<(), StageError> {
+    let mut names = Vec::new();
+    for entry in dir.iter() {
+        let entry = entry.map_err(|error| fs_error("read directory entry", error))?;
+        let bytes = entry.file_name().to_bytes();
+        if bytes == b"." || bytes == b".." {
+            continue;
+        }
+        names.push(PathBuf::from(OsStr::from_bytes(bytes)));
+    }
+    for name in names {
+        let stat = fstatat(&*dir, &name, AtFlags::AT_SYMLINK_NOFOLLOW).map_err(|error| {
+            fs_error(format!("stat staged entry {}", display.join(&name).display()), error)
+        })?;
+        let kind = SFlag::from_bits_truncate(stat.st_mode & SFlag::S_IFMT.bits());
+        if kind == SFlag::S_IFDIR {
+            let child_fd = openat(&*dir, &name, open_flags_dir(), Mode::empty()).map_err(|error| {
+                poly_error(
+                    "open staged directory without symlinks",
+                    format!("{}: {error}", display.join(&name).display()),
+                )
+            })?;
+            let mut child = Dir::from_fd(child_fd).map_err(|error| {
+                fs_error(
+                    format!("open staged directory {}", display.join(&name).display()),
+                    error,
+                )
+            })?;
+            chown_entry_tree(&mut child, &display.join(&name), uid, gid)?;
+        }
+        fchownat(
+            &*dir,
+            &name,
+            Some(uid),
+            Some(gid),
+            AtFlags::AT_SYMLINK_NOFOLLOW,
+        )
+        .map_err(|error| {
+            fs_error(
+                format!("change ownership without following {}", display.join(&name).display()),
+                error,
+            )
+        })?;
+    }
+    Ok(())
+}
+
+/// Walk only `root` with no-follow semantics and give every entry to `uid:gid`. Regular files
+/// with more than one hard link are refused before any ownership change.
+pub fn chown_tree_no_follow(root: &Path, uid: u32, gid: u32) -> Result<(), StageError> {
+    let root_fd = open_dir_path_nofollow(root)?;
+    let mut root_dir = Dir::from_fd(root_fd).map_err(|error| fs_error("open tree root", error))?;
+    check_entry_tree(&mut root_dir, root)?;
+    // Re-open because iteration rewinds are fine, but keep a fresh fd for the ownership pass.
+    let root_fd = open_dir_path_nofollow(root)?;
+    let mut root_dir = Dir::from_fd(root_fd).map_err(|error| fs_error("open tree root", error))?;
+    chown_entry_tree(&mut root_dir, root, Uid::from_raw(uid), Gid::from_raw(gid))?;
+    let root_fd = open_dir_path_nofollow(root)?;
+    nix::unistd::fchown(
+        &root_fd,
+        Some(Uid::from_raw(uid)),
+        Some(Gid::from_raw(gid)),
+    )
+    .map_err(|error| fs_error(format!("change ownership of {}", root.display()), error))?;
+    Ok(())
+}
+
+/// Set the mode of exactly the top directory without following symlinks.
+pub fn chmod_dir_no_follow(path: &Path, mode: u32) -> Result<(), StageError> {
+    let fd = open_dir_path_nofollow(path)?;
+    fchmod(&fd, Mode::from_bits_truncate(mode))
+        .map_err(|error| fs_error(format!("change mode of {}", path.display()), error))?;
+    Ok(())
+}
+
+fn remove_dir_contents(dir: &mut Dir, display: &Path) -> Result<(), StageError> {
+    let mut names = Vec::new();
+    for entry in dir.iter() {
+        let entry = entry.map_err(|error| fs_error("read quarantine directory entry", error))?;
+        let bytes = entry.file_name().to_bytes();
+        if bytes == b"." || bytes == b".." {
+            continue;
+        }
+        names.push(PathBuf::from(OsStr::from_bytes(bytes)));
+    }
+    for name in names {
+        let stat = fstatat(&*dir, &name, AtFlags::AT_SYMLINK_NOFOLLOW).map_err(|error| {
+            fs_error(
+                format!("stat quarantined entry {}", display.join(&name).display()),
+                error,
+            )
+        })?;
+        let kind = SFlag::from_bits_truncate(stat.st_mode & SFlag::S_IFMT.bits());
+        if kind == SFlag::S_IFDIR {
+            let child_fd = openat(&*dir, &name, open_flags_dir(), Mode::empty()).map_err(|error| {
+                poly_error(
+                    "open quarantined directory without symlinks",
+                    format!("{}: {error}", display.join(&name).display()),
+                )
+            })?;
+            let mut child = Dir::from_fd(child_fd).map_err(|error| {
+                fs_error(
+                    format!("open quarantined directory {}", display.join(&name).display()),
+                    error,
+                )
+            })?;
+            remove_dir_contents(&mut child, &display.join(&name))?;
+            unlinkat(&*dir, &name, UnlinkatFlags::RemoveDir).map_err(|error| {
+                fs_error(
+                    format!("remove quarantined directory {}", display.join(&name).display()),
+                    error,
+                )
+            })?;
+        } else {
+            unlinkat(&*dir, &name, UnlinkatFlags::NoRemoveDir).map_err(|error| {
+                fs_error(
+                    format!("unlink quarantined entry {}", display.join(&name).display()),
+                    error,
+                )
+            })?;
+        }
+    }
+    Ok(())
+}
+
+/// Recursively unlink a quarantined tree without following symlinks and without chown/chmod.
+pub fn remove_tree_no_follow(root: &Path) -> Result<(), StageError> {
+    let name = root
+        .file_name()
+        .filter(|name| !name.is_empty() && *name != OsStr::new(".") && *name != OsStr::new(".."))
+        .ok_or_else(|| {
+            poly_error(
+                "remove quarantined tree",
+                format!("path '{}' has no safe file name", root.display()),
+            )
+        })?;
+    let parent = root.parent().ok_or_else(|| {
+        poly_error(
+            "remove quarantined tree",
+            format!("path '{}' has no parent", root.display()),
+        )
+    })?;
+    let parent_fd = open_dir_path_nofollow(parent)?;
+    let target = PathBuf::from(name);
+    let target_fd = openat(&parent_fd, &target, open_flags_dir(), Mode::empty()).map_err(|error| {
+        poly_error(
+            "open quarantined tree without symlinks",
+            format!("{}: {error}", root.display()),
+        )
+    })?;
+    let mut target_dir = Dir::from_fd(target_fd).map_err(|error| {
+        fs_error(format!("open quarantined tree {}", root.display()), error)
+    })?;
+    remove_dir_contents(&mut target_dir, root)?;
+    unlinkat(&parent_fd, &target, UnlinkatFlags::RemoveDir).map_err(|error| {
+        fs_error(format!("remove quarantined root {}", root.display()), error)
+    })?;
+    Ok(())
+}
+
+/// Atomically rename a path without following either final symlink.
+pub fn rename_path(src: &Path, dst: &Path) -> Result<(), StageError> {
+    renameat(AT_FDCWD, src, AT_FDCWD, dst).map_err(|error| {
+        fs_error(
+            format!("rename {} to {}", src.display(), dst.display()),
+            error,
+        )
+    })
+}
+
+/// Convenience for tests/fixtures: inspect a path's ownership and mode via no-follow stat.
+pub fn lstat_identity(path: &Path) -> Result<(u32, u32, bool), StageError> {
+    let stat = nix::sys::stat::lstat(path)
+        .map_err(|error| fs_error(format!("lstat {}", path.display()), error))?;
+    let kind = SFlag::from_bits_truncate(stat.st_mode & SFlag::S_IFMT.bits());
+    Ok((stat.st_uid, stat.st_mode & 0o777, kind == SFlag::S_IFDIR))
+}
+

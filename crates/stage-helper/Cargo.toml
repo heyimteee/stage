@@ -13,6 +13,10 @@ workspace = true
 name = "stage-helper"
 path = "src/main.rs"
 
+[features]
+default = []
+test-seams = []
+
 [dependencies]
 stage-core = { path = "../stage-core" }
 stage-macos = { path = "../stage-macos" }
@@ -21,3 +25,6 @@ stage-platform = { path = "../stage-platform" }
 serde_json = "1"
 clap = { version = "4", features = ["derive"] }
 anyhow = "1"
+
+[dev-dependencies]
+stage-helper = { path = ".", features = ["test-seams"] }
