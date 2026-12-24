@@ -866,6 +866,7 @@ dependencies = [
  "nix",
  "serde",
  "serde_json",
+ "sha2",
  "stage-core",
  "toml",
 ]

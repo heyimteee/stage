@@ -151,6 +151,16 @@ fn mode_metadata(run_id: &str) -> stage_core::mode::ModeMetadata {
 }
 
 fn build_bundle(root: &Path, run_id: &str, created: u64, include_canary: bool) -> PathBuf {
+    build_bundle_with_options(root, run_id, created, include_canary, false)
+}
+
+fn build_bundle_with_options(
+    root: &Path,
+    run_id: &str,
+    created: u64,
+    include_canary: bool,
+    sensitive_paths: bool,
+) -> PathBuf {
     let selection = Selection {
         all: false,
         tests: vec![String::from("smoke")],
@@ -189,20 +199,28 @@ fn build_bundle(root: &Path, run_id: &str, created: u64, include_canary: bool) -
             foreign_user_path(),
             foreign_email()
         );
-        writer
-            .write_text("logs/tests/smoke.stdout.log", &canary_log)
-            .unwrap();
+        let log_path = if sensitive_paths {
+            "logs/tests/smoke-alice.stdout.log"
+        } else {
+            "logs/tests/smoke.stdout.log"
+        };
+        writer.write_text(log_path, &canary_log).unwrap();
     } else {
         writer
             .write_text("logs/tests/smoke.stdout.log", "plain log line\n")
             .unwrap();
     }
+    let public_filename = if sensitive_paths {
+        "out-alice.txt"
+    } else {
+        "out.txt"
+    };
     let public = writer
         .add_artifact(
             Some("smoke"),
             Some(1),
             Some("reports/out.txt"),
-            "out.txt",
+            public_filename,
             "text/plain",
             ArtifactPrivacy::Public,
             if include_canary {
@@ -223,6 +241,24 @@ fn build_bundle(root: &Path, run_id: &str, created: u64, include_canary: bool) -
             b"\x89PNG\r\n\x1a\nVISUAL-CANARY-BYTES",
         )
         .unwrap();
+    let local_restricted = if sensitive_paths {
+        Some(
+            writer
+                .add_artifact(
+                    Some("smoke"),
+                    Some(1),
+                    Some("reports/private.txt"),
+                    "private-alice.txt",
+                    "text/plain",
+                    ArtifactPrivacy::LocalRestricted,
+                    b"LOCAL-RESTRICTED-CANARY sk-canary-0123456789\n".as_slice(),
+                    ArtifactWriteOptions::default(),
+                )
+                .unwrap(),
+        )
+    } else {
+        None
+    };
     writer
         .add_capture(CaptureDecision {
             selector: String::from("screenshot"),
@@ -353,15 +389,35 @@ fn build_bundle(root: &Path, run_id: &str, created: u64, include_canary: bool) -
             duration_ms: 10,
             timed_out: false,
             cancelled: false,
-            artifact_ids: vec![public.artifact_id.clone(), visual.artifact_id.clone()],
+            artifact_ids: {
+                let mut ids = vec![public.artifact_id.clone(), visual.artifact_id.clone()];
+                if let Some(local) = &local_restricted {
+                    ids.push(local.artifact_id.clone());
+                }
+                ids
+            },
             errors: Vec::new(),
-            log_refs: vec![String::from("logs/tests/smoke.stdout.log")],
+            log_refs: vec![if sensitive_paths {
+                String::from("logs/tests/smoke-alice.stdout.log")
+            } else {
+                String::from("logs/tests/smoke.stdout.log")
+            }],
         }],
         flake: false,
         passed_after_retry: false,
         measurement_ids: vec![String::from("m-003")],
-        artifact_ids: vec![public.artifact_id.clone(), visual.artifact_id.clone()],
-        log_refs: vec![String::from("logs/tests/smoke.stdout.log")],
+        artifact_ids: {
+            let mut ids = vec![public.artifact_id.clone(), visual.artifact_id.clone()];
+            if let Some(local) = &local_restricted {
+                ids.push(local.artifact_id.clone());
+            }
+            ids
+        },
+        log_refs: vec![if sensitive_paths {
+            String::from("logs/tests/smoke-alice.stdout.log")
+        } else {
+            String::from("logs/tests/smoke.stdout.log")
+        }],
         skipped_reason: None,
     };
     let mut verdict = Verdict::new(
@@ -1044,6 +1100,183 @@ fn export_import_roundtrip_redacted_deterministic_and_trust() {
     // Cleanup happens on drop even if an assertion panics.
     cleanup(&path);
     make_writable_tree(&new_path);
+    drop(root);
+    drop(target);
+    TempRoot::check_no_leaks();
+}
+
+#[test]
+fn export_excludes_local_restricted_and_sanitizes_archive_paths_and_references() {
+    let root = temp_root("export-paths");
+    let target = temp_root("import-paths");
+    let run_id = "run-20261220T110000Z-55555555";
+    let _path = build_bundle_with_options(&root, run_id, 1_790_005_000, true, true);
+    let redactor = Redactor::new(
+        vec![String::from("/tmp/local-home")],
+        vec![String::from("local-user"), String::from("alice")],
+    )
+    .with_known_secrets(&[String::from("sk-canary-0123456789")]);
+    let options = ExportOptions {
+        include_logs: true,
+        include_artifacts: true,
+        include_visual: true,
+        ..ExportOptions::default()
+    };
+    let out = root.join("sensitive.stage-export.tar.gz");
+    write_export_file(&root, run_id, &out, &options, &redactor, 100).unwrap();
+    let entries = read_tar_gz(&out).unwrap();
+    let names: Vec<&str> = entries.iter().map(|(name, _)| name.as_str()).collect();
+    assert!(
+        !names.iter().any(|name| name.contains("alice")),
+        "raw identifier leaked into archive paths: {names:?}"
+    );
+    assert!(
+        names
+            .iter()
+            .any(|name| name.starts_with("bundle/artifacts/a-001_out-")),
+        "{names:?}"
+    );
+    assert!(
+        names
+            .iter()
+            .any(|name| name.starts_with("bundle/logs/tests/smoke-")),
+        "{names:?}"
+    );
+    let all_text: String = entries
+        .iter()
+        .map(|(_, bytes)| String::from_utf8_lossy(bytes))
+        .collect();
+    for forbidden in [
+        "LOCAL-RESTRICTED-CANARY",
+        "private-alice",
+        "alice",
+        "sk-canary-0123456789",
+        "sk-canary-artifact",
+    ] {
+        assert!(
+            !all_text.contains(forbidden),
+            "leaked {forbidden}: {all_text}"
+        );
+    }
+    let manifest: Value = serde_json::from_slice(
+        &entries
+            .iter()
+            .find(|(name, _)| name == "bundle/artifacts/manifest.json")
+            .unwrap()
+            .1,
+    )
+    .unwrap();
+    let artifacts = manifest["artifacts"].as_array().unwrap();
+    assert_eq!(artifacts.len(), 2, "{manifest}");
+    assert!(artifacts
+        .iter()
+        .all(|item| item["privacy_class"] != "local-restricted"));
+    assert!(artifacts.iter().any(|item| item["path"]
+        .as_str()
+        .unwrap()
+        .starts_with("artifacts/a-001_out-")));
+    let verdict: Value = serde_json::from_slice(
+        &entries
+            .iter()
+            .find(|(name, _)| name == "bundle/verdict.json")
+            .unwrap()
+            .1,
+    )
+    .unwrap();
+    let log_ref = verdict["tests"][0]["log_refs"][0].as_str().unwrap();
+    assert!(log_ref.starts_with("logs/tests/smoke-"), "{log_ref}");
+    assert!(!log_ref.contains("alice"), "{log_ref}");
+    // Sanitized export remains importable and verifies.
+    let imported = import_evidence_archive(&target, &out, &redactor, 1_790_005_100).unwrap();
+    assert_eq!(imported["verified"], true);
+    let imported_id = imported["run_id"].as_str().unwrap();
+    let imported_dir = target.join("runs/twin").join(imported_id);
+    assert!(verify_bundle(&imported_dir).is_ok());
+    let shown = show_evidence(&target, imported_id, "artifacts").unwrap();
+    let shown_artifacts = shown["sections"]["artifacts"]["artifacts"]
+        .as_array()
+        .unwrap();
+    assert_eq!(shown_artifacts.len(), 2, "{shown}");
+
+    // Local-restricted never appears even when artifacts are requested without visuals.
+    let artifacts_only = ExportOptions {
+        include_artifacts: true,
+        ..ExportOptions::default()
+    };
+    let artifacts_path = root.join("artifacts-only.tar.gz");
+    write_export_file(
+        &root,
+        run_id,
+        &artifacts_path,
+        &artifacts_only,
+        &redactor,
+        100,
+    )
+    .unwrap();
+    let artifact_text = read_tar_gz(&artifacts_path)
+        .unwrap()
+        .into_iter()
+        .map(|(_, bytes)| String::from_utf8_lossy(&bytes).into_owned())
+        .collect::<String>();
+    assert!(!artifact_text.contains("LOCAL-RESTRICTED-CANARY"));
+    assert!(!artifact_text.contains("local-restricted"));
+    drop(root);
+    drop(target);
+    TempRoot::check_no_leaks();
+}
+
+#[test]
+fn failed_import_validation_leaves_no_staging_directory() {
+    let root = temp_root("import-invalid-src");
+    let target = temp_root("import-invalid-target");
+    let run_id = "run-20261220T120000Z-66666666";
+    let _path = build_bundle(&root, run_id, 1_790_008_000, false);
+    let redactor = Redactor::for_single_user("local-user", "/tmp/local-home");
+    let out = root.join("valid.tar.gz");
+    write_export_file(
+        &root,
+        run_id,
+        &out,
+        &ExportOptions::default(),
+        &redactor,
+        100,
+    )
+    .unwrap();
+    let mut entries = read_tar_gz(&out).unwrap();
+    // Make verdict.json invalid JSON and update the manifest hash/size so validation
+    // proceeds past manifest verification and must fail before staging exists.
+    let verdict_bytes = b"{".to_vec();
+    for (name, bytes) in &mut entries {
+        if name == "bundle/verdict.json" {
+            *bytes = verdict_bytes.clone();
+        }
+    }
+    let verdict_hash = stage_core::evidence_v2::sha256_hex(&verdict_bytes);
+    for (name, bytes) in &mut entries {
+        if name == "EXPORT-MANIFEST.json" {
+            let mut manifest: Value = serde_json::from_slice(bytes).unwrap();
+            for item in manifest["files"].as_array_mut().unwrap() {
+                if item["path"] == "bundle/verdict.json" {
+                    item["bytes"] = json!(verdict_bytes.len());
+                    item["sha256"] = json!(verdict_hash);
+                }
+            }
+            *bytes = format!("{}\n", serde_json::to_string_pretty(&manifest).unwrap()).into_bytes();
+        }
+    }
+    let invalid = root.join("invalid.tar.gz");
+    fs::write(&invalid, deterministic_tar_gz(&entries).unwrap()).unwrap();
+    let error = import_evidence_archive(&target, &invalid, &redactor, 1_790_008_100).unwrap_err();
+    assert_eq!(error.code, ErrorCode::HarnessEvidenceSchemaInvalid);
+    let staging = target.join("staging");
+    if staging.exists() {
+        let contents: Vec<_> = fs::read_dir(&staging)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert!(contents.is_empty(), "staging left behind: {contents:?}");
+    }
+    assert!(!target.join("runs").exists());
     drop(root);
     drop(target);
     TempRoot::check_no_leaks();

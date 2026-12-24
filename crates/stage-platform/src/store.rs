@@ -258,6 +258,85 @@ fn write_atomic_user_inner(path: &Path, bytes: &[u8]) -> Result<(), StageError> 
     Ok(())
 }
 
+/// Atomically replace a user-requested output file with streaming bytes written by `write`.
+pub fn write_atomic_user_stream<F>(path: &Path, write: F) -> Result<u64, StageError>
+where
+    F: FnOnce(&mut File) -> Result<(), StageError>,
+{
+    durable::tag(
+        "store.write_atomic_user_stream",
+        DurableWriteClass::Authoritative,
+        write_atomic_user_stream_inner(path, write),
+    )
+}
+
+fn write_atomic_user_stream_inner<F>(path: &Path, write: F) -> Result<u64, StageError>
+where
+    F: FnOnce(&mut File) -> Result<(), StageError>,
+{
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    if !parent.as_os_str().is_empty() && !parent.exists() {
+        fs::create_dir_all(parent).map_err(|error| io_error("create output directory", error))?;
+    }
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| String::from("file"));
+    let tmp = parent.join(format!(
+        ".{file_name}.tmp-{}-{}",
+        std::process::id(),
+        temp_suffix()
+    ));
+    let mut file = {
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        crate::test_io::record_open();
+        options
+            .open(&tmp)
+            .map_err(|error| io_error("create output temp file", error))?
+    };
+    let write_result = write(&mut file);
+    let finish = (|| -> Result<u64, StageError> {
+        write_result?;
+        file.sync_all()
+            .map_err(|error| io_error("sync output temp file", error))?;
+        set_file_mode(&file, 0o600)?;
+        let len = file
+            .metadata()
+            .map_err(|error| io_error("stat output temp file", error))?
+            .len();
+        if let Err(error) = fs::rename(&tmp, path) {
+            if let Err(cleanup) = fs::remove_file(&tmp) {
+                if cleanup.kind() != std::io::ErrorKind::NotFound {
+                    return Err(io_error(
+                        &format!("replace atomically: {error}; clean temp: {cleanup}"),
+                        error,
+                    ));
+                }
+            }
+            return Err(io_error("replace atomically", error));
+        }
+        if !parent.as_os_str().is_empty() {
+            dir_sync(parent)?;
+        }
+        durable::observe(
+            "store.write_atomic_user_stream",
+            DurableWriteClass::Authoritative,
+        )
+        .map_err(|error| io_error("write atomic user stream", error))?;
+        Ok(len)
+    })();
+    if finish.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    finish
+}
+
 /// Append bytes to a private append-only file without syncing.
 pub fn append_bytes_private(path: &Path, bytes: &[u8], mode: u32) -> Result<(), StageError> {
     durable::tag(
@@ -643,6 +722,10 @@ pub const DURABLE_PRIMITIVES: &[(&str, &str)] = &[
     (
         "crates/stage-platform/src/store.rs",
         "write_atomic_user_inner",
+    ),
+    (
+        "crates/stage-platform/src/store.rs",
+        "write_atomic_user_stream_inner",
     ),
     (
         "crates/stage-platform/src/store.rs",
