@@ -140,6 +140,12 @@ impl DaemonClient {
                 path.display()
             ))
         })?;
+        let expected_uid = crate::unix::current_uid().map_err(|error| {
+            Error::Config(format!("{}: {}", error.code.as_str(), error.message))
+        })?;
+        crate::unix::verify_peer_uid(&stream, expected_uid, path).map_err(|error| {
+            Error::Config(format!("{}: {}", error.code.as_str(), error.message))
+        })?;
         stream
             .set_read_timeout(Some(timeout))
             .map_err(|error| map_io("daemon set_read_timeout", error))?;

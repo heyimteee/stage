@@ -63,6 +63,26 @@ pub fn peer_allowed(peer_uid: u32, owner_uid: u32) -> bool {
     peer_uid == owner_uid
 }
 
+/// Verify that the connected daemon socket belongs to the expected local uid.
+pub fn verify_peer_uid(
+    stream: &UnixStream,
+    expected_uid: u32,
+    socket_path: &std::path::Path,
+) -> Result<(), StageError> {
+    let peer_uid = peer_uid(stream)?;
+    if !peer_allowed(peer_uid, expected_uid) {
+        return Err(StageError::new(
+            ErrorCode::PolicyPeerDenied,
+            Phase::Preflight,
+            format!(
+                "daemon control socket '{}' rejected peer uid {peer_uid}: expected uid {expected_uid}",
+                socket_path.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// Current effective UID of this process.
 pub fn current_uid() -> Result<u32, StageError> {
     #[cfg(unix)]

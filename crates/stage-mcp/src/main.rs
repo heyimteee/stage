@@ -83,6 +83,15 @@ impl McpServer {
                 ),
             );
         };
+        let expected_uid = match stage_platform::unix::current_uid() {
+            Ok(uid) => uid,
+            Err(error) => return daemon_error(op, error),
+        };
+        if let Err(error) =
+            stage_platform::unix::verify_peer_uid(&stream, expected_uid, &self.socket_path)
+        {
+            return daemon_error(op, error);
+        }
         if let Err(error) = stream.set_read_timeout(Some(Duration::from_secs(35))) {
             return daemon_error(
                 op,

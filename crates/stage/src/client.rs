@@ -51,12 +51,18 @@ fn next_request_id() -> String {
     format!("cli-{}-{seq}", std::process::id())
 }
 
+fn verify_daemon_peer(stream: &UnixStream, socket_path: &Path) -> Result<(), StageError> {
+    let expected_uid = stage_platform::unix::current_uid()?;
+    stage_platform::unix::verify_peer_uid(stream, expected_uid, socket_path)
+}
+
 impl DaemonClient {
     pub fn connect(socket_override: Option<&Path>, owner: Option<&str>) -> Option<Self> {
         let socket_path = socket_override
             .map(PathBuf::from)
             .unwrap_or_else(stage_platform::paths::default_socket_path);
         let probe = UnixStream::connect(&socket_path).ok()?;
+        verify_daemon_peer(&probe, &socket_path).ok()?;
         drop(probe);
         Some(Self {
             socket_path,
@@ -122,6 +128,9 @@ impl DaemonClient {
                 format!("daemon not reachable at {}", self.socket_path.display()),
             );
         };
+        if let Err(error) = verify_daemon_peer(&stream, &self.socket_path) {
+            return failure_envelope(op, error);
+        }
         if let Err(error) = stream.set_read_timeout(Some(Duration::from_secs(35))) {
             return unavailable_envelope(op, format!("cannot set daemon read timeout: {error}"));
         }
@@ -218,6 +227,9 @@ impl DaemonClient {
                 format!("daemon not reachable at {}", self.socket_path.display()),
             );
         };
+        if let Err(error) = verify_daemon_peer(&stream, &self.socket_path) {
+            return failure_envelope("events.subscribe", error);
+        }
         let Ok(read_stream) = stream.try_clone() else {
             return unavailable_envelope(
                 "events.subscribe",

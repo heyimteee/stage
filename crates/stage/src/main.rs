@@ -2692,6 +2692,10 @@ pub fn request(cfg: &Config, req: &Value, timeout: Duration) -> Result<Value> {
             path.display()
         )
     })?;
+    let expected_uid = stage_platform::unix::current_uid()
+        .map_err(|error| anyhow!("{}: {}", error.code.as_str(), error.message))?;
+    stage_platform::unix::verify_peer_uid(&s, expected_uid, &path)
+        .map_err(|error| anyhow!("{}: {}", error.code.as_str(), error.message))?;
     s.set_read_timeout(Some(timeout))?;
     s.write_all(format!("{req}\n").as_bytes())?;
     let mut line = String::new();
