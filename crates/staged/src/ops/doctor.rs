@@ -32,6 +32,7 @@ pub(crate) fn write_doctor_bundle(
             format!("prune doctor bundles: {}", error.message),
         ));
     }
+    inner.note_evidence_mutated();
     Ok(json!({
         "path": path.to_string_lossy(),
         "bytes": bytes,
@@ -235,53 +236,27 @@ pub(crate) fn handle_doctor_named(
             "inspect lease files and recover the daemon",
         )),
     }
-    match inspect_runtime_locks(&inner.roots.runtime_root) {
-        Ok(inspections) => {
-            let stale_locks: Vec<RuntimeLockInspection> = inspections
-                .into_iter()
-                .filter(|lock| lock.stale || lock.problem.is_some())
-                .collect();
-            if stale_locks.is_empty() {
-                checks.push(
-                    DoctorCheck::pass(
-                        "locks.state",
-                        "runtime",
-                        "stage and workspace locks are free",
+    checks.push(stage_platform::doctor::runtime_locks_check(
+        &inner.roots.runtime_root,
+        inspect_runtime_locks(&inner.roots.runtime_root).and_then(|inspections| {
+            serde_json::to_value(inspections)
+                .map_err(|error| {
+                    StageError::new(
+                        ErrorCode::HarnessInternalError,
+                        Phase::Report,
+                        format!("encode runtime lock inspections: {error}"),
                     )
-                    .with_details(json!({"stale_locks": []})),
-                );
-            } else {
-                let names: Vec<String> =
-                    stale_locks.iter().map(|lock| lock.file.clone()).collect();
-                checks.push(
-                    DoctorCheck::fail_summary(
-                        "locks.state",
-                        "runtime",
-                        ErrorCode::DaemonRecoveryRequired,
-                        format!(
-                            "{} stale lock file(s) without an active operation: {}",
-                            stale_locks.len(),
-                            names.join(", ")
-                        ),
-                        "Restore write access and retry the operation; staged reconciles stale locks in-process. Do not remove locks held by an active operation.",
-                    )
-                    .with_details(json!({"stale_locks": stale_locks})),
-                );
-            }
-        }
-        Err(error) => checks.push(
-            DoctorCheck::fail_summary(
-                "locks.state",
-                "runtime",
-                error.code,
-                format!("runtime lock inspection failed: {}", error.message),
-                "Restore read access to runtime locks and retry; do not remove locks held by an active operation.",
-            )
-            .with_details(json!({
-                "root": inner.roots.runtime_root.display().to_string(),
-            })),
-        ),
-    }
+                })
+                .and_then(|value| match value {
+                    Value::Array(items) => Ok(items),
+                    other => Err(StageError::new(
+                        ErrorCode::HarnessInternalError,
+                        Phase::Report,
+                        format!("runtime lock inspections encoded as {other}"),
+                    )),
+                })
+        }),
+    ));
     match inner.events.validate_all().and_then(|()| {
         inner
             .events
@@ -337,6 +312,9 @@ pub(crate) fn handle_doctor_named(
                 "inspect event log state and recover",
             ));
         }
+    }
+    if deep {
+        inner.rescan_evidence_inventory_logged(true);
     }
     checks.extend(stage_platform::doctor::evidence_audit_checks(
         &inner.roots.evidence_root,
@@ -501,6 +479,9 @@ pub(crate) fn handle_doctor_named(
     if fix {
         let (applied, check) =
             stage_platform::doctor::fix_apply_check(&inner.roots.evidence_root, now_unix);
+        if !applied.is_empty() {
+            inner.note_evidence_mutated();
+        }
         fixes = applied;
         checks.push(check);
     }

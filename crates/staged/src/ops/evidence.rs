@@ -189,6 +189,7 @@ pub(crate) fn handle_evidence_pin(
     let until = request.params.get("until").and_then(Value::as_str);
     let now = inner.now();
     let value = evidence_ops::pin_evidence(&inner.roots.evidence_root, id, reason, until, now)?;
+    inner.note_evidence_mutated();
     emit_evidence_event(
         inner,
         request,
@@ -205,6 +206,7 @@ pub(crate) fn handle_evidence_unpin(
 ) -> Result<ErrorEnvelope, StageError> {
     let id = required_param_str(request, "id")?;
     let value = evidence_ops::unpin_evidence(&inner.roots.evidence_root, id)?;
+    inner.note_evidence_mutated();
     emit_evidence_event(
         inner,
         request,
@@ -309,6 +311,7 @@ pub(crate) fn handle_evidence_prune(
         },
     )?;
     if !dry_run {
+        inner.note_evidence_mutated();
         let entries = value
             .get("entries")
             .and_then(Value::as_array)
@@ -514,6 +517,9 @@ pub(crate) fn handle_evidence_import(
     let now = inner.now();
     let redactor = &inner.redactor;
     let value = evidence_archive::import_evidence_archive(&target_root, &file_path, redactor, now)?;
+    if target_root == inner.roots.evidence_root {
+        inner.note_evidence_mutated();
+    }
     {
         let mut metrics = inner
             .metrics

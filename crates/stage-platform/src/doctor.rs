@@ -623,3 +623,55 @@ pub fn fix_apply_check(evidence_root: &Path, now_unix: u64) -> (Vec<Value>, Doct
         ),
     }
 }
+
+/// Shared `locks.state` check. `inspections` are serialized runtime lock inspections
+/// (`file`, `stale`, `problem`); an inspection error is a failure, never a pass.
+pub fn runtime_locks_check(
+    runtime_root: &Path,
+    inspections: Result<Vec<Value>, StageError>,
+) -> DoctorCheck {
+    match inspections {
+        Ok(inspections) => {
+            let stale: Vec<Value> = inspections
+                .into_iter()
+                .filter(|lock| {
+                    lock.get("stale").and_then(Value::as_bool) != Some(false)
+                        || lock.get("problem").is_some_and(|problem| !problem.is_null())
+                })
+                .collect();
+            if stale.is_empty() {
+                DoctorCheck::pass(
+                    "locks.state",
+                    "runtime",
+                    "stage and workspace locks are free",
+                )
+                .with_details(json!({"stale_locks": []}))
+            } else {
+                let names: Vec<&str> = stale
+                    .iter()
+                    .map(|lock| lock.get("file").and_then(Value::as_str).unwrap_or("<unnamed>"))
+                    .collect();
+                DoctorCheck::fail_summary(
+                    "locks.state",
+                    "runtime",
+                    ErrorCode::DaemonRecoveryRequired,
+                    format!(
+                        "{} stale lock file(s) without an active operation: {}",
+                        stale.len(),
+                        names.join(", ")
+                    ),
+                    "Restore write access and retry the operation; staged reconciles stale locks in-process. Do not remove locks held by an active operation.",
+                )
+                .with_details(json!({"stale_locks": stale}))
+            }
+        }
+        Err(error) => DoctorCheck::fail_summary(
+            "locks.state",
+            "runtime",
+            error.code,
+            format!("runtime lock inspection failed: {}", error.message),
+            "Restore read access to runtime locks and retry; do not remove locks held by an active operation.",
+        )
+        .with_details(json!({"root": runtime_root.display().to_string()})),
+    }
+}

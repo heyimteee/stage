@@ -1753,7 +1753,10 @@ fn import_sealing_failure_after_rename_rolls_back_the_published_bundle() {
     .unwrap();
     stage_core::durable::fail_next("store.set_tree_read_only");
     let error = import_evidence_archive(&target, &out, &redactor, 1_790_009_100).unwrap_err();
-    assert!(!stage_core::durable::failure_armed(), "seal was not reached");
+    assert!(
+        !stage_core::durable::failure_armed(),
+        "seal was not reached"
+    );
     assert!(error.message.contains("seal"), "{}", error.message);
     let runs = target.join("runs");
     let mut leftovers = Vec::new();
@@ -1764,7 +1767,10 @@ fn import_sealing_failure_after_rename_rolls_back_the_published_bundle() {
             }
         }
     }
-    assert!(leftovers.is_empty(), "published bundle left behind: {leftovers:?}");
+    assert!(
+        leftovers.is_empty(),
+        "published bundle left behind: {leftovers:?}"
+    );
     let staging = target.join("staging");
     if staging.exists() {
         assert_eq!(fs::read_dir(&staging).unwrap().count(), 0);

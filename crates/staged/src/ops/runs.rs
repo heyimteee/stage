@@ -518,6 +518,7 @@ pub(crate) fn handle_tests_run(
                     cancel: Some(cancel),
                 };
                 let result = engine.run_test(&test_request);
+                worker_inner.note_evidence_mutated();
                 match result {
                     Ok(outcome) => Ok(finished_from_outcome(
                         outcome,
@@ -722,6 +723,7 @@ pub(crate) fn spawn_matrix_run(
                         error,
                     ),
                 };
+                worker_inner.note_evidence_mutated();
                 if finished.cleanup_status.as_deref() == Some("failed") {
                     any_cleanup_failed = true;
                 }
@@ -1830,6 +1832,7 @@ pub(crate) fn handle_shot(
     let relative = format!("captures/{file_name}");
     let path = inner.roots.evidence_root.join("captures").join(&file_name);
     store::write_atomic_private(&path, &captured.bytes, 0o600)?;
+    inner.note_evidence_mutated();
     let sha256 = stage_core::evidence_v2::sha256_hex(&captured.bytes);
     let result = json!({
         "schema_version": 1,

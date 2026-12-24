@@ -439,7 +439,9 @@ pub(crate) fn cmd_doctor(
         .as_ref()
         .map(|cfg| cfg.evidence_root())
         .unwrap_or_else(|| stage_engine::roots::EngineRoots::from_env().evidence_root);
-    let state_root = stage_engine::roots::EngineRoots::from_env().state_root;
+    let engine_roots = stage_engine::roots::EngineRoots::from_env();
+    let state_root = engine_roots.state_root.clone();
+    let runtime_root = engine_roots.runtime_root.clone();
     let now_unix = now().max(0) as u64;
     // Lockfile consistency and provenance summary.
     match discover_manifest(None).and_then(stage_project::load_discovered) {
@@ -607,6 +609,24 @@ pub(crate) fn cmd_doctor(
             "Inspect journal state and restore read access before retrying.",
         )),
     }
+    // Runtime locks are inspected directly (never trusted from health.json).
+    checks.push(stage_platform::doctor::runtime_locks_check(
+        &runtime_root,
+        stage_engine::locks::inspect_runtime_locks(&runtime_root).and_then(|inspections| {
+            inspections
+                .iter()
+                .map(|inspection| {
+                    serde_json::to_value(inspection).map_err(|error| {
+                        StageError::new(
+                            ErrorCode::HarnessInternalError,
+                            Phase::Report,
+                            format!("encode runtime lock inspection: {error}"),
+                        )
+                    })
+                })
+                .collect()
+        }),
+    ));
     let daemon_log_path = state_root.join("logs").join("daemon.ndjson");
     checks.push(stage_platform::doctor::daemon_logs_check(
         stage_platform::evidence_ops::read_ndjson_tail(&daemon_log_path, 50),
@@ -620,7 +640,54 @@ pub(crate) fn cmd_doctor(
                     .get("status")
                     .and_then(Value::as_str)
                     .unwrap_or("unknown");
-                if status == "ok" {
+                // Unknown freshness is never "ok": a missing cadence, timestamp or clock reading
+                // makes the snapshot not_checked.
+                let stale_after_ms = value
+                    .get("stale_after_ms")
+                    .and_then(Value::as_u64)
+                    .filter(|value| *value > 0);
+                let json_refreshed_ms = value.get("refreshed_at_unix_ms").and_then(Value::as_u64);
+                let mtime_ms = std::fs::metadata(&health_path)
+                    .and_then(|meta| meta.modified())
+                    .ok()
+                    .and_then(|modified| modified.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX));
+                let refreshed_ms = match (json_refreshed_ms, mtime_ms) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    _ => None,
+                };
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .ok()
+                    .map(|duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX));
+                let age_ms = match (refreshed_ms, now_ms) {
+                    (Some(refreshed), Some(now)) => Some(now.saturating_sub(refreshed)),
+                    _ => None,
+                };
+                let fresh = match (age_ms, stale_after_ms) {
+                    (Some(age), Some(limit)) => age <= limit,
+                    _ => false,
+                };
+                if !fresh {
+                    checks.push(
+                        DoctorCheck::not_checked(
+                            "daemon.health",
+                            "daemon",
+                            format!(
+                                "daemon health snapshot is stale or has unknown freshness (age {} ms, limit {} ms); not checked",
+                                age_ms.map_or_else(|| String::from("unknown"), |age| age.to_string()),
+                                stale_after_ms.map_or_else(|| String::from("unknown"), |limit| limit.to_string())
+                            ),
+                        )
+                        .with_details(json!({
+                            "status": status,
+                            "stale": true,
+                            "age_ms": age_ms,
+                            "stale_after_ms": stale_after_ms,
+                            "path": health_path.display().to_string(),
+                        })),
+                    );
+                } else if status == "ok" {
                     checks.push(
                         DoctorCheck::pass(
                             "daemon.health",
@@ -629,6 +696,8 @@ pub(crate) fn cmd_doctor(
                         )
                         .with_details(json!({
                             "status": status,
+                            "age_ms": age_ms,
+                            "stale_after_ms": stale_after_ms,
                             "last_event_seq": value.get("last_event_seq"),
                             "path": health_path.display().to_string(),
                         })),
@@ -644,6 +713,7 @@ pub(crate) fn cmd_doctor(
                         )
                         .with_details(json!({
                             "status": status,
+                            "age_ms": age_ms,
                             "path": health_path.display().to_string(),
                         })),
                     );
@@ -658,6 +728,8 @@ pub(crate) fn cmd_doctor(
                         )
                         .with_details(json!({
                             "status": status,
+                            "age_ms": age_ms,
+                            "reason": value.get("reason").cloned().unwrap_or(Value::Null),
                             "path": health_path.display().to_string(),
                         })),
                     );
@@ -808,7 +880,7 @@ pub(crate) fn cmd_doctor(
                     .map_err(|error| anyhow!(error.message))?;
             let (entries, redacted_fields) = stage_platform::evidence_ops::doctor_bundle_entries(
                 &report_for_bundle,
-                &redactor,
+                redactor,
                 stable_timestamp,
                 log_tail,
             )

@@ -1,137 +1,191 @@
 use super::*;
-use crate::daemon::{HealthCadenceState, HealthFileSignature};
+use crate::daemon::EvidenceInventory;
 
 pub(crate) fn handle_health(
     inner: &Arc<DaemonInner>,
     request: &RpcRequest,
 ) -> Result<ErrorEnvelope, StageError> {
-    let result = refresh_health_snapshot(inner)?;
+    let deep = request
+        .params
+        .get("deep")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let result = if deep {
+        refresh_health_snapshot_with_rescan(inner, true, true)?
+    } else {
+        refresh_health_snapshot(inner)?
+    };
     Ok(inner.success_envelope("daemon.health", request, None, result))
 }
 
 /// Compute, persist and return one health snapshot. This is the single owner of
-/// `state_root/health.json` (no duplicate runtime copy) and is called at startup, on a 5s
-/// cadence, and by `daemon.health`.
+/// `state_root/health.json` (no duplicate runtime copy). It runs at startup, on every
+/// cadence (a heartbeat: readers treat a snapshot older than 2x cadence as stale), and for
+/// `daemon.health`. Runtime locks are read uncached each time; evidence comes from the
+/// daemon-maintained inventory, so this is O(locks), not O(evidence).
 pub fn refresh_health_snapshot(inner: &Arc<DaemonInner>) -> Result<Value, StageError> {
-    let state_token = health_state_token(inner);
-    let snapshot = health_snapshot(inner)?;
-    let persisted = stage_core::redact::redact_response_value(&inner.redactor, &snapshot);
-    inner.persist_health_snapshot(&persisted)?;
-    record_health_refresh(inner, state_token);
-    Ok(snapshot)
+    refresh_health_snapshot_with_rescan(inner, false, false)
 }
 
-fn health_file_path(inner: &DaemonInner) -> PathBuf {
-    inner.roots.state_root.join("health.json")
-}
-
-fn health_file_signature(inner: &DaemonInner) -> Option<HealthFileSignature> {
-    use std::os::unix::fs::MetadataExt;
-    let meta = match fs::metadata(health_file_path(inner)) {
-        Ok(meta) => meta,
-        Err(_) => return None,
-    };
-    let seconds: u64 = match meta.mtime() {
-        value if value >= 0 => value as u64,
-        _ => 0,
-    };
-    let modified_ns = u128::from(seconds)
-        .saturating_mul(1_000_000_000)
-        .saturating_add(meta.mtime_nsec() as u128);
-    Some(HealthFileSignature {
-        len: meta.len(),
-        modified_ns,
-    })
-}
-
-fn record_health_refresh(inner: &DaemonInner, state_token: u64) {
-    let state = HealthCadenceState {
-        state_token,
-        file_signature: health_file_signature(inner),
-    };
-    *inner
-        .health_cadence
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(state);
-}
-
-fn hash_path_state(hasher: &mut std::collections::hash_map::DefaultHasher, path: &Path) {
-    use std::hash::Hash;
-    match fs::symlink_metadata(path) {
-        Ok(meta) => {
-            use std::os::unix::fs::{MetadataExt, PermissionsExt};
-            true.hash(hasher);
-            meta.len().hash(hasher);
-            meta.mtime().hash(hasher);
-            meta.mtime_nsec().hash(hasher);
-            meta.permissions().mode().hash(hasher);
+pub(crate) fn refresh_health_snapshot_with_rescan(
+    inner: &Arc<DaemonInner>,
+    rescan_evidence: bool,
+    deep: bool,
+) -> Result<Value, StageError> {
+    if rescan_evidence {
+        // A failed scan is logged and recorded on the inventory, so the snapshot below is
+        // unhealthy rather than silently reusing the previous inventory.
+        inner.rescan_evidence_inventory_logged(deep);
+    }
+    let lock_observation = inspect_runtime_locks(&inner.roots.runtime_root);
+    match health_snapshot_with_locks(inner, lock_observation) {
+        Ok(snapshot) => {
+            let persisted = stage_core::redact::redact_response_value(&inner.redactor, &snapshot);
+            inner.persist_health_snapshot(&persisted)?;
+            Ok(snapshot)
         }
         Err(error) => {
-            false.hash(hasher);
-            error.raw_os_error().hash(hasher);
+            // Never leave the previous "ok" record in place: persist an unhealthy record
+            // carrying the reason, then report the failure.
+            let failure = health_failure_snapshot(inner, &error);
+            let persisted = stage_core::redact::redact_response_value(&inner.redactor, &failure);
+            inner.persist_health_snapshot(&persisted)?;
+            Err(error)
         }
     }
 }
 
-/// Cheap O(1) change token for the background cadence. It tracks event/log sequence and fixed
-/// directory file metadata rather than scanning evidence bundles.
-fn health_state_token(inner: &DaemonInner) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    inner.events.last_seq().hash(&mut hasher);
-    inner
-        .event_append_errors
-        .load(Ordering::SeqCst)
-        .hash(&mut hasher);
-    inner
-        .reconnects_total
-        .load(Ordering::SeqCst)
-        .hash(&mut hasher);
-    let active_runs = inner
-        .runs
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .values()
-        .filter(|handle| !handle.is_finished())
-        .count();
-    active_runs.hash(&mut hasher);
-    let root = &inner.roots;
-    let tracked = [
-        root.evidence_root.clone(),
-        root.evidence_root.join("runs"),
-        root.evidence_root.join("runs/twin"),
-        root.evidence_root.join("runs/shadow"),
-        root.evidence_root.join("runs/bare"),
-        root.evidence_root.join("composites"),
-        root.evidence_root.join("staging"),
-        root.evidence_root.join("pending-cleanup"),
-        root.evidence_root.join("events.jsonl"),
-        root.evidence_root.join("events-state.json"),
-        root.host_lease_path(),
-        root.state_root.join("stages"),
-        root.journal_path(),
-        root.state_root.join("journal.snapshot.json"),
-        root.idempotency_path(),
-        root.runtime_root.join("locks"),
-    ];
-    for path in &tracked {
-        hash_path_state(&mut hasher, path);
-    }
-    hasher.finish()
+// Intervals are validated in `Daemon::new`, so they are used as configured.
+fn health_cadence_ms(inner: &DaemonInner) -> u64 {
+    inner.config.health_refresh_ms
 }
 
-pub(crate) fn health_refresh_needed(inner: &DaemonInner) -> bool {
-    let state_token = health_state_token(inner);
-    let file_signature = health_file_signature(inner);
-    let current = HealthCadenceState {
-        state_token,
-        file_signature,
+fn health_full_rescan_interval_ms(inner: &DaemonInner) -> u64 {
+    inner.config.evidence_rescan_ms
+}
+
+fn health_full_rescan_due(inner: &DaemonInner) -> bool {
+    let now_ms = inner.clock.now_unix_ms();
+    let last = inner.evidence_full_scan_attempt_ms.load(Ordering::SeqCst);
+    last == 0 || now_ms >= last.saturating_add(health_full_rescan_interval_ms(inner))
+}
+
+/// One cadence step: always writes a fresh snapshot; rescans evidence only when the slower
+/// validated interval is due.
+pub(crate) fn health_cadence_tick(inner: &Arc<DaemonInner>) -> Result<(), StageError> {
+    let rescan = health_full_rescan_due(inner);
+    refresh_health_snapshot_with_rescan(inner, rescan, false).map(|_| ())
+}
+
+/// Full metadata scan of the evidence tree. Called by daemon write/prune/import/pin paths,
+/// startup derivation, the slower validated cadence and `--deep`.
+pub(crate) fn rescan_evidence_inventory(
+    inner: &DaemonInner,
+    deep: bool,
+) -> Result<EvidenceInventory, StageError> {
+    let now_unix = inner.now();
+    let now_ms = inner.clock.now_unix_ms();
+    inner
+        .evidence_full_scan_attempt_ms
+        .store(now_ms, Ordering::SeqCst);
+    let audit = stage_platform::evidence_ops::audit_evidence_tree(&inner.roots.evidence_root, deep);
+    let (inventory, failure) = match audit {
+        Ok(audit) => (
+            EvidenceInventory {
+                schema_version: 1,
+                bundles: audit.bundles,
+                twin: audit.twin,
+                shadow: audit.shadow,
+                bare: audit.bare,
+                composite: audit.composite,
+                bytes: audit.bytes,
+                invalid: audit.invalid,
+                unreadable: audit.unreadable,
+                symlinks: audit.symlinks,
+                scanned_at_unix: now_unix,
+                deep,
+                error: None,
+            },
+            None,
+        ),
+        Err(error) => {
+            let mut inventory = inner
+                .evidence_inventory
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            inventory.schema_version = 1;
+            inventory.scanned_at_unix = now_unix;
+            inventory.deep = deep;
+            inventory.error = Some(error.message.clone());
+            (inventory, Some(error))
+        }
     };
-    let previous = *inner
-        .health_cadence
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    previous != Some(current)
+    {
+        *inner
+            .evidence_inventory
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = inventory.clone();
+    }
+    inner.evidence_scan_count.fetch_add(1, Ordering::SeqCst);
+    let persist = (|| -> Result<(), StageError> {
+        let mut text = serde_json::to_string_pretty(&inventory).map_err(|error| {
+            StageError::new(
+                ErrorCode::HarnessInternalError,
+                Phase::Report,
+                format!("evidence inventory json: {error}"),
+            )
+        })?;
+        text.push('\n');
+        stage_platform::store::write_derived_view(
+            &inner.roots.state_root.join("evidence-inventory.json"),
+            text.as_bytes(),
+            0o600,
+        )
+    })();
+    stage_core::durable::handle_derived_view_failure("daemon.evidence_inventory_persist", persist);
+    match failure {
+        Some(error) => Err(error),
+        None => Ok(inventory),
+    }
+}
+
+fn health_failure_snapshot(inner: &DaemonInner, error: &StageError) -> Value {
+    let now = inner.now();
+    let now_ms = inner.clock.now_unix_ms();
+    let cadence_ms = health_cadence_ms(inner);
+    json!({
+        "schema_version": 1,
+        "status": "unhealthy",
+        "build": env!("CARGO_PKG_VERSION"),
+        "protocol_version": PROTOCOL_VERSION,
+        "pid": std::process::id(),
+        "instance_id": inner.instance_id,
+        "backend": inner.backend,
+        "backend_kind": inner.backend.kind,
+        "started_at_unix": inner.started_at_unix,
+        "started_at": stage_core::evidence_v2::format_timestamp(inner.started_at_unix),
+        "uptime_s": now.saturating_sub(inner.started_at_unix),
+        "socket_ok": true,
+        "last_event_seq": inner.events.last_seq(),
+        "refreshed_at_unix": now,
+        "refreshed_at_unix_ms": now_ms,
+        "health_cadence_ms": cadence_ms,
+        "stale_after_ms": cadence_ms.saturating_mul(2),
+        "refresh_error": {
+            "code": error.code.as_str(),
+            "message": error.message,
+        },
+        "reason": error.message,
+        "checks": [{
+            "id": "daemon.health",
+            "category": "daemon",
+            "status": "fail",
+            "code": error.code.as_str(),
+            "message": format!("health refresh failed: {}", error.message),
+            "remediation": null,
+        }],
+    })
 }
 
 fn validate_stage_runtime_views(state_root: &Path) -> Result<(), StageError> {
@@ -218,7 +272,10 @@ fn validate_stage_runtime_views(state_root: &Path) -> Result<(), StageError> {
     Ok(())
 }
 
-pub fn health_snapshot(inner: &Arc<DaemonInner>) -> Result<Value, StageError> {
+fn health_snapshot_with_locks(
+    inner: &Arc<DaemonInner>,
+    lock_observation: Result<Vec<RuntimeLockInspection>, StageError>,
+) -> Result<Value, StageError> {
     validate_stage_runtime_views(&inner.roots.state_root)?;
     let now = inner.now();
     let lease_path = inner.roots.host_lease_path();
@@ -242,7 +299,7 @@ pub fn health_snapshot(inner: &Arc<DaemonInner>) -> Result<Value, StageError> {
         error
     })?;
     let (lock_ok, stale_locks, lock_error): (bool, Vec<RuntimeLockInspection>, Option<StageError>) =
-        match inspect_runtime_locks(&inner.roots.runtime_root) {
+        match lock_observation {
             Ok(inspections) => (
                 true,
                 inspections
@@ -271,11 +328,17 @@ pub fn health_snapshot(inner: &Arc<DaemonInner>) -> Result<Value, StageError> {
             (false, Some(error))
         }
     };
-    let evidence_audit =
-        stage_platform::evidence_ops::audit_evidence_tree(&inner.roots.evidence_root, false)?;
-    let mut invalid_bundles = evidence_audit.invalid.clone();
-    invalid_bundles.extend(evidence_audit.unreadable.iter().cloned());
-    invalid_bundles.extend(evidence_audit.symlinks.iter().cloned());
+    let inventory = inner
+        .evidence_inventory
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    let mut invalid_bundles = inventory.invalid.clone();
+    invalid_bundles.extend(inventory.unreadable.iter().cloned());
+    invalid_bundles.extend(inventory.symlinks.iter().cloned());
+    if let Some(error) = &inventory.error {
+        invalid_bundles.push(format!("evidence scan failed: {error}"));
+    }
     let events_failed = inner.event_append_errors.load(Ordering::SeqCst) > 0;
 
     // Viewer state comes from the observed persisted stage runtimes, never from evidence.
@@ -421,12 +484,17 @@ pub fn health_snapshot(inner: &Arc<DaemonInner>) -> Result<Value, StageError> {
             "evidence",
             "evidence",
             format!(
-                "{} evidence bundle metadata record(s) readable; byte-level integrity not checked",
-                evidence_audit.bundles
+                "{} evidence bundle metadata record(s) indexed ({} bytes); byte-level integrity not checked",
+                inventory.bundles, inventory.bytes
             ),
         )
         .with_details(json!({
-            "bundles": evidence_audit.bundles,
+            "bundles": inventory.bundles,
+            "bytes": inventory.bytes,
+            "twin": inventory.twin,
+            "shadow": inventory.shadow,
+            "bare": inventory.bare,
+            "composite": inventory.composite,
             "integrity": "not_checked",
             "root": inner.roots.evidence_root.display().to_string(),
         }))
@@ -442,7 +510,11 @@ pub fn health_snapshot(inner: &Arc<DaemonInner>) -> Result<Value, StageError> {
             ),
             "inspect evidence root permissions and recover the affected bundle",
         )
-        .with_details(json!({"invalid": invalid_bundles}))
+        .with_details(json!({
+            "bundles": inventory.bundles,
+            "bytes": inventory.bytes,
+            "invalid": invalid_bundles,
+        }))
     }));
     checks.push(doctor_check_json(
         &if !viewer_wanted {
@@ -500,6 +572,7 @@ pub fn health_snapshot(inner: &Arc<DaemonInner>) -> Result<Value, StageError> {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clone();
+    let cadence_ms = health_cadence_ms(inner);
     let result = json!({
         "schema_version": 1,
         "status": status,
@@ -516,6 +589,21 @@ pub fn health_snapshot(inner: &Arc<DaemonInner>) -> Result<Value, StageError> {
         "events_ok": event_ok,
         "last_event_seq": inner.events.last_seq(),
         "active_runs": active_runs,
+        "refreshed_at_unix": now,
+        "refreshed_at_unix_ms": inner.clock.now_unix_ms(),
+        "health_cadence_ms": cadence_ms,
+        "evidence": {
+            "bundles": inventory.bundles,
+            "bytes": inventory.bytes,
+            "twin": inventory.twin,
+            "shadow": inventory.shadow,
+            "bare": inventory.bare,
+            "composite": inventory.composite,
+            "scanned_at_unix": inventory.scanned_at_unix,
+            "deep": inventory.deep,
+            "full_rescan_interval_ms": health_full_rescan_interval_ms(inner),
+            "invalid_count": invalid_bundles.len(),
+        },
         "host_lease_held": lease_held,
         "lease_status": if lease_ok && !lease_stale { "ok" } else { "error" },
         "lease_stale": lease_stale || !lease_ok,
@@ -535,7 +623,7 @@ pub fn health_snapshot(inner: &Arc<DaemonInner>) -> Result<Value, StageError> {
             "observation_source": "stage_runtime",
         },
         "checks": checks,
-        "stale_after_ms": inner.config.limits.max_wait_ms.saturating_mul(2),
+        "stale_after_ms": cadence_ms.saturating_mul(2),
     });
     Ok(result)
 }

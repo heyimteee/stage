@@ -1119,6 +1119,7 @@ enabled = false
             "identity.signing",
             "lease",
             "lockfile",
+            "locks.state",
             "mode.capabilities",
             "modes.contract",
             "platform",
@@ -1297,5 +1298,103 @@ fn existing_v0_profile_commands_still_work() {
     assert_eq!(output.status.code(), Some(0));
     let value: Value = serde_json::from_slice(&output.stdout).expect("json");
     assert!(value.as_array().is_some_and(|items| !items.is_empty()));
+    cleanup(&root);
+}
+
+#[test]
+fn doctor_treats_health_snapshot_older_than_two_cadences_as_not_checked() {
+    let root = temp_root("stale-health");
+    let state_dir = root.join("state/stage");
+    fs::create_dir_all(&state_dir).expect("state dir");
+    let stale_health = state_dir.join("health.json");
+    fs::write(
+        &stale_health,
+        r#"{"schema_version":1,"status":"ok","health_cadence_ms":50,"stale_after_ms":100,"refreshed_at_unix_ms":1}"#,
+    )
+    .expect("health");
+    let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1);
+    fs::File::options()
+        .write(true)
+        .open(&stale_health)
+        .and_then(|file| file.set_modified(old))
+        .expect("age health.json");
+    let (code, value, stdout, stderr) = run(
+        &root,
+        &[
+            "--config",
+            &root.join("config/stage.toml").to_string_lossy(),
+            "doctor",
+            "--offline",
+            "--json",
+        ],
+    );
+    assert_eq!(code, 0, "stdout={stdout} stderr={stderr}");
+    let check = value["result"]["checks"]
+        .as_array()
+        .expect("checks")
+        .iter()
+        .find(|check| check["id"] == "daemon.health")
+        .expect("daemon.health check");
+    assert_eq!(check["status"], "not_checked", "{check}");
+    assert!(
+        check["message"].as_str().unwrap_or("").contains("stale"),
+        "{check}"
+    );
+    assert_eq!(check["details"]["stale"], true, "{check}");
+    cleanup(&root);
+}
+
+#[test]
+fn offline_doctor_inspects_runtime_locks_instead_of_trusting_fresh_ok_health() {
+    let root = temp_root("offline-locks");
+    let state_dir = root.join("state/stage");
+    fs::create_dir_all(&state_dir).expect("state dir");
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_millis();
+    fs::write(
+        state_dir.join("health.json"),
+        format!(
+            r#"{{"schema_version":1,"status":"ok","health_cadence_ms":600000,"stale_after_ms":1200000,"refreshed_at_unix_ms":{now_ms},"locks_ok":true}}"#
+        ),
+    )
+    .expect("health");
+    let locks = root.join("run/stage/locks");
+    fs::create_dir_all(&locks).expect("locks dir");
+    fs::write(
+        locks.join("stage-demo.lock"),
+        r#"{"schema_version":1,"name":"stage-demo","owner":"owner:op","op_id":"op-1","pid":1,"acquired_at_unix":1}"#,
+    )
+    .expect("lock");
+    let (_code, value, stdout, stderr) = run(
+        &root,
+        &[
+            "--config",
+            &root.join("config/stage.toml").to_string_lossy(),
+            "doctor",
+            "--offline",
+            "--json",
+        ],
+    );
+    let checks = value["result"]["checks"]
+        .as_array()
+        .unwrap_or_else(|| panic!("checks missing: {stdout} {stderr}"));
+    let health = checks
+        .iter()
+        .find(|check| check["id"] == "daemon.health")
+        .expect("daemon.health");
+    assert_eq!(health["status"], "pass", "{health}");
+    let locks_check = checks
+        .iter()
+        .find(|check| check["id"] == "locks.state")
+        .expect("offline doctor must report locks.state itself");
+    assert_eq!(locks_check["status"], "fail", "{locks_check}");
+    assert!(
+        locks_check["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("stage-demo.lock")),
+        "{locks_check}"
+    );
     cleanup(&root);
 }

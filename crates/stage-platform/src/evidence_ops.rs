@@ -2615,6 +2615,7 @@ pub fn pending_cleanup_markers(root: &Path) -> Result<Vec<String>, StageError> {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EvidenceAudit {
     pub bundles: usize,
+    pub bytes: u64,
     pub verified: usize,
     pub twin: usize,
     pub shadow: usize,
@@ -2662,6 +2663,9 @@ fn audit_walk(root: &Path, path: &Path, bundle_roots: &[PathBuf], audit: &mut Ev
                 .push(format!("{} mode={mode:o}", path.display()));
             return;
         }
+    }
+    if meta.is_file() {
+        audit.bytes = audit.bytes.saturating_add(meta.len());
     }
     if meta.is_dir() {
         match fs::read_dir(path) {

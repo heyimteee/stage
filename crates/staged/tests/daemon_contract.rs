@@ -16,6 +16,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 struct Harness {
@@ -46,12 +47,13 @@ fn temp_root(name: &str) -> PathBuf {
 }
 
 fn test_daemon_config() -> DaemonConfig {
-    let mut config = DaemonConfig::default();
-    config.redactor = Some(Redactor::for_single_user(
-        "stage-test",
-        "/tmp/stage-test-home",
-    ));
-    config
+    DaemonConfig {
+        redactor: Some(Redactor::for_single_user(
+            "stage-test",
+            "/tmp/stage-test-home",
+        )),
+        ..DaemonConfig::default()
+    }
 }
 
 fn factory_for_modes(modes: &[ModeId]) -> (PlatformFactory, Vec<stage_testkit::FakePlatform>) {
@@ -2440,85 +2442,207 @@ fn health_doctor_responses_and_persisted_health_are_redacted_at_api_boundary() {
     assert!(doctor_text.contains("<REDACTED>"), "{doctor_text}");
 }
 
-#[test]
-fn health_cadence_is_change_driven_and_does_not_rescan_large_evidence_trees() {
-    use std::time::{Duration, Instant};
-    let root = temp_root("hscale");
+fn read_health(h: &Harness) -> Value {
+    let text = fs::read_to_string(h.roots.state_root.join("health.json")).unwrap();
+    serde_json::from_str(&text).unwrap()
+}
+
+/// Harness with a manual clock and a cadence long enough that the background thread never
+/// runs during a test; every cadence step is driven through `health_cadence_tick`.
+fn start_manual_cadence_harness(name: &str) -> (Harness, Arc<stage_testkit::FakeClock>) {
+    start_manual_cadence_harness_with(name, |_| {})
+}
+
+fn start_manual_cadence_harness_with(
+    name: &str,
+    prepare: impl FnOnce(&EngineRoots),
+) -> (Harness, Arc<stage_testkit::FakeClock>) {
+    let root = temp_root(name);
     let roots = EngineRoots::under(&root);
-    let scratch = roots.evidence_root.join("scratch");
-    fs::create_dir_all(&scratch).unwrap();
-    for index in 0..1000u32 {
-        fs::write(scratch.join(format!("item-{index:04}")), b"x").unwrap();
-    }
-    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
-    let (factory, platforms) = factory_for_modes(&[ModeId::Twin]);
+    prepare(&roots);
+    stage_testkit::assert_short_socket_path(&roots.runtime_root.join("control.sock"));
+    let fake = Arc::new(stage_testkit::FakeClock::new(1_800_000_000));
+    let clock: Arc<dyn Clock> = fake.clone();
     let config = DaemonConfig {
-        health_refresh_ms: 40,
+        health_refresh_ms: 60_000,
+        evidence_rescan_ms: 120_000,
         ..test_daemon_config()
     };
+    let (factory, platforms) = factory_for_modes(&[ModeId::Twin]);
     let daemon = Daemon::new(roots.clone(), factory, clock, config).unwrap();
     let running = daemon.start(None).unwrap();
     let socket = running.socket_path().to_path_buf();
-    let h = Harness {
-        root,
-        roots: roots.clone(),
-        running: Some(running),
-        socket,
-        platforms,
-    };
-    // Refresh once after startup so the cadence baseline includes the bound socket.
-    let baseline = h.inner().refresh_health_snapshot().unwrap();
-    assert_eq!(baseline["status"], "ok", "{baseline}");
-    let health_path = roots.state_root.join("health.json");
-    let before = fs::read_to_string(&health_path).unwrap();
-    let before_meta = fs::metadata(&health_path).unwrap();
-    let before_modified = before_meta.modified().unwrap();
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "wait for several short health cadence intervals"
-    )]
-    std::thread::sleep(Duration::from_millis(300));
-    let after = fs::read_to_string(&health_path).unwrap();
-    let after_meta = fs::metadata(&health_path).unwrap();
-    assert_eq!(before, after, "idle health cadence rewrote health.json");
-    assert_eq!(
-        before_modified,
-        after_meta.modified().unwrap(),
-        "idle health cadence touched health.json"
-    );
-    let seq_before = h.inner().events.last_seq();
-    let recorded = h
-        .inner()
-        .emit_event(stage_platform::events_v2::EventV2::new(
-            h.inner().now(),
-            0,
-            "health.scale.change",
-            stage_core::evidence_v2::EventCategoryV2::System,
-            "scale change",
-        ))
-        .unwrap();
-    assert!(recorded.seq > seq_before);
-    let deadline = Instant::now() + Duration::from_secs(2);
-    let mut refreshed = String::new();
-    while Instant::now() < deadline {
-        let text = fs::read_to_string(&health_path).unwrap();
-        if text != before {
-            refreshed = text;
-            break;
+    (
+        Harness {
+            root,
+            roots,
+            running: Some(running),
+            socket,
+            platforms,
+        },
+        fake,
+    )
+}
+
+#[test]
+fn health_cadence_is_o1_for_evidence_and_rescans_only_on_the_slow_interval() {
+    let (h, fake) = start_manual_cadence_harness_with("hscale", |roots| {
+        let scratch = roots.evidence_root.join("scratch");
+        fs::create_dir_all(&scratch).unwrap();
+        for index in 0..1000u32 {
+            fs::write(scratch.join(format!("item-{index:04}")), b"x").unwrap();
         }
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "poll for the change-driven health cadence refresh"
-        )]
-        std::thread::sleep(Duration::from_millis(20));
+    });
+    let inner = h.inner();
+    let scans_at_start = inner.evidence_scan_count.load(Ordering::SeqCst);
+    for _ in 0..25 {
+        fake.advance_ms(1_000);
+        inner.health_cadence_tick().unwrap();
     }
-    assert!(
-        !refreshed.is_empty(),
-        "health cadence did not refresh after a change"
+    assert_eq!(
+        inner.evidence_scan_count.load(Ordering::SeqCst),
+        scans_at_start,
+        "cadence ticks inside the slow interval must not rescan evidence"
     );
-    let value: Value = serde_json::from_str(&refreshed).unwrap();
-    assert!(
-        value["last_event_seq"].as_u64().unwrap_or(0) >= recorded.seq,
-        "{value}"
+    // The slower validated interval triggers exactly one rescan.
+    fake.advance_ms(120_000);
+    inner.health_cadence_tick().unwrap();
+    assert_eq!(
+        inner.evidence_scan_count.load(Ordering::SeqCst),
+        scans_at_start + 1
     );
+    inner.health_cadence_tick().unwrap();
+    assert_eq!(
+        inner.evidence_scan_count.load(Ordering::SeqCst),
+        scans_at_start + 1
+    );
+}
+
+#[test]
+fn health_cadence_observes_in_place_runtime_lock_chmod_as_unhealthy() {
+    let (h, _fake) = start_manual_cadence_harness("health-lock-chmod");
+    let inner = h.inner();
+    let locks = h.roots.runtime_root.join("locks");
+    fs::create_dir_all(&locks).unwrap();
+    let lock_path = locks.join("stage-chmod.lock");
+    fs::write(
+        &lock_path,
+        r#"{"schema_version":1,"name":"stage-chmod","owner":"owner:op","op_id":"op-1","pid":1,"acquired_at_unix":1}"#,
+    )
+    .unwrap();
+    // Hold the OS lock so the file is a live, healthy lock; liveness is flock only.
+    let held = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .unwrap();
+    held.try_lock().unwrap();
+    inner.health_cadence_tick().unwrap();
+    assert_eq!(read_health(&h)["status"], "ok");
+    // In-place change: no directory entry is added or removed.
+    fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o000)).unwrap();
+    inner.health_cadence_tick().unwrap();
+    let unhealthy = read_health(&h);
+    fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600)).unwrap();
+    held.unlock().unwrap();
+    assert_eq!(unhealthy["status"], "unhealthy", "{unhealthy}");
+    assert_eq!(unhealthy["locks_ok"], false, "{unhealthy}");
+    assert!(
+        serde_json::to_string(&unhealthy)
+            .unwrap()
+            .contains("runtime lock"),
+        "{unhealthy}"
+    );
+}
+
+#[test]
+fn health_refresh_failure_persists_unhealthy_record_with_reason() {
+    let (h, _fake) = start_manual_cadence_harness("health-refresh-failure");
+    let inner = h.inner();
+    inner.health_cadence_tick().unwrap();
+    assert_eq!(read_health(&h)["status"], "ok");
+    let stages = h.roots.state_root.join("stages");
+    fs::create_dir_all(&stages).unwrap();
+    fs::write(stages.join("demo.json"), "not valid json").unwrap();
+    let error = inner.health_cadence_tick().unwrap_err();
+    let unhealthy = read_health(&h);
+    assert_eq!(unhealthy["status"], "unhealthy", "{unhealthy}");
+    assert_eq!(
+        unhealthy["refresh_error"]["code"],
+        error.code.as_str(),
+        "{unhealthy}"
+    );
+    assert!(
+        unhealthy["reason"].as_str().unwrap().contains("corrupt"),
+        "{unhealthy}"
+    );
+    let check = unhealthy["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|check| check["id"] == "daemon.health")
+        .expect("health failure check");
+    assert_eq!(check["status"], "fail", "{unhealthy}");
+    assert_eq!(unhealthy["stale_after_ms"], 120_000, "{unhealthy}");
+    fs::remove_file(stages.join("demo.json")).unwrap();
+    inner.health_cadence_tick().unwrap();
+    assert_eq!(read_health(&h)["status"], "ok");
+}
+
+#[test]
+fn external_evidence_tamper_surfaces_on_deep_health_not_between_rescans() {
+    let (h, fake) = start_manual_cadence_harness("health-full-rescan");
+    let inner = h.inner();
+    inner.health_cadence_tick().unwrap();
+    let scratch = h.roots.evidence_root.join("scratch-external");
+    fs::write(&scratch, b"x").unwrap();
+    fs::set_permissions(&scratch, fs::Permissions::from_mode(0o000)).unwrap();
+    fake.advance_ms(1_000);
+    inner.health_cadence_tick().unwrap();
+    assert_eq!(
+        read_health(&h)["status"],
+        "ok",
+        "tamper is detected on the slow rescan, not every cadence"
+    );
+    fake.advance_ms(120_000);
+    inner.health_cadence_tick().unwrap();
+    let unhealthy = read_health(&h);
+    fs::set_permissions(&scratch, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(unhealthy["status"], "unhealthy", "{unhealthy}");
+    let check = unhealthy["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|check| check["id"] == "evidence")
+        .expect("evidence check");
+    assert_eq!(check["status"], "fail", "{unhealthy}");
+    assert!(
+        check["details"]["invalid"]
+            .as_array()
+            .is_some_and(|items| !items.is_empty()),
+        "{unhealthy}"
+    );
+    // `deep` forces the rescan immediately.
+    let healed = inner.refresh_health_snapshot_deep(true).unwrap();
+    assert_eq!(healed["status"], "ok", "{healed}");
+}
+
+#[test]
+fn invalid_health_intervals_are_rejected() {
+    let root = temp_root("health-bad-interval");
+    let roots = EngineRoots::under(&root);
+    let cleanup_root = root.clone();
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let (factory, _platforms) = factory_for_modes(&[ModeId::Twin]);
+    let config = DaemonConfig {
+        health_refresh_ms: 5_000,
+        evidence_rescan_ms: 1_000,
+        ..test_daemon_config()
+    };
+    let result = Daemon::new(roots, factory, clock, config);
+    fs::remove_dir_all(&cleanup_root).unwrap();
+    let error = result
+        .err()
+        .expect("rescan interval below cadence must be rejected");
+    assert_eq!(error.code, stage_core::error::ErrorCode::ConfigUsageInvalid);
 }

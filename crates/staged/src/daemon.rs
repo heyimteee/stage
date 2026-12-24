@@ -1,6 +1,6 @@
 #![allow(clippy::result_large_err)]
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{BufRead, BufReader, Write};
@@ -47,6 +47,9 @@ pub struct DaemonConfig {
     pub log_max_files: usize,
     /// Background health snapshot cadence in milliseconds (default 5000).
     pub health_refresh_ms: u64,
+    /// Slower full evidence-tree rescan interval in milliseconds (default 60000). Must be at
+    /// least the health cadence; external tamper surfaces at this interval or on `--deep`.
+    pub evidence_rescan_ms: u64,
     /// Optional injected boundary redactor for tests/embedding. Defaults to the configured
     /// boundary redactor when omitted.
     pub redactor: Option<stage_core::redact::Redactor>,
@@ -62,6 +65,7 @@ impl Default for DaemonConfig {
             log_max_bytes: stage_platform::daemon_log::DEFAULT_LOG_MAX_BYTES,
             log_max_files: stage_platform::daemon_log::DEFAULT_LOG_MAX_FILES,
             health_refresh_ms: 5_000,
+            evidence_rescan_ms: 60_000,
             redactor: None,
         }
     }
@@ -102,16 +106,44 @@ pub(crate) fn stamp_envelope_backend(backend: &BackendIdentity, envelope: &mut E
     envelope.backend_kind = Some(backend.kind.clone());
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct HealthFileSignature {
-    pub len: u64,
-    pub modified_ns: u128,
+/// Cached evidence inventory maintained by daemon mutation paths and refreshed by
+/// slower full rescans. Health cadence reads this without walking the evidence tree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvidenceInventory {
+    pub schema_version: u32,
+    pub bundles: usize,
+    pub twin: usize,
+    pub shadow: usize,
+    pub bare: usize,
+    pub composite: usize,
+    pub bytes: u64,
+    pub invalid: Vec<String>,
+    pub unreadable: Vec<String>,
+    pub symlinks: Vec<String>,
+    pub scanned_at_unix: u64,
+    pub deep: bool,
+    #[serde(default)]
+    pub error: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct HealthCadenceState {
-    pub state_token: u64,
-    pub file_signature: Option<HealthFileSignature>,
+impl Default for EvidenceInventory {
+    fn default() -> Self {
+        Self {
+            schema_version: 1,
+            bundles: 0,
+            twin: 0,
+            shadow: 0,
+            bare: 0,
+            composite: 0,
+            bytes: 0,
+            invalid: Vec::new(),
+            unreadable: Vec::new(),
+            symlinks: Vec::new(),
+            scanned_at_unix: 0,
+            deep: false,
+            error: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -149,7 +181,9 @@ pub struct DaemonInner {
     pub shutdown: AtomicBool,
     pub health_refresh_lock: Mutex<()>,
     pub health_refresh_cond: Condvar,
-    pub health_cadence: Mutex<Option<HealthCadenceState>>,
+    pub evidence_inventory: Mutex<EvidenceInventory>,
+    pub evidence_scan_count: AtomicU64,
+    pub evidence_full_scan_attempt_ms: AtomicU64,
     pub recovery_summary: Mutex<Value>,
     pub pending_recovery: Mutex<BTreeMap<String, PendingRecovery>>,
     pub recovery_gate: Mutex<()>,
@@ -294,6 +328,7 @@ impl Daemon {
         clock: Arc<dyn Clock>,
         config: DaemonConfig,
     ) -> Result<Self, StageError> {
+        validate_health_intervals(&config)?;
         stage_platform::store::ensure_private_dir(&roots.state_root)?;
         let lock_path = roots.state_root.join("daemon.lock");
         let mut singleton_lock = None;
@@ -378,7 +413,9 @@ impl Daemon {
             shutdown: AtomicBool::new(false),
             health_refresh_lock: Mutex::new(()),
             health_refresh_cond: Condvar::new(),
-            health_cadence: Mutex::new(None),
+            evidence_inventory: Mutex::new(EvidenceInventory::default()),
+            evidence_scan_count: AtomicU64::new(0),
+            evidence_full_scan_attempt_ms: AtomicU64::new(0),
             recovery_summary: Mutex::new(Value::Null),
             pending_recovery: Mutex::new(BTreeMap::new()),
             recovery_gate: Mutex::new(()),
@@ -425,7 +462,25 @@ impl Daemon {
             })),
         )?;
         inner.persist_metrics_state();
-        inner.refresh_health_snapshot()?;
+        inner.rescan_evidence_inventory_logged(false);
+        if let Err(error) = inner.refresh_health_snapshot() {
+            let logged = inner.daemon_log.record(
+                inner.now(),
+                "warn",
+                "daemon",
+                "daemon.health_refresh_failed",
+                None,
+                None,
+                Some(error.code.as_str()),
+                &error.message,
+            );
+            if let Err(log_error) = logged {
+                eprintln!(
+                    "staged: daemon health refresh log write failed: {}",
+                    log_error.message
+                );
+            }
+        }
         if restart_needed {
             inner.emit_event(
                 EventV2::new(
@@ -512,6 +567,35 @@ impl Daemon {
     }
 }
 
+pub const HEALTH_REFRESH_MS_RANGE: std::ops::RangeInclusive<u64> = 1..=60_000;
+pub const EVIDENCE_RESCAN_MS_MAX: u64 = 3_600_000;
+
+fn validate_health_intervals(config: &DaemonConfig) -> Result<(), StageError> {
+    if !HEALTH_REFRESH_MS_RANGE.contains(&config.health_refresh_ms) {
+        return Err(daemon_error(
+            ErrorCode::ConfigUsageInvalid,
+            format!(
+                "health_refresh_ms {} is outside {}..={}",
+                config.health_refresh_ms,
+                HEALTH_REFRESH_MS_RANGE.start(),
+                HEALTH_REFRESH_MS_RANGE.end()
+            ),
+        ));
+    }
+    if config.evidence_rescan_ms < config.health_refresh_ms
+        || config.evidence_rescan_ms > EVIDENCE_RESCAN_MS_MAX
+    {
+        return Err(daemon_error(
+            ErrorCode::ConfigUsageInvalid,
+            format!(
+                "evidence_rescan_ms {} must be within {}..={}",
+                config.evidence_rescan_ms, config.health_refresh_ms, EVIDENCE_RESCAN_MS_MAX
+            ),
+        ));
+    }
+    Ok(())
+}
+
 fn health_refresh_loop(inner: Arc<DaemonInner>) {
     loop {
         let guard = inner
@@ -521,8 +605,7 @@ fn health_refresh_loop(inner: Arc<DaemonInner>) {
         if inner.shutdown.load(Ordering::SeqCst) {
             break;
         }
-        let cadence =
-            std::time::Duration::from_millis(inner.config.health_refresh_ms.clamp(1, 60_000));
+        let cadence = std::time::Duration::from_millis(inner.config.health_refresh_ms);
         let (guard, _) = inner
             .health_refresh_cond
             .wait_timeout(guard, cadence)
@@ -531,10 +614,8 @@ fn health_refresh_loop(inner: Arc<DaemonInner>) {
             break;
         }
         drop(guard);
-        if !ops::health_refresh_needed(&inner) {
-            continue;
-        }
-        if let Err(error) = inner.refresh_health_snapshot() {
+        let refresh = ops::health_cadence_tick(&inner);
+        if let Err(error) = refresh {
             if let Err(log_error) = inner.daemon_log.record(
                 inner.now(),
                 "warn",
@@ -542,7 +623,7 @@ fn health_refresh_loop(inner: Arc<DaemonInner>) {
                 "daemon.health_refresh_failed",
                 None,
                 None,
-                None,
+                Some(error.code.as_str()),
                 &error.message,
             ) {
                 eprintln!(
@@ -1277,20 +1358,25 @@ impl DaemonInner {
             .values()
             .filter(|handle| !handle.is_finished())
             .count() as u64;
-        let bundles = stage_core::evidence_v2::list_bundles(&self.roots.evidence_root)?;
-        if let Some(bundle) = bundles.iter().find(|bundle| bundle.error.is_some()) {
+        let inventory = self
+            .evidence_inventory
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(error) = &inventory.error {
             return Err(daemon_error(
                 ErrorCode::HarnessEvidenceIntegrityFailed,
-                format!(
-                    "evidence bundle metadata {} is unreadable or invalid: {}",
-                    bundle.path.display(),
-                    bundle.error.as_deref().unwrap_or("unknown error")
-                ),
+                format!("evidence inventory scan failed: {error}"),
             ));
         }
-        let evidence_runs = bundles.len() as u64;
-        let evidence_bytes =
-            stage_platform::evidence_ops::evidence_dir_size(&self.roots.evidence_root)?;
+        if let Some(first) = inventory.invalid.first() {
+            return Err(daemon_error(
+                ErrorCode::HarnessEvidenceIntegrityFailed,
+                format!("evidence bundle metadata is unreadable or invalid: {first}"),
+            ));
+        }
+        let evidence_runs = inventory.bundles as u64;
+        let evidence_bytes = inventory.bytes;
         let disk_free_bytes = stage_platform::disk::free_bytes(&self.roots.evidence_root)
             .or_else(|| stage_platform::disk::free_bytes(&self.roots.state_root));
         let mut snapshot = state.to_snapshot(&MetricsGauges {
@@ -1335,6 +1421,47 @@ impl DaemonInner {
 
     pub fn refresh_health_snapshot(self: &Arc<Self>) -> Result<Value, StageError> {
         ops::refresh_health_snapshot(self)
+    }
+
+    pub fn refresh_health_snapshot_deep(self: &Arc<Self>, deep: bool) -> Result<Value, StageError> {
+        ops::refresh_health_snapshot_with_rescan(self, true, deep)
+    }
+
+    pub fn rescan_evidence_inventory(&self, deep: bool) -> Result<EvidenceInventory, StageError> {
+        ops::rescan_evidence_inventory(self, deep)
+    }
+
+    /// Called by every daemon path that writes, prunes, imports or pins evidence. The daemon
+    /// is the sole writer, so the inventory is re-derived here instead of on each cadence.
+    pub fn note_evidence_mutated(&self) {
+        self.rescan_evidence_inventory_logged(false);
+    }
+
+    /// Rescan and log a failure. The failure is also recorded on the inventory, which makes
+    /// the next health snapshot unhealthy; it is never dropped silently.
+    pub fn rescan_evidence_inventory_logged(&self, deep: bool) {
+        if let Err(error) = ops::rescan_evidence_inventory(self, deep) {
+            if let Err(log_error) = self.daemon_log.record(
+                self.now(),
+                "warn",
+                "daemon",
+                "daemon.evidence_inventory_failed",
+                None,
+                None,
+                Some(error.code.as_str()),
+                &error.message,
+            ) {
+                eprintln!(
+                    "staged: daemon evidence inventory log write failed: {}",
+                    log_error.message
+                );
+            }
+        }
+    }
+
+    /// One health cadence step (also run by the background loop): refresh when due.
+    pub fn health_cadence_tick(self: &Arc<Self>) -> Result<(), StageError> {
+        ops::health_cadence_tick(self)
     }
 
     pub fn last_event_seq(&self) -> u64 {
