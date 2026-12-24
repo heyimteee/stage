@@ -316,6 +316,7 @@ impl<'a> OpFinalizer<'a> {
 pub struct Engine {
     roots: EngineRoots,
     platform: PlatformBundle,
+    redactor: Option<Redactor>,
     artifact_budget: ArtifactBudget,
     max_artifacts: usize,
     journal_limits: JournalLimits,
@@ -574,6 +575,7 @@ fn build_redactor(
     loaded: &LoadedStagefile,
     paths: &RunPaths,
     secrets: &BTreeMap<String, String>,
+    base: Option<&Redactor>,
 ) -> Redactor {
     let mut homes = vec![
         paths.root.to_string_lossy().into_owned(),
@@ -601,13 +603,13 @@ fn build_redactor(
         }
     }
     let known: Vec<String> = secrets.values().cloned().collect();
-    stage_platform::config::redactor_with_manifest(
-        stage_platform::config::boundary_redactor(),
-        &loaded.manifest,
-        &loaded.root,
-    )
-    .with_accounts(homes, fixture_users)
-    .with_known_secrets(&known)
+    let base = match base {
+        Some(redactor) => redactor.clone(),
+        None => stage_platform::config::neutral_redactor(),
+    };
+    stage_platform::config::redactor_with_manifest(base, &loaded.manifest, &loaded.root)
+        .with_accounts(homes, fixture_users)
+        .with_known_secrets(&known)
 }
 
 struct EvidenceSink<'a> {
@@ -1043,6 +1045,7 @@ impl Engine {
         Self {
             roots,
             platform,
+            redactor: None,
             artifact_budget: ArtifactBudget::default(),
             max_artifacts: stage_core::evidence_v2::DEFAULT_MAX_ARTIFACTS,
             journal_limits: JournalLimits::default(),
@@ -1053,6 +1056,11 @@ impl Engine {
         }
     }
 
+    pub fn with_redactor(mut self, redactor: Redactor) -> Self {
+        self.redactor = Some(redactor);
+        self
+    }
+
     pub fn with_artifact_budget(
         roots: EngineRoots,
         platform: PlatformBundle,
@@ -1061,6 +1069,7 @@ impl Engine {
         Self {
             roots,
             platform,
+            redactor: None,
             artifact_budget,
             max_artifacts: stage_core::evidence_v2::DEFAULT_MAX_ARTIFACTS,
             journal_limits: JournalLimits::default(),
@@ -1079,6 +1088,7 @@ impl Engine {
         Self {
             roots,
             platform,
+            redactor: None,
             artifact_budget: ArtifactBudget {
                 single_bytes: limits.single_bytes,
                 bundle_bytes: limits.bundle_bytes,
@@ -1873,6 +1883,7 @@ impl Engine {
             &request.loaded,
             &RunPaths::new(run_root.clone()),
             &secret_values,
+            self.redactor.as_ref(),
         );
         let writer = match BundleWriter::create(
             &self.roots.evidence_root,

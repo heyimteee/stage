@@ -27,12 +27,12 @@ pub struct DaemonLog {
 }
 
 impl DaemonLog {
-    pub fn new(state_root: &Path, max_bytes: u64, max_files: usize) -> Self {
+    pub fn new(state_root: &Path, max_bytes: u64, max_files: usize, redactor: Redactor) -> Self {
         Self {
             root: state_root.join("logs"),
             max_bytes: max_bytes.max(1024),
             max_files: max_files.max(1),
-            redactor: crate::config::boundary_redactor(),
+            redactor,
         }
     }
 

@@ -18,6 +18,10 @@ use std::sync::Arc;
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
+fn redactor_fixture() -> stage_core::redact::Redactor {
+    stage_core::redact::Redactor::for_single_user("stage-test", "/tmp/stage-test-home")
+}
+
 fn temp_root(name: &str) -> PathBuf {
     let seq = COUNTER.fetch_add(1, Ordering::SeqCst);
     let nanos = std::time::SystemTime::now()
@@ -3982,7 +3986,7 @@ fn seed_matrix_bundle(roots: &EngineRoots, now: u64) -> String {
         &run_id,
         ModeId::Twin,
         &run,
-        &Redactor::from_env(),
+        &Redactor::for_single_user("local-user", "/tmp/local-home"),
     )
     .unwrap();
     let provenance = Provenance::new(
@@ -4149,7 +4153,8 @@ fn matrix_fixture_tracked(
         let seeded = seed_matrix_bundle(&fixture.roots, now);
         if scenario == MatrixScenario::EvidenceImport {
             let options = stage_platform::evidence_archive::ExportOptions::default();
-            let redactor = stage_core::redact::Redactor::from_env();
+            let redactor =
+                stage_core::redact::Redactor::for_single_user("local-user", "/tmp/local-home");
             stage_platform::evidence_archive::write_export_file(
                 &fixture.roots.evidence_root,
                 &seeded,
@@ -4394,7 +4399,8 @@ fn matrix_run_evidence_op(
         }
         MatrixScenario::EvidenceExport => {
             let options = stage_platform::evidence_archive::ExportOptions::default();
-            let redactor = stage_core::redact::Redactor::from_env();
+            let redactor =
+                stage_core::redact::Redactor::for_single_user("local-user", "/tmp/local-home");
             stage_platform::evidence_archive::write_export_file(
                 root,
                 "run-20261220T164100Z-a1b2c3d4",
@@ -4405,7 +4411,8 @@ fn matrix_run_evidence_op(
             )
         }
         MatrixScenario::EvidenceImport => {
-            let redactor = stage_core::redact::Redactor::from_env();
+            let redactor =
+                stage_core::redact::Redactor::for_single_user("local-user", "/tmp/local-home");
             stage_platform::evidence_archive::import_evidence_archive(
                 root,
                 &root.join("source-export.tar.gz"),
@@ -4414,8 +4421,12 @@ fn matrix_run_evidence_op(
             )
         }
         MatrixScenario::DoctorBundle => {
-            let log =
-                stage_platform::daemon_log::DaemonLog::new(&fixture.roots.state_root, 1024, 2);
+            let log = stage_platform::daemon_log::DaemonLog::new(
+                &fixture.roots.state_root,
+                1024,
+                2,
+                redactor_fixture(),
+            );
             log.record(
                 now,
                 "info",
@@ -4427,7 +4438,8 @@ fn matrix_run_evidence_op(
                 "bundle",
             )?;
             let report = serde_json::json!({"schema_version": 2, "kind": "doctor", "checks": []});
-            let redactor = stage_core::redact::Redactor::from_env();
+            let redactor =
+                stage_core::redact::Redactor::for_single_user("local-user", "/tmp/local-home");
             let (entries, _) = stage_platform::evidence_ops::doctor_bundle_entries(
                 &report,
                 &redactor,
@@ -4442,7 +4454,12 @@ fn matrix_run_evidence_op(
             Ok(serde_json::json!({"bytes": bytes, "pruned": pruned}))
         }
         MatrixScenario::DaemonLogRotate => {
-            let log = stage_platform::daemon_log::DaemonLog::new(&fixture.roots.state_root, 80, 2);
+            let log = stage_platform::daemon_log::DaemonLog::new(
+                &fixture.roots.state_root,
+                80,
+                2,
+                redactor_fixture(),
+            );
             for index in 0..6 {
                 log.record(
                     now + index,

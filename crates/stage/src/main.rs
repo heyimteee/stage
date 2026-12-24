@@ -9,7 +9,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use stage_core::apply::{compile_apply_plan, compile_provision_plan, ApplyPlan, ProvisionPlan};
@@ -813,25 +813,35 @@ fn deterministic_ctx(operation: &str, mode: Option<String>) -> RunContext {
     RunContext::deterministic(operation).with_mode(mode)
 }
 
-fn cli_redactor_for(config_path: Option<&Path>) -> Redactor {
-    let base = match stage_platform::config::load(config_path) {
-        Ok(cfg) => stage_platform::config::redactor_for_config(&cfg),
-        Err(_) => stage_platform::config::boundary_redactor(),
-    };
+static CLI_CONFIG: OnceLock<Config> = OnceLock::new();
+static CLI_REDACTOR: OnceLock<Redactor> = OnceLock::new();
+static EMERGENCY_REDACTOR: OnceLock<Redactor> = OnceLock::new();
+
+fn configured_config() -> Option<&'static Config> {
+    CLI_CONFIG.get()
+}
+
+fn configured_redactor() -> &'static Redactor {
+    if let Some(redactor) = CLI_REDACTOR.get() {
+        return redactor;
+    }
+    EMERGENCY_REDACTOR.get_or_init(stage_platform::config::neutral_redactor)
+}
+
+fn init_cli_process(cli: &Cli) -> std::result::Result<(), StageError> {
+    let (cfg, mut redactor) = stage_platform::config::load_with_redactor(cli.config.as_deref())?;
     if let Ok(discovered) = discover_manifest(None) {
         if let Ok(loaded) = stage_project::load_discovered(discovered) {
-            return stage_platform::config::redactor_with_manifest(
-                base,
+            redactor = stage_platform::config::redactor_with_manifest(
+                redactor,
                 &loaded.manifest,
                 &loaded.root,
             );
         }
     }
-    base
-}
-
-fn cli_redactor() -> Redactor {
-    cli_redactor_for(None)
+    let _ = CLI_CONFIG.set(cfg);
+    let _ = CLI_REDACTOR.set(redactor);
+    Ok(())
 }
 
 fn emit_envelope(
@@ -840,9 +850,18 @@ fn emit_envelope(
     envelope: &ErrorEnvelope,
     human: impl FnOnce(&Value) -> String,
 ) -> i32 {
+    emit_envelope_with_redactor(configured_redactor(), json, ndjson, envelope, human)
+}
+
+fn emit_envelope_with_redactor(
+    redactor: &Redactor,
+    json: bool,
+    ndjson: bool,
+    envelope: &ErrorEnvelope,
+    human: impl FnOnce(&Value) -> String,
+) -> i32 {
     let code = i32::from(envelope.exit_code());
-    let redactor = cli_redactor();
-    let value = redact_envelope_value(&redactor, envelope.to_json());
+    let value = redact_envelope_value(redactor, envelope.to_json());
     if ndjson {
         let mut value = value;
         if let Value::Object(ref mut body) = value {
@@ -1094,6 +1113,10 @@ fn main() {
 }
 
 fn real_main(cli: &Cli) -> Result<i32> {
+    if let Err(error) = init_cli_process(cli) {
+        let envelope = failure_envelope(command_operation(&cli.cmd), None, vec![error], None);
+        return Ok(print_envelope(cli, &envelope, |_| String::new()));
+    }
     if matches!(cli.cmd, Cmd::Daemon { .. }) {
         return match run_staged_alias(cli) {
             Ok(code) => Ok(code),
@@ -1164,8 +1187,7 @@ fn real_main(cli: &Cli) -> Result<i32> {
             });
             let envelope = ErrorEnvelope::success(ctx, value, CleanupReport::not_required());
             if format.as_deref() == Some("ndjson") {
-                let redactor = cli_redactor();
-                let redacted = redact_envelope_value(&redactor, envelope.to_json());
+                let redacted = redact_envelope_value(configured_redactor(), envelope.to_json());
                 if let Some(lines) = redacted
                     .get("result")
                     .and_then(|result| result.get("lines"))
@@ -1220,7 +1242,6 @@ fn real_main(cli: &Cli) -> Result<i32> {
     {
         return cmd_doctor(
             cli,
-            cli.config.as_deref(),
             *offline,
             *online,
             *deep,
@@ -1288,7 +1309,9 @@ fn real_main(cli: &Cli) -> Result<i32> {
             },
         );
     }
-    let cfg = stage_platform::config::load(cli.config.as_deref())?;
+    let cfg = configured_config()
+        .cloned()
+        .ok_or_else(|| anyhow!("CLI config state not initialized"))?;
     match &cli.cmd {
         Cmd::Profile { .. } => bail!("profile command must be handled before loading config"),
         Cmd::Doctor { .. } => bail!("doctor command must be handled before loading config"),

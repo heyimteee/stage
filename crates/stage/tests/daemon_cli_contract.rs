@@ -51,8 +51,22 @@ fn start(name: &str) -> CliHarness {
     let root = stage_testkit::short_socket_root(name);
     let roots = EngineRoots::under(&root);
     stage_testkit::assert_short_socket_path(&roots.runtime_root.join("control.sock"));
+    fs::create_dir_all(root.join("config")).unwrap();
+    fs::write(
+        root.join("config/stage.toml"),
+        format!(
+            "[mac]\nssh_host = \"lab-host\"\nvnc_host = \"192.0.2.10\"\nvnc_port = 5900\nconsole_user = \"console-user\"\nlab_dir = \"dev/stage-lab\"\n[stage]\nname = \"demo\"\naccount = \"stage-user\"\nuid = 502\nsecret_file = \"~/.secret\"\nshared = \"/Users/Shared/demo-lab\"\nevidence = \"{}\"\n[shadow]\nenabled = false\n",
+            root.join("evidence").display()
+        ),
+    )
+    .unwrap();
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
-    let daemon = Daemon::new(roots, factory(), clock, DaemonConfig::default()).unwrap();
+    let mut config = DaemonConfig::default();
+    config.redactor = Some(stage_core::redact::Redactor::for_single_user(
+        "console-user",
+        "/Users/console-user",
+    ));
+    let daemon = Daemon::new(roots, factory(), clock, config).unwrap();
     let running = daemon.start(None).unwrap();
     CliHarness {
         root,
@@ -69,6 +83,7 @@ fn run_cli_in(root: &Path, cwd: &Path, args: &[&str]) -> (i32, String, String) {
         .args(args)
         .current_dir(cwd)
         .env("STAGE_HOME", root)
+        .env("STAGE_CONFIG", root.join("config/stage.toml"))
         .env_remove("STAGE_FILE")
         .output()
         .unwrap();

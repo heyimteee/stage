@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
+use stage_core::error::{from_legacy_error, StageError};
 use stage_core::redact::Redactor;
 use stage_core::stagefile::schema::{NormalizedManifest, SecretRef};
 use stage_core::{Config, Error, Result};
@@ -48,17 +49,15 @@ pub fn socket_path(cfg: &Config) -> PathBuf {
     base.join("stage").join(format!("{}.sock", cfg.stage.name))
 }
 
-/// Build a boundary redactor from the legacy Stage config (console/stage accounts, homes,
-/// configured secret-file contents) layered over the process environment.
+/// Build the one configured boundary redactor from the loaded Stage config.
 pub fn redactor_for_config(cfg: &Config) -> Redactor {
-    let mut homes = vec![
+    let homes = vec![
         format!("/Users/{}", cfg.mac.console_user),
         format!("/Users/{}", cfg.stage.account),
         cfg.stage.shared.clone(),
         cfg.stage.evidence.clone(),
         cfg.stage.secret_file.clone(),
     ];
-    homes.push(format!("/Users/{}", cfg.mac.console_user));
     let users = vec![cfg.mac.console_user.clone(), cfg.stage.account.clone()];
     let mut secrets = Vec::new();
     if let Ok(secret) = password(cfg) {
@@ -67,18 +66,32 @@ pub fn redactor_for_config(cfg: &Config) -> Redactor {
             secrets.push(trimmed.to_owned());
         }
     }
-    Redactor::from_env()
-        .with_accounts(homes, users)
+    Redactor::new(homes, users)
+        .with_hostnames(vec![cfg.mac.ssh_host.clone(), cfg.mac.vnc_host.clone()])
         .with_known_secrets(&secrets)
 }
 
-/// Boundary redactor for platform writes/reads: configured accounts/secrets when a config is
-/// present, otherwise environment-derived defaults.
-pub fn boundary_redactor() -> Redactor {
-    match load(None) {
-        Ok(cfg) => redactor_for_config(&cfg),
-        Err(_) => Redactor::from_env(),
-    }
+/// Generic redaction rules with no configured identities. Used only where no config exists
+/// (canonical config-load error envelopes) and by legacy test constructors; never reads the
+/// process environment.
+pub fn neutral_redactor() -> Redactor {
+    Redactor::new(Vec::new(), Vec::new())
+}
+
+/// Load the configured redactor at process start. Config load failure is a canonical error,
+/// never a weaker fallback redactor.
+pub fn load_redactor(path: Option<&Path>) -> std::result::Result<Redactor, StageError> {
+    let cfg = load(path).map_err(|error| from_legacy_error(&error))?;
+    Ok(redactor_for_config(&cfg))
+}
+
+/// Load config and its one configured redactor together at process start.
+pub fn load_with_redactor(
+    path: Option<&Path>,
+) -> std::result::Result<(Config, Redactor), StageError> {
+    let cfg = load(path).map_err(|error| from_legacy_error(&error))?;
+    let redactor = redactor_for_config(&cfg);
+    Ok((cfg, redactor))
 }
 
 /// Layer configured Stagefile/fixture identities and resolvable secret values onto a redactor.

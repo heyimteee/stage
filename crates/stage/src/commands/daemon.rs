@@ -37,8 +37,8 @@ pub(crate) fn print_daemon_response(
     value: Value,
     human: impl FnOnce(&Value) -> String,
 ) -> i32 {
-    let redactor = cli_redactor();
-    let value = redact_envelope_value(&redactor, value);
+    let redactor = configured_redactor();
+    let value = redact_envelope_value(redactor, value);
     let exit = daemon_envelope_exit(&value);
     if cli.ndjson {
         let mut line = value;
@@ -423,8 +423,8 @@ pub(crate) fn try_daemon_command(cli: &Cli) -> Result<Option<i32>> {
             }
             let value = client.call("logs.tail", Value::Object(params));
             if format.as_deref() == Some("ndjson") {
-                let redactor = cli_redactor();
-                let value = redact_envelope_value(&redactor, value);
+                let redactor = configured_redactor();
+                let value = redact_envelope_value(redactor, value);
                 let exit = daemon_envelope_exit(&value);
                 if let Some(lines) = value
                     .get("result")
@@ -933,6 +933,9 @@ pub(crate) fn run_staged_alias(cli: &Cli) -> Result<i32> {
     }
     let mut command = std::process::Command::new(&candidate);
     command.args(["--backend", backend]);
+    if let Some(config) = &cli.config {
+        command.arg("--config").arg(config);
+    }
     if let Some(socket) = &cli.socket {
         command.arg("--socket").arg(socket);
     }

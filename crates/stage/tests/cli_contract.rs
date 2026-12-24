@@ -23,7 +23,15 @@ fn temp_root(name: &str) -> PathBuf {
         "stage-cli-{name}-{}-{nanos}-{seq}",
         std::process::id()
     ));
-    fs::create_dir_all(&root).expect("temp root");
+    fs::create_dir_all(root.join("config")).expect("temp root");
+    fs::write(
+        root.join("config/stage.toml"),
+        format!(
+            "[mac]\nssh_host = \"lab-host\"\nvnc_host = \"192.0.2.10\"\nvnc_port = 5900\nconsole_user = \"console-user\"\nlab_dir = \"dev/stage-lab\"\n[stage]\nname = \"demo\"\naccount = \"stage-user\"\nuid = 502\nsecret_file = \"~/.secret\"\nshared = \"/Users/Shared/demo-lab\"\nevidence = \"{}\"\n[shadow]\nenabled = false\n",
+            root.join("evidence").display()
+        ),
+    )
+    .expect("default test config");
     root
 }
 
@@ -36,7 +44,7 @@ fn cleanup(root: &Path) {
 }
 
 fn run_with_env(root: &Path, args: &[&str], envs: &[(&str, &str)]) -> (i32, Value, String, String) {
-    let config_missing = root.join("no-config.toml");
+    let config_file = root.join("config/stage.toml");
     let mut command = Command::new(binary());
     command
         .args(args)
@@ -46,7 +54,7 @@ fn run_with_env(root: &Path, args: &[&str], envs: &[(&str, &str)]) -> (i32, Valu
         .env("XDG_RUNTIME_DIR", root.join("run"))
         .env("XDG_STATE_HOME", root.join("state"))
         .env("XDG_CACHE_HOME", root.join("cache"))
-        .env("STAGE_CONFIG", &config_missing)
+        .env("STAGE_CONFIG", &config_file)
         .env_remove("STAGE_FILE")
         .env_remove("STAGE_MODE")
         .env_remove("STAGE_MODES")
@@ -1207,12 +1215,83 @@ enabled = false
 }
 
 #[test]
+fn config_load_failure_is_canonical_error_and_redacts_config_path() {
+    let root = temp_root("bad-config");
+    let bad = root.join("bad.toml");
+    fs::write(&bad, "not = [valid toml").expect("bad config");
+    let bad_text = bad.to_string_lossy().into_owned();
+    let (code, value, stdout, stderr) =
+        run_with_env(&root, &["modes", "--json"], &[("STAGE_CONFIG", &bad_text)]);
+    assert_eq!(code, 2, "stdout={stdout} stderr={stderr}");
+    assert_eq!(value["ok"], false);
+    assert_eq!(value["errors"][0]["code"], "config.invalid_toml");
+    assert_eq!(value["errors"][0]["class"], "user_error");
+    assert!(
+        !stdout.contains(&bad_text),
+        "raw config path leaked: {stdout}"
+    );
+    assert!(
+        !stderr.contains(&bad_text),
+        "raw config path leaked: {stderr}"
+    );
+    cleanup(&root);
+}
+
+#[test]
+fn explicit_config_controls_cli_redactor_for_doctor_output() {
+    let root = temp_root("config-redactor");
+    let evidence = root.join("configured-evidence");
+    fs::create_dir_all(&evidence).expect("evidence");
+    let secret_path = root.join("configured-secret.txt");
+    let secret = "cli-config-secret-canary-98765";
+    fs::write(&secret_path, format!("{secret}\n")).expect("secret");
+    let config_path = root.join("configured.toml");
+    fs::write(
+        &config_path,
+        format!(
+            "[mac]\nssh_host = \"lab-host\"\nvnc_host = \"192.0.2.10\"\nvnc_port = 5900\nconsole_user = \"configured-console\"\nlab_dir = \"dev/stage-lab\"\n[stage]\nname = \"demo\"\naccount = \"configured-stage\"\nuid = 502\nsecret_file = \"{}\"\nshared = \"/Users/Shared/demo-lab\"\nevidence = \"{}\"\n[shadow]\nenabled = false\n",
+            secret_path.display(),
+            evidence.display()
+        ),
+    )
+    .expect("config");
+    fs::write(
+        evidence.join("mac.lease.json"),
+        r#"{"owner":"configured-console","reason":"cli-config-secret-canary-98765","acquired_at_unix":1,"expires_at_unix":4102444800}"#,
+    )
+    .expect("lease");
+    let config_text = config_path.to_string_lossy().into_owned();
+    let (code, value, stdout, stderr) = run(
+        &root,
+        &["--config", &config_text, "doctor", "--offline", "--json"],
+    );
+    assert_eq!(code, 0, "stdout={stdout} stderr={stderr}");
+    let lease = value["result"]["checks"]
+        .as_array()
+        .expect("checks")
+        .iter()
+        .find(|check| check["id"] == "lease")
+        .expect("lease check");
+    assert_eq!(lease["details"]["held"], true);
+    for forbidden in ["configured-console", "configured-stage", secret] {
+        assert!(
+            !stdout.contains(forbidden),
+            "config redactor leaked {forbidden}: {stdout}"
+        );
+    }
+    assert!(stdout.contains("<USER>"), "{stdout}");
+    assert!(stdout.contains("<REDACTED>"), "{stdout}");
+    cleanup(&root);
+}
+
+#[test]
 fn existing_v0_profile_commands_still_work() {
     let root = temp_root("v0");
     let output = Command::new(binary())
         .args(["--json", "profile", "catalog"])
         .current_dir(&root)
         .env("HOME", &root)
+        .env("STAGE_CONFIG", root.join("config/stage.toml"))
         .output()
         .expect("run stage");
     assert_eq!(output.status.code(), Some(0));

@@ -12,6 +12,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+fn redactor_fixture() -> stage_core::redact::Redactor {
+    stage_core::redact::Redactor::for_single_user("stage-test", "/tmp/stage-test-home")
+}
+
 fn temp_root(name: &str) -> PathBuf {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -297,7 +301,7 @@ fn crash_matrix_covers_event_log_append_rotation_and_state_writes() {
         }
     };
     let record_root = temp_root("events-observe");
-    let log = EventLog::with_config(&record_root, config);
+    let log = EventLog::with_config(&record_root, config, redactor_fixture());
     let recorded = Arc::new(Mutex::new(Vec::new()));
     let rec = recorded.clone();
     durable::with_observer(
@@ -336,7 +340,7 @@ fn crash_matrix_covers_event_log_append_rotation_and_state_writes() {
         );
         let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             durable::with_observer(Some(hook), || {
-                let log = EventLog::with_config(&root, config);
+                let log = EventLog::with_config(&root, config, redactor_fixture());
                 exercise(&log);
             });
         }));
@@ -344,7 +348,7 @@ fn crash_matrix_covers_event_log_append_rotation_and_state_writes() {
             crashed.is_err(),
             "crash at event boundary {index} ({boundary}) did not inject"
         );
-        let reopened = EventLog::with_config(&root, config);
+        let reopened = EventLog::with_config(&root, config, redactor_fixture());
         let recovered = reopened
             .recover_tail(5000)
             .unwrap_or_else(|error| panic!("event recover failed at {boundary}: {error:?}"));
@@ -406,6 +410,7 @@ fn event_append_io_is_independent_of_existing_archives() {
                 archive_retention_secs: 10_000_000,
                 subscriber_queue_frames: 4,
             },
+            redactor_fixture(),
         );
         if archives_target > 0 {
             let mut index = 0u64;
@@ -435,6 +440,7 @@ fn event_append_io_is_independent_of_existing_archives() {
                 archive_retention_secs: 10_000_000,
                 subscriber_queue_frames: 4,
             },
+            redactor_fixture(),
         );
         let warmup = EventV2::new(5000, 0, "run.finished", EventCategoryV2::Run, "warmup");
         steady.append(warmup, 5000).unwrap();

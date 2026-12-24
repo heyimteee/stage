@@ -188,6 +188,12 @@ pub const RULES: &[Rule] = &[
         matcher: rule_durable_seam_state,
     },
     Rule {
+        id: "redactor-constructor",
+        description: "boundary redactors are constructed only by process wiring (config.rs) and the redactor core; no env/fallback constructors elsewhere",
+        include_policy_crate: false,
+        matcher: rule_redactor_constructor,
+    },
+    Rule {
         id: "workspace-lints",
         description: "every workspace crate uses [lints] workspace = true",
         include_policy_crate: true,
@@ -2635,6 +2641,57 @@ fn rule_durable_seam_state(_repo: &Repo, file: &RepoFile) -> Vec<String> {
     finder.findings.into_iter().collect()
 }
 
+fn rule_redactor_constructor(_repo: &Repo, file: &RepoFile) -> Vec<String> {
+    if !file.path.starts_with("crates/")
+        || !file.path.contains("/src/")
+        || matches!(
+            file.path.as_str(),
+            "crates/stage-core/src/redact.rs" | "crates/stage-platform/src/config.rs"
+        )
+    {
+        return Vec::new();
+    }
+    let Ok(parsed) = syn::parse_file(&file.text) else {
+        return vec![String::from("parse-error")];
+    };
+    struct Finder {
+        findings: BTreeSet<String>,
+    }
+    impl<'ast> syn::visit::Visit<'ast> for Finder {
+        fn visit_expr_call(&mut self, node: &'ast syn::ExprCall) {
+            if let syn::Expr::Path(path) = node.func.as_ref() {
+                let segments: Vec<String> = path
+                    .path
+                    .segments
+                    .iter()
+                    .map(|segment| segment.ident.to_string())
+                    .collect();
+                let last = segments.last().map(String::as_str).unwrap_or("");
+                let receiver_is_redactor = segments
+                    .iter()
+                    .rev()
+                    .nth(1)
+                    .is_some_and(|previous| previous == "Redactor");
+                if last == "boundary_redactor"
+                    || (receiver_is_redactor
+                        && matches!(
+                            last,
+                            "new" | "from_env" | "shared_default" | "for_single_user"
+                        ))
+                {
+                    self.findings.insert(format!("redactor-constructor:{last}"));
+                }
+            }
+            syn::visit::visit_expr_call(self, node);
+        }
+    }
+    let mut finder = Finder {
+        findings: BTreeSet::new(),
+    };
+    syn::visit::visit_file(&mut finder, &parsed);
+    finder.findings.into_iter().collect()
+}
+
 fn rule_workspace_lints(_repo: &Repo, file: &RepoFile) -> Vec<String> {
     match_workspace_lints(&file.path, &file.text)
 }
@@ -3249,6 +3306,37 @@ mod durable_policy_tests {
             ),
         };
         assert!(rule_durable_seam_state(&repo, &gated).is_empty());
+    }
+
+    #[test]
+    fn redactor_constructor_fixture_flags_out_of_wiring_construction() {
+        let repo = Repo {
+            files: Vec::new(),
+            paths: BTreeSet::new(),
+        };
+        let bad = RepoFile {
+            path: String::from("crates/staged/src/daemon.rs"),
+            text: String::from(
+                "fn x() { let _ = stage_core::redact::Redactor::from_env(); let _ = Redactor::new(vec![], vec![]); let _ = boundary_redactor(); crate::config::load_with_redactor(None); }",
+            ),
+        };
+        let findings = rule_redactor_constructor(&repo, &bad);
+        assert_eq!(
+            findings,
+            vec![
+                String::from("redactor-constructor:boundary_redactor"),
+                String::from("redactor-constructor:from_env"),
+                String::from("redactor-constructor:new"),
+            ],
+            "constructing or falling back to a redactor outside wiring must be flagged"
+        );
+        let wiring = RepoFile {
+            path: String::from("crates/stage-platform/src/config.rs"),
+            text: String::from(
+                "fn redactor_for_config() { let _ = Redactor::new(vec![], vec![]); }",
+            ),
+        };
+        assert!(rule_redactor_constructor(&repo, &wiring).is_empty());
     }
 
     #[test]

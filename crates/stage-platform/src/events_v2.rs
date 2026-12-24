@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use crate::store;
 use stage_core::error::{ErrorCode, Phase, StageError};
 use stage_core::evidence_v2::{BackendIdentity, EventCategoryV2};
+use stage_core::redact::Redactor;
 
 pub const EVENT_SCHEMA_VERSION: u32 = 2;
 pub const EVENT_STATE_SCHEMA_VERSION: u32 = 1;
@@ -317,6 +318,7 @@ pub struct EventLog {
     inner: Arc<EventLogInner>,
     cache: Arc<Mutex<LogCache>>,
     operation: Arc<Mutex<()>>,
+    redactor: Redactor,
 }
 
 fn probe_open(path: &Path) -> std::io::Result<File> {
@@ -639,23 +641,26 @@ fn scrub_event(redactor: &stage_core::redact::Redactor, event: &mut EventV2) {
     }
 }
 
-fn parse_event_line(line: &str) -> Result<EventV2, StageError> {
+fn parse_event_line(line: &str, redactor: &Redactor) -> Result<EventV2, StageError> {
     let value: Value = serde_json::from_str(line)
         .map_err(|error| event_log_error("parse event line", error.to_string()))?;
     validate_event_value(&value)?;
     let mut event: EventV2 = serde_json::from_value(value)
         .map_err(|error| event_log_error("parse event line shape", error.to_string()))?;
-    let redactor = crate::config::boundary_redactor();
-    scrub_event(&redactor, &mut event);
+    scrub_event(redactor, &mut event);
     Ok(event)
 }
 
 impl EventLog {
-    pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self::with_config(root, EventLogConfig::default())
+    pub fn new(root: impl Into<PathBuf>, redactor: Redactor) -> Self {
+        Self::with_config(root, EventLogConfig::default(), redactor)
     }
 
-    pub fn with_config(root: impl Into<PathBuf>, config: EventLogConfig) -> Self {
+    pub fn with_config(
+        root: impl Into<PathBuf>,
+        config: EventLogConfig,
+        redactor: Redactor,
+    ) -> Self {
         Self {
             root: root.into(),
             config,
@@ -666,6 +671,7 @@ impl EventLog {
             }),
             cache: Arc::new(Mutex::new(LogCache::default())),
             operation: Arc::new(Mutex::new(())),
+            redactor,
         }
     }
 
@@ -843,7 +849,7 @@ impl EventLog {
             if trimmed.is_empty() {
                 continue;
             }
-            let event = parse_event_line(trimmed).map_err(|error| {
+            let event = parse_event_line(trimmed, &self.redactor).map_err(|error| {
                 let mut wrapped = event_log_error(
                     "validate event segment",
                     format!("{}: {}", path.display(), error.message),
@@ -1241,8 +1247,7 @@ impl EventLog {
         if event.ts_unix == 0 {
             event.ts_unix = now_unix;
         }
-        let redactor = crate::config::boundary_redactor();
-        scrub_event(&redactor, &mut event);
+        scrub_event(&self.redactor, &mut event);
         if event.detail.is_none() && !event.data.is_null() {
             event.detail = Some(event.data.clone());
         }
@@ -1429,7 +1434,7 @@ impl EventLog {
             if trimmed.is_empty() {
                 continue;
             }
-            let event = parse_event_line(trimmed)?;
+            let event = parse_event_line(trimmed, &self.redactor)?;
             if event.seq <= effective_since || !filter.matches(&event) {
                 continue;
             }

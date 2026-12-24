@@ -66,7 +66,7 @@ count = 1
 [[finding]]
 path = "crates/stage-core/src/redact.rs"
 pattern = "if_let_ok_without_else"
-count = 2
+count = 1
 
 [[finding]]
 path = "crates/stage-core/src/registry.rs"
@@ -276,11 +276,6 @@ count = 20
 [[finding]]
 path = "crates/stage/src/commands/doctor.rs"
 pattern = "unwrap_or_default"
-count = 1
-
-[[finding]]
-path = "crates/stage/src/commands/evidence.rs"
-pattern = "if_let_ok_without_else"
 count = 1
 
 [[finding]]

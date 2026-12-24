@@ -22,6 +22,9 @@ use staged::daemon::{Daemon, DaemonConfig, PlatformFactory};
 #[derive(Parser)]
 #[command(name = "staged", about = "Stage local per-user daemon (protocol v2)")]
 struct Cli {
+    /// Optional Stage host config file (default $STAGE_CONFIG or ~/.config/stage/stage.toml)
+    #[arg(long)]
+    config: Option<PathBuf>,
     /// Control socket path (default $XDG_RUNTIME_DIR/stage/control.sock)
     #[arg(long)]
     socket: Option<PathBuf>,
@@ -127,7 +130,9 @@ fn run(cli: Cli) -> Result<(), StageError> {
             ))
         }
     };
-    let config = build_config(&cli);
+    let mut config = build_config(&cli);
+    let (_, redactor) = stage_platform::config::load_with_redactor(cli.config.as_deref())?;
+    config.redactor = Some(redactor);
     let roots = EngineRoots::from_env();
     let daemon = Daemon::new(roots, factory, clock, config)?;
     let running = daemon.start(cli.socket)?;
@@ -155,7 +160,12 @@ fn main() -> ExitCode {
     match run(cli) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("staged: {}: {}", error.code, error.message);
+            let redactor = stage_platform::config::neutral_redactor();
+            eprintln!(
+                "staged: {}: {}",
+                error.code,
+                redactor.scrub_str(&error.message)
+            );
             ExitCode::from(error.code.exit())
         }
     }

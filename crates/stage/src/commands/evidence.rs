@@ -3,18 +3,12 @@ use crate::*;
 pub(crate) fn cmd_evidence(
     cli: &Cli,
     action: &EvidenceCmd,
-    config_path: Option<&Path>,
+    _config_path: Option<&Path>,
 ) -> Result<i32> {
-    let config_file = config_path
-        .map(Path::to_path_buf)
-        .unwrap_or_else(stage_platform::config::default_path);
-    let evidence_root = if config_file.is_file() {
-        stage_platform::config::load(Some(&config_file))
-            .map(|cfg| cfg.evidence_root())
-            .unwrap_or_else(|_| stage_engine::roots::EngineRoots::from_env().evidence_root)
-    } else {
-        stage_engine::roots::EngineRoots::from_env().evidence_root
-    };
+    let config = configured_config()
+        .cloned()
+        .ok_or_else(|| anyhow!("CLI config state not initialized"))?;
+    let evidence_root = config.evidence_root();
     let now_unix = now().max(0) as u64;
     let operation = match action {
         EvidenceCmd::List { .. } => "stage.evidence.list",
@@ -121,7 +115,10 @@ pub(crate) fn cmd_evidence(
                 dry_run: *dry_run,
                 force: *force,
             };
-            let event_log = stage_platform::events_v2::EventLog::new(evidence_root.clone());
+            let event_log = stage_platform::events_v2::EventLog::new(
+                evidence_root.clone(),
+                configured_redactor().clone(),
+            );
             stage_platform::evidence_ops::prune_evidence_shared(
                 &evidence_root,
                 &options,
@@ -139,7 +136,7 @@ pub(crate) fn cmd_evidence(
             include_visual,
             include_events,
         } => (|| -> std::result::Result<Value, StageError> {
-            let redactor = cli_redactor_for(Some(config_file.as_path()));
+            let redactor = configured_redactor();
             let format = match format.as_deref() {
                 Some(value) => value.to_owned(),
                 None => {
@@ -152,68 +149,23 @@ pub(crate) fn cmd_evidence(
                 }
             };
             if format == "json" {
-                let config_file = config_path
-                    .map(Path::to_path_buf)
-                    .unwrap_or_else(stage_platform::config::default_path);
-                if config_file.is_file() {
-                    if let Ok(cfg) = stage_platform::config::load(Some(&config_file)) {
-                        let bundle =
-                            build_export_bundle(&cfg, id_or_path, *include_events, now_unix)
-                                .map_err(|error| {
-                                    StageError::new(
-                                        ErrorCode::ConfigBundleMissing,
-                                        Phase::Report,
-                                        format!("{error:#}"),
-                                    )
-                                })?;
-                        write_export_bundle(out, &bundle).map_err(|error| {
-                            StageError::new(
-                                ErrorCode::HostIoError,
-                                Phase::Report,
-                                format!("{error:#}"),
-                            )
-                        })?;
-                        return Ok(json!({
-                            "schema_version": 1,
-                            "format": "json",
-                            "written": true,
-                            "redacted": true,
-                            "export": bundle,
-                        }));
-                    }
-                }
-                let resolved =
-                    stage_platform::evidence_ops::resolve_bundle(&evidence_root, id_or_path)?;
-                let verdict_value = match resolved {
-                    stage_platform::evidence_ops::ResolvedBundle::V2 { verified, .. } => {
-                        serde_json::to_value(&verified.verdict).unwrap_or(Value::Null)
-                    }
-                    stage_platform::evidence_ops::ResolvedBundle::Legacy { verdict, .. } => verdict,
-                };
-                let export = json!({
-                    "schema_version": 1,
-                    "kind": "stage.evidence.export",
-                    "exported_at_unix": now_unix,
-                    "source_run_id": id_or_path,
-                    "artifact": redactor.scrub_value(&verdict_value),
-                    "redacted": true,
-                    "rules_version": stage_core::redact::REDACTION_RULES_VERSION,
-                });
-                let mut text = serde_json::to_string_pretty(&export).map_err(|error| {
-                    StageError::new(
-                        ErrorCode::HarnessInternalError,
-                        Phase::Report,
-                        format!("export json: {error}"),
-                    )
+                let bundle = build_export_bundle(&config, id_or_path, *include_events, now_unix)
+                    .map_err(|error| {
+                        StageError::new(
+                            ErrorCode::ConfigBundleMissing,
+                            Phase::Report,
+                            format!("{error:#}"),
+                        )
+                    })?;
+                write_export_bundle(out, &bundle).map_err(|error| {
+                    StageError::new(ErrorCode::HostIoError, Phase::Report, format!("{error:#}"))
                 })?;
-                text.push('\n');
-                stage_platform::store::write_atomic_user(out, text.as_bytes())?;
                 return Ok(json!({
                     "schema_version": 1,
                     "format": "json",
                     "written": true,
                     "redacted": true,
-                    "export": export,
+                    "export": bundle,
                 }));
             }
             if format != "bundle" {
@@ -282,7 +234,7 @@ pub(crate) fn cmd_evidence(
                 Some(target) => cwd.join(target),
                 None => evidence_root.clone(),
             };
-            let redactor = cli_redactor_for(Some(config_file.as_path()));
+            let redactor = configured_redactor();
             stage_platform::evidence_archive::import_evidence_archive(
                 &target_root,
                 &file_path,

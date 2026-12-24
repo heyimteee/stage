@@ -276,33 +276,6 @@ impl Redactor {
         self.scrub_str_counted_with_extra(text, &[])
     }
 
-    pub fn shared_default() -> &'static Redactor {
-        static DEFAULT: OnceLock<Redactor> = OnceLock::new();
-        DEFAULT.get_or_init(Self::from_env)
-    }
-
-    pub fn from_env() -> Self {
-        let homes = std::env::var("HOME").ok().into_iter().collect();
-        let users = ["USER", "LOGNAME"]
-            .iter()
-            .filter_map(|key| std::env::var(key).ok())
-            .collect();
-        let mut hosts: Vec<String> = ["HOSTNAME", "HOST"]
-            .iter()
-            .filter_map(|key| std::env::var(key).ok())
-            .filter(|value| !value.trim().is_empty())
-            .collect();
-        for path in ["/etc/hostname", "/proc/sys/kernel/hostname"] {
-            if let Ok(text) = std::fs::read_to_string(path) {
-                let name = text.trim();
-                if !name.is_empty() {
-                    hosts.push(name.to_owned());
-                }
-            }
-        }
-        Self::new(homes, users).with_hostnames(hosts)
-    }
-
     pub fn scrub_bytes(&self, bytes: &[u8]) -> (Vec<u8>, bool) {
         let mut out = bytes.to_vec();
         let mut changed = false;

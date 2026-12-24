@@ -10,6 +10,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+fn redactor_fixture() -> stage_core::redact::Redactor {
+    stage_core::redact::Redactor::for_single_user("stage-test", "/tmp/stage-test-home")
+}
+
 fn temp_root(name: &str) -> PathBuf {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -44,7 +48,7 @@ fn cleanup(root: &Path) {
 #[test]
 fn append_assigns_monotonic_seq_persists_durably_and_replays_with_cursors() {
     let root = temp_root("replay");
-    let log = EventLog::new(&root);
+    let log = EventLog::new(&root, redactor_fixture());
     let events = [
         log.append(event("lease.acquired", EventCategoryV2::Lease, 0), 1000)
             .unwrap(),
@@ -115,7 +119,7 @@ fn rotation_retains_floor_and_rejects_expired_cursors_with_fresh_cursor() {
         max_archives: 1,
         ..EventLogConfig::default()
     };
-    let log = EventLog::with_config(&root, config);
+    let log = EventLog::with_config(&root, config, redactor_fixture());
     for index in 0..8 {
         let mut item = event("test.finished", EventCategoryV2::Run, index);
         item.data = json!({"padding": "x".repeat(80)});
@@ -162,7 +166,7 @@ fn rotation_retains_floor_and_rejects_expired_cursors_with_fresh_cursor() {
 #[test]
 fn torn_tail_is_preserved_and_recovered_with_marker() {
     let root = temp_root("torn");
-    let log = EventLog::new(&root);
+    let log = EventLog::new(&root, redactor_fixture());
     log.append(event("stage.transitioned", EventCategoryV2::Stage, 0), 1000)
         .unwrap();
     let path = root.join("events.jsonl");
@@ -210,6 +214,7 @@ fn subscription_replays_then_streams_live_events_with_heartbeat_end_and_overflow
             subscriber_queue_frames: 1,
             ..EventLogConfig::default()
         },
+        redactor_fixture(),
     );
     log.append(event("run.started", EventCategoryV2::Run, 0), 1000)
         .unwrap();
@@ -246,7 +251,7 @@ fn subscription_replays_then_streams_live_events_with_heartbeat_end_and_overflow
 #[test]
 fn malformed_complete_lines_are_errors_not_silently_skipped() {
     let root = temp_root("malformed");
-    let log = EventLog::new(&root);
+    let log = EventLog::new(&root, redactor_fixture());
     log.append(event("run.started", EventCategoryV2::Run, 0), 1000)
         .unwrap();
     let path = root.join("events.jsonl");
@@ -273,7 +278,7 @@ fn archives_prune_on_age_and_archive_budget_without_losing_floor() {
         archive_retention_secs: 10,
         subscriber_queue_frames: 2,
     };
-    let log = EventLog::with_config(&root, config);
+    let log = EventLog::with_config(&root, config, redactor_fixture());
     for index in 0..3 {
         let mut item = event("test.finished", EventCategoryV2::Run, index);
         item.ts_unix = 0;
@@ -320,6 +325,7 @@ fn archives_prune_on_age_and_archive_budget_without_losing_floor() {
             archive_retention_secs: 3600,
             subscriber_queue_frames: 2,
         },
+        redactor_fixture(),
     );
     for index in 0..5 {
         let mut item = event("test.finished", EventCategoryV2::Run, index);
@@ -397,7 +403,7 @@ fn strict_v2_parsing_rejects_every_malformed_line_shape() {
 
     for (name, value) in cases {
         let root = temp_root(&format!("malformed-{name}"));
-        let log = EventLog::new(&root);
+        let log = EventLog::new(&root, redactor_fixture());
         log.append(event("run.started", EventCategoryV2::Run, 0), 1000)
             .unwrap();
         let path = root.join("events.jsonl");
@@ -409,7 +415,7 @@ fn strict_v2_parsing_rejects_every_malformed_line_shape() {
             text.push('\n');
         }
         fs::write(&path, text).unwrap();
-        let reopened = EventLog::new(&root);
+        let reopened = EventLog::new(&root, redactor_fixture());
         let read_error = reopened
             .read_after(None, &EventFilter::default(), None, 200)
             .expect_err(name);
@@ -438,7 +444,7 @@ fn active_tail_recovers_next_seq_without_state_file_and_appends_do_not_rewrite_s
         max_archives: 8,
         ..EventLogConfig::default()
     };
-    let log = EventLog::with_config(&root, config);
+    let log = EventLog::with_config(&root, config, redactor_fixture());
     for index in 0..5 {
         log.append(event("run.started", EventCategoryV2::Run, 0), 1000 + index)
             .unwrap();
@@ -457,7 +463,7 @@ fn active_tail_recovers_next_seq_without_state_file_and_appends_do_not_rewrite_s
     if state_path.exists() {
         fs::remove_file(&state_path).unwrap();
     }
-    let reopened = EventLog::with_config(&root, config);
+    let reopened = EventLog::with_config(&root, config, redactor_fixture());
     let next = reopened
         .append(event("run.finalized", EventCategoryV2::Run, 0), 2000)
         .unwrap();
@@ -488,7 +494,7 @@ fn corrupt_middle_line(path: &Path) {
 #[test]
 fn middle_line_corruption_is_detected_on_load_read_append_and_validate() {
     let root = temp_root("middle-active");
-    let log = EventLog::new(&root);
+    let log = EventLog::new(&root, redactor_fixture());
     for index in 0..4 {
         log.append(
             event("run.started", EventCategoryV2::Run, index),
@@ -498,7 +504,7 @@ fn middle_line_corruption_is_detected_on_load_read_append_and_validate() {
     }
     let active = root.join("events.jsonl");
     corrupt_middle_line(&active);
-    let fresh = EventLog::new(&root);
+    let fresh = EventLog::new(&root, redactor_fixture());
     let read_error = fresh
         .read_after(None, &EventFilter::default(), None, 200)
         .expect_err("middle active corruption must fail first read");
@@ -520,7 +526,7 @@ fn middle_line_corruption_is_detected_on_load_read_append_and_validate() {
         archive_retention_secs: 100_000,
         subscriber_queue_frames: 4,
     };
-    let log = EventLog::with_config(&root, config);
+    let log = EventLog::with_config(&root, config, redactor_fixture());
     let mut found = None;
     for index in 0..20u64 {
         let mut item = event("run.finished", EventCategoryV2::Run, index);
@@ -542,7 +548,7 @@ fn middle_line_corruption_is_detected_on_load_read_append_and_validate() {
     }
     let archive = found.expect("expected an archive with a middle line");
     corrupt_middle_line(&archive);
-    let fresh = EventLog::with_config(&root, config);
+    let fresh = EventLog::with_config(&root, config, redactor_fixture());
     let read_error = fresh
         .read_after(None, &EventFilter::default(), None, 200)
         .expect_err("middle archive corruption must fail first read");
@@ -567,7 +573,7 @@ fn prune_expired_raises_retained_floor_monotonically_and_keeps_seq_monotonic() {
         archive_retention_secs: 10,
         subscriber_queue_frames: 4,
     };
-    let log = EventLog::with_config(&root, config);
+    let log = EventLog::with_config(&root, config, redactor_fixture());
     let mut last_seq = 0;
     for index in 0..20u64 {
         let mut item = event("run.finished", EventCategoryV2::Run, index);
@@ -613,7 +619,7 @@ fn prune_expired_raises_retained_floor_monotonically_and_keeps_seq_monotonic() {
 #[test]
 fn append_redacts_paths_secrets_emails_and_tokens_at_write_time() {
     let root = temp_root("redact-write");
-    let log = EventLog::new(&root);
+    let log = EventLog::new(&root, redactor_fixture());
     let user_path = format!("/{}/{}", "Users", "alice");
     let email = format!("{}@{}", "alice", "example.test");
     let mut item = event("test.finished", EventCategoryV2::Run, 0);
@@ -651,7 +657,7 @@ fn append_redacts_paths_secrets_emails_and_tokens_at_write_time() {
 #[test]
 fn append_redacts_every_event_string_field_and_nested_sensitive_values() {
     let root = temp_root("redact-fields");
-    let log = EventLog::new(&root);
+    let log = EventLog::new(&root, redactor_fixture());
     let user_path = format!("/{}/{}", "Users", "alice");
     let email = format!("{}@{}", "alice", "example.test");
     let token = "sk-live-FIELD-CANARY999";

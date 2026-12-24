@@ -15,9 +15,22 @@ fn temp_root(name: &str) -> PathBuf {
 }
 
 fn spawn_staged(root: &Path, socket: &Path) -> Child {
+    let config = root.join("config/stage.toml");
+    fs::create_dir_all(root.join("config")).unwrap();
+    fs::write(
+        &config,
+        format!(
+            "[mac]\nssh_host = \"lab-host\"\nvnc_host = \"192.0.2.10\"\nvnc_port = 5900\nconsole_user = \"console-user\"\nlab_dir = \"dev/stage-lab\"\n[stage]\nname = \"demo\"\naccount = \"stage-user\"\nuid = 502\nsecret_file = \"{}\"\nshared = \"/Users/Shared/demo-lab\"\nevidence = \"{}\"\n[shadow]\nenabled = false\n",
+            root.join("secret.txt").display(),
+            root.join("evidence").display()
+        ),
+    )
+    .unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_staged"))
         .args(["--backend", "fake", "--socket"])
         .arg(socket)
+        .args(["--config"])
+        .arg(&config)
         .env("STAGE_HOME", root)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -262,4 +275,24 @@ tests:
     let _ignored = child2.wait();
     let _ignored = fs::set_permissions(&root, fs::Permissions::from_mode(0o700));
     stage_testkit::cleanup_temp_root(&root);
+}
+
+#[test]
+fn staged_bad_config_fails_with_canonical_redacted_error() {
+    let root = temp_root("badcfg");
+    let bad = root.join("bad.toml");
+    fs::write(&bad, "not = [valid toml").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_staged"))
+        .args(["--backend", "fake", "--config"])
+        .arg(&bad)
+        .env("STAGE_HOME", &root)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "stderr={stderr}");
+    assert!(stderr.contains("config.invalid_toml"), "stderr={stderr}");
+    assert!(
+        !stderr.contains(&bad.to_string_lossy().into_owned()),
+        "raw config path leaked: {stderr}"
+    );
 }

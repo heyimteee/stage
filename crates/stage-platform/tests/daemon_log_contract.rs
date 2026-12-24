@@ -29,6 +29,10 @@ impl Drop for TempRoot {
     }
 }
 
+fn redactor_fixture() -> stage_core::redact::Redactor {
+    stage_core::redact::Redactor::for_single_user("stage-test", "/tmp/stage-test-home")
+}
+
 fn temp_root(name: &str) -> TempRoot {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -67,7 +71,7 @@ fn structured_ndjson_logs_rotate_boundedly_and_redact_at_write_and_read() {
     let root = temp_root("rotate");
     let user_path = format!("/{}/{}", "Users", "alice");
     let email = format!("{}@{}", "a", "example.test");
-    let log = DaemonLog::new(&root, 220, 2);
+    let log = DaemonLog::new(&root, 220, 2, redactor_fixture());
     for index in 0..12u64 {
         log.record(
             1_790_000_000 + index,
@@ -143,7 +147,7 @@ fn rotation_never_overwrites_colliding_archive_names() {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&colliding, fs::Permissions::from_mode(0o600)).unwrap();
     }
-    let log = DaemonLog::new(&root, 1024, 8);
+    let log = DaemonLog::new(&root, 1024, 8, redactor_fixture());
     for index in 0..6 {
         log.record(
             100,

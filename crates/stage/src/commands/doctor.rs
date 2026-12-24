@@ -4,7 +4,6 @@ use std::os::unix::fs::FileTypeExt;
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn cmd_doctor(
     cli: &Cli,
-    config_path: Option<&Path>,
     offline: bool,
     online: bool,
     deep: bool,
@@ -43,85 +42,21 @@ pub(crate) fn cmd_doctor(
         ),
     ];
 
-    let config_file = config_path
-        .map(Path::to_path_buf)
-        .unwrap_or_else(stage_platform::config::default_path);
-    let mut loaded_config: Option<Config> = None;
-    match std::fs::symlink_metadata(&config_file) {
-        Ok(meta) if meta.is_file() => match stage_platform::config::load(Some(&config_file)) {
-            Ok(config) => {
-                checks.push(DoctorCheck::pass(
-                    "config",
-                    "config",
-                    "host config is valid",
-                ));
-                loaded_config = Some(config);
-            }
-            Err(error) => checks.push(
-                DoctorCheck::fail_summary(
-                    "config",
-                    "config",
-                    ErrorCode::ConfigInvalidToml,
-                    format!(
-                        "host config {} could not be read or parsed: {error}",
-                        config_file.display()
-                    ),
-                    "Fix the user-scope config.toml, then re-run `stage doctor --json`.",
-                )
-                .with_details(json!({"path": config_file.display().to_string()})),
-            ),
-        },
-        Ok(_) => checks.push(
-            DoctorCheck::fail_summary(
-                "config",
-                "config",
-                ErrorCode::ConfigInvalidToml,
-                format!(
-                    "host config path {} is not a regular file",
-                    config_file.display()
-                ),
-                "Fix the user-scope config.toml path, then re-run `stage doctor --json`.",
-            )
-            .with_details(json!({"path": config_file.display().to_string()})),
-        ),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            if config_path.is_some() {
-                checks.push(
-                    DoctorCheck::fail_summary(
-                        "config",
-                        "config",
-                        ErrorCode::ConfigInvalidToml,
-                        format!(
-                            "explicit host config file {} was not found",
-                            config_file.display()
-                        ),
-                        "Pass an existing --config path or omit the flag to use the default host config.",
-                    )
-                    .with_details(json!({"path": config_file.display().to_string()})),
-                );
-            } else {
-                checks.push(DoctorCheck::warn_summary(
-                    "config",
-                    "config",
-                    Some(ErrorCode::ConfigNotInitialized),
-                    "host config not initialized; built-in safe defaults apply",
-                    Some("Run `stage setup` when host runtime configuration is needed."),
-                ));
-            }
-        }
-        Err(error) => checks.push(
-            DoctorCheck::fail_summary(
-                "config",
-                "config",
-                ErrorCode::ConfigInvalidToml,
-                format!(
-                    "host config {} could not be inspected: {error}",
-                    config_file.display()
-                ),
-                "Inspect the config file permissions, then re-run `stage doctor --json`.",
-            )
-            .with_details(json!({"path": config_file.display().to_string()})),
-        ),
+    let loaded_config = configured_config().cloned();
+    if loaded_config.is_some() {
+        checks.push(DoctorCheck::pass(
+            "config",
+            "config",
+            "host config is valid",
+        ));
+    } else {
+        checks.push(DoctorCheck::fail_summary(
+            "config",
+            "config",
+            ErrorCode::ConfigNotInitialized,
+            "host config was not loaded at process start",
+            "Fix the user-scope config.toml, then re-run `stage doctor --json`.",
+        ));
     }
 
     match discover_manifest(None) {
@@ -532,16 +467,18 @@ pub(crate) fn cmd_doctor(
         stage_platform::evidence_ops::RETENTION_STAGING_GRACE_SECS,
     ));
 
-    match stage_platform::events_v2::EventLog::new(evidence_root.clone())
-        .validate_all()
-        .and_then(|()| {
-            stage_platform::events_v2::EventLog::new(evidence_root.clone()).read_after(
-                None,
-                &stage_platform::events_v2::EventFilter::default(),
-                Some(1),
-                200,
-            )
-        }) {
+    let event_log = stage_platform::events_v2::EventLog::new(
+        evidence_root.clone(),
+        configured_redactor().clone(),
+    );
+    match event_log.validate_all().and_then(|()| {
+        event_log.read_after(
+            None,
+            &stage_platform::events_v2::EventFilter::default(),
+            Some(1),
+            200,
+        )
+    }) {
         Ok(page) => checks.push(
             DoctorCheck::pass(
                 "events.retention",
@@ -863,7 +800,7 @@ pub(crate) fn cmd_doctor(
         }
         object.insert(String::from("deep"), json!(deep));
         if let Some(out) = bundle_out {
-            let redactor = cli_redactor_for(config_path);
+            let redactor = configured_redactor();
             let log_tail = stage_platform::evidence_ops::read_ndjson_tail(&daemon_log_path, 50)
                 .map_err(|error| anyhow!(error.message))?;
             let stable_timestamp =

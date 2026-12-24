@@ -204,7 +204,8 @@ pub(crate) fn cmd_test(cli: &Cli, args: TestArgs<'_>) -> Result<i32> {
     let engine = stage_engine::engine::Engine::new(
         stage_engine::roots::EngineRoots::from_env(),
         platform_bundle,
-    );
+    )
+    .with_redactor(configured_redactor().clone());
     let idempotency_scope = match args.idempotency_key {
         Some(key) => Some(stage_core::api::IdempotencyScope::new(
             stage_platform::unix::current_uid().map_err(|error| anyhow!("read uid: {error:?}"))?,

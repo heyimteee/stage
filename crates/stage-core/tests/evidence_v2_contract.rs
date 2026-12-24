@@ -191,8 +191,14 @@ fn verdict_pass(run: &RunRecord) -> Verdict {
 
 fn seal_basic(root: &Path, run_id: &str, created_unix: u64) -> PathBuf {
     let run = run_record(run_id, created_unix);
-    let writer =
-        BundleWriter::create(root, run_id, ModeId::Twin, &run, &Redactor::from_env()).unwrap();
+    let writer = BundleWriter::create(
+        root,
+        run_id,
+        ModeId::Twin,
+        &run,
+        &Redactor::for_single_user("local-user", "/tmp/local-home"),
+    )
+    .unwrap();
     let mut event = RunEvent::new(
         run_id,
         "demo",
@@ -305,8 +311,14 @@ fn sealing_writes_complete_atomic_immutable_integrity_verified_bundle() {
     let root = temp_root("seal");
     let run_id = "run-20261220T153000Z-a1b2c3d4";
     let run = run_record(run_id, 1_790_000_000);
-    let writer =
-        BundleWriter::create(&root, run_id, ModeId::Twin, &run, &Redactor::from_env()).unwrap();
+    let writer = BundleWriter::create(
+        &root,
+        run_id,
+        ModeId::Twin,
+        &run,
+        &Redactor::for_single_user("local-user", "/tmp/local-home"),
+    )
+    .unwrap();
     assert!(root.join("staging").join(run_id).is_dir());
     writer
         .write_text("logs/tests/smoke.stdout.log", "hello\n")
@@ -521,8 +533,14 @@ fn tamper_missing_extra_symlink_and_schema_corruption_are_rejected() {
     let root = temp_root("schema");
     let run_id = "run-20261220T153002Z-c1b2c3d4";
     let run = run_record(run_id, 1_790_000_002);
-    let writer =
-        BundleWriter::create(&root, run_id, ModeId::Twin, &run, &Redactor::from_env()).unwrap();
+    let writer = BundleWriter::create(
+        &root,
+        run_id,
+        ModeId::Twin,
+        &run,
+        &Redactor::for_single_user("local-user", "/tmp/local-home"),
+    )
+    .unwrap();
     let mut verdict = verdict_pass(&run);
     verdict.schema_version = 3;
     let sealed = writer
@@ -547,8 +565,14 @@ fn staging_is_never_listed_and_stale_or_corrupt_staging_recovers_as_incomplete()
     let root = temp_root("staging");
     let run_id = "run-20261220T153003Z-d1b2c3d4";
     let run = run_record(run_id, 1_790_000_003);
-    let writer =
-        BundleWriter::create(&root, run_id, ModeId::Twin, &run, &Redactor::from_env()).unwrap();
+    let writer = BundleWriter::create(
+        &root,
+        run_id,
+        ModeId::Twin,
+        &run,
+        &Redactor::for_single_user("local-user", "/tmp/local-home"),
+    )
+    .unwrap();
     writer
         .write_text("logs/partial.log", "partial output\n")
         .unwrap();
@@ -707,8 +731,14 @@ fn sealed_bundle_tree_is_private_read_only_and_verify_flags_added_files() {
     let root = temp_root("immutable");
     let run_id = "run-20261220T153006Z-a1b2c3d4";
     let run = run_record(run_id, 1_790_000_006);
-    let writer =
-        BundleWriter::create(&root, run_id, ModeId::Twin, &run, &Redactor::from_env()).unwrap();
+    let writer = BundleWriter::create(
+        &root,
+        run_id,
+        ModeId::Twin,
+        &run,
+        &Redactor::for_single_user("local-user", "/tmp/local-home"),
+    )
+    .unwrap();
     writer
         .write_text("logs/tests/smoke.stdout.log", "bounded log\n")
         .unwrap();
@@ -804,8 +834,14 @@ fn stale_staging_without_fingerprint_recovers_with_unknown_facts_and_never_guess
     let root = temp_root("recovery-facts");
     let run_id = "run-20261220T153007Z-a1b2c3d4";
     let run = run_record(run_id, 1_790_000_007);
-    let writer =
-        BundleWriter::create(&root, run_id, ModeId::Twin, &run, &Redactor::from_env()).unwrap();
+    let writer = BundleWriter::create(
+        &root,
+        run_id,
+        ModeId::Twin,
+        &run,
+        &Redactor::for_single_user("local-user", "/tmp/local-home"),
+    )
+    .unwrap();
     drop(writer);
     let recovered = recover_staging(&root, 1_790_000_007 + 601, 600).unwrap();
     assert_eq!(recovered.len(), 1);
@@ -846,8 +882,14 @@ fn bundle_writer_enforces_single_bundle_count_limits_for_all_artifact_kinds() {
     let root = temp_root("budgets");
     let run_id = "run-20261220T153010Z-a1b2c3d4";
     let run = run_record(run_id, 1_790_000_010);
-    let writer =
-        BundleWriter::create(&root, run_id, ModeId::Twin, &run, &Redactor::from_env()).unwrap();
+    let writer = BundleWriter::create(
+        &root,
+        run_id,
+        ModeId::Twin,
+        &run,
+        &Redactor::for_single_user("local-user", "/tmp/local-home"),
+    )
+    .unwrap();
     writer.set_artifact_limits(ArtifactLimits {
         single_bytes: 8,
         bundle_bytes: 14,

@@ -14,6 +14,7 @@ use stage_core::api::{self, OperationDescriptor, PROTOCOL_VERSION};
 use stage_core::error::{
     CleanupReport, ErrorCode, ErrorEnvelope, PartialState, Phase, RunContext, StageError,
 };
+use stage_core::redact::Redactor;
 
 static REQUEST_COUNTER: AtomicU64 = AtomicU64::new(1);
 const MCP_PROTOCOL_VERSION: &str = "2025-06-18";
@@ -41,6 +42,9 @@ enum Command {
         /// Optional MCP tools/list page size (1..=200)
         #[arg(long)]
         page_size: Option<usize>,
+        /// Optional Stage host config file
+        #[arg(long)]
+        config: Option<PathBuf>,
     },
 }
 
@@ -49,6 +53,7 @@ struct McpServer {
     socket_path: PathBuf,
     owner: String,
     page_size: usize,
+    redactor: Redactor,
 }
 
 fn daemon_error(op: &str, error: StageError) -> Value {
@@ -315,8 +320,7 @@ impl McpServer {
             Some(&self.owner),
             idempotency_key.as_deref(),
         );
-        let redactor = stage_platform::config::boundary_redactor();
-        let response = stage_core::redact::redact_envelope_value(&redactor, response);
+        let response = stage_core::redact::redact_envelope_value(&self.redactor, response);
         let ok = response.get("ok").and_then(Value::as_bool) == Some(true);
         let text = if ok {
             summarize_success(name, &response)
@@ -555,15 +559,30 @@ fn main() -> ExitCode {
             stdio,
             socket,
             page_size,
+            config,
         } => {
             if !stdio {
                 eprintln!("stage-mcp: serve requires --stdio (no network listener exists in v1)");
                 return ExitCode::from(2);
             }
+            let (_, redactor) = match stage_platform::config::load_with_redactor(config.as_deref())
+            {
+                Ok(loaded) => loaded,
+                Err(error) => {
+                    let neutral = stage_platform::config::neutral_redactor();
+                    eprintln!(
+                        "stage-mcp: {}: {}",
+                        error.code,
+                        neutral.scrub_str(&error.message)
+                    );
+                    return ExitCode::from(error.code.exit());
+                }
+            };
             let server = McpServer {
                 socket_path: socket.unwrap_or_else(stage_platform::paths::default_socket_path),
                 owner: String::from("mcp:unknown"),
                 page_size: page_size.unwrap_or(DEFAULT_TOOL_PAGE_SIZE).clamp(1, 200),
+                redactor,
             };
             match run_stdio(server) {
                 Ok(()) => ExitCode::SUCCESS,

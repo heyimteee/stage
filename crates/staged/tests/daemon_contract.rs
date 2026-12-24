@@ -45,6 +45,15 @@ fn temp_root(name: &str) -> PathBuf {
     stage_testkit::short_socket_root(name)
 }
 
+fn test_daemon_config() -> DaemonConfig {
+    let mut config = DaemonConfig::default();
+    config.redactor = Some(Redactor::for_single_user(
+        "stage-test",
+        "/tmp/stage-test-home",
+    ));
+    config
+}
+
 fn factory_for_modes(modes: &[ModeId]) -> (PlatformFactory, Vec<stage_testkit::FakePlatform>) {
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let mut bundles = BTreeMap::new();
@@ -80,7 +89,7 @@ fn start_harness_with(
     let roots = EngineRoots::under(&root);
     stage_testkit::assert_short_socket_path(&roots.runtime_root.join("control.sock"));
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
-    let mut config = DaemonConfig::default();
+    let mut config = test_daemon_config();
     configure(&mut config);
     let (factory, platforms) = factory_for_modes(modes);
     let daemon = Daemon::new(roots.clone(), factory, clock, config).unwrap();
@@ -1215,7 +1224,7 @@ fn approvals_persist_with_wal_paginate_honestly_and_fail_closed_on_corruption() 
         roots.clone(),
         factory.clone(),
         clock.clone(),
-        DaemonConfig::default(),
+        test_daemon_config(),
     )
     .unwrap();
     let running = daemon.start(None).unwrap();
@@ -1224,7 +1233,7 @@ fn approvals_persist_with_wal_paginate_honestly_and_fail_closed_on_corruption() 
         roots.clone(),
         factory.clone(),
         clock.clone(),
-        DaemonConfig::default(),
+        test_daemon_config(),
     );
     assert!(
         second.is_err(),
@@ -1281,7 +1290,7 @@ fn approvals_persist_with_wal_paginate_honestly_and_fail_closed_on_corruption() 
         roots.clone(),
         factory.clone(),
         clock.clone(),
-        DaemonConfig::default(),
+        test_daemon_config(),
     )
     .unwrap();
     let running = daemon.start(None).unwrap();
@@ -1300,7 +1309,7 @@ fn approvals_persist_with_wal_paginate_honestly_and_fail_closed_on_corruption() 
         roots.clone(),
         factory.clone(),
         clock.clone(),
-        DaemonConfig::default(),
+        test_daemon_config(),
     );
     assert!(failed.is_err(), "corrupt approval store must fail closed");
     fs::remove_file(&corrupt).unwrap();
@@ -1310,7 +1319,7 @@ fn approvals_persist_with_wal_paginate_honestly_and_fail_closed_on_corruption() 
         roots.clone(),
         factory.clone(),
         clock.clone(),
-        DaemonConfig::default(),
+        test_daemon_config(),
     );
     assert!(
         failed.is_err(),
@@ -1325,7 +1334,7 @@ fn approvals_persist_with_wal_paginate_honestly_and_fail_closed_on_corruption() 
         roots.clone(),
         factory.clone(),
         clock.clone(),
-        DaemonConfig::default(),
+        test_daemon_config(),
     );
     assert!(failed.is_err(), "truncated approval WAL must fail closed");
     let record = json!({
@@ -1352,14 +1361,14 @@ fn approvals_persist_with_wal_paginate_honestly_and_fail_closed_on_corruption() 
         roots.clone(),
         factory.clone(),
         clock.clone(),
-        DaemonConfig::default(),
+        test_daemon_config(),
     );
     assert!(
         failed.is_err(),
         "approval WAL replay must be bounded by line count"
     );
     fs::write(&wal, vec![b' '; 1024 * 1024 + 1]).unwrap();
-    let failed = Daemon::new(roots.clone(), factory, clock, DaemonConfig::default());
+    let failed = Daemon::new(roots.clone(), factory, clock, test_daemon_config());
     assert!(
         failed.is_err(),
         "approval WAL replay must be bounded by bytes"
@@ -1439,7 +1448,7 @@ fn limit_schemas_reject_zero_and_socket_binding_is_ownership_safe() {
         non_socket_roots,
         factory.clone(),
         clock.clone(),
-        DaemonConfig::default(),
+        test_daemon_config(),
     )
     .unwrap();
     let err = daemon.start(Some(non_socket_path.clone())).err().unwrap();
@@ -1458,7 +1467,7 @@ fn limit_schemas_reject_zero_and_socket_binding_is_ownership_safe() {
         roots.clone(),
         factory.clone(),
         clock.clone(),
-        DaemonConfig::default(),
+        test_daemon_config(),
     )
     .unwrap();
     let running = daemon.start(Some(socket_path.clone())).unwrap();
@@ -1474,7 +1483,7 @@ fn limit_schemas_reject_zero_and_socket_binding_is_ownership_safe() {
     let live_path = live_roots.runtime_root.join("control.sock");
     fs::create_dir_all(live_path.parent().unwrap()).unwrap();
     let live_listener = std::os::unix::net::UnixListener::bind(&live_path).unwrap();
-    let daemon = Daemon::new(live_roots, factory, clock, DaemonConfig::default()).unwrap();
+    let daemon = Daemon::new(live_roots, factory, clock, test_daemon_config()).unwrap();
     let err = daemon.start(Some(live_path.clone())).err().unwrap();
     assert_eq!(err.code, stage_core::error::ErrorCode::DaemonBusy);
     assert!(UnixStream::connect(&live_path).is_ok());
@@ -1523,7 +1532,7 @@ fn interrupted_mutation_intent_is_resolved_to_terminal_failure_on_startup() {
         .unwrap();
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let (factory, _platforms) = factory_for_modes(&[ModeId::Shadow, ModeId::Twin, ModeId::Bare]);
-    let daemon = Daemon::new(roots.clone(), factory, clock, DaemonConfig::default()).unwrap();
+    let daemon = Daemon::new(roots.clone(), factory, clock, test_daemon_config()).unwrap();
     let running = daemon.start(None).unwrap();
     let socket = running.socket_path().to_path_buf();
     let journal = Journal::new(roots.journal_path());
@@ -1768,7 +1777,7 @@ fn each_interrupted_pending_operation_recovers_its_own_envelope() {
     }
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let (factory, _platforms) = factory_for_modes(&[ModeId::Shadow, ModeId::Twin, ModeId::Bare]);
-    let daemon = Daemon::new(roots.clone(), factory, clock, DaemonConfig::default()).unwrap();
+    let daemon = Daemon::new(roots.clone(), factory, clock, test_daemon_config()).unwrap();
     let running = daemon.start(None).unwrap();
     let socket = running.socket_path().to_path_buf();
     assert!(Journal::new(roots.journal_path())
@@ -2312,7 +2321,7 @@ fn health_doctor_responses_and_persisted_health_are_redacted_at_api_boundary() {
         .with_known_secrets(&[String::from("zebra-quartz-7788")]);
     let config = DaemonConfig {
         redactor: Some(redactor),
-        ..DaemonConfig::default()
+        ..test_daemon_config()
     };
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let (factory, platforms) = factory_for_modes(&[ModeId::Twin]);
@@ -2445,7 +2454,7 @@ fn health_cadence_is_change_driven_and_does_not_rescan_large_evidence_trees() {
     let (factory, platforms) = factory_for_modes(&[ModeId::Twin]);
     let config = DaemonConfig {
         health_refresh_ms: 40,
-        ..DaemonConfig::default()
+        ..test_daemon_config()
     };
     let daemon = Daemon::new(roots.clone(), factory, clock, config).unwrap();
     let running = daemon.start(None).unwrap();

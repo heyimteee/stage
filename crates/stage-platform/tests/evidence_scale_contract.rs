@@ -95,8 +95,14 @@ fn template_bundle(root: &Path) -> (Value, Value) {
         1_790_000_000,
         Selection::default(),
     );
-    let writer =
-        BundleWriter::create(root, run_id, ModeId::Twin, &run, &Redactor::from_env()).unwrap();
+    let writer = BundleWriter::create(
+        root,
+        run_id,
+        ModeId::Twin,
+        &run,
+        &Redactor::for_single_user("local-user", "/tmp/local-home"),
+    )
+    .unwrap();
     let provenance = Provenance::new(run_id, "0.1.0", "sha256:manifest", None, None);
     let fingerprint = EvidenceFingerprint::new(
         metadata(run_id),

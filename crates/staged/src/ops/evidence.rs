@@ -381,7 +381,7 @@ pub(crate) fn handle_evidence_export(
         json!({"operation": "evidence.export"}),
     )?;
     let now = inner.now();
-    let redactor = stage_platform::config::boundary_redactor();
+    let redactor = &inner.redactor;
     let (export_json, bytes) = if format == "json" {
         let resolved = evidence_ops::resolve_bundle(&inner.roots.evidence_root, id)?;
         let verdict_value = match resolved {
@@ -426,7 +426,7 @@ pub(crate) fn handle_evidence_export(
                 id,
                 path,
                 &options,
-                &redactor,
+                redactor,
                 now,
             )?
         } else {
@@ -434,7 +434,7 @@ pub(crate) fn handle_evidence_export(
                 &inner.roots.evidence_root,
                 id,
                 &options,
-                &redactor,
+                redactor,
                 now,
             )?
         }
@@ -512,9 +512,8 @@ pub(crate) fn handle_evidence_import(
         None => inner.roots.evidence_root.clone(),
     };
     let now = inner.now();
-    let redactor = stage_platform::config::boundary_redactor();
-    let value =
-        evidence_archive::import_evidence_archive(&target_root, &file_path, &redactor, now)?;
+    let redactor = &inner.redactor;
+    let value = evidence_archive::import_evidence_archive(&target_root, &file_path, redactor, now)?;
     {
         let mut metrics = inner
             .metrics

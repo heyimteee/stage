@@ -61,7 +61,23 @@ fn start_mcp_with(name: &str, configure: impl FnOnce(&Path, &mut DaemonConfig)) 
     let roots = EngineRoots::under(&root);
     stage_testkit::assert_short_socket_path(&roots.runtime_root.join("control.sock"));
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    fs::create_dir_all(root.join("config")).unwrap();
+    fs::write(
+        root.join("config/stage.toml"),
+        format!(
+            "[mac]\nssh_host = \"lab-host\"\nvnc_host = \"192.0.2.10\"\nvnc_port = 5900\nconsole_user = \"fixture-account\"\nlab_dir = \"dev/stage-lab\"\n[stage]\nname = \"demo\"\naccount = \"stage-user\"\nuid = 502\nsecret_file = \"{}\"\nshared = \"/Users/Shared/demo-lab\"\nevidence = \"{}\"\n[shadow]\nenabled = false\n",
+            root.join("secret.txt").display(),
+            root.join("evidence").display()
+        ),
+    )
+    .unwrap();
+    fs::write(root.join("secret.txt"), "zebra-quartz-7788\n").unwrap();
+    let config_path = root.join("config/stage.toml");
     let mut config = DaemonConfig::default();
+    config.redactor = Some(
+        stage_core::redact::Redactor::for_single_user("fixture-account", "/Users/fixture-account")
+            .with_known_secrets(&[String::from("zebra-quartz-7788")]),
+    );
     configure(&root, &mut config);
     let daemon = Daemon::new(roots, factory(), clock, config).unwrap();
     let running = daemon.start(None).unwrap();
@@ -69,6 +85,8 @@ fn start_mcp_with(name: &str, configure: impl FnOnce(&Path, &mut DaemonConfig)) 
     let mut child = Command::new(env!("CARGO_BIN_EXE_stage-mcp"))
         .args(["serve", "--stdio", "--socket"])
         .arg(&socket)
+        .arg("--config")
+        .arg(&config_path)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -565,4 +583,24 @@ fn mcp_structured_content_redacts_configured_account_secret_and_paths() {
             "persisted MCP-triggered health leaked {needle}: {persisted}"
         );
     }
+}
+
+#[test]
+fn mcp_bad_config_fails_with_canonical_redacted_error() {
+    let root = stage_testkit::short_socket_root("mcpbadcfg");
+    let bad = root.join("bad.toml");
+    fs::write(&bad, "not = [valid toml").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_stage-mcp"))
+        .args(["serve", "--stdio", "--config"])
+        .arg(&bad)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "stderr={stderr}");
+    assert!(stderr.contains("config.invalid_toml"), "stderr={stderr}");
+    assert!(
+        !stderr.contains(&bad.to_string_lossy().into_owned()),
+        "raw config path leaked: {stderr}"
+    );
+    stage_testkit::cleanup_temp_root(&root);
 }

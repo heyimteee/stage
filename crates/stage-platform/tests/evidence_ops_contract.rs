@@ -81,6 +81,10 @@ impl Drop for TempRoot {
     }
 }
 
+fn redactor_fixture() -> stage_core::redact::Redactor {
+    stage_core::redact::Redactor::for_single_user("stage-test", "/tmp/stage-test-home")
+}
+
 fn temp_root(name: &str) -> TempRoot {
     let seq = COUNTER.fetch_add(1, Ordering::SeqCst);
     let root = std::env::temp_dir().join(format!("stage-evo-{name}-{}-{seq}", std::process::id()));
@@ -170,8 +174,14 @@ fn build_bundle_with_options(
         profile: Some(String::from("default")),
     };
     let run = RunRecord::new(run_id, "demo", "smoke", ModeId::Twin, created, selection);
-    let writer =
-        BundleWriter::create(root, run_id, ModeId::Twin, &run, &Redactor::from_env()).unwrap();
+    let writer = BundleWriter::create(
+        root,
+        run_id,
+        ModeId::Twin,
+        &run,
+        &Redactor::for_single_user("local-user", "/tmp/local-home"),
+    )
+    .unwrap();
     let metadata = mode_metadata(run_id);
     let provenance = Provenance::new(
         run_id,
@@ -653,8 +663,14 @@ fn measurements_validation_rejects_inconsistent_quality() {
         1_790_000_000,
         selection,
     );
-    let writer =
-        BundleWriter::create(&root, run_id, ModeId::Twin, &run, &Redactor::from_env()).unwrap();
+    let writer = BundleWriter::create(
+        &root,
+        run_id,
+        ModeId::Twin,
+        &run,
+        &Redactor::for_single_user("local-user", "/tmp/local-home"),
+    )
+    .unwrap();
     let bad = MeasurementRecord {
         measurement_id: String::from("m-001"),
         name: String::from("bad"),
@@ -944,6 +960,7 @@ fn shared_prune_emits_event_and_prunes_expired_event_archives() {
             archive_retention_secs: 1,
             ..EventLogConfig::default()
         },
+        redactor_fixture(),
     );
     for index in 0..4u64 {
         let mut event = EventV2::new(
@@ -1000,7 +1017,7 @@ fn shared_prune_emits_event_and_prunes_expired_event_archives() {
     assert_eq!(emitted[0].data["count"], 1);
     let tombstones = fs::read_to_string(root.join("tombstones.jsonl")).unwrap();
     assert!(tombstones.contains("evidence.pruned") && tombstones.contains(old_id));
-    let page = EventLog::new(&*root)
+    let page = EventLog::new(&*root, redactor_fixture())
         .read_after(None, &EventFilter::default(), None, 200)
         .unwrap();
     assert!(page

@@ -167,6 +167,10 @@ impl Drop for Env {
     }
 }
 
+fn redactor_fixture() -> stage_core::redact::Redactor {
+    stage_core::redact::Redactor::for_single_user("stage-test", "/tmp/stage-test-home")
+}
+
 fn make_writable_tree(path: &Path) {
     let Ok(meta) = fs::symlink_metadata(path) else {
         return;
@@ -585,13 +589,12 @@ fn generated_read_failure_matrix_has_no_false_claims_or_missing_paths() {
     fs::write(bundles.join("old.stage-diag.tar.gz"), b"diag").unwrap();
 
     // Valid daemon state + logs + health/metrics.
-    let daemon = Daemon::new(
-        env.roots(),
-        factory(),
-        Arc::new(SystemClock),
-        DaemonConfig::default(),
-    )
-    .unwrap();
+    let mut daemon_config = DaemonConfig::default();
+    daemon_config.redactor = Some(stage_core::redact::Redactor::for_single_user(
+        "console-user",
+        "/Users/console-user",
+    ));
+    let daemon = Daemon::new(env.roots(), factory(), Arc::new(SystemClock), daemon_config).unwrap();
     let inner = daemon.inner.clone();
 
     // Populate the runtime lock root with one live, OS-locked stage lock so the healthy
@@ -615,6 +618,7 @@ fn generated_read_failure_matrix_has_no_false_claims_or_missing_paths() {
             max_archives: 5,
             ..EventLogConfig::default()
         },
+        redactor_fixture(),
     );
     for index in 0..3u64 {
         let mut event = EventV2::new(
@@ -628,7 +632,8 @@ fn generated_read_failure_matrix_has_no_false_claims_or_missing_paths() {
         event.data = serde_json::json!({"index": index, "padding": "x".repeat(80)});
         event_log.append(event, 1_790_000_000 + index).unwrap();
     }
-    let log = stage_platform::daemon_log::DaemonLog::new(&env.state_root, 1024, 5);
+    let log =
+        stage_platform::daemon_log::DaemonLog::new(&env.state_root, 1024, 5, redactor_fixture());
     for index in 0..12 {
         log.record(
             1_790_000_000 + index,

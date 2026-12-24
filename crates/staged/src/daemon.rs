@@ -326,18 +326,29 @@ impl Daemon {
         })?;
         let started_at_unix = now_unix(clock.as_ref());
         let instance_id = generate_instance_id(clock.as_ref());
-        let events = EventLog::with_config(roots.evidence_root.clone(), config.event_log);
+        let redactor = match config.redactor.clone() {
+            Some(redactor) => redactor,
+            None => {
+                return Err(StageError::new(
+                    ErrorCode::ConfigInvalidToml,
+                    Phase::Preflight,
+                    "daemon requires the configured redactor loaded at process start",
+                ))
+            }
+        };
+        let events = EventLog::with_config(
+            roots.evidence_root.clone(),
+            config.event_log,
+            redactor.clone(),
+        );
         let tail_marker = events.recover_tail(started_at_unix)?;
         let backend = probe_backend_identity(&factory)?;
-        let redactor = config
-            .redactor
-            .clone()
-            .unwrap_or_else(stage_platform::config::boundary_redactor);
         let approvals = Mutex::new(load_approvals(&roots.state_root)?);
         let daemon_log = DaemonLog::new(
             &roots.state_root,
             config.log_max_bytes,
             config.log_max_files,
+            redactor.clone(),
         );
         let previous_restart = load_restart_count(&roots.state_root)?;
         let metrics_state = MetricsState {
@@ -1086,7 +1097,7 @@ impl DaemonInner {
 
     pub fn engine_for(&self, mode: ModeId) -> Result<Engine, StageError> {
         let bundle = (self.factory)(mode)?;
-        Ok(Engine::new(self.roots.clone(), bundle))
+        Ok(Engine::new(self.roots.clone(), bundle).with_redactor(self.redactor.clone()))
     }
 
     pub fn finalize_response(
