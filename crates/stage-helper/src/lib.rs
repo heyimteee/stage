@@ -1018,6 +1018,7 @@ pub trait HomeResetFs: Send + Sync {
     fn remove_tree_no_follow(&self, path: &Path) -> Result<()>;
     fn remove_tree_if_exists_no_follow(&self, path: &Path) -> Result<()>;
     fn restore_quarantined_home(&self, home: &Path, quarantine_home: &Path) -> Result<()>;
+    fn verify_same_device(&self, home_parent: &Path, staging_root: &Path) -> Result<()>;
 }
 
 pub struct SystemHomeResetFs;
@@ -1057,6 +1058,11 @@ impl HomeResetFs for SystemHomeResetFs {
 
     fn restore_quarantined_home(&self, home: &Path, quarantine_home: &Path) -> Result<()> {
         stage_platform::secure_fs::restore_quarantined_home(home, quarantine_home)
+            .map_err(stage_failure)
+    }
+
+    fn verify_same_device(&self, home_parent: &Path, staging_root: &Path) -> Result<()> {
+        stage_platform::secure_fs::verify_same_device(home_parent, staging_root)
             .map_err(stage_failure)
     }
 }
@@ -1121,6 +1127,14 @@ fn execute_home_reset(
         if argv.first().map(String::as_str) == Some(HELPER_INTERNAL_PROGRAM) {
             let verb = argv.get(1).map(String::as_str).unwrap_or("");
             match verb {
+                "verify-same-device" => {
+                    let flags = internal_flags(argv, &["--home-parent", "--staging-root"])?;
+                    fs.verify_same_device(Path::new(&flags[0]), Path::new(&flags[1]))?;
+                    outputs.push(format!(
+                        "verified {} and {} share a filesystem",
+                        flags[0], flags[1]
+                    ));
+                }
                 "verify-session-logged-out" => {
                     let flags = internal_flags(argv, &["--uid", "--account"])?;
                     let uid = flags[0]

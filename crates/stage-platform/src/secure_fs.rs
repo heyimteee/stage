@@ -95,11 +95,13 @@ fn open_parent_private(path: &Path, owner_uid: u32) -> Result<(OwnedFd, PathBuf)
         fstat(&parent_fd).map_err(|error| fs_error("stat private directory parent", error))?;
     let mode = stat.st_mode & 0o777;
     let kind = SFlag::from_bits_truncate(stat.st_mode & SFlag::S_IFMT.bits());
-    if kind != SFlag::S_IFDIR || stat.st_uid != owner_uid || mode != 0o700 {
+    let private_parent = stat.st_uid == owner_uid && mode == 0o700;
+    let trusted_root_parent = owner_uid == 0 && stat.st_uid == 0 && mode & 0o022 == 0;
+    if kind != SFlag::S_IFDIR || !(private_parent || trusted_root_parent) {
         return Err(poly_error(
             "verify private directory parent",
             format!(
-                "'{}' must be a real 0700 directory owned by uid {owner_uid} (found uid {}, mode {mode:04o})",
+                "'{}' must be a real private 0700 directory owned by uid {owner_uid} or a root-owned non-writable directory (found uid {}, mode {mode:04o})",
                 parent.display(),
                 stat.st_uid
             ),
@@ -426,6 +428,40 @@ pub fn remove_tree_no_follow(root: &Path) -> Result<(), StageError> {
     remove_dir_contents(&mut target_dir, root)?;
     unlinkat(&parent_fd, &target, UnlinkatFlags::RemoveDir)
         .map_err(|error| fs_error(format!("remove quarantined root {}", root.display()), error))?;
+    Ok(())
+}
+
+/// Verify two real directories resolve to the same filesystem device (st_dev), proving a rename
+/// between them cannot fail with EXDEV. Does not follow symlinks.
+pub fn verify_same_device(first: &Path, second: &Path) -> Result<(), StageError> {
+    let device = |path: &Path| -> Result<u64, StageError> {
+        let stat = nix::sys::stat::lstat(path).map_err(|error| {
+            fs_error(
+                format!("lstat {} for same-device check", path.display()),
+                error,
+            )
+        })?;
+        let kind = SFlag::from_bits_truncate(stat.st_mode & SFlag::S_IFMT.bits());
+        if kind != SFlag::S_IFDIR {
+            return Err(poly_error(
+                "verify same device",
+                format!("'{}' must be a real directory", path.display()),
+            ));
+        }
+        Ok(stat.st_dev)
+    };
+    let first_dev = device(first)?;
+    let second_dev = device(second)?;
+    if first_dev != second_dev {
+        return Err(poly_error(
+            "verify same filesystem device",
+            format!(
+                "'{}' (dev {first_dev}) and '{}' (dev {second_dev}) are on different filesystems",
+                first.display(),
+                second.display()
+            ),
+        ));
+    }
     Ok(())
 }
 

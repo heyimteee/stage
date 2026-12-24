@@ -182,3 +182,19 @@ fn stale_cleanup_is_idempotent_and_restores_missing_home_from_quarantine() {
     assert!(!home.join("stale").exists());
     cleanup(&root);
 }
+
+#[test]
+fn verify_same_device_accepts_same_directory_and_rejects_symlink_nodes() {
+    let root = temp_root("same-device");
+    let child = root.join("child");
+    std::fs::create_dir(&child).expect("child dir");
+    secure_fs::verify_same_device(&root, &root).expect("same dir is same device");
+    secure_fs::verify_same_device(&root, &child).expect("child on same filesystem");
+    let link = root.join("child-link");
+    symlink(&child, &link).expect("symlink child");
+    assert!(
+        secure_fs::verify_same_device(&root, &link).is_err(),
+        "symlink node must not pass same-device proof"
+    );
+    cleanup(&root);
+}

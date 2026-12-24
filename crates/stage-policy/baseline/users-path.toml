@@ -13,3 +13,7 @@ path = "crates/stage-core/src/guard.rs"
 pattern = "/Users/bob"
 count = 1
 
+[[finding]]
+path = "crates/stage-core/src/helper.rs"
+pattern = "/Users/.stage-helper"
+count = 1

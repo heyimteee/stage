@@ -711,6 +711,19 @@ impl stage_helper::HomeResetFs for FakeHomeResetFs {
         );
         Ok(())
     }
+
+    fn verify_same_device(&self, home_parent: &Path, staging_root: &Path) -> anyhow::Result<()> {
+        self.record(
+            "verify-same-device",
+            &[
+                String::from("--home-parent"),
+                home_parent.display().to_string(),
+                String::from("--staging-root"),
+                staging_root.display().to_string(),
+            ],
+        );
+        Ok(())
+    }
 }
 
 fn test_config(root: &Path) -> HelperConfig {
@@ -2655,6 +2668,15 @@ impl stage_helper::HomeResetFs for SimResetFs {
             state.quarantine_home_exists = false;
         }
         state.record()
+    }
+
+    fn verify_same_device(&self, home_parent: &Path, staging_root: &Path) -> anyhow::Result<()> {
+        if home_parent != Path::new("/Users")
+            || staging_root != Path::new(stage_core::helper::HELPER_HOME_RESET_ROOT)
+        {
+            return Err(anyhow::anyhow!("unexpected same-device paths"));
+        }
+        self.state.lock().unwrap().record()
     }
 }
 

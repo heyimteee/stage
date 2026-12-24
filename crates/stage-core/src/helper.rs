@@ -13,6 +13,9 @@ pub const DEFAULT_HELPER_STATE_DIR: &str = "/Library/Application Support/Stage/h
 pub const HELPER_INTERNAL_PROGRAM: &str = "/usr/libexec/stage-helper-internal";
 /// Golden-home template root (root-owned read-only).
 pub const GOLDEN_HOME_ROOT: &str = "/Library/Application Support/Stage/golden";
+/// Root-owned private helper directory on the same volume as `/Users`, holding home-reset
+/// quarantine and staging trees.
+pub const HELPER_HOME_RESET_ROOT: &str = "/Users/.stage-helper";
 const RESERVED_ACCOUNTS: [&str; 7] = [
     "root",
     "admin",
@@ -1420,7 +1423,7 @@ pub fn helper_actions(
 pub fn helper_actions_with_context(
     op: &HelperOp,
     baseline: Option<&HelperBaselineRecord>,
-    state_dir: &std::path::Path,
+    _state_dir: &std::path::Path,
     observed_disabled: Option<&[String]>,
 ) -> Result<HelperPlanDetails> {
     let mut details = HelperPlanDetails::default();
@@ -1546,64 +1549,71 @@ pub fn helper_actions_with_context(
             uid,
             golden_home_tag,
         } => {
-            if !valid_helper_state_dir(state_dir) {
+            let reset_root_path = std::path::Path::new(HELPER_HOME_RESET_ROOT);
+            if !valid_helper_state_dir(reset_root_path) {
                 return Err(Error::Refused(vec![format!(
-                    "invalid helper state directory '{}' for home reset",
-                    state_dir.display()
+                    "invalid helper home-reset root '{HELPER_HOME_RESET_ROOT}'"
                 )]));
             }
-            let home = format!("/Users/{account}");
+            let home_parent = String::from("/Users");
+            let home = format!("{home_parent}/{account}");
             let golden = format!("{GOLDEN_HOME_ROOT}/{golden_home_tag}");
-            let quarantine_root = state_dir.join("quarantine");
-            let quarantine_dir = quarantine_root.join(format!("{account}-{golden_home_tag}"));
-            let quarantine_home = quarantine_dir.join("home");
-            let staging_root = state_dir.join("staging");
-            let staging_dir = staging_root.join(format!("{account}-{golden_home_tag}"));
-            let quarantine_root_text = quarantine_root.to_string_lossy().into_owned();
-            let quarantine_dir_text = quarantine_dir.to_string_lossy().into_owned();
-            let quarantine_home_text = quarantine_home.to_string_lossy().into_owned();
-            let staging_root_text = staging_root.to_string_lossy().into_owned();
-            let staging_dir_text = staging_dir.to_string_lossy().into_owned();
+            let reset_root = String::from(HELPER_HOME_RESET_ROOT);
+            let quarantine_root = format!("{reset_root}/quarantine");
+            let quarantine_dir = format!("{quarantine_root}/{account}-{golden_home_tag}");
+            let quarantine_home = format!("{quarantine_dir}/home");
+            let staging_root = format!("{reset_root}/staging");
+            let staging_dir = format!("{staging_root}/{account}-{golden_home_tag}");
             let mut session_args = flag_pair("--uid", uid.to_string());
             session_args.extend(flag_pair("--account", account.clone()));
             details
                 .commands
                 .push(internal_action("verify-session-logged-out", &session_args));
-            let mut quarantine_root_args = flag_pair("--path", quarantine_root_text.clone());
+            let mut reset_root_args = flag_pair("--path", reset_root.clone());
+            reset_root_args.extend(flag_pair("--owner-uid", "0"));
+            details
+                .commands
+                .push(internal_action("ensure-private-dir", &reset_root_args));
+            let mut same_device_args = flag_pair("--home-parent", home_parent);
+            same_device_args.extend(flag_pair("--staging-root", reset_root.clone()));
+            details
+                .commands
+                .push(internal_action("verify-same-device", &same_device_args));
+            let mut quarantine_root_args = flag_pair("--path", quarantine_root.clone());
             quarantine_root_args.extend(flag_pair("--owner-uid", "0"));
             details
                 .commands
                 .push(internal_action("ensure-private-dir", &quarantine_root_args));
-            let mut staging_root_args = flag_pair("--path", staging_root_text.clone());
+            let mut staging_root_args = flag_pair("--path", staging_root.clone());
             staging_root_args.extend(flag_pair("--owner-uid", "0"));
             details
                 .commands
                 .push(internal_action("ensure-private-dir", &staging_root_args));
             details.commands.push(internal_action(
                 "remove-tree-if-exists-no-follow",
-                &flag_pair("--path", staging_dir_text.clone()),
+                &flag_pair("--path", staging_dir.clone()),
             ));
             let mut restore_args = flag_pair("--home", home.clone());
-            restore_args.extend(flag_pair("--quarantine-home", quarantine_home_text.clone()));
+            restore_args.extend(flag_pair("--quarantine-home", quarantine_home.clone()));
             details
                 .commands
                 .push(internal_action("restore-quarantined-home", &restore_args));
             details.commands.push(internal_action(
                 "remove-tree-if-exists-no-follow",
-                &flag_pair("--path", quarantine_dir_text.clone()),
+                &flag_pair("--path", quarantine_dir.clone()),
             ));
-            let mut quarantine_dir_args = flag_pair("--path", quarantine_dir_text.clone());
+            let mut quarantine_dir_args = flag_pair("--path", quarantine_dir.clone());
             quarantine_dir_args.extend(flag_pair("--owner-uid", "0"));
             details.commands.push(internal_action(
                 "create-fresh-private-dir",
                 &quarantine_dir_args,
             ));
             let mut rename_home_args = flag_pair("--from", home.clone());
-            rename_home_args.extend(flag_pair("--to", quarantine_home_text.clone()));
+            rename_home_args.extend(flag_pair("--to", quarantine_home.clone()));
             details
                 .commands
                 .push(internal_action("rename", &rename_home_args));
-            let mut staging_dir_args = flag_pair("--path", staging_dir_text.clone());
+            let mut staging_dir_args = flag_pair("--path", staging_dir.clone());
             staging_dir_args.extend(flag_pair("--owner-uid", "0"));
             details.commands.push(internal_action(
                 "create-fresh-private-dir",
@@ -1616,42 +1626,43 @@ pub fn helper_actions_with_context(
             details.commands.push(vec![
                 String::from("/usr/bin/ditto"),
                 golden.clone(),
-                staging_dir_text.clone(),
+                staging_dir.clone(),
             ]);
-            let mut chown_args = flag_pair("--path", staging_dir_text.clone());
+            let mut chown_args = flag_pair("--path", staging_dir.clone());
             chown_args.extend(flag_pair("--uid", uid.to_string()));
             chown_args.extend(flag_pair("--group", String::from("staff")));
             details
                 .commands
                 .push(internal_action("chown-tree-no-follow", &chown_args));
-            let mut chmod_args = flag_pair("--path", staging_dir_text.clone());
+            let mut chmod_args = flag_pair("--path", staging_dir.clone());
             chmod_args.extend(flag_pair("--mode", "0750"));
             details
                 .commands
                 .push(internal_action("chmod-dir-no-follow", &chmod_args));
-            let mut install_args = flag_pair("--from", staging_dir_text.clone());
+            let mut install_args = flag_pair("--from", staging_dir.clone());
             install_args.extend(flag_pair("--to", home.clone()));
             details
                 .commands
                 .push(internal_action("rename", &install_args));
             details.commands.push(internal_action(
                 "remove-tree-no-follow",
-                &flag_pair("--path", quarantine_dir_text.clone()),
+                &flag_pair("--path", quarantine_dir.clone()),
             ));
             details.users.push(account.clone());
             for path in [
                 home,
                 golden,
-                quarantine_root_text,
-                quarantine_dir_text,
-                quarantine_home_text,
-                staging_root_text,
-                staging_dir_text,
+                reset_root,
+                quarantine_root,
+                quarantine_dir,
+                quarantine_home,
+                staging_root,
+                staging_dir,
             ] {
                 details.files.push(path);
             }
             details.privileges.push(String::from(
-                "root helper (home quarantine + no-follow staging rebuild)",
+                "root helper (Users-volume home quarantine + no-follow staging rebuild)",
             ));
         }
         HelperOp::VerifyStageAccount { account, uid } => {
@@ -2218,6 +2229,75 @@ mod tests {
         assert!(rendered.contains("quarantine"), "{rendered}");
         assert!(rendered.contains("staging"), "{rendered}");
         assert!(rendered.contains(&golden), "{rendered}");
+    }
+
+    #[test]
+    fn reset_home_plan_uses_users_reset_root_and_verifies_same_device_before_rename() {
+        let op = HelperOp::ResetHomeFromGolden {
+            account: String::from("stageaccount"),
+            uid: 502,
+            golden_home_tag: String::from("golden-1"),
+        };
+        let plan = preview_helper_op(op, 100, None).expect("reset plan");
+        let internal = |verb: &str| -> Vec<&Vec<String>> {
+            plan.details
+                .commands
+                .iter()
+                .filter(|argv| {
+                    argv.first().map(String::as_str) == Some(HELPER_INTERNAL_PROGRAM)
+                        && argv.get(1).map(String::as_str) == Some(verb)
+                })
+                .collect()
+        };
+        let verify = internal("verify-same-device");
+        assert_eq!(verify.len(), 1, "{:?}", plan.details.commands);
+        let verify_argv = verify[0];
+        assert!(
+            verify_argv
+                .windows(2)
+                .any(|pair| pair == ["--home-parent", "/Users"]),
+            "{verify_argv:?}"
+        );
+        assert!(
+            verify_argv
+                .windows(2)
+                .any(|pair| pair == ["--staging-root", HELPER_HOME_RESET_ROOT]),
+            "{verify_argv:?}"
+        );
+        let first_rename = plan
+            .details
+            .commands
+            .iter()
+            .position(|argv| {
+                argv.first().map(String::as_str) == Some(HELPER_INTERNAL_PROGRAM)
+                    && argv.get(1).map(String::as_str) == Some("rename")
+            })
+            .expect("first rename");
+        let verify_index = plan
+            .details
+            .commands
+            .iter()
+            .position(|argv| argv == verify_argv)
+            .expect("verify index");
+        assert!(
+            verify_index < first_rename,
+            "same-device proof must precede the first rename: {:?}",
+            plan.details.commands
+        );
+        for argv in &plan.details.commands {
+            for arg in argv {
+                if arg.starts_with('/') && (arg.contains("quarantine") || arg.contains("staging")) {
+                    assert!(
+                        arg.starts_with(&format!("{HELPER_HOME_RESET_ROOT}/"))
+                            || arg == HELPER_HOME_RESET_ROOT,
+                        "reset root action must live under {HELPER_HOME_RESET_ROOT}: {argv:?}"
+                    );
+                }
+            }
+        }
+        assert!(internal("ensure-private-dir").iter().any(|argv| argv
+            .windows(2)
+            .any(|pair| pair == ["--path", HELPER_HOME_RESET_ROOT])));
     }
 
     #[test]
