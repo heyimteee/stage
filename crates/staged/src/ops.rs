@@ -2098,27 +2098,15 @@ fn handle_doctor(
             );
         }
     }
-    match inner.config.install_layout.as_deref() {
-        Some(layout_path) => match stage_install::check_layout_trust(layout_path) {
-            Ok(()) => checks.push(DoctorCheck::pass(
-                "installer.trust",
-                "security",
-                "root-owned stage-install binary and layout are trusted (0555 root)",
-            )),
-            Err(error) => checks.push(DoctorCheck::fail_summary(
-                "installer.trust",
-                "security",
-                error.code,
-                error.message,
-                "Re-run the passworded bootstrap command with the signed installer and packaged layout.",
-            )),
-        },
-        None => checks.push(DoctorCheck::not_checked(
-            "installer.trust",
-            "security",
-            "installer trust not checked; pass --install-layout to staged, or run stage-install status on the host",
-        )),
-    }
+    let layout_override = request
+        .params
+        .get("install_layout")
+        .and_then(Value::as_str)
+        .map(PathBuf::from);
+    let layout = layout_override.or_else(|| inner.config.install_layout.clone());
+    checks.push(stage_install::installer_trust_doctor_check(
+        layout.as_deref(),
+    ));
     checks.push(DoctorCheck::not_checked(
         "helper.boundary",
         "security",

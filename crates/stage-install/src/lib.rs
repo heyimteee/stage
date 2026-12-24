@@ -22,7 +22,9 @@ pub use plan::{
     plan_status, plan_uninstall, InstallFileSpec, InstallPlan, InstallPlanStep, InstallVerb,
 };
 pub use runtime::{
-    check_layout_file, check_layout_trust, check_layout_trust_with_verifier,
-    create_private_staging_dir, execute_install, execute_status, execute_uninstall,
-    remove_staging_dir, verify_install_trust, verify_plan_files, StatusReport,
+    approve_digest_in_state_dir, check_layout_file, check_layout_trust,
+    check_layout_trust_with_verifier, create_private_staging_dir, execute_install, execute_status,
+    execute_uninstall, installer_trust_doctor_check, load_pinned_layout, remove_staging_dir,
+    validate_helper_ping_response, verify_install_trust, verify_plan_files, verify_staged_bytes,
+    verify_state_dir, StatusReport,
 };

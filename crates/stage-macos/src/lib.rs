@@ -26,7 +26,8 @@ pub use console::{
     console_uid_probe_argv, observe_stage_account, probe_console_identity, StageAccountObservation,
 };
 pub use helper::{
-    helper_channel_approve, helper_channel_execute, helper_channel_plan, send_helper_request,
+    helper_channel_execute, helper_channel_execute_expecting_peer, helper_channel_plan,
+    helper_channel_plan_expecting_peer, send_helper_request, send_helper_request_expecting_peer,
     MacHelperClient,
 };
 pub use plan::{

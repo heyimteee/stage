@@ -20,6 +20,17 @@ pub fn send_helper_request(
     request: &HelperChannelRequest,
     timeout_ms: u64,
 ) -> Result<HelperChannelResponse, StageError> {
+    send_helper_request_expecting_peer(socket, request, timeout_ms, 0)
+}
+
+/// Send a typed request and require the connected helper server's peer uid to equal
+/// `expected_peer_uid` (production always requires root uid 0; tests use an in-process server).
+pub fn send_helper_request_expecting_peer(
+    socket: &Path,
+    request: &HelperChannelRequest,
+    timeout_ms: u64,
+    expected_peer_uid: u32,
+) -> Result<HelperChannelResponse, StageError> {
     let metadata = std::fs::symlink_metadata(socket).map_err(|error| {
         StageError::new(
             ErrorCode::HostHelperUnavailable,
@@ -47,6 +58,16 @@ pub fn send_helper_request(
             format!("connect helper channel {}: {error}", socket.display()),
         )
     })?;
+    let server_uid = stage_platform::unix::peer_uid(&stream)?;
+    if server_uid != expected_peer_uid {
+        return Err(StageError::new(
+            ErrorCode::PolicyPeerDenied,
+            Phase::Preflight,
+            format!(
+                "helper channel server uid {server_uid} does not match expected peer uid {expected_peer_uid}"
+            ),
+        ));
+    }
     let timeout = Duration::from_millis(timeout_ms.max(1));
     stream
         .set_read_timeout(Some(timeout))
@@ -122,7 +143,7 @@ pub struct MacHelperClient {
     account: String,
     uid: u32,
     timeout_ms: u64,
-    approval_id: Option<String>,
+    expected_server_uid: u32,
 }
 
 impl std::fmt::Debug for MacHelperClient {
@@ -143,7 +164,7 @@ impl MacHelperClient {
             account,
             uid,
             timeout_ms,
-            approval_id: None,
+            expected_server_uid: 0,
         }
     }
 
@@ -151,8 +172,11 @@ impl MacHelperClient {
         &self.socket
     }
 
-    pub fn with_approval(mut self, approval_id: String) -> Self {
-        self.approval_id = Some(approval_id);
+    /// Test seam for in-process fake helper servers running as the test uid; production clients
+    /// require the helper server peer uid to be root (0).
+    #[doc(hidden)]
+    pub fn with_expected_server_uid(mut self, uid: u32) -> Self {
+        self.expected_server_uid = uid;
         self
     }
 
@@ -186,11 +210,15 @@ impl MacHelperClient {
             ),
             action: HelperChannelAction::Execute {
                 op: operation.clone(),
-                approval_id: self.approval_id.clone(),
             },
         };
-        let response = send_helper_request(&self.socket, &request, self.timeout_ms)
-            .map_err(|error| remap_phase(error, phase))?;
+        let response = send_helper_request_expecting_peer(
+            &self.socket,
+            &request,
+            self.timeout_ms,
+            self.expected_server_uid,
+        )
+        .map_err(|error| remap_phase(error, phase))?;
         if !response.ok {
             let code = response
                 .code
@@ -265,7 +293,17 @@ pub fn helper_channel_plan(
     op: &HelperOp,
     timeout_ms: u64,
 ) -> Result<HelperChannelResponse, StageError> {
-    send_helper_request(
+    helper_channel_plan_expecting_peer(socket, op, timeout_ms, 0)
+}
+
+#[doc(hidden)]
+pub fn helper_channel_plan_expecting_peer(
+    socket: &Path,
+    op: &HelperOp,
+    timeout_ms: u64,
+    expected_peer_uid: u32,
+) -> Result<HelperChannelResponse, StageError> {
+    send_helper_request_expecting_peer(
         socket,
         &HelperChannelRequest {
             request_id: format!(
@@ -276,44 +314,29 @@ pub fn helper_channel_plan(
             action: HelperChannelAction::Plan { op: op.clone() },
         },
         timeout_ms,
+        expected_peer_uid,
     )
 }
 
-/// Ask the helper channel to record a single-use approval bound to `op` after the human
-/// confirmed the exact phrase on a TTY.
-pub fn helper_channel_approve(
-    socket: &Path,
-    op: &HelperOp,
-    ttl_secs: u64,
-    confirmation: &str,
-    timeout_ms: u64,
-) -> Result<HelperChannelResponse, StageError> {
-    send_helper_request(
-        socket,
-        &HelperChannelRequest {
-            request_id: format!(
-                "helper-approve-{}-{}",
-                std::process::id(),
-                SystemClock.now_unix()
-            ),
-            action: HelperChannelAction::Approve {
-                op: op.clone(),
-                ttl_secs,
-                confirmation: confirmation.to_owned(),
-            },
-        },
-        timeout_ms,
-    )
-}
-
-/// Execute one typed helper operation through the root channel with an optional approval id.
+/// Execute one typed helper operation through the root channel. Approval for high-risk
+/// operations must already be written to the root approval store by `sudo stage-install approve
+/// <digest>`; the channel never grants approvals.
 pub fn helper_channel_execute(
     socket: &Path,
     op: &HelperOp,
-    approval_id: Option<&str>,
     timeout_ms: u64,
 ) -> Result<HelperChannelResponse, StageError> {
-    send_helper_request(
+    helper_channel_execute_expecting_peer(socket, op, timeout_ms, 0)
+}
+
+#[doc(hidden)]
+pub fn helper_channel_execute_expecting_peer(
+    socket: &Path,
+    op: &HelperOp,
+    timeout_ms: u64,
+    expected_peer_uid: u32,
+) -> Result<HelperChannelResponse, StageError> {
+    send_helper_request_expecting_peer(
         socket,
         &HelperChannelRequest {
             request_id: format!(
@@ -321,11 +344,9 @@ pub fn helper_channel_execute(
                 std::process::id(),
                 SystemClock.now_unix()
             ),
-            action: HelperChannelAction::Execute {
-                op: op.clone(),
-                approval_id: approval_id.map(str::to_owned),
-            },
+            action: HelperChannelAction::Execute { op: op.clone() },
         },
         timeout_ms,
+        expected_peer_uid,
     )
 }

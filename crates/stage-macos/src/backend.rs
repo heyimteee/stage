@@ -14,11 +14,11 @@ use stage_core::mode::{
 use stage_core::observe::{Observation, ObservationPolicy, ObservationSource};
 use stage_core::stagefile::schema::SecretRef;
 use stage_engine::platform::{
-    input_capability_for_operation, unsupported_input_error, AccountProvider, AccountStatus,
-    CleanVerify, Clock, FaultInfo, HelperClient, HelperOperation, HelperRequest, InputDelivery,
-    InputRequest, ModeBackend, OpContext, PlatformBundle, PlatformInfo, PreparedMode, ProcessProbe,
-    Readiness, RecoveryPlan, SecretsProvider, SessionBinding, SessionProvider, SystemProcessProbe,
-    TeardownReport, ViewerBinding, ViewerDriver,
+    unsupported_input_error, AccountProvider, AccountStatus, CleanVerify, Clock, FaultInfo,
+    HelperClient, HelperOperation, HelperRequest, InputDelivery, InputRequest, ModeBackend,
+    OpContext, PlatformBundle, PlatformInfo, PreparedMode, ProcessProbe, Readiness, RecoveryPlan,
+    SecretsProvider, SessionBinding, SessionProvider, SystemProcessProbe, TeardownReport,
+    ViewerBinding, ViewerDriver,
 };
 use stage_engine::roots::EngineRoots;
 use stage_engine::supervisor::{LocalSupervisor, ProcessSupervisor};
@@ -42,6 +42,9 @@ pub struct MacHostConfig {
     pub panel_probe: Option<Vec<String>>,
     pub helper_bin: PathBuf,
     pub helper_socket: PathBuf,
+    /// Production clients require the helper server peer uid to be root (0); in-process tests
+    /// override this to the test uid.
+    pub helper_expected_server_uid: u32,
     pub viewerd_bin: PathBuf,
     pub golden_home_tag: Option<String>,
     pub profile_hash: Option<String>,
@@ -72,6 +75,7 @@ impl MacHostConfig {
             panel_probe: None,
             helper_bin: PathBuf::from(DEFAULT_HELPER_BIN),
             helper_socket: PathBuf::from(DEFAULT_HELPER_SOCKET),
+            helper_expected_server_uid: 0,
             viewerd_bin: default_viewerd_bin(),
             golden_home_tag: None,
             profile_hash: None,
@@ -335,12 +339,15 @@ impl MacPlatform {
             backing_scale,
         ));
         let console = crate::console::probe_console_identity(runner.as_ref()).ok();
-        let helper = Arc::new(MacHelperClient::new(
-            config.helper_socket.clone(),
-            config.account.clone(),
-            config.uid,
-            config.helper_timeout_ms,
-        ));
+        let helper = Arc::new(
+            MacHelperClient::new(
+                config.helper_socket.clone(),
+                config.account.clone(),
+                config.uid,
+                config.helper_timeout_ms,
+            )
+            .with_expected_server_uid(config.helper_expected_server_uid),
+        );
         let account = Arc::new(MacAccountProvider {
             config: config.clone(),
             helper: helper.clone(),
@@ -1089,14 +1096,7 @@ impl ModeBackend for TwinBackend {
         viewer: &ViewerBinding,
         request: &InputRequest,
     ) -> Result<InputDelivery, StageError> {
-        let capability = input_capability_for_operation(&request.operation);
-        let observation = self.current_observation();
-        let Some(result) = observation.capability(capability) else {
-            return Err(unsupported_input_error(request));
-        };
-        if result.status() != mode::CapabilityStatus::Available
-            || !self.receipts.input_ready(&ctx.stage, viewer.generation)
-        {
+        if !self.receipts.dispatch_ready(&ctx.stage, viewer.generation) {
             return Err(unsupported_input_error(request));
         }
         self.viewer.input(ctx, viewer, request)
@@ -1186,16 +1186,9 @@ impl ModeBackend for TwinBackend {
             }
             Ok(output.stdout.trim().to_owned())
         };
-        let console_uid = run(&["/usr/bin/stat", "-f", "%u", "/dev/console"])?
-            .parse::<u32>()
-            .map_err(|_| {
-                StageError::new(
-                    ErrorCode::HarnessInvariantViolation,
-                    Phase::Preflight,
-                    "console uid probe returned non-numeric output",
-                )
-            })?;
-        let console_account = run(&["/usr/bin/stat", "-f", "%Su", "/dev/console"])?;
+        let console = crate::console::probe_console_identity(self.runner.as_ref())?;
+        let console_uid = console.uid;
+        let console_account = console.account.clone();
         if console_uid == self.config.uid || console_account == self.config.account {
             return Err(StageError::new(
                 ErrorCode::PolicyConsoleUserTarget,

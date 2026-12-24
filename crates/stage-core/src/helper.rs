@@ -126,7 +126,7 @@ pub struct HelperPlan {
     pub details: HelperPlanDetails,
 }
 
-fn op_uid(op: &HelperOp) -> u32 {
+pub fn helper_op_uid(op: &HelperOp) -> u32 {
     match op {
         HelperOp::CreateStageAccount { uid, .. }
         | HelperOp::RemoveStageAccount { uid, .. }
@@ -144,7 +144,7 @@ fn op_uid(op: &HelperOp) -> u32 {
     }
 }
 
-fn op_account(op: &HelperOp) -> Option<&str> {
+pub fn helper_op_account(op: &HelperOp) -> Option<&str> {
     match op {
         HelperOp::CreateStageAccount { account, .. }
         | HelperOp::RemoveStageAccount { account, .. }
@@ -277,39 +277,23 @@ pub fn helper_policy_digest() -> String {
     crate::evidence_v2::sha256_hex(policy.as_bytes())
 }
 
+/// True when `digest` is a 64-character lowercase/uppercase hex sha256 digest.
+pub fn valid_approval_digest(digest: &str) -> bool {
+    digest.len() == 64 && digest.chars().all(|ch| ch.is_ascii_hexdigit())
+}
+
 /// Canonical binding digest for one typed operation (normalized args + policy digest).
 pub fn helper_op_binding_digest(op: &HelperOp) -> String {
     let normalized = serde_json::to_string(op).unwrap_or_default();
     crate::evidence_v2::sha256_hex(format!("{normalized}\n{}", helper_policy_digest()).as_bytes())
 }
 
-/// Phrase a human must confirm on a TTY before the helper records an approval bound to `op`.
-pub fn approval_confirmation_phrase(op: &HelperOp) -> String {
-    let digest = helper_op_binding_digest(op);
-    format!(
-        "APPROVE {} uid={} digest={}",
-        helper_op_kind(op),
-        op_uid(op),
-        &digest[..16]
-    )
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum HelperChannelAction {
-    Plan {
-        op: HelperOp,
-    },
-    Execute {
-        op: HelperOp,
-        #[serde(default)]
-        approval_id: Option<String>,
-    },
-    Approve {
-        op: HelperOp,
-        ttl_secs: u64,
-        confirmation: String,
-    },
+    Plan { op: HelperOp },
+    Execute { op: HelperOp },
+    Ping,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -342,9 +326,13 @@ pub struct HelperChannelResponse {
     #[serde(default)]
     pub plan: Option<HelperPlan>,
     #[serde(default)]
-    pub approval_id: Option<String>,
+    pub approval_digest: Option<String>,
     #[serde(default)]
-    pub confirmation_phrase: Option<String>,
+    pub policy_digest: Option<String>,
+    #[serde(default)]
+    pub stage_account: Option<String>,
+    #[serde(default)]
+    pub stage_uid: Option<u32>,
     #[serde(default)]
     pub receipt: Option<HelperReceipt>,
 }
@@ -826,13 +814,14 @@ fn build_helper_plan(
     console: Option<&ConsoleIdentity>,
     enforce_approval: bool,
 ) -> Result<HelperPlan> {
-    let uid = op_uid(&op);
+    let uid = helper_op_uid(&op);
     if let Some(console) = console {
-        let account_conflict = op_account(&op).is_some_and(|account| account == console.account);
+        let account_conflict =
+            helper_op_account(&op).is_some_and(|account| account == console.account);
         if account_conflict || uid == console.uid {
             return Err(Error::Refused(vec![format!(
                 "refusing to touch the console user (account '{}', uid {uid})",
-                op_account(&op).unwrap_or("")
+                helper_op_account(&op).unwrap_or("")
             )]));
         }
     }
@@ -841,7 +830,7 @@ fn build_helper_plan(
             "uid {uid} is below 502 (console and system uids are protected by R1)"
         )]));
     }
-    if let Some(account) = op_account(&op) {
+    if let Some(account) = helper_op_account(&op) {
         if !valid_account(account) {
             return Err(Error::Refused(vec![format!(
                 "invalid stage account name '{account}' (must match [a-z0-9_-]+)"

@@ -16,6 +16,7 @@ use crate::process::ProcessRunner;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ViewerReceipt {
     pub generation: u64,
+    pub transport_ok: bool,
     pub capture_ok: bool,
     pub input_ok: bool,
     pub observed_at_unix: u64,
@@ -25,6 +26,7 @@ pub struct ViewerReceipt {
 struct ReceiptState {
     stage: String,
     generation: Option<u64>,
+    transport_ok: bool,
     capture_ok: bool,
     input_ok: bool,
     observed_at_unix: u64,
@@ -66,7 +68,7 @@ impl ViewerReceipts {
     fn record_transport(&self, stage: &str, generation: u64, now_unix: u64) {
         let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         let entry = self.entry(&mut guard, stage, generation);
-        entry.input_ok = true;
+        entry.transport_ok = true;
         entry.observed_at_unix = now_unix;
     }
 
@@ -89,10 +91,20 @@ impl ViewerReceipts {
         let generation = guard.generation?;
         Some(ViewerReceipt {
             generation,
+            transport_ok: guard.transport_ok,
             capture_ok: guard.capture_ok,
             input_ok: guard.input_ok,
             observed_at_unix: guard.observed_at_unix,
         })
+    }
+
+    /// Dispatch is allowed only with an authenticated transport/capture receipt for the current
+    /// viewer generation; input capabilities themselves transition only after a delivered input.
+    pub fn dispatch_ready(&self, stage: &str, generation: u64) -> bool {
+        let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        guard.stage == stage
+            && guard.generation == Some(generation)
+            && (guard.transport_ok || guard.capture_ok)
     }
 
     pub fn input_ready(&self, stage: &str, generation: u64) -> bool {
@@ -249,6 +261,50 @@ impl MacViewerDriver {
                 format!("remove viewer {what} {}: {}", path.display(), error.message),
             )
         })
+    }
+
+    fn orphan_viewer_pids(&self, ctx: &OpContext) -> Result<Vec<u32>, StageError> {
+        let socket = self.socket_path(&ctx.stage)?;
+        let argv = vec![
+            String::from("/bin/ps"),
+            String::from("-axo"),
+            String::from("uid=,pid=,args="),
+        ];
+        let output = self.runner.run(&argv, 5_000)?;
+        if !output.success {
+            return Err(viewer_error(
+                ErrorCode::HostCommandFailed,
+                Phase::Cleanup,
+                "viewer process probe failed while verifying absence",
+            ));
+        }
+        let expected_socket = socket.to_string_lossy().into_owned();
+        let mut orphans = Vec::new();
+        for line in output.stdout.lines() {
+            let tokens: Vec<&str> = line.split_whitespace().collect();
+            if tokens.len() < 4 {
+                continue;
+            }
+            let Some(pid) = tokens[1].parse::<u32>().ok() else {
+                continue;
+            };
+            let args = tokens[2..].join(" ");
+            if !args.contains("stage-viewerd") {
+                continue;
+            }
+            let stage_match = args
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .windows(2)
+                .any(|pair| pair == ["--stage", ctx.stage.as_str()]);
+            let socket_match = args.contains(&expected_socket);
+            if stage_match && socket_match && pid != std::process::id() {
+                orphans.push(pid);
+            }
+        }
+        orphans.sort_unstable();
+        orphans.dedup();
+        Ok(orphans)
     }
 
     fn verify_artifacts_absent(&self, socket: &Path, metadata: &Path) -> Result<(), StageError> {
@@ -812,7 +868,7 @@ impl ViewerDriver for MacViewerDriver {
                 None,
             ));
         }
-        if !self.receipts.input_ready(&ctx.stage, viewer.generation) {
+        if !self.receipts.dispatch_ready(&ctx.stage, viewer.generation) {
             return Err(viewer_error(
                 ErrorCode::ViewerInputNotLive,
                 Phase::Execute,
@@ -920,7 +976,16 @@ impl ViewerDriver for MacViewerDriver {
         }
         self.remove_artifact(&socket, "socket")?;
         self.remove_artifact(&metadata, "metadata")?;
-        self.verify_artifacts_absent(&socket, &metadata)
+        self.verify_artifacts_absent(&socket, &metadata)?;
+        let orphans = self.orphan_viewer_pids(ctx)?;
+        if !orphans.is_empty() {
+            return Err(viewer_error(
+                ErrorCode::CleanupViewerDisconnectFailed,
+                Phase::Cleanup,
+                format!("orphan viewer process(es) still present: {orphans:?}"),
+            ));
+        }
+        Ok(())
     }
 
     fn verify_absent(&self, ctx: &OpContext) -> Result<bool, StageError> {
@@ -947,6 +1012,9 @@ impl ViewerDriver for MacViewerDriver {
                     ))
                 }
             }
+        }
+        if !self.orphan_viewer_pids(ctx)?.is_empty() {
+            return Ok(false);
         }
         Ok(true)
     }

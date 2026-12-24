@@ -167,6 +167,10 @@ fn fixture_runner(panel: &str, id_output: &str, console_uid: &str) -> FakeRunner
             )),
         )
         .on(
+            &["/bin/ps", "-axo", "uid=,pid=,args="],
+            CommandOutput::succeed(""),
+        )
+        .on(
             &["/bin/launchctl", "list"],
             CommandOutput::succeed("PID\tStatus\tLabel\n"),
         )
@@ -530,9 +534,8 @@ fn helper_client_uses_root_channel_and_maps_refusal_console_and_receipt_errors()
 
     fn expect_execute_request(request: &HelperChannelRequest) {
         match &request.action {
-            HelperChannelAction::Execute { op, approval_id } => {
+            HelperChannelAction::Execute { op } => {
                 assert!(matches!(op, HelperOp::VerifyBaseline { .. }));
-                assert_eq!(approval_id.as_deref(), Some("apr-1"));
             }
             _ => panic!("expected execute action"),
         }
@@ -549,7 +552,7 @@ fn helper_client_uses_root_channel_and_maps_refusal_console_and_receipt_errors()
     });
     let client =
         stage_macos::MacHelperClient::new(socket, String::from("stageaccount"), 502, 2_000)
-            .with_approval(String::from("apr-1"));
+            .with_expected_server_uid(stage_platform::unix::current_uid().unwrap());
     let error = client
         .invoke(&HelperRequest {
             op_id: String::from("op-1"),
@@ -570,7 +573,7 @@ fn helper_client_uses_root_channel_and_maps_refusal_console_and_receipt_errors()
     });
     let client =
         stage_macos::MacHelperClient::new(socket, String::from("stageaccount"), 502, 2_000)
-            .with_approval(String::from("apr-1"));
+            .with_expected_server_uid(stage_platform::unix::current_uid().unwrap());
     let error = client
         .invoke(&HelperRequest {
             op_id: String::from("op-2"),
@@ -606,7 +609,7 @@ fn helper_client_uses_root_channel_and_maps_refusal_console_and_receipt_errors()
     });
     let client =
         stage_macos::MacHelperClient::new(socket, String::from("stageaccount"), 502, 2_000)
-            .with_approval(String::from("apr-1"));
+            .with_expected_server_uid(stage_platform::unix::current_uid().unwrap());
     let result = client
         .invoke(&HelperRequest {
             op_id: String::from("op-3"),
@@ -638,7 +641,7 @@ fn helper_client_uses_root_channel_and_maps_refusal_console_and_receipt_errors()
     });
     let client =
         stage_macos::MacHelperClient::new(socket, String::from("stageaccount"), 502, 2_000)
-            .with_approval(String::from("apr-1"));
+            .with_expected_server_uid(stage_platform::unix::current_uid().unwrap());
     let error = client
         .invoke(&HelperRequest {
             op_id: String::from("op-4"),
@@ -658,7 +661,8 @@ fn helper_client_uses_root_channel_and_maps_refusal_console_and_receipt_errors()
         assert!(done_rx.recv().is_ok());
         drop(stream);
     });
-    let client = stage_macos::MacHelperClient::new(socket, String::from("stageaccount"), 502, 100);
+    let client = stage_macos::MacHelperClient::new(socket, String::from("stageaccount"), 502, 100)
+        .with_expected_server_uid(stage_platform::unix::current_uid().unwrap());
     let error = client
         .invoke(&HelperRequest {
             op_id: String::from("op-5"),
@@ -938,6 +942,7 @@ fn stage_logout_uses_scoped_helper_channel_and_never_osascript() {
     let mut config =
         MacHostConfig::new("stageaccount", 502, root.join("secret"), "127.0.0.1", 5901);
     config.helper_socket = socket;
+    config.helper_expected_server_uid = stage_platform::unix::current_uid().unwrap();
     let platform = MacPlatform::new(config, roots.clone(), clock, runner, probe).unwrap();
     let ctx = OpContext::new(
         "op-1",
@@ -956,9 +961,8 @@ fn stage_logout_uses_scoped_helper_channel_and_never_osascript() {
         .expect("logout must succeed through the helper channel");
     let request = channel.join().unwrap();
     match request.action {
-        HelperChannelAction::Execute { op, approval_id } => {
+        HelperChannelAction::Execute { op } => {
             assert_eq!(op, expected_op);
-            assert_eq!(approval_id, None);
         }
         other => panic!("expected logout execute action, got {other:?}"),
     }
@@ -1010,6 +1014,7 @@ fn legacy_config_maps_lifecycle_fields_without_environment_selection() {
             install_layout: Some(String::from(
                 "/Library/PrivilegedHelperTools/io.stage/stage-install.layout.json",
             )),
+            legacy_v0: false,
         },
         shadow: stage_core::config::ShadowConfig::default(),
     };
@@ -1335,15 +1340,22 @@ fn viewer_receipts_gate_capture_and_input_capabilities_before_input() {
     platform.viewer().verify_ready(&ctx, &binding).unwrap();
     assert_eq!(spawns.load(Ordering::SeqCst), 1);
     let after = platform.backend().observation();
+    assert_eq!(
+        after
+            .capability(stage_core::mode::CapabilityId::CaptureScreenshot)
+            .unwrap()
+            .status(),
+        CapabilityStatus::Available,
+        "capture capability transitions from authenticated capture receipt"
+    );
     for capability in [
-        stage_core::mode::CapabilityId::CaptureScreenshot,
         stage_core::mode::CapabilityId::PointerInput,
         stage_core::mode::CapabilityId::KeyboardInput,
     ] {
         assert_eq!(
             after.capability(capability).unwrap().status(),
-            CapabilityStatus::Available,
-            "capability {capability} must transition from authenticated viewer receipts"
+            CapabilityStatus::Unprobed,
+            "input capability {capability} must stay unprobed until an input is actually delivered"
         );
     }
     let delivery = platform
@@ -1359,6 +1371,17 @@ fn viewer_receipts_gate_capture_and_input_capabilities_before_input() {
         .unwrap();
     assert_eq!(delivery.events, 1);
     assert_eq!(delivery.mechanism, "viewer RFB HID");
+    let after_input = platform.backend().observation();
+    for capability in [
+        stage_core::mode::CapabilityId::PointerInput,
+        stage_core::mode::CapabilityId::KeyboardInput,
+    ] {
+        assert_eq!(
+            after_input.capability(capability).unwrap().status(),
+            CapabilityStatus::Available,
+            "input capability {capability} transitions only after delivered-input receipt"
+        );
+    }
 
     // Starting again reattaches to the existing generation instead of spawning a duplicate.
     let again = platform.viewer().start(&ctx, &session).unwrap();
@@ -1420,5 +1443,53 @@ fn viewer_start_failure_cleans_socket_metadata_and_keeps_capabilities_unprobed()
             .unwrap()
             .status(),
         CapabilityStatus::Unprobed
+    );
+}
+
+#[test]
+fn viewer_verify_absent_detects_orphan_viewer_process_without_metadata() {
+    use stage_engine::platform::{OpContext, ViewerDriver};
+
+    let root = TempRoot::new("orphan-viewer");
+    let clock = Arc::new(TestClock::new(1_000));
+    let roots = EngineRoots::under(&root);
+    let socket = roots.runtime_root.join("viewers/demo.sock");
+    let runner: Arc<dyn ProcessRunner> = Arc::new(
+        fixture_runner(PANEL_JSON, "502", "501").on(
+            &["/bin/ps", "-axo", "uid=,pid=,args="],
+            CommandOutput::succeed(format!(
+                "501 4242 /Library/PrivilegedHelperTools/io.stage/stage-viewerd --socket {} --stage demo\n",
+                socket.display()
+            )),
+        ),
+    );
+    let probe = Arc::new(CommandProbeSource::new(runner.clone(), clock.clone(), true));
+    let mut config =
+        MacHostConfig::new("stageaccount", 502, root.join("secret"), "127.0.0.1", 5901);
+    config.panel_probe = Some(vec![String::from("/path/to/panelprobe")]);
+    config.viewerd_bin = root.join("stage-viewerd");
+    let spawner = FakeViewerSpawner {
+        spawns: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        fail_start: false,
+    };
+    let platform = MacPlatform::build(
+        config,
+        roots.clone(),
+        clock,
+        runner,
+        probe,
+        Arc::new(spawner),
+    )
+    .unwrap();
+    let ctx = OpContext::new(
+        "op-orphan",
+        "run-orphan",
+        "demo",
+        ModeId::Twin,
+        roots.run_root("run-orphan").unwrap(),
+    );
+    assert!(
+        !platform.viewer().verify_absent(&ctx).unwrap(),
+        "orphan stage-viewerd process must make verify_absent false even without socket/metadata"
     );
 }

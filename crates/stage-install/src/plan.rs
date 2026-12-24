@@ -139,6 +139,9 @@ impl InstallFileSpec {
 fn plist_xml(config: &InstallConfig) -> String {
     let program = xml_escape(&config.helper_dest.to_string_lossy());
     let socket = xml_escape(&config.helper_socket_path.to_string_lossy());
+    let state_dir = xml_escape(&config.helper_state_dir.to_string_lossy());
+    let stage_account = xml_escape(&config.stage_account);
+    let stage_uid = config.stage_uid;
     let label = xml_escape(&config.helper_label);
     let owner_uid = config.owner_uid;
     format!(
@@ -155,6 +158,12 @@ fn plist_xml(config: &InstallConfig) -> String {
     <string>{socket}</string>
     <string>--owner-uid</string>
     <string>{owner_uid}</string>
+    <string>--state-dir</string>
+    <string>{state_dir}</string>
+    <string>--stage-account</string>
+    <string>{stage_account}</string>
+    <string>--stage-uid</string>
+    <string>{stage_uid}</string>
   </array>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
@@ -401,6 +410,18 @@ pub fn plan_install_with_hashes(
             }
         }
     }
+    let mut current_parent = config.helper_state_dir.parent().map(Path::to_path_buf);
+    while let Some(dir) = current_parent {
+        if dir == Path::new("/") || dir.as_os_str().is_empty() {
+            break;
+        }
+        dirs.insert(dir.clone());
+        let next = dir.parent().map(Path::to_path_buf);
+        if next.as_deref() == Some(dir.as_path()) {
+            break;
+        }
+        current_parent = next;
+    }
     for dir in dirs {
         let dir_text = dir.to_string_lossy().into_owned();
         steps.push(command_step(
@@ -417,6 +438,28 @@ pub fn plan_install_with_hashes(
         )?);
     }
 
+    let state_dir_text = config.helper_state_dir.to_string_lossy().into_owned();
+    steps.push(command_step(
+        "create-helper-state-dir",
+        format!("create root-private helper state directory {state_dir_text} (0700 root:wheel)"),
+        vec![
+            String::from("/bin/mkdir"),
+            String::from("-p"),
+            String::from("-m"),
+            String::from("0700"),
+            state_dir_text.clone(),
+        ],
+        true,
+    )?);
+    let mut verify_state_dir = step(
+        "verify-helper-state-dir",
+        "verify-directory",
+        format!("verify helper state directory {state_dir_text} is root-owned 0700 with trusted ancestors"),
+        true,
+    );
+    verify_state_dir.target_path = Some(config.helper_state_dir.clone());
+    verify_state_dir.in_process = Some(String::from("verify_state_dir"));
+    steps.push(verify_state_dir);
     steps.push(write_step(
         "write-trust-anchor",
         format!(
@@ -792,6 +835,15 @@ pub fn plan_status(config: &InstallConfig, dry_run: bool) -> Result<InstallPlan,
         check.in_process = Some(String::from("check_file"));
         steps.push(check);
     }
+    let mut check_serving = step(
+        "check-helper-serving",
+        "verify-channel",
+        "helper channel answers an authenticated ping receipt with matching policy/stage binding",
+        false,
+    );
+    check_serving.target_path = Some(config.helper_socket_path.clone());
+    check_serving.in_process = Some(String::from("verify_channel"));
+    steps.push(check_serving);
     let mut check_installer_signature = step(
         "check-installer-signature",
         "verify-signature",

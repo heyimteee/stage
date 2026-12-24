@@ -1,19 +1,23 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use serde_json::Value;
-use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command};
+use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use stage_core::helper::{
-    approval_confirmation_phrase, helper_op_binding_digest, helper_policy_digest,
-    HelperApprovalStore, HelperChannelAction, HelperChannelRequest, HelperChannelResponse,
-    HelperOp,
+    helper_op_binding_digest, helper_policy_digest, HelperApprovalRecord, HelperApprovalStore,
+    HelperChannelAction, HelperChannelRequest, HelperOp,
 };
+use stage_helper::{
+    bind_helper_socket, handle_channel_request, read_channel_request_bounded, HelperConfig,
+    HelperHost,
+};
+use stage_macos::process::CommandOutput;
+use std::collections::BTreeMap;
+use std::sync::Mutex;
 
 fn binary() -> &'static str {
     env!("CARGO_BIN_EXE_stage-helper")
@@ -423,6 +427,10 @@ fn every_planned_helper_argv_round_trips_through_real_helper_parser() {
             account: account.clone(),
             uid: 502,
         },
+        HelperOp::VerifyStageAccountAbsent {
+            account: account.clone(),
+            uid: 502,
+        },
         HelperOp::VerifyGoldenHome {
             account: account.clone(),
             uid: 502,
@@ -480,187 +488,644 @@ fn every_planned_helper_argv_round_trips_through_real_helper_parser() {
     }
 }
 
-struct ServerGuard {
-    child: Child,
-    root: PathBuf,
-    socket: PathBuf,
-    state_dir: PathBuf,
-}
-
-impl Drop for ServerGuard {
-    fn drop(&mut self) {
-        let _ignored = self.child.kill();
-        let _ignored = self.child.wait();
-        cleanup(&self.root);
+fn test_config(root: &Path) -> HelperConfig {
+    HelperConfig {
+        owner_uid: 1000,
+        stage_account: String::from("stageaccount"),
+        stage_uid: 502,
+        state_dir: root.join("state"),
+        socket: root.join("h.sock"),
     }
 }
 
-fn start_channel_server(tag: &str, owner_uid: u32) -> ServerGuard {
-    let root = short_root(tag);
-    let socket = root.join("h.sock");
-    let state_dir = root.join("state");
-    assert!(
-        socket.to_string_lossy().len() < 100,
-        "test socket path must stay short: {}",
-        socket.display()
-    );
-    let mut child = Command::new(binary())
-        .args([
-            "--serve",
-            "--socket",
-            &socket.to_string_lossy(),
-            "--owner-uid",
-            &owner_uid.to_string(),
-            "--state-dir",
-            &state_dir.to_string_lossy(),
-        ])
-        .spawn()
-        .expect("spawn helper channel");
-    let mut ready = false;
-    for _ in 0..50_000 {
-        if socket.exists() {
-            ready = true;
-            break;
+#[derive(Default)]
+struct FakeHost {
+    macos: bool,
+    euid: u32,
+    now: u64,
+    console: Option<(String, u32)>,
+    /// name -> (uid, admin)
+    accounts: Mutex<BTreeMap<String, (u32, bool)>>,
+    commands: Mutex<Vec<Vec<String>>>,
+    disabled: Mutex<BTreeMap<u32, String>>,
+}
+
+impl FakeHost {
+    fn new(macos: bool, euid: u32) -> Self {
+        Self {
+            macos,
+            euid,
+            now: 1_000,
+            console: Some((String::from("consoleowner"), 501)),
+            accounts: Mutex::new(BTreeMap::new()),
+            commands: Mutex::new(Vec::new()),
+            disabled: Mutex::new(BTreeMap::new()),
         }
-        std::thread::yield_now();
     }
-    if !ready {
-        let _ignored = child.kill();
-        let _ignored = child.wait();
-        panic!(
-            "helper channel socket did not appear at {}",
-            socket.display()
-        );
+
+    fn add_account(&self, name: &str, uid: u32, admin: bool) {
+        self.accounts
+            .lock()
+            .unwrap()
+            .insert(name.to_owned(), (uid, admin));
     }
-    ServerGuard {
-        child,
-        root,
-        socket,
-        state_dir,
+
+    fn commands(&self) -> Vec<Vec<String>> {
+        self.commands.lock().unwrap().clone()
     }
 }
 
-fn channel_call(socket: &Path, action: HelperChannelAction) -> HelperChannelResponse {
-    let mut stream = UnixStream::connect(socket).expect("connect helper channel");
-    stream
-        .set_read_timeout(Some(Duration::from_secs(3)))
-        .unwrap();
-    let request = HelperChannelRequest {
+impl HelperHost for FakeHost {
+    fn is_macos(&self) -> bool {
+        self.macos
+    }
+
+    fn euid(&self) -> u32 {
+        self.euid
+    }
+
+    fn now_unix(&self) -> u64 {
+        self.now
+    }
+
+    fn console(&self) -> anyhow::Result<stage_core::helper::ConsoleIdentity> {
+        let (account, uid) = self
+            .console
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("console unobserved"))?;
+        Ok(stage_core::helper::ConsoleIdentity { account, uid })
+    }
+
+    fn run(&self, argv: &[String], _timeout_ms: u64) -> anyhow::Result<CommandOutput> {
+        self.commands.lock().unwrap().push(argv.to_vec());
+        let program = argv.first().map(String::as_str).unwrap_or("");
+        if program == "/usr/bin/id" {
+            let flag = argv.get(1).map(String::as_str).unwrap_or("");
+            let value = argv.get(2).cloned().unwrap_or_default();
+            let accounts = self.accounts.lock().unwrap();
+            match flag {
+                "-u" => match accounts.get(&value) {
+                    Some((uid, _)) => return Ok(CommandOutput::succeed(format!("{uid}\n"))),
+                    None => {
+                        return Ok(CommandOutput::fail(
+                            1,
+                            format!("id: {value}: no such user\n"),
+                        ))
+                    }
+                },
+                "-un" => {
+                    let uid = value.parse::<u32>().unwrap_or(0);
+                    match accounts
+                        .iter()
+                        .find(|(_, (candidate, _))| *candidate == uid)
+                    {
+                        Some((name, _)) => return Ok(CommandOutput::succeed(format!("{name}\n"))),
+                        None => {
+                            return Ok(CommandOutput::fail(1, format!("id: {uid}: no such user\n")))
+                        }
+                    }
+                }
+                "-Gn" => match accounts.get(&value) {
+                    Some((_, admin)) => {
+                        return Ok(CommandOutput::succeed(if *admin {
+                            "staff admin\n"
+                        } else {
+                            "staff\n"
+                        }))
+                    }
+                    None => {
+                        return Ok(CommandOutput::fail(
+                            1,
+                            format!("id: {value}: no such user\n"),
+                        ))
+                    }
+                },
+                _ => {}
+            }
+        }
+        if program == "/usr/sbin/sysadminctl" {
+            let add = argv.iter().any(|arg| arg == "-addUser");
+            let delete = argv.iter().any(|arg| arg == "-deleteUser");
+            if add {
+                let account = argv.get(2).cloned().unwrap_or_default();
+                let uid = argv
+                    .iter()
+                    .position(|arg| arg == "-UID")
+                    .and_then(|index| argv.get(index + 1))
+                    .and_then(|value| value.parse::<u32>().ok())
+                    .unwrap_or(0);
+                self.accounts.lock().unwrap().insert(account, (uid, false));
+            } else if delete {
+                let account = argv.get(2).cloned().unwrap_or_default();
+                self.accounts.lock().unwrap().remove(&account);
+            }
+            return Ok(CommandOutput::succeed(""));
+        }
+        if program == "/usr/sbin/dseditgroup" {
+            if let Some(account) = argv
+                .iter()
+                .position(|arg| arg == "-a")
+                .and_then(|index| argv.get(index + 1))
+            {
+                if let Some(entry) = self.accounts.lock().unwrap().get_mut(account) {
+                    entry.1 = true;
+                }
+            }
+            return Ok(CommandOutput::succeed(""));
+        }
+        if program == "/bin/launchctl" {
+            let flag = argv.get(1).map(String::as_str).unwrap_or("");
+            if flag == "print-disabled" {
+                let uid = argv
+                    .get(2)
+                    .and_then(|value| value.strip_prefix("gui/"))
+                    .and_then(|value| value.parse::<u32>().ok())
+                    .unwrap_or(0);
+                let text = self
+                    .disabled
+                    .lock()
+                    .unwrap()
+                    .get(&uid)
+                    .cloned()
+                    .unwrap_or_else(|| String::from("disabled services = {\n}\n"));
+                return Ok(CommandOutput::succeed(text));
+            }
+            if flag == "disable" || flag == "enable" {
+                return Ok(CommandOutput::succeed(""));
+            }
+        }
+        if program == "/usr/bin/dscl" {
+            if argv.iter().any(|arg| arg == "-list") {
+                let mut lines = String::new();
+                for (name, (uid, _)) in self.accounts.lock().unwrap().iter() {
+                    lines.push_str(&format!("{name} {uid}\n"));
+                }
+                return Ok(CommandOutput::succeed(lines));
+            }
+            if argv.iter().any(|arg| arg == "UniqueID") {
+                if let Some(path) = argv.iter().find(|arg| arg.starts_with("/Users/")) {
+                    let name = path.trim_start_matches("/Users/");
+                    if let Some((uid, _)) = self.accounts.lock().unwrap().get(name) {
+                        return Ok(CommandOutput::succeed(format!("UniqueID: {uid}\n")));
+                    }
+                }
+                return Ok(CommandOutput::fail(1, "dscl: no such record\n"));
+            }
+            if argv.iter().any(|arg| arg == "GroupMembership") {
+                let members = self
+                    .accounts
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|(_, (_, admin))| *admin)
+                    .map(|(name, _)| name.clone())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                return Ok(CommandOutput::succeed(format!(
+                    "GroupMembership: {members}\n"
+                )));
+            }
+            return Ok(CommandOutput::succeed(""));
+        }
+        if program == "/usr/bin/find" {
+            let name = argv.last().cloned().unwrap_or_default();
+            let exists = self.accounts.lock().unwrap().contains_key(&name);
+            return Ok(CommandOutput::succeed(if exists {
+                format!("/Users/{name}\n")
+            } else {
+                String::new()
+            }));
+        }
+        Ok(CommandOutput::succeed(""))
+    }
+}
+
+fn request(action: HelperChannelAction) -> HelperChannelRequest {
+    HelperChannelRequest {
         request_id: format!("test-{}", SHORT_COUNTER.fetch_add(1, Ordering::SeqCst)),
         action,
-    };
-    let text = serde_json::to_string(&request).unwrap();
-    stream.write_all(text.as_bytes()).unwrap();
-    stream.write_all(b"\n").unwrap();
-    stream.flush().unwrap();
-    let mut line = String::new();
-    BufReader::new(stream).read_line(&mut line).unwrap();
-    serde_json::from_str(line.trim()).expect("channel response json")
+    }
 }
 
 #[test]
-fn channel_plan_approval_store_binding_and_wrong_peer() {
-    let owner_uid = stage_platform::unix::current_uid().expect("current uid");
-    let server = start_channel_server("chan", owner_uid);
-    let op = HelperOp::RemoveStageAccount {
-        account: String::from("smoke"),
+fn channel_binds_account_targets_and_rechecks_directory_identity() {
+    let root = short_root("bind");
+    let config = test_config(&root);
+    let host = FakeHost::new(true, 0);
+    host.add_account("stageaccount", 502, false);
+    host.add_account("other", 503, false);
+
+    // Other account/uid target is refused without running any side effect.
+    let other = HelperOp::CreateStageAccount {
+        account: String::from("other"),
+        uid: 503,
+        full_name: String::from("Other"),
+        admin: false,
+    };
+    let response = handle_channel_request(
+        request(HelperChannelAction::Execute { op: other }),
+        &config,
+        &host,
+        1000,
+    );
+    assert!(!response.ok);
+    assert!(
+        matches!(
+            response.code.as_deref(),
+            Some("policy.helper_op_unapproved")
+        ),
+        "{response:?}"
+    );
+    let side_effects = host
+        .commands()
+        .into_iter()
+        .filter(|argv| argv.first().map(String::as_str) != Some("/usr/bin/id"))
+        .count();
+    assert_eq!(side_effects, 0, "refused target must not execute commands");
+
+    // Same uid but wrong configured account name is refused.
+    let wrong_name = HelperOp::SeedGoldenHome {
+        account: String::from("other"),
+        uid: 502,
+        profile_hash: String::from("h"),
+        prelogin_disable_labels: Vec::new(),
+    };
+    let response = handle_channel_request(
+        request(HelperChannelAction::Plan { op: wrong_name }),
+        &config,
+        &host,
+        1000,
+    );
+    assert!(!response.ok);
+    assert_eq!(
+        response.code.as_deref(),
+        Some("policy.helper_op_unapproved")
+    );
+    assert!(host
+        .commands()
+        .iter()
+        .all(|argv| argv.first().map(String::as_str) == Some("/usr/bin/id")));
+
+    // Directory-service mismatch name<->uid is refused.
+    let mismatch_host = FakeHost::new(true, 0);
+    mismatch_host.add_account("stageaccount", 599, false);
+    let op = HelperOp::SeedGoldenHome {
+        account: String::from("stageaccount"),
+        uid: 502,
+        profile_hash: String::from("h"),
+        prelogin_disable_labels: Vec::new(),
+    };
+    let response = handle_channel_request(
+        request(HelperChannelAction::Execute { op }),
+        &config,
+        &mismatch_host,
+        1000,
+    );
+    assert!(!response.ok);
+    assert_eq!(response.code.as_deref(), Some("session.account_locked"));
+    assert!(mismatch_host
+        .commands()
+        .iter()
+        .all(|argv| argv.first().map(String::as_str) == Some("/usr/bin/id")));
+
+    // Admin membership is refused for a non-admin operation.
+    let admin_host = FakeHost::new(true, 0);
+    admin_host.add_account("stageaccount", 502, true);
+    let op = HelperOp::VerifyStageAccount {
+        account: String::from("stageaccount"),
         uid: 502,
     };
-    let plan = channel_call(&server.socket, HelperChannelAction::Plan { op: op.clone() });
-    assert!(plan.ok, "{plan:?}");
-    let expected_phrase = approval_confirmation_phrase(&op);
-    assert_eq!(
-        plan.confirmation_phrase.as_deref(),
-        Some(expected_phrase.as_str())
+    let response = handle_channel_request(
+        request(HelperChannelAction::Plan { op }),
+        &config,
+        &admin_host,
+        1000,
     );
-    assert!(plan.plan.as_ref().unwrap().requires_approval);
-
-    let wrong = channel_call(
-        &server.socket,
-        HelperChannelAction::Approve {
-            op: op.clone(),
-            ttl_secs: 300,
-            confirmation: String::from("APPROVE wrong"),
-        },
-    );
-    assert!(!wrong.ok);
-    assert_eq!(wrong.code.as_deref(), Some("policy.approval_denied"));
-
-    let approvals_path = server.state_dir.join("helper-approvals.json");
-    assert!(!approvals_path.exists());
-    let approved = channel_call(
-        &server.socket,
-        HelperChannelAction::Approve {
-            op: op.clone(),
-            ttl_secs: 300,
-            confirmation: expected_phrase.clone(),
-        },
-    );
-    assert!(approved.ok, "{approved:?}");
-    let approval_id = approved.approval_id.clone().expect("approval id");
-    assert!(
-        approvals_path.exists(),
-        "approval must persist in root store"
-    );
-    let metadata = std::fs::metadata(&approvals_path).unwrap();
-    assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
-    let parent_metadata = std::fs::metadata(&server.state_dir).unwrap();
-    assert_eq!(parent_metadata.permissions().mode() & 0o777, 0o700);
-    let store: HelperApprovalStore =
-        serde_json::from_str(&std::fs::read_to_string(&approvals_path).unwrap()).unwrap();
-    let record = store
-        .records
-        .iter()
-        .find(|record| record.id == approval_id)
-        .expect("approval record");
-    assert_eq!(record.op_digest, helper_op_binding_digest(&op));
-    assert_eq!(record.policy_digest, helper_policy_digest());
-    assert_eq!(record.approved_by_uid, owner_uid);
-    assert_eq!(record.used_at_unix, None);
-    assert!(record.expires_at_unix > record.created_at_unix);
-
-    let other_args = HelperOp::RemoveStageAccount {
-        account: String::from("smoke"),
-        uid: 503,
-    };
-    assert_ne!(
-        approval_confirmation_phrase(&op),
-        approval_confirmation_phrase(&other_args)
-    );
-    let other_plan = channel_call(&server.socket, HelperChannelAction::Plan { op: other_args });
-    assert_ne!(
-        other_plan.confirmation_phrase.as_deref(),
-        Some(expected_phrase.as_str())
-    );
-
-    if !cfg!(target_os = "macos") {
-        let refused = channel_call(
-            &server.socket,
-            HelperChannelAction::Execute {
-                op: op.clone(),
-                approval_id: Some(approval_id),
-            },
-        );
-        assert!(!refused.ok);
-        assert_eq!(refused.code.as_deref(), Some("capability.mode_unavailable"));
-    }
-    drop(server);
-
-    // Wrong peer uid: server configured for another uid refuses before reading the request.
-    let wrong_peer = start_channel_server("peer", owner_uid.saturating_add(1));
-    let stream = UnixStream::connect(&wrong_peer.socket).expect("connect wrong-peer");
-    stream
-        .set_read_timeout(Some(Duration::from_secs(3)))
-        .unwrap();
-    let mut line = String::new();
-    BufReader::new(stream).read_line(&mut line).unwrap();
-    let response: HelperChannelResponse =
-        serde_json::from_str(line.trim()).expect("peer refusal json");
     assert!(!response.ok);
-    assert_eq!(response.code.as_deref(), Some("policy.peer_denied"));
+    assert_eq!(
+        response.code.as_deref(),
+        Some("policy.helper_op_unapproved")
+    );
+
+    // Console target is refused even when config validation was bypassed.
+    let console_host = FakeHost::new(true, 0);
+    console_host.add_account("consoleowner", 502, false);
+    let mut console_config = config.clone();
+    console_config.stage_account = String::from("consoleowner");
+    let op = HelperOp::SeedGoldenHome {
+        account: String::from("consoleowner"),
+        uid: 502,
+        profile_hash: String::from("h"),
+        prelogin_disable_labels: Vec::new(),
+    };
+    let response = handle_channel_request(
+        request(HelperChannelAction::Execute { op }),
+        &console_config,
+        &console_host,
+        1000,
+    );
+    assert!(!response.ok);
+    assert_eq!(response.code.as_deref(), Some("policy.console_user_target"));
+    cleanup(&root);
+}
+
+#[test]
+fn channel_never_approves_and_executes_only_with_bound_single_use_approval() {
+    let root = short_root("approval");
+    let config = test_config(&root);
+    let host = FakeHost::new(true, 0);
+    host.add_account("stageaccount", 502, false);
+
+    // The channel protocol has no approve action at all.
+    let approve_json = serde_json::json!({
+        "request_id": "x",
+        "action": {"kind": "approve", "op": {"op": "remove_stage_account", "account": "stageaccount", "uid": 502}, "ttl_secs": 60, "confirmation": "yes"}
+    });
+    assert!(serde_json::from_value::<HelperChannelRequest>(approve_json).is_err());
+
+    let remove = HelperOp::RemoveStageAccount {
+        account: String::from("stageaccount"),
+        uid: 502,
+    };
+    let digest = helper_op_binding_digest(&remove);
+    let plan = handle_channel_request(
+        request(HelperChannelAction::Plan { op: remove.clone() }),
+        &config,
+        &host,
+        1000,
+    );
+    assert!(plan.ok, "{plan:?}");
+    assert_eq!(plan.approval_digest.as_deref(), Some(digest.as_str()));
+
+    // No approval record: refused before any side effect.
+    let refused = handle_channel_request(
+        request(HelperChannelAction::Execute { op: remove.clone() }),
+        &config,
+        &host,
+        1000,
+    );
+    assert!(!refused.ok);
+    assert_eq!(refused.code.as_deref(), Some("policy.approval_required"));
+    assert!(host
+        .commands()
+        .iter()
+        .all(|argv| argv.first().map(String::as_str) == Some("/usr/bin/id")));
+
+    // Write a root-store approval bound to digest + policy, then execute.
+    std::fs::create_dir_all(&config.state_dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&config.state_dir, std::fs::Permissions::from_mode(0o700))
+            .unwrap();
+    }
+    let store_path = config.state_dir.join("helper-approvals.json");
+    let mut store = HelperApprovalStore {
+        schema_version: 1,
+        records: vec![HelperApprovalRecord {
+            id: String::from("apr-approve-1"),
+            op_digest: digest.clone(),
+            policy_digest: helper_policy_digest(),
+            summary: String::from("test approval"),
+            approved_by_uid: 1000,
+            created_at_unix: 900,
+            expires_at_unix: 2_000,
+            used_at_unix: None,
+        }],
+    };
+    std::fs::write(&store_path, serde_json::to_string_pretty(&store).unwrap()).unwrap();
+    let executed = handle_channel_request(
+        request(HelperChannelAction::Execute { op: remove.clone() }),
+        &config,
+        &host,
+        1000,
+    );
+    assert!(executed.ok, "{executed:?}");
+    let receipt = executed.receipt.as_ref().expect("receipt");
+    assert!(receipt.executed && receipt.verified);
+    assert_eq!(receipt.op_digest, digest);
+    assert!(!host.accounts.lock().unwrap().contains_key("stageaccount"));
+    let persisted: HelperApprovalStore =
+        serde_json::from_str(&std::fs::read_to_string(&store_path).unwrap()).unwrap();
+    assert!(persisted.records[0].used_at_unix.is_some());
+
+    // Single-use: replay is refused.
+    host.add_account("stageaccount", 502, false);
+    let replay = handle_channel_request(
+        request(HelperChannelAction::Execute { op: remove }),
+        &config,
+        &host,
+        1000,
+    );
+    assert!(!replay.ok);
+    assert_eq!(replay.code.as_deref(), Some("policy.approval_required"));
+
+    // Approval bound to one operation/digest does not authorize another op.
+    store.records[0].used_at_unix = None;
+    store.records[0].op_digest = helper_op_binding_digest(&HelperOp::RemoveStageAccount {
+        account: String::from("stageaccount"),
+        uid: 503,
+    });
+    std::fs::write(&store_path, serde_json::to_string_pretty(&store).unwrap()).unwrap();
+    let mismatch = handle_channel_request(
+        request(HelperChannelAction::Execute {
+            op: HelperOp::RemoveStageAccount {
+                account: String::from("stageaccount"),
+                uid: 502,
+            },
+        }),
+        &config,
+        &host,
+        1000,
+    );
+    assert!(!mismatch.ok);
+    assert_eq!(mismatch.code.as_deref(), Some("policy.approval_required"));
+
+    // Wrong peer uid is denied; root/owner ping works and carries binding receipt data.
+    let denied = handle_channel_request(request(HelperChannelAction::Ping), &config, &host, 1001);
+    assert!(!denied.ok);
+    assert_eq!(denied.code.as_deref(), Some("policy.peer_denied"));
+    let ping = handle_channel_request(request(HelperChannelAction::Ping), &config, &host, 0);
+    assert!(ping.ok, "{ping:?}");
+    assert_eq!(
+        ping.policy_digest.as_deref(),
+        Some(helper_policy_digest().as_str())
+    );
+    assert_eq!(ping.stage_account.as_deref(), Some("stageaccount"));
+    assert_eq!(ping.stage_uid, Some(502));
+    cleanup(&root);
+}
+
+#[test]
+fn channel_create_admin_grant_requires_approval_root_and_verifies_admin() {
+    let root = short_root("admin");
+    let config = test_config(&root);
+    let host = FakeHost::new(true, 0);
+    let create_admin = HelperOp::CreateStageAccount {
+        account: String::from("stageaccount"),
+        uid: 502,
+        full_name: String::from("Stage Account"),
+        admin: true,
+    };
+    let refused = handle_channel_request(
+        request(HelperChannelAction::Execute {
+            op: create_admin.clone(),
+        }),
+        &config,
+        &host,
+        1000,
+    );
+    assert!(!refused.ok);
+    assert_eq!(refused.code.as_deref(), Some("policy.approval_required"));
+
+    std::fs::create_dir_all(&config.state_dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&config.state_dir, std::fs::Permissions::from_mode(0o700))
+            .unwrap();
+    }
+    let store_path = config.state_dir.join("helper-approvals.json");
+    let store = HelperApprovalStore {
+        schema_version: 1,
+        records: vec![HelperApprovalRecord {
+            id: String::from("apr-admin"),
+            op_digest: helper_op_binding_digest(&create_admin),
+            policy_digest: helper_policy_digest(),
+            summary: String::from("approved admin grant"),
+            approved_by_uid: 1000,
+            created_at_unix: 900,
+            expires_at_unix: 2_000,
+            used_at_unix: None,
+        }],
+    };
+    std::fs::write(&store_path, serde_json::to_string_pretty(&store).unwrap()).unwrap();
+
+    // Non-root euid cannot run mutating operations even with an approval record.
+    let non_root = FakeHost::new(true, 501);
+    let refused_root = handle_channel_request(
+        request(HelperChannelAction::Execute {
+            op: create_admin.clone(),
+        }),
+        &config,
+        &non_root,
+        1000,
+    );
+    assert!(!refused_root.ok);
+    assert_eq!(
+        refused_root.code.as_deref(),
+        Some("policy.helper_op_unapproved")
+    );
+    assert!(non_root.accounts.lock().unwrap().is_empty());
+
+    // Approved admin create grants admin (approved admin grant) and is verified.
+    let created = handle_channel_request(
+        request(HelperChannelAction::Execute { op: create_admin }),
+        &config,
+        &host,
+        1000,
+    );
+    assert!(created.ok, "{created:?}");
+    assert_eq!(
+        host.accounts.lock().unwrap().get("stageaccount").copied(),
+        Some((502, true))
+    );
+
+    // A non-admin create cannot leave an admin account behind.
+    let host2 = FakeHost::new(true, 0);
+    host2.add_account("stageaccount", 502, true);
+    let create_nonadmin = HelperOp::CreateStageAccount {
+        account: String::from("stageaccount"),
+        uid: 502,
+        full_name: String::from("Stage Account"),
+        admin: false,
+    };
+    let refused_existing = handle_channel_request(
+        request(HelperChannelAction::Execute {
+            op: create_nonadmin.clone(),
+        }),
+        &config,
+        &host2,
+        1000,
+    );
+    assert!(!refused_existing.ok);
+    assert_eq!(
+        refused_existing.code.as_deref(),
+        Some("session.account_locked")
+    );
+    cleanup(&root);
+}
+
+#[test]
+fn channel_absence_operation_round_trips_without_side_effects() {
+    let root = short_root("absent");
+    let config = test_config(&root);
+    let host = FakeHost::new(true, 501);
+    let op = HelperOp::VerifyStageAccountAbsent {
+        account: String::from("stageaccount"),
+        uid: 502,
+    };
+    let response = handle_channel_request(
+        request(HelperChannelAction::Execute { op }),
+        &config,
+        &host,
+        1000,
+    );
+    assert!(response.ok, "{response:?}");
+    let receipt = response.receipt.expect("receipt");
+    assert!(receipt.executed && receipt.verified);
+    assert!(host.commands().iter().all(|argv| !matches!(
+        argv.first().map(String::as_str),
+        Some("/usr/sbin/sysadminctl" | "/bin/rm")
+    )));
+    cleanup(&root);
+}
+
+#[test]
+fn bounded_channel_reads_reject_oversize_and_socket_is_owner_only() {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixStream;
+
+    let root = short_root("bounded");
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let uid = stage_platform::unix::current_uid().unwrap();
+    let socket = root.join("h.sock");
+    let listener = bind_helper_socket(&socket, uid, uid).expect("bind helper socket");
+    let metadata = std::fs::symlink_metadata(&socket).unwrap();
+    assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+    let _ = listener;
+
+    let (mut writer, reader) = UnixStream::pair().unwrap();
+    let oversize = vec![b'x'; stage_helper::MAX_CHANNEL_LINE_BYTES + 64];
+    writer.write_all(&oversize).unwrap();
+    writer.write_all(b"\n").unwrap();
+    writer.flush().unwrap();
+    let error = read_channel_request_bounded(&reader).unwrap_err();
+    assert!(format!("{error:#}").contains("size limit"));
+    cleanup(&root);
+}
+
+#[test]
+fn helper_plan_and_execute_work_over_inprocess_channel_without_spawning_server() {
+    let root = short_root("inproc");
+    let config = test_config(&root);
+    let host = FakeHost::new(true, 0);
+    host.add_account("stageaccount", 502, false);
+    let op = HelperOp::VerifyStageAccount {
+        account: String::from("stageaccount"),
+        uid: 502,
+    };
+    let response = handle_channel_request(
+        request(HelperChannelAction::Execute { op }),
+        &config,
+        &host,
+        1000,
+    );
+    assert!(response.ok, "{response:?}");
     assert!(response
-        .error
-        .as_deref()
-        .unwrap_or("")
-        .contains("does not match configured owner uid"));
+        .receipt
+        .as_ref()
+        .is_some_and(|receipt| receipt.verified));
+    cleanup(&root);
 }

@@ -76,10 +76,7 @@ fn parse_lstart_epoch(tokens: &[&str]) -> Option<u64> {
 /// the virtual display. Absent or false never claims support.
 pub fn parse_virtual_display_support(output: &str) -> Option<bool> {
     let value: Value = serde_json::from_str(output.trim()).ok()?;
-    value
-        .get("virtual_display_ready")
-        .or_else(|| value.get("virtual_display_supported"))
-        .and_then(Value::as_bool)
+    value.get("virtual_display_ready").and_then(Value::as_bool)
 }
 
 /// Parse the read-only panel probe JSON (geometry, scale, cadence, notch safe area).

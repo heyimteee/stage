@@ -37,6 +37,9 @@ pub struct InstallConfig {
     pub helper_label: String,
     pub helper_plist_path: PathBuf,
     pub helper_socket_path: PathBuf,
+    pub helper_state_dir: PathBuf,
+    pub stage_account: String,
+    pub stage_uid: u32,
     pub sudoers_path: PathBuf,
     pub trust_anchor_path: PathBuf,
     pub installer_identifier: String,
@@ -212,6 +215,23 @@ pub fn verify_path_ancestors(
     Ok(())
 }
 
+fn validate_stage_account(name: &str) -> Result<(), StageError> {
+    if name.is_empty()
+        || !name
+            .chars()
+            .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || matches!(ch, '_' | '-'))
+        || matches!(
+            name,
+            "root" | "admin" | "administrator" | "daemon" | "nobody" | "guest" | "shared"
+        )
+    {
+        return Err(config_error(format!(
+            "stage_account must be a non-reserved lowercase account name, got '{name}'"
+        )));
+    }
+    Ok(())
+}
+
 impl InstallConfig {
     pub fn validate(&self) -> Result<(), StageError> {
         if self.schema_version != INSTALL_CONFIG_SCHEMA_VERSION {
@@ -235,7 +255,20 @@ impl InstallConfig {
         validate_label(&self.helper_label)?;
         validate_absolute_path("helper_plist_path", &self.helper_plist_path)?;
         validate_absolute_path("helper_socket_path", &self.helper_socket_path)?;
+        validate_absolute_path("helper_state_dir", &self.helper_state_dir)?;
         validate_absolute_path("sudoers_path", &self.sudoers_path)?;
+        validate_stage_account(&self.stage_account)?;
+        if self.stage_uid < 502 {
+            return Err(config_error(format!(
+                "stage_uid {} is below 502 (console/system accounts are protected)",
+                self.stage_uid
+            )));
+        }
+        if self.stage_uid == self.owner_uid || self.stage_account == self.owner {
+            return Err(config_error(
+                "stage_account/stage_uid must differ from the console owner",
+            ));
+        }
         validate_absolute_path("trust_anchor_path", &self.trust_anchor_path)?;
         validate_identifier("installer_identifier", &self.installer_identifier)?;
         validate_identifier("helper_identifier", &self.helper_identifier)?;
@@ -244,16 +277,21 @@ impl InstallConfig {
             ("helper_dest", &self.helper_dest),
             ("helper_plist_path", &self.helper_plist_path),
             ("helper_socket_path", &self.helper_socket_path),
+            ("helper_state_dir", &self.helper_state_dir),
             ("sudoers_path", &self.sudoers_path),
             ("trust_anchor_path", &self.trust_anchor_path),
         ] {
             verify_path_ancestors(name, path, false)?;
+        }
+        if let Some(parent) = self.helper_state_dir.parent() {
+            verify_path_ancestors("helper_state_dir_parent", parent, false)?;
         }
         let targets = [
             self.installer_path.as_path(),
             self.helper_dest.as_path(),
             self.helper_plist_path.as_path(),
             self.helper_socket_path.as_path(),
+            self.helper_state_dir.as_path(),
             self.sudoers_path.as_path(),
             self.trust_anchor_path.as_path(),
             &layout_path_for_installer(&self.installer_path),

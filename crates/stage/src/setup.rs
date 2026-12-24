@@ -1,8 +1,8 @@
 use serde_json::{json, Value};
+use stage_macos::ProcessRunner;
 use std::path::{Path, PathBuf};
 
 use stage_core::error::{CleanupReport, ErrorCode, ErrorEnvelope, Phase, StageError};
-use stage_macos::ProcessRunner;
 
 use super::{Cli, SetupCmd};
 use crate::{deterministic_ctx, failure_envelope, now, print_envelope};
@@ -151,126 +151,6 @@ fn setup_account_inputs(
         action: plan_action,
     };
     Ok((inputs, helper_socket))
-}
-
-#[expect(clippy::result_large_err, reason = "stage error envelope is shared")]
-fn execute_helper_plans(
-    plan: &stage_macos::SetupPlan,
-    helper_socket: &Path,
-) -> std::result::Result<Vec<Value>, StageError> {
-    use std::io::{BufRead as _, IsTerminal as _, Write as _};
-    let mut results = Vec::new();
-    for helper_plan in &plan.helper_plans {
-        let op = &helper_plan.op;
-        let approval_id = if helper_plan.requires_approval {
-            let preview = stage_macos::helper_channel_plan(helper_socket, op, 30_000)?;
-            if !preview.ok {
-                let code = preview
-                    .code
-                    .as_deref()
-                    .and_then(ErrorCode::from_code)
-                    .unwrap_or(ErrorCode::PolicyHelperOpUnapproved);
-                return Err(setup_error(
-                    code,
-                    preview
-                        .error
-                        .unwrap_or_else(|| String::from("helper channel plan failed")),
-                ));
-            }
-            let phrase = preview.confirmation_phrase.ok_or_else(|| {
-                setup_error(
-                    ErrorCode::HarnessInvariantViolation,
-                    "helper plan omitted the human confirmation phrase",
-                )
-            })?;
-            if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
-                return Err(setup_error(
-                    ErrorCode::PolicyApprovalRequired,
-                    "this helper operation requires human TTY confirmation; run `stage setup account` on a local terminal",
-                ));
-            }
-            println!(
-                "Human confirmation required for {}:\n  type exactly: {phrase}",
-                helper_plan.summary
-            );
-            let mut line = String::new();
-            std::io::stdout().flush().map_err(|error| {
-                setup_error(
-                    ErrorCode::HostIoError,
-                    format!("flush confirmation prompt: {error}"),
-                )
-            })?;
-            std::io::stdin()
-                .lock()
-                .read_line(&mut line)
-                .map_err(|error| {
-                    setup_error(
-                        ErrorCode::HostIoError,
-                        format!("read human confirmation: {error}"),
-                    )
-                })?;
-            if line.trim() != phrase {
-                return Err(setup_error(
-                    ErrorCode::PolicyApprovalDenied,
-                    "human confirmation phrase did not match; refusing privileged helper operation",
-                ));
-            }
-            let approved =
-                stage_macos::helper_channel_approve(helper_socket, op, 300, line.trim(), 30_000)?;
-            if !approved.ok {
-                let code = approved
-                    .code
-                    .as_deref()
-                    .and_then(ErrorCode::from_code)
-                    .unwrap_or(ErrorCode::PolicyApprovalDenied);
-                return Err(setup_error(
-                    code,
-                    approved
-                        .error
-                        .unwrap_or_else(|| String::from("helper channel approval failed")),
-                ));
-            }
-            approved.approval_id
-        } else {
-            None
-        };
-        let response =
-            stage_macos::helper_channel_execute(helper_socket, op, approval_id.as_deref(), 30_000)?;
-        if !response.ok {
-            let code = response
-                .code
-                .as_deref()
-                .and_then(ErrorCode::from_code)
-                .unwrap_or(ErrorCode::PolicyHelperOpUnapproved);
-            let message = response
-                .error
-                .unwrap_or_else(|| String::from("helper channel operation failed"));
-            let mut error = setup_error(code, message.clone());
-            error.details = json!({
-                "operation": stage_core::helper::helper_op_kind(op),
-                "helper_message": message,
-            });
-            return Err(error);
-        }
-        let receipt = response.receipt.ok_or_else(|| {
-            setup_error(
-                ErrorCode::HarnessInvariantViolation,
-                "helper channel execute response is missing a receipt",
-            )
-        })?;
-        if !receipt.executed || !receipt.verified {
-            return Err(setup_error(
-                ErrorCode::HarnessInvariantViolation,
-                "helper channel receipt is not verified/executed",
-            ));
-        }
-        results.push(
-            serde_json::to_value(&receipt).unwrap_or_else(
-                |_| json!({"detail": receipt.detail, "executed": receipt.executed}),
-            ),
-        );
-    }
-    Ok(results)
 }
 
 fn output_error(step_id: &str, output: &stage_macos::CommandOutput) -> StageError {
@@ -482,52 +362,248 @@ fn run_daemon_step(
     }
 }
 
+#[derive(Debug, Clone)]
+struct PriorDaemonConfig {
+    plist: Option<(Vec<u8>, u32)>,
+    socket_existed: bool,
+    loaded_before: bool,
+}
+
+fn capture_prior_daemon_config(
+    label: &str,
+    uid: u32,
+    plist: &Path,
+    socket: &Path,
+    runner: &dyn ProcessRunner,
+) -> PriorDaemonConfig {
+    let plist_data = std::fs::symlink_metadata(plist).ok().and_then(|metadata| {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = metadata.permissions().mode() & 0o777;
+            std::fs::read(plist).ok().map(|bytes| (bytes, mode))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = metadata;
+            std::fs::read(plist).ok().map(|bytes| (bytes, 0o644))
+        }
+    });
+    let socket_existed = std::fs::symlink_metadata(socket).is_ok();
+    let loaded_before = runner
+        .run(
+            &[
+                String::from("/bin/launchctl"),
+                String::from("print"),
+                format!("gui/{uid}/{label}"),
+            ],
+            5_000,
+        )
+        .map(|output| output.success)
+        .unwrap_or(false);
+    PriorDaemonConfig {
+        plist: plist_data,
+        socket_existed,
+        loaded_before,
+    }
+}
+
 fn rollback_daemon_setup(
     label: &str,
     uid: u32,
     plist: &Path,
     socket: &Path,
     runner: &dyn ProcessRunner,
+    prior: &PriorDaemonConfig,
+    bootstrapped: bool,
 ) -> Vec<String> {
     let mut errors = Vec::new();
-    let bootout = vec![
-        String::from("/bin/launchctl"),
-        String::from("bootout"),
-        format!("gui/{uid}/{label}"),
-    ];
-    match runner.run(&bootout, 15_000) {
-        Ok(output) if output.success || already_absent_output(&output) => {}
-        Ok(output) => errors.push(format!(
-            "bootout failed (exit {:?}): {}",
-            output.exit_code,
-            output.stderr.trim()
-        )),
-        Err(error) => errors.push(format!("bootout failed: {}", error.message)),
-    }
-    for (path, what) in [(plist, "launch agent plist"), (socket, "daemon socket")] {
-        if let Err(error) = stage_platform::store::remove_file_if_exists(path) {
-            errors.push(format!("remove {what}: {}", error.message));
+    if bootstrapped || prior.loaded_before {
+        let bootout = vec![
+            String::from("/bin/launchctl"),
+            String::from("bootout"),
+            format!("gui/{uid}/{label}"),
+        ];
+        match runner.run(&bootout, 15_000) {
+            Ok(output) if output.success || already_absent_output(&output) => {}
+            Ok(output) => errors.push(format!(
+                "bootout failed (exit {:?}): {}",
+                output.exit_code,
+                output.stderr.trim()
+            )),
+            Err(error) => errors.push(format!("bootout failed: {}", error.message)),
         }
-        if let Err(error) = verify_absent_path(path, what) {
+    }
+    match &prior.plist {
+        Some((bytes, mode)) => {
+            if let Err(error) =
+                stage_platform::store::write_atomic_user_with_mode(plist, bytes, *mode)
+            {
+                errors.push(format!(
+                    "restore prior LaunchAgent plist: {}",
+                    error.message
+                ));
+            }
+            if prior.loaded_before {
+                let bootstrap = vec![
+                    String::from("/bin/launchctl"),
+                    String::from("bootstrap"),
+                    format!("gui/{uid}"),
+                    plist.to_string_lossy().into_owned(),
+                ];
+                match runner.run(&bootstrap, 15_000) {
+                    Ok(output) if output.success || already_absent_output(&output) => {}
+                    Ok(output) => errors.push(format!(
+                        "restore prior LaunchAgent bootstrap failed (exit {:?}): {}",
+                        output.exit_code,
+                        output.stderr.trim()
+                    )),
+                    Err(error) => errors.push(format!(
+                        "restore prior LaunchAgent bootstrap failed: {}",
+                        error.message
+                    )),
+                }
+                let print = vec![
+                    String::from("/bin/launchctl"),
+                    String::from("print"),
+                    format!("gui/{uid}/{label}"),
+                ];
+                match runner.run(&print, 15_000) {
+                    Ok(output) if output.success => {}
+                    Ok(_) => errors.push(format!(
+                        "prior LaunchAgent {label} is not loaded after rollback restore"
+                    )),
+                    Err(error) => {
+                        errors.push(format!("verify prior label loaded: {}", error.message))
+                    }
+                }
+            }
+        }
+        None => {
+            if let Err(error) = stage_platform::store::remove_file_if_exists(plist) {
+                errors.push(format!("remove launch agent plist: {}", error.message));
+            }
+            if let Err(error) = verify_absent_path(plist, "launch agent plist") {
+                errors.push(error.message);
+            }
+        }
+    }
+    if !prior.socket_existed {
+        if let Err(error) = stage_platform::store::remove_file_if_exists(socket) {
+            errors.push(format!("remove daemon socket: {}", error.message));
+        }
+        if let Err(error) = verify_absent_path(socket, "daemon socket") {
             errors.push(error.message);
         }
     }
-    let print = vec![
-        String::from("/bin/launchctl"),
-        String::from("print"),
-        format!("gui/{uid}/{label}"),
-    ];
-    match runner.run(&print, 15_000) {
-        Ok(output) if !output.success || already_absent_output(&output) => {}
-        Ok(_) => errors.push(format!(
-            "launchd label {label} is still loaded after rollback"
-        )),
-        Err(error) => errors.push(format!("verify label absent: {}", error.message)),
+    if prior.plist.is_none() {
+        let print = vec![
+            String::from("/bin/launchctl"),
+            String::from("print"),
+            format!("gui/{uid}/{label}"),
+        ];
+        match runner.run(&print, 15_000) {
+            Ok(output) if !output.success || already_absent_output(&output) => {}
+            Ok(_) => errors.push(format!(
+                "launchd label {label} is still loaded after rollback"
+            )),
+            Err(error) => errors.push(format!("verify label absent: {}", error.message)),
+        }
     }
     errors
 }
 
-#[expect(clippy::result_large_err, reason = "shared Stage error envelope")]
+#[expect(clippy::result_large_err, reason = "stage error envelope is shared")]
+fn execute_helper_plans(
+    plan: &stage_macos::SetupPlan,
+    helper_socket: &Path,
+) -> std::result::Result<Vec<Value>, StageError> {
+    let installer_path = helper_socket.with_file_name("stage-install");
+    let mut results = Vec::new();
+    for helper_plan in &plan.helper_plans {
+        let op = &helper_plan.op;
+        if helper_plan.requires_approval {
+            let preview = stage_macos::helper_channel_plan(helper_socket, op, 30_000)?;
+            if !preview.ok {
+                let code = preview
+                    .code
+                    .as_deref()
+                    .and_then(ErrorCode::from_code)
+                    .unwrap_or(ErrorCode::PolicyHelperOpUnapproved);
+                return Err(setup_error(
+                    code,
+                    preview
+                        .error
+                        .unwrap_or_else(|| String::from("helper channel plan failed")),
+                ));
+            }
+            let digest = preview.approval_digest.ok_or_else(|| {
+                setup_error(
+                    ErrorCode::HarnessInvariantViolation,
+                    "helper plan omitted the approval digest for a high-risk operation",
+                )
+            })?;
+            println!(
+                "High-risk helper operation requires the owner's password:\\n  sudo {} approve {digest}",
+                installer_path.display()
+            );
+            let status = std::process::Command::new("/usr/bin/sudo")
+                .arg(&installer_path)
+                .arg("approve")
+                .arg(&digest)
+                .status()
+                .map_err(|error| {
+                    setup_error(
+                        ErrorCode::HostCommandFailed,
+                        format!("run sudo stage-install approve: {error}"),
+                    )
+                })?;
+            if !status.success() {
+                return Err(setup_error(
+                    ErrorCode::PolicyApprovalDenied,
+                    "owner password approval via sudo stage-install approve was refused or failed",
+                ));
+            }
+        }
+        let response = stage_macos::helper_channel_execute(helper_socket, op, 30_000)?;
+        if !response.ok {
+            let code = response
+                .code
+                .as_deref()
+                .and_then(ErrorCode::from_code)
+                .unwrap_or(ErrorCode::PolicyHelperOpUnapproved);
+            let message = response
+                .error
+                .unwrap_or_else(|| String::from("helper channel operation failed"));
+            let mut error = setup_error(code, message.clone());
+            error.details = json!({
+                "operation": stage_core::helper::helper_op_kind(op),
+                "helper_message": message,
+            });
+            return Err(error);
+        }
+        let receipt = response.receipt.ok_or_else(|| {
+            setup_error(
+                ErrorCode::HarnessInvariantViolation,
+                "helper channel execute response is missing a receipt",
+            )
+        })?;
+        if !receipt.executed || !receipt.verified {
+            return Err(setup_error(
+                ErrorCode::HarnessInvariantViolation,
+                "helper channel receipt is not verified/executed",
+            ));
+        }
+        results.push(
+            serde_json::to_value(&receipt).unwrap_or_else(
+                |_| json!({"detail": receipt.detail, "executed": receipt.executed}),
+            ),
+        );
+    }
+    Ok(results)
+}
+
+#[expect(clippy::result_large_err, reason = "stage error envelope is shared")]
 fn run_setup_action(cli: &Cli, action: &SetupCmd) -> std::result::Result<Value, StageError> {
     let dry_run = match action {
         SetupCmd::Daemon { plan, dry_run, .. } | SetupCmd::Account { plan, dry_run, .. } => {
@@ -600,19 +676,44 @@ fn run_setup_action(cli: &Cli, action: &SetupCmd) -> std::result::Result<Value, 
             }
             let plist_path = agents_dir.join(format!("{}.plist", inputs.label));
             let runner = setup_runner();
+            let prior = if matches!(inputs.action, stage_macos::plan::PlanAction::Setup) {
+                Some(capture_prior_daemon_config(
+                    &inputs.label,
+                    inputs.uid,
+                    &plist_path,
+                    &inputs.socket,
+                    &runner,
+                ))
+            } else {
+                None
+            };
+            let mut bootstrapped = false;
             let mut completed = Vec::new();
             let mut first_error: Option<StageError> = None;
             for step in &plan.steps {
                 match run_daemon_step(step, &runner, inputs.uid) {
-                    Ok(receipt) => completed.push(receipt),
+                    Ok(receipt) => {
+                        if step.id == "bootstrap" {
+                            bootstrapped = true;
+                        }
+                        completed.push(receipt)
+                    }
                     Err(error) => {
                         if matches!(inputs.action, stage_macos::plan::PlanAction::Setup) {
+                            let Some(prior_config) = prior.as_ref() else {
+                                return Err(setup_error(
+                                    ErrorCode::HarnessInvariantViolation,
+                                    "prior daemon configuration was not captured before setup",
+                                ));
+                            };
                             let rollback = rollback_daemon_setup(
                                 &inputs.label,
                                 inputs.uid,
                                 &plist_path,
                                 &inputs.socket,
                                 &runner,
+                                prior_config,
+                                bootstrapped,
                             );
                             if rollback.is_empty() {
                                 let mut error = error;
@@ -753,5 +854,110 @@ pub(crate) fn cmd_setup(cli: &Cli, action: &SetupCmd) -> i32 {
             let envelope = failure_envelope("stage.setup", None, vec![error], None);
             print_envelope(cli, &envelope, |_| String::new())
         }
+    }
+}
+
+#[cfg(test)]
+mod setup_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+    use super::*;
+    use std::sync::Mutex;
+
+    struct RecordingRunner {
+        calls: Mutex<Vec<Vec<String>>>,
+        loaded: Mutex<bool>,
+    }
+
+    impl ProcessRunner for RecordingRunner {
+        fn run(
+            &self,
+            argv: &[String],
+            _timeout_ms: u64,
+        ) -> std::result::Result<stage_macos::CommandOutput, StageError> {
+            self.calls.lock().unwrap().push(argv.to_vec());
+            let flag = argv.get(1).map(String::as_str).unwrap_or("");
+            if flag == "print" {
+                let loaded = *self.loaded.lock().unwrap();
+                return Ok(if loaded {
+                    stage_macos::CommandOutput::succeed("state = running\n")
+                } else {
+                    stage_macos::CommandOutput::fail(113, "Could not find service\n")
+                });
+            }
+            if flag == "bootout" {
+                *self.loaded.lock().unwrap() = false;
+                return Ok(stage_macos::CommandOutput::succeed(""));
+            }
+            if flag == "bootstrap" {
+                *self.loaded.lock().unwrap() = true;
+                return Ok(stage_macos::CommandOutput::succeed(""));
+            }
+            Ok(stage_macos::CommandOutput::succeed(""))
+        }
+    }
+
+    #[test]
+    fn rollback_of_daemon_refresh_restores_prior_plist_socket_and_loaded_label() {
+        let root = std::env::temp_dir().join(format!(
+            "stage-setup-rollback-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        let plist = root.join("io.stage.staged.plist");
+        let socket = root.join("control.sock");
+        let prior_bytes = b"<plist>prior-config</plist>\n";
+        stage_platform::store::write_atomic_user_with_mode(&plist, prior_bytes, 0o644).unwrap();
+        stage_platform::store::write_atomic_user_with_mode(&socket, b"prior-socket", 0o600)
+            .unwrap();
+        let runner = RecordingRunner {
+            calls: Mutex::new(Vec::new()),
+            loaded: Mutex::new(true),
+        };
+        let prior = capture_prior_daemon_config("io.stage.staged", 501, &plist, &socket, &runner);
+        assert!(prior.loaded_before);
+        assert!(prior.socket_existed);
+        // Simulate a refresh that wrote a new plist and bootstrapped it before failing later.
+        stage_platform::store::write_atomic_user_with_mode(
+            &plist,
+            b"<plist>new-broken-config</plist>\n",
+            0o644,
+        )
+        .unwrap();
+        let errors = rollback_daemon_setup(
+            "io.stage.staged",
+            501,
+            &plist,
+            &socket,
+            &runner,
+            &prior,
+            true,
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(std::fs::read(&plist).unwrap(), prior_bytes);
+        assert!(
+            socket.exists(),
+            "prior socket must not be destroyed on rollback"
+        );
+        let calls = runner.calls.lock().unwrap().clone();
+        let verbs: Vec<&str> = calls
+            .iter()
+            .filter_map(|argv| argv.get(1).map(String::as_str))
+            .collect();
+        assert!(verbs.contains(&"bootout"));
+        assert!(verbs.contains(&"bootstrap"));
+        assert!(verbs.contains(&"print"));
+        let bootstrap = calls
+            .iter()
+            .find(|argv| argv.get(1).map(String::as_str) == Some("bootstrap"))
+            .unwrap();
+        assert_eq!(
+            bootstrap.last().map(String::as_str),
+            Some(plist.to_str().unwrap())
+        );
+        stage_platform::store::remove_dir_all_if_exists(&root).unwrap();
     }
 }

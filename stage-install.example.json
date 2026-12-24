@@ -8,7 +8,10 @@
   "helper_label": "io.stage.helper",
   "helper_plist_path": "/Library/LaunchDaemons/io.stage.helper.plist",
   "helper_socket_path": "/Library/PrivilegedHelperTools/io.stage/helper.sock",
-  "sudoers_path": "/etc/sudoers.d/stage-install",
+  "helper_state_dir": "/Library/Application Support/Stage/helper",
+  "stage_account": "glance-stage",
+  "stage_uid": 502,
+  "sudoers_path": "/private/etc/sudoers.d/stage-install",
   "trust_anchor_path": "/Library/PrivilegedHelperTools/io.stage/trust.json",
   "identity": {
     "name": "Stage Local Signing",

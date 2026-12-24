@@ -372,3 +372,33 @@ fn viewer_serves_concurrent_clients_and_enforces_connection_limit() {
     running.wait();
     assert!(!socket.exists());
 }
+
+#[test]
+fn viewer_rejects_oversize_control_frame_before_allocating_unbounded_input() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixStream;
+
+    let root = TempRoot::new("oversize");
+    let (running, _client, _alive, _inputs) = start_viewer(&root, false, 11);
+    let socket = running.socket_path().to_path_buf();
+    let mut stream = UnixStream::connect(&socket).unwrap();
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+        .unwrap();
+    let mut payload = vec![b'x'; 70 * 1024];
+    payload.push(b'\n');
+    if stream.write_all(&payload).is_ok() {
+        let mut line = String::new();
+        let read = BufReader::new(stream.try_clone().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        assert!(read > 0, "oversize frame must get a refusal reply");
+        assert!(
+            line.contains("request.invalid") || line.contains("\"ok\":false"),
+            "oversize frame must be rejected: {line}"
+        );
+    }
+    drop(stream);
+    ViewerClient::new(socket).shutdown().unwrap();
+    running.wait();
+}

@@ -89,7 +89,11 @@ fn fixture_config(root: &Path) -> InstallConfig {
         helper_label: String::from("io.stage.helper"),
         helper_plist_path: PathBuf::from("/Library/LaunchDaemons/io.stage.helper.plist"),
         helper_socket_path: PathBuf::from("/Library/PrivilegedHelperTools/io.stage/helper.sock"),
-        sudoers_path: PathBuf::from("/etc/sudoers.d/stage-install"),
+        helper_state_dir: PathBuf::from("/Library/Application Support/Stage/helper"),
+        stage_account: String::from("stageaccount"),
+        stage_uid: 503,
+        // macOS /etc is a symlink to /private/etc; ancestor trust checks require the real path.
+        sudoers_path: PathBuf::from("/private/etc/sudoers.d/stage-install"),
         trust_anchor_path: PathBuf::from("/Library/PrivilegedHelperTools/io.stage/trust.json"),
         installer_identifier: String::from("stage-install"),
         helper_identifier: String::from("stage-helper"),
@@ -631,4 +635,251 @@ fn identifiers_must_be_non_empty_safe_signing_names() {
             ErrorCode::ConfigUsageInvalid
         );
     }
+}
+
+#[test]
+fn sudoers_drop_in_stays_scoped_to_three_verbs_and_never_lists_approve() {
+    let root = TempRoot::new("sudoers-scope");
+    let config = fixture_config(&root);
+    let sudoers = config.sudoers_content().unwrap();
+    assert!(sudoers.contains(&format!(
+        "operator ALL=(root) NOPASSWD: {} install-helper, {} uninstall-helper, {} status",
+        config.installer_path.display(),
+        config.installer_path.display(),
+        config.installer_path.display()
+    )));
+    assert!(!sudoers.contains("approve"));
+    assert!(!sudoers.contains("NOPASSWD: ALL"));
+    assert!(!sudoers.contains("stage-helper"));
+}
+
+#[test]
+fn approve_digest_store_is_bound_single_use_and_plan_describes_password_gate() {
+    let root = TempRoot::new("approve-plan");
+    let config = fixture_config(&root);
+    let config_path = write_config(&root, &config);
+    let digest = "a".repeat(64);
+    let (code, stdout, stderr) = run_bin(&[
+        "--json",
+        "--config",
+        &config_path.to_string_lossy(),
+        "--plan",
+        "approve",
+        &digest,
+    ]);
+    assert_eq!(code, 0, "stdout={stdout} stderr={stderr}");
+    let envelope: Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert_eq!(envelope["ok"], true, "{envelope}");
+    assert_eq!(envelope["result"]["verb"], "approve");
+    assert_eq!(envelope["result"]["digest"], digest);
+    assert_eq!(envelope["result"]["nopasswd_sudoers"], false);
+    assert_eq!(envelope["result"]["requires_human_password"], true);
+    assert_eq!(envelope["result"]["root_required"], true);
+    assert!(envelope["result"]["bootstrap_command"]
+        .as_str()
+        .unwrap()
+        .contains("approve"));
+
+    let state_dir = root.join("helper-state");
+    let uid = stage_platform::unix::current_uid().unwrap();
+    let first =
+        stage_install::approve_digest_in_state_dir(&state_dir, &digest, 501, 1_000, uid).unwrap();
+    assert_eq!(first["verb"], "approve");
+    assert_eq!(first["digest"], digest);
+    assert_eq!(first["expires_at_unix"], 1_600);
+    let store_path = state_dir.join("helper-approvals.json");
+    let metadata = std::fs::metadata(&store_path).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+    let dir_meta = std::fs::metadata(&state_dir).unwrap();
+    assert_eq!(dir_meta.permissions().mode() & 0o777, 0o700);
+    let store: stage_core::helper::HelperApprovalStore =
+        serde_json::from_str(&std::fs::read_to_string(&store_path).unwrap()).unwrap();
+    assert_eq!(store.records.len(), 1);
+    assert_eq!(store.records[0].op_digest, digest);
+    assert_eq!(
+        store.records[0].policy_digest,
+        stage_core::helper::helper_policy_digest()
+    );
+    assert_eq!(store.records[0].approved_by_uid, 501);
+    assert_eq!(store.records[0].used_at_unix, None);
+    assert!(stage_install::approve_digest_in_state_dir(
+        &state_dir,
+        "not-a-digest",
+        501,
+        1_000,
+        uid
+    )
+    .is_err());
+}
+
+#[test]
+fn install_and_status_plans_create_state_dir_bind_stage_identity_and_verify_serving() {
+    let root = TempRoot::new("fresh-host");
+    let config = fixture_config(&root);
+    let installer_source = root.join("built/stage-install");
+    std::fs::write(&installer_source, b"installer-binary").unwrap();
+    let install =
+        plan_for_verb(&config, &installer_source, InstallVerb::InstallHelper, true).unwrap();
+    for required in [
+        "create-helper-state-dir",
+        "verify-helper-state-dir",
+        "write-launch-daemon",
+    ] {
+        assert!(
+            install.steps.iter().any(|step| step.id == required),
+            "missing install step {required}"
+        );
+    }
+    let state_step = install
+        .steps
+        .iter()
+        .find(|step| step.id == "create-helper-state-dir")
+        .unwrap();
+    assert!(state_step.argv.windows(5).any(|window| window
+        == [
+            "/bin/mkdir",
+            "-p",
+            "-m",
+            "0700",
+            "/Library/Application Support/Stage/helper"
+        ]));
+    let plist = install
+        .files
+        .iter()
+        .find(|spec| spec.path == config.helper_plist_path)
+        .and_then(|spec| spec.contents.as_deref())
+        .unwrap();
+    assert!(plist.contains("<string>--state-dir</string>"));
+    assert!(plist.contains("<string>/Library/Application Support/Stage/helper</string>"));
+    assert!(plist.contains("<string>--stage-account</string>"));
+    assert!(plist.contains("<string>stageaccount</string>"));
+    assert!(plist.contains("<string>--stage-uid</string>"));
+    assert!(plist.contains("<string>503</string>"));
+    assert!(plist.contains("<key>KeepAlive</key><true/>"));
+    assert!(plist.contains("<key>RunAtLoad</key><true/>"));
+
+    let status = plan_for_verb(&config, &installer_source, InstallVerb::Status, true).unwrap();
+    assert!(status
+        .steps
+        .iter()
+        .any(|step| step.id == "check-helper-serving"));
+}
+
+#[test]
+fn stage_binding_validation_rejects_missing_fields_and_reserved_or_owner_identity() {
+    let root = TempRoot::new("binding-validation");
+    let config = fixture_config(&root);
+    let mut missing_state = config.clone();
+    missing_state.helper_state_dir = PathBuf::from("relative/state");
+    assert_eq!(
+        missing_state.validate().unwrap_err().code,
+        ErrorCode::ConfigUsageInvalid
+    );
+    let mut reserved = config.clone();
+    reserved.stage_account = String::from("root");
+    assert_eq!(
+        reserved.validate().unwrap_err().code,
+        ErrorCode::ConfigUsageInvalid
+    );
+    let mut owner_match = config.clone();
+    owner_match.stage_uid = owner_match.owner_uid;
+    assert_eq!(
+        owner_match.validate().unwrap_err().code,
+        ErrorCode::ConfigUsageInvalid
+    );
+    let mut low_uid = config.clone();
+    low_uid.stage_uid = 501;
+    assert_eq!(
+        low_uid.validate().unwrap_err().code,
+        ErrorCode::ConfigUsageInvalid
+    );
+}
+
+#[test]
+fn staged_bytes_tampered_after_signature_verification_are_refused() {
+    let root = TempRoot::new("staged-tamper");
+    let config = fixture_config(&root);
+    let installer_source = root.join("built/stage-install");
+    std::fs::write(&installer_source, b"installer-binary").unwrap();
+    let plan = plan_for_verb(&config, &installer_source, InstallVerb::InstallHelper, true).unwrap();
+    let installer_spec = plan
+        .files
+        .iter()
+        .find(|spec| spec.path == config.installer_path)
+        .unwrap();
+    stage_install::verify_staged_bytes(installer_spec, b"installer-binary").unwrap();
+    let error =
+        stage_install::verify_staged_bytes(installer_spec, b"tampered-after-verify").unwrap_err();
+    assert_eq!(error.code, ErrorCode::PolicyHelperIdentityMismatch);
+    assert_eq!(error.details["reason"], "staged_bytes_changed");
+
+    // Swapping the source after the single read/stage cannot alter the plan's pinned digest or
+    // bypass the staged-byte check.
+    let pinned_sha = installer_spec.sha256.clone().unwrap();
+    std::fs::write(&installer_source, b"swapped-source-after-stage").unwrap();
+    let replanned =
+        plan_for_verb(&config, &installer_source, InstallVerb::InstallHelper, true).unwrap();
+    let swapped_sha = replanned
+        .files
+        .iter()
+        .find(|spec| spec.path == config.installer_path)
+        .and_then(|spec| spec.sha256.clone())
+        .unwrap();
+    assert_ne!(pinned_sha, swapped_sha);
+    assert_eq!(
+        stage_install::verify_staged_bytes(installer_spec, b"swapped-source-after-stage")
+            .unwrap_err()
+            .details["reason"],
+        "staged_bytes_changed"
+    );
+
+    // Missing layout beside a non-installed executable is rejected before trusting it.
+    let fake_exe = root.join("not-installed-stage-install");
+    std::fs::write(&fake_exe, b"x").unwrap();
+    assert!(stage_install::load_pinned_layout(&fake_exe).is_err());
+}
+
+#[test]
+fn helper_status_ping_receipt_must_match_policy_and_configured_stage_binding() {
+    let root = TempRoot::new("ping");
+    let config = fixture_config(&root);
+    let good = serde_json::json!({
+        "ok": true,
+        "summary": "helper channel serving",
+        "policy_digest": stage_core::helper::helper_policy_digest(),
+        "stage_account": "stageaccount",
+        "stage_uid": 503,
+    });
+    let response: stage_core::helper::HelperChannelResponse = serde_json::from_value(good).unwrap();
+    assert!(
+        stage_install::validate_helper_ping_response(&response, &config)
+            .unwrap()
+            .contains("stageaccount")
+    );
+    let mut wrong_account = response.clone();
+    wrong_account.stage_account = Some(String::from("other"));
+    assert_eq!(
+        stage_install::validate_helper_ping_response(&wrong_account, &config)
+            .unwrap_err()
+            .details["reason"],
+        "helper_channel_binding_mismatch"
+    );
+    let mut wrong_policy = response.clone();
+    wrong_policy.policy_digest = Some(String::from("different"));
+    assert_eq!(
+        stage_install::validate_helper_ping_response(&wrong_policy, &config)
+            .unwrap_err()
+            .details["reason"],
+        "helper_channel_binding_mismatch"
+    );
+    let mut unhealthy = response;
+    unhealthy.ok = false;
+    unhealthy.error = Some(String::from("not serving"));
+    assert_eq!(
+        stage_install::validate_helper_ping_response(&unhealthy, &config)
+            .unwrap_err()
+            .details["reason"],
+        "helper_channel_unhealthy"
+    );
 }

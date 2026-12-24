@@ -1,5 +1,6 @@
-//! `stage-install`: minimal scoped privileged installer with only `install-helper`,
-//! `uninstall-helper` and `status` verbs. Every verb supports `--plan` dry-run.
+//! `stage-install`: minimal scoped privileged installer with `install-helper`,
+//! `uninstall-helper` and `status` NOPASSWD verbs plus the passworded owner `approve <digest>`
+//! gate (not in the sudoers drop-in). Every verb supports `--plan` dry-run.
 
 #![forbid(unsafe_code)]
 
@@ -26,7 +27,7 @@ use stage_macos::SystemProcessRunner;
 #[derive(Parser, Debug)]
 #[command(
     name = "stage-install",
-    about = "Scoped privileged Stage installer (verbs: install-helper, uninstall-helper, status)"
+    about = "Scoped privileged Stage installer (NOPASSWD: install-helper, uninstall-helper, status; passworded: approve <digest>)"
 )]
 struct Cli {
     /// Packaging-provided install config (JSON). Omit after bootstrap to read the installed layout.
@@ -51,6 +52,12 @@ enum Verb {
     UninstallHelper,
     /// Verify installer trust, signatures, modes, sudoers drop-in and LaunchDaemon
     Status,
+    /// Passworded owner approval: bind a single-use approval to a helper operation digest.
+    /// Deliberately NOT in the NOPASSWD sudoers drop-in, so sudo requires the owner's password.
+    Approve {
+        /// 64-hex operation binding digest from the helper plan/refusal
+        digest: String,
+    },
 }
 
 fn verb_id(verb: &Verb) -> InstallVerb {
@@ -58,6 +65,7 @@ fn verb_id(verb: &Verb) -> InstallVerb {
         Verb::InstallHelper => InstallVerb::InstallHelper,
         Verb::UninstallHelper => InstallVerb::UninstallHelper,
         Verb::Status => InstallVerb::Status,
+        Verb::Approve { .. } => InstallVerb::Status,
     }
 }
 
@@ -144,22 +152,74 @@ fn resolve_config(cli: &Cli, current_exe: &Path) -> Result<(InstallConfig, bool)
         return Ok((config, true));
     }
     let layout = layout_path_for_installer(current_exe);
-    let config = InstallConfig::load(&layout).map_err(|error| {
+    let config = stage_install::load_pinned_layout(current_exe).map_err(|error| {
         let mut wrapped = StageError::new(
             ErrorCode::ConfigNotInitialized,
             Phase::Parse,
             format!(
-                "no installed layout at {}; run the one-time passworded bootstrap command \
-                 `sudo <stage-install> --config <install-config.json> install-helper` first \
-                 ({})",
+                "no trusted installed layout at {}; run the one-time passworded bootstrap \
+                 command `sudo <stage-install> --config <install-config.json> install-helper` \
+                 first ({})",
                 layout.display(),
                 error.message
             ),
         );
-        wrapped.details = json!({"layout": layout.display().to_string()});
+        wrapped.details = json!({
+            "layout": layout.display().to_string(),
+            "reason": error.details.get("reason"),
+        });
         wrapped
     })?;
     Ok((config, false))
+}
+
+#[expect(clippy::result_large_err, reason = "shared Stage error envelope")]
+fn run_approve(
+    cli: &Cli,
+    config: &InstallConfig,
+    current_exe: &Path,
+    digest: &str,
+) -> Result<Value, StageError> {
+    config.validate()?;
+    if cli.plan {
+        return Ok(json!({
+            "verb": "approve",
+            "dry_run": true,
+            "digest": digest.to_ascii_lowercase(),
+            "state_dir": config.helper_state_dir.display().to_string(),
+            "bootstrap_command": format!("sudo {} approve {}", config.installer_path.display(), digest),
+            "nopasswd_sudoers": false,
+            "requires_human_password": true,
+            "root_required": true,
+        }));
+    }
+    let euid = stage_platform::unix::current_uid()?;
+    let sudo_uid = std::env::var("SUDO_UID")
+        .ok()
+        .and_then(|value| value.parse::<u32>().ok());
+    let sudo_user = std::env::var("SUDO_USER").ok();
+    check_privileged_invocation(config, euid, sudo_uid, sudo_user.as_deref())?;
+    if current_exe != config.installer_path {
+        return Err(StageError::new(
+            ErrorCode::PolicyHelperIdentityMismatch,
+            Phase::Preflight,
+            format!(
+                "stage-install approve must be invoked from its root-owned installed path {} (running {})",
+                config.installer_path.display(),
+                current_exe.display()
+            ),
+        ));
+    }
+    let approved_by_uid = sudo_uid.unwrap_or(config.owner_uid);
+    use stage_engine::platform::Clock as _;
+    let now_unix = SystemClock.now_unix();
+    stage_install::approve_digest_in_state_dir(
+        &config.helper_state_dir,
+        digest,
+        approved_by_uid,
+        now_unix,
+        0,
+    )
 }
 
 #[expect(clippy::result_large_err, reason = "shared Stage error envelope")]
@@ -172,6 +232,9 @@ fn run(cli: &Cli) -> Result<Value, StageError> {
         )
     })?;
     let (config, explicit_config) = resolve_config(cli, &current_exe)?;
+    if let Verb::Approve { digest } = &cli.verb {
+        return run_approve(cli, &config, &current_exe, digest);
+    }
     let verb = verb_id(&cli.verb);
     if cli.plan {
         let mut plan = plan_for_verb(&config, &current_exe, verb, true)?;

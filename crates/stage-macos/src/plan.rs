@@ -504,21 +504,7 @@ trait HelperOpExt {
 
 impl HelperOpExt for HelperOp {
     fn op_kind(&self) -> &'static str {
-        match self {
-            HelperOp::CreateStageAccount { .. } => "create-account",
-            HelperOp::RemoveStageAccount { .. } => "remove-account",
-            HelperOp::SeedGoldenHome { .. } => "seed-golden-home",
-            HelperOp::ResetHomeFromGolden { .. } => "reset-home-from-golden",
-            HelperOp::VerifyStageAccount { .. } => "verify-account",
-            HelperOp::VerifyStageAccountAbsent { .. } => "verify-account-absent",
-            HelperOp::VerifyGoldenHome { .. } => "verify-golden-home",
-            HelperOp::SnapshotBaseline { .. } => "snapshot-baseline",
-            HelperOp::RestoreBaseline { .. } => "restore-baseline",
-            HelperOp::VerifyBaseline { .. } => "verify-baseline",
-            HelperOp::LogoutStageSession { .. } => "logout-stage-session",
-            HelperOp::ApplyFirewallRules { .. } => "apply-firewall-rules",
-            HelperOp::SeedTccApproval { .. } => "seed-tcc-approval",
-        }
+        stage_core::helper::helper_op_kind(self)
     }
 }
 

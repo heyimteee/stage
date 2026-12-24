@@ -343,6 +343,132 @@ pub fn remove_staging_dir(path: &Path) -> Result<(), StageError> {
     stage_platform::store::remove_dir_all_if_exists(path)
 }
 
+pub fn verify_state_dir(path: &Path) -> Result<String, StageError> {
+    verify_path_ancestors("helper_state_dir", path, true)?;
+    let dir_meta = std::fs::symlink_metadata(path).map_err(|error| {
+        policy_error(
+            "helper_state_dir_missing",
+            format!("stat helper state dir {}: {error}", path.display()),
+        )
+    })?;
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        return Err(policy_error(
+            "helper_state_dir_not_dir",
+            format!(
+                "helper state dir {} must be a real directory (no symlink)",
+                path.display()
+            ),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let mode = dir_meta.permissions().mode() & 0o777;
+        if dir_meta.uid() != 0 || mode != 0o700 {
+            return Err(policy_error(
+                "helper_state_dir_metadata",
+                format!(
+                    "helper state dir {} must be root-owned 0700 (found uid {} mode {:04o})",
+                    path.display(),
+                    dir_meta.uid(),
+                    mode
+                ),
+            ));
+        }
+    }
+    Ok(format!("{} verified root-owned 0700", path.display()))
+}
+
+/// Verify installed layout metadata/ownership/digest against the pinned root trust anchor
+/// before trusting it for installed-path verbs or approve.
+pub fn load_pinned_layout(current_exe: &Path) -> Result<InstallConfig, StageError> {
+    let layout_path = layout_path_for_installer(current_exe);
+    let config = check_layout_file(&layout_path)?;
+    let anchor = load_trust_anchor(&config.trust_anchor_path)?;
+    if !same_identity(&anchor, &config.trust_anchor()?)? {
+        return Err(policy_error(
+            "trust_anchor_mismatch",
+            "installed trust anchor does not match configured Stage identity",
+        ));
+    }
+    verify_layout_digest(&config, &anchor)?;
+    Ok(config)
+}
+
+/// Write a single-use approval bound to `digest` into the root-private helper store. Only
+/// `sudo stage-install approve <digest>` invokes this path.
+pub fn approve_digest_in_state_dir(
+    state_dir: &Path,
+    digest: &str,
+    approved_by_uid: u32,
+    now_unix: u64,
+    expected_dir_uid: u32,
+) -> Result<serde_json::Value, StageError> {
+    if !stage_core::helper::valid_approval_digest(digest) {
+        return Err(StageError::new(
+            ErrorCode::ConfigUsageInvalid,
+            Phase::Parse,
+            "approval digest must be 64 hexadecimal characters",
+        ));
+    }
+    stage_platform::store::create_private_dir_checked(state_dir, expected_dir_uid)?;
+    let path = state_dir.join("helper-approvals.json");
+    let mut store = match std::fs::read_to_string(&path) {
+        Ok(text) => serde_json::from_str::<stage_core::helper::HelperApprovalStore>(&text)
+            .map_err(|error| {
+                policy_error(
+                    "approval_store_invalid",
+                    format!("parse helper approval store {}: {error}", path.display()),
+                )
+            })?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            stage_core::helper::HelperApprovalStore::default()
+        }
+        Err(error) => {
+            return Err(file_error(format!(
+                "read helper approval store {}: {error}",
+                path.display()
+            )))
+        }
+    };
+    let digest = digest.to_ascii_lowercase();
+    let id = format!("apr-approve-{now_unix}-{}", store.records.len() + 1);
+    let expires_at_unix = now_unix.saturating_add(600);
+    store.schema_version = 1;
+    store
+        .records
+        .push(stage_core::helper::HelperApprovalRecord {
+            id: id.clone(),
+            op_digest: digest.clone(),
+            policy_digest: stage_core::helper::helper_policy_digest(),
+            summary: format!(
+                "owner-approved via sudo stage-install approve {}",
+                &digest[..16]
+            ),
+            approved_by_uid,
+            created_at_unix: now_unix,
+            expires_at_unix,
+            used_at_unix: None,
+        });
+    let mut text = serde_json::to_string_pretty(&store).map_err(|error| {
+        StageError::new(
+            ErrorCode::HarnessInternalError,
+            Phase::Report,
+            format!("serialize helper approval store: {error}"),
+        )
+    })?;
+    text.push('\n');
+    stage_platform::store::write_atomic_private(&path, text.as_bytes(), 0o600)?;
+    Ok(json!({
+        "verb": "approve",
+        "digest": digest,
+        "approval_id": id,
+        "expires_at_unix": expires_at_unix,
+        "state_dir": state_dir.display().to_string(),
+        "single_use": true,
+    }))
+}
+
 fn create_temp_root_for_verify(config: &InstallConfig, label: &str) -> Result<PathBuf, StageError> {
     let uid = stage_platform::unix::current_uid()?;
     if uid == 0 {
@@ -400,6 +526,26 @@ fn read_staged(path: &Path) -> Result<Vec<u8>, StageError> {
     std::fs::read(path).map_err(|error| file_error(format!("read {}: {error}", path.display())))
 }
 
+/// Re-check staged bytes against the planned digest before writing them to an installed path;
+/// a staged copy tampered after signature verification is refused (`staged_bytes_changed`).
+pub fn verify_staged_bytes(spec: &InstallFileSpec, bytes: &[u8]) -> Result<(), StageError> {
+    if let Some(expected) = spec.expected_sha256() {
+        let actual = sha256_hex(bytes);
+        if actual != expected {
+            return Err(policy_error(
+                "staged_bytes_changed",
+                format!(
+                    "staged bytes for {} changed after verification (expected {}, got {})",
+                    spec.path.display(),
+                    expected,
+                    actual
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 struct InstallStepContext<'a> {
     plan: &'a InstallPlan,
     config: &'a InstallConfig,
@@ -437,6 +583,7 @@ impl InstallStepContext<'_> {
                 })?;
                 if let Some(staged_path) = staged.get(&spec.path) {
                     let bytes = read_staged(staged_path)?;
+                    verify_staged_bytes(spec, &bytes)?;
                     write_bytes_to(spec, &bytes, false)?;
                     let record = records.get(&spec.path).ok_or_else(|| {
                         runtime_error(
@@ -515,6 +662,16 @@ impl InstallStepContext<'_> {
                             config.helper_label
                         )));
                     }
+                    Ok(())
+                }
+                "verify_state_dir" => {
+                    let path = step.target_path.as_deref().ok_or_else(|| {
+                        runtime_error(
+                            ErrorCode::HarnessInvariantViolation,
+                            "verify_state_dir step has no target path",
+                        )
+                    })?;
+                    verify_state_dir(path)?;
                     Ok(())
                 }
                 "verify_installer_trust" => {
@@ -851,6 +1008,7 @@ pub fn verify_install_trust(
         false,
     )?;
     verify_layout_digest(config, &anchor)?;
+    verify_state_dir(&config.helper_state_dir)?;
     let policy = SignedArtifactPolicy::new(anchor.clone())?;
     verify_file_spec(
         &InstallFileSpec {
@@ -911,6 +1069,39 @@ pub fn verify_install_trust(
         None,
     )?;
     Ok(anchor)
+}
+
+/// Validate an authenticated helper-channel ping reply against the installed config binding.
+pub fn validate_helper_ping_response(
+    response: &stage_core::helper::HelperChannelResponse,
+    config: &InstallConfig,
+) -> Result<String, StageError> {
+    if !response.ok {
+        return Err(policy_error(
+            "helper_channel_unhealthy",
+            response
+                .error
+                .clone()
+                .unwrap_or_else(|| String::from("helper channel ping failed")),
+        ));
+    }
+    let expected_policy = stage_core::helper::helper_policy_digest();
+    if response.policy_digest.as_deref() != Some(expected_policy.as_str())
+        || response.stage_account.as_deref() != Some(config.stage_account.as_str())
+        || response.stage_uid != Some(config.stage_uid)
+    {
+        return Err(policy_error(
+            "helper_channel_binding_mismatch",
+            "helper channel ping did not match configured policy/stage account/uid",
+        ));
+    }
+    Ok(format!(
+        "serving at {} (policy {}, stage {} uid {})",
+        config.helper_socket_path.display(),
+        expected_policy,
+        config.stage_account,
+        config.stage_uid
+    ))
 }
 
 pub fn execute_status(
@@ -1070,6 +1261,28 @@ pub fn execute_status(
         push(id, description, expect_file_check(&path, mode, true, name));
     }
     push(
+        "check-helper-state-dir",
+        "helper state dir is root-owned 0700 with trusted ancestors",
+        verify_state_dir(&config.helper_state_dir),
+    );
+    push(
+        "check-helper-serving",
+        "helper channel answers authenticated ping receipt with matching policy/stage binding",
+        (|| -> Result<String, StageError> {
+            let request = stage_core::helper::HelperChannelRequest {
+                request_id: format!("installer-status-{}", std::process::id()),
+                action: stage_core::helper::HelperChannelAction::Ping,
+            };
+            let response = stage_macos::send_helper_request_expecting_peer(
+                &config.helper_socket_path,
+                &request,
+                5_000,
+                0,
+            )?;
+            validate_helper_ping_response(&response, config)
+        })(),
+    );
+    push(
         "check-sudoers-drop-in",
         "sudoers drop-in is root-owned 0440 and matches the exact scoped verbs",
         (|| -> Result<String, StageError> {
@@ -1142,6 +1355,32 @@ pub fn check_layout_trust_with_verifier(
     let config = check_layout_file(layout_path)?;
     verify_install_trust(&config, verifier)?;
     Ok(config)
+}
+
+/// Single source of truth for the installer-trust doctor check used by `stage doctor` and the
+/// daemon's doctor operation. The layout path comes from validated config/CLI forwarding.
+pub fn installer_trust_doctor_check(layout_path: Option<&Path>) -> stage_core::doctor::DoctorCheck {
+    match layout_path {
+        Some(path) => match check_layout_trust(path) {
+            Ok(()) => stage_core::doctor::DoctorCheck::pass(
+                "installer.trust",
+                "security",
+                "root-owned stage-install binary and layout are trusted (0555 root)",
+            ),
+            Err(error) => stage_core::doctor::DoctorCheck::fail_summary(
+                "installer.trust",
+                "security",
+                error.code,
+                error.message,
+                "Re-run the passworded bootstrap command with the signed installer and packaged layout.",
+            ),
+        },
+        None => stage_core::doctor::DoctorCheck::not_checked(
+            "installer.trust",
+            "security",
+            "installer trust not checked; pass --install-layout or set [stage].install_layout, or run stage-install status",
+        ),
+    }
 }
 
 pub fn check_layout_trust(path: &Path) -> Result<(), StageError> {

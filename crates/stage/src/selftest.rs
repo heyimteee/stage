@@ -8,7 +8,8 @@ use super::{daemon_errors, deterministic_ctx, failure_envelope, print_envelope, 
 #[expect(clippy::result_large_err, reason = "stage error envelope is shared")]
 #[cfg(target_os = "macos")]
 fn selftest_machine_snapshot() -> std::result::Result<Value, StageError> {
-    let runner = setup::setup_runner();
+    use stage_macos::ProcessRunner as _;
+    let runner = crate::setup::setup_runner();
     let run = |argv: &[&str]| -> std::result::Result<String, StageError> {
         let owned: Vec<String> = argv.iter().map(|arg| (*arg).to_owned()).collect();
         let output = runner.run(&owned, 5_000)?;
@@ -21,16 +22,10 @@ fn selftest_machine_snapshot() -> std::result::Result<Value, StageError> {
         }
         Ok(output.stdout.trim().to_owned())
     };
-    let console_uid = run(&["/usr/bin/stat", "-f", "%u", "/dev/console"])?
-        .parse::<u32>()
-        .map_err(|_| {
-            StageError::new(
-                ErrorCode::HarnessInvariantViolation,
-                Phase::Preflight,
-                "console uid probe returned non-numeric output",
-            )
-        })?;
-    let console_account = run(&["/usr/bin/stat", "-f", "%Su", "/dev/console"])?;
+    let console = stage_macos::probe_console_identity(&runner)
+        .map_err(|error| StageError::new(error.code, Phase::Preflight, error.message))?;
+    let console_uid = console.uid;
+    let console_account = console.account;
     let machine_model = run(&["/usr/sbin/sysctl", "-n", "hw.model"])?;
     let power = run(&["/usr/bin/pmset", "-g", "custom"])?;
     let processes = run(&["/bin/ps", "-axo", "uid=,lstart=,pid=,comm="])?;
@@ -72,6 +67,8 @@ fn selftest_machine_snapshot() -> std::result::Result<Value, StageError> {
 fn selftest_verify_provision(stage: &str) -> std::result::Result<Value, StageError> {
     #[cfg(target_os = "macos")]
     {
+        use stage_core::helper::HelperOp;
+        use stage_engine::platform::AccountProvider as _;
         let roots = stage_engine::roots::EngineRoots::from_env();
         let clock: std::sync::Arc<dyn stage_engine::platform::Clock> =
             std::sync::Arc::new(stage_engine::platform::SystemClock);

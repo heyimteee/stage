@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -17,6 +17,7 @@ use crate::transport::{ViewerTransport, ViewerTransportErrorKind};
 const STATE_SCHEMA_VERSION: u32 = 1;
 const MAX_VIEWER_CONNECTIONS: usize = 8;
 const CONNECTION_IO_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_VIEWER_FRAME_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ViewerStateFile {
@@ -591,17 +592,40 @@ fn serve_connection(
     };
     let mut reader = BufReader::new(read_stream);
     let mut writer = stream;
-    let mut line = String::new();
     loop {
-        line.clear();
-        let read = match reader.read_line(&mut line) {
+        let mut line = Vec::new();
+        let read = match (&mut reader)
+            .take((MAX_VIEWER_FRAME_BYTES + 1) as u64)
+            .read_until(b'\n', &mut line)
+        {
             Ok(read) => read,
             Err(_) => break,
         };
         if read == 0 {
             break;
         }
-        let trimmed = line.trim();
+        if line.len() > MAX_VIEWER_FRAME_BYTES || !line.ends_with(b"\n") {
+            let response = error_json(&StageError::new(
+                ErrorCode::RequestInvalid,
+                Phase::Viewer,
+                format!(
+                    "viewer control frame exceeds {MAX_VIEWER_FRAME_BYTES} bytes or lacks newline"
+                ),
+            ));
+            if let Ok(text) = serde_json::to_string(&response) {
+                if writer.write_all(text.as_bytes()).is_err()
+                    || writer.write_all(b"\n").is_err()
+                    || writer.flush().is_err()
+                {
+                    break;
+                }
+            }
+            break;
+        }
+        let Ok(line_text) = std::str::from_utf8(&line) else {
+            break;
+        };
+        let trimmed = line_text.trim();
         if trimmed.is_empty() {
             continue;
         }
