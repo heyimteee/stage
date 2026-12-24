@@ -35,7 +35,7 @@ use crate::journal::{
 };
 use crate::locks::{ensure_local_filesystem, HostLease, StageLock};
 use crate::platform::{
-    missing_capabilities_error, requirements_for_tests, CaptureRequest, CapturedBytes, Clock,
+    merge_requirements, missing_capabilities_error, CaptureRequest, CapturedBytes, Clock,
     HelperOperation, HelperRequest, InputRequest, OpContext, PlatformBundle, PlatformInfo,
     PreparedMode, SessionBinding, ViewerBinding,
 };
@@ -1707,7 +1707,7 @@ impl Engine {
             });
             return Err(mismatch);
         }
-        let requirements = requirements_for_tests(
+        let requirements = merge_requirements(
             &request.plan.profile.requires,
             &request.plan.tests,
             &selected,

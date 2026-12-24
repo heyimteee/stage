@@ -552,46 +552,6 @@ fn ancestor_checks_reject_non_root_writable_symlinked_and_missing_ancestors() {
 }
 
 #[test]
-fn production_ancestor_walker_refuses_real_symlink_under_trusted_fixture_root() {
-    use stage_install::config::{
-        verify_path_ancestors, verify_path_ancestors_with_trusted_root_for_tests,
-    };
-    use std::os::unix::fs::symlink;
-
-    let root = TempRoot::new("ancestor-real-symlink");
-    let real = root.join("real");
-    std::fs::create_dir_all(&real).unwrap();
-    let link = root.join("linked");
-    symlink(&real, &link).unwrap();
-
-    let real_leaf = root.join("real/io.stage/stage-install");
-    // The injected fixture trust lets the real path pass the ancestor gate.
-    verify_path_ancestors_with_trusted_root_for_tests("installer_path", &real_leaf, false, &root)
-        .expect("trusted real ancestor path must pass");
-    // The public production entry point keeps rejecting temp roots outright.
-    assert_eq!(
-        verify_path_ancestors("installer_path", &real_leaf, false)
-            .unwrap_err()
-            .code,
-        ErrorCode::ConfigUsageInvalid
-    );
-    // A real symlink ancestor is refused by the production lstat walker, not just by a pure stub.
-    let linked_leaf = root.join("linked/io.stage/stage-install");
-    let error = verify_path_ancestors_with_trusted_root_for_tests(
-        "installer_path",
-        &linked_leaf,
-        false,
-        &root,
-    )
-    .unwrap_err();
-    assert_eq!(error.code, ErrorCode::ConfigUsageInvalid);
-    assert!(
-        error.message.contains("symlink refused"),
-        "expected real lstat symlink refusal, got: {error:?}"
-    );
-}
-
-#[test]
 fn pure_ancestor_checker_rejects_injected_symlink_and_metadata_errors_directly() {
     use stage_install::config::{check_path_ancestors_with, PathAncestorMetadata};
     use std::io::{Error, ErrorKind};

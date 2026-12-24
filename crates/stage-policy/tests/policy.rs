@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use stage_policy::{diff_baseline, parse_baseline, scan_rule, Repo, RULES};
+use stage_policy::{diff_baseline, parse_baseline, scan_rule, Repo, RepoFile, RULES};
 
 fn workspace_root() -> &'static Path {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -76,5 +76,35 @@ fn repository_complies_with_policy_baseline() {
         problems.is_empty(),
         "policy baseline violations:\n{}",
         problems.join("\n")
+    );
+}
+
+#[test]
+fn production_test_seam_rule_catches_for_tests_and_doc_hidden_trust_fixtures() {
+    let rule = RULES
+        .iter()
+        .find(|rule| rule.id == "production-test-seams")
+        .expect("production-test-seams rule registered");
+    let repo = Repo {
+        files: vec![RepoFile {
+            path: String::from("crates/demo/src/lib.rs"),
+            text: String::from(
+                "pub fn verify_fixture_for_tests() {}\n#[doc(hidden)]\npub fn verify_with_trusted_root() {}\n",
+            ),
+        }],
+        paths: BTreeSet::new(),
+    };
+    let findings = scan_rule(rule, &repo);
+    assert!(
+        findings
+            .keys()
+            .any(|(_, pattern)| pattern == "pub-fn-for-tests"),
+        "pub fn ...for_tests fixture must be flagged: {findings:?}"
+    );
+    assert!(
+        findings
+            .keys()
+            .any(|(_, pattern)| pattern == "doc-hidden-trust-or-verification-pub-fn"),
+        "#[doc(hidden)] trust/verification fixture must be flagged: {findings:?}"
     );
 }

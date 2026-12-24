@@ -503,7 +503,7 @@ impl PlatformBundle {
     }
 }
 
-pub fn requirements_for_tests(
+pub fn merge_requirements(
     profile_requires: &[stage_core::mode::CapabilityRequirement],
     tests: &[stage_core::stagefile::plan::PlanTest],
     selected: &[String],

@@ -242,30 +242,6 @@ fn observe_real_ancestor(dir: &Path) -> std::io::Result<PathAncestorMetadata> {
     }
 }
 
-fn verify_path_ancestors_inner(
-    name: &str,
-    path: &Path,
-    require_ancestors: bool,
-    trusted_root: Option<&Path>,
-) -> Result<(), StageError> {
-    let path_trusted = trusted_root.is_some_and(|root| path.starts_with(root));
-    if !path_trusted {
-        reject_non_root_install_root(name, path)?;
-    }
-    check_path_ancestors_with(name, path, require_ancestors, |dir| {
-        let mut metadata = observe_real_ancestor(dir)?;
-        if path_trusted
-            && trusted_root.is_some_and(|root| dir.starts_with(root) || root.starts_with(dir))
-        {
-            // Test seam: trust the fixture root's ownership/mode while preserving the real
-            // lstat directory/symlink observation for every component.
-            metadata.uid = 0;
-            metadata.mode = 0o755;
-        }
-        Ok(metadata)
-    })
-}
-
 /// Validate every existing component of an artifact's ancestry: system-tree path policy,
 /// real directories (symlinks refused), root-owned, and not group/other writable. Missing
 /// trailing components are allowed only when `require_ancestors` is false.
@@ -274,19 +250,8 @@ pub fn verify_path_ancestors(
     path: &Path,
     require_ancestors: bool,
 ) -> Result<(), StageError> {
-    verify_path_ancestors_inner(name, path, require_ancestors, None)
-}
-
-/// Test-only seam allowing a temporary fixture root to stand in for a root-owned system tree
-/// while still exercising the production lstat observation and symlink refusal path.
-#[doc(hidden)]
-pub fn verify_path_ancestors_with_trusted_root_for_tests(
-    name: &str,
-    path: &Path,
-    require_ancestors: bool,
-    trusted_root: &Path,
-) -> Result<(), StageError> {
-    verify_path_ancestors_inner(name, path, require_ancestors, Some(trusted_root))
+    reject_non_root_install_root(name, path)?;
+    check_path_ancestors_with(name, path, require_ancestors, observe_real_ancestor)
 }
 fn validate_stage_account(name: &str) -> Result<(), StageError> {
     if name.is_empty()
@@ -571,4 +536,53 @@ pub fn layout_file_metadata_trust(layout_path: &Path) -> Result<(), StageError> 
 
 pub fn schema_version() -> u32 {
     TRUST_ANCHOR_SCHEMA_VERSION
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn real_lstat_symlink_is_refused_before_ownership_on_fixture() {
+        use std::os::unix::fs::symlink;
+
+        let dir = std::env::temp_dir();
+        let link = dir.join(format!(
+            "stage-install-real-lstat-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        symlink(&dir, &link).expect("symlink fixture");
+        let link_metadata = observe_real_ancestor(&link).expect("real lstat");
+        assert!(link_metadata.is_symlink);
+        assert_ne!(
+            link_metadata.uid, 0,
+            "fixture is non-root owned, proving symlink check must win ordering"
+        );
+        let leaf = link.join("io.stage/stage-install");
+        let trusted_root = PathAncestorMetadata {
+            uid: 0,
+            mode: 0o755,
+            is_dir: true,
+            is_symlink: false,
+        };
+        let error = check_path_ancestors_with("installer_path", &leaf, false, |dir| {
+            if dir == link {
+                observe_real_ancestor(dir)
+            } else {
+                Ok(trusted_root)
+            }
+        })
+        .expect_err("real symlink ancestor must be refused");
+        assert_eq!(error.code, ErrorCode::ConfigUsageInvalid);
+        assert!(
+            error.message.contains("symlink refused"),
+            "symlink must be detected before ownership/mode: {error:?}"
+        );
+        assert!(!error.message.contains("root-owned"), "{error:?}");
+        stage_platform::store::remove_file_if_exists(&link).expect("remove fixture symlink");
+    }
 }

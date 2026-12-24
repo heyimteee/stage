@@ -199,6 +199,12 @@ pub const RULES: &[Rule] = &[
         include_policy_crate: false,
         matcher: rule_stage_env_selection,
     },
+    Rule {
+        id: "production-test-seams",
+        description: "product source must not expose pub fn ...for_tests or #[doc(hidden)] trust/verification bypass seams",
+        include_policy_crate: false,
+        matcher: rule_production_test_seams,
+    },
 ];
 
 pub fn scan_rule(rule: &Rule, repo: &Repo) -> Findings {
@@ -935,6 +941,61 @@ pub fn match_stage_env_selection(path: &str, text: &str) -> Vec<String> {
 
 fn rule_stage_env_selection(_repo: &Repo, file: &RepoFile) -> Vec<String> {
     match_stage_env_selection(&file.path, &file.text)
+}
+
+static RE_FOR_TESTS_FN: OnceLock<Option<Regex>> = OnceLock::new();
+static RE_FN_NAME: OnceLock<Option<Regex>> = OnceLock::new();
+
+pub fn match_production_test_seams(path: &str, text: &str) -> Vec<String> {
+    if !is_product_source(path) {
+        return Vec::new();
+    }
+    let mut findings = Vec::new();
+    let Some(for_tests) = static_regex(
+        &RE_FOR_TESTS_FN,
+        r"(?m)^\s*pub(?:\([^)]*\))?\s+(?:async\s+)?fn\s+([A-Za-z0-9_]*for_tests[A-Za-z0-9_]*)\b",
+    ) else {
+        return invalid_regex();
+    };
+    for _ in for_tests.find_iter(text) {
+        findings.push(String::from("pub-fn-for-tests"));
+    }
+    let Some(fn_name) = static_regex(&RE_FN_NAME, r"\bfn\s+([A-Za-z0-9_]+)") else {
+        return invalid_regex();
+    };
+    let lines: Vec<&str> = text.lines().collect();
+    for (index, line) in lines.iter().enumerate() {
+        if !line.contains("#[doc(hidden)]") {
+            continue;
+        }
+        for candidate in lines.iter().skip(index + 1).take(10) {
+            let trimmed = candidate.trim();
+            if trimmed.is_empty() || trimmed.starts_with("#[") {
+                continue;
+            }
+            if trimmed.starts_with("pub") && trimmed.contains("fn ") {
+                if let Some(caps) = fn_name.captures(trimmed) {
+                    let name = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+                    let lower = name.to_ascii_lowercase();
+                    if ["trust", "bypass", "verify", "verification", "for_test"]
+                        .iter()
+                        .any(|needle| lower.contains(needle))
+                    {
+                        findings.push(String::from("doc-hidden-trust-or-verification-pub-fn"));
+                    }
+                }
+                break;
+            }
+            if !trimmed.starts_with("pub") {
+                break;
+            }
+        }
+    }
+    findings
+}
+
+fn rule_production_test_seams(_repo: &Repo, file: &RepoFile) -> Vec<String> {
+    match_production_test_seams(&file.path, &file.text)
 }
 
 fn is_product_source(path: &str) -> bool {
