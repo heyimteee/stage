@@ -1,4 +1,4 @@
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -9,6 +9,10 @@ use serde_json::{json, Value};
 use stage_core::error::{ErrorCode, Phase, StageError};
 
 use crate::protocol::ViewerStatus as Status;
+
+/// Maximum accepted viewer control reply line. Capture replies carry PNG hex, so this is larger
+/// than the 64 KiB request frame bound while still refusing unbounded lines.
+pub const MAX_VIEWER_REPLY_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ViewerCapture {
@@ -155,7 +159,8 @@ impl ViewerClient {
             .and_then(|()| stream.flush())
             .map_err(|error| viewer_io_error("write viewer request", error))?;
         let mut line = String::new();
-        let read = reader
+        let read = (&mut reader)
+            .take((MAX_VIEWER_REPLY_BYTES + 1) as u64)
             .read_line(&mut line)
             .map_err(|error| viewer_io_error("read viewer reply", error))?;
         if read == 0 {
@@ -163,6 +168,13 @@ impl ViewerClient {
                 ErrorCode::ViewerDropped,
                 Phase::Viewer,
                 "viewer closed the control connection without a reply",
+            ));
+        }
+        if line.len() > MAX_VIEWER_REPLY_BYTES || !line.ends_with('\n') {
+            return Err(StageError::new(
+                ErrorCode::HarnessInvariantViolation,
+                Phase::Viewer,
+                format!("viewer reply exceeds {MAX_VIEWER_REPLY_BYTES} bytes or is truncated"),
             ));
         }
         let response: Value = serde_json::from_str(line.trim()).map_err(|error| {

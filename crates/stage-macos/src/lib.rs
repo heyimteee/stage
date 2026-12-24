@@ -28,7 +28,7 @@ pub use console::{
 pub use helper::{
     helper_channel_execute, helper_channel_execute_expecting_peer, helper_channel_plan,
     helper_channel_plan_expecting_peer, send_helper_request, send_helper_request_expecting_peer,
-    MacHelperClient,
+    MacHelperClient, MAX_HELPER_REPLY_BYTES,
 };
 pub use plan::{
     plan_account_setup, plan_daemon_setup, plan_helper_command, AccountPlanInputs,

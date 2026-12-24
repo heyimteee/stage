@@ -1,4 +1,4 @@
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
@@ -12,6 +12,10 @@ use stage_core::helper::{
 use stage_engine::platform::{
     Clock, HelperClient, HelperOperation, HelperRequest, HelperResult, SystemClock,
 };
+
+/// Maximum accepted helper channel reply line (64 KiB); oversized replies are refused without
+/// allocating an unbounded line buffer.
+pub const MAX_HELPER_REPLY_BYTES: usize = 64 * 1024;
 
 /// Send one typed request to the root-owned helper channel socket and parse its response.
 /// The server authenticates the peer uid; the client requires a real Unix socket (no symlink).
@@ -92,7 +96,8 @@ pub fn send_helper_request_expecting_peer(
         .map_err(|error| helper_io_error("clone helper channel socket", error))?;
     let mut reader = BufReader::new(read_stream);
     let mut line = String::new();
-    let read = reader
+    let read = (&mut reader)
+        .take((MAX_HELPER_REPLY_BYTES + 1) as u64)
         .read_line(&mut line)
         .map_err(|error| helper_timeout_or_io("read helper channel reply", error, timeout_ms))?;
     if read == 0 {
@@ -100,6 +105,13 @@ pub fn send_helper_request_expecting_peer(
             ErrorCode::HostHelperUnavailable,
             Phase::Preflight,
             "helper channel closed without a reply",
+        ));
+    }
+    if line.len() > MAX_HELPER_REPLY_BYTES || !line.ends_with('\n') {
+        return Err(StageError::new(
+            ErrorCode::HarnessInvariantViolation,
+            Phase::Preflight,
+            format!("helper channel reply exceeds {MAX_HELPER_REPLY_BYTES} bytes or is truncated"),
         ));
     }
     serde_json::from_str::<HelperChannelResponse>(line.trim()).map_err(|error| {

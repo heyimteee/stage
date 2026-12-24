@@ -402,3 +402,45 @@ fn viewer_rejects_oversize_control_frame_before_allocating_unbounded_input() {
     ViewerClient::new(socket).shutdown().unwrap();
     running.wait();
 }
+
+#[test]
+fn viewer_client_rejects_oversize_and_truncated_reply_lines() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixListener;
+
+    let root = TempRoot::new("reply-bound");
+    for (name, reply) in [
+        (
+            "oversize",
+            format!(
+                "{}\n",
+                "x".repeat(stage_viewerd::MAX_VIEWER_REPLY_BYTES + 64)
+            ),
+        ),
+        ("truncated", String::from("{\"ok\":true")),
+    ] {
+        let socket = root.join(format!("{name}.sock"));
+        let listener = UnixListener::bind(&socket).unwrap();
+        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let join = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(stream.try_clone().unwrap())
+                .read_line(&mut line)
+                .unwrap();
+            let _ = stream.write_all(reply.as_bytes());
+            let _ = stream.flush();
+        });
+        let error = ViewerClient::new(&socket)
+            .with_timeout_ms(2_000)
+            .status()
+            .unwrap_err();
+        assert_eq!(
+            error.code,
+            ErrorCode::HarnessInvariantViolation,
+            "{name}: {error:?}"
+        );
+        join.join().unwrap();
+    }
+}

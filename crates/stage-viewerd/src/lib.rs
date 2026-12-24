@@ -13,7 +13,7 @@ pub mod rfb;
 pub mod server;
 pub mod transport;
 
-pub use client::ViewerClient;
+pub use client::{ViewerClient, MAX_VIEWER_REPLY_BYTES};
 pub use protocol::{
     input_command_from_request, parse_probe_snapshot, InputCommand, ProbeSnapshot, ViewerStatus,
 };

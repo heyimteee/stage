@@ -1390,6 +1390,53 @@ fn viewer_test_platform(
 }
 
 #[test]
+fn helper_client_rejects_oversize_or_truncated_reply_lines_without_unbounded_reads() {
+    use stage_core::helper::{HelperChannelAction, HelperChannelRequest};
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixListener;
+
+    let root = TempRoot::new("helper-bounded-reply");
+    for (name, reply) in [
+        (
+            "oversize",
+            "x".repeat(stage_macos::MAX_HELPER_REPLY_BYTES + 64),
+        ),
+        ("truncated", String::from("{\"ok\":true")),
+    ] {
+        let socket = root.join(format!("{name}.sock"));
+        let listener = UnixListener::bind(&socket).unwrap();
+        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let join = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(stream.try_clone().unwrap())
+                .read_line(&mut line)
+                .unwrap();
+            stream.write_all(reply.as_bytes()).unwrap();
+            stream.flush().unwrap();
+        });
+        let request = HelperChannelRequest {
+            request_id: String::from("bounded-1"),
+            action: HelperChannelAction::Ping,
+        };
+        let error = stage_macos::send_helper_request_expecting_peer(
+            &socket,
+            &request,
+            2_000,
+            stage_platform::unix::current_uid().unwrap(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.code,
+            ErrorCode::HarnessInvariantViolation,
+            "{name}: {error:?}"
+        );
+        join.join().unwrap();
+    }
+}
+
+#[test]
 fn viewer_receipts_gate_capture_and_input_capabilities_before_input() {
     use stage_core::mode::CapabilityStatus;
     use stage_engine::platform::{
