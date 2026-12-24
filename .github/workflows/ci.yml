@@ -26,6 +26,7 @@ jobs:
       - run: cargo clippy --workspace --all-targets --features fake-backend -- -D warnings
       - run: cargo test --workspace
       - run: cargo test --workspace --features fake-backend
+      - run: bash dev/test-target-guard.sh
 
   macos:
     runs-on: macos-latest

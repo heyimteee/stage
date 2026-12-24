@@ -1,0 +1,10 @@
+[Unit]
+Description=Run the Stage build-output guard every 5 minutes (%f)
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=5min
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target

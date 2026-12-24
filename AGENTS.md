@@ -12,3 +12,6 @@ account `glance-stage`.
 - Admin rights on `glance-stage` only with the user's explicit approval.
 - Report checks that did not run as `not run`.
 - `prototypes/` is reference, not runtime.
+- Build only into `target*` dirs inside your own worktree; `dev/target-guard.py` (timer in
+  `systemd/`) keeps idle build output, Stage temp roots and abandoned test processes in budget.
+- Name exhaustive, deterministic matrix tests `*_matrix_covers_*`; stress runs skip them.
