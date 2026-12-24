@@ -92,10 +92,6 @@ pub fn failure(code: ErrorCode, message: impl Into<String>) -> anyhow::Error {
     })
 }
 
-fn os_argv(parts: Vec<String>) -> Vec<String> {
-    parts
-}
-
 fn refusal(message: impl Into<String>) -> anyhow::Error {
     failure(ErrorCode::PolicyHelperOpUnapproved, message)
 }
@@ -703,25 +699,21 @@ fn execute_commands(host: &dyn HelperHost, commands: &[Vec<String>]) -> Result<V
     Ok(outputs)
 }
 
-fn launchctl_print_disabled_argv(uid: u32) -> Vec<String> {
-    vec![
-        String::from("/bin/launchctl"),
-        String::from("print-disabled"),
-        format!("gui/{uid}"),
-    ]
-}
-
 fn execute_baseline_op(
     host: &dyn HelperHost,
     op: &HelperOp,
+    plan: &HelperPlan,
     state_dir: &Path,
     now_unix: u64,
 ) -> Result<(Vec<String>, String)> {
+    let commands = &plan.details.commands;
+    let initial = commands
+        .first()
+        .ok_or_else(|| refusal("baseline helper plan missing its launchctl observation command"))?;
     match op {
         HelperOp::SnapshotBaseline { uid, .. } => {
-            let argv = launchctl_print_disabled_argv(*uid);
-            ensure_shell_free(std::slice::from_ref(&argv))?;
-            let outputs = execute_commands(host, &[argv])?;
+            ensure_shell_free(std::slice::from_ref(initial))?;
+            let outputs = execute_commands(host, std::slice::from_ref(initial))?;
             let raw = outputs.first().cloned().unwrap_or_default();
             let disabled = parse_launchctl_disabled_text(&raw)?;
             ensure_protected_labels_enabled(&disabled).map_err(|message| anyhow!(message))?;
@@ -750,22 +742,24 @@ fn execute_baseline_op(
         HelperOp::RestoreBaseline { uid, .. } => {
             let path = baseline_path(state_dir, *uid);
             let baseline = read_baseline(&path)?;
-            let print_argv = launchctl_print_disabled_argv(*uid);
-            ensure_shell_free(std::slice::from_ref(&print_argv))?;
-            let first = execute_commands(host, std::slice::from_ref(&print_argv))?;
+            let final_print = commands.get(1).ok_or_else(|| {
+                refusal("restore-baseline helper plan missing its verification command")
+            })?;
+            ensure_shell_free(std::slice::from_ref(initial))?;
+            let first = execute_commands(host, std::slice::from_ref(initial))?;
             let current =
                 parse_launchctl_disabled_text(first.first().map(String::as_str).unwrap_or(""))?;
-            let commands = stage_core::helper::baseline_restore_commands(
+            let restore = stage_core::helper::baseline_restore_commands(
                 *uid,
                 &baseline.disabled_labels,
                 &current,
             );
-            ensure_shell_free(&commands)?;
+            ensure_shell_free(&restore)?;
             let mut outputs = first;
-            if !commands.is_empty() {
-                outputs.extend(execute_commands(host, &commands)?);
+            if !restore.is_empty() {
+                outputs.extend(execute_commands(host, &restore)?);
             }
-            let after_outputs = execute_commands(host, std::slice::from_ref(&print_argv))?;
+            let after_outputs = execute_commands(host, std::slice::from_ref(final_print))?;
             let observed = parse_launchctl_disabled_text(
                 after_outputs.first().map(String::as_str).unwrap_or(""),
             )?;
@@ -789,9 +783,8 @@ fn execute_baseline_op(
         HelperOp::VerifyBaseline { uid, .. } => {
             let path = baseline_path(state_dir, *uid);
             let baseline = read_baseline(&path)?;
-            let print_argv = launchctl_print_disabled_argv(*uid);
-            ensure_shell_free(std::slice::from_ref(&print_argv))?;
-            let outputs = execute_commands(host, &[print_argv])?;
+            ensure_shell_free(std::slice::from_ref(initial))?;
+            let outputs = execute_commands(host, std::slice::from_ref(initial))?;
             let observed =
                 parse_launchctl_disabled_text(outputs.first().map(String::as_str).unwrap_or(""))?;
             ensure_protected_labels_enabled(&observed).map_err(|message| anyhow!(message))?;
@@ -814,232 +807,9 @@ fn execute_baseline_op(
     }
 }
 
+/// Compatibility alias for the single canonical action builder in stage-core.
 pub fn underlying_commands(op: &HelperOp) -> Vec<Vec<String>> {
-    let mut commands: Vec<Vec<String>> = Vec::new();
-    match op {
-        HelperOp::CreateStageAccount {
-            account,
-            uid,
-            full_name,
-            admin,
-        } => {
-            let home = format!("/Users/{account}");
-            let uid_text = uid.to_string();
-            commands.push(os_argv(vec![
-                String::from("/usr/sbin/sysadminctl"),
-                String::from("-addUser"),
-                account.clone(),
-                String::from("-fullName"),
-                full_name.clone(),
-                String::from("-UID"),
-                uid_text,
-                String::from("-home"),
-                home.clone(),
-                String::from("-shell"),
-                String::from("/bin/zsh"),
-                String::from("-password"),
-                String::from("-"),
-            ]));
-            commands.push(os_argv(vec![
-                String::from("/usr/bin/dscl"),
-                String::from("."),
-                String::from("-create"),
-                home,
-                String::from("IsHidden"),
-                String::from("1"),
-            ]));
-            if *admin {
-                commands.push(os_argv(vec![
-                    String::from("/usr/sbin/dseditgroup"),
-                    String::from("-o"),
-                    String::from("edit"),
-                    String::from("-a"),
-                    account.clone(),
-                    String::from("-t"),
-                    String::from("user"),
-                    String::from("admin"),
-                ]));
-            }
-        }
-        HelperOp::RemoveStageAccount { account, .. } => {
-            commands.push(os_argv(vec![
-                String::from("/usr/sbin/sysadminctl"),
-                String::from("-deleteUser"),
-                account.clone(),
-                String::from("-secure"),
-            ]));
-            commands.push(os_argv(vec![
-                String::from("/usr/bin/dscl"),
-                String::from("."),
-                String::from("-delete"),
-                format!("/Users/{account}"),
-            ]));
-        }
-        HelperOp::SeedGoldenHome {
-            account,
-            uid,
-            profile_hash,
-            prelogin_disable_labels,
-        } => {
-            let home = format!("/Users/{account}");
-            commands.push(os_argv(vec![
-                String::from("/usr/bin/install"),
-                String::from("-d"),
-                String::from("-m"),
-                String::from("0750"),
-                String::from("-o"),
-                account.clone(),
-                home.clone(),
-            ]));
-            commands.push(os_argv(vec![
-                String::from("/usr/bin/xattr"),
-                String::from("-w"),
-                String::from("org.stage.profile"),
-                profile_hash.clone(),
-                home,
-            ]));
-            for label in prelogin_disable_labels {
-                commands.push(os_argv(vec![
-                    String::from("/bin/launchctl"),
-                    String::from("disable"),
-                    format!("gui/{uid}/{label}"),
-                ]));
-            }
-        }
-        HelperOp::ResetHomeFromGolden {
-            account,
-            golden_home_tag,
-            ..
-        } => {
-            let home = format!("/Users/{account}");
-            commands.push(os_argv(vec![
-                String::from("/usr/bin/ditto"),
-                format!("/Library/Application Support/Stage/golden/{golden_home_tag}"),
-                home.clone(),
-            ]));
-            commands.push(os_argv(vec![
-                String::from("/usr/sbin/chown"),
-                String::from("-R"),
-                format!("{account}:staff"),
-                home,
-            ]));
-        }
-        HelperOp::VerifyStageAccount { account, uid } => {
-            commands.push(os_argv(vec![
-                String::from("/usr/bin/id"),
-                String::from("-u"),
-                account.clone(),
-            ]));
-            commands.push(os_argv(vec![
-                String::from("/usr/bin/dscl"),
-                String::from("."),
-                String::from("-read"),
-                format!("/Users/{account}"),
-                String::from("UniqueID"),
-            ]));
-            commands.push(os_argv(vec![
-                String::from("/usr/bin/dscl"),
-                String::from("."),
-                String::from("-read"),
-                String::from("/Groups/admin"),
-                String::from("GroupMembership"),
-            ]));
-            if *uid < 502 {
-                commands.clear();
-            }
-        }
-        HelperOp::VerifyStageAccountAbsent { account, .. } => {
-            commands.push(os_argv(vec![
-                String::from("/usr/bin/dscl"),
-                String::from("."),
-                String::from("-list"),
-                String::from("/Users"),
-                String::from("UniqueID"),
-            ]));
-            commands.push(os_argv(vec![
-                String::from("/usr/bin/find"),
-                String::from("/Users"),
-                String::from("-maxdepth"),
-                String::from("1"),
-                String::from("-name"),
-                account.clone(),
-            ]));
-        }
-        HelperOp::VerifyGoldenHome {
-            account,
-            golden_home_tag,
-            ..
-        } => {
-            commands.push(os_argv(vec![
-                String::from("/bin/ls"),
-                String::from("-ld"),
-                format!("/Library/Application Support/Stage/golden/{golden_home_tag}"),
-            ]));
-            commands.push(os_argv(vec![
-                String::from("/bin/ls"),
-                String::from("-ld"),
-                format!("/Users/{account}"),
-            ]));
-        }
-        HelperOp::SnapshotBaseline { uid, .. }
-        | HelperOp::RestoreBaseline { uid, .. }
-        | HelperOp::VerifyBaseline { uid, .. } => {
-            commands.push(os_argv(vec![
-                String::from("/bin/launchctl"),
-                String::from("print-disabled"),
-                format!("gui/{uid}"),
-            ]));
-        }
-        HelperOp::LogoutStageSession { uid, .. } => {
-            commands.push(os_argv(vec![
-                String::from("/bin/launchctl"),
-                String::from("bootout"),
-                format!("gui/{uid}"),
-            ]));
-            commands.push(os_argv(vec![
-                String::from("/bin/ps"),
-                String::from("-axo"),
-                String::from("uid=,comm="),
-            ]));
-        }
-        HelperOp::ApplyFirewallRules {
-            uid,
-            allow_localhost_only,
-        } => {
-            let suffix = if *allow_localhost_only {
-                "localhost"
-            } else {
-                "open"
-            };
-            commands.push(os_argv(vec![
-                String::from("/sbin/pfctl"),
-                String::from("-a"),
-                format!("org.stage/{uid}"),
-                String::from("-f"),
-                format!("/etc/stage/pf/{uid}-{suffix}.conf"),
-            ]));
-            commands.push(os_argv(vec![
-                String::from("/sbin/pfctl"),
-                String::from("-E"),
-            ]));
-        }
-        HelperOp::SeedTccApproval {
-            account,
-            service,
-            bundle_id,
-            ..
-        } => {
-            let tcc_db =
-                format!("/Users/{account}/Library/Application Support/com.apple.TCC/TCC.db");
-            let sql = format!(
-                "INSERT OR REPLACE INTO access (service, client, client_type, auth_value, auth_reason, auth_version) VALUES ('{}', '{}', 0, 2, 2, 1)",
-                service.replace('\'', "''"),
-                bundle_id.replace('\'', "''")
-            );
-            commands.push(os_argv(vec![String::from("/usr/bin/sqlite3"), tcc_db, sql]));
-        }
-    }
-    commands
+    stage_core::helper::helper_actions(op).commands
 }
 
 pub fn ensure_shell_free_pub(commands: &[Vec<String>]) -> Result<()> {
@@ -1203,11 +973,11 @@ pub fn execute_channel_op(
             | HelperOp::RestoreBaseline { .. }
             | HelperOp::VerifyBaseline { .. }
     ) {
-        return execute_baseline_op(host, op, state_dir, now_unix);
+        return execute_baseline_op(host, op, plan, state_dir, now_unix);
     }
-    let commands = underlying_commands(op);
-    ensure_shell_free(&commands)?;
-    let outputs = execute_commands(host, &commands)?;
+    let commands = &plan.details.commands;
+    ensure_shell_free(commands)?;
+    let outputs = execute_commands(host, commands)?;
     validate_execution(op, &outputs)?;
     Ok((outputs, plan.summary.clone()))
 }

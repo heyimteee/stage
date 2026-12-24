@@ -44,6 +44,9 @@ pub struct ConsoleIdentity {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct HelperPlanDetails {
+    /// Exact shell-free command argv list the helper executes for this operation.
+    #[serde(default)]
+    pub commands: Vec<Vec<String>>,
     pub users: Vec<String>,
     pub files: Vec<String>,
     pub launchd_labels: Vec<String>,
@@ -534,6 +537,15 @@ impl HelperApprovalRequest {
             "    privileges: {}\n",
             joined(&self.effects.privileges)
         ));
+        if !self.effects.commands.is_empty() {
+            out.push_str("    commands:\n");
+            for command in &self.effects.commands {
+                out.push_str(&format!(
+                    "      {}\n",
+                    escape(&serde_json::to_string(command).unwrap_or_else(|_| String::from("[]")))
+                ));
+            }
+        }
         out.push_str(&format!(
             "  argv: {}\n",
             escape(&serde_json::to_string(&self.argv).unwrap_or_else(|_| String::from("[]")))
@@ -1212,7 +1224,7 @@ fn build_helper_plan(
         ),
     };
 
-    let details = plan_details(&op);
+    let details = helper_actions(&op);
     Ok(HelperPlan {
         op,
         approval_id,
@@ -1223,12 +1235,57 @@ fn build_helper_plan(
     })
 }
 
-pub fn plan_details(op: &HelperOp) -> HelperPlanDetails {
+/// ONE canonical concrete action builder for a validated helper operation: every command argv,
+/// file path and launchctl target is produced here together. The helper executes
+/// `details.commands`, and plan/dry-run/approval rendering consume the same `HelperPlanDetails`.
+pub fn helper_actions(op: &HelperOp) -> HelperPlanDetails {
     let mut details = HelperPlanDetails::default();
     match op {
-        HelperOp::CreateStageAccount { account, admin, .. } => {
+        HelperOp::CreateStageAccount {
+            account,
+            uid,
+            full_name,
+            admin,
+        } => {
+            let home = format!("/Users/{account}");
+            let uid_text = uid.to_string();
+            details.commands.push(vec![
+                String::from("/usr/sbin/sysadminctl"),
+                String::from("-addUser"),
+                account.clone(),
+                String::from("-fullName"),
+                full_name.clone(),
+                String::from("-UID"),
+                uid_text,
+                String::from("-home"),
+                home.clone(),
+                String::from("-shell"),
+                String::from("/bin/zsh"),
+                String::from("-password"),
+                String::from("-"),
+            ]);
+            details.commands.push(vec![
+                String::from("/usr/bin/dscl"),
+                String::from("."),
+                String::from("-create"),
+                home.clone(),
+                String::from("IsHidden"),
+                String::from("1"),
+            ]);
+            if *admin {
+                details.commands.push(vec![
+                    String::from("/usr/sbin/dseditgroup"),
+                    String::from("-o"),
+                    String::from("edit"),
+                    String::from("-a"),
+                    account.clone(),
+                    String::from("-t"),
+                    String::from("user"),
+                    String::from("admin"),
+                ]);
+            }
             details.users.push(account.clone());
-            details.files.push(format!("/Users/{account}"));
+            details.files.push(home);
             details
                 .privileges
                 .push(String::from("root helper (account create)"));
@@ -1243,30 +1300,59 @@ pub fn plan_details(op: &HelperOp) -> HelperPlanDetails {
             }
         }
         HelperOp::RemoveStageAccount { account, .. } => {
+            let home = format!("/Users/{account}");
+            details.commands.push(vec![
+                String::from("/usr/sbin/sysadminctl"),
+                String::from("-deleteUser"),
+                account.clone(),
+                String::from("-secure"),
+            ]);
+            details.commands.push(vec![
+                String::from("/usr/bin/dscl"),
+                String::from("."),
+                String::from("-delete"),
+                home.clone(),
+            ]);
             details.users.push(account.clone());
-            details.files.push(format!("/Users/{account}"));
-            details
-                .files
-                .push(String::from("/Library/Application Support/Stage/golden"));
+            details.files.push(home);
             details.privileges.push(String::from(
                 "root helper (account removal, requires approval)",
             ));
         }
         HelperOp::SeedGoldenHome {
             account,
+            uid,
+            profile_hash,
             prelogin_disable_labels,
-            ..
         } => {
-            details.users.push(account.clone());
-            details.files.push(format!("/Users/{account}"));
-            details
-                .files
-                .push(String::from("/Library/Application Support/Stage/golden"));
+            let home = format!("/Users/{account}");
+            details.commands.push(vec![
+                String::from("/usr/bin/install"),
+                String::from("-d"),
+                String::from("-m"),
+                String::from("0750"),
+                String::from("-o"),
+                account.clone(),
+                home.clone(),
+            ]);
+            details.commands.push(vec![
+                String::from("/usr/bin/xattr"),
+                String::from("-w"),
+                String::from("org.stage.profile"),
+                profile_hash.clone(),
+                home.clone(),
+            ]);
             for label in prelogin_disable_labels {
-                details
-                    .launchd_labels
-                    .push(format!("gui/{account}/{label}"));
+                let target = format!("gui/{uid}/{label}");
+                details.commands.push(vec![
+                    String::from("/bin/launchctl"),
+                    String::from("disable"),
+                    target.clone(),
+                ]);
+                details.launchd_labels.push(target);
             }
+            details.users.push(account.clone());
+            details.files.push(home);
             details
                 .privileges
                 .push(String::from("root helper (golden home layout)"));
@@ -1276,23 +1362,71 @@ pub fn plan_details(op: &HelperOp) -> HelperPlanDetails {
             golden_home_tag,
             ..
         } => {
+            let home = format!("/Users/{account}");
+            let golden = format!("/Library/Application Support/Stage/golden/{golden_home_tag}");
+            details.commands.push(vec![
+                String::from("/usr/bin/ditto"),
+                golden.clone(),
+                home.clone(),
+            ]);
+            details.commands.push(vec![
+                String::from("/usr/sbin/chown"),
+                String::from("-R"),
+                format!("{account}:staff"),
+                home.clone(),
+            ]);
             details.users.push(account.clone());
-            details.files.push(format!("/Users/{account}"));
-            details.files.push(format!(
-                "/Library/Application Support/Stage/golden/{golden_home_tag}"
-            ));
+            details.files.push(home);
+            details.files.push(golden);
             details
                 .privileges
                 .push(String::from("root helper (golden home restore)"));
         }
-        HelperOp::VerifyStageAccount { account, .. } => {
+        HelperOp::VerifyStageAccount { account, uid } => {
+            let home = format!("/Users/{account}");
+            if *uid >= 502 {
+                details.commands.push(vec![
+                    String::from("/usr/bin/id"),
+                    String::from("-u"),
+                    account.clone(),
+                ]);
+                details.commands.push(vec![
+                    String::from("/usr/bin/dscl"),
+                    String::from("."),
+                    String::from("-read"),
+                    home.clone(),
+                    String::from("UniqueID"),
+                ]);
+                details.commands.push(vec![
+                    String::from("/usr/bin/dscl"),
+                    String::from("."),
+                    String::from("-read"),
+                    String::from("/Groups/admin"),
+                    String::from("GroupMembership"),
+                ]);
+            }
             details.users.push(account.clone());
-            details.files.push(format!("/Users/{account}"));
+            details.files.push(home);
             details
                 .privileges
                 .push(String::from("read-only account probe"));
         }
         HelperOp::VerifyStageAccountAbsent { account, .. } => {
+            details.commands.push(vec![
+                String::from("/usr/bin/dscl"),
+                String::from("."),
+                String::from("-list"),
+                String::from("/Users"),
+                String::from("UniqueID"),
+            ]);
+            details.commands.push(vec![
+                String::from("/usr/bin/find"),
+                String::from("/Users"),
+                String::from("-maxdepth"),
+                String::from("1"),
+                String::from("-name"),
+                account.clone(),
+            ]);
             details.users.push(account.clone());
             details.files.push(format!("/Users/{account}"));
             details
@@ -1304,58 +1438,131 @@ pub fn plan_details(op: &HelperOp) -> HelperPlanDetails {
             golden_home_tag,
             ..
         } => {
+            let home = format!("/Users/{account}");
+            let golden = format!("/Library/Application Support/Stage/golden/{golden_home_tag}");
+            details.commands.push(vec![
+                String::from("/bin/ls"),
+                String::from("-ld"),
+                golden.clone(),
+            ]);
+            details.commands.push(vec![
+                String::from("/bin/ls"),
+                String::from("-ld"),
+                home.clone(),
+            ]);
             details.users.push(account.clone());
-            details.files.push(format!("/Users/{account}"));
-            details.files.push(format!(
-                "/Library/Application Support/Stage/golden/{golden_home_tag}"
-            ));
+            details.files.push(home);
+            details.files.push(golden);
             details
                 .privileges
                 .push(String::from("read-only golden-home probe"));
         }
-        HelperOp::SnapshotBaseline { uid, .. }
-        | HelperOp::RestoreBaseline { uid, .. }
-        | HelperOp::VerifyBaseline { uid, .. } => {
+        HelperOp::SnapshotBaseline { uid, .. } => {
+            details.commands.push(vec![
+                String::from("/bin/launchctl"),
+                String::from("print-disabled"),
+                format!("gui/{uid}"),
+            ]);
+            details.launchd_labels.push(format!("gui/{uid}"));
             details
-                .launchd_labels
-                .push(format!("gui/{uid}/* (protected labels verified enabled)"));
+                .privileges
+                .push(String::from("root helper (baseline)"));
+        }
+        HelperOp::RestoreBaseline { uid, .. } => {
+            let print = vec![
+                String::from("/bin/launchctl"),
+                String::from("print-disabled"),
+                format!("gui/{uid}"),
+            ];
+            details.commands.push(print.clone());
+            details.commands.push(print);
+            details.launchd_labels.push(format!("gui/{uid}"));
+            details
+                .privileges
+                .push(String::from("root helper (baseline)"));
+        }
+        HelperOp::VerifyBaseline { uid, .. } => {
+            details.commands.push(vec![
+                String::from("/bin/launchctl"),
+                String::from("print-disabled"),
+                format!("gui/{uid}"),
+            ]);
+            details.launchd_labels.push(format!("gui/{uid}"));
             details
                 .privileges
                 .push(String::from("root helper (baseline)"));
         }
         HelperOp::LogoutStageSession { account, uid } => {
+            details.commands.push(vec![
+                String::from("/bin/launchctl"),
+                String::from("bootout"),
+                format!("gui/{uid}"),
+            ]);
+            details.commands.push(vec![
+                String::from("/bin/ps"),
+                String::from("-axo"),
+                String::from("uid=,comm="),
+            ]);
             details.users.push(account.clone());
-            details
-                .launchd_labels
-                .push(format!("gui/{uid} (stage session only)"));
+            details.launchd_labels.push(format!("gui/{uid}"));
             details
                 .privileges
                 .push(String::from("root helper (uid-scoped session logout)"));
         }
-        HelperOp::ApplyFirewallRules { uid, .. } => {
+        HelperOp::ApplyFirewallRules {
+            uid,
+            allow_localhost_only,
+        } => {
+            let suffix = if *allow_localhost_only {
+                "localhost"
+            } else {
+                "open"
+            };
+            let conf = format!("/etc/stage/pf/{uid}-{suffix}.conf");
+            details.commands.push(vec![
+                String::from("/sbin/pfctl"),
+                String::from("-a"),
+                format!("org.stage/{uid}"),
+                String::from("-f"),
+                conf.clone(),
+            ]);
             details
-                .files
-                .push(format!("/etc/stage/pf/{uid}-localhost.conf"));
+                .commands
+                .push(vec![String::from("/sbin/pfctl"), String::from("-E")]);
+            details.files.push(conf);
             details
                 .privileges
                 .push(String::from("root helper (pf localhost rules)"));
         }
         HelperOp::SeedTccApproval {
-            account, service, ..
+            account,
+            service,
+            bundle_id,
+            ..
         } => {
+            let tcc_db =
+                format!("/Users/{account}/Library/Application Support/com.apple.TCC/TCC.db");
+            let sql = format!(
+                "INSERT OR REPLACE INTO access (service, client, client_type, auth_value, auth_reason, auth_version) VALUES ('{}', '{}', 0, 2, 2, 1)",
+                service.replace('\'', "''"),
+                bundle_id.replace('\'', "''")
+            );
+            details
+                .commands
+                .push(vec![String::from("/usr/bin/sqlite3"), tcc_db.clone(), sql]);
             details.users.push(account.clone());
-            details.files.push(format!(
-                "/Users/{account}/Library/Application Support/com.apple.TCC/TCC.db"
+            details.files.push(tcc_db);
+            details.privileges.push(format!(
+                "root helper (TCC seed {service}, requires approval)"
             ));
-            details
-                .launchd_labels
-                .push(format!("TCC service {service} (stage user db only)"));
-            details
-                .privileges
-                .push(String::from("root helper (TCC seed, requires approval)"));
         }
     }
     details
+}
+
+/// Backwards-compatible wrapper around [`helper_actions`] (same canonical action list).
+pub fn plan_details(op: &HelperOp) -> HelperPlanDetails {
+    helper_actions(op)
 }
 
 #[cfg(test)]

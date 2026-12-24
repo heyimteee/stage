@@ -12,7 +12,7 @@ use std::process::ExitCode;
 use stage_core::helper::{parse_helper_op_args, preview_helper_op};
 use stage_helper::{
     ensure_shell_free_pub as ensure_shell_free, failure, print_dry_run_plan, serve_channel,
-    underlying_commands, HelperConfig, HelperFailure, HelperHost, SystemHost,
+    HelperConfig, HelperFailure, HelperHost, SystemHost,
 };
 
 #[derive(Parser, Debug)]
@@ -77,9 +77,9 @@ fn run_one_shot(cli: Cli) -> Result<i32> {
     let console = host.console()?;
     let plan =
         preview_helper_op(op, host.now_unix(), Some(&console)).map_err(anyhow::Error::new)?;
-    let commands = underlying_commands(&plan.op);
-    ensure_shell_free(&commands)?;
-    print_dry_run_plan(cli.json, &plan, &commands)?;
+    let commands = &plan.details.commands;
+    ensure_shell_free(commands)?;
+    print_dry_run_plan(cli.json, &plan, commands)?;
     Ok(0)
 }
 

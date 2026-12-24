@@ -1386,6 +1386,178 @@ fn bounded_channel_reads_reject_oversize_and_socket_is_owner_only() {
 }
 
 #[test]
+fn every_op_rendered_actions_equal_executor_commands_and_approval_render() {
+    use stage_core::helper::{
+        helper_actions, preview_helper_op, HelperApprovalRequest, HelperBaselineRecord,
+    };
+
+    let account = String::from("stageaccount");
+    let uid = 502u32;
+    let now = 1_000u64;
+    let ops = vec![
+        HelperOp::CreateStageAccount {
+            account: account.clone(),
+            uid,
+            full_name: String::from("Stage Account"),
+            admin: false,
+        },
+        HelperOp::CreateStageAccount {
+            account: account.clone(),
+            uid,
+            full_name: String::from("Stage Account"),
+            admin: true,
+        },
+        HelperOp::RemoveStageAccount {
+            account: account.clone(),
+            uid,
+        },
+        HelperOp::SeedGoldenHome {
+            account: account.clone(),
+            uid,
+            profile_hash: String::from("abc123"),
+            prelogin_disable_labels: vec![String::from("com.example.prelogin")],
+        },
+        HelperOp::ResetHomeFromGolden {
+            account: account.clone(),
+            uid,
+            golden_home_tag: String::from("golden-1"),
+        },
+        HelperOp::VerifyStageAccount {
+            account: account.clone(),
+            uid,
+        },
+        HelperOp::VerifyStageAccountAbsent {
+            account: account.clone(),
+            uid,
+        },
+        HelperOp::VerifyGoldenHome {
+            account: account.clone(),
+            uid,
+            golden_home_tag: String::from("golden-1"),
+        },
+        HelperOp::SnapshotBaseline {
+            account: account.clone(),
+            uid,
+        },
+        HelperOp::RestoreBaseline {
+            account: account.clone(),
+            uid,
+        },
+        HelperOp::VerifyBaseline {
+            account: account.clone(),
+            uid,
+        },
+        HelperOp::LogoutStageSession {
+            account: account.clone(),
+            uid,
+        },
+        HelperOp::ApplyFirewallRules {
+            uid,
+            allow_localhost_only: true,
+        },
+        HelperOp::ApplyFirewallRules {
+            uid,
+            allow_localhost_only: false,
+        },
+        HelperOp::SeedTccApproval {
+            account: account.clone(),
+            uid,
+            service: String::from("screen_capture"),
+            bundle_id: String::from("com.example.app"),
+        },
+    ];
+    let root = short_root("actions-match");
+    for (index, op) in ops.into_iter().enumerate() {
+        let plan = preview_helper_op(op.clone(), now, None).expect("preview");
+        let actions = helper_actions(&op);
+        assert_eq!(
+            plan.details, actions,
+            "details must be the shared action list: {op:?}"
+        );
+        match &op {
+            HelperOp::SeedGoldenHome { uid, .. } => {
+                assert_eq!(
+                    plan.details.launchd_labels,
+                    vec![format!("gui/{uid}/com.example.prelogin")],
+                    "seed labels must render the executed uid domain"
+                );
+            }
+            HelperOp::ApplyFirewallRules {
+                uid,
+                allow_localhost_only,
+            } => {
+                let suffix = if *allow_localhost_only {
+                    "localhost"
+                } else {
+                    "open"
+                };
+                assert_eq!(
+                    plan.details.files,
+                    vec![format!("/etc/stage/pf/{uid}-{suffix}.conf")]
+                );
+            }
+            _ => {}
+        }
+
+        let state_dir = root.join(format!("case-{index}-state"));
+        stage_platform::store::create_private_dir_checked(
+            &state_dir,
+            stage_platform::unix::current_uid().unwrap(),
+        )
+        .unwrap();
+        let host = FakeHost::new(true, 0);
+        host.add_account("consoleowner", 501, false);
+        if matches!(op, HelperOp::VerifyStageAccount { .. }) {
+            host.add_account(&account, uid, false);
+        }
+        host.override_command(
+            "/bin/ls",
+            "-ld",
+            CommandOutput::succeed("-rwxr-xr-x 1 root wheel 0 Jan 1 00:00 /path\n"),
+        );
+        host.override_command("/bin/ps", "-axo", CommandOutput::succeed("0 /sbin/init\n"));
+        if matches!(
+            op,
+            HelperOp::RestoreBaseline { .. } | HelperOp::VerifyBaseline { .. }
+        ) {
+            let record = HelperBaselineRecord {
+                schema_version: 1,
+                uid,
+                disabled_labels: Vec::new(),
+                snapshot_at_unix: now,
+            };
+            std::fs::write(
+                state_dir.join(format!("baseline-{uid}.json")),
+                serde_json::to_string_pretty(&record).unwrap(),
+            )
+            .unwrap();
+        }
+        stage_helper::execute_channel_op(&host, &op, &plan, &state_dir, now)
+            .unwrap_or_else(|error| panic!("execute {op:?}: {error:#}"));
+        let executed = host.commands();
+        assert_eq!(
+            executed, plan.details.commands,
+            "rendered command actions must equal executor commands for {op:?}"
+        );
+        let request = HelperApprovalRequest::from_plan(&op, &plan, now);
+        let rendered = request.render_summary();
+        for file in &plan.details.files {
+            assert!(
+                rendered.contains(file),
+                "approval render missing file {file} for {op:?}: {rendered}"
+            );
+        }
+        for label in &plan.details.launchd_labels {
+            assert!(
+                rendered.contains(label),
+                "approval render missing label {label} for {op:?}: {rendered}"
+            );
+        }
+    }
+    cleanup(&root);
+}
+
+#[test]
 fn helper_plan_and_execute_work_over_inprocess_channel_without_spawning_server() {
     let root = short_root("inproc");
     let config = test_config(&root);
