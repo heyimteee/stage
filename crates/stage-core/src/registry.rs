@@ -439,7 +439,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("stage-registry-cfg-{}", std::process::id()));
         let cfg = Config {
             mac: crate::config::Mac {
-                ssh_host: String::from("macbook"),
+                ssh_host: Some(String::from("macbook")),
                 vnc_host: String::from("127.0.0.1"),
                 vnc_port: 5900,
                 console_user: String::from("alice"),
@@ -461,7 +461,6 @@ mod tests {
                 prelogin_disable_labels: Vec::new(),
                 viewer_grace_ms: None,
                 install_layout: None,
-                legacy_v0: false,
             },
             shadow: crate::config::ShadowConfig::default(),
         };

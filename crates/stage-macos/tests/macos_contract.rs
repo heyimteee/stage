@@ -985,7 +985,7 @@ fn stage_logout_uses_scoped_helper_channel_and_never_osascript() {
 fn legacy_config_maps_lifecycle_fields_without_environment_selection() {
     let config = stage_core::Config {
         mac: stage_core::config::Mac {
-            ssh_host: String::from("labhost"),
+            ssh_host: Some(String::from("labhost")),
             vnc_host: String::from("127.0.0.1"),
             vnc_port: 5900,
             console_user: String::from("consoleuser"),
@@ -1014,7 +1014,6 @@ fn legacy_config_maps_lifecycle_fields_without_environment_selection() {
             install_layout: Some(String::from(
                 "/Library/PrivilegedHelperTools/io.stage/stage-install.layout.json",
             )),
-            legacy_v0: false,
         },
         shadow: stage_core::config::ShadowConfig::default(),
     };

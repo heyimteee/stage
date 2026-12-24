@@ -5,12 +5,23 @@ use crate::{Error, Result};
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Config {
+    /// Remote-controller transport settings. Absent (or without `ssh_host`) selects local v2.
+    #[serde(default)]
     pub mac: Mac,
     pub stage: Stage,
     /// Shadow stage policy (off by default). Older stage.toml files without a `[shadow]`
     /// section still load through serde's default.
     #[serde(default)]
     pub shadow: ShadowConfig,
+}
+
+/// Explicit host topology decision derived only from host config, never from daemon reachability.
+/// A `[mac].ssh_host` selects the legacy Linux-to-Mac remote-controller transport for commands
+/// that use it; its absence selects the local v2 daemon topology.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostTopology {
+    LocalV2,
+    RemoteControllerV0,
 }
 
 /// Shadow stage policy. Shadow is off until both `enabled = true` and a per-run consent of at
@@ -50,14 +61,37 @@ fn default_heartbeat_timeout_secs() -> u64 {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Mac {
-    pub ssh_host: String,
+    /// Present selects remote-controller (v0 SSH transport) topology.
+    #[serde(default)]
+    pub ssh_host: Option<String>,
+    #[serde(default)]
     pub vnc_host: String,
     #[serde(default = "default_vnc_port")]
     pub vnc_port: u16,
+    #[serde(default)]
     pub console_user: String,
     /// Relative to the console user's home on the Mac.
     #[serde(default = "default_lab_dir")]
     pub lab_dir: String,
+}
+
+impl Default for Mac {
+    fn default() -> Self {
+        Self {
+            ssh_host: None,
+            vnc_host: String::new(),
+            vnc_port: default_vnc_port(),
+            console_user: String::new(),
+            lab_dir: default_lab_dir(),
+        }
+    }
+}
+
+impl Mac {
+    /// Present configured SSH target, or None for local v2 topology.
+    pub fn ssh_target(&self) -> Option<&str> {
+        self.ssh_host.as_deref()
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -96,11 +130,6 @@ pub struct Stage {
     /// Absolute path to the root-owned install layout JSON used by installer trust checks.
     #[serde(default)]
     pub install_layout: Option<String>,
-    /// Explicit opt-in for the legacy Linux-to-Mac v0 fallback paths when the v2 daemon is
-    /// absent. Off by default so v2 commands fail with `daemon.unavailable` instead of silently
-    /// running legacy SSH/script-event flows.
-    #[serde(default)]
-    pub legacy_v0: bool,
 }
 
 fn validate_safe_token(name: &str, value: &str) -> Result<()> {
@@ -140,11 +169,44 @@ fn default_lab_dir() -> String {
 }
 
 impl Config {
+    pub fn host_topology(&self) -> HostTopology {
+        if self.mac.ssh_host.is_some() {
+            HostTopology::RemoteControllerV0
+        } else {
+            HostTopology::LocalV2
+        }
+    }
+
     pub fn validate(&self) -> Result<()> {
-        if self.stage.account == self.mac.console_user {
-            return Err(Error::Config(
-                "stage.account must differ from mac.console_user".into(),
-            ));
+        if self.host_topology() == HostTopology::RemoteControllerV0 {
+            if self
+                .mac
+                .ssh_host
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or_default()
+                .is_empty()
+            {
+                return Err(Error::Config(
+                    "mac.ssh_host must not be empty when [mac] selects remote-controller topology"
+                        .into(),
+                ));
+            }
+            if self.mac.vnc_host.trim().is_empty() {
+                return Err(Error::Config(
+                    "mac.vnc_host is required for remote-controller topology".into(),
+                ));
+            }
+            if self.mac.console_user.trim().is_empty() {
+                return Err(Error::Config(
+                    "mac.console_user is required for remote-controller topology".into(),
+                ));
+            }
+            if self.stage.account == self.mac.console_user {
+                return Err(Error::Config(
+                    "stage.account must differ from mac.console_user".into(),
+                ));
+            }
         }
         if self.stage.uid < 502 {
             return Err(Error::Config(
@@ -288,5 +350,35 @@ install_layout = \"/Library/PrivilegedHelperTools/io.stage/stage-install.layout.
                 "case must fail validation: {invalid}"
             );
         }
+    }
+
+    #[test]
+    fn topology_is_derived_explicitly_from_ssh_host_presence_not_a_flag() {
+        let remote: Config = toml::from_str(OLD).expect("remote config");
+        assert_eq!(remote.host_topology(), HostTopology::RemoteControllerV0);
+        assert!(remote.mac.ssh_target().is_some());
+        remote.validate().expect("remote config validates");
+
+        let local_text = r#"
+[stage]
+name = "demo"
+account = "stage-user"
+uid = 502
+secret_file = "~/.secret"
+shared = "/Users/Shared/demo-lab"
+evidence = "~/.stage/evidence"
+legacy_v0 = true
+"#;
+        let local: Config = toml::from_str(local_text).expect("local config");
+        assert_eq!(local.host_topology(), HostTopology::LocalV2);
+        assert!(local.mac.ssh_target().is_none());
+        local.validate().expect("local config validates");
+
+        let mut invalid: Config = toml::from_str(OLD).expect("remote config");
+        invalid.mac.ssh_host = Some(String::new());
+        assert!(invalid.validate().is_err());
+        let mut missing_vnc: Config = toml::from_str(OLD).expect("remote config");
+        missing_vnc.mac.vnc_host.clear();
+        assert!(missing_vnc.validate().is_err());
     }
 }

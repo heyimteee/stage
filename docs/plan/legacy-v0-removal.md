@@ -1,10 +1,13 @@
 # Legacy v0 Linux-to-Mac fallback removal tracker
 
-The legacy v0 paths remain only when `[stage].legacy_v0 = true` is explicitly set in the host
-config; otherwise v2 commands return canonical `daemon.unavailable` when `staged` is not running
-(`crates/stage/src/main.rs` gates all post-local-config v0 fallbacks behind this flag).
-Remove these paths (and ratchet `crates/stage-policy/baseline/console-session-invocation.toml`
-to zero) after v2 lab acceptance:
+Host topology is an explicit typed decision derived only from config, never from daemon
+reachability: `[mac].ssh_host` present selects remote-controller (v0 SSH transport) for
+transport/lifecycle commands (`up/down/exec/status`, etc.); absence selects local v2. Local v2
+commands with no daemon return canonical `daemon.unavailable`, and local-daemon-only operations
+(`runs`, `logs`, `selftest`, `daemon`) under a remote-controller config return canonical
+`config.option_conflict`. There is no `[stage].legacy_v0` flag; unknown config keys do not
+select topology. Remove these paths (and ratchet
+`crates/stage-policy/baseline/console-session-invocation.toml` to zero) after v2 lab acceptance:
 
 - `crates/stage/src/main.rs` legacy `stage down`/up/login/logout flows using `stage_core::mac`
   SSH jobs and `osascript` loginwindow `aevtrlgo` events (policy baseline `console-session-invocation`).

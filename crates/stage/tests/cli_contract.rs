@@ -1202,13 +1202,51 @@ fn existing_v0_profile_commands_still_work() {
     cleanup(&root);
 }
 
-#[test]
-fn v2_cli_without_daemon_returns_daemon_unavailable_unless_legacy_explicitly_selected() {
-    let root = temp_root("v0-gate");
-    let config = root.join("stage.toml");
+fn write_fake_remote_tools(root: &Path) -> (PathBuf, PathBuf, String) {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = root.join("fake-bin");
+    fs::create_dir_all(&bin).expect("fake bin");
+    let log = root.join("remote-calls.log");
     fs::write(
-        &config,
-        r#"
+        bin.join("ssh"),
+        r#"#!/bin/sh
+printf 'ssh %s\n' "$*" >> "$STAGE_FAKE_REMOTE_LOG"
+IFS= read -r input || input=""
+case "$input" in
+  *"stage-session"*) printf '0\n' ;;
+  *"report "*) printf '{"windows":0,"problems":[],"console_input_windows":0,"verdict":"clean"}\n' ;;
+  *"snap "*) printf '{"ok":true}\n' ;;
+  *"diff "*) printf '{"changes":[]}\n' ;;
+  *"watch-alive"*) printf '1\n' ;;
+  *) printf '' ;;
+esac
+exit 0
+"#,
+    )
+    .expect("fake ssh");
+    fs::write(
+        bin.join("osascript"),
+        r#"#!/bin/sh
+printf 'osascript %s\n' "$*" >> "$STAGE_FAKE_REMOTE_LOG"
+printf '0\n'
+"#,
+    )
+    .expect("fake osascript");
+    for name in ["ssh", "osascript"] {
+        let path = bin.join(name);
+        let mut permissions = fs::metadata(&path).expect("metadata").permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&path, permissions).expect("chmod fake tool");
+    }
+    let path_value = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    (bin, log.clone(), path_value)
+}
+
+const REMOTE_CONTROLLER_CONFIG: &str = r#"
 [mac]
 ssh_host = "labhost"
 vnc_host = "127.0.0.1"
@@ -1223,42 +1261,130 @@ uid = 502
 secret_file = "~/.secret"
 shared = "/Users/Shared/stage"
 evidence = "~/.stage/evidence"
-"#,
-    )
-    .unwrap();
+"#;
+
+const LOCAL_V2_CONFIG: &str = r#"
+[stage]
+name = "demo"
+account = "stageaccount"
+uid = 502
+secret_file = "~/.secret"
+shared = "/Users/Shared/stage"
+evidence = "~/.stage/evidence"
+"#;
+
+#[test]
+fn v0_style_config_routes_lifecycle_commands_to_v0_without_a_daemon() {
+    let root = temp_root("v0-routing");
+    let (_bin, log, path_value) = write_fake_remote_tools(&root);
+    let config = root.join("stage.toml");
+    fs::write(&config, REMOTE_CONTROLLER_CONFIG).unwrap();
     let config_text = config.to_string_lossy().into_owned();
-    let (code, value, _stdout, _stderr) = run_with_env(
-        &root,
-        &["down", "--json"],
-        &[("STAGE_CONFIG", &config_text)],
-    );
-    assert_ne!(code, 0);
-    assert_eq!(value["ok"], false, "{value}");
-    assert_eq!(value["errors"][0]["code"], "daemon.unavailable", "{value}");
-    assert!(
-        value["errors"][0]["message"]
-            .as_str()
-            .unwrap_or("")
-            .contains("staged daemon is not running"),
-        "{value}"
+    let log_text = log.to_string_lossy().into_owned();
+    let envs = vec![
+        ("STAGE_CONFIG", config_text.as_str()),
+        ("PATH", path_value.as_str()),
+        ("STAGE_FAKE_REMOTE_LOG", log_text.as_str()),
+    ];
+
+    let (status_code, status_value, status_stdout, status_stderr) =
+        run_with_env(&root, &["status", "--json"], &envs);
+    assert_eq!(status_code, 0, "{status_stdout} {status_stderr}");
+    assert_eq!(status_value["stage"], "demo", "{status_value}");
+
+    let (exec_code, exec_value, exec_stdout, exec_stderr) =
+        run_with_env(&root, &["exec", "--json", "--", "echo hi"], &envs);
+    assert_eq!(exec_code, 0, "{exec_stdout} {exec_stderr}");
+    assert_eq!(exec_value["ok"], true, "{exec_value}");
+
+    let (down_code, down_value, down_stdout, down_stderr) =
+        run_with_env(&root, &["down", "--json"], &envs);
+    assert_eq!(down_code, 0, "{down_stdout} {down_stderr}");
+    assert!(down_value["before"].is_object(), "{down_value}");
+
+    let (up_code, _up_value, up_stdout, up_stderr) = run_with_env(&root, &["up", "--json"], &envs);
+    assert_ne!(
+        up_code, 2,
+        "up must route to v0, not a config error: {up_stdout} {up_stderr}"
     );
 
-    // Explicit legacy opt-in is represented in config and documented in one tracker.
-    let legacy_config = fs::read_to_string(&config).unwrap() + "\n# explicit legacy selection\n";
-    let legacy = legacy_config.replace(
+    let calls = fs::read_to_string(&log).expect("remote calls log");
+    assert!(calls.contains("ssh -o BatchMode=yes labhost"), "{calls}");
+    assert!(
+        !calls.contains("osascript"),
+        "remote-controller v0 must not call osascript locally: {calls}"
+    );
+    cleanup(&root);
+}
+
+#[test]
+fn local_v2_config_without_daemon_returns_daemon_unavailable_and_never_runs_remote_tools() {
+    let root = temp_root("local-v2-routing");
+    let (_bin, log, path_value) = write_fake_remote_tools(&root);
+    let config = root.join("stage.toml");
+    fs::write(&config, LOCAL_V2_CONFIG).unwrap();
+    let config_text = config.to_string_lossy().into_owned();
+    let log_text = log.to_string_lossy().into_owned();
+    let envs = vec![
+        ("STAGE_CONFIG", config_text.as_str()),
+        ("PATH", path_value.as_str()),
+        ("STAGE_FAKE_REMOTE_LOG", log_text.as_str()),
+    ];
+    for args in [
+        vec!["up", "--json"],
+        vec!["down", "--json"],
+        vec!["exec", "--json", "--", "echo hi"],
+        vec!["status", "--json"],
+    ] {
+        let (code, value, stdout, stderr) = run_with_env(&root, &args, &envs);
+        assert_eq!(code, 6, "{args:?}: {stdout} {stderr}");
+        assert_eq!(value["ok"], false, "{args:?}: {value}");
+        assert_eq!(
+            value["errors"][0]["code"], "daemon.unavailable",
+            "{args:?}: {value}"
+        );
+    }
+    assert!(
+        !log.exists() || fs::read_to_string(&log).unwrap().trim().is_empty(),
+        "local v2 missing daemon must never spawn ssh/osascript"
+    );
+
+    // A removed/unknown legacy flag is not a topology selector: only ssh_host presence is.
+    let legacy = LOCAL_V2_CONFIG.replace(
         "evidence = \"~/.stage/evidence\"",
         "evidence = \"~/.stage/evidence\"\nlegacy_v0 = true",
     );
     fs::write(&config, legacy).unwrap();
-    let (legacy_code, legacy_value, _stdout, _stderr) = run_with_env(
-        &root,
-        &["modes", "--json"],
-        &[("STAGE_CONFIG", &config_text)],
-    );
-    // Local v2 commands still work with a legacy-opt-in config; the v0 gate only applies to
-    // daemon-dependent fallback paths.
-    assert_eq!(legacy_code, 0, "{legacy_value}");
-    assert_eq!(legacy_value["ok"], true);
+    let (code, value, stdout, stderr) = run_with_env(&root, &["down", "--json"], &envs);
+    assert_eq!(code, 6, "{stdout} {stderr}");
+    assert_eq!(value["errors"][0]["code"], "daemon.unavailable", "{value}");
+    assert!(!log.exists() || fs::read_to_string(&log).unwrap().trim().is_empty());
+    cleanup(&root);
+}
+
+#[test]
+fn remote_controller_config_rejects_local_daemon_only_commands_with_config_conflict() {
+    let root = temp_root("remote-daemon-conflict");
+    let (_bin, log, path_value) = write_fake_remote_tools(&root);
+    let config = root.join("stage.toml");
+    fs::write(&config, REMOTE_CONTROLLER_CONFIG).unwrap();
+    let config_text = config.to_string_lossy().into_owned();
+    let log_text = log.to_string_lossy().into_owned();
+    let envs = vec![
+        ("STAGE_CONFIG", config_text.as_str()),
+        ("PATH", path_value.as_str()),
+        ("STAGE_FAKE_REMOTE_LOG", log_text.as_str()),
+    ];
+    for args in [vec!["runs", "list", "--json"], vec!["logs", "--json"]] {
+        let (code, value, stdout, stderr) = run_with_env(&root, &args, &envs);
+        assert_eq!(code, 2, "{args:?}: {stdout} {stderr}");
+        assert_eq!(value["ok"], false, "{args:?}: {value}");
+        assert_eq!(
+            value["errors"][0]["code"], "config.option_conflict",
+            "{args:?}: {value}"
+        );
+    }
+    assert!(!log.exists() || fs::read_to_string(&log).unwrap().trim().is_empty());
     let tracker = fs::read_to_string(
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/plan/legacy-v0-removal.md"),
     )

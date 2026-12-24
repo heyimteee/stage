@@ -3506,6 +3506,10 @@ fn try_daemon_command(cli: &Cli) -> Result<Option<i32>> {
     else {
         return Ok(None);
     };
+    try_daemon_command_with_client(cli, &client)
+}
+
+fn try_daemon_command_with_client(cli: &Cli, client: &client::DaemonClient) -> Result<Option<i32>> {
     match &cli.cmd {
         Cmd::Modes { mode } => {
             let mut params = serde_json::Map::new();
@@ -4142,7 +4146,112 @@ fn daemon_errors(response: &Value) -> Vec<StageError> {
     )]
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CommandTopologyClass {
+    /// Offline/local utility or an operation with a local state path; daemon preferred when present.
+    Local,
+    /// Host transport/lifecycle: remote-controller config uses v0, local v2 uses the daemon.
+    HostTransport,
+    /// Meaningful only against the local v2 daemon; invalid with remote-controller config.
+    LocalDaemonOnly,
+}
+
+fn command_topology_class(cmd: &Cmd) -> CommandTopologyClass {
+    match cmd {
+        Cmd::Runs { .. } | Cmd::Logs { .. } | Cmd::Selftest { .. } | Cmd::Daemon { .. } => {
+            CommandTopologyClass::LocalDaemonOnly
+        }
+        Cmd::Status { .. }
+        | Cmd::Up { .. }
+        | Cmd::Viewer { .. }
+        | Cmd::MirrorInput
+        | Cmd::Down { .. }
+        | Cmd::Reset { .. }
+        | Cmd::Exec { .. }
+        | Cmd::Shot { .. }
+        | Cmd::Click { .. }
+        | Cmd::Move { .. }
+        | Cmd::Drag { .. }
+        | Cmd::Type { .. }
+        | Cmd::Key { .. }
+        | Cmd::Combo { .. }
+        | Cmd::Unlock
+        | Cmd::Deploy { .. }
+        | Cmd::Watch { .. }
+        | Cmd::Snap { .. }
+        | Cmd::Diff { .. }
+        | Cmd::Run { .. }
+        | Cmd::Push { .. }
+        | Cmd::SyncSrc { .. }
+        | Cmd::Install { .. } => CommandTopologyClass::HostTransport,
+        Cmd::Shadow {
+            action: ShadowCmd::Run { .. },
+        } => CommandTopologyClass::HostTransport,
+        _ => CommandTopologyClass::Local,
+    }
+}
+
+fn load_optional_topology_config(cli: &Cli) -> Result<Option<Config>> {
+    let path = cli
+        .config
+        .clone()
+        .unwrap_or_else(stage_platform::config::default_path);
+    if !path.is_file() {
+        if cli.config.is_some() {
+            // Explicit --config must exist; surface the canonical config error.
+            return Ok(Some(stage_platform::config::load(cli.config.as_deref())?));
+        }
+        return Ok(None);
+    }
+    Ok(Some(stage_platform::config::load(Some(&path))?))
+}
+
+fn topology_error_envelope(cli: &Cli, code: ErrorCode, message: String) -> i32 {
+    let operation = command_operation(&cli.cmd);
+    let error = StageError::new(code, Phase::Preflight, message);
+    let envelope = failure_envelope(operation, None, vec![error], None);
+    print_envelope(cli, &envelope, |_| String::new())
+}
+
+fn daemon_unavailable_exit(cli: &Cli) -> i32 {
+    topology_error_envelope(
+        cli,
+        ErrorCode::DaemonUnavailable,
+        format!(
+            "staged daemon is unavailable for {}; start the local v2 daemon (`staged` via `stage setup daemon`) or configure remote-controller [mac].ssh_host",
+            command_operation(&cli.cmd)
+        ),
+    )
+}
+
+fn config_conflict_exit(cli: &Cli, message: String) -> i32 {
+    topology_error_envelope(cli, ErrorCode::ConfigOptionConflict, message)
+}
+
+fn reject_remote_local_daemon_only(cli: &Cli) -> Result<Option<i32>> {
+    let Some(cfg) = load_optional_topology_config(cli)? else {
+        return Ok(None);
+    };
+    if cfg.host_topology() == stage_core::config::HostTopology::RemoteControllerV0 {
+        return Ok(Some(config_conflict_exit(
+            cli,
+            format!(
+                "{} is a local-v2-daemon operation but host config selects remote-controller [mac].ssh_host; remove ssh_host for local v2 or use the remote-controller command",
+                command_operation(&cli.cmd)
+            ),
+        )));
+    }
+    Ok(None)
+}
+
 fn real_main(cli: &Cli) -> Result<i32> {
+    let topology_class = command_topology_class(&cli.cmd);
+    let mut preloaded_config: Option<Config> = None;
+    if topology_class == CommandTopologyClass::LocalDaemonOnly {
+        if let Some(code) = reject_remote_local_daemon_only(cli)? {
+            return Ok(code);
+        }
+    }
     if matches!(cli.cmd, Cmd::Daemon { .. }) {
         return match run_staged_alias(cli) {
             Ok(code) => Ok(code),
@@ -4155,7 +4264,44 @@ fn real_main(cli: &Cli) -> Result<i32> {
             }
         };
     }
-    if let Some(code) = try_daemon_command(cli)? {
+    if topology_class == CommandTopologyClass::HostTransport {
+        let loaded = load_optional_topology_config(cli)?;
+        let topology = loaded
+            .as_ref()
+            .map(Config::host_topology)
+            .unwrap_or(stage_core::config::HostTopology::LocalV2);
+        match topology {
+            stage_core::config::HostTopology::RemoteControllerV0 => {
+                // Topology is derived from config, never from daemon reachability: v0 transport
+                // commands run legacy paths even if a local daemon happens to be present.
+                preloaded_config = loaded;
+            }
+            stage_core::config::HostTopology::LocalV2 => match try_daemon_command(cli)? {
+                Some(code) => return Ok(code),
+                None => {
+                    if client::DaemonClient::connect(cli.socket.as_deref(), cli.owner.as_deref())
+                        .is_none()
+                    {
+                        return Ok(daemon_unavailable_exit(cli));
+                    }
+                    return Ok(config_conflict_exit(
+                            cli,
+                            format!(
+                                "{} has no local-v2 daemon operation; configure remote-controller [mac].ssh_host or use the v2 test/daemon workflow",
+                                command_operation(&cli.cmd)
+                            ),
+                        ));
+                }
+            },
+        }
+    } else if topology_class == CommandTopologyClass::LocalDaemonOnly
+        && matches!(cli.cmd, Cmd::Runs { .. } | Cmd::Logs { .. })
+    {
+        if let Some(code) = try_daemon_command(cli)? {
+            return Ok(code);
+        }
+        return Ok(daemon_unavailable_exit(cli));
+    } else if let Some(code) = try_daemon_command(cli)? {
         return Ok(code);
     }
     if let Cmd::Profile { action } = &cli.cmd {
@@ -4250,19 +4396,10 @@ fn real_main(cli: &Cli) -> Result<i32> {
             },
         );
     }
-    let cfg = stage_platform::config::load(cli.config.as_deref())?;
-    if !cfg.stage.legacy_v0 {
-        let error = StageError::new(
-            ErrorCode::DaemonUnavailable,
-            Phase::Preflight,
-            format!(
-                "staged daemon is not running; {} requires the v2 daemon (set [stage].legacy_v0 = true only to run the explicitly selected legacy Linux-to-Mac v0 mode)",
-                command_operation(&cli.cmd)
-            ),
-        );
-        let envelope = failure_envelope(command_operation(&cli.cmd), None, vec![error], None);
-        return Ok(print_envelope(cli, &envelope, |_| String::new()));
-    }
+    let cfg = match preloaded_config {
+        Some(cfg) => cfg,
+        None => stage_platform::config::load(cli.config.as_deref())?,
+    };
     match &cli.cmd {
         Cmd::Profile { .. } => bail!("profile command must be handled before loading config"),
         Cmd::Doctor { .. } => bail!("doctor command must be handled before loading config"),

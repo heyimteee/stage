@@ -290,11 +290,14 @@ well as success. Host config `[stage]` carries helper/viewer paths, panel probe 
 profile tokens, prelogin labels, viewer grace and install layout; `STAGE_*` behavior/path env
 reads are policy-banned outside the documented selector allowlist.
 
-**Legacy v0 fallback gate:** v2 commands that need the daemon never silently fall back to the
-legacy Linux-to-Mac SSH/loginwindow flows. They run only when host config explicitly sets
-`[stage].legacy_v0 = true`; otherwise an absent daemon returns canonical `daemon.unavailable`.
-The legacy paths and policy baseline entries are tracked for removal after v2 lab acceptance in
-`docs/plan/legacy-v0-removal.md`.
+**Legacy v0 topology gate:** host topology is a typed decision derived only from config, never
+from daemon reachability. A `[mac]` section with `ssh_host` selects remote-controller (v0 SSH
+transport) for commands that use it (`up/down/exec/status`, ...); absence selects local v2. A
+local-v2 command with no daemon returns canonical `daemon.unavailable` and never spawns
+ssh/osascript; local-daemon-only ops (`runs`, `logs`, `selftest`, `daemon`) under a
+remote-controller config return canonical `config.option_conflict`. There is no legacy opt-in
+flag. The legacy paths and policy baseline entries are tracked for removal after v2 lab
+acceptance in `docs/plan/legacy-v0-removal.md`.
 
 `stage uninstall`:
 

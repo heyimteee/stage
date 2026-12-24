@@ -83,10 +83,15 @@ pub fn run(
          else rm -f {jobs}/{id}.job; echo 'STAGE: timeout waiting for job result'; exit 98; fi",
         uid = cfg.stage.uid
     );
+    let host = cfg.mac.ssh_target().ok_or_else(|| {
+        Error::Config(
+            "remote-controller command requires [mac].ssh_host (local v2 uses the daemon)".into(),
+        )
+    })?;
     let mut child = Command::new("ssh")
         .arg("-o")
         .arg("BatchMode=yes")
-        .arg(&cfg.mac.ssh_host)
+        .arg(host)
         .arg(remote)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

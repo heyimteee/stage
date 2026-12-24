@@ -8,10 +8,19 @@ use std::process::{Command, Stdio};
 
 use crate::{Config, Error, Result};
 
+fn ssh_host(cfg: &Config) -> Result<&str> {
+    cfg.mac.ssh_target().ok_or_else(|| {
+        Error::Config(
+            "remote-controller operation requires [mac].ssh_host (local v2 uses the daemon)".into(),
+        )
+    })
+}
+
 /// Run a bash script on the Mac as the console user; returns (rc, stdout+stderr).
 pub fn ssh(cfg: &Config, script: &str) -> Result<(i32, String)> {
+    let host = ssh_host(cfg)?;
     let mut child = Command::new("ssh")
-        .args(["-o", "BatchMode=yes", &cfg.mac.ssh_host, "bash -s"])
+        .args(["-o", "BatchMode=yes", host, "bash -s"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -50,10 +59,11 @@ fn lab(cfg: &Config, args: &str) -> Result<String> {
 }
 
 fn scp(cfg: &Config, local: &Path, remote: &str) -> Result<()> {
+    let host = ssh_host(cfg)?;
     let st = Command::new("scp")
         .args(["-q", "-o", "BatchMode=yes"])
         .arg(local)
-        .arg(format!("{}:{remote}", cfg.mac.ssh_host))
+        .arg(format!("{host}:{remote}"))
         .status()?;
     if !st.success() {
         return Err(Error::Command(format!("scp {} failed", local.display())));
@@ -183,11 +193,12 @@ pub fn shadow_lock_release(cfg: &Config) -> Result<()> {
 
 /// Run a Shadow script on the console user session with a wall-clock timeout (seconds).
 pub fn ssh_timeout(cfg: &Config, script: &str, secs: u64) -> Result<(i32, String)> {
+    let host = ssh_host(cfg)?;
     let mut child = Command::new("ssh")
         .args([
             "-o",
             "BatchMode=yes",
-            &cfg.mac.ssh_host,
+            host,
             &format!("/usr/bin/timeout -k 10 {secs} bash -s"),
         ])
         .stdin(Stdio::piped())
@@ -230,12 +241,10 @@ pub fn rsync_to_mac(cfg: &Config, local: &Path, mac_dest: &str, excludes: &[&str
     for e in excludes {
         cmd.arg(format!("--exclude={e}"));
     }
+    let host = ssh_host(cfg)?;
     let mut src = local.as_os_str().to_owned();
     src.push("/");
-    let st = cmd
-        .arg(src)
-        .arg(format!("{}:{mac_dest}/", cfg.mac.ssh_host))
-        .status()?;
+    let st = cmd.arg(src).arg(format!("{host}:{mac_dest}/")).status()?;
     if !st.success() {
         return Err(Error::Command(format!(
             "rsync {} -> {mac_dest} failed",

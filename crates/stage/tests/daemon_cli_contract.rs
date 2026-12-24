@@ -76,6 +76,8 @@ fn run_cli_in(root: &Path, cwd: &Path, args: &[&str]) -> (i32, String, String) {
         .args(args)
         .current_dir(cwd)
         .env("STAGE_HOME", root)
+        .env("HOME", root)
+        .env_remove("STAGE_CONFIG")
         .env_remove("STAGE_FILE")
         .output()
         .unwrap();
