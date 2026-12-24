@@ -720,10 +720,21 @@ impl EventLog {
         let entries = match probe_read_dir(&self.root) {
             Ok(entries) => entries,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(error) => return Err(event_log_error("read archive dir", error.to_string())),
+            Err(error) => {
+                return Err(event_log_error(
+                    "read event archive directory",
+                    format!("{}: {error}", self.root.display()),
+                ))
+            }
         };
         let mut archives = Vec::new();
-        for entry in entries.flatten() {
+        for entry in entries {
+            let entry = entry.map_err(|error| {
+                event_log_error(
+                    "read event archive directory",
+                    format!("{}: {error}", self.root.display()),
+                )
+            })?;
             let name = entry.file_name().to_string_lossy().into_owned();
             let Some(rest) = name
                 .strip_prefix("events.")
@@ -737,33 +748,47 @@ impl EventLog {
             let (Ok(from_seq), Ok(to_seq)) = (from.parse::<u64>(), to.parse::<u64>()) else {
                 continue;
             };
-            let size = probe_metadata(&entry.path())
-                .map(|meta| meta.len())
-                .unwrap_or(0);
-            archives.push((name, entry.path(), from_seq, to_seq, size));
+            let path = entry.path();
+            let size = probe_metadata(&path)
+                .map_err(|error| {
+                    event_log_error("stat event archive", format!("{}: {error}", path.display()))
+                })?
+                .len();
+            archives.push((name, path, from_seq, to_seq, size));
         }
         archives.sort_by_key(|item| item.2);
         Ok(archives)
     }
 
     fn read_state_file(&self) -> Result<Option<EventState>, StageError> {
-        let text = match probe_read_to_string(&self.state_path()) {
+        let path = self.state_path();
+        let text = match probe_read_to_string(&path) {
             Ok(text) => text,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(event_log_error("read event state", error.to_string())),
+            Err(error) => {
+                return Err(event_log_error(
+                    "read event state",
+                    format!("{}: {error}", path.display()),
+                ))
+            }
         };
-        let state: EventState = serde_json::from_str(&text)
-            .map_err(|error| event_log_error("parse event state", error.to_string()))?;
+        let state: EventState = serde_json::from_str(&text).map_err(|error| {
+            event_log_error("parse event state", format!("{}: {error}", path.display()))
+        })?;
         if state.schema_version != EVENT_STATE_SCHEMA_VERSION {
             return Err(event_log_error(
                 "event state schema",
-                format!("unsupported schema {}", state.schema_version),
+                format!(
+                    "{}: unsupported schema {}",
+                    path.display(),
+                    state.schema_version
+                ),
             ));
         }
         if state.next_seq == 0 {
             return Err(event_log_error(
                 "event state",
-                "next_seq must be at least 1",
+                format!("{}: next_seq must be at least 1", path.display()),
             ));
         }
         Ok(Some(state))
@@ -821,7 +846,7 @@ impl EventLog {
             let event = parse_event_line(trimmed).map_err(|error| {
                 let mut wrapped = event_log_error(
                     "validate event segment",
-                    format!("{name}: {}", error.message),
+                    format!("{}: {}", path.display(), error.message),
                 );
                 wrapped.details = error.details;
                 wrapped
@@ -891,7 +916,8 @@ impl EventLog {
                 return Err(event_log_error(
                     "validate event segment",
                     format!(
-                        "archive {name} size {} does not match directory metadata {expected_size}",
+                        "archive {} size {} does not match directory metadata {expected_size}",
+                        path.display(),
                         meta.size
                     ),
                 ));

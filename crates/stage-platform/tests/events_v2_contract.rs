@@ -666,11 +666,11 @@ fn append_redacts_every_event_string_field_and_nested_sensitive_values() {
     item.mode = Some(format!("mode {token}"));
     item.run_id = Some(format!("run {user_path}"));
     item.test = Some(format!("test {email}"));
-    item.action = Some(format!("action Authorization: Bearer tok_FIELD123"));
+    item.action = Some(String::from("action Authorization: Bearer tok_FIELD123"));
     item.actor = Some(format!("actor {user_path}/secret sk-live-ACTOR999"));
     item.severity = format!("severity {email}");
     item.correlation_id = Some(format!("corr {user_path}"));
-    item.request_id = Some(format!("req password=hunter2"));
+    item.request_id = Some(String::from("req password=hunter2"));
     item.backend = Some(stage_core::evidence_v2::BackendIdentity {
         kind: format!("backend {token}"),
         version: Some(format!("version {email}")),
