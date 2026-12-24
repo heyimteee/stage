@@ -946,12 +946,6 @@ fn release_host_stage(
     if let Err(err) = stage_lock.release(owner, op_id) {
         first = Some(err);
     }
-    // Remove the empty stage lock file while the host lease still excludes peers.
-    if let Err(err) = stage_platform::store::remove_file_if_exists(stage_lock.path()) {
-        if first.is_none() {
-            first = Some(err);
-        }
-    }
     if let Err(err) = host_lease.release(owner, op_id) {
         if first.is_none() {
             first = Some(err);

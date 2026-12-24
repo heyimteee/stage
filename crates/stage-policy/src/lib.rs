@@ -158,6 +158,12 @@ pub const RULES: &[Rule] = &[
         matcher: rule_simulated_backend_claims,
     },
     Rule {
+        id: "lock-file-removal",
+        description: "lock files must never be removed outside locks.rs holder-record cleanup",
+        include_policy_crate: false,
+        matcher: rule_lock_file_removal,
+    },
+    Rule {
         id: "workspace-lints",
         description: "every workspace crate uses [lints] workspace = true",
         include_policy_crate: true,
@@ -1773,6 +1779,123 @@ fn rule_simulated_production(_repo: &Repo, file: &RepoFile) -> Vec<String> {
     findings
 }
 
+fn rule_lock_file_removal(_repo: &Repo, file: &RepoFile) -> Vec<String> {
+    if !file.path.starts_with("crates/")
+        || !file.path.contains("/src/")
+        || file.path == "crates/stage-engine/src/locks.rs"
+    {
+        return Vec::new();
+    }
+    let Ok(parsed) = syn::parse_file(&file.text) else {
+        return vec![String::from("parse-error")];
+    };
+    struct Finder {
+        findings: Vec<String>,
+    }
+    impl Finder {
+        fn inspect_arg(&self, expr: &syn::Expr) -> bool {
+            match expr {
+                syn::Expr::Reference(reference) => self.inspect_arg(&reference.expr),
+                syn::Expr::Paren(paren) => self.inspect_arg(&paren.expr),
+                syn::Expr::Group(group) => self.inspect_arg(&group.expr),
+                syn::Expr::MethodCall(method) => {
+                    let method_name = method.method.to_string();
+                    if matches!(method_name.as_str(), "path" | "claim_path" | "lock_path")
+                        && lockish_expr(&method.receiver)
+                    {
+                        return true;
+                    }
+                    self.inspect_arg(&method.receiver)
+                }
+                syn::Expr::Path(path) => {
+                    let name = path
+                        .path
+                        .segments
+                        .last()
+                        .map(|segment| segment.ident.to_string())
+                        .unwrap_or_default()
+                        .to_ascii_lowercase();
+                    name.contains("lock_path")
+                        || name.contains("lock_file")
+                        || name.contains("claim_path")
+                        || name.contains("host_lease")
+                }
+                syn::Expr::Lit(lit) => match &lit.lit {
+                    syn::Lit::Str(text) => {
+                        let value = text.value();
+                        value.ends_with(".lock") || value.contains("host.lease.json")
+                    }
+                    _ => false,
+                },
+                syn::Expr::Call(call) => {
+                    if let syn::Expr::Path(path) = call.func.as_ref() {
+                        let name = path
+                            .path
+                            .segments
+                            .last()
+                            .map(|segment| segment.ident.to_string())
+                            .unwrap_or_default();
+                        if matches!(name.as_str(), "claim_path" | "lock_path") {
+                            return true;
+                        }
+                    }
+                    call.args.iter().any(|arg| self.inspect_arg(arg))
+                }
+                _ => false,
+            }
+        }
+    }
+    fn lockish_expr(expr: &syn::Expr) -> bool {
+        match expr {
+            syn::Expr::Reference(reference) => lockish_expr(&reference.expr),
+            syn::Expr::Paren(paren) => lockish_expr(&paren.expr),
+            syn::Expr::Group(group) => lockish_expr(&group.expr),
+            syn::Expr::Path(path) => path
+                .path
+                .segments
+                .last()
+                .map(|segment| {
+                    let name = segment.ident.to_string().to_ascii_lowercase();
+                    name.contains("lock") || name.contains("lease") || name.contains("claim")
+                })
+                .unwrap_or(false),
+            syn::Expr::MethodCall(method) => lockish_expr(&method.receiver),
+            syn::Expr::Field(field) => lockish_expr(&field.base),
+            _ => false,
+        }
+    }
+    impl<'ast> syn::visit::Visit<'ast> for Finder {
+        fn visit_expr_call(&mut self, node: &'ast syn::ExprCall) {
+            if let syn::Expr::Path(path) = node.func.as_ref() {
+                let name = path
+                    .path
+                    .segments
+                    .last()
+                    .map(|segment| segment.ident.to_string())
+                    .unwrap_or_default();
+                if (name.contains("remove_file") || name == "remove_dir_all")
+                    && node.args.iter().any(|arg| self.inspect_arg(arg))
+                {
+                    self.findings.push(format!("lock-file-removal:{name}"));
+                }
+            }
+            syn::visit::visit_expr_call(self, node);
+        }
+        fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
+            let name = node.method.to_string();
+            if name.contains("remove_file") && node.args.iter().any(|arg| self.inspect_arg(arg)) {
+                self.findings.push(format!("lock-file-removal:{name}"));
+            }
+            syn::visit::visit_expr_method_call(self, node);
+        }
+    }
+    let mut finder = Finder {
+        findings: Vec::new(),
+    };
+    syn::visit::Visit::visit_file(&mut finder, &parsed);
+    finder.findings
+}
+
 fn rule_workspace_lints(_repo: &Repo, file: &RepoFile) -> Vec<String> {
     match_workspace_lints(&file.path, &file.text)
 }
@@ -2222,6 +2345,31 @@ mod durable_policy_tests {
             text: String::from("fn other(){ let _ = std::fs::write(\"a\", b\"x\"); }"),
         };
         assert!(!rule_durable_writes(&repo, &sibling).is_empty());
+    }
+
+    #[test]
+    fn lock_file_removal_fixture_flags_engine_unlink() {
+        let repo = Repo {
+            files: Vec::new(),
+            paths: BTreeSet::new(),
+        };
+        let engine = RepoFile {
+            path: String::from("crates/stage-engine/src/engine.rs"),
+            text: String::from(
+                "fn release(stage_lock: &StageLock) { let _ = stage_platform::store::remove_file_if_exists(stage_lock.path()); }",
+            ),
+        };
+        let findings = rule_lock_file_removal(&repo, &engine);
+        assert_eq!(
+            findings,
+            vec![String::from("lock-file-removal:remove_file_if_exists")],
+            "removing a stage lock path outside locks.rs must be flagged"
+        );
+        let locks = RepoFile {
+            path: String::from("crates/stage-engine/src/locks.rs"),
+            text: String::from("fn cleanup(path: &Path) { let _ = fs::remove_file(path); }"),
+        };
+        assert!(rule_lock_file_removal(&repo, &locks).is_empty());
     }
 
     #[test]

@@ -476,7 +476,15 @@ fn invalid_transitions_and_lease_or_lock_conflicts_fail_before_side_effects() {
     assert_eq!(error.code.exit(), 97);
     assert!(!roots.host_lease_path().exists());
     assert!(!roots.journal_path().exists());
-    assert!(!roots.runtime_root.join("locks/stage-demo.lock").exists());
+    let stage_lock = stage_engine::locks::StageLock::new(&roots.runtime_root, "demo").unwrap();
+    assert!(
+        stage_lock.path().exists(),
+        "idle stage lock file must remain in place"
+    );
+    assert!(
+        stage_lock.holder().unwrap().is_none(),
+        "released stage lock must have no holder record"
+    );
     assert!(!roots.evidence_root.join("staging").exists());
     let snapshot = platform.snapshot();
     assert!(!snapshot.session_present);
@@ -2201,6 +2209,93 @@ fn concurrent_stage_test_runs_serialize_with_single_winner_and_clean_residuals()
         .load("demo", 1_790_003_900)
         .unwrap();
     assert_eq!(runtime.state, stage_core::lifecycle::StageState::Down);
+    stage_testkit::cleanup_temp_root(&root);
+}
+
+#[test]
+fn tests_run_lock_release_does_not_unlink_inode_held_open_by_waiter() {
+    use std::fs::{OpenOptions, TryLockError};
+    use std::sync::{Arc, Condvar, Mutex as StdMutex};
+    let (root, _project, loaded) = project_with(
+        "split-brain-lock",
+        &simple_yaml(""),
+        &[("tests/smoke.sh", SMOKE_PASS)],
+    );
+    let plan = plan_for(&loaded, ModeId::Twin);
+    let roots = EngineRoots::under(&root);
+    let now = 1_790_003_960;
+    let runtime_path = roots.stage_runtime_path("demo").unwrap();
+    let lock_path = roots.runtime_root.join("locks/stage-demo.lock");
+    let entered = Arc::new((StdMutex::new(false), Condvar::new()));
+    let release = Arc::new((StdMutex::new(false), Condvar::new()));
+    let platform = FakePlatform::new(now);
+    let entered_hook = entered.clone();
+    let release_hook = release.clone();
+    platform.set_metadata_hook(Some(Arc::new(move || {
+        {
+            let (entered_lock, entered_cond) = &*entered_hook;
+            let mut entered_guard = entered_lock.lock().unwrap();
+            *entered_guard = true;
+            entered_cond.notify_all();
+        }
+        let (release_lock, release_cond) = &*release_hook;
+        let mut released_guard = release_lock.lock().unwrap();
+        while !*released_guard {
+            released_guard = release_cond.wait(released_guard).unwrap();
+        }
+        fs::create_dir_all(runtime_path.parent().unwrap()).unwrap();
+        fs::write(&runtime_path, b"{broken").unwrap();
+    })));
+    let holder_bundle = platform.bundle();
+    let holder_roots = roots.clone();
+    let holder_loaded = loaded.clone();
+    let holder_plan = plan.clone();
+    let holder = std::thread::spawn(move || {
+        let engine = Engine::new(holder_roots, holder_bundle);
+        engine.run_test(&request(
+            "run-20261220T160451Z-a1b2c3d4",
+            &holder_loaded,
+            holder_plan,
+            ModeId::Twin,
+        ))
+    });
+    {
+        let (entered_lock, entered_cond) = &*entered;
+        let mut entered_guard = entered_lock.lock().unwrap();
+        while !*entered_guard {
+            entered_guard = entered_cond.wait(entered_guard).unwrap();
+        }
+    }
+    // Waiter B opens the held lock inode before A releases it via the tests.run
+    // precheck-failure path.
+    let waiter = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .unwrap();
+    {
+        let (release_lock, release_cond) = &*release;
+        let mut released_guard = release_lock.lock().unwrap();
+        *released_guard = true;
+        release_cond.notify_all();
+    }
+    assert!(
+        holder.join().unwrap().is_err(),
+        "holder must fail precheck after corrupting runtime state"
+    );
+    // C acquires the stage lock after A releases. B must not be able to lock the
+    // old inode while C holds the path; both cannot hold.
+    let lock_c = stage_engine::locks::StageLock::new(&roots.runtime_root, "demo").unwrap();
+    let probe = stage_engine::platform::SystemProcessProbe;
+    let holder_c = lock_c
+        .acquire("c:op-c", "op-c", std::process::id(), now + 1, &probe)
+        .unwrap();
+    assert_eq!(holder_c.owner, "c:op-c");
+    assert!(
+        matches!(waiter.try_lock(), Err(TryLockError::WouldBlock)),
+        "waiter B must not acquire the old inode while C holds the stage lock"
+    );
+    lock_c.release("c:op-c", "op-c").unwrap();
     stage_testkit::cleanup_temp_root(&root);
 }
 
