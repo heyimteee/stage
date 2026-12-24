@@ -274,8 +274,6 @@ struct EventState {
     next_seq: u64,
     retained_from_seq: u64,
     #[serde(default)]
-    active_from_seq: u64,
-    #[serde(default)]
     archives: Vec<SegmentMeta>,
 }
 
@@ -732,11 +730,6 @@ impl EventLog {
             schema_version: EVENT_STATE_SCHEMA_VERSION,
             next_seq: loaded.next_seq,
             retained_from_seq: loaded.retained_from_seq,
-            active_from_seq: if loaded.active.is_empty() {
-                0
-            } else {
-                loaded.active.first_seq
-            },
             archives: loaded.archives.clone(),
         };
         let mut text = serde_json::to_string_pretty(&state)
@@ -1243,7 +1236,7 @@ impl EventLog {
             .operation
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let (since, retained_from_seq, next_seq) = {
+        let (since, retained_from_seq) = {
             let mut cache = self.cache();
             if cache.loaded.is_none() {
                 let loaded = self.load_from_disk()?;
@@ -1268,9 +1261,8 @@ impl EventLog {
                 }
                 None => loaded.retained_from_seq.saturating_sub(1),
             };
-            (since, loaded.retained_from_seq, loaded.next_seq)
+            (since, loaded.retained_from_seq)
         };
-        let _ = next_seq;
         let id = self.inner.next_subscriber_id.fetch_add(1, Ordering::SeqCst);
         let queue = Arc::new((
             Mutex::new(SubscriberQueue {

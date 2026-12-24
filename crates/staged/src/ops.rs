@@ -2032,7 +2032,6 @@ fn spawn_single_run(
         inner.now(),
         timeout_ms,
         selection.clone(),
-        request.idempotency_key.clone(),
     );
     let handle = Arc::new(RunHandle::new(meta, deadline_ms, inner.clock.clone()));
     let pre_event = emit_run_event(
@@ -2433,7 +2432,6 @@ fn spawn_matrix_run(
         inner.now(),
         timeout_ms,
         selection.clone(),
-        request.idempotency_key.clone(),
     );
     let handle = Arc::new(RunHandle::new(
         meta.clone(),

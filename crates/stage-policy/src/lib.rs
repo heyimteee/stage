@@ -1390,7 +1390,6 @@ impl DurableWriteVisitor {
         if self.primitives.contains(function) {
             return;
         }
-        let _ = &self.file_path;
         self.findings.insert(pattern.to_owned());
     }
 

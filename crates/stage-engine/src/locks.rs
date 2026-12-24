@@ -300,7 +300,8 @@ fn probe_claim_lock(claim_path: &Path) -> Result<bool, StageError> {
     };
     match file.try_lock() {
         Ok(()) => {
-            let _ignored = file.unlock();
+            file.unlock()
+                .map_err(|error| io_error(format!("unlock lock claim probe: {error}")))?;
             Ok(false)
         }
         Err(TryLockError::WouldBlock) => Ok(true),
@@ -459,8 +460,10 @@ impl LockedFile {
         self.file.try_clone()
     }
 
-    fn unlock(&self) {
-        let _ignored = self.file.unlock();
+    fn unlock(&self) -> Result<(), StageError> {
+        self.file
+            .unlock()
+            .map_err(|error| io_error(format!("unlock lock file: {error}")))
     }
 }
 
@@ -509,7 +512,7 @@ impl HostClaimGuard {
 
 impl Drop for HostClaimGuard {
     fn drop(&mut self) {
-        self.file.unlock();
+        let _ignored = self.file.unlock();
     }
 }
 
@@ -691,7 +694,7 @@ impl HostLease {
             }
             remove_file_if_present(&self.path)?;
             if let Some(file) = guard.take() {
-                file.unlock();
+                file.unlock()?;
             }
             return Ok(());
         }
@@ -722,7 +725,7 @@ impl HostLease {
                     }
                 }
                 remove_file_if_present(&self.path)?;
-                claim_file.unlock();
+                claim_file.unlock()?;
                 drop(claim_file);
                 Ok(())
             }
@@ -741,7 +744,7 @@ impl Drop for HostLease {
     fn drop(&mut self) {
         if let Ok(mut guard) = self.claim.lock() {
             if let Some(file) = guard.take() {
-                file.unlock();
+                let _ignored = file.unlock();
             }
         }
     }
@@ -858,7 +861,8 @@ impl StageLock {
         };
         match file.try_lock() {
             Ok(()) => {
-                let _ignored = file.unlock();
+                file.unlock()
+                    .map_err(|error| io_error(format!("unlock stage lock probe: {error}")))?;
                 Ok(None)
             }
             Err(TryLockError::WouldBlock) => Ok(read_lock_holder_lenient(&self.path)),
@@ -951,7 +955,7 @@ impl StageLock {
             }
             clear_lock_file(file.file_mut())?;
             if let Some((file, _)) = guard.take() {
-                file.unlock();
+                file.unlock()?;
             }
             return Ok(());
         }
@@ -982,7 +986,7 @@ impl StageLock {
                     }
                 }
                 clear_lock_file(file.file_mut())?;
-                file.unlock();
+                file.unlock()?;
                 drop(file);
                 Ok(())
             }
@@ -1002,7 +1006,7 @@ impl Drop for StageLock {
         if let Ok(mut guard) = self.held.lock() {
             if let Some((mut file, _)) = guard.take() {
                 drop(clear_lock_file(file.file_mut()));
-                file.unlock();
+                let _ignored = file.unlock();
             }
         }
     }

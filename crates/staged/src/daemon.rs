@@ -1086,7 +1086,6 @@ pub fn run_meta_for(
     started_at_unix: u64,
     timeout_ms: Option<u64>,
     selection: Vec<String>,
-    idempotency_key: Option<String>,
 ) -> RunMeta {
     RunMeta {
         run_id: run_id.to_owned(),
@@ -1099,6 +1098,5 @@ pub fn run_meta_for(
         started_at_unix,
         timeout_ms,
         selection,
-        idempotency_key,
     }
 }

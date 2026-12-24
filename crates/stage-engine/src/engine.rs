@@ -1125,7 +1125,6 @@ impl Engine {
     fn lookup_test_idempotency_with(
         &self,
         request: &TestRunRequest,
-        selected: &[String],
         params_hash: &str,
     ) -> Result<TestIdempotencyLookup, StageError> {
         let Some(scope) = request.idempotency_scope.as_ref() else {
@@ -1134,7 +1133,6 @@ impl Engine {
         if scope.key.trim().is_empty() {
             return Ok(TestIdempotencyLookup::NotRecorded);
         }
-        let _ = selected;
         let journal = self.journal();
         let Some(record) = journal.idempotency_record(scope)? else {
             return Ok(TestIdempotencyLookup::NotRecorded);
@@ -1210,7 +1208,7 @@ impl Engine {
         self.ensure_local_roots()?;
         let selected = resolve_selection(&request.plan, &request.selection)?;
         let params_hash = params_hash(request, &selected);
-        self.lookup_test_idempotency_with(request, &selected, &params_hash)
+        self.lookup_test_idempotency_with(request, &params_hash)
     }
 
     fn replay_scoped_outcome<T: serde::de::DeserializeOwned>(
@@ -1326,7 +1324,7 @@ impl Engine {
         let params_hash = params_hash(request, &selected);
         let ledger = IdempotencyLedger::new(self.roots.idempotency_path());
         let journal = self.journal();
-        match self.lookup_test_idempotency_with(request, &selected, &params_hash)? {
+        match self.lookup_test_idempotency_with(request, &params_hash)? {
             TestIdempotencyLookup::NotRecorded => {}
             TestIdempotencyLookup::Pending { op_id, .. } => {
                 let scope = request.idempotency_scope.as_ref().ok_or_else(|| {

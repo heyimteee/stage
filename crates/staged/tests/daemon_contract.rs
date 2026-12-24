@@ -1608,24 +1608,46 @@ fn input_type_delivers_exact_text_and_unsupported_backend_returns_capability_err
         json!({"op":"stages.up","id":"up","owner":"agent-a","params":{"stage":"demo","mode":"twin"}}),
     );
     assert_eq!(up["ok"], true, "{up}");
-    let unsupported = call(
-        &h2.socket,
-        json!({
-            "op": "input.click",
-            "id": "click",
-            "owner": "agent-a",
-            "params": {"stage": "demo", "x": 1, "y": 2},
-        }),
-    );
-    assert_eq!(unsupported["ok"], false, "{unsupported}");
-    assert_eq!(
-        unsupported["errors"][0]["code"],
-        "capability.mode_unavailable"
-    );
-    assert_eq!(
-        unsupported["errors"][0]["details"]["capability"],
-        "pointer-input"
-    );
+    for (op, id, params, capability) in [
+        (
+            "input.click",
+            "click",
+            json!({"stage": "demo", "x": 1, "y": 2}),
+            "pointer-input",
+        ),
+        (
+            "input.type",
+            "type",
+            json!({"stage": "demo", "text": "unsupported text"}),
+            "input-unicode",
+        ),
+    ] {
+        let unsupported = call(
+            &h2.socket,
+            json!({
+                "op": op,
+                "id": id,
+                "owner": "agent-a",
+                "params": params,
+            }),
+        );
+        assert_eq!(unsupported["ok"], false, "{op}: {unsupported}");
+        assert_eq!(
+            unsupported["errors"][0]["code"],
+            "capability.mode_unavailable",
+            "{op}: {unsupported}"
+        );
+        assert_eq!(
+            unsupported["errors"][0]["details"]["capability"],
+            capability,
+            "{op}: {unsupported}"
+        );
+        assert_eq!(
+            unsupported["errors"][0]["details"]["operation"],
+            op,
+            "{op}: {unsupported}"
+        );
+    }
 }
 
 #[test]

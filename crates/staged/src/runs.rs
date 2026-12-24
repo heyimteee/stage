@@ -26,8 +26,6 @@ pub struct RunMeta {
     pub timeout_ms: Option<u64>,
     #[serde(default)]
     pub selection: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub idempotency_key: Option<String>,
 }
 
 #[derive(Debug, Clone)]
