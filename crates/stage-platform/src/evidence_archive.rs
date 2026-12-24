@@ -1257,11 +1257,13 @@ impl Write for MeasureWriter {
 struct CountedWriter<'a, W: Write> {
     inner: &'a mut W,
     written: u64,
+    hasher: Sha256,
 }
 
 impl<W: Write> Write for CountedWriter<'_, W> {
     fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
         let written = self.inner.write(buffer)?;
+        self.hasher.update(&buffer[..written]);
         self.written = self.written.saturating_add(written as u64);
         Ok(written)
     }
@@ -1356,11 +1358,13 @@ fn write_export_stream<W: Write>(
     entry: &ExportStreamEntry,
     label: &str,
     expected: u64,
+    expected_sha256: &str,
     writer: &mut W,
 ) -> Result<(), StageError> {
     let mut counted = CountedWriter {
         inner: writer,
         written: 0,
+        hasher: Sha256::new(),
     };
     let mut ignored_counts = BTreeMap::new();
     match entry.kind {
@@ -1420,6 +1424,12 @@ fn write_export_stream<W: Write>(
         return Err(integrity_error(format!(
             "archive source '{label}' changed while exporting (expected {expected} bytes, wrote {})",
             counted.written
+        )));
+    }
+    let actual_sha256 = format!("{:x}", counted.hasher.finalize());
+    if actual_sha256 != expected_sha256 {
+        return Err(integrity_error(format!(
+            "archive source '{label}' changed while exporting (content hash differs from the measured pass)"
         )));
     }
     Ok(())
@@ -1837,7 +1847,14 @@ fn write_export_plan<W: Write>(
             .map_err(|error| archive_io_error("write archive header", error))?;
         match &entry.source {
             PlannedSource::Stream(stream) => {
-                write_export_stream(&ctx, stream, &entry.archive_path, entry.size, &mut encoder)?;
+                write_export_stream(
+                    &ctx,
+                    stream,
+                    &entry.archive_path,
+                    entry.size,
+                    &entry.sha256,
+                    &mut encoder,
+                )?;
             }
             PlannedSource::Generated(bytes) => {
                 if bytes.len() as u64 != entry.size {
@@ -1935,10 +1952,37 @@ pub fn write_export_file_counted(
     redactor: &Redactor,
     now_unix: u64,
 ) -> Result<(Value, u64), StageError> {
-    let plan = build_export_plan(evidence_root, run_id, options, redactor, now_unix)?;
-    let bytes =
-        store::write_atomic_user_stream(out, |file| write_export_plan(file, &plan, redactor))?;
-    Ok((plan.export_json, bytes))
+    let prepared = prepare_export(evidence_root, run_id, options, redactor, now_unix)?;
+    let bytes = prepared.write_to(out, redactor)?;
+    Ok((prepared.plan.export_json, bytes))
+}
+
+/// An export whose redacted content length and sha256 were measured in a first pass; the
+/// write pass fails if any source changed in between.
+pub struct PreparedExport {
+    plan: ExportPlan,
+}
+
+pub fn prepare_export(
+    evidence_root: &Path,
+    run_id: &str,
+    options: &ExportOptions,
+    redactor: &Redactor,
+    now_unix: u64,
+) -> Result<PreparedExport, StageError> {
+    Ok(PreparedExport {
+        plan: build_export_plan(evidence_root, run_id, options, redactor, now_unix)?,
+    })
+}
+
+impl PreparedExport {
+    pub fn export_json(&self) -> &Value {
+        &self.plan.export_json
+    }
+
+    pub fn write_to(&self, out: &Path, redactor: &Redactor) -> Result<u64, StageError> {
+        store::write_atomic_user_stream(out, |file| write_export_plan(file, &self.plan, redactor))
+    }
 }
 
 /// Report the deterministic archive byte length without materializing the archive.
@@ -2734,6 +2778,7 @@ fn write_diagnostic_entries<W: Write>(
         let mut counted = CountedWriter {
             inner: &mut encoder,
             written: 0,
+            hasher: Sha256::new(),
         };
         if let Some(source) = source {
             source.write_to(&mut counted)?;

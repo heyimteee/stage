@@ -1779,3 +1779,40 @@ fn import_sealing_failure_after_rename_rolls_back_the_published_bundle() {
     drop(target);
     TempRoot::check_no_leaks();
 }
+
+#[test]
+fn export_write_pass_rejects_same_length_content_change_after_measure() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = temp_root("export-hash-src");
+    let run_id = "run-20261220T120000Z-88888888";
+    let bundle = build_bundle(&root, run_id, 1_790_010_000, false);
+    let redactor = Redactor::for_single_user("local-user", "/tmp/local-home");
+    let options = ExportOptions {
+        include_logs: true,
+        ..ExportOptions::default()
+    };
+    let prepared =
+        stage_platform::evidence_archive::prepare_export(&root, run_id, &options, &redactor, 100)
+            .unwrap();
+    let log = bundle.join("logs/tests/smoke.stdout.log");
+    let original = fs::read(&log).unwrap();
+    let mut changed = original.clone();
+    let last = changed.len() - 1;
+    changed[last.saturating_sub(1)] = if changed[last.saturating_sub(1)] == b'x' {
+        b'y'
+    } else {
+        b'x'
+    };
+    assert_eq!(changed.len(), original.len());
+    fs::set_permissions(&log, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::write(&log, &changed).unwrap();
+    let out = root.join("tampered.tar.gz");
+    let error = prepared.write_to(&out, &redactor).unwrap_err();
+    assert!(
+        error.message.contains("changed while exporting"),
+        "{}",
+        error.message
+    );
+    drop(root);
+    TempRoot::check_no_leaks();
+}
