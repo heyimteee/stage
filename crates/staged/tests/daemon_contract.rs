@@ -17,7 +17,7 @@ use staged::daemon::{Daemon, DaemonConfig, PlatformFactory};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1565,6 +1565,69 @@ fn limit_schemas_reject_zero_and_socket_binding_is_ownership_safe() {
     stage_testkit::cleanup_temp_root(&root);
     stage_testkit::cleanup_temp_root(&non_socket_root);
     stage_testkit::cleanup_temp_root(&live_root);
+}
+
+#[test]
+fn socket_bind_revalidates_parent_chain_and_leaves_stale_socket_untouched() {
+    let root = temp_root("socket-parent-invariant");
+    let roots = EngineRoots::under(&root);
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let (factory, _platforms) = factory_for_modes(&[ModeId::Twin]);
+    let socket_path = roots.runtime_root.join("control.sock");
+    create_private_dir(socket_path.parent().unwrap());
+
+    // A stale socket in a group-writable non-sticky parent must be refused before replacement.
+    let stale = std::os::unix::net::UnixListener::bind(&socket_path).unwrap();
+    drop(stale);
+    let before = fs::metadata(&socket_path).unwrap();
+    fs::set_permissions(
+        socket_path.parent().unwrap(),
+        fs::Permissions::from_mode(0o775),
+    )
+    .unwrap();
+    let daemon = Daemon::new(
+        roots.clone(),
+        factory.clone(),
+        clock.clone(),
+        DaemonConfig::default(),
+    )
+    .unwrap();
+    let err = daemon
+        .start(Some(socket_path.clone()))
+        .err()
+        .expect("unsafe parent ancestor must refuse bind");
+    assert_eq!(
+        err.code,
+        stage_core::error::ErrorCode::HostIoError,
+        "{err:?}"
+    );
+    assert!(err.message.contains("permission bits"), "{}", err.message);
+    let after = fs::metadata(&socket_path).unwrap();
+    assert_eq!(
+        (before.dev(), before.ino()),
+        (after.dev(), after.ino()),
+        "stale socket must not be replaced"
+    );
+
+    // Without a stale socket, the same invalid parent must fail before creating a socket.
+    let fresh_root = temp_root("socket-parent-fresh");
+    let fresh_roots = EngineRoots::under(&fresh_root);
+    create_private_dir(&fresh_roots.runtime_root);
+    fs::set_permissions(&fresh_roots.runtime_root, fs::Permissions::from_mode(0o775)).unwrap();
+    let fresh_socket = fresh_roots.runtime_root.join("control.sock");
+    let daemon = Daemon::new(fresh_roots, factory, clock, DaemonConfig::default()).unwrap();
+    let err = daemon
+        .start(Some(fresh_socket.clone()))
+        .err()
+        .expect("unsafe parent must refuse bind");
+    assert_eq!(
+        err.code,
+        stage_core::error::ErrorCode::HostIoError,
+        "{err:?}"
+    );
+    assert!(!fresh_socket.exists());
+    stage_testkit::cleanup_temp_root(&root);
+    stage_testkit::cleanup_temp_root(&fresh_root);
 }
 
 #[test]

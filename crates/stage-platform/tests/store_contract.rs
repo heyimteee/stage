@@ -239,3 +239,67 @@ fn ensure_private_dir_accepts_private_roots_and_sticky_shared_parents() {
     );
     cleanup(&root);
 }
+
+#[test]
+fn accepted_private_root_has_only_trusted_non_writable_ancestors() {
+    let root = temp_root("ancestor-property");
+    for sticky in [false, true] {
+        for group in 0..=7u32 {
+            for other in 0..=7u32 {
+                let mode = 0o700 | (group << 3) | other | if sticky { 0o1000 } else { 0 };
+                let parent = root.join(format!("p-{mode:04o}"));
+                fs::create_dir_all(&parent).unwrap();
+                fs::set_permissions(&parent, fs::Permissions::from_mode(mode)).unwrap();
+                let private = parent.join("private");
+                let expected_ok = mode & 0o022 == 0 || sticky;
+                let result = store::ensure_private_dir(&private);
+                assert_eq!(
+                    result.is_ok(),
+                    expected_ok,
+                    "mode {mode:04o} must satisfy ancestor invariant? {expected_ok}: {result:?}"
+                );
+                assert_eq!(
+                    fs::metadata(&parent).unwrap().permissions().mode() & 0o7777,
+                    mode,
+                    "ancestor mode must never be changed"
+                );
+                if expected_ok {
+                    assert_eq!(
+                        fs::metadata(&private).unwrap().permissions().mode() & 0o777,
+                        0o700
+                    );
+                    store::verify_private_dir(&private).unwrap();
+                    let euid = stage_platform::unix::current_uid().unwrap();
+                    for ancestor in private.ancestors().skip(1) {
+                        let metadata = fs::symlink_metadata(ancestor).unwrap();
+                        use std::os::unix::fs::MetadataExt;
+                        let owner = metadata.uid();
+                        let ancestor_mode = metadata.mode() & 0o7777;
+                        assert!(
+                            owner == 0 || owner == euid,
+                            "ancestor {} owner uid {owner} must be root or euid {euid}",
+                            ancestor.display()
+                        );
+                        assert!(
+                            ancestor_mode & 0o022 == 0 || ancestor_mode & 0o1000 != 0,
+                            "ancestor {} mode {ancestor_mode:04o} must be non-writable or sticky",
+                            ancestor.display()
+                        );
+                    }
+                } else {
+                    assert!(result
+                        .unwrap_err()
+                        .message
+                        .contains("write permission bits"));
+                    assert!(!private.exists());
+                }
+                fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+                if private.exists() {
+                    fs::remove_dir(&private).unwrap();
+                }
+                fs::remove_dir(&parent).unwrap();
+            }
+        }
+    }
+    cleanup(&root);
+}

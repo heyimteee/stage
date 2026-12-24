@@ -418,6 +418,7 @@ fn bind_private_socket(
                         ),
                     ));
                 }
+                stage_platform::store::verify_private_dir(parent)?;
                 stage_platform::store::remove_file_if_exists(path)?;
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -432,6 +433,7 @@ fn bind_private_socket(
             }
         }
     }
+    stage_platform::store::verify_private_dir(parent)?;
     let listener = UnixListener::bind(path).map_err(|error| {
         daemon_error(
             ErrorCode::HostIoError,

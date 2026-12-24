@@ -101,6 +101,12 @@ fn ensure_private_dir_class(path: &Path, class: DurableWriteClass) -> Result<(),
     )
 }
 
+/// Re-validate an existing private directory and its full ancestor chain without creating,
+/// chmodding or observing anything. Used immediately before security-sensitive binds/writes.
+pub fn verify_private_dir(path: &Path) -> Result<(), StageError> {
+    walk_private_dir(path, DurableWriteClass::Authoritative, false)
+}
+
 #[cfg(unix)]
 fn validate_private_dir(
     input: &Path,
@@ -240,6 +246,15 @@ fn open_component_error(
 
 #[cfg(unix)]
 fn ensure_private_dir_inner(path: &Path, class: DurableWriteClass) -> Result<(), StageError> {
+    walk_private_dir(path, class, true)
+}
+
+#[cfg(unix)]
+fn walk_private_dir(
+    path: &Path,
+    class: DurableWriteClass,
+    create_missing: bool,
+) -> Result<(), StageError> {
     use nix::fcntl::OFlag;
     use nix::sys::stat::{mkdirat, Mode};
     use std::ffi::OsString;
@@ -311,6 +326,9 @@ fn ensure_private_dir_inner(path: &Path, class: DurableWriteClass) -> Result<(),
         let (child, created) =
             match open_existing_component(&dir, name.as_os_str(), path, component)? {
                 Some(child) => (child, false),
+                None if !create_missing => {
+                    return Err(private_dir_violation(path, component, "does not exist"))
+                }
                 None => {
                     let created =
                         match mkdirat(&dir, name.as_os_str(), Mode::from_bits_truncate(0o700)) {

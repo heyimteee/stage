@@ -5150,8 +5150,11 @@ pub fn shared() -> Arc<Shared> {
 }
 
 pub fn listener(path: &Path) -> Result<UnixListener> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let has_parent = !parent.as_os_str().is_empty();
+    if has_parent {
+        stage_platform::store::ensure_private_dir(parent)
+            .map_err(|error| anyhow!("{}: {}", error.code.as_str(), error.message))?;
     }
     if path.exists() {
         if UnixStream::connect(path).is_ok() {
@@ -5160,7 +5163,15 @@ pub fn listener(path: &Path) -> Result<UnixListener> {
                 path.display()
             ));
         }
+        if has_parent {
+            stage_platform::store::verify_private_dir(parent)
+                .map_err(|error| anyhow!("{}: {}", error.code.as_str(), error.message))?;
+        }
         std::fs::remove_file(path)?;
+    }
+    if has_parent {
+        stage_platform::store::verify_private_dir(parent)
+            .map_err(|error| anyhow!("{}: {}", error.code.as_str(), error.message))?;
     }
     Ok(UnixListener::bind(path)?)
 }
