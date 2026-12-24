@@ -34,6 +34,36 @@ fn cleanup(root: &Path) {
     stage_testkit::cleanup_temp_root(root);
 }
 
+/// Parent-owned temp root for tests that inject a panic/crash; Drop restores write bits and
+/// removes the root after the crashed child unwinds, and `finish` asserts no leak.
+struct TempRootGuard {
+    path: PathBuf,
+}
+
+impl TempRootGuard {
+    fn new(name: &str) -> Self {
+        Self {
+            path: temp_root(name),
+        }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn finish(self) {
+        let path = self.path.clone();
+        cleanup(&path);
+        assert!(!path.exists(), "leaked temp root {}", path.display());
+    }
+}
+
+impl Drop for TempRootGuard {
+    fn drop(&mut self) {
+        cleanup(&self.path);
+    }
+}
+
 #[test]
 fn crash_matrix_covers_journal_mutation_ledger_writes() {
     let scope = IdempotencyScope::new(501, "tests.run", "crash-key");
@@ -496,8 +526,8 @@ fn event_append_io_is_independent_of_existing_archives() {
 
 #[test]
 fn crash_matrix_journals_baseline_epoch_intent_before_snapshot_and_recovers_down() {
-    let root = temp_root("baseline-intent");
-    let roots = EngineRoots::under(&root);
+    let root_guard = TempRootGuard::new("baseline-intent");
+    let roots = EngineRoots::under(root_guard.path());
     let platform = FakePlatform::new(1_790_000_000);
     let platform_hook = platform.clone();
     let crashed_once = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -556,5 +586,5 @@ fn crash_matrix_journals_baseline_epoch_intent_before_snapshot_and_recovers_down
     assert!(down.idempotent);
     assert_eq!(down.state, StageState::Down);
     assert_eq!(down.runtime.session().baseline_epoch, None);
-    cleanup(&root);
+    root_guard.finish();
 }
