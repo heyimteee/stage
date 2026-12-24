@@ -92,7 +92,6 @@ pub fn build_export_bundle_with_identity(
     }
     let redactor =
         Redactor::for_observed_identities(identity, Vec::new()).with_known_secrets(&known_secrets);
-    let redact_value = |value: &Value| redactor.scrub_value(value);
 
     let lease_value = match lease_status(&lease_path(cfg), now_unix)? {
         None => json!({"held": false, "state": null, "lease": null}),
@@ -114,16 +113,19 @@ pub fn build_export_bundle_with_identity(
     let recent_events = serde_json::to_value(events)
         .map_err(|error| Error::Config(format!("events json: {error}")))?;
 
-    Ok(json!({
+    let bundle = json!({
         "schema_version": 1,
         "exported_at_unix": now_unix,
         "artifact_path": artifact_path,
-        "artifact": redact_value(&artifact),
-        "lease": redact_value(&lease_value),
-        "stages": redact_value(&stages),
-        "approvals": redact_value(&approvals),
-        "recent_events": redact_value(&recent_events),
-    }))
+        "artifact": artifact,
+        "lease": lease_value,
+        "stages": stages,
+        "approvals": approvals,
+        "recent_events": recent_events,
+    });
+    // Redact the complete exported value so every string field (including artifact_path) goes
+    // through the observed-identity/home/secret redactor.
+    Ok(redactor.scrub_value(&bundle))
 }
 
 /// Atomically write an export bundle as pretty JSON (temp file + rename).
@@ -272,10 +274,12 @@ mod tests {
     }
 
     #[test]
-    fn build_export_bundle_redacts_all_sections_and_keeps_artifact_path() {
+    fn build_export_bundle_redacts_all_sections_including_artifact_path() {
         let root = temp_root("bundle");
-        let cfg = cfg_with_root(&root);
-        let run_dir = root.join("runs/20261219-100000-demo");
+        let mut cfg = cfg_with_root(&root);
+        let evidence_root = root.join("Users/alice");
+        cfg.stage.evidence = evidence_root.to_string_lossy().into_owned();
+        let run_dir = evidence_root.join("runs/20261219-100000-demo");
         std::fs::create_dir_all(&run_dir).expect("run dir");
         let artifact_value = json!({
             "rc": 0,
@@ -335,9 +339,21 @@ mod tests {
         let bundle = build_export_bundle(&cfg, "20261219-100000-demo", 2, now).expect("bundle");
         assert_eq!(bundle["schema_version"], 1);
         assert_eq!(bundle["exported_at_unix"], now);
-        assert_eq!(
-            bundle["artifact_path"],
-            Value::String(run_dir.join("verdict.json").to_string_lossy().into_owned())
+        let artifact_path = bundle["artifact_path"]
+            .as_str()
+            .expect("artifact_path string");
+        let alice_home = format!("/{}/{}", "Users", "alice");
+        assert!(
+            !artifact_path.contains("alice") && !artifact_path.contains(&alice_home),
+            "artifact_path leaked console identity: {artifact_path}"
+        );
+        assert!(
+            artifact_path.contains("<HOME>") || artifact_path.contains("<TMP>"),
+            "artifact_path must be redacted: {artifact_path}"
+        );
+        assert_ne!(
+            artifact_path,
+            run_dir.join("verdict.json").to_string_lossy()
         );
         assert_eq!(bundle["artifact"]["rc"], 0);
         assert_eq!(bundle["lease"]["held"], true);
@@ -415,6 +431,71 @@ mod tests {
         assert!(text.contains("<USER>"));
         assert!(text.contains("<HOME>"));
         assert!(text.contains("<REDACTED>"));
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "test cleanup of the temporary directory is best-effort and has no error channel"
+        )]
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn local_v2_export_redacts_realistic_users_home_artifact_path() {
+        let base = if Path::new("/dev/shm").is_dir() {
+            PathBuf::from("/dev/shm")
+        } else {
+            std::env::temp_dir()
+        };
+        let root = base.join(format!(
+            "stage-export-users-path-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        let evidence_root = root.join("Users/consoleowner/.stage/evidence");
+        std::fs::create_dir_all(&evidence_root).expect("evidence root");
+        let mut cfg = cfg_with_root(&root);
+        cfg.mac = crate::config::Mac::default();
+        cfg.local = crate::config::Local::default();
+        cfg.stage.account = String::from("stageaccount");
+        cfg.stage.evidence = evidence_root.to_string_lossy().into_owned();
+        cfg.stage.secret_file = String::new();
+        let run_dir = evidence_root.join("runs/20261219-100000-demo");
+        std::fs::create_dir_all(&run_dir).expect("run dir");
+        let users_home = format!("/{}/{}", "Users", "consoleowner");
+        std::fs::write(
+            run_dir.join("verdict.json"),
+            serde_json::json!({
+                "output": format!("{users_home}/.stage/evidence/runs/x and stageaccount")
+            })
+            .to_string(),
+        )
+        .expect("artifact");
+        let identity = ObservedIdentities::new("consoleowner", "stageaccount").unwrap();
+        let redactor = Redactor::for_observed_identities(&identity, Vec::new());
+        assert_eq!(
+            redactor.scrub_str(&format!("{users_home}/.stage/evidence/runs/x/verdict.json")),
+            "<HOME>/.stage/evidence/runs/x/verdict.json"
+        );
+        let bundle =
+            build_export_bundle_with_identity(&cfg, "20261219-100000-demo", 1, 42, &identity)
+                .expect("local export");
+        let artifact_path = bundle["artifact_path"].as_str().expect("artifact path");
+        assert!(
+            !artifact_path.contains("consoleowner") && !artifact_path.contains(&users_home),
+            "artifact_path leaked observed identity: {artifact_path}"
+        );
+        if base == Path::new("/dev/shm") {
+            assert!(
+                artifact_path.contains("<HOME>"),
+                "artifact_path must render the observed home placeholder: {artifact_path}"
+            );
+        }
+        let text = serde_json::to_string(&bundle).unwrap();
+        assert!(!text.contains("consoleowner"), "{text}");
+        assert!(!text.contains("stageaccount"), "{text}");
+        assert!(!text.contains(&users_home), "{text}");
         #[expect(
             clippy::let_underscore_must_use,
             reason = "test cleanup of the temporary directory is best-effort and has no error channel"
