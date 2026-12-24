@@ -3769,6 +3769,22 @@ impl MatrixScenario {
     }
 }
 
+struct MatrixRootGuard {
+    path: PathBuf,
+    tracker: Option<Arc<std::sync::atomic::AtomicUsize>>,
+}
+
+impl Drop for MatrixRootGuard {
+    fn drop(&mut self) {
+        matrix_cleanup(&self.path);
+        if !self.path.exists() {
+            if let Some(tracker) = &self.tracker {
+                tracker.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+    }
+}
+
 struct MatrixFixture {
     root: PathBuf,
     roots: EngineRoots,
@@ -3776,11 +3792,28 @@ struct MatrixFixture {
     plan: stage_core::stagefile::Plan,
     platform: FakePlatform,
     run_id: String,
+    _root_guard: MatrixRootGuard,
 }
 
 fn matrix_fixture(scenario: MatrixScenario, now: u64, label: &str) -> MatrixFixture {
+    matrix_fixture_tracked(scenario, now, label, None)
+}
+
+fn matrix_fixture_tracked(
+    scenario: MatrixScenario,
+    now: u64,
+    label: &str,
+    tracker: Option<&Arc<std::sync::atomic::AtomicUsize>>,
+) -> MatrixFixture {
     use stage_testkit::FakeFaults;
     let root = temp_root(&format!("matrix-{}-{label}", scenario.name()));
+    let root_guard = MatrixRootGuard {
+        path: root.clone(),
+        tracker: tracker.cloned(),
+    };
+    if let Some(tracker) = tracker {
+        tracker.fetch_add(1, Ordering::SeqCst);
+    }
     let project = root.join("project");
     fs::create_dir_all(&project).unwrap();
     copy_fixtures(&project);
@@ -3819,6 +3852,7 @@ fn matrix_fixture(scenario: MatrixScenario, now: u64, label: &str) -> MatrixFixt
         plan,
         platform,
         run_id,
+        _root_guard: root_guard,
     };
     if scenario == MatrixScenario::Replay {
         let mut req = request(
@@ -4436,8 +4470,10 @@ fn generated_write_failure_matrix_covers_every_observed_boundary() {
     let mut total_boundaries = 0usize;
     let mut derived_boundaries = 0usize;
     let mut failures: Vec<String> = Vec::new();
+    let live_roots = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     for scenario in MatrixScenario::ALL {
-        let observe_fixture = matrix_fixture(scenario, now, "write-observe");
+        let observe_fixture =
+            matrix_fixture_tracked(scenario, now, "write-observe", Some(&live_roots));
         let recorded: Arc<Mutex<Vec<(String, DurableWriteClass)>>> =
             Arc::new(Mutex::new(Vec::new()));
         let rec = recorded.clone();
@@ -4462,6 +4498,13 @@ fn generated_write_failure_matrix_covers_every_observed_boundary() {
             .filter(|(_, class)| *class == DurableWriteClass::DerivedView)
             .count();
         matrix_cleanup(&observe_fixture.root);
+        drop(observe_fixture);
+        assert_eq!(
+            live_roots.load(Ordering::SeqCst),
+            0,
+            "scenario {} leaked a matrix root during observation",
+            scenario.name()
+        );
 
         for (index, (boundary, class)) in boundaries.iter().enumerate() {
             let label = format!(
@@ -4473,7 +4516,12 @@ fn generated_write_failure_matrix_covers_every_observed_boundary() {
                     .iter()
                     .filter(|(name, _)| name == boundary)
                     .count();
-                let write_fixture = matrix_fixture(scenario, now, &format!("write-fail-{index}"));
+                let write_fixture = matrix_fixture_tracked(
+                    scenario,
+                    now,
+                    &format!("write-fail-{index}"),
+                    Some(&live_roots),
+                );
                 stage_core::durable::fail_next_nth(boundary, skip);
                 let action = matrix_action_result(scenario, &write_fixture, now, None);
                 assert!(
@@ -4518,8 +4566,12 @@ fn generated_write_failure_matrix_covers_every_observed_boundary() {
                     );
                 }
 
-                let crash_fixture =
-                    matrix_fixture(scenario, now, &format!("write-crash-ref-{index}"));
+                let crash_fixture = matrix_fixture_tracked(
+                    scenario,
+                    now,
+                    &format!("write-crash-ref-{index}"),
+                    Some(&live_roots),
+                );
                 let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
                 let hook_calls = calls.clone();
                 let target = index;
@@ -4577,6 +4629,12 @@ fn generated_write_failure_matrix_covers_every_observed_boundary() {
                     .unwrap_or_else(|| String::from("non-string panic"));
                 failures.push(format!("{label}: {message}"));
                 eprintln!("FAIL {label}: {message}");
+            }
+            let live = live_roots.load(Ordering::SeqCst);
+            if live != 0 {
+                let message = format!("{label}: leaked {live} matrix root(s)");
+                failures.push(message.clone());
+                eprintln!("FAIL {message}");
             }
         }
     }
