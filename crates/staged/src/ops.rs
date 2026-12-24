@@ -3469,6 +3469,13 @@ fn run_view_from_journal(
         .and_then(|value| value.get("envelope"))
         .cloned()
         .unwrap_or(Value::Null);
+    let record_cleanup = match &record.cleanup {
+        Some(verdict) if !verdict.verified_clean() => stage_core::error::CleanupReport::failed(
+            Vec::new(),
+            stage_core::error::ResidualState::default(),
+        ),
+        _ => stage_core::error::CleanupReport::not_required(),
+    };
     if envelope_value.is_null() {
         if let Some(mut failure) = record.failure.clone() {
             failure.details = json!({
@@ -3480,28 +3487,37 @@ fn run_view_from_journal(
             let mut ctx = stage_core::error::RunContext::new(&record.run_id, operation)
                 .with_mode(Some(record.mode.to_string()));
             ctx.operation = operation.to_owned();
-            let cleanup = match &record.cleanup {
-                Some(verdict) if !verdict.verified_clean() => {
-                    stage_core::error::CleanupReport::failed(
-                        Vec::new(),
-                        stage_core::error::ResidualState::default(),
-                    )
-                }
-                _ => stage_core::error::CleanupReport::not_required(),
-            };
             let envelope = ErrorEnvelope::failure(
                 ctx,
                 vec![failure],
-                cleanup,
+                record_cleanup.clone(),
                 stage_core::error::PartialState::none(),
             );
             envelope_value = api::envelope_json(&envelope);
         }
     }
-    if let Ok(mut envelope) = serde_json::from_value::<ErrorEnvelope>(envelope_value.clone()) {
-        stamp_envelope_backend(backend, &mut envelope);
-        envelope_value = api::envelope_json(&envelope);
-    }
+    let parsed = serde_json::from_value::<ErrorEnvelope>(envelope_value.clone());
+    let mut envelope = match parsed {
+        Ok(envelope) => envelope,
+        Err(parse_error) => {
+            let mut ctx = stage_core::error::RunContext::new(&record.run_id, operation)
+                .with_mode(Some(record.mode.to_string()));
+            ctx.operation = operation.to_owned();
+            let failure = stage_core::error::StageError::new(
+                stage_core::error::ErrorCode::HarnessEvidenceIntegrityFailed,
+                stage_core::error::Phase::Report,
+                format!("persisted run outcome envelope is unreadable: {parse_error}"),
+            );
+            ErrorEnvelope::failure(
+                ctx,
+                vec![failure],
+                record_cleanup,
+                stage_core::error::PartialState::none(),
+            )
+        }
+    };
+    stamp_envelope_backend(backend, &mut envelope);
+    envelope_value = api::envelope_json(&envelope);
     let result = outcome
         .and_then(|value| value.get("verdict"))
         .and_then(|verdict| verdict.get("result"))
@@ -4527,4 +4543,43 @@ fn handle_approvals_request(
     records.push(record.clone());
     let value = serde_json::to_value(&record).unwrap_or(Value::Null);
     Ok(inner.success_envelope("approvals.request", request, None, value))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use stage_core::evidence_v2::BackendIdentity;
+    use stage_core::mode::ModeId;
+    use stage_engine::journal::JournalRunRecord;
+
+    #[test]
+    fn run_view_from_journal_stamps_backend_error_on_unreadable_envelope() {
+        let record = JournalRunRecord {
+            run_id: String::from("run-20261220T160000Z-a1b2c3d4"),
+            op_id: String::from("op-1"),
+            op_kind: String::from("stage.test"),
+            stage: String::from("demo"),
+            mode: ModeId::Twin,
+            owner: String::from("owner-a"),
+            params_hash: String::from("hash"),
+            idempotency_scope: None,
+            created_at_unix: 10,
+            updated_at_unix: 20,
+            completed: true,
+            outcome: Some(json!({"envelope": {"not": "an envelope"}})),
+            failure: None,
+            cleanup: None,
+        };
+        let backend = BackendIdentity {
+            kind: String::from("fake"),
+            version: Some(String::from("test")),
+        };
+        let view = run_view_from_journal(&record, &backend);
+        let envelope = &view["envelope"];
+        assert_eq!(envelope["ok"], false, "{view}");
+        assert_eq!(envelope["backend"]["kind"], "fake", "{view}");
+        assert_eq!(envelope["backend_kind"], "fake", "{view}");
+        assert_eq!(view["state"], "failed", "{view}");
+    }
 }
