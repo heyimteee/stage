@@ -1369,7 +1369,7 @@ impl DaemonInner {
                 format!("evidence inventory scan failed: {error}"),
             ));
         }
-        if let Some(first) = inventory.invalid.first() {
+        if let Some(first) = inventory.invalid.first().or(inventory.unreadable.first()) {
             return Err(daemon_error(
                 ErrorCode::HarnessEvidenceIntegrityFailed,
                 format!("evidence bundle metadata is unreadable or invalid: {first}"),

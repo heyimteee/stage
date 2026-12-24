@@ -10,11 +10,9 @@ pub(crate) fn handle_health(
         .get("deep")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let result = if deep {
-        refresh_health_snapshot_with_rescan(inner, true, true)?
-    } else {
-        refresh_health_snapshot(inner)?
-    };
+    // An explicit `daemon.health` request observes evidence fresh (O(evidence) by choice of
+    // the caller); only the background cadence reads the daemon-maintained inventory.
+    let result = refresh_health_snapshot_with_rescan(inner, true, deep)?;
     Ok(inner.success_envelope("daemon.health", request, None, result))
 }
 
@@ -49,8 +47,17 @@ pub(crate) fn refresh_health_snapshot_with_rescan(
             // carrying the reason, then report the failure.
             let failure = health_failure_snapshot(inner, &error);
             let persisted = stage_core::redact::redact_response_value(&inner.redactor, &failure);
-            inner.persist_health_snapshot(&persisted)?;
-            Err(error)
+            match inner.persist_health_snapshot(&persisted) {
+                Ok(()) => Err(error),
+                Err(persist_error) => {
+                    let mut combined = error;
+                    combined.message = format!(
+                        "{}; the unhealthy health record could not be written: {}",
+                        combined.message, persist_error.message
+                    );
+                    Err(combined)
+                }
+            }
         }
     }
 }

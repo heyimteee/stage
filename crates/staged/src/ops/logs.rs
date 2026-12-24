@@ -4,6 +4,9 @@ pub(crate) fn handle_metrics(
     inner: &Arc<DaemonInner>,
     request: &RpcRequest,
 ) -> Result<ErrorEnvelope, StageError> {
+    // An explicit metrics request observes evidence fresh; only the background cadence
+    // reads the daemon-maintained inventory.
+    inner.rescan_evidence_inventory_logged(false);
     let snapshot = inner.metrics_snapshot()?;
     Ok(inner.success_envelope("daemon.metrics", request, None, snapshot))
 }
