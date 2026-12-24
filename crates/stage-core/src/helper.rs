@@ -1964,7 +1964,9 @@ mod tests {
         ]);
         assert_ne!(base, helper_approval_digest(&op, &changed_commands));
         let mut changed_files = plan.details.clone();
-        changed_files.files.push(String::from("/Users/changed"));
+        changed_files
+            .files
+            .push(String::from("/Library/Application Support/Stage/changed"));
         assert_ne!(base, helper_approval_digest(&op, &changed_files));
         let mut changed_targets = plan.details.clone();
         changed_targets
