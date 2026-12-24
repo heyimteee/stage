@@ -57,10 +57,13 @@ fn start(name: &str) -> CliHarness {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let root = std::env::temp_dir().join(format!(
-        "stage-cli-daemon-{name}-{}-{nanos}",
-        std::process::id()
-    ));
+    let base = std::env::temp_dir();
+    let base = if base.as_os_str().as_encoded_bytes().len() > 16 {
+        PathBuf::from("/tmp")
+    } else {
+        base
+    };
+    let root = base.join(format!("sc-{name}-{}-{nanos}", std::process::id()));
     fs::create_dir_all(&root).unwrap();
     let roots = EngineRoots::under(&root);
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);

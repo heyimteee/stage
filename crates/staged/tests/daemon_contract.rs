@@ -51,10 +51,13 @@ fn temp_root(name: &str) -> PathBuf {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let root = std::env::temp_dir().join(format!(
-        "stage-daemon-{name}-{}-{nanos}",
-        std::process::id()
-    ));
+    let base = std::env::temp_dir();
+    let base = if base.as_os_str().as_encoded_bytes().len() > 16 {
+        PathBuf::from("/tmp")
+    } else {
+        base
+    };
+    let root = base.join(format!("sd-{name}-{}-{nanos}", std::process::id()));
     fs::create_dir_all(&root).unwrap();
     root
 }
@@ -222,6 +225,42 @@ fn write_stagefile(project: &Path, counter: &Path, extra_test: bool) -> PathBuf 
     let path = project.join("Stagefile.yaml");
     fs::write(&path, stagefile(counter, extra_test)).unwrap();
     path
+}
+
+#[test]
+fn daemon_start_rejects_overlong_socket_path_up_front() {
+    let root = temp_root("socket-too-long");
+    let guard = stage_testkit::TempRootGuard::new(root.clone());
+    let roots = EngineRoots::under(&root);
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let (factory, _platforms) = factory_for_modes(&[ModeId::Twin]);
+    let daemon = Daemon::new(roots, factory, clock, DaemonConfig::default()).unwrap();
+    let long_parent = root.join("x".repeat(120));
+    let long_socket = long_parent.join("control.sock");
+    let error = daemon
+        .start(Some(long_socket.clone()))
+        .err()
+        .expect("overlong socket path must be rejected");
+    assert_eq!(
+        error.code,
+        stage_core::error::ErrorCode::ConfigUsageInvalid,
+        "{error:?}"
+    );
+    assert!(
+        error.message.contains(&long_socket.display().to_string()),
+        "{}",
+        error.message
+    );
+    assert!(
+        error.message.contains("104") && error.message.contains("103"),
+        "{}",
+        error.message
+    );
+    assert!(
+        !long_parent.exists(),
+        "length validation must run before creating socket parents"
+    );
+    drop(guard);
 }
 
 #[test]

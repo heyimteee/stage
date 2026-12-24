@@ -22,7 +22,7 @@ pub fn peer_uid(stream: &UnixStream) -> Result<u32, StageError> {
     ))]
     {
         let (uid, _gid) = nix::unistd::getpeereid(stream).map_err(peer_error)?;
-        return Ok(uid.as_raw());
+        Ok(uid.as_raw())
     }
     #[cfg(not(any(
         target_os = "linux",

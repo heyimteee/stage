@@ -385,6 +385,7 @@ impl Daemon {
 fn bind_private_socket(
     path: &Path,
 ) -> Result<(UnixListener, stage_platform::unix::SocketIdentity), StageError> {
+    stage_platform::paths::validate_socket_path(path)?;
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     stage_platform::store::ensure_private_dir(parent)?;
     let owner_uid = stage_platform::unix::current_uid()?;
