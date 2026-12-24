@@ -2692,10 +2692,7 @@ pub fn request(cfg: &Config, req: &Value, timeout: Duration) -> Result<Value> {
             path.display()
         )
     })?;
-    let expected_uid = stage_platform::unix::current_uid()
-        .map_err(|error| anyhow!("{}: {}", error.code.as_str(), error.message))?;
-    stage_platform::unix::verify_peer_uid(&s, expected_uid, &path)
-        .map_err(|error| anyhow!("{}: {}", error.code.as_str(), error.message))?;
+    client::verify_daemon_peer(&s, &path)?;
     s.set_read_timeout(Some(timeout))?;
     s.write_all(format!("{req}\n").as_bytes())?;
     let mut line = String::new();
@@ -3236,6 +3233,43 @@ fn command_operation(cmd: &Cmd) -> &'static str {
     }
 }
 
+fn command_failure_envelope(cli: &Cli, error: &anyhow::Error) -> ErrorEnvelope {
+    let (errors, result) = if let Some(stagefile_error) = error.downcast_ref::<StagefileError>() {
+        (
+            stagefile_error.errors.clone(),
+            stagefile_error.result.clone(),
+        )
+    } else if let Some(legacy_error) = error.downcast_ref::<stage_core::Error>() {
+        (vec![from_legacy_error(legacy_error)], None)
+    } else if let Some(stage_error) = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<StageError>().cloned())
+    {
+        (vec![stage_error], None)
+    } else {
+        let message = format!("{error:#}");
+        let stage_error = if message.contains("capture-broken") {
+            StageError::new(ErrorCode::ViewerCaptureBroken, Phase::Viewer, message)
+        } else if message.contains("not_up") || message.contains("not up") {
+            StageError::new(ErrorCode::SessionNotUp, Phase::Preflight, message)
+        } else if message.contains("daemon not reachable") {
+            StageError::new(ErrorCode::DaemonUnavailable, Phase::Preflight, message)
+        } else {
+            StageError::new(ErrorCode::HarnessInternalError, Phase::Report, message)
+        };
+        (vec![stage_error], None)
+    };
+    ErrorEnvelope::failure_with(
+        RunContext::deterministic(command_operation(&cli.cmd)),
+        errors,
+        CleanupReport::not_required(),
+        PartialState::none(),
+        Vec::new(),
+        EvidenceRef::default(),
+        result,
+    )
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let json_requested = args.iter().any(|arg| arg == "--json");
@@ -3272,36 +3306,7 @@ fn main() {
     let code = match real_main(&cli) {
         Ok(code) => code,
         Err(error) => {
-            let (errors, result) =
-                if let Some(stagefile_error) = error.downcast_ref::<StagefileError>() {
-                    (
-                        stagefile_error.errors.clone(),
-                        stagefile_error.result.clone(),
-                    )
-                } else if let Some(legacy_error) = error.downcast_ref::<stage_core::Error>() {
-                    (vec![from_legacy_error(legacy_error)], None)
-                } else {
-                    let message = format!("{error:#}");
-                    let stage_error = if message.contains("capture-broken") {
-                        StageError::new(ErrorCode::ViewerCaptureBroken, Phase::Viewer, message)
-                    } else if message.contains("not_up") || message.contains("not up") {
-                        StageError::new(ErrorCode::SessionNotUp, Phase::Preflight, message)
-                    } else if message.contains("daemon not reachable") {
-                        StageError::new(ErrorCode::DaemonUnavailable, Phase::Preflight, message)
-                    } else {
-                        StageError::new(ErrorCode::HarnessInternalError, Phase::Report, message)
-                    };
-                    (vec![stage_error], None)
-                };
-            let envelope = ErrorEnvelope::failure_with(
-                RunContext::deterministic(command_operation(&cli.cmd)),
-                errors,
-                CleanupReport::not_required(),
-                PartialState::none(),
-                Vec::new(),
-                EvidenceRef::default(),
-                result,
-            );
+            let envelope = command_failure_envelope(&cli, &error);
             emit_envelope(cli.json, cli.ndjson, &envelope, |_| String::new())
         }
     };
@@ -3402,7 +3407,7 @@ fn attach_client_manifest_location(params: &mut serde_json::Map<String, Value>) 
 }
 
 fn try_daemon_command(cli: &Cli) -> Result<Option<i32>> {
-    let Some(client) = client::DaemonClient::connect(cli.socket.as_deref(), cli.owner.as_deref())
+    let Some(client) = client::DaemonClient::connect(cli.socket.as_deref(), cli.owner.as_deref())?
     else {
         return Ok(None);
     };
@@ -5274,5 +5279,67 @@ mod include_tests {
             reason = "test cleanup of the temporary directory is best-effort and has no error channel"
         )]
         let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod peer_tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    #[test]
+    fn foreign_daemon_peer_is_canonical_policy_peer_denied_without_local_fallback() {
+        let root = PathBuf::from("/tmp").join(format!(
+            "stage-cli-peer-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let socket = root.join("control.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let received: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+        let server_received = Arc::clone(&received);
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut buffer = [0u8; 64];
+            let read = stream.read(&mut buffer).unwrap_or(0);
+            server_received
+                .lock()
+                .unwrap()
+                .extend_from_slice(&buffer[..read]);
+        });
+        let expected = stage_platform::unix::current_uid().unwrap().wrapping_add(1);
+        client::set_expected_uid_override(Some(expected));
+        let cli = Cli::try_parse_from([
+            "stage",
+            "--json",
+            "--socket",
+            socket.to_str().unwrap(),
+            "modes",
+        ])
+        .unwrap();
+        let result = real_main(&cli);
+        client::set_expected_uid_override(None);
+        let error = result
+            .err()
+            .expect("foreign daemon must fail instead of running offline modes");
+        let envelope = command_failure_envelope(&cli, &error);
+        assert!(!envelope.ok);
+        assert_eq!(envelope.errors[0].code, ErrorCode::PolicyPeerDenied);
+        assert_eq!(envelope.exit_code(), 97);
+        assert_eq!(envelope.operation, "stage.modes");
+        assert!(envelope.errors[0].message.contains("peer uid"));
+        server.join().unwrap();
+        assert!(
+            received.lock().unwrap().is_empty(),
+            "foreign daemon must receive no hello or request bytes"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

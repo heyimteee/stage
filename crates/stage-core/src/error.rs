@@ -873,6 +873,14 @@ impl fmt::Debug for StageError {
     }
 }
 
+impl std::fmt::Display for StageError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.code.as_str(), self.message)
+    }
+}
+
+impl std::error::Error for StageError {}
+
 impl std::ops::Deref for StageError {
     type Target = StageErrorInner;
 
@@ -1842,6 +1850,7 @@ pub fn from_legacy_error(error: &crate::Error) -> StageError {
         Error::Io(io_error) => {
             StageError::new(ErrorCode::HostIoError, Phase::Execute, io_error.to_string())
         }
+        Error::Stage(stage_error) => (**stage_error).clone(),
     }
 }
 
@@ -1850,6 +1859,18 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::collections::BTreeSet;
+
+    #[test]
+    fn legacy_stage_variant_preserves_canonical_stage_error() {
+        let original = StageError::new(
+            ErrorCode::PolicyPeerDenied,
+            Phase::Preflight,
+            "foreign daemon",
+        );
+        let legacy = crate::Error::Stage(Box::new(original.clone()));
+        assert_eq!(from_legacy_error(&legacy), original);
+        assert_eq!(original.to_string(), "policy.peer_denied: foreign daemon");
+    }
 
     #[test]
     fn catalog_codes_are_unique_dotted_and_map_to_declared_class_and_exit() {

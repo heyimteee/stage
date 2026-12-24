@@ -44,6 +44,8 @@ pub enum Error {
     Command(String),
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
+    #[error("{0}")]
+    Stage(Box<crate::error::StageError>),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

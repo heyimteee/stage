@@ -16,6 +16,24 @@ use stage_core::error::{
 
 static REQUEST_COUNTER: AtomicU64 = AtomicU64::new(1);
 const MCP_PROTOCOL_VERSION: &str = "2025-06-18";
+
+#[cfg(test)]
+std::thread_local! {
+    static EXPECTED_UID_OVERRIDE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn set_expected_uid_override(uid: Option<u32>) {
+    EXPECTED_UID_OVERRIDE.with(|slot| slot.set(uid));
+}
+
+fn expected_peer_uid() -> Result<u32, StageError> {
+    #[cfg(test)]
+    if let Some(uid) = EXPECTED_UID_OVERRIDE.with(std::cell::Cell::get) {
+        return Ok(uid);
+    }
+    stage_platform::unix::current_uid()
+}
 const DEFAULT_TOOL_PAGE_SIZE: usize = 10;
 
 #[derive(Parser)]
@@ -83,7 +101,7 @@ impl McpServer {
                 ),
             );
         };
-        let expected_uid = match stage_platform::unix::current_uid() {
+        let expected_uid = match expected_peer_uid() {
             Ok(uid) => uid,
             Err(error) => return daemon_error(op, error),
         };
@@ -567,5 +585,75 @@ fn main() -> ExitCode {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixListener;
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+    use std::time::Duration;
+
+    #[test]
+    fn foreign_daemon_peer_returns_canonical_policy_peer_denied_without_sending_requests() {
+        let root = PathBuf::from("/tmp").join(format!(
+            "stage-mcp-peer-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&root).expect("temp dir");
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).expect("private temp dir");
+        let socket = root.join("control.sock");
+        let listener = UnixListener::bind(&socket).expect("bind listener");
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let server_received = Arc::clone(&received);
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept probe");
+            let mut stream = stream;
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .expect("read timeout");
+            let mut buffer = [0u8; 64];
+            let read = std::io::Read::read(&mut stream, &mut buffer).expect("read probe");
+            server_received
+                .lock()
+                .expect("received lock")
+                .extend_from_slice(&buffer[..read]);
+        });
+        let expected = stage_platform::unix::current_uid()
+            .expect("uid")
+            .wrapping_add(1);
+        set_expected_uid_override(Some(expected));
+        let server_side = McpServer {
+            socket_path: socket.clone(),
+            owner: String::from("mcp:test"),
+            page_size: DEFAULT_TOOL_PAGE_SIZE,
+        };
+        let response = server_side.call_daemon("modes.list", json!({}), None, None);
+        set_expected_uid_override(None);
+        let envelope: ErrorEnvelope =
+            serde_json::from_value(response.clone()).expect("error envelope");
+        assert!(!envelope.ok, "{response}");
+        assert_eq!(
+            envelope.errors[0].code,
+            ErrorCode::PolicyPeerDenied,
+            "{response}"
+        );
+        assert_eq!(envelope.exit_code(), 97);
+        assert!(envelope.errors[0].message.contains("peer uid"));
+        server.join().expect("server join");
+        assert!(
+            received.lock().expect("received lock").is_empty(),
+            "foreign daemon must receive no hello or request bytes"
+        );
+        fs::remove_dir_all(&root).unwrap();
     }
 }
