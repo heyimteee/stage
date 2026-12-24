@@ -16,6 +16,7 @@ pub struct RedactionReport {
 #[derive(Debug, Clone)]
 pub struct Redactor {
     home_paths: Vec<String>,
+    users: Vec<String>,
     user_res: Vec<Regex>,
     host_res: Vec<Regex>,
     known_secrets: Vec<String>,
@@ -116,40 +117,108 @@ fn sensitive_key(key: &str) -> bool {
     .any(|needle| lower.contains(needle))
 }
 
-impl Redactor {
-    pub fn new(home_paths: Vec<String>, users: Vec<String>) -> Self {
-        let mut homes: Vec<String> = home_paths
-            .into_iter()
-            .map(|path| path.trim().trim_end_matches('/').to_owned())
-            .filter(|path| !path.is_empty())
-            .collect();
-        homes.sort_by_key(|path| std::cmp::Reverse(path.len()));
-        homes.dedup();
-        let mut all_users: Vec<String> = users;
-        for home in &homes {
-            for prefix in ["/Users/", "/home/"] {
-                if let Some(name) = home.strip_prefix(prefix) {
-                    let name = name.split('/').next().unwrap_or("");
-                    if !name.is_empty() && name != "Shared" {
-                        all_users.push(name.to_owned());
-                    }
+fn normalize_identities(home_paths: Vec<String>, users: Vec<String>) -> (Vec<String>, Vec<String>) {
+    let mut homes: Vec<String> = home_paths
+        .into_iter()
+        .map(|path| path.trim().trim_end_matches('/').to_owned())
+        .filter(|path| !path.is_empty())
+        .collect();
+    homes.sort_by_key(|path| std::cmp::Reverse(path.len()));
+    homes.dedup();
+    let mut all_users: Vec<String> = users
+        .into_iter()
+        .map(|user| user.trim().to_owned())
+        .filter(|user| !user.is_empty())
+        .collect();
+    for home in &homes {
+        for prefix in ["/Users/", "/home/"] {
+            if let Some(name) = home.strip_prefix(prefix) {
+                let name = name.split('/').next().unwrap_or("");
+                if !name.is_empty() && name != "Shared" {
+                    all_users.push(name.to_owned());
                 }
             }
         }
-        all_users.sort();
-        all_users.dedup();
-        let user_res = all_users
-            .into_iter()
-            .map(|user| user.trim().to_owned())
-            .filter(|user| !user.is_empty())
-            .filter_map(|user| Regex::new(&format!(r"(?i)\b{}\b", regex::escape(&user))).ok())
-            .collect();
+    }
+    all_users.sort();
+    all_users.dedup();
+    (homes, all_users)
+}
+
+fn build_user_res(users: &[String]) -> Vec<Regex> {
+    users
+        .iter()
+        .filter_map(|user| Regex::new(&format!(r"(?i)\b{}\b", regex::escape(user))).ok())
+        .collect()
+}
+
+/// Discover account names and home paths embedded in configured manifest values.
+pub fn extract_identities(value: &Value) -> (Vec<String>, Vec<String>) {
+    fn visit(text: &str, homes: &mut Vec<String>, users: &mut Vec<String>) {
+        if let Some(re) = generic_user_path_re() {
+            for caps in re.captures_iter(text) {
+                let matched = caps[0].to_owned();
+                let name = caps[1].to_owned();
+                if name == "Shared" && matched.starts_with("/Users/") {
+                    continue;
+                }
+                if !name.is_empty() {
+                    users.push(name);
+                    homes.push(matched);
+                }
+            }
+        }
+    }
+    fn walk(value: &Value, homes: &mut Vec<String>, users: &mut Vec<String>) {
+        match value {
+            Value::String(text) => visit(text, homes, users),
+            Value::Array(items) => {
+                for item in items {
+                    walk(item, homes, users);
+                }
+            }
+            Value::Object(object) => {
+                for item in object.values() {
+                    walk(item, homes, users);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut homes = Vec::new();
+    let mut users = Vec::new();
+    walk(value, &mut homes, &mut users);
+    homes.sort();
+    homes.dedup();
+    users.sort();
+    users.dedup();
+    (homes, users)
+}
+
+impl Redactor {
+    pub fn new(home_paths: Vec<String>, users: Vec<String>) -> Self {
+        let (homes, users) = normalize_identities(home_paths, users);
+        let user_res = build_user_res(&users);
         Self {
             home_paths: homes,
+            users,
             user_res,
             host_res: Vec::new(),
             known_secrets: Vec::new(),
         }
+    }
+
+    /// Merge additional home paths and account names into the redactor.
+    pub fn with_accounts(mut self, home_paths: Vec<String>, users: Vec<String>) -> Self {
+        let mut homes = self.home_paths;
+        homes.extend(home_paths);
+        let mut all_users = self.users;
+        all_users.extend(users);
+        let (homes, all_users) = normalize_identities(homes, all_users);
+        self.home_paths = homes;
+        self.users = all_users;
+        self.user_res = build_user_res(&self.users);
+        self
     }
 
     pub fn for_single_user(console_user: &str, home_dir: &str) -> Self {
@@ -183,13 +252,15 @@ impl Redactor {
     }
 
     pub fn with_known_secrets(mut self, secrets: &[String]) -> Self {
-        self.known_secrets = secrets
-            .iter()
-            .map(|secret| secret.trim().to_owned())
-            .filter(|secret| !secret.is_empty())
-            .collect();
+        self.known_secrets.extend(
+            secrets
+                .iter()
+                .map(|secret| secret.trim().to_owned())
+                .filter(|secret| !secret.is_empty()),
+        );
         self.known_secrets
             .sort_by_key(|secret| std::cmp::Reverse(secret.len()));
+        self.known_secrets.dedup();
         self
     }
 
@@ -399,6 +470,29 @@ impl Redactor {
         self.scrub_value_counted_with_extra(value, &extra_users)
     }
 
+    fn redact_sensitive_value(&self, value: &Value, counts: &mut BTreeMap<String, u64>) -> Value {
+        match value {
+            Value::String(_) | Value::Number(_) => {
+                *counts.entry(String::from("sensitive_field")).or_insert(0) += 1;
+                Value::String(String::from("<REDACTED>"))
+            }
+            Value::Array(items) => Value::Array(
+                items
+                    .iter()
+                    .map(|item| self.redact_sensitive_value(item, counts))
+                    .collect(),
+            ),
+            Value::Object(object) => {
+                let mut out = Map::new();
+                for (key, item) in object {
+                    out.insert(key.clone(), self.redact_sensitive_value(item, counts));
+                }
+                Value::Object(out)
+            }
+            other => other.clone(),
+        }
+    }
+
     fn scrub_value_counted_with_extra(
         &self,
         value: &Value,
@@ -424,9 +518,8 @@ impl Redactor {
             Value::Object(object) => {
                 let mut out = Map::new();
                 for (key, item) in object {
-                    if sensitive_key(key) && (item.is_string() || item.is_number()) {
-                        *counts.entry(String::from("sensitive_field")).or_insert(0) += 1;
-                        out.insert(key.clone(), Value::String(String::from("<REDACTED>")));
+                    if sensitive_key(key) {
+                        out.insert(key.clone(), self.redact_sensitive_value(item, &mut counts));
                     } else {
                         let (scrubbed, local) =
                             self.scrub_value_counted_with_extra(item, extra_users);
@@ -460,10 +553,15 @@ impl Redactor {
             Value::Object(object) => {
                 let mut out = Map::new();
                 for (key, item) in object {
-                    out.insert(
-                        key.clone(),
-                        self.scrub_text_values_with_extra(item, extra_users),
-                    );
+                    if sensitive_key(key) {
+                        let mut counts = BTreeMap::new();
+                        out.insert(key.clone(), self.redact_sensitive_value(item, &mut counts));
+                    } else {
+                        out.insert(
+                            key.clone(),
+                            self.scrub_text_values_with_extra(item, extra_users),
+                        );
+                    }
                 }
                 Value::Object(out)
             }
@@ -669,5 +767,72 @@ mod tests {
         );
         assert_eq!(scrubbed["password"], "<REDACTED>");
         assert_eq!(scrubbed["safe"], "generic text");
+    }
+
+    #[test]
+    fn redactor_handles_nested_sensitive_values_and_configured_identities() {
+        let redactor = Redactor::for_single_user("local-user", "/tmp/local-home")
+            .with_accounts(
+                vec![String::from("/Users/fixture-account")],
+                vec![
+                    String::from("fixture-account"),
+                    String::from("stage-account"),
+                ],
+            )
+            .with_known_secrets(&[String::from("config-secret-987654321")]);
+        let input = json!({
+            "password": {
+                "nested": ["deep-password-secret", {"further": "another-secret"}],
+                "flag": true,
+                "count": 4
+            },
+            "api_key": [{"value": "nested-api-token"}, "second-api-token"],
+            "note": "stage-account and fixture-account used /Users/fixture-account/home config-secret-987654321",
+            "temp_secrets_removed": true,
+            "safe": "ok"
+        });
+        let (scrubbed, report) = redactor.scrub_with_report(&input, 9);
+        let text = serde_json::to_string(&scrubbed).expect("serialize");
+        for forbidden in [
+            "deep-password-secret",
+            "another-secret",
+            "nested-api-token",
+            "second-api-token",
+            "stage-account",
+            "fixture-account",
+            "/Users/fixture-account",
+            "config-secret-987654321",
+        ] {
+            assert!(!text.contains(forbidden), "leaked {forbidden}: {text}");
+        }
+        assert_eq!(scrubbed["password"]["nested"][0], "<REDACTED>");
+        assert_eq!(scrubbed["password"]["nested"][1]["further"], "<REDACTED>");
+        assert_eq!(scrubbed["api_key"][0]["value"], "<REDACTED>");
+        assert_eq!(scrubbed["api_key"][1], "<REDACTED>");
+        assert_eq!(scrubbed["temp_secrets_removed"], true);
+        assert_eq!(scrubbed["safe"], "ok");
+        assert!(
+            report
+                .counts_by_rule
+                .get("sensitive_field")
+                .copied()
+                .unwrap_or(0)
+                >= 5
+        );
+        // text-value variant used for envelopes/data also redacts sensitive nested values.
+        let text_scrubbed = redactor.scrub_text_values(&input);
+        let text_serialized = serde_json::to_string(&text_scrubbed).expect("serialize");
+        assert!(!text_serialized.contains("deep-password-secret"));
+        assert!(!text_serialized.contains("nested-api-token"));
+        assert_eq!(text_scrubbed["password"]["nested"][0], "<REDACTED>");
+        // Manifest/config identity extraction finds home and fixture accounts.
+        let identities = json!({
+            "environment": {"fixture_home": "/Users/fixture-account/fixtures"},
+            "profiles": {"default": {"env": {"HOME": "/home/stage-account"}}}
+        });
+        let (homes, users) = extract_identities(&identities);
+        assert!(homes.iter().any(|home| home == "/Users/fixture-account"));
+        assert!(users.iter().any(|user| user == "fixture-account"));
+        assert!(users.iter().any(|user| user == "stage-account"));
     }
 }

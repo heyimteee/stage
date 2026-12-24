@@ -16,7 +16,7 @@ pub(crate) fn write_doctor_bundle(
     _now_unix: u64,
 ) -> Result<Value, StageError> {
     let log_tail = inner.daemon_log.tail(50)?;
-    let redactor = Redactor::from_env();
+    let redactor = stage_platform::config::boundary_redactor();
     let stable_timestamp =
         evidence_ops::deterministic_evidence_timestamp(&inner.roots.evidence_root);
     let (entries, redacted_fields) =

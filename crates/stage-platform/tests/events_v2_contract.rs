@@ -648,3 +648,81 @@ fn append_redacts_paths_secrets_emails_and_tokens_at_write_time() {
     assert_eq!(stored.run_id.as_deref(), Some("run-test"));
     cleanup(&root);
 }
+#[test]
+fn append_redacts_every_event_string_field_and_nested_sensitive_values() {
+    let root = temp_root("redact-fields");
+    let log = EventLog::new(&root);
+    let user_path = format!("/{}/{}", "Users", "alice");
+    let email = format!("{}@{}", "alice", "example.test");
+    let token = "sk-live-FIELD-CANARY999";
+    let mut item = EventV2::new(
+        10,
+        0,
+        token,
+        EventCategoryV2::Run,
+        format!("message {user_path} {email} password=hunter2"),
+    );
+    item.stage = Some(format!("stage {email}"));
+    item.mode = Some(format!("mode {token}"));
+    item.run_id = Some(format!("run {user_path}"));
+    item.test = Some(format!("test {email}"));
+    item.action = Some(format!("action Authorization: Bearer tok_FIELD123"));
+    item.actor = Some(format!("actor {user_path}/secret sk-live-ACTOR999"));
+    item.severity = format!("severity {email}");
+    item.correlation_id = Some(format!("corr {user_path}"));
+    item.request_id = Some(format!("req password=hunter2"));
+    item.backend = Some(stage_core::evidence_v2::BackendIdentity {
+        kind: format!("backend {token}"),
+        version: Some(format!("version {email}")),
+    });
+    item.data = json!({
+        "password": {"nested": ["deep-secret", {"further": "more-secret"}], "flag": true},
+        "api_key": [{"value": "nested-api-token"}, "second-token"],
+        "note": format!("{user_path}/private {email}"),
+    });
+    item.detail = Some(json!({
+        "credential": ["detail-secret", {"secret": "detail-nested-secret"}],
+        "safe": "ok"
+    }));
+    let stored = log.append(item, 2000).unwrap();
+    let page = log
+        .read_after(None, &EventFilter::default(), None, 200)
+        .unwrap();
+    let raw = fs::read_to_string(root.join("events.jsonl")).unwrap();
+    let serialized = serde_json::to_string(&page.events).unwrap();
+    for text in [&raw, &serialized] {
+        for forbidden in [
+            user_path.as_str(),
+            "/tmp/stage-canary",
+            email.as_str(),
+            "tok_FIELD123",
+            "tok_SECRET123",
+            "hunter2",
+            token,
+            "deep-secret",
+            "more-secret",
+            "nested-api-token",
+            "second-token",
+            "detail-secret",
+            "detail-nested-secret",
+            "sk-live-ACTOR999",
+        ] {
+            assert!(!text.contains(forbidden), "leaked {forbidden}: {text}");
+        }
+    }
+    assert_eq!(stored.seq, 1);
+    assert_eq!(page.events[0].data["password"]["nested"][0], "<REDACTED>");
+    assert_eq!(
+        page.events[0].data["password"]["nested"][1]["further"],
+        "<REDACTED>"
+    );
+    assert_eq!(page.events[0].data["password"]["flag"], true);
+    assert_eq!(page.events[0].data["api_key"][0]["value"], "<REDACTED>");
+    assert_eq!(page.events[0].data["api_key"][1], "<REDACTED>");
+    assert_eq!(
+        page.events[0].detail.as_ref().unwrap()["credential"][0],
+        "<REDACTED>"
+    );
+    assert_eq!(page.events[0].detail.as_ref().unwrap()["safe"], "ok");
+    cleanup(&root);
+}

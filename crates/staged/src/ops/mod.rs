@@ -19,7 +19,6 @@ use stage_core::error::{
 };
 use stage_core::evidence_v2::{EventCategoryV2, RunResult};
 use stage_core::mode::ModeId;
-use stage_core::redact::Redactor;
 use stage_core::stagefile::{
     LoadedStagefile, OverrideSource, PlanOptions, PlanOverride, StagefileError,
 };

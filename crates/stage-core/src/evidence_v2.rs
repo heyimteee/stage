@@ -1552,6 +1552,30 @@ impl BundleWriter {
         event.run_seq = next;
         event.ts = format_timestamp(event.ts_unix);
         event.event_id = format!("evt-{}-{next}", self.run_id);
+        let redactor = crate::redact::Redactor::shared_default();
+        event.ts = redactor.scrub_str(&event.ts);
+        event.event_id = redactor.scrub_str(&event.event_id);
+        event.event_type = redactor.scrub_str(&event.event_type);
+        event.stage = redactor.scrub_str(&event.stage);
+        event.run_id = redactor.scrub_str(&event.run_id);
+        if let Some(test) = &event.test {
+            event.test = Some(redactor.scrub_str(test));
+        }
+        if let Some(action) = &event.action {
+            event.action = Some(redactor.scrub_str(action));
+        }
+        if let Some(code) = &event.code {
+            event.code = Some(redactor.scrub_str(code));
+        }
+        if let Some(class) = &event.error_class {
+            event.error_class = Some(redactor.scrub_str(class));
+        }
+        if let Some(correlation) = &event.correlation_id {
+            event.correlation_id = Some(redactor.scrub_str(correlation));
+        }
+        event.severity = redactor.scrub_str(&event.severity);
+        event.message = redactor.scrub_str(&event.message);
+        event.data = redactor.scrub_value(&event.data);
         let mut line = serde_json::to_string(event)
             .map_err(|error| write_error(format!("serialize run event: {error}")))?;
         line.push('\n');

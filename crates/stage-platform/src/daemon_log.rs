@@ -32,7 +32,7 @@ impl DaemonLog {
             root: state_root.join("logs"),
             max_bytes: max_bytes.max(1024),
             max_files: max_files.max(1),
-            redactor: Redactor::from_env(),
+            redactor: crate::config::boundary_redactor(),
         }
     }
 

@@ -132,7 +132,7 @@ pub(crate) fn cmd_evidence(
             include_visual,
             include_events,
         } => (|| -> std::result::Result<Value, StageError> {
-            let redactor = cli_redactor();
+            let redactor = cli_redactor_for(Some(config_file.as_path()));
             let format = match format.as_deref() {
                 Some(value) => value.to_owned(),
                 None => {
@@ -267,7 +267,7 @@ pub(crate) fn cmd_evidence(
                 Some(target) => cwd.join(target),
                 None => evidence_root.clone(),
             };
-            let redactor = cli_redactor();
+            let redactor = cli_redactor_for(Some(config_file.as_path()));
             stage_platform::evidence_archive::import_evidence_archive(
                 &target_root,
                 &file_path,

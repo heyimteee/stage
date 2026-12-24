@@ -598,12 +598,56 @@ fn validate_event_value(value: &Value) -> Result<(), StageError> {
     Ok(())
 }
 
+fn scrub_event(redactor: &stage_core::redact::Redactor, event: &mut EventV2) {
+    event.event_id = redactor.scrub_str(&event.event_id);
+    event.event_type = redactor.scrub_str(&event.event_type);
+    if let Some(stage) = &event.stage {
+        event.stage = Some(redactor.scrub_str(stage));
+    }
+    if let Some(mode) = &event.mode {
+        event.mode = Some(redactor.scrub_str(mode));
+    }
+    if let Some(run_id) = &event.run_id {
+        event.run_id = Some(redactor.scrub_str(run_id));
+    }
+    if let Some(test) = &event.test {
+        event.test = Some(redactor.scrub_str(test));
+    }
+    if let Some(action) = &event.action {
+        event.action = Some(redactor.scrub_str(action));
+    }
+    if let Some(actor) = &event.actor {
+        event.actor = Some(redactor.scrub_str(actor));
+    }
+    event.severity = redactor.scrub_str(&event.severity);
+    if let Some(correlation) = &event.correlation_id {
+        event.correlation_id = Some(redactor.scrub_str(correlation));
+    }
+    if let Some(request) = &event.request_id {
+        event.request_id = Some(redactor.scrub_str(request));
+    }
+    event.message = redactor.scrub_str(&event.message);
+    event.data = redactor.scrub_value(&event.data);
+    if let Some(detail) = &event.detail {
+        event.detail = Some(redactor.scrub_value(detail));
+    }
+    if let Some(backend) = &mut event.backend {
+        backend.kind = redactor.scrub_str(&backend.kind);
+        if let Some(version) = &backend.version {
+            backend.version = Some(redactor.scrub_str(version));
+        }
+    }
+}
+
 fn parse_event_line(line: &str) -> Result<EventV2, StageError> {
     let value: Value = serde_json::from_str(line)
         .map_err(|error| event_log_error("parse event line", error.to_string()))?;
     validate_event_value(&value)?;
-    serde_json::from_value(value)
-        .map_err(|error| event_log_error("parse event line shape", error.to_string()))
+    let mut event: EventV2 = serde_json::from_value(value)
+        .map_err(|error| event_log_error("parse event line shape", error.to_string()))?;
+    let redactor = crate::config::boundary_redactor();
+    scrub_event(&redactor, &mut event);
+    Ok(event)
 }
 
 impl EventLog {
@@ -1171,18 +1215,8 @@ impl EventLog {
         if event.ts_unix == 0 {
             event.ts_unix = now_unix;
         }
-        let redactor = stage_core::redact::Redactor::shared_default();
-        if let Some(correlation) = &event.correlation_id {
-            event.correlation_id = Some(redactor.scrub_str(correlation));
-        }
-        if let Some(request) = &event.request_id {
-            event.request_id = Some(redactor.scrub_str(request));
-        }
-        event.message = redactor.scrub_str(&event.message);
-        event.data = redactor.scrub_value(&event.data);
-        if let Some(detail) = event.detail.take() {
-            event.detail = Some(redactor.scrub_value(&detail));
-        }
+        let redactor = crate::config::boundary_redactor();
+        scrub_event(&redactor, &mut event);
         if event.detail.is_none() && !event.data.is_null() {
             event.detail = Some(event.data.clone());
         }

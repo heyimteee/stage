@@ -813,26 +813,25 @@ fn deterministic_ctx(operation: &str, mode: Option<String>) -> RunContext {
     RunContext::deterministic(operation).with_mode(mode)
 }
 
-fn cli_redactor() -> Redactor {
-    let homes = std::env::var("HOME").ok().into_iter().collect();
-    let users = ["USER", "LOGNAME"]
-        .iter()
-        .filter_map(|key| std::env::var(key).ok())
-        .collect();
-    let mut hosts: Vec<String> = ["HOSTNAME", "HOST"]
-        .iter()
-        .filter_map(|key| std::env::var(key).ok())
-        .filter(|value| !value.trim().is_empty())
-        .collect();
-    for path in ["/etc/hostname", "/proc/sys/kernel/hostname"] {
-        if let Ok(text) = std::fs::read_to_string(path) {
-            let name = text.trim();
-            if !name.is_empty() {
-                hosts.push(name.to_owned());
-            }
+fn cli_redactor_for(config_path: Option<&Path>) -> Redactor {
+    let base = match stage_platform::config::load(config_path) {
+        Ok(cfg) => stage_platform::config::redactor_for_config(&cfg),
+        Err(_) => stage_platform::config::boundary_redactor(),
+    };
+    if let Ok(discovered) = discover_manifest(None) {
+        if let Ok(loaded) = stage_project::load_discovered(discovered) {
+            return stage_platform::config::redactor_with_manifest(
+                base,
+                &loaded.manifest,
+                &loaded.root,
+            );
         }
     }
-    Redactor::new(homes, users).with_hostnames(hosts)
+    base
+}
+
+fn cli_redactor() -> Redactor {
+    cli_redactor_for(None)
 }
 
 fn redact_envelope_value(redactor: &Redactor, value: Value) -> Value {

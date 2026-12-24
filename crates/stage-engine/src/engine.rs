@@ -577,23 +577,37 @@ fn build_redactor(
 ) -> Redactor {
     let mut homes = vec![
         paths.root.to_string_lossy().into_owned(),
+        paths.workspace.to_string_lossy().into_owned(),
+        paths.home.to_string_lossy().into_owned(),
+        paths.tmp.to_string_lossy().into_owned(),
+        paths.fixtures.to_string_lossy().into_owned(),
+        paths.app_data.to_string_lossy().into_owned(),
+        paths.artifacts.to_string_lossy().into_owned(),
+        paths.meta.to_string_lossy().into_owned(),
         loaded.root.to_string_lossy().into_owned(),
     ];
-    if let Ok(home) = std::env::var("HOME") {
-        if !home.trim().is_empty() {
-            homes.push(home);
-        }
-    }
-    let mut users = Vec::new();
-    for key in ["USER", "LOGNAME"] {
-        if let Ok(value) = std::env::var(key) {
-            if !value.trim().is_empty() {
-                users.push(value);
-            }
+    let manifest_value = serde_json::to_value(&loaded.manifest).unwrap_or(serde_json::Value::Null);
+    let (fixture_homes, fixture_users) = stage_core::redact::extract_identities(&manifest_value);
+    homes.extend(fixture_homes);
+    if let Some(fixture_home) = &loaded.manifest.environment.fixture_home {
+        if !fixture_home.trim().is_empty() {
+            homes.push(
+                loaded
+                    .root
+                    .join(fixture_home)
+                    .to_string_lossy()
+                    .into_owned(),
+            );
         }
     }
     let known: Vec<String> = secrets.values().cloned().collect();
-    Redactor::new(homes, users).with_known_secrets(&known)
+    stage_platform::config::redactor_with_manifest(
+        stage_platform::config::boundary_redactor(),
+        &loaded.manifest,
+        &loaded.root,
+    )
+    .with_accounts(homes, fixture_users)
+    .with_known_secrets(&known)
 }
 
 struct EvidenceSink<'a> {
@@ -634,10 +648,14 @@ impl EvidenceSink<'_> {
             self.redactor.scrub_str(message),
         )
         .with_ok(ok)
-        .with_data(self.redactor.scrub_text_values(&data));
+        .with_data(self.redactor.scrub_value(&data));
         if let Some(test) = test {
-            event = event.with_test(test);
+            event = event.with_test(self.redactor.scrub_str(test));
         }
+        event.stage = self.redactor.scrub_str(&event.stage);
+        event.event_type = self.redactor.scrub_str(&event.event_type);
+        event.run_id = self.redactor.scrub_str(&event.run_id);
+        event.severity = self.redactor.scrub_str(&event.severity);
         if let Some(code) = code {
             event.code = Some(code.as_str().to_owned());
             event.error_class = Some(code.class().as_str().to_owned());
