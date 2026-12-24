@@ -1733,3 +1733,43 @@ fn streaming_redaction_carries_tokens_across_chunks_and_bounds_json() {
                 .is_none()
     );
 }
+
+#[test]
+fn import_sealing_failure_after_rename_rolls_back_the_published_bundle() {
+    let root = temp_root("import-seal-fail-src");
+    let target = temp_root("import-seal-fail-target");
+    let run_id = "run-20261220T120000Z-77777777";
+    let _path = build_bundle(&root, run_id, 1_790_009_000, false);
+    let redactor = Redactor::for_single_user("local-user", "/tmp/local-home");
+    let out = root.join("valid.tar.gz");
+    write_export_file(
+        &root,
+        run_id,
+        &out,
+        &ExportOptions::default(),
+        &redactor,
+        100,
+    )
+    .unwrap();
+    stage_core::durable::fail_next("store.set_tree_read_only");
+    let error = import_evidence_archive(&target, &out, &redactor, 1_790_009_100).unwrap_err();
+    assert!(!stage_core::durable::failure_armed(), "seal was not reached");
+    assert!(error.message.contains("seal"), "{}", error.message);
+    let runs = target.join("runs");
+    let mut leftovers = Vec::new();
+    if runs.exists() {
+        for mode in fs::read_dir(&runs).unwrap() {
+            for bundle in fs::read_dir(mode.unwrap().path()).unwrap() {
+                leftovers.push(bundle.unwrap().path());
+            }
+        }
+    }
+    assert!(leftovers.is_empty(), "published bundle left behind: {leftovers:?}");
+    let staging = target.join("staging");
+    if staging.exists() {
+        assert_eq!(fs::read_dir(&staging).unwrap().count(), 0);
+    }
+    drop(root);
+    drop(target);
+    TempRoot::check_no_leaks();
+}

@@ -23,4 +23,4 @@ sha2 = "0.10"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 
 [dev-dependencies]
-stage-core = { path = "../stage-core", features = ["test-hooks"] }
+stage-core = { path = "../stage-core", features = ["test-hooks", "fault-injection"] }

@@ -2383,14 +2383,7 @@ pub fn import_evidence_archive(
     let verified = match verify_bundle(&published) {
         Ok(verified) => verified,
         Err(error) => {
-            if let Err(cleanup_error) = store::remove_dir_all_if_exists(&published) {
-                eprintln!(
-                    "stage-platform: cleanup unauthorized import published bundle {}: {}",
-                    published.display(),
-                    cleanup_error.message
-                );
-            }
-            return Err(error);
+            return Err(rollback_published_bundle(&published, error));
         }
     };
     Ok(json!({
@@ -2410,6 +2403,25 @@ pub fn import_evidence_archive(
         },
         "bundle_dir": format!("runs/{}/{}", verified.mode.as_str(), verified.run_id),
     }))
+}
+
+/// Remove a bundle that was published but must not stay. A rollback failure is reported in
+/// the returned error (message and details), never only logged.
+fn rollback_published_bundle(published: &Path, mut cause: StageError) -> StageError {
+    if let Err(cleanup_error) = store::remove_dir_all_if_exists(published) {
+        cause.message = format!(
+            "{}; rollback of published bundle {} also failed: {}",
+            cause.message,
+            published.display(),
+            cleanup_error.message
+        );
+        cause.details = json!({
+            "rollback_failed": true,
+            "published_path": published.display().to_string(),
+            "rollback_error": cleanup_error.message,
+        });
+    }
+    cause
 }
 
 struct StagingCleanupGuard<'a> {
@@ -2674,6 +2686,9 @@ fn publish_staging_bundle(
         )));
     }
     store::rename_file(staging_dir, &destination)?;
-    store::set_tree_read_only(&destination)?;
+    // From here the staging guard no longer owns the tree: the final path does.
+    if let Err(error) = store::set_tree_read_only(&destination) {
+        return Err(rollback_published_bundle(&destination, error));
+    }
     Ok(destination)
 }
