@@ -1,14 +1,124 @@
 [[finding]]
+path = "crates/stage-helper/src/lib.rs"
+pattern = "public-security-expectation-override:HelperConfig.owner_uid"
+count = 1
+
+[[finding]]
+path = "crates/stage-helper/src/lib.rs"
+pattern = "public-security-expectation-override:HelperConfig.stage_uid"
+count = 1
+
+[[finding]]
+path = "crates/stage-helper/src/lib.rs"
+pattern = "public-security-expectation-override:HelperHost::euid"
+count = 1
+
+[[finding]]
 path = "crates/stage-install/src/config.rs"
-pattern = "public-security-expectation-override"
+pattern = "public-security-expectation-override:IdentityConfig::trust_anchor"
+count = 1
+
+[[finding]]
+path = "crates/stage-install/src/config.rs"
+pattern = "public-security-expectation-override:InstallConfig.owner_uid"
+count = 1
+
+[[finding]]
+path = "crates/stage-install/src/config.rs"
+pattern = "public-security-expectation-override:InstallConfig.stage_uid"
+count = 1
+
+[[finding]]
+path = "crates/stage-install/src/config.rs"
+pattern = "public-security-expectation-override:InstallConfig.trust_anchor_path"
+count = 1
+
+[[finding]]
+path = "crates/stage-install/src/config.rs"
+pattern = "public-security-expectation-override:InstallConfig::trust_anchor"
+count = 1
+
+[[finding]]
+path = "crates/stage-install/src/config.rs"
+pattern = "public-security-expectation-override:PathAncestorMetadata.uid"
+count = 1
+
+[[finding]]
+path = "crates/stage-install/src/config.rs"
+pattern = "public-security-expectation-override:RootFileMetadata.uid"
+count = 1
+
+[[finding]]
+path = "crates/stage-install/src/config.rs"
+pattern = "public-security-expectation-override:layout_file_metadata_trust"
+count = 1
+
+[[finding]]
+path = "crates/stage-install/src/config.rs"
+pattern = "public-security-expectation-override:verify_path_ancestors"
 count = 1
 
 [[finding]]
 path = "crates/stage-install/src/plan.rs"
-pattern = "public-security-expectation-override"
+pattern = "public-security-expectation-override:InstallPlan.owner_uid"
+count = 1
+
+[[finding]]
+path = "crates/stage-install/src/plan.rs"
+pattern = "public-security-expectation-override:InstallPlan.trust_anchor"
 count = 1
 
 [[finding]]
 path = "crates/stage-install/src/runtime.rs"
-pattern = "public-security-expectation-override"
+pattern = "public-security-expectation-override:StatusReport.installer_trusted"
+count = 1
+
+[[finding]]
+path = "crates/stage-install/src/runtime.rs"
+pattern = "public-security-expectation-override:check_layout_trust"
+count = 1
+
+[[finding]]
+path = "crates/stage-install/src/runtime.rs"
+pattern = "public-security-expectation-override:check_layout_trust_with_verifier"
+count = 1
+
+[[finding]]
+path = "crates/stage-install/src/runtime.rs"
+pattern = "public-security-expectation-override:installer_trust_doctor_check"
+count = 1
+
+[[finding]]
+path = "crates/stage-install/src/runtime.rs"
+pattern = "public-security-expectation-override:verify_file_spec"
+count = 1
+
+[[finding]]
+path = "crates/stage-install/src/runtime.rs"
+pattern = "public-security-expectation-override:verify_install_trust"
+count = 1
+
+[[finding]]
+path = "crates/stage-install/src/runtime.rs"
+pattern = "public-security-expectation-override:verify_plan_files"
+count = 1
+
+[[finding]]
+path = "crates/stage-install/src/runtime.rs"
+pattern = "public-security-expectation-override:verify_staged_bytes"
+count = 1
+
+[[finding]]
+path = "crates/stage-install/src/runtime.rs"
+pattern = "public-security-expectation-override:verify_state_dir"
+count = 1
+
+[[finding]]
+path = "crates/stage-macos/src/console.rs"
+pattern = "public-security-expectation-override:StageAccountObservation.uid"
+count = 1
+
+[[finding]]
+path = "crates/stage-macos/src/console.rs"
+pattern = "public-security-expectation-override:console_uid_probe_argv"
 count = 1

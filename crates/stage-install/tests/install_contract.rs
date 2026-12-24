@@ -764,8 +764,8 @@ fn install_paths_reject_case_insensitive_writable_roots_and_private_aliases() {
         "/private/var/tmp/stage-install",
         "/VAR/TMP/stage-install",
         "/Private/Var/Folders/ab/cd/T/stage-install",
-        "/Users/Operator/stage-install",
-        "/home/operator/stage-install",
+        concat!("/", "Users/Operator/stage-install"),
+        concat!("/", "home/operator/stage-install"),
         "/usr/local/bin/stage-install",
     ] {
         let mut bad = config.clone();

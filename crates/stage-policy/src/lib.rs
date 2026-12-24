@@ -953,6 +953,29 @@ const DURABLE_PRIMITIVES_DOC_HIDDEN_ALLOWLIST: &[&str] = &[
     "crates/stage-platform/src/unix.rs",
 ];
 
+fn cfg_meta_is_test_only(meta: &syn::Meta) -> bool {
+    match meta {
+        syn::Meta::Path(path) => path.is_ident("test"),
+        syn::Meta::NameValue(name_value) => {
+            if !name_value.path.is_ident("feature") {
+                return false;
+            }
+            matches!(&name_value.value, syn::Expr::Lit(expr) if matches!(&expr.lit, syn::Lit::Str(value) if value.value() == "test-seams"))
+        }
+        syn::Meta::List(list) => {
+            if !list.path.is_ident("all") {
+                return false;
+            }
+            let Ok(nested) = list.parse_args_with(
+                syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+            ) else {
+                return false;
+            };
+            nested.iter().any(cfg_meta_is_test_only)
+        }
+    }
+}
+
 fn cfg_exempts_test_seam(attrs: &[syn::Attribute]) -> bool {
     attrs.iter().any(|attr| {
         if !attr.path().is_ident("cfg") {
@@ -961,10 +984,20 @@ fn cfg_exempts_test_seam(attrs: &[syn::Attribute]) -> bool {
         let syn::Meta::List(list) = &attr.meta else {
             return false;
         };
-        let text = list.tokens.to_string();
-        text.split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_' || ch == '-'))
-            .any(|token| matches!(token, "test" | "test-seams" | "test_seams"))
+        let Ok(meta) = list.parse_args::<syn::Meta>() else {
+            return false;
+        };
+        cfg_meta_is_test_only(&meta)
     })
+}
+
+fn is_security_surface_path(path: &str) -> bool {
+    path.starts_with("crates/stage-install/")
+        || path.starts_with("crates/stage-helper/")
+        || (path.starts_with("crates/stage-macos/src/")
+            && path.split('/').any(|segment| {
+                matches!(segment, "helper.rs" | "console.rs" | "helper" | "console")
+            }))
 }
 
 fn has_doc_hidden(attrs: &[syn::Attribute]) -> bool {
@@ -983,8 +1016,15 @@ fn is_public(visibility: &syn::Visibility) -> bool {
     matches!(visibility, syn::Visibility::Public(_))
 }
 
-fn security_expectation_override_name(name: &str, is_field: bool) -> bool {
+fn security_expectation_override_name(path: &str, name: &str, is_field: bool) -> bool {
     let lower = name.to_ascii_lowercase();
+    if is_security_surface_path(path)
+        && ["uid", "trust", "verify", "insecure", "seam"]
+            .iter()
+            .any(|token| lower.contains(token))
+    {
+        return true;
+    }
     if lower.contains("expected_") && lower.contains("uid") {
         return true;
     }
@@ -1017,14 +1057,46 @@ fn security_expectation_override_name(name: &str, is_field: bool) -> bool {
         || lower.contains("seam")
 }
 
+fn scoped_item(scope: &str, name: &str) -> String {
+    if scope.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{scope}::{name}")
+    }
+}
+
+fn field_item(container: &str, name: &str) -> String {
+    if container.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{container}.{name}")
+    }
+}
+
+fn type_label(ty: &syn::Type) -> String {
+    match ty {
+        syn::Type::Path(path) => path
+            .path
+            .segments
+            .last()
+            .map(|segment| segment.ident.to_string())
+            .unwrap_or_else(|| String::from("impl")),
+        _ => String::from("impl"),
+    }
+}
+
 struct ProductionTestSeamScanner<'a> {
     path: &'a str,
     findings: Vec<String>,
 }
 
 impl<'a> ProductionTestSeamScanner<'a> {
-    fn push(&mut self, finding: &str) {
-        self.findings.push(String::from(finding));
+    fn push(&mut self, pattern: &str, item: &str) {
+        if item.is_empty() {
+            self.findings.push(String::from(pattern));
+        } else {
+            self.findings.push(format!("{pattern}:{item}"));
+        }
     }
 
     fn check_doc_hidden_pub_item(
@@ -1032,11 +1104,12 @@ impl<'a> ProductionTestSeamScanner<'a> {
         attrs: &[syn::Attribute],
         public: bool,
         allow_durable_const: bool,
+        item: &str,
     ) {
         if !public || !has_doc_hidden(attrs) || allow_durable_const {
             return;
         }
-        self.push("doc-hidden-pub-item");
+        self.push("doc-hidden-pub-item", item);
     }
 
     fn check_public_fn(
@@ -1045,23 +1118,30 @@ impl<'a> ProductionTestSeamScanner<'a> {
         public: bool,
         name: &str,
         exempt: bool,
+        scope: &str,
     ) {
         if exempt || !public {
             return;
         }
-        self.check_doc_hidden_pub_item(attrs, true, false);
-        if security_expectation_override_name(name, false) {
-            self.push("public-security-expectation-override");
+        let item = scoped_item(scope, name);
+        self.check_doc_hidden_pub_item(attrs, true, false, &item);
+        if security_expectation_override_name(self.path, name, false) {
+            self.push("public-security-expectation-override", &item);
         }
     }
 
-    fn check_fields(&mut self, fields: &syn::Fields, inherited_exempt: bool) {
+    fn check_fields(&mut self, fields: &syn::Fields, inherited_exempt: bool, container: &str) {
         if let syn::Fields::Named(named) = fields {
-            self.check_named_fields(named, inherited_exempt);
+            self.check_named_fields(named, inherited_exempt, container);
         }
     }
 
-    fn check_named_fields(&mut self, named: &syn::FieldsNamed, inherited_exempt: bool) {
+    fn check_named_fields(
+        &mut self,
+        named: &syn::FieldsNamed,
+        inherited_exempt: bool,
+        container: &str,
+    ) {
         for field in &named.named {
             if inherited_exempt || cfg_exempts_test_seam(&field.attrs) {
                 continue;
@@ -1072,20 +1152,28 @@ impl<'a> ProductionTestSeamScanner<'a> {
             let Some(ident) = &field.ident else {
                 continue;
             };
-            if security_expectation_override_name(&ident.to_string(), true) {
-                self.push("public-security-expectation-override");
+            let name = ident.to_string();
+            if security_expectation_override_name(self.path, &name, true) {
+                self.push("public-security-expectation-override", &field_item(container, &name));
             }
         }
     }
 
-    fn visit_items(&mut self, items: &[syn::Item], inherited_exempt: bool) {
+    fn visit_items(&mut self, items: &[syn::Item], inherited_exempt: bool, scope: &str) {
         for item in items {
             match item {
                 syn::Item::Mod(module) => {
                     let exempt = inherited_exempt || cfg_exempts_test_seam(&module.attrs);
-                    self.check_doc_hidden_pub_item(&module.attrs, is_public(&module.vis), false);
+                    let name = module.ident.to_string();
+                    let item_name = scoped_item(scope, &name);
+                    self.check_doc_hidden_pub_item(
+                        &module.attrs,
+                        is_public(&module.vis),
+                        false,
+                        &item_name,
+                    );
                     if let Some((_, items)) = &module.content {
-                        self.visit_items(items, exempt);
+                        self.visit_items(items, exempt, &item_name);
                     }
                 }
                 syn::Item::Fn(function) => {
@@ -1095,6 +1183,7 @@ impl<'a> ProductionTestSeamScanner<'a> {
                         is_public(&function.vis),
                         &function.sig.ident.to_string(),
                         exempt,
+                        scope,
                     );
                 }
                 syn::Item::Const(item) => {
@@ -1103,50 +1192,130 @@ impl<'a> ProductionTestSeamScanner<'a> {
                         continue;
                     }
                     let name = item.ident.to_string();
+                    let item_name = scoped_item(scope, &name);
                     let allow_const = name == "DURABLE_PRIMITIVES"
                         && DURABLE_PRIMITIVES_DOC_HIDDEN_ALLOWLIST.contains(&self.path);
-                    self.check_doc_hidden_pub_item(&item.attrs, true, allow_const);
+                    self.check_doc_hidden_pub_item(&item.attrs, true, allow_const, &item_name);
                 }
                 syn::Item::Struct(item) => {
                     let exempt = inherited_exempt || cfg_exempts_test_seam(&item.attrs);
+                    let name = item.ident.to_string();
+                    let item_name = scoped_item(scope, &name);
                     if !exempt {
-                        self.check_doc_hidden_pub_item(&item.attrs, is_public(&item.vis), false);
+                        self.check_doc_hidden_pub_item(
+                            &item.attrs,
+                            is_public(&item.vis),
+                            false,
+                            &item_name,
+                        );
                     }
-                    self.check_fields(&item.fields, exempt);
+                    self.check_fields(&item.fields, exempt, &item_name);
                 }
                 syn::Item::Enum(item) => {
                     let exempt = inherited_exempt || cfg_exempts_test_seam(&item.attrs);
+                    let name = item.ident.to_string();
+                    let item_name = scoped_item(scope, &name);
                     if !exempt {
-                        self.check_doc_hidden_pub_item(&item.attrs, is_public(&item.vis), false);
+                        self.check_doc_hidden_pub_item(
+                            &item.attrs,
+                            is_public(&item.vis),
+                            false,
+                            &item_name,
+                        );
                     }
                     for variant in &item.variants {
                         if inherited_exempt || cfg_exempts_test_seam(&variant.attrs) {
                             continue;
                         }
-                        self.check_fields(&variant.fields, exempt);
+                        let variant_name = variant.ident.to_string();
+                        let container = format!("{item_name}::{variant_name}");
+                        self.check_fields(&variant.fields, exempt, &container);
                     }
                 }
                 syn::Item::Union(item) => {
                     let exempt = inherited_exempt || cfg_exempts_test_seam(&item.attrs);
+                    let name = item.ident.to_string();
+                    let item_name = scoped_item(scope, &name);
                     if !exempt {
-                        self.check_doc_hidden_pub_item(&item.attrs, is_public(&item.vis), false);
+                        self.check_doc_hidden_pub_item(
+                            &item.attrs,
+                            is_public(&item.vis),
+                            false,
+                            &item_name,
+                        );
                     }
-                    self.check_named_fields(&item.fields, exempt);
+                    self.check_named_fields(&item.fields, exempt, &item_name);
                 }
                 syn::Item::Type(item) => {
                     let exempt = inherited_exempt || cfg_exempts_test_seam(&item.attrs);
                     if !exempt {
-                        self.check_doc_hidden_pub_item(&item.attrs, is_public(&item.vis), false);
+                        let name = item.ident.to_string();
+                        self.check_doc_hidden_pub_item(
+                            &item.attrs,
+                            is_public(&item.vis),
+                            false,
+                            &scoped_item(scope, &name),
+                        );
                     }
                 }
                 syn::Item::Trait(item) => {
                     let exempt = inherited_exempt || cfg_exempts_test_seam(&item.attrs);
+                    let name = item.ident.to_string();
+                    let item_name = scoped_item(scope, &name);
                     if !exempt {
-                        self.check_doc_hidden_pub_item(&item.attrs, is_public(&item.vis), false);
+                        self.check_doc_hidden_pub_item(
+                            &item.attrs,
+                            is_public(&item.vis),
+                            false,
+                            &item_name,
+                        );
+                    }
+                    for trait_item in &item.items {
+                        match trait_item {
+                            syn::TraitItem::Fn(function) => {
+                                let fn_exempt = exempt || cfg_exempts_test_seam(&function.attrs);
+                                self.check_public_fn(
+                                    &function.attrs,
+                                    true,
+                                    &function.sig.ident.to_string(),
+                                    fn_exempt,
+                                    &item_name,
+                                );
+                            }
+                            syn::TraitItem::Const(item) => {
+                                if exempt || cfg_exempts_test_seam(&item.attrs) {
+                                    continue;
+                                }
+                                let const_name = item.ident.to_string();
+                                self.check_doc_hidden_pub_item(
+                                    &item.attrs,
+                                    true,
+                                    false,
+                                    &scoped_item(&item_name, &const_name),
+                                );
+                            }
+                            syn::TraitItem::Type(item) => {
+                                if exempt || cfg_exempts_test_seam(&item.attrs) {
+                                    continue;
+                                }
+                                let type_name = item.ident.to_string();
+                                self.check_doc_hidden_pub_item(
+                                    &item.attrs,
+                                    true,
+                                    false,
+                                    &scoped_item(&item_name, &type_name),
+                                );
+                            }
+                            _ => {}
+                        }
                     }
                 }
                 syn::Item::Impl(impl_block) => {
                     let exempt = inherited_exempt || cfg_exempts_test_seam(&impl_block.attrs);
+                    let impl_scope = {
+                        let base = type_label(&impl_block.self_ty);
+                        scoped_item(scope, &base)
+                    };
                     for impl_item in &impl_block.items {
                         match impl_item {
                             syn::ImplItem::Fn(function) => {
@@ -1156,26 +1325,31 @@ impl<'a> ProductionTestSeamScanner<'a> {
                                     is_public(&function.vis),
                                     &function.sig.ident.to_string(),
                                     fn_exempt,
+                                    &impl_scope,
                                 );
                             }
                             syn::ImplItem::Const(item) => {
                                 if exempt || cfg_exempts_test_seam(&item.attrs) {
                                     continue;
                                 }
+                                let const_name = item.ident.to_string();
                                 self.check_doc_hidden_pub_item(
                                     &item.attrs,
                                     is_public(&item.vis),
                                     false,
+                                    &scoped_item(&impl_scope, &const_name),
                                 );
                             }
                             syn::ImplItem::Type(item) => {
                                 if exempt || cfg_exempts_test_seam(&item.attrs) {
                                     continue;
                                 }
+                                let type_name = item.ident.to_string();
                                 self.check_doc_hidden_pub_item(
                                     &item.attrs,
                                     is_public(&item.vis),
                                     false,
+                                    &scoped_item(&impl_scope, &type_name),
                                 );
                             }
                             _ => {}
@@ -1199,7 +1373,7 @@ pub fn match_production_test_seams(path: &str, text: &str) -> Vec<String> {
         path,
         findings: Vec::new(),
     };
-    scanner.visit_items(&parsed.items, false);
+    scanner.visit_items(&parsed.items, false, "");
     scanner.findings
 }
 
