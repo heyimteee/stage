@@ -2205,6 +2205,82 @@ fn concurrent_stage_test_runs_serialize_with_single_winner_and_clean_residuals()
 }
 
 #[test]
+fn paused_tests_run_after_lease_acquire_blocks_challenger_with_lease_conflict() {
+    use std::sync::{Arc, Condvar, Mutex as StdMutex};
+    for (holder_suffix, challenger_suffix) in [("0", "1"), ("1", "0")] {
+        let (root, _project, loaded) = project_with(
+            &format!("paused-race-{holder_suffix}"),
+            &simple_yaml(""),
+            &[("tests/smoke.sh", SMOKE_PASS)],
+        );
+        let plan = plan_for(&loaded, ModeId::Twin);
+        let roots = EngineRoots::under(&root);
+        let now = 1_790_003_950;
+        let entered = Arc::new((StdMutex::new(false), Condvar::new()));
+        let release = Arc::new((StdMutex::new(false), Condvar::new()));
+        let holder_platform = FakePlatform::new(now);
+        let entered_hook = entered.clone();
+        let release_hook = release.clone();
+        holder_platform.set_metadata_hook(Some(Arc::new(move || {
+            {
+                let (entered_lock, entered_cond) = &*entered_hook;
+                let mut entered_guard = entered_lock.lock().unwrap();
+                *entered_guard = true;
+                entered_cond.notify_all();
+            }
+            let (release_lock, release_cond) = &*release_hook;
+            let mut released_guard = release_lock.lock().unwrap();
+            while !*released_guard {
+                released_guard = release_cond.wait(released_guard).unwrap();
+            }
+        })));
+        let holder_platform_for_hook = holder_platform;
+        let holder_bundle = holder_platform_for_hook.bundle();
+        let holder_roots = roots.clone();
+        let holder_loaded = loaded.clone();
+        let holder_plan = plan.clone();
+        let holder_run_id = format!("run-20261220T16015{holder_suffix}Z-a1b2c3d4");
+        let holder = std::thread::spawn(move || {
+            let engine = Engine::new(holder_roots, holder_bundle);
+            engine.run_test(&request(
+                &holder_run_id,
+                &holder_loaded,
+                holder_plan,
+                ModeId::Twin,
+            ))
+        });
+        {
+            let (entered_lock, entered_cond) = &*entered;
+            let mut entered_guard = entered_lock.lock().unwrap();
+            while !*entered_guard {
+                entered_guard = entered_cond.wait(entered_guard).unwrap();
+            }
+        }
+        let challenger_platform = FakePlatform::new(now);
+        let challenger_engine = Engine::new(roots.clone(), challenger_platform.bundle());
+        let challenger_run_id = format!("run-20261220T16015{challenger_suffix}Z-a1b2c3d4");
+        let challenger =
+            challenger_engine.run_test(&request(&challenger_run_id, &loaded, plan, ModeId::Twin));
+        {
+            let (release_lock, release_cond) = &*release;
+            let mut released_guard = release_lock.lock().unwrap();
+            *released_guard = true;
+            release_cond.notify_all();
+        }
+        let holder_result = holder.join().unwrap();
+        let error = challenger.expect_err("challenger must fail while holder owns the lease");
+        assert_eq!(
+            error.code,
+            stage_core::error::ErrorCode::PolicyLeaseConflict,
+            "holder={holder_suffix} challenger={challenger_suffix}: {error:?}"
+        );
+        let outcome = holder_result.expect("holder run must finish after release");
+        assert!(outcome.envelope.ok, "{:?}", outcome.envelope.errors);
+        stage_testkit::cleanup_temp_root(&root);
+    }
+}
+
+#[test]
 fn retry_reset_home_reseeds_run_home_from_fixture_template() {
     let root = temp_root("retry-reset-home");
     let project = root.join("project");

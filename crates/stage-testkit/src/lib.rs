@@ -154,6 +154,7 @@ struct FakeInner {
     state: Mutex<FakeState>,
     clock: Arc<dyn Clock>,
     accepted_observation_sources: &'static [ObservationSource],
+    metadata_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl FakeInner {
@@ -938,6 +939,15 @@ impl ModeBackend for FakeModeBackend {
         ctx: &RunContext,
         environment: &EnvironmentMetadata,
     ) -> Result<ModeMetadata, StageError> {
+        let hook = self
+            .inner
+            .metadata_hook
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(hook) = hook {
+            hook();
+        }
         let observation = self.observation();
         BuiltinModeContract::new(self.mode).metadata(ctx, &observation, environment)
     }
@@ -1008,6 +1018,7 @@ impl FakePlatform {
             state: Mutex::new(FakeState::default()),
             clock: clock.clone(),
             accepted_observation_sources: stage_core::mode::SIMULATED_OBSERVATION_SOURCES,
+            metadata_hook: Mutex::new(None),
         });
         let session: Arc<dyn SessionProvider> = Arc::new(FakeSession {
             inner: inner.clone(),
@@ -1055,6 +1066,15 @@ impl FakePlatform {
             bundle,
             fake_clock,
         }
+    }
+
+    /// Test hook invoked when mode metadata is resolved (after preflight before execute).
+    pub fn set_metadata_hook(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *self
+            .inner
+            .metadata_hook
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = hook;
     }
 
     pub fn bundle(&self) -> PlatformBundle {

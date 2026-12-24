@@ -936,6 +936,30 @@ fn release_all_locks(
     first
 }
 
+fn release_host_stage(
+    host_lease: &HostLease,
+    stage_lock: &StageLock,
+    owner: &str,
+    op_id: &str,
+) -> Option<StageError> {
+    let mut first: Option<StageError> = None;
+    if let Err(err) = stage_lock.release(owner, op_id) {
+        first = Some(err);
+    }
+    // Remove the empty stage lock file while the host lease still excludes peers.
+    if let Err(err) = stage_platform::store::remove_file_if_exists(stage_lock.path()) {
+        if first.is_none() {
+            first = Some(err);
+        }
+    }
+    if let Err(err) = host_lease.release(owner, op_id) {
+        if first.is_none() {
+            first = Some(err);
+        }
+    }
+    first
+}
+
 fn push_transition_result(
     result: Result<(), StageError>,
     errors: &mut Vec<StageError>,
@@ -1408,65 +1432,15 @@ impl Engine {
             return Err(unavailable);
         }
         let now = self.platform.clock.now_unix();
-        let runtime_path = self.roots.stage_runtime_path(&request.stage)?;
-        let runtime_store = RuntimeStore::new(runtime_path);
-        let precheck_runtime =
-            self.load_runtime(&journal, &runtime_store, &request.stage, now, false)?;
-        if let Some(active) = precheck_runtime.active_op.as_deref() {
-            let mut busy = error(
-                ErrorCode::DaemonBusy,
-                Phase::Preflight,
-                format!(
-                    "stage '{}' already has active operation '{active}'",
-                    request.stage
-                ),
-            );
-            busy.details = json!({"active_op": active, "stage": request.stage});
-            return Err(busy);
-        }
-        let host_lease = HostLease::new(self.roots.host_lease_path());
-        if let Some(holder) = host_lease.status(now)? {
-            let mut conflict = error(
-                ErrorCode::PolicyLeaseConflict,
-                Phase::Preflight,
-                format!(
-                    "host lease held by '{}' until {} ({})",
-                    holder.owner, holder.expires_at_unix, holder.reason
-                ),
-            );
-            conflict.details = json!({"holder": holder, "reason": "lease_active"});
-            return Err(conflict);
-        }
-        lifecycle::transition(precheck_runtime.state, LifecycleEvent::Up)?;
-        let expected_epoch = precheck_runtime.epoch;
-
-        let secret_values = resolve_secrets(&self.platform, &request.loaded)?;
-
         let op_id = format!("{}:{OP_KIND}", request.run_id);
         let lease_owner = format!("{}:{op_id}", request.stage);
-        let run_root = self.roots.run_root(&request.run_id)?;
-        let pre_ctx = OpContext::new(
-            &op_id,
-            &request.run_id,
-            &request.stage,
-            request.mode,
-            run_root.clone(),
-        );
-        self.platform.account.verify_account(&pre_ctx)?;
-        let run_ctx = RunContext::new(&request.run_id, OP_KIND)
-            .with_mode(Some(request.mode.to_string()))
-            .with_correlation(request.correlation_id.clone());
-        let environment_metadata = EnvironmentMetadata::for_run(
-            &request.run_id,
-            &request.plan.environment.locale,
-            &request.plan.environment.timezone,
-            &request.plan.environment.keyboard_layout,
-        );
-        let mode_metadata = self
-            .platform
-            .mode
-            .metadata(&run_ctx, &environment_metadata)?;
+        let runtime_path = self.roots.stage_runtime_path(&request.stage)?;
+        let runtime_store = RuntimeStore::new(runtime_path);
 
+        // Acquire the exclusive host lease, then the stage lock, before reading any
+        // shared stage runtime state. A competing run fails here with the single
+        // PolicyLeaseConflict error instead of racing the lifecycle precheck.
+        let host_lease = HostLease::new(self.roots.host_lease_path());
         host_lease.acquire(
             &lease_owner,
             &op_id,
@@ -1497,20 +1471,69 @@ impl Engine {
                 host_lease.release(&lease_owner, &op_id),
             ));
         }
+        let release_precheck = |err: StageError| -> StageError {
+            merge_release_errors(
+                err,
+                release_host_stage(&host_lease, &stage_lock, &lease_owner, &op_id),
+            )
+        };
+
+        let precheck_runtime =
+            match self.load_runtime(&journal, &runtime_store, &request.stage, now, false) {
+                Ok(runtime) => runtime,
+                Err(err) => return Err(release_precheck(err)),
+            };
+        if let Some(active) = precheck_runtime.active_op.as_deref() {
+            let mut busy = error(
+                ErrorCode::DaemonBusy,
+                Phase::Preflight,
+                format!(
+                    "stage '{}' already has active operation '{active}'",
+                    request.stage
+                ),
+            );
+            busy.details = json!({"active_op": active, "stage": request.stage});
+            return Err(release_precheck(busy));
+        }
+        if let Err(err) = lifecycle::transition(precheck_runtime.state, LifecycleEvent::Up) {
+            return Err(release_precheck(err));
+        }
+        let expected_epoch = precheck_runtime.epoch;
+
+        let secret_values = match resolve_secrets(&self.platform, &request.loaded) {
+            Ok(values) => values,
+            Err(err) => return Err(release_precheck(err)),
+        };
+        let run_root = match self.roots.run_root(&request.run_id) {
+            Ok(path) => path,
+            Err(err) => return Err(release_precheck(err)),
+        };
+        let pre_ctx = OpContext::new(
+            &op_id,
+            &request.run_id,
+            &request.stage,
+            request.mode,
+            run_root.clone(),
+        );
+        if let Err(err) = self.platform.account.verify_account(&pre_ctx) {
+            return Err(release_precheck(err));
+        }
+        let run_ctx = RunContext::new(&request.run_id, OP_KIND)
+            .with_mode(Some(request.mode.to_string()))
+            .with_correlation(request.correlation_id.clone());
+        let environment_metadata = EnvironmentMetadata::for_run(
+            &request.run_id,
+            &request.plan.environment.locale,
+            &request.plan.environment.timezone,
+            &request.plan.environment.keyboard_layout,
+        );
+        let mode_metadata = match self.platform.mode.metadata(&run_ctx, &environment_metadata) {
+            Ok(metadata) => metadata,
+            Err(err) => return Err(release_precheck(err)),
+        };
         let runtime = match self.load_runtime(&journal, &runtime_store, &request.stage, now, true) {
             Ok(runtime) => runtime,
-            Err(err) => {
-                let mut release_error: Option<StageError> = None;
-                if let Err(rel) = stage_lock.release(&lease_owner, &op_id) {
-                    release_error = Some(rel);
-                }
-                if let Err(rel) = host_lease.release(&lease_owner, &op_id) {
-                    if release_error.is_none() {
-                        release_error = Some(rel);
-                    }
-                }
-                return Err(merge_release_errors(err, release_error));
-            }
+            Err(err) => return Err(release_precheck(err)),
         };
         if runtime.epoch != expected_epoch {
             let mut stale = error(
@@ -1526,16 +1549,7 @@ impl Engine {
                 "expected_epoch": expected_epoch,
                 "current_epoch": runtime.epoch,
             });
-            let mut release_error: Option<StageError> = None;
-            if let Err(err) = stage_lock.release(&lease_owner, &op_id) {
-                release_error = Some(err);
-            }
-            if let Err(err) = host_lease.release(&lease_owner, &op_id) {
-                if release_error.is_none() {
-                    release_error = Some(err);
-                }
-            }
-            return Err(merge_release_errors(stale, release_error));
+            return Err(release_precheck(stale));
         }
         if let Some(active) = runtime.active_op.as_deref() {
             let mut busy = error(
@@ -1547,44 +1561,15 @@ impl Engine {
                 ),
             );
             busy.details = json!({"active_op": active, "stage": request.stage});
-            let mut release_error: Option<StageError> = None;
-            if let Err(err) = stage_lock.release(&lease_owner, &op_id) {
-                release_error = Some(err);
-            }
-            if let Err(err) = host_lease.release(&lease_owner, &op_id) {
-                if release_error.is_none() {
-                    release_error = Some(err);
-                }
-            }
-            return Err(merge_release_errors(busy, release_error));
+            return Err(release_precheck(busy));
         }
         if let Err(err) = lifecycle::transition(runtime.state, LifecycleEvent::Up) {
-            let mut release_error: Option<StageError> = None;
-            if let Err(rel) = stage_lock.release(&lease_owner, &op_id) {
-                release_error = Some(rel);
-            }
-            if let Err(rel) = host_lease.release(&lease_owner, &op_id) {
-                if release_error.is_none() {
-                    release_error = Some(rel);
-                }
-            }
-            return Err(merge_release_errors(err, release_error));
+            return Err(release_precheck(err));
         }
 
         let workspace_lock = match StageLock::workspace(&self.roots.runtime_root, &request.stage) {
             Ok(lock) => lock,
-            Err(err) => {
-                let mut release_error: Option<StageError> = None;
-                if let Err(rel) = stage_lock.release(&lease_owner, &op_id) {
-                    release_error = Some(rel);
-                }
-                if let Err(rel) = host_lease.release(&lease_owner, &op_id) {
-                    if release_error.is_none() {
-                        release_error = Some(rel);
-                    }
-                }
-                return Err(merge_release_errors(err, release_error));
-            }
+            Err(err) => return Err(release_precheck(err)),
         };
         if let Err(err) = workspace_lock.acquire(
             &lease_owner,
@@ -1593,16 +1578,7 @@ impl Engine {
             now,
             self.platform.probe.as_ref(),
         ) {
-            let mut release_error: Option<StageError> = None;
-            if let Err(rel) = stage_lock.release(&lease_owner, &op_id) {
-                release_error = Some(rel);
-            }
-            if let Err(rel) = host_lease.release(&lease_owner, &op_id) {
-                if release_error.is_none() {
-                    release_error = Some(rel);
-                }
-            }
-            return Err(merge_release_errors(err, release_error));
+            return Err(release_precheck(err));
         }
 
         self.execute_accepted(AcceptedRun {
