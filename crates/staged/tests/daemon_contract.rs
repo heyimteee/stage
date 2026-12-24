@@ -2195,3 +2195,67 @@ fn doctor_warns_when_live_flock_holder_is_alive_past_ttl() {
         .expect("lease.state check");
     assert_eq!(lease_check["status"], "pass", "{lease_check}");
 }
+
+#[test]
+fn health_snapshot_refreshes_on_cadence_in_single_file() {
+    use std::time::{Duration, Instant};
+
+    fn collect_health_files(root: &Path, out: &mut Vec<PathBuf>) {
+        let Ok(entries) = fs::read_dir(root) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                collect_health_files(&path, out);
+            } else if path.file_name().and_then(|name| name.to_str()) == Some("health.json") {
+                out.push(path);
+            }
+        }
+    }
+
+    let h = start_harness("health-cadence");
+    let health_path = h.roots.state_root.join("health.json");
+    assert!(health_path.is_file());
+    let sentinel = "{\"status\":\"cadence-sentinel\"}";
+    fs::write(&health_path, sentinel).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut refreshed = String::new();
+    while Instant::now() < deadline {
+        if let Ok(text) = fs::read_to_string(&health_path) {
+            if text != sentinel {
+                refreshed = text;
+                break;
+            }
+        }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "poll the observable health.json rewrite produced by the 5s cadence thread"
+        )]
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(
+        !refreshed.is_empty(),
+        "health snapshot was not refreshed by the 5s background cadence"
+    );
+    let value: Value = serde_json::from_str(&refreshed).unwrap();
+    assert_eq!(value["status"], "ok", "{value}");
+    assert_eq!(value["backend"]["kind"], "fake");
+    assert_eq!(value["schema_version"], 1);
+    let mut files = Vec::new();
+    collect_health_files(&h.root, &mut files);
+    assert_eq!(files.len(), 1, "expected one health.json, found {files:?}");
+    assert_eq!(
+        fs::canonicalize(&files[0]).unwrap(),
+        fs::canonicalize(&health_path).unwrap()
+    );
+    let rpc = call(
+        &h.socket,
+        json!({"op": "daemon.health", "id": "health-single", "params": {}}),
+    );
+    assert_eq!(rpc["ok"], true, "{rpc}");
+    assert_eq!(rpc["result"]["status"], "ok", "{rpc}");
+    let mut files_after = Vec::new();
+    collect_health_files(&h.root, &mut files_after);
+    assert_eq!(files_after.len(), 1, "{files_after:?}");
+}

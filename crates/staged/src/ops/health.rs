@@ -4,24 +4,126 @@ pub(crate) fn handle_health(
     inner: &Arc<DaemonInner>,
     request: &RpcRequest,
 ) -> Result<ErrorEnvelope, StageError> {
-    let result = health_snapshot(inner);
-    inner.persist_health_snapshot(&result);
+    let result = refresh_health_snapshot(inner)?;
     Ok(inner.success_envelope("daemon.health", request, None, result))
 }
 
-pub fn health_snapshot(inner: &Arc<DaemonInner>) -> Value {
+/// Compute, persist and return one health snapshot. This is the single owner of
+/// `state_root/health.json` (no duplicate runtime copy) and is called at startup, on a 5s
+/// cadence, and by `daemon.health`.
+pub fn refresh_health_snapshot(inner: &Arc<DaemonInner>) -> Result<Value, StageError> {
+    let snapshot = health_snapshot(inner)?;
+    inner.persist_health_snapshot(&snapshot)?;
+    Ok(snapshot)
+}
+
+fn validate_stage_runtime_views(state_root: &Path) -> Result<(), StageError> {
+    let dir = state_root.join("stages");
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(StageError::new(
+                ErrorCode::HostIoError,
+                Phase::Report,
+                format!("read stage runtime directory {}: {error}", dir.display()),
+            ))
+        }
+    };
+    for entry in entries {
+        let entry = entry.map_err(|error| {
+            StageError::new(
+                ErrorCode::HostIoError,
+                Phase::Report,
+                format!("read stage runtime directory {}: {error}", dir.display()),
+            )
+        })?;
+        let path = entry.path();
+        let meta = std::fs::symlink_metadata(&path).map_err(|error| {
+            StageError::new(
+                ErrorCode::HostIoError,
+                Phase::Report,
+                format!("stat stage runtime state {}: {error}", path.display()),
+            )
+        })?;
+        if !meta.is_file() || meta.file_type().is_symlink() {
+            return Err(StageError::new(
+                ErrorCode::DaemonStateStale,
+                Phase::Report,
+                format!(
+                    "stage runtime state {} is not a regular file",
+                    path.display()
+                ),
+            ));
+        }
+        let text = std::fs::read_to_string(&path).map_err(|error| {
+            StageError::new(
+                ErrorCode::HostIoError,
+                Phase::Report,
+                format!("read stage runtime state {}: {error}", path.display()),
+            )
+        })?;
+        let runtime: stage_core::lifecycle::StageRuntime =
+            serde_json::from_str(&text).map_err(|error| {
+                StageError::new(
+                    ErrorCode::DaemonStateStale,
+                    Phase::Report,
+                    format!("stage runtime state {} is corrupt: {error}", path.display()),
+                )
+            })?;
+        if runtime.schema_version != stage_core::lifecycle::STAGE_RUNTIME_SCHEMA_VERSION {
+            return Err(StageError::new(
+                ErrorCode::DaemonStateStale,
+                Phase::Report,
+                format!(
+                    "stage runtime state {} has unsupported schema version {}",
+                    path.display(),
+                    runtime.schema_version
+                ),
+            ));
+        }
+        let filename = path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .unwrap_or("");
+        if runtime.stage != filename {
+            return Err(StageError::new(
+                ErrorCode::DaemonStateStale,
+                Phase::Report,
+                format!(
+                    "stage runtime state {} belongs to stage '{}'",
+                    path.display(),
+                    runtime.stage
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub fn health_snapshot(inner: &Arc<DaemonInner>) -> Result<Value, StageError> {
+    validate_stage_runtime_views(&inner.roots.state_root)?;
     let now = inner.now();
-    let (lease_held, lease_ok, lease_stale, lease_inspection) =
-        match HostLease::new(inner.roots.host_lease_path()).inspect() {
-            Ok(info) => (
-                info.holder.is_some() || info.claim_held,
-                true,
-                info.stale || (info.claim_held && info.holder_file_corrupt),
-                serde_json::to_value(&info).unwrap_or(Value::Null),
-            ),
-            Err(_) => (false, false, false, Value::Null),
-        };
-    let pending_recovery = pending_recovery_snapshot(inner).unwrap_or_default();
+    let lease_path = inner.roots.host_lease_path();
+    let lease_probe = HostLease::new(&lease_path).inspect();
+    let (lease_held, lease_ok, lease_stale, lease_inspection, lease_error) = match lease_probe {
+        Ok(info) => (
+            info.holder.is_some() || info.claim_held,
+            true,
+            info.stale || (info.claim_held && info.holder_file_corrupt),
+            serde_json::to_value(&info).unwrap_or(Value::Null),
+            None,
+        ),
+        Err(error) => (false, false, true, Value::Null, Some(error)),
+    };
+    let pending_recovery = pending_recovery_snapshot(inner).map_err(|mut error| {
+        error.message = format!(
+            "{} ({})",
+            error.message,
+            inner.roots.journal_path().display()
+        );
+        error
+    })?;
     let stale_locks: Vec<RuntimeLockInspection> = inspect_runtime_locks(&inner.roots.runtime_root)
         .into_iter()
         .filter(|lock| lock.stale || lock.problem.is_some())
@@ -33,15 +135,61 @@ pub fn health_snapshot(inner: &Arc<DaemonInner>) -> Value {
         .values()
         .filter(|handle| !handle.is_finished())
         .count();
-    let event_ok = inner
+    let events_path = inner.roots.evidence_root.join("events.jsonl");
+    let event_probe = inner
         .events
-        .read_after(None, &EventFilter::default(), Some(0), 200)
-        .is_ok();
-    let unverified_bundles = stage_core::evidence_v2::list_bundles(&inner.roots.evidence_root)
-        .map(|bundles| bundles.iter().filter(|item| !item.verified).count())
-        .unwrap_or(0);
+        .read_after(None, &EventFilter::default(), Some(0), 200);
+    let (event_ok, event_error) = match event_probe {
+        Ok(_) => (true, None),
+        Err(mut error) => {
+            error.message = format!("{} ({})", error.message, events_path.display());
+            (false, Some(error))
+        }
+    };
+    let evidence_audit =
+        stage_platform::evidence_ops::audit_evidence_tree(&inner.roots.evidence_root, false)?;
+    let mut invalid_bundles = evidence_audit.invalid.clone();
+    invalid_bundles.extend(evidence_audit.unreadable.iter().cloned());
+    invalid_bundles.extend(evidence_audit.symlinks.iter().cloned());
     let events_failed = inner.event_append_errors.load(Ordering::SeqCst) > 0;
-    let status = if !event_ok || unverified_bundles > 0 {
+
+    // Viewer state comes from the observed persisted stage runtimes, never from evidence.
+    let engine = any_engine(inner)?;
+    let runtimes = engine.lifecycle_stages()?;
+    let viewer_runtimes: Vec<&stage_core::lifecycle::StageRuntime> = runtimes
+        .iter()
+        .filter(|runtime| {
+            runtime.viewer().generation > 0
+                || matches!(
+                    runtime.state,
+                    stage_core::lifecycle::StageState::Starting
+                        | stage_core::lifecycle::StageState::Up
+                )
+        })
+        .collect();
+    let viewer_wanted = !viewer_runtimes.is_empty();
+    let viewer_connected = !viewer_runtimes.is_empty()
+        && viewer_runtimes.iter().all(|runtime| {
+            runtime.viewer().generation > 0 && runtime.viewer().connected_since.is_some()
+        });
+    let connected_since = viewer_runtimes
+        .iter()
+        .filter_map(|runtime| runtime.viewer().connected_since)
+        .min();
+    let capture_ok = !viewer_runtimes.is_empty()
+        && viewer_runtimes
+            .iter()
+            .all(|runtime| runtime.viewer().capture_ok);
+    let viewer_last_error = viewer_runtimes
+        .iter()
+        .filter_map(|runtime| {
+            runtime
+                .last_error()
+                .map(|error| format!("{}: {}", error.code.as_str(), error.message))
+        })
+        .next();
+
+    let status = if !event_ok || !invalid_bundles.is_empty() {
         "unhealthy"
     } else if lease_held
         || !lease_ok
@@ -49,6 +197,7 @@ pub fn health_snapshot(inner: &Arc<DaemonInner>) -> Value {
         || !pending_recovery.is_empty()
         || !stale_locks.is_empty()
         || events_failed
+        || (viewer_wanted && !viewer_connected)
     {
         "degraded"
     } else {
@@ -58,11 +207,16 @@ pub fn health_snapshot(inner: &Arc<DaemonInner>) -> Value {
     checks.push(doctor_check_json(&if event_ok {
         DoctorCheck::pass("daemon.events", "daemon", "event log readable")
     } else {
+        let error = event_error.as_ref();
         DoctorCheck::fail_summary(
             "daemon.events",
             "daemon",
-            ErrorCode::DaemonEventLogUnavailable,
-            "event log is not readable",
+            error
+                .map(|error| error.code)
+                .unwrap_or(ErrorCode::DaemonEventLogUnavailable),
+            error
+                .map(|error| error.message.clone())
+                .unwrap_or_else(|| String::from("event log is not readable")),
             "inspect event log permissions and state",
         )
     }));
@@ -79,13 +233,23 @@ pub fn health_snapshot(inner: &Arc<DaemonInner>) -> Value {
             DoctorCheck::pass("lease", "runtime", "host lease free")
         }
     } else {
+        let message = lease_error
+            .as_ref()
+            .map(|error| format!("{} ({})", error.message, lease_path.display()))
+            .unwrap_or_else(|| {
+                format!(
+                    "host lease state requires recovery ({})",
+                    lease_path.display()
+                )
+            });
         DoctorCheck::fail_summary(
             "lease",
             "runtime",
             ErrorCode::DaemonRecoveryRequired,
-            "host lease state requires recovery",
+            message,
             "Restore write access and retry; staged reconciles the lease in-process.",
         )
+        .with_details(json!({"path": lease_path.display().to_string()}))
     }));
     checks.push(doctor_check_json(
         &if pending_recovery.is_empty() && stale_locks.is_empty() {
@@ -95,26 +259,89 @@ pub fn health_snapshot(inner: &Arc<DaemonInner>) -> Value {
                 "no pending recovery operations or stale locks",
             )
         } else {
+            let message = if !pending_recovery.is_empty() {
+                format!(
+                    "{} pending recovery operation(s) ({})",
+                    pending_recovery.len(),
+                    inner.roots.journal_path().display()
+                )
+            } else {
+                format!(
+                    "{} stale lock(s) ({})",
+                    stale_locks.len(),
+                    inner.roots.runtime_root.display()
+                )
+            };
             DoctorCheck::fail_summary(
                 "recovery",
                 "runtime",
                 ErrorCode::DaemonRecoveryRequired,
-                "pending recovery operations or stale locks present",
+                message,
                 "Restore write access and retry; staged reconciles in-process.",
             )
         },
     ));
-    checks.push(doctor_check_json(&if unverified_bundles == 0 {
-        DoctorCheck::pass("evidence", "evidence", "all sealed bundles verified")
+    checks.push(doctor_check_json(&if invalid_bundles.is_empty() {
+        DoctorCheck::pass(
+            "evidence",
+            "evidence",
+            format!(
+                "{} evidence bundle metadata record(s) readable; byte-level integrity not checked",
+                evidence_audit.bundles
+            ),
+        )
+        .with_details(json!({
+            "bundles": evidence_audit.bundles,
+            "integrity": "not_checked",
+            "root": inner.roots.evidence_root.display().to_string(),
+        }))
     } else {
         DoctorCheck::fail_summary(
             "evidence",
             "evidence",
             ErrorCode::HarnessEvidenceIntegrityFailed,
-            format!("{unverified_bundles} bundle(s) failed integrity verification"),
-            "inspect evidence root and restore from trusted copy",
+            format!(
+                "{} evidence bundle metadata record(s) unreadable or invalid: {}",
+                invalid_bundles.len(),
+                invalid_bundles.join("; ")
+            ),
+            "inspect evidence root permissions and recover the affected bundle",
         )
+        .with_details(json!({"invalid": invalid_bundles}))
     }));
+    checks.push(doctor_check_json(
+        &if !viewer_wanted {
+            DoctorCheck::pass(
+                "viewer",
+                "viewer",
+                "no active stage viewer wanted (from stage runtime state)",
+            )
+        } else if viewer_connected {
+            DoctorCheck::pass(
+                "viewer",
+                "viewer",
+                "active stage viewer connected and capture-capable",
+            )
+        } else {
+            DoctorCheck::warn(
+                "viewer",
+                "viewer",
+                Some(ErrorCode::ViewerDisconnected),
+                "active stage wants a viewer but it is disconnected",
+                Some(Remediation::for_code(
+                    ErrorCode::ViewerDisconnected,
+                    "Run `stage up` or inspect the stage runtime state.",
+                )),
+            )
+        }
+        .with_details(json!({
+            "observation_source": "stage_runtime",
+            "wanted": viewer_wanted,
+            "connected": viewer_connected,
+            "capture_ok": capture_ok,
+            "connected_since": connected_since,
+        })),
+    ));
     match stage_platform::disk::free_bytes(&inner.roots.evidence_root) {
         Some(free) if free < 100 * 1024 * 1024 => checks.push(json!({
             "id": "disk",
@@ -163,15 +390,16 @@ pub fn health_snapshot(inner: &Arc<DaemonInner>) -> Value {
         "stale_locks": stale_locks.len(),
         "recovery": recovery,
         "viewer": {
-            "wanted": false,
-            "connected": false,
-            "connected_since": Value::Null,
+            "wanted": viewer_wanted,
+            "connected": viewer_connected,
+            "connected_since": connected_since,
             "reconnects": inner.reconnects_total.load(Ordering::SeqCst),
-            "capture_ok": unverified_bundles == 0,
-            "last_error": Value::Null,
+            "capture_ok": capture_ok,
+            "last_error": viewer_last_error,
+            "observation_source": "stage_runtime",
         },
         "checks": checks,
         "stale_after_ms": inner.config.limits.max_wait_ms.saturating_mul(2),
     });
-    result
+    Ok(result)
 }

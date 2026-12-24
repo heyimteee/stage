@@ -127,6 +127,8 @@ pub struct DaemonInner {
     pub inflight_cond: Condvar,
     pub input_times: Mutex<VecDeque<Instant>>,
     pub shutdown: AtomicBool,
+    pub health_refresh_lock: Mutex<()>,
+    pub health_refresh_cond: Condvar,
     pub recovery_summary: Mutex<Value>,
     pub pending_recovery: Mutex<BTreeMap<String, PendingRecovery>>,
     pub recovery_gate: Mutex<()>,
@@ -146,6 +148,7 @@ pub struct RunningDaemon {
     pub inner: Arc<DaemonInner>,
     socket_path: PathBuf,
     join: Option<JoinHandle<()>>,
+    health_join: Option<JoinHandle<()>>,
     _singleton_lock: Option<stage_platform::store::LockGuard>,
 }
 
@@ -172,6 +175,14 @@ impl RunningDaemon {
 
     fn shutdown_inner(&mut self) {
         self.inner.shutdown.store(true, Ordering::SeqCst);
+        {
+            let _guard = self
+                .inner
+                .health_refresh_lock
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            self.inner.health_refresh_cond.notify_all();
+        }
         stage_core::error::best_effort(
             UnixStream::connect(&self.socket_path),
             "daemon.shutdown_wake",
@@ -179,6 +190,11 @@ impl RunningDaemon {
         if let Some(handle) = self.join.take() {
             if handle.join().is_err() {
                 eprintln!("staged: daemon accept thread panicked during shutdown");
+            }
+        }
+        if let Some(handle) = self.health_join.take() {
+            if handle.join().is_err() {
+                eprintln!("staged: daemon health refresh thread panicked during shutdown");
             }
         }
     }
@@ -206,12 +222,28 @@ fn generate_instance_id(clock: &dyn Clock) -> String {
     format!("daemon-{}-{}", clock.now_unix(), nanos)
 }
 
-fn load_restart_count(state_root: &Path) -> u64 {
-    std::fs::read_to_string(state_root.join("metrics-state.json"))
-        .ok()
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-        .and_then(|value| value.get("restart_count").and_then(Value::as_u64))
-        .unwrap_or(0)
+fn load_restart_count(state_root: &Path) -> Result<u64, StageError> {
+    let path = state_root.join("metrics-state.json");
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => {
+            return Err(daemon_error(
+                ErrorCode::HostIoError,
+                format!("read metrics state {}: {error}", path.display()),
+            ))
+        }
+    };
+    let value: Value = serde_json::from_str(&text).map_err(|error| {
+        daemon_error(
+            ErrorCode::HarnessEvidenceSchemaInvalid,
+            format!("invalid metrics state {}: {error}", path.display()),
+        )
+    })?;
+    Ok(value
+        .get("restart_count")
+        .and_then(Value::as_u64)
+        .unwrap_or(0))
 }
 
 fn probe_backend_identity(factory: &PlatformFactory) -> Result<BackendIdentity, StageError> {
@@ -282,7 +314,7 @@ impl Daemon {
             config.log_max_bytes,
             config.log_max_files,
         );
-        let previous_restart = load_restart_count(&roots.state_root);
+        let previous_restart = load_restart_count(&roots.state_root)?;
         let metrics_state = MetricsState {
             restart_count: previous_restart.saturating_add(1),
             ..MetricsState::default()
@@ -307,6 +339,8 @@ impl Daemon {
             inflight_cond: Condvar::new(),
             input_times: Mutex::new(VecDeque::new()),
             shutdown: AtomicBool::new(false),
+            health_refresh_lock: Mutex::new(()),
+            health_refresh_cond: Condvar::new(),
             recovery_summary: Mutex::new(Value::Null),
             pending_recovery: Mutex::new(BTreeMap::new()),
             recovery_gate: Mutex::new(()),
@@ -353,8 +387,7 @@ impl Daemon {
             })),
         )?;
         inner.persist_metrics_state();
-        let startup_health = ops::health_snapshot(&inner);
-        inner.persist_health_snapshot(&startup_health);
+        inner.refresh_health_snapshot()?;
         if restart_needed {
             inner.emit_event(
                 EventV2::new(
@@ -413,12 +446,68 @@ impl Daemon {
                     format!("spawn daemon accept thread: {error}"),
                 )
             })?;
+        let health_inner = self.inner.clone();
+        let health_handle = match std::thread::Builder::new()
+            .name(String::from("staged-health"))
+            .spawn(move || health_refresh_loop(health_inner))
+        {
+            Ok(handle) => handle,
+            Err(error) => {
+                self.inner.shutdown.store(true, Ordering::SeqCst);
+                stage_core::error::best_effort(UnixStream::connect(&path), "daemon.shutdown_wake");
+                if handle.join().is_err() {
+                    eprintln!("staged: daemon accept thread panicked during failed start");
+                }
+                return Err(daemon_error(
+                    ErrorCode::HostIoError,
+                    format!("spawn daemon health refresh thread: {error}"),
+                ));
+            }
+        };
         Ok(RunningDaemon {
             inner: self.inner,
             socket_path: path,
             join: Some(handle),
+            health_join: Some(health_handle),
             _singleton_lock: self.singleton_lock.take(),
         })
+    }
+}
+
+fn health_refresh_loop(inner: Arc<DaemonInner>) {
+    loop {
+        let guard = inner
+            .health_refresh_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if inner.shutdown.load(Ordering::SeqCst) {
+            break;
+        }
+        let (guard, _) = inner
+            .health_refresh_cond
+            .wait_timeout(guard, std::time::Duration::from_secs(5))
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if inner.shutdown.load(Ordering::SeqCst) {
+            break;
+        }
+        drop(guard);
+        if let Err(error) = inner.refresh_health_snapshot() {
+            if let Err(log_error) = inner.daemon_log.record(
+                inner.now(),
+                "warn",
+                "daemon",
+                "daemon.health_refresh_failed",
+                None,
+                None,
+                None,
+                &error.message,
+            ) {
+                eprintln!(
+                    "staged: daemon health refresh log write failed: {}",
+                    log_error.message
+                );
+            }
+        }
     }
 }
 
@@ -1111,26 +1200,24 @@ impl DaemonInner {
     }
 
     pub fn persist_metrics_state(&self) {
-        let snapshot = self.metrics_snapshot();
-        let result = serde_json::to_string_pretty(&snapshot)
-            .map_err(|error| {
+        let result = self.metrics_snapshot().and_then(|snapshot| {
+            let mut text = serde_json::to_string_pretty(&snapshot).map_err(|error| {
                 daemon_error(
                     ErrorCode::HarnessInternalError,
                     format!("metrics json: {error}"),
                 )
-            })
-            .and_then(|mut text| {
-                text.push('\n');
-                stage_platform::store::write_derived_view(
-                    &self.roots.state_root.join("metrics-state.json"),
-                    text.as_bytes(),
-                    0o600,
-                )
-            });
+            })?;
+            text.push('\n');
+            stage_platform::store::write_derived_view(
+                &self.roots.state_root.join("metrics-state.json"),
+                text.as_bytes(),
+                0o600,
+            )
+        });
         durable::handle_derived_view_failure("daemon.metrics_persist", result);
     }
 
-    pub fn metrics_snapshot(&self) -> Value {
+    pub fn metrics_snapshot(&self) -> Result<Value, StageError> {
         let state = self
             .metrics
             .lock()
@@ -1143,11 +1230,20 @@ impl DaemonInner {
             .values()
             .filter(|handle| !handle.is_finished())
             .count() as u64;
-        let bundles =
-            stage_core::evidence_v2::list_bundles(&self.roots.evidence_root).unwrap_or_default();
+        let bundles = stage_core::evidence_v2::list_bundles(&self.roots.evidence_root)?;
+        if let Some(bundle) = bundles.iter().find(|bundle| bundle.error.is_some()) {
+            return Err(daemon_error(
+                ErrorCode::HarnessEvidenceIntegrityFailed,
+                format!(
+                    "evidence bundle metadata {} is unreadable or invalid: {}",
+                    bundle.path.display(),
+                    bundle.error.as_deref().unwrap_or("unknown error")
+                ),
+            ));
+        }
         let evidence_runs = bundles.len() as u64;
         let evidence_bytes =
-            stage_platform::evidence_ops::evidence_dir_size(&self.roots.evidence_root);
+            stage_platform::evidence_ops::evidence_dir_size(&self.roots.evidence_root)?;
         let disk_free_bytes = stage_platform::disk::free_bytes(&self.roots.evidence_root)
             .or_else(|| stage_platform::disk::free_bytes(&self.roots.state_root));
         let mut snapshot = state.to_snapshot(&MetricsGauges {
@@ -1175,27 +1271,23 @@ impl DaemonInner {
                 json!(self.now().saturating_sub(self.started_at_unix)),
             );
         }
-        snapshot
+        Ok(snapshot)
     }
 
-    pub fn persist_health_snapshot(&self, snapshot: &Value) {
-        for path in [
-            self.roots.state_root.join("health.json"),
-            self.roots.runtime_root.join("health.json"),
-        ] {
-            let result = serde_json::to_string_pretty(snapshot)
-                .map_err(|error| {
-                    daemon_error(
-                        ErrorCode::HarnessInternalError,
-                        format!("health json: {error}"),
-                    )
-                })
-                .and_then(|mut text| {
-                    text.push('\n');
-                    stage_platform::store::write_derived_view(&path, text.as_bytes(), 0o600)
-                });
-            durable::handle_derived_view_failure("daemon.health_persist", result);
-        }
+    pub fn persist_health_snapshot(&self, snapshot: &Value) -> Result<(), StageError> {
+        let path = self.roots.state_root.join("health.json");
+        let mut text = serde_json::to_string_pretty(snapshot).map_err(|error| {
+            daemon_error(
+                ErrorCode::HarnessInternalError,
+                format!("health json: {error}"),
+            )
+        })?;
+        text.push('\n');
+        stage_platform::store::write_derived_view(&path, text.as_bytes(), 0o600)
+    }
+
+    pub fn refresh_health_snapshot(self: &Arc<Self>) -> Result<Value, StageError> {
+        ops::refresh_health_snapshot(self)
     }
 
     pub fn last_event_seq(&self) -> u64 {
