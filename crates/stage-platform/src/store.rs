@@ -332,7 +332,12 @@ where
         Ok(len)
     })();
     if finish.is_err() {
-        let _ = fs::remove_file(&tmp);
+        if let Err(cleanup_error) = fs::remove_file(&tmp) {
+            eprintln!(
+                "stage-platform: cleanup user output temp {}: {cleanup_error}",
+                tmp.display()
+            );
+        }
     }
     finish
 }
@@ -441,6 +446,7 @@ fn make_tree_writable_inner(path: &Path) -> Result<(), StageError> {
     if metadata.file_type().is_symlink() {
         return Ok(());
     }
+    let mut changed = false;
     let mut stack = vec![path.to_path_buf()];
     while let Some(current) = stack.pop() {
         let metadata =
@@ -452,8 +458,11 @@ fn make_tree_writable_inner(path: &Path) -> Result<(), StageError> {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(&current, fs::Permissions::from_mode(0o700))
-                    .map_err(|error| io_error("make directory writable", error))?;
+                if metadata.permissions().mode() & 0o700 != 0o700 {
+                    fs::set_permissions(&current, fs::Permissions::from_mode(0o700))
+                        .map_err(|error| io_error("make directory writable", error))?;
+                    changed = true;
+                }
             }
             let entries =
                 fs::read_dir(&current).map_err(|error| io_error("read tree directory", error))?;
@@ -465,13 +474,22 @@ fn make_tree_writable_inner(path: &Path) -> Result<(), StageError> {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(&current, fs::Permissions::from_mode(0o600))
-                    .map_err(|error| io_error("make file writable", error))?;
+                if metadata.permissions().mode() & 0o600 != 0o600 {
+                    fs::set_permissions(&current, fs::Permissions::from_mode(0o600))
+                        .map_err(|error| io_error("make file writable", error))?;
+                    changed = true;
+                }
             }
         }
     }
-    durable::observe("store.make_tree_writable", DurableWriteClass::Authoritative)
-        .map_err(|error| io_error("make tree writable", error))?;
+    #[cfg(not(unix))]
+    {
+        changed = true;
+    }
+    if changed {
+        durable::observe("store.make_tree_writable", DurableWriteClass::Authoritative)
+            .map_err(|error| io_error("make tree writable", error))?;
+    }
     Ok(())
 }
 
@@ -696,12 +714,13 @@ fn open_lock_file_inner(path: &Path) -> Result<File, StageError> {
         options.mode(0o600);
     }
     crate::test_io::record_open();
+    let context = format!("open lock file {}", path.display());
     let file = options
         .open(path)
-        .map_err(|error| io_error("open lock file", error))?;
+        .map_err(|error| io_error(&context, error))?;
     if !existed {
         durable::observe("store.open_lock_file", DurableWriteClass::Authoritative)
-            .map_err(|error| io_error("open lock file", error))?;
+            .map_err(|error| io_error(&context, error))?;
     }
     Ok(file)
 }
