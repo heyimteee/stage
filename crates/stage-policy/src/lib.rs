@@ -1149,18 +1149,15 @@ fn rule_durable_writes(_repo: &Repo, file: &RepoFile) -> Vec<String> {
         Ok(parsed) => parsed,
         Err(_) => return vec![String::from("parse-error")],
     };
-    let mut aliases = BTreeMap::new();
-    let mut glob_imports = BTreeSet::new();
+    let mut scope = AliasScope::default();
     for item in &parsed.items {
         if let syn::Item::Use(item_use) = item {
-            collect_use_aliases("", &item_use.tree, &mut aliases);
-            collect_use_globs("", &item_use.tree, &mut glob_imports);
+            scope.record_use_tree(&item_use.tree);
         }
     }
     let primitives = declared_durable_primitives(&parsed);
     let mut visitor = DurableWriteVisitor {
-        aliases,
-        glob_imports,
+        scopes: vec![scope],
         file_path: file.path.clone(),
         primitives,
         function: Vec::new(),
@@ -1231,6 +1228,113 @@ fn collect_use_aliases(prefix: &str, tree: &syn::UseTree, out: &mut BTreeMap<Str
             }
         }
     }
+}
+
+#[derive(Default, Clone)]
+struct AliasScope {
+    aliases: BTreeMap<String, String>,
+    glob_imports: BTreeSet<String>,
+}
+
+impl AliasScope {
+    fn record_use_tree(&mut self, tree: &syn::UseTree) {
+        collect_use_aliases("", tree, &mut self.aliases);
+        collect_use_globs("", tree, &mut self.glob_imports);
+    }
+}
+
+/// Resolve a path through lexical `use` aliases (outer-to-inner scopes) and the glob imports
+/// understood by the policy rules. Shared by durable-writes and private-dir-creation.
+fn resolve_scoped_path(scopes: &[AliasScope], path: &syn::Path) -> Vec<String> {
+    let mut parts: Vec<String> = path
+        .segments
+        .iter()
+        .map(|segment| segment.ident.to_string())
+        .collect();
+    for _ in 0..8 {
+        let Some(first) = parts.first().cloned() else {
+            break;
+        };
+        let Some(full) = scopes
+            .iter()
+            .rev()
+            .find_map(|scope| scope.aliases.get(&first))
+        else {
+            break;
+        };
+        let mut next: Vec<String> = full.split("::").map(str::to_owned).collect();
+        next.extend(parts.iter().skip(1).cloned());
+        if next == parts {
+            break;
+        }
+        parts = next;
+    }
+    let Some(first) = parts.first().cloned() else {
+        return parts;
+    };
+    if parts.len() == 1 {
+        if let Some(prefix) = scopes
+            .iter()
+            .rev()
+            .flat_map(|scope| {
+                scope.glob_imports.iter().filter(|prefix| {
+                    matches!(
+                        prefix.as_str(),
+                        "std::fs"
+                            | "std::fs::File"
+                            | "std::fs::OpenOptions"
+                            | "tokio::fs"
+                            | "std::io"
+                    )
+                })
+            })
+            .next()
+        {
+            return format!("{prefix}::{first}")
+                .split("::")
+                .map(str::to_owned)
+                .collect();
+        }
+    } else if scopes
+        .iter()
+        .rev()
+        .any(|scope| scope.glob_imports.contains("std::fs"))
+        && matches!(
+            first.as_str(),
+            "File"
+                | "OpenOptions"
+                | "write"
+                | "create"
+                | "rename"
+                | "remove_file"
+                | "remove_dir"
+                | "remove_dir_all"
+                | "copy"
+                | "hard_link"
+                | "symlink"
+                | "set_permissions"
+                | "create_dir"
+                | "create_dir_all"
+        )
+    {
+        let rest = parts.join("::");
+        parts = format!("std::fs::{rest}")
+            .split("::")
+            .map(str::to_owned)
+            .collect();
+    } else if scopes
+        .iter()
+        .rev()
+        .any(|scope| scope.glob_imports.contains("std::io"))
+        && first == "Write"
+    {
+        let rest = parts.join("::");
+        parts = format!("std::io::{rest}")
+            .split("::")
+            .map(str::to_owned)
+            .collect();
+    }
+    parts
 }
 
 pub fn durable_primitives(repo: &Repo) -> BTreeSet<(String, String)> {
@@ -1348,8 +1452,7 @@ pub fn durable_primitive_functions(parsed: &syn::File) -> BTreeSet<String> {
 }
 
 struct DurableWriteVisitor {
-    aliases: BTreeMap<String, String>,
-    glob_imports: BTreeSet<String>,
+    scopes: Vec<AliasScope>,
     file_path: String,
     primitives: BTreeSet<String>,
     function: Vec<String>,
@@ -1360,71 +1463,7 @@ struct DurableWriteVisitor {
 
 impl DurableWriteVisitor {
     fn resolve(&self, path: &syn::Path) -> String {
-        let mut parts: Vec<String> = path
-            .segments
-            .iter()
-            .map(|segment| segment.ident.to_string())
-            .collect();
-        if let Some(first) = parts.first() {
-            if let Some(full) = self.aliases.get(first) {
-                let rest = parts[1..].join("::");
-                parts = if rest.is_empty() {
-                    full.split("::").map(str::to_owned).collect()
-                } else {
-                    format!("{full}::{rest}")
-                        .split("::")
-                        .map(str::to_owned)
-                        .collect()
-                };
-            } else if parts.len() == 1 {
-                if let Some(prefix) = self.glob_imports.iter().find(|prefix| {
-                    matches!(
-                        prefix.as_str(),
-                        "std::fs"
-                            | "std::fs::File"
-                            | "std::fs::OpenOptions"
-                            | "tokio::fs"
-                            | "std::io"
-                    )
-                }) {
-                    parts = format!("{prefix}::{first}")
-                        .split("::")
-                        .map(str::to_owned)
-                        .collect();
-                }
-            } else if self.glob_imports.contains("std::fs")
-                && matches!(
-                    first.as_str(),
-                    "File"
-                        | "OpenOptions"
-                        | "write"
-                        | "create"
-                        | "rename"
-                        | "remove_file"
-                        | "remove_dir"
-                        | "remove_dir_all"
-                        | "copy"
-                        | "hard_link"
-                        | "symlink"
-                        | "set_permissions"
-                        | "create_dir"
-                        | "create_dir_all"
-                )
-            {
-                let rest = parts.join("::");
-                parts = format!("std::fs::{rest}")
-                    .split("::")
-                    .map(str::to_owned)
-                    .collect();
-            } else if self.glob_imports.contains("std::io") && first == "Write" {
-                let rest = parts.join("::");
-                parts = format!("std::io::{rest}")
-                    .split("::")
-                    .map(str::to_owned)
-                    .collect();
-            }
-        }
-        parts.join("::")
+        resolve_scoped_path(&self.scopes, path).join("::")
     }
 
     fn record(&mut self, pattern: &str) {
@@ -1584,8 +1623,9 @@ impl DurableWriteVisitor {
 
 impl<'ast> syn::visit::Visit<'ast> for DurableWriteVisitor {
     fn visit_item_use(&mut self, node: &'ast syn::ItemUse) {
-        collect_use_aliases("", &node.tree, &mut self.aliases);
-        collect_use_globs("", &node.tree, &mut self.glob_imports);
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.record_use_tree(&node.tree);
+        }
         syn::visit::visit_item_use(self, node);
     }
 
@@ -1907,40 +1947,108 @@ fn rule_private_dir_creation(_repo: &Repo, file: &RepoFile) -> Vec<String> {
             .iter()
             .any(|attr| attr.path().is_ident("test") || cfg_meta_is_test_only(attr))
     }
-    let mut aliases = BTreeMap::new();
-    for item in &parsed.items {
-        if let syn::Item::Use(item_use) = item {
-            collect_use_aliases("", &item_use.tree, &mut aliases);
+    fn type_path(ty: &syn::Type) -> Option<&syn::Path> {
+        match ty {
+            syn::Type::Path(path) => Some(&path.path),
+            syn::Type::Reference(reference) => type_path(&reference.elem),
+            syn::Type::Group(group) => type_path(&group.elem),
+            syn::Type::Paren(paren) => type_path(&paren.elem),
+            _ => None,
         }
     }
-    struct Scanner<'a> {
-        aliases: &'a BTreeMap<String, String>,
+    fn scan_macro_tokens(tokens: proc_macro2::TokenStream, findings: &mut BTreeSet<String>) {
+        for token in tokens {
+            match token {
+                proc_macro2::TokenTree::Ident(ident) => {
+                    let text = ident.to_string();
+                    if text == "DirBuilder" {
+                        findings.insert(String::from("DirBuilder"));
+                    }
+                    if matches!(text.as_str(), "create_dir" | "create_dir_all")
+                        || text.starts_with("mkdir")
+                    {
+                        findings.insert(format!("dir-creation:{text}"));
+                    }
+                }
+                proc_macro2::TokenTree::Group(group) => {
+                    scan_macro_tokens(group.stream(), findings);
+                }
+                _ => {}
+            }
+        }
+    }
+    struct Visitor {
+        scopes: Vec<AliasScope>,
         findings: BTreeSet<String>,
     }
-    impl Scanner<'_> {
-        fn resolved_segments(&self, path: &syn::Path) -> Vec<String> {
-            let mut parts: Vec<String> = path
-                .segments
+    impl Visitor {
+        fn push_scope(&mut self) {
+            self.scopes.push(AliasScope::default());
+        }
+        fn pop_scope(&mut self) {
+            self.scopes.pop();
+        }
+        fn record_use(&mut self, tree: &syn::UseTree) {
+            if let Some(scope) = self.scopes.last_mut() {
+                scope.record_use_tree(tree);
+            }
+        }
+        fn record_type_alias(&mut self, item: &syn::ItemType) {
+            let Some(path) = type_path(&item.ty) else {
+                return;
+            };
+            let resolved = resolve_scoped_path(&self.scopes, path).join("::");
+            if let Some(scope) = self.scopes.last_mut() {
+                scope.aliases.insert(item.ident.to_string(), resolved);
+            }
+        }
+        fn collect_scope_items(&mut self, items: &[syn::Item]) {
+            let items: Vec<&syn::Item> = items
                 .iter()
-                .map(|segment| segment.ident.to_string())
+                .filter(|item| match item {
+                    syn::Item::Use(item_use) => !attrs_are_test_only(&item_use.attrs),
+                    syn::Item::Type(item_type) => !attrs_are_test_only(&item_type.attrs),
+                    _ => false,
+                })
                 .collect();
-            if let Some(first) = parts.first() {
-                if let Some(full) = self.aliases.get(first) {
-                    let rest = parts[1..].join("::");
-                    parts = if rest.is_empty() {
-                        full.split("::").map(str::to_owned).collect()
-                    } else {
-                        format!("{full}::{rest}")
-                            .split("::")
-                            .map(str::to_owned)
-                            .collect()
-                    };
+            for item in &items {
+                if let syn::Item::Use(item_use) = item {
+                    self.record_use(&item_use.tree);
                 }
             }
-            parts
+            for item in &items {
+                if let syn::Item::Type(item_type) = item {
+                    self.record_type_alias(item_type);
+                }
+            }
+        }
+        fn collect_block_items(&mut self, block: &syn::Block) {
+            let items: Vec<&syn::Item> = block
+                .stmts
+                .iter()
+                .filter_map(|statement| match statement {
+                    syn::Stmt::Item(item) => Some(item),
+                    _ => None,
+                })
+                .filter(|item| match item {
+                    syn::Item::Use(item_use) => !attrs_are_test_only(&item_use.attrs),
+                    syn::Item::Type(item_type) => !attrs_are_test_only(&item_type.attrs),
+                    _ => false,
+                })
+                .collect();
+            for item in &items {
+                if let syn::Item::Use(item_use) = item {
+                    self.record_use(&item_use.tree);
+                }
+            }
+            for item in &items {
+                if let syn::Item::Type(item_type) = item {
+                    self.record_type_alias(item_type);
+                }
+            }
         }
         fn record_path(&mut self, path: &syn::Path) {
-            let segments = self.resolved_segments(path);
+            let segments = resolve_scoped_path(&self.scopes, path);
             if segments.iter().any(|segment| segment == "DirBuilder") {
                 self.findings.insert(String::from("DirBuilder"));
             }
@@ -1953,7 +2061,74 @@ fn rule_private_dir_creation(_repo: &Repo, file: &RepoFile) -> Vec<String> {
             }
         }
     }
-    impl<'ast> syn::visit::Visit<'ast> for Scanner<'_> {
+    impl<'ast> syn::visit::Visit<'ast> for Visitor {
+        fn visit_file(&mut self, node: &'ast syn::File) {
+            self.push_scope();
+            self.collect_scope_items(&node.items);
+            syn::visit::visit_file(self, node);
+            self.pop_scope();
+        }
+        fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
+            if attrs_are_test_only(&node.attrs) {
+                return;
+            }
+            self.push_scope();
+            if let Some((_, items)) = &node.content {
+                self.collect_scope_items(items);
+            }
+            syn::visit::visit_item_mod(self, node);
+            self.pop_scope();
+        }
+        fn visit_block(&mut self, node: &'ast syn::Block) {
+            self.push_scope();
+            self.collect_block_items(node);
+            syn::visit::visit_block(self, node);
+            self.pop_scope();
+        }
+        fn visit_item_fn(&mut self, node: &'ast syn::ItemFn) {
+            if attrs_are_test_only(&node.attrs) {
+                return;
+            }
+            syn::visit::visit_item_fn(self, node);
+        }
+        fn visit_impl_item_fn(&mut self, node: &'ast syn::ImplItemFn) {
+            if attrs_are_test_only(&node.attrs) {
+                return;
+            }
+            syn::visit::visit_impl_item_fn(self, node);
+        }
+        fn visit_trait_item_fn(&mut self, node: &'ast syn::TraitItemFn) {
+            if attrs_are_test_only(&node.attrs) {
+                return;
+            }
+            syn::visit::visit_trait_item_fn(self, node);
+        }
+        fn visit_item_use(&mut self, node: &'ast syn::ItemUse) {
+            if attrs_are_test_only(&node.attrs) {
+                return;
+            }
+            self.record_use(&node.tree);
+            syn::visit::visit_item_use(self, node);
+        }
+        fn visit_item_type(&mut self, node: &'ast syn::ItemType) {
+            if attrs_are_test_only(&node.attrs) {
+                return;
+            }
+            self.record_type_alias(node);
+            syn::visit::visit_item_type(self, node);
+        }
+        fn visit_item_const(&mut self, node: &'ast syn::ItemConst) {
+            if attrs_are_test_only(&node.attrs) {
+                return;
+            }
+            syn::visit::visit_item_const(self, node);
+        }
+        fn visit_item_static(&mut self, node: &'ast syn::ItemStatic) {
+            if attrs_are_test_only(&node.attrs) {
+                return;
+            }
+            syn::visit::visit_item_static(self, node);
+        }
         fn visit_path(&mut self, node: &'ast syn::Path) {
             self.record_path(node);
             syn::visit::visit_path(self, node);
@@ -1967,99 +2142,24 @@ fn rule_private_dir_creation(_repo: &Repo, file: &RepoFile) -> Vec<String> {
             }
             syn::visit::visit_expr_method_call(self, node);
         }
-    }
-    fn inspect_items(
-        items: &[syn::Item],
-        test_only_scope: bool,
-        aliases: &BTreeMap<String, String>,
-        findings: &mut BTreeSet<String>,
-    ) {
-        for item in items {
-            match item {
-                syn::Item::Mod(module) => {
-                    let test_only = test_only_scope || attrs_are_test_only(&module.attrs);
-                    if !test_only {
-                        if let Some((_, items)) = &module.content {
-                            inspect_items(items, false, aliases, findings);
-                        }
-                    }
-                }
-                syn::Item::Fn(function) => {
-                    if test_only_scope || attrs_are_test_only(&function.attrs) {
-                        continue;
-                    }
-                    let mut scanner = Scanner {
-                        aliases,
-                        findings: std::mem::take(findings),
-                    };
-                    syn::visit::Visit::visit_block(&mut scanner, &function.block);
-                    *findings = scanner.findings;
-                }
-                syn::Item::Impl(item_impl) => {
-                    if test_only_scope || attrs_are_test_only(&item_impl.attrs) {
-                        continue;
-                    }
-                    for impl_item in &item_impl.items {
-                        if let syn::ImplItem::Fn(method) = impl_item {
-                            if attrs_are_test_only(&method.attrs) {
-                                continue;
-                            }
-                            let mut scanner = Scanner {
-                                aliases,
-                                findings: std::mem::take(findings),
-                            };
-                            syn::visit::Visit::visit_block(&mut scanner, &method.block);
-                            *findings = scanner.findings;
-                        }
-                    }
-                }
-                syn::Item::Trait(item_trait) => {
-                    if test_only_scope || attrs_are_test_only(&item_trait.attrs) {
-                        continue;
-                    }
-                    for trait_item in &item_trait.items {
-                        if let syn::TraitItem::Fn(method) = trait_item {
-                            if attrs_are_test_only(&method.attrs) {
-                                continue;
-                            }
-                            if let Some(block) = &method.default {
-                                let mut scanner = Scanner {
-                                    aliases,
-                                    findings: std::mem::take(findings),
-                                };
-                                syn::visit::Visit::visit_block(&mut scanner, block);
-                                *findings = scanner.findings;
-                            }
-                        }
-                    }
-                }
-                syn::Item::Const(item_const)
-                    if !test_only_scope && !attrs_are_test_only(&item_const.attrs) =>
-                {
-                    let mut scanner = Scanner {
-                        aliases,
-                        findings: std::mem::take(findings),
-                    };
-                    syn::visit::Visit::visit_expr(&mut scanner, &item_const.expr);
-                    *findings = scanner.findings;
-                }
-                syn::Item::Static(item_static)
-                    if !test_only_scope && !attrs_are_test_only(&item_static.attrs) =>
-                {
-                    let mut scanner = Scanner {
-                        aliases,
-                        findings: std::mem::take(findings),
-                    };
-                    syn::visit::Visit::visit_expr(&mut scanner, &item_static.expr);
-                    *findings = scanner.findings;
-                }
-                _ => {}
+        fn visit_macro(&mut self, node: &'ast syn::Macro) {
+            scan_macro_tokens(node.tokens.clone(), &mut self.findings);
+            syn::visit::visit_macro(self, node);
+        }
+        fn visit_item_macro(&mut self, node: &'ast syn::ItemMacro) {
+            if attrs_are_test_only(&node.attrs) {
+                return;
             }
+            scan_macro_tokens(node.mac.tokens.clone(), &mut self.findings);
+            syn::visit::visit_item_macro(self, node);
         }
     }
-    let mut findings = BTreeSet::new();
-    inspect_items(&parsed.items, false, &aliases, &mut findings);
-    findings.into_iter().collect()
+    let mut visitor = Visitor {
+        scopes: Vec::new(),
+        findings: BTreeSet::new(),
+    };
+    syn::visit::Visit::visit_file(&mut visitor, &parsed);
+    visitor.findings.into_iter().collect()
 }
 
 fn rule_simulated_production(_repo: &Repo, file: &RepoFile) -> Vec<String> {
@@ -3627,6 +3727,15 @@ mod private_dir_policy_tests {
             "use std::fs as f; fn x(){ f::create_dir_all(\"a\").unwrap(); }",
             "fn x(){ let _ = std::fs::DirBuilder::new(); }",
             "use std::fs::DirBuilder as DB; fn x(){ let _ = DB::new(); }",
+            "mod m { use std::fs as f; fn x(){ f::create_dir_all(\"a\").unwrap(); } }",
+            "fn x(){ use std::fs as f; f::create_dir_all(\"a\").unwrap(); }",
+            "fn x(){ use std::fs::DirBuilder as DB; let _ = DB::new(); }",
+            "type B = std::fs::DirBuilder; fn x(){ let _ = B::new(); }",
+            "fn x(){ type B = std::fs::DirBuilder; let _ = B::new(); }",
+            "use std::fs::DirBuilder as D; type B = D; fn x(){ let _ = B::new(); }",
+            "macro_rules! m { () => { std::fs::create_dir_all(\"a\") } }",
+            "macro_rules! b { () => { std::fs::DirBuilder::new() } }",
+            "m!(std::fs::create_dir_all(\"a\"));",
             "fn x(){ nix::sys::stat::mkdirat(&d, name, mode); }",
             "use nix::sys::stat::mkdirat as md; fn x(){ md(&d, name, mode); }",
         ];
