@@ -3,7 +3,7 @@
   "owner": "operator",
   "owner_uid": 501,
   "installer_path": "/usr/local/libexec/stage-install",
-  "helper_source": "./target/release/stage-helper",
+  "helper_source": "/usr/local/share/stage/stage-helper",
   "helper_dest": "/Library/PrivilegedHelperTools/stage-helper",
   "helper_label": "io.stage.helper",
   "helper_plist_path": "/Library/LaunchDaemons/io.stage.helper.plist",
