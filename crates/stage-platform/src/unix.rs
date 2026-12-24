@@ -1,4 +1,3 @@
-#![allow(clippy::result_large_err)]
 //! Safe Unix peer credential helpers.
 
 use std::os::unix::net::UnixStream;

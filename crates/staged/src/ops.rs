@@ -1,4 +1,3 @@
-#![allow(clippy::result_large_err)]
 #![allow(clippy::too_many_lines)]
 
 use serde_json::{json, Value};
@@ -1741,7 +1740,7 @@ fn handle_doctor(
             "lease.state",
             "runtime",
             ErrorCode::HostIoError,
-            error.message,
+            error.message.clone(),
             "inspect lease files and recover the daemon",
         )),
     }
@@ -1793,7 +1792,7 @@ fn handle_doctor(
             "events.parse",
             "events",
             error.code,
-            error.message,
+            error.message.clone(),
             "inspect event log state and recover",
         )),
     }
@@ -1820,7 +1819,7 @@ fn handle_doctor(
             "evidence.inventory",
             "evidence",
             error.code,
-            error.message,
+            error.message.clone(),
             "inspect evidence root permissions",
         )),
     }
@@ -1896,7 +1895,7 @@ fn handle_doctor(
             "recovery.state",
             "runtime",
             error.code,
-            error.message,
+            error.message.clone(),
             "inspect journal state and restore write access before retrying",
         )),
     }

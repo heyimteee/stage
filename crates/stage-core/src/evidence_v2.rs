@@ -1,5 +1,4 @@
 //! Evidence v2 schema, atomic staged writer, integrity sealing and staging recovery.
-#![allow(clippy::result_large_err)]
 
 use chrono::DateTime;
 use serde::{Deserialize, Serialize};

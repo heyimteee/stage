@@ -1,5 +1,4 @@
 //! Durable v2 NDJSON event stream with monotonic cursors, replay, retention and bounded subscriptions.
-#![allow(clippy::result_large_err)]
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -363,7 +362,7 @@ fn event_log_error(context: &str, message: impl Into<String>) -> StageError {
 }
 
 fn map_store_error(context: &str, error: StageError) -> StageError {
-    event_log_error(context, error.message)
+    event_log_error(context, error.message.clone())
 }
 
 pub struct Subscription {
@@ -376,7 +375,7 @@ pub struct Subscription {
 }
 
 pub enum SubscriptionNext {
-    Event(EventV2),
+    Event(Box<EventV2>),
     Overflow(StageError),
     Closed,
     Timeout,
@@ -424,7 +423,7 @@ impl Subscription {
                     continue;
                 }
                 self.last_seq = event.seq;
-                return SubscriptionNext::Event(event);
+                return SubscriptionNext::Event(Box::new(event));
             }
             let now = Instant::now();
             if now >= deadline {
@@ -779,7 +778,7 @@ impl EventLog {
                     "validate event segment",
                     format!("{name}: {}", error.message),
                 );
-                wrapped.details = error.details;
+                wrapped.details = error.details.clone();
                 wrapped
             })?;
             if first_seq == 0 {

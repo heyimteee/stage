@@ -1,5 +1,4 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-#![allow(clippy::result_large_err)]
 
 use serde_json::json;
 use stage_core::api::IdempotencyScope;

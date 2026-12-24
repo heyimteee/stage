@@ -1,5 +1,3 @@
-#![allow(clippy::result_large_err)]
-
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -1101,9 +1099,9 @@ pub fn event_log_error(error: StageError) -> StageError {
         let mut wrapped = StageError::new(
             ErrorCode::DaemonEventLogUnavailable,
             Phase::Report,
-            error.message,
+            error.message.clone(),
         );
-        wrapped.details = error.details;
+        wrapped.details = error.details.clone();
         wrapped
     }
 }

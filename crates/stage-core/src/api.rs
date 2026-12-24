@@ -1,4 +1,3 @@
-#![allow(clippy::result_large_err)]
 //! Shared protocol v2 operation registry, envelopes, limits and schema validation.
 //!
 //! CLI, RPC and MCP all consume these descriptors and envelopes so machines never parse prose.

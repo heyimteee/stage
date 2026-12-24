@@ -3101,7 +3101,6 @@ pub trait ModeContract {
     fn probe(&self, host: &HostFacts) -> ModeObservation;
     fn negotiate(&self, req: &RequirementSet, obs: &ModeObservation) -> RequirementCheck;
     fn validate_plan(&self, plan: &ModePlan) -> std::result::Result<(), Vec<RuleViolation>>;
-    #[allow(clippy::result_large_err)]
     fn metadata(
         &self,
         run: &RunContext,
@@ -3149,7 +3148,6 @@ impl ModeContract for BuiltinModeContract {
         Ok(())
     }
 
-    #[allow(clippy::result_large_err)]
     fn metadata(
         &self,
         run: &RunContext,

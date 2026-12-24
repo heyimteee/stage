@@ -1,5 +1,4 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-#![allow(clippy::result_large_err)]
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;

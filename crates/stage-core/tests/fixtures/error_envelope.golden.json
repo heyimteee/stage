@@ -1,0 +1,187 @@
+{
+  "schema_version": 1,
+  "ok": false,
+  "protocol_version": 2,
+  "id": "req-1",
+  "replayed": true,
+  "backend": {
+    "kind": "fake",
+    "version": "0.1.0"
+  },
+  "backend_kind": "fake",
+  "run_id": "run-20261220T101502Z-a1b2c3d4",
+  "parent_run_id": "run-parent",
+  "correlation_id": "corr-1",
+  "operation": "stage.test",
+  "stage_version": "0.1.0",
+  "mode": "twin",
+  "attempt": 2,
+  "result": {
+    "result": "fail"
+  },
+  "errors": [
+    {
+      "id": "e1",
+      "code": "cleanup.label_restore_failed",
+      "class": "cleanup_failure",
+      "severity": "fatal",
+      "phase": "cleanup",
+      "ts_unix_ms": 0,
+      "message": "cleanup failed or could not be verified",
+      "retryable": false,
+      "retry": {
+        "eligible": false,
+        "max_attempts": 0,
+        "backoff": "none",
+        "requires": [],
+        "reason": "retry is never allowed for this error class/code"
+      },
+      "remediation": {
+        "summary": "Resolve `cleanup.label_restore_failed`: cleanup failed or could not be verified",
+        "agent_action": "run_recovery",
+        "human_required": true,
+        "requires_sudo": false,
+        "requires_reboot": false,
+        "steps": [],
+        "do_not": []
+      },
+      "context": {},
+      "details": {}
+    },
+    {
+      "id": "e2",
+      "code": "host.evidence_write_failed",
+      "class": "environment_failure",
+      "severity": "error",
+      "phase": "report",
+      "ts_unix_ms": 1790000001234,
+      "message": "evidence write failed",
+      "retryable": false,
+      "retry": {
+        "eligible": false,
+        "max_attempts": 0,
+        "backoff": "none",
+        "requires": [],
+        "reason": "retry is never allowed for this error class/code"
+      },
+      "remediation": {
+        "summary": "free space and retry",
+        "agent_action": "retry_after_backoff",
+        "human_required": true,
+        "requires_sudo": false,
+        "requires_reboot": false,
+        "steps": [],
+        "do_not": [
+          "do not delete the journal"
+        ]
+      },
+      "context": {
+        "stage": {
+          "name": "demo"
+        }
+      },
+      "details": {
+        "boundary": "runtime.view.save",
+        "nested": [
+          1,
+          true,
+          null
+        ]
+      },
+      "durable_write": {
+        "boundary": "runtime.view.save",
+        "class": "derived_view"
+      }
+    }
+  ],
+  "primary_error_id": "e1",
+  "warnings": [
+    {
+      "id": "w1",
+      "code": "evidence.artifact_budget_exceeded",
+      "class": "harness_failure",
+      "severity": "warning",
+      "phase": "artifact",
+      "ts_unix_ms": 0,
+      "message": "artifact truncated",
+      "retryable": false,
+      "retry": {
+        "eligible": false,
+        "max_attempts": 0,
+        "backoff": "none",
+        "requires": [],
+        "reason": "warnings never affect retry or exit"
+      },
+      "remediation": {
+        "summary": "Resolve `evidence.artifact_budget_exceeded`: artifact truncated",
+        "agent_action": "escalate_human",
+        "human_required": false,
+        "requires_sudo": false,
+        "requires_reboot": false,
+        "steps": [],
+        "do_not": []
+      },
+      "context": {
+        "artifact": "capture.png"
+      },
+      "details": {}
+    }
+  ],
+  "cleanup": {
+    "required": true,
+    "status": "failed",
+    "verified": false,
+    "steps": [
+      {
+        "step": "restore_labels",
+        "status": "failed",
+        "error_code": "cleanup.label_restore_failed",
+        "detail": "2 labels remain"
+      }
+    ],
+    "residual": {
+      "session_present": false,
+      "viewer_connected": false,
+      "lease_held": true,
+      "jobs_running": [],
+      "labels_restored": false,
+      "temp_secrets_removed": true,
+      "machine_state_drift": []
+    }
+  },
+  "partial_state": {
+    "present": true,
+    "safe_to_retry": false,
+    "blocks": [
+      "stage.test"
+    ],
+    "summary": "labels remain",
+    "recovery": [
+      {
+        "id": "recover",
+        "kind": "stage_command",
+        "argv": [
+          "stage",
+          "recover"
+        ],
+        "mutates": true
+      },
+      {
+        "id": "doctor",
+        "kind": "stage_command",
+        "argv": [
+          "stage",
+          "doctor",
+          "--json"
+        ],
+        "mutates": true
+      }
+    ]
+  },
+  "evidence": {
+    "bundle_id": "bundle-1",
+    "redacted": false
+  },
+  "error": "cleanup failed or could not be verified",
+  "error_code": "error"
+}

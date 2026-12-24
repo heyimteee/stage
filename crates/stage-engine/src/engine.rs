@@ -673,7 +673,6 @@ fn test_capability_results(
         .collect()
 }
 
-#[allow(clippy::result_large_err)]
 fn skipped_test_result(
     test: &PlanTest,
     status: TestStatus,
@@ -3057,7 +3056,7 @@ impl Engine {
                             cleanup_errors.push(cleanup_step_error(
                                 step_name,
                                 ErrorCode::CleanupJobStopFailed,
-                                err.message,
+                                err.message.clone(),
                             ));
                         }
                     }
@@ -3112,7 +3111,8 @@ impl Engine {
                             failure = Some((ErrorCode::CleanupLabelRestoreFailed, result.detail));
                         }
                         Err(err) => {
-                            failure = Some((ErrorCode::CleanupLabelRestoreFailed, err.message));
+                            failure =
+                                Some((ErrorCode::CleanupLabelRestoreFailed, err.message.clone()));
                         }
                     }
                     let verified = match self.platform.helper.invoke(&HelperRequest {
@@ -3123,7 +3123,10 @@ impl Engine {
                         Ok(result) => result.ok,
                         Err(err) => {
                             if failure.is_none() {
-                                failure = Some((ErrorCode::CleanupLabelRestoreFailed, err.message));
+                                failure = Some((
+                                    ErrorCode::CleanupLabelRestoreFailed,
+                                    err.message.clone(),
+                                ));
                             }
                             false
                         }
@@ -3149,14 +3152,15 @@ impl Engine {
                     match self.platform.mode.teardown(&ctx, session.as_ref()) {
                         Ok(_) => {}
                         Err(err) => {
-                            failure = Some((ErrorCode::CleanupLogoutFailed, err.message));
+                            failure = Some((ErrorCode::CleanupLogoutFailed, err.message.clone()));
                         }
                     }
                     let absent = match self.platform.session.verify_absent(&ctx) {
                         Ok(absent) => absent,
                         Err(err) => {
                             if failure.is_none() {
-                                failure = Some((ErrorCode::CleanupLogoutFailed, err.message));
+                                failure =
+                                    Some((ErrorCode::CleanupLogoutFailed, err.message.clone()));
                             }
                             false
                         }
@@ -3227,7 +3231,7 @@ impl Engine {
                             cleanup_errors.push(cleanup_step_error(
                                 step_name,
                                 ErrorCode::CleanupJobStopFailed,
-                                err.message,
+                                err.message.clone(),
                             ));
                         }
                     }
@@ -3286,7 +3290,8 @@ impl Engine {
                             }
                         }
                         Err(err) => {
-                            failure = Some((ErrorCode::CleanupVerificationFailed, err.message));
+                            failure =
+                                Some((ErrorCode::CleanupVerificationFailed, err.message.clone()));
                         }
                     }
                     if residual.session_present != Some(false)
@@ -3325,7 +3330,7 @@ impl Engine {
                         cleanup_errors.push(cleanup_step_error(
                             step_name,
                             ErrorCode::CleanupLeaseReleaseFailed,
-                            err.message,
+                            err.message.clone(),
                         ));
                     }
                     if let Err(err) = stage_lock.release(&lease_owner, &op_id) {
@@ -3341,7 +3346,7 @@ impl Engine {
                         cleanup_errors.push(cleanup_step_error(
                             step_name,
                             ErrorCode::CleanupLeaseReleaseFailed,
-                            err.message,
+                            err.message.clone(),
                         ));
                     }
                     let release_verdict =
@@ -3370,7 +3375,7 @@ impl Engine {
                                 cleanup_errors.push(cleanup_step_error(
                                     step_name,
                                     ErrorCode::CleanupLeaseReleaseFailed,
-                                    err.message,
+                                    err.message.clone(),
                                 ));
                             }
                         }

@@ -1,5 +1,4 @@
 #![forbid(unsafe_code)]
-#![allow(clippy::result_large_err)]
 
 use clap::{Parser, Subcommand};
 use serde_json::{json, Map, Value};
@@ -293,7 +292,7 @@ impl McpServer {
             ) {
                 return Err(RpcError {
                     code: -32602,
-                    message: error.message,
+                    message: error.message.clone(),
                 });
             }
         }

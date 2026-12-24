@@ -1,4 +1,3 @@
-#![allow(clippy::result_large_err)]
 //! Centralized durable filesystem primitives for stage-owned private state and user outputs.
 //!
 //! Every mutating primitive calls the durable observation seam exactly once on success so

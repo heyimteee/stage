@@ -1854,7 +1854,6 @@ fn backend_unavailable_error(
     error
 }
 
-#[allow(clippy::result_large_err)]
 fn select_backend(
     backend: Option<&str>,
     mode: ModeId,
@@ -3733,7 +3732,7 @@ fn try_daemon_command(cli: &Cli) -> Result<Option<i32>> {
                         .join(relative);
                     if let Ok(bytes) = std::fs::read(&source) {
                         stage_platform::store::write_atomic_user(out, &bytes)
-                            .map_err(|error| anyhow!(error.message))?;
+                            .map_err(|error| anyhow!(error.message.clone()))?;
                     }
                 }
             }
