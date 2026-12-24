@@ -176,6 +176,12 @@ pub const RULES: &[Rule] = &[
         matcher: rule_durable_best_effort,
     },
     Rule {
+        id: "durable-seam-state",
+        description: "production code must not reference fault-injection seam state or expose it from durable.rs",
+        include_policy_crate: false,
+        matcher: rule_durable_seam_state,
+    },
+    Rule {
         id: "workspace-lints",
         description: "every workspace crate uses [lints] workspace = true",
         include_policy_crate: true,
@@ -2246,6 +2252,215 @@ fn rule_durable_best_effort(_repo: &Repo, file: &RepoFile) -> Vec<String> {
     finder.findings.into_iter().collect()
 }
 
+fn rule_durable_seam_state(_repo: &Repo, file: &RepoFile) -> Vec<String> {
+    const SEAM_NAMES: &[&str] = &[
+        "failure_armed",
+        "crashing",
+        "inject_crash",
+        "InjectedCrash",
+        "fail_next",
+        "fail_next_nth",
+        "write_failure_seen",
+        "mark_write_failure",
+        "begin_operation",
+        "allow_unconsumed_finalizer_once",
+        "take_unconsumed_finalizer_allowed",
+    ];
+    fn is_seam_name(name: &str) -> bool {
+        SEAM_NAMES.contains(&name)
+    }
+    fn cfg_meta_is_test_only(attr: &syn::Attribute) -> bool {
+        if !attr.path().is_ident("cfg") {
+            return false;
+        }
+        let syn::Meta::List(list) = &attr.meta else {
+            return false;
+        };
+        let tokens = list.tokens.to_string();
+        tokens.contains("fault-injection") || (tokens.contains("test") && !tokens.contains("not"))
+    }
+    fn attrs_are_test_only(attrs: &[syn::Attribute]) -> bool {
+        attrs.iter().any(cfg_meta_is_test_only)
+    }
+    fn use_tree_text(tree: &syn::UseTree) -> String {
+        match tree {
+            syn::UseTree::Path(path) => {
+                format!("{}::{}", path.ident, use_tree_text(&path.tree))
+            }
+            syn::UseTree::Name(name) => name.ident.to_string(),
+            syn::UseTree::Rename(rename) => {
+                format!("{} as {}", rename.ident, rename.rename)
+            }
+            syn::UseTree::Glob(_) => String::from("*"),
+            syn::UseTree::Group(group) => group
+                .items
+                .iter()
+                .map(use_tree_text)
+                .collect::<Vec<_>>()
+                .join(","),
+        }
+    }
+    fn type_mentions_seam_state(ty: &syn::Type) -> bool {
+        match ty {
+            syn::Type::Path(path) => path.path.segments.iter().any(|segment| {
+                let name = segment.ident.to_string();
+                matches!(
+                    name.as_str(),
+                    "bool" | "seam" | "InjectedCrash" | "DurableObserver" | "Cell"
+                ) || match &segment.arguments {
+                    syn::PathArguments::AngleBracketed(arguments) => {
+                        arguments.args.iter().any(|argument| match argument {
+                            syn::GenericArgument::Type(ty) => type_mentions_seam_state(ty),
+                            _ => false,
+                        })
+                    }
+                    _ => false,
+                }
+            }),
+            syn::Type::Reference(reference) => type_mentions_seam_state(&reference.elem),
+            syn::Type::Group(group) => type_mentions_seam_state(&group.elem),
+            syn::Type::Paren(paren) => type_mentions_seam_state(&paren.elem),
+            syn::Type::Tuple(tuple) => tuple.elems.iter().any(type_mentions_seam_state),
+            _ => false,
+        }
+    }
+    fn is_public(visibility: &syn::Visibility) -> bool {
+        matches!(visibility, syn::Visibility::Public(_))
+    }
+    if !file.path.starts_with("crates/") || !file.path.contains("/src/") {
+        return Vec::new();
+    }
+    let Ok(parsed) = syn::parse_file(&file.text) else {
+        return vec![String::from("parse-error")];
+    };
+    if file.path == "crates/stage-core/src/durable.rs" {
+        let mut findings = BTreeSet::new();
+        fn inspect_items(
+            items: &[syn::Item],
+            test_only_scope: bool,
+            findings: &mut BTreeSet<String>,
+        ) {
+            for item in items {
+                match item {
+                    syn::Item::Mod(module) => {
+                        let test_only = test_only_scope || attrs_are_test_only(&module.attrs);
+                        if module.ident == "seam" && !test_only {
+                            findings.insert(String::from("durable-seam-api:ungated-seam-module"));
+                        }
+                        if let Some((_, items)) = &module.content {
+                            inspect_items(items, test_only, findings);
+                        }
+                    }
+                    syn::Item::Fn(function) => {
+                        let test_only = test_only_scope || attrs_are_test_only(&function.attrs);
+                        if test_only || !is_public(&function.vis) {
+                            continue;
+                        }
+                        let name = function.sig.ident.to_string();
+                        let returns_state = match &function.sig.output {
+                            syn::ReturnType::Default => false,
+                            syn::ReturnType::Type(_, ty) => type_mentions_seam_state(ty),
+                        };
+                        if is_seam_name(&name)
+                            || name.starts_with("take_")
+                            || name.contains("seam")
+                            || returns_state
+                        {
+                            findings.insert(format!("durable-seam-api:{name}"));
+                        }
+                    }
+                    syn::Item::Use(item_use) => {
+                        let test_only = test_only_scope || attrs_are_test_only(&item_use.attrs);
+                        if test_only {
+                            continue;
+                        }
+                        let text = use_tree_text(&item_use.tree);
+                        if text.contains("seam")
+                            || SEAM_NAMES.iter().any(|name| text.contains(name))
+                            || text.contains("take_")
+                        {
+                            findings.insert(String::from("durable-seam-api:unsafe-reexport"));
+                        }
+                    }
+                    syn::Item::Const(item_const) => {
+                        let test_only = test_only_scope || attrs_are_test_only(&item_const.attrs);
+                        if test_only || !is_public(&item_const.vis) {
+                            continue;
+                        }
+                        let name = item_const.ident.to_string();
+                        if is_seam_name(&name) || name.contains("SEAM") || name.contains("CRASH") {
+                            findings.insert(format!("durable-seam-api:{name}"));
+                        }
+                    }
+                    syn::Item::Static(item_static) => {
+                        let test_only = test_only_scope || attrs_are_test_only(&item_static.attrs);
+                        if test_only || !is_public(&item_static.vis) {
+                            continue;
+                        }
+                        let name = item_static.ident.to_string();
+                        if is_seam_name(&name) || name.contains("SEAM") || name.contains("CRASH") {
+                            findings.insert(format!("durable-seam-api:{name}"));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        inspect_items(&parsed.items, false, &mut findings);
+        return findings.into_iter().collect();
+    }
+    struct Finder {
+        findings: BTreeSet<String>,
+    }
+    impl Finder {
+        fn inspect_path(&mut self, path: &syn::Path) {
+            let segments: Vec<String> = path
+                .segments
+                .iter()
+                .map(|segment| segment.ident.to_string())
+                .collect();
+            let joined = segments.join("::");
+            let last = segments.last().map(String::as_str).unwrap_or("");
+            if segments.iter().any(|segment| segment == "seam") || joined.contains("::seam") {
+                self.findings
+                    .insert(String::from("durable-seam-state:seam"));
+            }
+            if is_seam_name(last) {
+                self.findings.insert(format!("durable-seam-state:{last}"));
+            }
+            if last.starts_with("take_")
+                && (segments.iter().any(|segment| segment == "durable")
+                    || matches!(last, "take_failure" | "take_unconsumed_finalizer_allowed"))
+            {
+                self.findings.insert(format!("durable-seam-state:{last}"));
+            }
+        }
+    }
+    impl<'ast> syn::visit::Visit<'ast> for Finder {
+        fn visit_path(&mut self, node: &'ast syn::Path) {
+            self.inspect_path(node);
+            syn::visit::visit_path(self, node);
+        }
+        fn visit_item_use(&mut self, node: &'ast syn::ItemUse) {
+            let text = use_tree_text(&node.tree);
+            if text.contains("durable")
+                && (text.contains("seam")
+                    || SEAM_NAMES.iter().any(|name| text.contains(name))
+                    || text.contains("take_"))
+            {
+                self.findings
+                    .insert(String::from("durable-seam-state:import"));
+            }
+            syn::visit::visit_item_use(self, node);
+        }
+    }
+    let mut finder = Finder {
+        findings: BTreeSet::new(),
+    };
+    syn::visit::Visit::visit_file(&mut finder, &parsed);
+    finder.findings.into_iter().collect()
+}
+
 fn rule_workspace_lints(_repo: &Repo, file: &RepoFile) -> Vec<String> {
     match_workspace_lints(&file.path, &file.text)
 }
@@ -2787,6 +3002,38 @@ mod durable_policy_tests {
             vec![String::from("compute")],
             "underscore-prefixed binding of a Result must be flagged"
         );
+    }
+
+    #[test]
+    fn durable_seam_state_fixture_blocks_production_refs_and_ungated_api() {
+        let repo = Repo {
+            files: Vec::new(),
+            paths: BTreeSet::new(),
+        };
+        let engine = RepoFile {
+            path: String::from("crates/stage-engine/src/engine.rs"),
+            text: String::from(
+                "fn x() {\n    if stage_core::durable::failure_armed() { let _ = stage_core::durable::crashing(); }\n    let _ = stage_core::durable::take_failure(\"b\");\n    let _ = stage_core::durable::seam::observe(\"b\", stage_core::durable::DurableWriteClass::Authoritative);\n}",
+            ),
+        };
+        let findings = rule_durable_seam_state(&repo, &engine);
+        assert!(findings.contains(&String::from("durable-seam-state:failure_armed")));
+        assert!(findings.contains(&String::from("durable-seam-state:crashing")));
+        assert!(findings.contains(&String::from("durable-seam-state:take_failure")));
+        assert!(findings.contains(&String::from("durable-seam-state:seam")));
+        let api = RepoFile {
+            path: String::from("crates/stage-core/src/durable.rs"),
+            text: String::from("pub fn failure_armed() -> bool { false }"),
+        };
+        let findings = rule_durable_seam_state(&repo, &api);
+        assert!(findings.contains(&String::from("durable-seam-api:failure_armed")));
+        let gated = RepoFile {
+            path: String::from("crates/stage-core/src/durable.rs"),
+            text: String::from(
+                "#[cfg(any(test, feature = \"fault-injection\"))]\npub fn failure_armed() -> bool { false }",
+            ),
+        };
+        assert!(rule_durable_seam_state(&repo, &gated).is_empty());
     }
 
     #[test]
