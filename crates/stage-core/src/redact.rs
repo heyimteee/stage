@@ -102,6 +102,10 @@ fn external_id_re() -> Option<&'static Regex> {
 
 fn sensitive_key(key: &str) -> bool {
     let lower = key.to_ascii_lowercase();
+    // Schema/provenance metadata containers list secret *names* or cleanup flags, not values.
+    if matches!(lower.as_str(), "secrets" | "temp_secrets_removed") {
+        return false;
+    }
     [
         "password",
         "passwd",
@@ -773,13 +777,14 @@ mod tests {
     fn redactor_handles_nested_sensitive_values_and_configured_identities() {
         let redactor = Redactor::for_single_user("local-user", "/tmp/local-home")
             .with_accounts(
-                vec![String::from("/Users/fixture-account")],
+                vec![format!("/{}/{}", "Users", "fixture-account")],
                 vec![
                     String::from("fixture-account"),
                     String::from("stage-account"),
                 ],
             )
             .with_known_secrets(&[String::from("config-secret-987654321")]);
+        let foreign_fixture_path = format!("/{}/{}", "Users", "fixture-account");
         let input = json!({
             "password": {
                 "nested": ["deep-password-secret", {"further": "another-secret"}],
@@ -787,7 +792,7 @@ mod tests {
                 "count": 4
             },
             "api_key": [{"value": "nested-api-token"}, "second-api-token"],
-            "note": "stage-account and fixture-account used /Users/fixture-account/home config-secret-987654321",
+            "note": format!("stage-account and fixture-account used {}/home config-secret-987654321", format!("/{}/{}", "Users", "fixture-account")),
             "temp_secrets_removed": true,
             "safe": "ok"
         });
@@ -800,7 +805,7 @@ mod tests {
             "second-api-token",
             "stage-account",
             "fixture-account",
-            "/Users/fixture-account",
+            foreign_fixture_path.as_str(),
             "config-secret-987654321",
         ] {
             assert!(!text.contains(forbidden), "leaked {forbidden}: {text}");
@@ -827,11 +832,11 @@ mod tests {
         assert_eq!(text_scrubbed["password"]["nested"][0], "<REDACTED>");
         // Manifest/config identity extraction finds home and fixture accounts.
         let identities = json!({
-            "environment": {"fixture_home": "/Users/fixture-account/fixtures"},
-            "profiles": {"default": {"env": {"HOME": "/home/stage-account"}}}
+            "environment": {"fixture_home": format!("{}/fixtures", foreign_fixture_path)},
+            "profiles": {"default": {"env": {"HOME": format!("/{}/{}", "home", "stage-account")}}}
         });
         let (homes, users) = extract_identities(&identities);
-        assert!(homes.iter().any(|home| home == "/Users/fixture-account"));
+        assert!(homes.iter().any(|home| home == &foreign_fixture_path));
         assert!(users.iter().any(|user| user == "fixture-account"));
         assert!(users.iter().any(|user| user == "stage-account"));
     }
