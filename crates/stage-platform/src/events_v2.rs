@@ -403,6 +403,20 @@ impl Subscription {
         self.retained_from_seq
     }
 
+    /// Return the cursor-expired error if the bounded queue is already known to have overflowed.
+    pub fn overflow_error(&self) -> Option<StageError> {
+        let (lock, _) = &*self.queue;
+        let guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.overflowed {
+            Some(
+                self.log
+                    .cursor_expired_error(self.last_seq, self.retained_from_seq),
+            )
+        } else {
+            None
+        }
+    }
+
     pub fn next(&mut self, timeout: Duration) -> SubscriptionNext {
         let deadline = Instant::now() + timeout;
         let (lock, condition) = &*self.queue;

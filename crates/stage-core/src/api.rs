@@ -22,6 +22,8 @@ pub const DEFAULT_MAX_RUN_TIMEOUT_MS: u64 = 6 * 60 * 60 * 1000;
 pub const DEFAULT_MAX_INPUT_OPS_PER_SEC: u32 = 20;
 pub const DEFAULT_HEARTBEAT_INTERVAL_MS: u64 = 15_000;
 pub const DEFAULT_SUBSCRIBER_QUEUE_FRAMES: usize = 64;
+pub const DEFAULT_SUBSCRIBER_WRITE_STALL_MS: u64 = 5_000;
+pub const MAX_SUBSCRIBER_WRITE_STALL_MS: u64 = 30_000;
 pub const DEFAULT_IDEMPOTENCY_TTL_SECS: u64 = 24 * 60 * 60;
 pub const DEFAULT_MAX_IDEMPOTENCY_RECORDS: usize = 1024;
 
@@ -47,6 +49,8 @@ pub struct Limits {
     pub heartbeat_interval_ms: u64,
     #[serde(default = "default_subscriber_queue_frames")]
     pub subscriber_queue_frames: usize,
+    #[serde(default = "default_subscriber_write_stall_ms")]
+    pub subscriber_write_stall_ms: u64,
     #[serde(default = "default_idempotency_ttl_secs")]
     pub idempotency_ttl_secs: u64,
     #[serde(default = "default_max_idempotency_records")]
@@ -83,6 +87,9 @@ fn default_heartbeat_interval_ms() -> u64 {
 fn default_subscriber_queue_frames() -> usize {
     DEFAULT_SUBSCRIBER_QUEUE_FRAMES
 }
+fn default_subscriber_write_stall_ms() -> u64 {
+    DEFAULT_SUBSCRIBER_WRITE_STALL_MS
+}
 fn default_idempotency_ttl_secs() -> u64 {
     DEFAULT_IDEMPOTENCY_TTL_SECS
 }
@@ -103,9 +110,23 @@ impl Default for Limits {
             max_input_ops_per_sec: DEFAULT_MAX_INPUT_OPS_PER_SEC,
             heartbeat_interval_ms: DEFAULT_HEARTBEAT_INTERVAL_MS,
             subscriber_queue_frames: DEFAULT_SUBSCRIBER_QUEUE_FRAMES,
+            subscriber_write_stall_ms: DEFAULT_SUBSCRIBER_WRITE_STALL_MS,
             idempotency_ttl_secs: DEFAULT_IDEMPOTENCY_TTL_SECS,
             max_idempotency_records: DEFAULT_MAX_IDEMPOTENCY_RECORDS,
         }
+    }
+}
+
+impl Limits {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.subscriber_write_stall_ms == 0
+            || self.subscriber_write_stall_ms > MAX_SUBSCRIBER_WRITE_STALL_MS
+        {
+            return Err(format!(
+                "limits.subscriber_write_stall_ms must be between 1 and {MAX_SUBSCRIBER_WRITE_STALL_MS}"
+            ));
+        }
+        Ok(())
     }
 }
 

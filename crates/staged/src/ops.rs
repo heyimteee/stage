@@ -4420,16 +4420,17 @@ pub fn serve_subscription(inner: &Arc<DaemonInner>, stream: &mut UnixStream, req
         .unwrap_or(inner.config.limits.max_wait_ms)
         .min(inner.config.limits.max_wait_ms);
     let deadline = Instant::now() + Duration::from_millis(wait_ms);
+    let stall_ms = inner.config.limits.subscriber_write_stall_ms;
     if let Err(reason) = api::validate_params(descriptor, &request.params) {
         let mut error = request_error(ErrorCode::RequestInvalid, reason);
         error.details = json!({"operation": "events.subscribe"});
-        send_subscription_error(inner, stream, request, error, deadline);
+        send_subscription_error(inner, stream, request, error, stall_ms);
         return;
     }
     let filter = match parse_event_filter_params(&request.params) {
         Ok(filter) => filter,
         Err(error) => {
-            send_subscription_error(inner, stream, request, error, deadline);
+            send_subscription_error(inner, stream, request, error, stall_ms);
             return;
         }
     };
@@ -4442,14 +4443,14 @@ pub fn serve_subscription(inner: &Arc<DaemonInner>, stream: &mut UnixStream, req
         );
         error = error.with_conditional_retry(1, Vec::new(), "close another subscription and retry");
         error.details = json!({"retry_after_ms": 1000, "limit": max_subs});
-        send_subscription_error(inner, stream, request, error, deadline);
+        send_subscription_error(inner, stream, request, error, stall_ms);
         return;
     }
     let since = request.params.get("since_seq").and_then(Value::as_u64);
     let mut subscription = match inner.events.subscribe(since, filter.clone()) {
         Ok(subscription) => subscription,
         Err(error) => {
-            send_subscription_error(inner, stream, request, error, deadline);
+            send_subscription_error(inner, stream, request, error, stall_ms);
             return;
         }
     };
@@ -4466,17 +4467,18 @@ pub fn serve_subscription(inner: &Arc<DaemonInner>, stream: &mut UnixStream, req
         .get("heartbeat_ms")
         .and_then(Value::as_u64)
         .unwrap_or(inner.config.limits.heartbeat_interval_ms);
-    if !write_frame_until(stream, &subscription.ack_value(), deadline) {
+    let ack = subscription.ack_value();
+    if !write_subscriber_frame(inner, stream, &ack, stall_ms) {
         return;
     }
     let mut last_sent = subscription.last_seq();
     loop {
+        if let Some(error) = subscription.overflow_error() {
+            send_subscription_error(inner, stream, request, error, stall_ms);
+            return;
+        }
         if Instant::now() >= deadline {
-            let _ = write_frame_until(
-                stream,
-                &json!({"type": "end", "next_seq": last_sent}),
-                Instant::now() + Duration::from_millis(1),
-            );
+            send_subscription_end(inner, stream, last_sent, stall_ms);
             return;
         }
         let page = match inner.events.read_after(
@@ -4487,7 +4489,7 @@ pub fn serve_subscription(inner: &Arc<DaemonInner>, stream: &mut UnixStream, req
         ) {
             Ok(page) => page,
             Err(error) => {
-                send_subscription_error(inner, stream, request, error, deadline);
+                send_subscription_error(inner, stream, request, error, stall_ms);
                 return;
             }
         };
@@ -4495,15 +4497,15 @@ pub fn serve_subscription(inner: &Arc<DaemonInner>, stream: &mut UnixStream, req
             if event.seq <= last_sent {
                 continue;
             }
-            if Instant::now() >= deadline {
-                let _ = write_frame_until(
-                    stream,
-                    &json!({"type": "end", "next_seq": last_sent}),
-                    Instant::now() + Duration::from_millis(1),
-                );
+            if let Some(error) = subscription.overflow_error() {
+                send_subscription_error(inner, stream, request, error, stall_ms);
                 return;
             }
-            if !write_event_frame_until(stream, event, deadline) {
+            if Instant::now() >= deadline {
+                send_subscription_end(inner, stream, last_sent, stall_ms);
+                return;
+            }
+            if !write_event_frame(inner, stream, event, stall_ms) {
                 return;
             }
             last_sent = event.seq;
@@ -4514,13 +4516,13 @@ pub fn serve_subscription(inner: &Arc<DaemonInner>, stream: &mut UnixStream, req
         }
     }
     loop {
+        if let Some(error) = subscription.overflow_error() {
+            send_subscription_error(inner, stream, request, error, stall_ms);
+            return;
+        }
         let now = Instant::now();
         if now >= deadline {
-            let _ = write_frame_until(
-                stream,
-                &json!({"type": "end", "next_seq": last_sent}),
-                Instant::now() + Duration::from_millis(1),
-            );
+            send_subscription_end(inner, stream, last_sent, stall_ms);
             return;
         }
         let remaining = deadline.saturating_duration_since(now);
@@ -4531,79 +4533,201 @@ pub fn serve_subscription(inner: &Arc<DaemonInner>, stream: &mut UnixStream, req
         };
         match subscription.next(slice) {
             SubscriptionNext::Event(event) => {
-                if event.seq > last_sent && !write_event_frame_until(stream, &event, deadline) {
-                    return;
-                }
                 if event.seq > last_sent {
+                    if let Some(error) = subscription.overflow_error() {
+                        send_subscription_error(inner, stream, request, error, stall_ms);
+                        return;
+                    }
+                    if !write_event_frame(inner, stream, &event, stall_ms) {
+                        return;
+                    }
                     last_sent = event.seq;
                 }
             }
             SubscriptionNext::Timeout => {
-                if Instant::now() >= deadline {
-                    let _ = write_frame_until(
-                        stream,
-                        &json!({"type": "end", "next_seq": last_sent}),
-                        Instant::now() + Duration::from_millis(1),
-                    );
+                if let Some(error) = subscription.overflow_error() {
+                    send_subscription_error(inner, stream, request, error, stall_ms);
                     return;
                 }
-                if !write_frame_until(
-                    stream,
-                    &json!({
-                        "type": "heartbeat",
-                        "next_seq": last_sent,
-                        "ts_unix": inner.now(),
-                    }),
-                    deadline,
-                ) {
+                if Instant::now() >= deadline {
+                    send_subscription_end(inner, stream, last_sent, stall_ms);
+                    return;
+                }
+                let heartbeat = json!({
+                    "type": "heartbeat",
+                    "next_seq": last_sent,
+                    "ts_unix": inner.now(),
+                });
+                if !write_subscriber_frame(inner, stream, &heartbeat, stall_ms) {
                     return;
                 }
             }
             SubscriptionNext::Overflow(error) => {
-                send_subscription_error(inner, stream, request, error, deadline);
+                send_subscription_error(inner, stream, request, error, stall_ms);
                 return;
             }
             SubscriptionNext::Closed => {
-                let _ = write_frame_until(
-                    stream,
-                    &json!({"type": "end", "next_seq": last_sent}),
-                    deadline,
-                );
+                send_subscription_end(inner, stream, last_sent, stall_ms);
                 return;
             }
         }
     }
 }
 
-fn write_frame_until(stream: &mut UnixStream, frame: &Value, deadline: Instant) -> bool {
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    let timeout = if remaining.is_zero() {
-        Duration::from_millis(1)
-    } else {
-        remaining
-    };
-    if stream.set_write_timeout(Some(timeout)).is_err() {
-        return false;
-    }
-    let Ok(text) = serde_json::to_string(frame) else {
-        return false;
-    };
-    if stream.write_all(text.as_bytes()).is_err() {
-        return false;
-    }
-    if stream.write_all(b"\n").is_err() {
-        return false;
-    }
-    stream.flush().is_ok()
+#[derive(Debug)]
+pub(crate) enum FrameWriteFailure {
+    Stalled,
+    Io(std::io::Error),
 }
 
-fn write_event_frame_until(stream: &mut UnixStream, event: &EventV2, deadline: Instant) -> bool {
-    let value = serde_json::to_value(event).unwrap_or(Value::Null);
-    write_frame_until(
-        stream,
-        &json!({"type": "event", "seq": event.seq, "event": value}),
-        deadline,
+/// Write one complete JSON-lines frame using a progress stall bound, measured per write instead
+/// of a total deadline. Serialization happens before touching the socket.
+pub(crate) fn write_frame_stalled(
+    stream: &mut UnixStream,
+    frame: &Value,
+    stall: Duration,
+) -> Result<(), FrameWriteFailure> {
+    let mut text = serde_json::to_string(frame)
+        .map_err(|error| FrameWriteFailure::Io(std::io::Error::other(error)))?;
+    text.push('\n');
+    let stall = if stall.is_zero() {
+        Duration::from_millis(1)
+    } else {
+        stall
+    };
+    stream
+        .set_write_timeout(Some(stall))
+        .map_err(FrameWriteFailure::Io)?;
+    let bytes = text.as_bytes();
+    let mut offset = 0usize;
+    while offset < bytes.len() {
+        match stream.write(&bytes[offset..]) {
+            Ok(0) => {
+                return Err(FrameWriteFailure::Io(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "failed to write complete frame",
+                )))
+            }
+            Ok(count) => offset += count,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                ) =>
+            {
+                return Err(FrameWriteFailure::Stalled)
+            }
+            Err(error) => return Err(FrameWriteFailure::Io(error)),
+        }
+    }
+    if let Err(error) = stream.flush() {
+        return if matches!(
+            error.kind(),
+            std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+        ) {
+            Err(FrameWriteFailure::Stalled)
+        } else {
+            Err(FrameWriteFailure::Io(error))
+        };
+    }
+    Ok(())
+}
+
+pub(crate) fn record_frame_stall(
+    inner: &DaemonInner,
+    stall_ms: u64,
+    event_type: &str,
+    operation: &str,
+) {
+    eprintln!(
+        "staged: closing stalled {operation} connection after {stall_ms}ms without write progress"
+    );
+    let event = EventV2::new(
+        inner.now(),
+        0,
+        event_type,
+        EventCategoryV2::System,
+        format!("closed {operation} connection after {stall_ms}ms without write progress"),
     )
+    .with_ok(false)
+    .with_action(Some(String::from("write_stalled")))
+    .with_data(json!({
+        "operation": operation,
+        "stall_ms": stall_ms,
+    }));
+    if let Err(error) = inner.emit_event(event) {
+        eprintln!(
+            "staged: failed to record frame stall event for {operation}: {}",
+            error.message
+        );
+    }
+}
+
+fn write_subscriber_frame(
+    inner: &DaemonInner,
+    stream: &mut UnixStream,
+    frame: &Value,
+    stall_ms: u64,
+) -> bool {
+    match write_frame_stalled(stream, frame, Duration::from_millis(stall_ms)) {
+        Ok(()) => true,
+        Err(FrameWriteFailure::Stalled) => {
+            record_frame_stall(
+                inner,
+                stall_ms,
+                "daemon.subscriber_write_stalled",
+                "events.subscribe",
+            );
+            false
+        }
+        Err(FrameWriteFailure::Io(error)) => {
+            stage_core::error::best_effort::<(), String>(
+                Err(format!("daemon subscriber frame write: {error}")),
+                "daemon.subscriber_frame_write",
+            );
+            false
+        }
+    }
+}
+
+fn write_terminal_frame_best_effort(
+    inner: &DaemonInner,
+    stream: &mut UnixStream,
+    frame: &Value,
+    stall_ms: u64,
+) {
+    let result = write_frame_stalled(stream, frame, Duration::from_millis(stall_ms));
+    if matches!(&result, Err(FrameWriteFailure::Stalled)) {
+        record_frame_stall(
+            inner,
+            stall_ms,
+            "daemon.subscriber_write_stalled",
+            "events.subscribe",
+        );
+    }
+    stage_core::error::best_effort(result, "daemon.terminal_frame_write");
+}
+
+fn write_event_frame(
+    inner: &DaemonInner,
+    stream: &mut UnixStream,
+    event: &EventV2,
+    stall_ms: u64,
+) -> bool {
+    let value = serde_json::to_value(event).unwrap_or(Value::Null);
+    let frame = json!({"type": "event", "seq": event.seq, "event": value});
+    write_subscriber_frame(inner, stream, &frame, stall_ms)
+}
+
+fn send_subscription_end(
+    inner: &DaemonInner,
+    stream: &mut UnixStream,
+    last_sent: u64,
+    stall_ms: u64,
+) {
+    let frame = json!({"type": "end", "next_seq": last_sent});
+    write_terminal_frame_best_effort(inner, stream, &frame, stall_ms);
 }
 
 fn send_subscription_error(
@@ -4611,7 +4735,7 @@ fn send_subscription_error(
     stream: &mut UnixStream,
     request: &RpcRequest,
     error: StageError,
-    deadline: Instant,
+    stall_ms: u64,
 ) {
     let mut envelope: ErrorEnvelope = inner.failure_envelope(
         "events.subscribe",
@@ -4636,7 +4760,7 @@ fn send_subscription_error(
             object.insert(String::from("retry_after_ms"), retry);
         }
     }
-    let _ = write_frame_until(stream, &frame, deadline);
+    write_terminal_frame_best_effort(inner, stream, &frame, stall_ms);
 }
 
 fn handle_evidence_list(
