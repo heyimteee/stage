@@ -6,6 +6,7 @@ use std::fmt;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::{anyhow, Result};
@@ -1487,26 +1488,60 @@ pub fn bind_helper_socket(socket: &Path, owner_uid: u32, euid: u32) -> Result<Un
             }
         }
     }
-    let listener = UnixListener::bind(socket).map_err(|error| {
+    // Bind under a private temporary name, set mode/owner while unreachable, then atomically
+    // rename into place so there is never a window with default permissive socket permissions.
+    static SOCKET_TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
+    let seq = SOCKET_TEMP_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let temp = socket.with_file_name(format!(".st{:x}-{:x}.sock", std::process::id(), seq));
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "best-effort removal of a stale/private temp socket path before bind"
+    )]
+    let _ = std::fs::remove_file(&temp);
+    let listener = UnixListener::bind(&temp).map_err(|error| {
         failure(
             ErrorCode::HostIoError,
             format!("bind helper socket {}: {error}", socket.display()),
         )
     })?;
-    stage_platform::unix::set_file_permissions(socket, 0o600).map_err(stage_failure)?;
-    if euid == owner_uid {
-        return Ok(listener);
+    if let Err(error) = stage_platform::unix::set_file_permissions(&temp, 0o600) {
+        remove_temp_socket(&temp);
+        return Err(stage_failure(error));
     }
-    std::os::unix::fs::chown(socket, Some(owner_uid), None).map_err(|error| {
-        failure(
+    if euid != owner_uid {
+        if let Err(error) = std::os::unix::fs::chown(&temp, Some(owner_uid), None) {
+            remove_temp_socket(&temp);
+            return Err(failure(
+                ErrorCode::HostIoError,
+                format!(
+                    "unable to set owner of helper socket {} to uid {owner_uid}: {error}",
+                    socket.display()
+                ),
+            ));
+        }
+    }
+    if let Err(error) = std::fs::rename(&temp, socket) {
+        remove_temp_socket(&temp);
+        return Err(failure(
             ErrorCode::HostIoError,
             format!(
-                "unable to set owner of helper socket {} to uid {owner_uid}: {error}",
+                "commit helper socket {} atomically: {error}",
                 socket.display()
             ),
-        )
-    })?;
+        ));
+    }
     Ok(listener)
+}
+
+fn remove_temp_socket(path: &Path) {
+    if let Err(error) = std::fs::remove_file(path) {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            eprintln!(
+                "stage-helper: failed to remove temporary socket {}: {error}",
+                path.display()
+            );
+        }
+    }
 }
 
 pub fn read_channel_request_bounded(stream: &UnixStream) -> Result<HelperChannelRequest> {

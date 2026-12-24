@@ -1308,6 +1308,16 @@ fn bounded_channel_reads_reject_oversize_and_socket_is_owner_only() {
     let listener = bind_helper_socket(&socket, uid, uid).expect("bind helper socket");
     let metadata = std::fs::symlink_metadata(&socket).unwrap();
     assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+    let leftovers: Vec<_> = std::fs::read_dir(&root)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_name() != "h.sock")
+        .map(|entry| entry.file_name())
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "temporary socket names leaked: {leftovers:?}"
+    );
     let _ = listener;
 
     let (mut writer, reader) = UnixStream::pair().unwrap();
