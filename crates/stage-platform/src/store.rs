@@ -96,7 +96,7 @@ pub fn ensure_private_dir(path: &Path) -> Result<(), StageError> {
             dir_sync(parent)?;
         }
     }
-    durable::observe("store.ensure_private_dir");
+    durable::observe("store.ensure_private_dir")?;
     Ok(())
 }
 
@@ -145,7 +145,7 @@ pub fn write_atomic_private(path: &Path, bytes: &[u8], mode: u32) -> Result<(), 
     if !parent.as_os_str().is_empty() {
         dir_sync(parent)?;
     }
-    durable::observe("store.write_atomic_private");
+    durable::observe("store.write_atomic_private")?;
     Ok(())
 }
 
@@ -196,7 +196,7 @@ pub fn write_atomic_user(path: &Path, bytes: &[u8]) -> Result<(), StageError> {
     if !parent.as_os_str().is_empty() {
         dir_sync(parent)?;
     }
-    durable::observe("store.write_atomic_user");
+    durable::observe("store.write_atomic_user")?;
     Ok(())
 }
 
@@ -217,7 +217,7 @@ pub fn append_bytes_private(path: &Path, bytes: &[u8], mode: u32) -> Result<(), 
         .map_err(|error| io_error("open append file", error))?;
     file.write_all(bytes)
         .map_err(|error| io_error("append file", error))?;
-    durable::observe("store.append_bytes_private");
+    durable::observe("store.append_bytes_private")?;
     Ok(())
 }
 
@@ -235,7 +235,7 @@ pub fn sync_file(path: &Path) -> Result<(), StageError> {
             dir_sync(parent)?;
         }
     }
-    durable::observe("store.sync_file");
+    durable::observe("store.sync_file")?;
     Ok(())
 }
 
@@ -248,7 +248,7 @@ pub fn remove_file_if_exists(path: &Path) -> Result<(), StageError> {
                     dir_sync(parent)?;
                 }
             }
-            durable::observe("store.remove_file");
+            durable::observe("store.remove_file")?;
             Ok(())
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -265,7 +265,7 @@ pub fn remove_dir_all_if_exists(path: &Path) -> Result<(), StageError> {
                     dir_sync(parent)?;
                 }
             }
-            durable::observe("store.remove_dir_all");
+            durable::observe("store.remove_dir_all")?;
             Ok(())
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -292,7 +292,7 @@ pub fn rename_file(from: &Path, to: &Path) -> Result<(), StageError> {
             dir_sync(parent)?;
         }
     }
-    durable::observe("store.rename_file");
+    durable::observe("store.rename_file")?;
     Ok(())
 }
 
@@ -312,7 +312,7 @@ pub fn truncate_file(path: &Path, len: u64) -> Result<(), StageError> {
             dir_sync(parent)?;
         }
     }
-    durable::observe("store.truncate_file");
+    durable::observe("store.truncate_file")?;
     Ok(())
 }
 
@@ -323,7 +323,7 @@ pub fn lock_exclusive(path: &Path) -> Result<LockGuard, StageError> {
     let file = open_lock_file(path)?;
     let lock = nix::fcntl::Flock::lock(file, nix::fcntl::FlockArg::LockExclusive)
         .map_err(|(_, error)| io_error("acquire exclusive lock", std::io::Error::from(error)))?;
-    durable::observe("store.lock_exclusive");
+    durable::observe("store.lock_exclusive")?;
     Ok(lock)
 }
 
@@ -332,7 +332,7 @@ pub fn try_lock_exclusive(path: &Path) -> Result<Option<LockGuard>, StageError> 
     let file = open_lock_file(path)?;
     match nix::fcntl::Flock::lock(file, nix::fcntl::FlockArg::LockExclusiveNonblock) {
         Ok(lock) => {
-            durable::observe("store.try_lock_exclusive");
+            durable::observe("store.try_lock_exclusive")?;
             Ok(Some(lock))
         }
         Err((_file, nix::errno::Errno::EAGAIN)) => Ok(None),
@@ -345,7 +345,7 @@ pub fn lock_shared(path: &Path) -> Result<LockGuard, StageError> {
     let file = open_lock_file(path)?;
     let lock = nix::fcntl::Flock::lock(file, nix::fcntl::FlockArg::LockShared)
         .map_err(|(_, error)| io_error("acquire shared lock", std::io::Error::from(error)))?;
-    durable::observe("store.lock_shared");
+    durable::observe("store.lock_shared")?;
     Ok(lock)
 }
 
@@ -365,7 +365,7 @@ fn open_lock_file(path: &Path) -> Result<File, StageError> {
         .open(path)
         .map_err(|error| io_error("open lock file", error))?;
     if !existed {
-        durable::observe("store.open_lock_file");
+        durable::observe("store.open_lock_file")?;
     }
     Ok(file)
 }

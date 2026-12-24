@@ -135,7 +135,7 @@ fn repair_ledger_tail(path: &Path) -> Result<(), StageError> {
     }
     file.sync_all()
         .map_err(|error| ledger_error(format!("sync repaired process ledger: {error}")))?;
-    crate::durable::observe("process_ledger.tail_repair");
+    crate::durable::observe("process_ledger.tail_repair")?;
     Ok(())
 }
 
@@ -185,7 +185,7 @@ impl ProcessLedger {
             .map_err(|error| ledger_error(format!("write process ledger: {error}")))?;
         file.sync_all()
             .map_err(|error| ledger_error(format!("sync process ledger: {error}")))?;
-        crate::durable::observe("process_ledger.append");
+        crate::durable::observe("process_ledger.append")?;
         Ok(())
     }
 
@@ -431,7 +431,7 @@ impl ProcessLedger {
                 self.append(&killed)?;
             }
         }
-        crate::durable::observe("process_ledger.stop_live");
+        crate::durable::observe("process_ledger.stop_live")?;
         Ok(report)
     }
 }
@@ -504,7 +504,7 @@ fn create_output(path: &Path) -> Result<File, StageError> {
     }
     let file = File::create(path)
         .map_err(|error| command_error(format!("create process log file: {error}")))?;
-    crate::durable::observe("process_ledger.create_output");
+    crate::durable::observe("process_ledger.create_output")?;
     Ok(file)
 }
 
@@ -514,7 +514,7 @@ fn write_output(path: &Path, bytes: &[u8]) -> Result<(), StageError> {
         .map_err(|error| command_error(format!("write process log: {error}")))?;
     file.flush()
         .map_err(|error| command_error(format!("flush process log: {error}")))?;
-    crate::durable::observe("process_ledger.write_output");
+    crate::durable::observe("process_ledger.write_output")?;
     Ok(())
 }
 

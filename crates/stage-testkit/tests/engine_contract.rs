@@ -3910,6 +3910,40 @@ fn matrix_fixture(scenario: MatrixScenario, now: u64, label: &str) -> MatrixFixt
 
 type MatrixHook = Arc<dyn Fn(&str) + Send + Sync>;
 
+#[derive(Debug)]
+#[allow(clippy::large_enum_variant)]
+enum MatrixActionResult {
+    Run(Result<stage_engine::engine::RunOutcome, stage_core::error::StageError>),
+    Recover(Result<stage_engine::engine::RecoveryReport, stage_core::error::StageError>),
+}
+
+fn matrix_action_result(
+    scenario: MatrixScenario,
+    fixture: &MatrixFixture,
+    now: u64,
+    hook: Option<MatrixHook>,
+) -> MatrixActionResult {
+    let mut engine = Engine::new(fixture.roots.clone(), fixture.platform.bundle());
+    if let Some(hook) = hook {
+        engine = engine.with_durable_write_hook(hook);
+    }
+    if scenario.is_recovery() {
+        return MatrixActionResult::Recover(engine.recover(now + 1000, 600));
+    }
+    let mut req = request(
+        &fixture.run_id,
+        &fixture.loaded,
+        fixture.plan.clone(),
+        ModeId::Twin,
+    );
+    req.idempotency_scope = Some(stage_engine::journal::IdempotencyScope::new(
+        0,
+        "tests.run",
+        "matrix-key",
+    ));
+    MatrixActionResult::Run(engine.run_test(&req))
+}
+
 fn matrix_action(
     scenario: MatrixScenario,
     fixture: &MatrixFixture,
@@ -4248,6 +4282,317 @@ fn generated_crash_matrix_covers_every_observed_boundary() {
         MatrixScenario::ALL.len(),
         total_boundaries,
         started.elapsed()
+    );
+}
+
+fn matrix_normalize(fixture: &MatrixFixture, text: &str) -> String {
+    let root = fixture.root.to_string_lossy();
+    text.replace(&*root, "<ROOT>")
+}
+
+fn matrix_state_snapshot(
+    fixture: &MatrixFixture,
+    report: &stage_engine::engine::RecoveryReport,
+    now: u64,
+) -> String {
+    let journal = Journal::new(fixture.roots.journal_path());
+    let entries = journal.read_all().unwrap_or_default();
+    let runtime =
+        stage_engine::state::RuntimeStore::new(fixture.roots.stage_runtime_path("demo").unwrap())
+            .load("demo", now + 1000)
+            .ok()
+            .and_then(|value| serde_json::to_value(&value).ok());
+    let idempotency = fs::read_to_string(fixture.roots.idempotency_path())
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok());
+    let view = serde_json::json!({
+        "report": serde_json::to_value(report).unwrap_or(Value::Null),
+        "journal": serde_json::to_value(&entries).unwrap_or(Value::Null),
+        "runtime": runtime,
+        "idempotency_view": idempotency,
+        "host_lease_exists": fixture.roots.host_lease_path().exists(),
+        "pending_cleanup": fixture
+            .roots
+            .pending_cleanup_path(&fixture.run_id)
+            .map(|path| path.exists())
+            .unwrap_or(false),
+    });
+    matrix_normalize(fixture, &serde_json::to_string(&view).unwrap_or_default())
+}
+
+fn matrix_recovered_semantic_state(fixture: &MatrixFixture, now: u64) -> String {
+    let journal = Journal::new(fixture.roots.journal_path());
+    let pending = journal.pending_operations().unwrap_or_default();
+    let runtime =
+        stage_engine::state::RuntimeStore::new(fixture.roots.stage_runtime_path("demo").unwrap())
+            .load("demo", now + 1000)
+            .ok()
+            .and_then(|value| serde_json::to_value(&value).ok())
+            .unwrap_or(Value::Null);
+    let view = serde_json::json!({
+        "runtime_state": runtime["state"],
+        "runtime_active_op": runtime["active_op"],
+        "runtime_mode": runtime["mode"],
+        "runtime_session_epoch": runtime["session"]["login_epoch"],
+        "runtime_viewer_generation": runtime["viewer"]["generation"],
+        "host_lease_exists": fixture.roots.host_lease_path().exists(),
+        "pending_cleanup": fixture
+            .roots
+            .pending_cleanup_path(&fixture.run_id)
+            .map(|path| path.exists())
+            .unwrap_or(false),
+        "pending_operation_count": pending.len(),
+    });
+    matrix_normalize(fixture, &serde_json::to_string(&view).unwrap_or_default())
+}
+
+fn matrix_assert_no_held_locks(fixture: &MatrixFixture, context: &str) {
+    let lease = stage_engine::locks::HostLease::new(fixture.roots.host_lease_path());
+    assert!(
+        !lease.claim_held().unwrap_or(true),
+        "{context}: host lease claim still held"
+    );
+    let stage_lock =
+        stage_engine::locks::StageLock::new(&fixture.roots.runtime_root, "demo").unwrap();
+    assert!(
+        stage_lock.holder().unwrap_or(None).is_none(),
+        "{context}: stage lock holder record still present"
+    );
+    assert!(
+        stage_engine::locks::StageLock::workspace(&fixture.roots.runtime_root, "demo")
+            .unwrap()
+            .holder()
+            .unwrap_or(None)
+            .is_none(),
+        "{context}: workspace lock holder record still present"
+    );
+}
+
+fn matrix_action_surfaced_injected(action: &MatrixActionResult, boundary: &str) -> bool {
+    let text = match action {
+        MatrixActionResult::Run(Ok(outcome)) => {
+            if outcome.envelope.ok {
+                return false;
+            }
+            format!("{:?}", outcome.envelope.errors)
+        }
+        MatrixActionResult::Run(Err(error)) => format!("{error:?}"),
+        MatrixActionResult::Recover(Ok(report)) => {
+            let nested_error = report
+                .recovered_operations
+                .iter()
+                .any(|operation| !operation.errors.is_empty());
+            if report.errors.is_empty() && !nested_error {
+                return false;
+            }
+            format!("{report:?}")
+        }
+        MatrixActionResult::Recover(Err(error)) => format!("{error:?}"),
+    };
+    let _ = boundary;
+    text.contains("injected durable write failure")
+}
+
+fn matrix_assert_derived_views_rebuilt(fixture: &MatrixFixture, now: u64) {
+    let journal = Journal::new(fixture.roots.journal_path());
+    let records = journal.committed_idempotency_records().unwrap();
+    if !records.is_empty() {
+        match fs::remove_file(fixture.roots.idempotency_path()) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => panic!("remove idempotency view: {error}"),
+        }
+        let ledger =
+            stage_engine::journal::IdempotencyLedger::new(fixture.roots.idempotency_path());
+        ledger.materialize_from_journal(&journal).unwrap();
+        let view: Value =
+            serde_json::from_str(&fs::read_to_string(fixture.roots.idempotency_path()).unwrap())
+                .unwrap();
+        assert_eq!(
+            view.as_object().map(|object| object.len()),
+            Some(records.len()),
+            "idempotency view must be rebuilt from authoritative journal"
+        );
+    }
+    if let Some(replayed) = journal.replay_stage("demo", now + 1000).unwrap() {
+        let runtime = stage_engine::state::RuntimeStore::new(
+            fixture.roots.stage_runtime_path("demo").unwrap(),
+        )
+        .load("demo", now + 1000)
+        .unwrap();
+        assert_eq!(
+            runtime.state, replayed.state,
+            "runtime view must agree with authoritative journal"
+        );
+    }
+}
+
+#[test]
+fn generated_write_failure_matrix_covers_every_observed_boundary() {
+    use stage_core::durable::DurableWriteClass;
+    use std::sync::Mutex;
+    let now = 1_790_007_000;
+    let started = std::time::Instant::now();
+    let mut total_boundaries = 0usize;
+    let mut derived_boundaries = 0usize;
+    let mut failures: Vec<String> = Vec::new();
+    for scenario in MatrixScenario::ALL {
+        let observe_fixture = matrix_fixture(scenario, now, "write-observe");
+        let recorded: Arc<Mutex<Vec<(String, DurableWriteClass)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let rec = recorded.clone();
+        matrix_action(
+            scenario,
+            &observe_fixture,
+            now,
+            Some(Arc::new(move |boundary: &str| {
+                let class = stage_core::durable::boundary_class(boundary);
+                rec.lock().unwrap().push((boundary.to_owned(), class));
+            })),
+        );
+        let boundaries = recorded.lock().unwrap().clone();
+        assert!(
+            !boundaries.is_empty(),
+            "scenario {} observed no write boundaries",
+            scenario.name()
+        );
+        total_boundaries += boundaries.len();
+        derived_boundaries += boundaries
+            .iter()
+            .filter(|(_, class)| *class == DurableWriteClass::DerivedView)
+            .count();
+        matrix_cleanup(&observe_fixture.root);
+
+        for (index, (boundary, class)) in boundaries.iter().enumerate() {
+            let label = format!(
+                "scenario {} boundary {index} ({boundary}, {class:?})",
+                scenario.name()
+            );
+            let check = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let skip = boundaries[..index]
+                    .iter()
+                    .filter(|(name, _)| name == boundary)
+                    .count();
+                let write_fixture = matrix_fixture(scenario, now, &format!("write-fail-{index}"));
+                stage_core::durable::fail_next_nth(boundary, skip);
+                let action = matrix_action_result(scenario, &write_fixture, now, None);
+                assert!(
+                    !stage_core::durable::failure_armed(),
+                    "injected write failure at {boundary} (skip {skip}) was not consumed"
+                );
+                let surfaced = matrix_action_surfaced_injected(&action, boundary);
+                if *class == DurableWriteClass::Authoritative {
+                    assert!(
+                        surfaced,
+                        "authoritative boundary failure was not surfaced by operation"
+                    );
+                }
+                matrix_assert_no_held_locks(&write_fixture, &label);
+                let journal = Journal::new(write_fixture.roots.journal_path());
+                let pending = journal.pending_operations().unwrap();
+                if !pending.is_empty() {
+                    let before = journal.read_all().unwrap();
+                    let next =
+                        Engine::new(write_fixture.roots.clone(), write_fixture.platform.bundle())
+                            .run_test(&request(
+                                &format!("{}-next-{index}", write_fixture.run_id),
+                                &write_fixture.loaded,
+                                write_fixture.plan.clone(),
+                                ModeId::Twin,
+                            ));
+                    let error = next.expect_err(
+                        "next operation must refuse or reconcile before touching a pending journal",
+                    );
+                    assert!(
+                        matches!(
+                            error.code,
+                            stage_core::error::ErrorCode::DaemonStateStale
+                                | stage_core::error::ErrorCode::PolicyLeaseConflict
+                        ),
+                        "unexpected next-operation refusal code: {error:?}"
+                    );
+                    assert_eq!(
+                        journal.read_all().unwrap(),
+                        before,
+                        "refused next operation must not mutate the journal"
+                    );
+                }
+
+                let crash_fixture =
+                    matrix_fixture(scenario, now, &format!("write-crash-ref-{index}"));
+                let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let hook_calls = calls.clone();
+                let target = index;
+                let hook = Arc::new(move |_boundary: &str| {
+                    if hook_calls.fetch_add(1, Ordering::SeqCst) == target {
+                        stage_core::durable::inject_crash();
+                    }
+                });
+                let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    matrix_action_result(scenario, &crash_fixture, now, Some(hook))
+                }));
+                assert!(crashed.is_err(), "reference crash was not injected");
+
+                let write_engine =
+                    Engine::new(write_fixture.roots.clone(), write_fixture.platform.bundle());
+                write_engine
+                    .recover(now + 1000, 600)
+                    .unwrap_or_else(|error| panic!("recovery failed: {error:?}"));
+                let crash_engine =
+                    Engine::new(crash_fixture.roots.clone(), crash_fixture.platform.bundle());
+                crash_engine
+                    .recover(now + 1000, 600)
+                    .unwrap_or_else(|error| panic!("reference recovery failed: {error:?}"));
+                let write_state = matrix_recovered_semantic_state(&write_fixture, now);
+                let crash_state = matrix_recovered_semantic_state(&crash_fixture, now);
+                if write_state != crash_state {
+                    panic!(
+                        "write failure recovered stage state differs from crash recovery state: write={write_state} crash={crash_state}"
+                    );
+                }
+                assert!(Journal::new(write_fixture.roots.journal_path())
+                    .pending_operations()
+                    .unwrap()
+                    .is_empty());
+                let report2 = write_engine.recover(now + 1001, 600).unwrap();
+                let report3 = write_engine.recover(now + 1002, 600).unwrap();
+                assert_eq!(report2, report3, "repeated recovery not idempotent");
+                assert_eq!(
+                    matrix_state_snapshot(&write_fixture, &report2, now),
+                    matrix_state_snapshot(&write_fixture, &report3, now),
+                    "journal/runtime/views changed on repeated recovery"
+                );
+                matrix_assert_no_held_locks(&write_fixture, &format!("{label} after recovery"));
+                if *class == DurableWriteClass::DerivedView {
+                    matrix_assert_derived_views_rebuilt(&write_fixture, now);
+                }
+                matrix_cleanup(&write_fixture.root);
+                matrix_cleanup(&crash_fixture.root);
+            }));
+            if let Err(panic) = check {
+                let message = panic
+                    .downcast_ref::<String>()
+                    .cloned()
+                    .or_else(|| panic.downcast_ref::<&str>().map(|text| (*text).to_owned()))
+                    .unwrap_or_else(|| String::from("non-string panic"));
+                failures.push(format!("{label}: {message}"));
+                eprintln!("FAIL {label}: {message}");
+            }
+        }
+    }
+    eprintln!(
+        "write-failure matrix: scenarios={} boundaries={} derived={} failures={} runtime={:?}",
+        MatrixScenario::ALL.len(),
+        total_boundaries,
+        derived_boundaries,
+        failures.len(),
+        started.elapsed()
+    );
+    assert!(
+        failures.is_empty(),
+        "write-failure matrix failures ({}):\n{}",
+        failures.len(),
+        failures.to_vec().join("\n")
     );
 }
 

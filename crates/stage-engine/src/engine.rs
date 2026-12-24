@@ -211,33 +211,22 @@ impl<'a> OpFinalizer<'a> {
         cleanup: CleanupVerdict,
     ) -> Result<(), StageError> {
         self.consumed = true;
-        let mut first: Option<StageError> = None;
-        if let Err(err) = self.journal.append_synced(&JournalEntry::new(
+        self.journal.append_synced(&JournalEntry::new(
             self.clock.now_unix(),
             &self.op_id,
             JournalEvent::OutcomeFailed {
                 error: error.clone(),
-                cleanup: cleanup.clone(),
+                cleanup,
             },
-        )) {
-            first = Some(err);
-        }
-        if let Err(err) = self.journal.append_synced(&JournalEntry::new(
+        ))?;
+        self.journal.append_synced(&JournalEntry::new(
             self.clock.now_unix(),
             &self.op_id,
             JournalEvent::OpCompleted {
                 status: String::from("failed"),
                 error_code: Some(error.code),
             },
-        )) {
-            if first.is_none() {
-                first = Some(err);
-            }
-        }
-        match first {
-            Some(err) => Err(err),
-            None => Ok(()),
-        }
+        ))
     }
     fn commit_outcome(
         mut self,
@@ -318,6 +307,9 @@ impl<'a> OpFinalizer<'a> {
 impl Drop for OpFinalizer<'_> {
     fn drop(&mut self) {
         if self.consumed {
+            return;
+        }
+        if stage_core::durable::write_failure_seen() {
             return;
         }
         #[cfg(any(test, feature = "fault-injection"))]
@@ -608,7 +600,7 @@ impl EvidenceSink<'_> {
         test: Option<&str>,
         data: Value,
         code: Option<ErrorCode>,
-    ) {
+    ) -> Result<(), StageError> {
         let now = self.clock.now_unix();
         let mut event = RunEvent::new(
             self.run_id,
@@ -632,11 +624,7 @@ impl EvidenceSink<'_> {
         if !ok {
             event.severity = String::from("error");
         }
-        if let Err(err) = self.writer.append_event(&mut event) {
-            if let Ok(mut errors) = self.errors.try_borrow_mut() {
-                errors.push(err);
-            }
-        }
+        self.writer.append_event(&mut event)
     }
 }
 
@@ -918,6 +906,10 @@ fn build_outcome_documents(
     }
 }
 
+fn abort_injected_durable_write(_err: &StageError) -> bool {
+    stage_core::durable::write_failure_seen()
+}
+
 fn merge_release_error(primary: StageError, release: Result<(), StageError>) -> StageError {
     match release {
         Ok(()) => primary,
@@ -971,8 +963,11 @@ fn push_transition_result(
     result: Result<(), StageError>,
     errors: &mut Vec<StageError>,
     step: &str,
-) {
+) -> Result<(), StageError> {
     if let Err(err) = result {
+        if abort_injected_durable_write(&err) {
+            return Err(err);
+        }
         if matches!(
             err.code,
             ErrorCode::DaemonStateStale
@@ -984,6 +979,7 @@ fn push_transition_result(
             errors.push(durable_write_error(step, err));
         }
     }
+    Ok(())
 }
 
 fn merge_release_errors(primary: StageError, release_err: Option<StageError>) -> StageError {
@@ -1384,9 +1380,12 @@ impl Engine {
             }
             TestIdempotencyLookup::Failed { error: failure, .. } => return Err(*failure),
             TestIdempotencyLookup::Committed(outcome) => {
-                stage_core::error::best_effort(
-                    ledger.materialize_from_journal(&journal),
-                    "idempotency.materialize_replay",
+                let result = stage_core::durable::with_derived_view(|| {
+                    ledger.materialize_from_journal(&journal)
+                });
+                stage_core::durable::handle_derived_view_failure(
+                    "idempotency.view.materialize",
+                    result,
                 );
                 return Ok(*outcome);
             }
@@ -1669,6 +1668,7 @@ impl Engine {
             run_root,
             op_now,
         } = accepted;
+        stage_core::durable::begin_operation();
         let mode = request.mode;
         let run_id = request.run_id.clone();
         let stage = request.stage.clone();
@@ -1700,6 +1700,9 @@ impl Engine {
                 },
             ),
         ) {
+            if abort_injected_durable_write(&err) {
+                return Err(err);
+            }
             let release_error = release_all_locks(
                 &workspace_lock,
                 &stage_lock,
@@ -1743,6 +1746,9 @@ impl Engine {
             match BundleWriter::create(&self.roots.evidence_root, &run_id, mode, &run_record) {
                 Ok(writer) => writer,
                 Err(mut err) => {
+                    if abort_injected_durable_write(&err) {
+                        return Err(err);
+                    }
                     let release_error = release_all_locks(
                         &workspace_lock,
                         &stage_lock,
@@ -1812,12 +1818,8 @@ impl Engine {
             self.platform.info.as_ref(),
             host_facts.sip_posture.clone(),
         );
-        if let Err(err) = writer.write_provenance(&provenance) {
-            work_errors.push(err);
-        }
-        if let Err(err) = writer.write_fingerprint(&fingerprint) {
-            work_errors.push(err);
-        }
+        writer.write_provenance(&provenance)?;
+        writer.write_fingerprint(&fingerprint)?;
 
         let pending_payload = RefCell::new(TransitionPayload::default());
         let transition = |runtime: &mut StageRuntime,
@@ -1880,7 +1882,7 @@ impl Engine {
                     "op_id": op_id,
                 }),
                 None,
-            );
+            )?;
             writer.flush_events()?;
             Ok(())
         };
@@ -1908,6 +1910,9 @@ impl Engine {
             &sink,
             now,
         ) {
+            if abort_injected_durable_write(&err) {
+                return Err(err);
+            }
             let mut terminal_error = durable_write_error("transition", err);
             let release_error = release_all_locks(
                 &workspace_lock,
@@ -1938,7 +1943,7 @@ impl Engine {
                 "correlation_id": request.correlation_id,
             }),
             None,
-        );
+        )?;
         sink.emit(
             "lease.acquired",
             EventCategoryV2::Lease,
@@ -1947,14 +1952,15 @@ impl Engine {
             None,
             json!({"owner": lease_owner, "op_id": op_id}),
             None,
-        );
-        if let Err(err) = phase("workspace", &journal) {
-            work_errors.push(durable_write_error("journal", err));
-        }
+        )?;
+        phase("workspace", &journal)?;
 
         match prepare_workspace(&self.roots, &run_id, &request.loaded, &mode_metadata) {
             Ok(_) => workspace_ready = true,
             Err(err) => {
+                if abort_injected_durable_write(&err) {
+                    return Err(err);
+                }
                 let err = error(
                     ErrorCode::HostIoError,
                     Phase::Preflight,
@@ -1966,9 +1972,7 @@ impl Engine {
 
         let mut session_ready = false;
         if workspace_ready {
-            if let Err(err) = phase("session", &journal) {
-                work_errors.push(durable_write_error("journal", err));
-            }
+            phase("session", &journal)?;
             let mut start_err: Option<StageError> = None;
             match self.platform.mode.prepare(&ctx) {
                 Ok(_prepared) => {}
@@ -1994,7 +1998,7 @@ impl Engine {
                             None,
                             json!({"operation": "snapshot_baseline", "detail": result.detail}),
                             None,
-                        );
+                        )?;
                     }
                     Ok(result) => {
                         start_err = Some(error(
@@ -2031,7 +2035,7 @@ impl Engine {
                             None,
                             json!({"login_epoch": pending_payload.borrow().session_login_epoch}),
                             None,
-                        );
+                        )?;
                     }
                     Err(err) => start_err = Some(err),
                 }
@@ -2061,6 +2065,9 @@ impl Engine {
                     &sink,
                     clock.now_unix(),
                 ) {
+                    if abort_injected_durable_write(&err) {
+                        return Err(err);
+                    }
                     start_err = Some(err);
                 }
             }
@@ -2095,12 +2102,18 @@ impl Engine {
                     &sink,
                     clock.now_unix(),
                 ) {
+                    if abort_injected_durable_write(&err) {
+                        return Err(err);
+                    }
                     start_err = Some(err);
                 } else {
                     session_ready = true;
                 }
             }
             if let Some(err) = start_err {
+                if abort_injected_durable_write(&err) {
+                    return Err(err);
+                }
                 work_errors.push(err);
                 pending_payload.borrow_mut().last_error = Some(RuntimeError {
                     code: work_errors
@@ -2127,7 +2140,7 @@ impl Engine {
                     &sink,
                     clock.now_unix(),
                 );
-                push_transition_result(transition_result, &mut work_errors, "transition");
+                push_transition_result(transition_result, &mut work_errors, "transition")?;
             }
         } else {
             pending_payload.borrow_mut().last_error = Some(RuntimeError {
@@ -2144,7 +2157,7 @@ impl Engine {
                 &sink,
                 clock.now_unix(),
             );
-            push_transition_result(transition_result, &mut work_errors, "transition");
+            push_transition_result(transition_result, &mut work_errors, "transition")?;
         }
 
         if !session_ready {
@@ -2164,25 +2177,19 @@ impl Engine {
         }
 
         if session_ready {
-            if transition(
-                &mut runtime,
-                LifecycleEvent::JobAdmitted,
-                &journal,
-                &writer,
-                &sink,
-                clock.now_unix(),
-            )
-            .is_err()
-            {
-                work_errors.push(error(
-                    ErrorCode::LifecycleInvalidTransition,
-                    Phase::Execute,
-                    "could not enter running state",
-                ));
-            }
-            if let Err(err) = phase("execute", &journal) {
-                work_errors.push(durable_write_error("journal", err));
-            }
+            push_transition_result(
+                transition(
+                    &mut runtime,
+                    LifecycleEvent::JobAdmitted,
+                    &journal,
+                    &writer,
+                    &sink,
+                    clock.now_unix(),
+                ),
+                &mut work_errors,
+                "transition",
+            )?;
+            phase("execute", &journal)?;
             let cancel = || request.cancel.as_ref().map(|flag| flag()).unwrap_or(false);
             let mut setup_failed = false;
             for (index, hook) in request.plan.hooks.setup.iter().enumerate() {
@@ -2267,7 +2274,7 @@ impl Engine {
                                     "log_refs": supervised.log_refs,
                                 }),
                                 Some(ErrorCode::TestSetupFailed),
-                            );
+                            )?;
                             break;
                         }
                         sink.emit(
@@ -2278,9 +2285,12 @@ impl Engine {
                             Some(&hook.name),
                             json!({"exit_code": 0, "log_refs": supervised.log_refs}),
                             None,
-                        );
+                        )?;
                     }
                     Err(err) => {
+                        if abort_injected_durable_write(&err) {
+                            return Err(err);
+                        }
                         setup_failed = true;
                         let mut failure = error(
                             ErrorCode::TestSetupFailed,
@@ -2368,7 +2378,7 @@ impl Engine {
                         Some(&test.name),
                         json!({"order": test.order, "timeout_ms": test.timeout_ms}),
                         None,
-                    );
+                    )?;
                     let mut attempts: Vec<stage_core::evidence_v2::AttemptRecord> = Vec::new();
                     let mut log_refs_all: Vec<String> = Vec::new();
                     let mut artifact_ids_all: Vec<String> = Vec::new();
@@ -2392,6 +2402,9 @@ impl Engine {
                             }
                             if test.retries.reset_home {
                                 if let Err(err) = self.platform.account.reset_home(&ctx) {
+                                    if abort_injected_durable_write(&err) {
+                                        return Err(err);
+                                    }
                                     work_errors.push(err);
                                     final_status = TestStatus::Error;
                                     break;
@@ -2399,6 +2412,9 @@ impl Engine {
                                 if let Err(err) =
                                     crate::workspace::reseed_fixture_home(&request.loaded, &paths)
                                 {
+                                    if abort_injected_durable_write(&err) {
+                                        return Err(err);
+                                    }
                                     work_errors.push(durable_write_error("retry_reset_home", err));
                                     final_status = TestStatus::Error;
                                     break;
@@ -2412,7 +2428,7 @@ impl Engine {
                                 Some(&test.name),
                                 json!({"attempt": attempt_no, "backoff_ms": test.retries.backoff_ms}),
                                 None,
-                            );
+                            )?;
                         }
                         let env = build_test_env(&EnvInputs {
                             manifest: &request.loaded.manifest,
@@ -2487,6 +2503,9 @@ impl Engine {
                                         }
                                     }
                                     Err(mut err) => {
+                                        if abort_injected_durable_write(&err) {
+                                            return Err(err);
+                                        }
                                         err.context.insert(String::from("test"), json!(test.name));
                                         err.context
                                             .insert(String::from("attempt"), json!(attempt_no));
@@ -2505,7 +2524,7 @@ impl Engine {
                                         &writer,
                                         &redactor,
                                         &sink,
-                                    );
+                                    )?;
                                     for record in captures.artifacts {
                                         attempt_artifact_ids.push(record.artifact_id.clone());
                                     }
@@ -2521,7 +2540,7 @@ impl Engine {
                                         &writer,
                                         &redactor,
                                         &sink,
-                                    );
+                                    )?;
                                     for record in captures.artifacts {
                                         attempt_artifact_ids.push(record.artifact_id.clone());
                                     }
@@ -2574,6 +2593,9 @@ impl Engine {
                                 break;
                             }
                             Err(err) => {
+                                if abort_injected_durable_write(&err) {
+                                    return Err(err);
+                                }
                                 let mut failure = error(
                                     ErrorCode::TestAdapterFailed,
                                     Phase::Execute,
@@ -2699,7 +2721,7 @@ impl Engine {
                         } else {
                             Some(ErrorCode::TestAssertionFailed)
                         },
-                    );
+                    )?;
                     status_by_name.insert(test.name.clone(), final_status);
                     if final_status != TestStatus::Pass && test.fail_fast {
                         stop_scheduling = true;
@@ -2709,9 +2731,7 @@ impl Engine {
             }
         }
 
-        if let Err(err) = phase("teardown", &journal) {
-            work_errors.push(durable_write_error("journal", err));
-        }
+        phase("teardown", &journal)?;
         {
             for (index, hook) in request.plan.hooks.teardown.iter().rev().enumerate() {
                 if !workspace_ready {
@@ -2770,7 +2790,7 @@ impl Engine {
                                 Some(&hook.name),
                                 json!({"exit_code": 0, "log_refs": supervised.log_refs}),
                                 None,
-                            );
+                            )?;
                             continue;
                         }
                         teardown_failed = true;
@@ -2803,9 +2823,12 @@ impl Engine {
                                 "log_refs": supervised.log_refs,
                             }),
                             Some(ErrorCode::CleanupTeardownFailed),
-                        );
+                        )?;
                     }
                     Err(err) => {
+                        if abort_injected_durable_write(&err) {
+                            return Err(err);
+                        }
                         teardown_failed = true;
                         let detail = format!(
                             "teardown hook '{}' could not run: {}",
@@ -2836,7 +2859,7 @@ impl Engine {
                 &sink,
                 clock.now_unix(),
             );
-            push_transition_result(transition_result, &mut work_errors, "transition");
+            push_transition_result(transition_result, &mut work_errors, "transition")?;
         }
         if runtime.state == stage_core::lifecycle::StageState::Ready {
             let transition_result = transition(
@@ -2847,7 +2870,7 @@ impl Engine {
                 &sink,
                 clock.now_unix(),
             );
-            push_transition_result(transition_result, &mut work_errors, "transition");
+            push_transition_result(transition_result, &mut work_errors, "transition")?;
         } else if runtime.state == stage_core::lifecycle::StageState::Failed {
             let transition_result = transition(
                 &mut runtime,
@@ -2857,12 +2880,10 @@ impl Engine {
                 &sink,
                 clock.now_unix(),
             );
-            push_transition_result(transition_result, &mut work_errors, "transition");
+            push_transition_result(transition_result, &mut work_errors, "transition")?;
         }
 
-        if let Err(err) = phase("cleanup", &journal) {
-            cleanup_errors.push(durable_write_error("journal", err));
-        }
+        phase("cleanup", &journal)?;
         let mut cleanup_failed = teardown_failed;
         let mut safety_ok = true;
         let mut release_host_lease = false;
@@ -2883,6 +2904,11 @@ impl Engine {
                         ),
                         Err(err) => Err(err.clone()),
                     };
+                    if let Err(err) = &ledger_result {
+                        if abort_injected_durable_write(err) {
+                            return Err(err.clone());
+                        }
+                    }
                     match ledger_result {
                         Ok(report) if report.remaining.is_empty() => {
                             residual.jobs_running = Some(Vec::new());
@@ -3052,6 +3078,11 @@ impl Engine {
                         ),
                         Err(err) => Err(err.clone()),
                     };
+                    if let Err(err) = &ledger_result {
+                        if abort_injected_durable_write(err) {
+                            return Err(err.clone());
+                        }
+                    }
                     match ledger_result {
                         Ok(report) if report.remaining.is_empty() => {
                             cleanup_steps.push(CleanupStep::ok(step_name));
@@ -3171,6 +3202,9 @@ impl Engine {
                 }
                 CleanupStepKind::ReleaseLocks => {
                     if let Err(err) = workspace_lock.release(&lease_owner, &op_id) {
+                        if abort_injected_durable_write(&err) {
+                            return Err(err);
+                        }
                         cleanup_failed = true;
                         cleanup_steps.push(CleanupStep::failed(
                             step_name,
@@ -3184,6 +3218,9 @@ impl Engine {
                         ));
                     }
                     if let Err(err) = stage_lock.release(&lease_owner, &op_id) {
+                        if abort_injected_durable_write(&err) {
+                            return Err(err);
+                        }
                         cleanup_failed = true;
                         cleanup_steps.push(CleanupStep::failed(
                             step_name,
@@ -3209,6 +3246,9 @@ impl Engine {
                                 cleanup_steps.push(CleanupStep::ok(step_name));
                             }
                             Err(err) => {
+                                if abort_injected_durable_write(&err) {
+                                    return Err(err);
+                                }
                                 cleanup_failed = true;
                                 residual.lease_held = Some(true);
                                 cleanup_steps.push(CleanupStep::failed(
@@ -3262,7 +3302,7 @@ impl Engine {
                     &sink,
                     clock.now_unix(),
                 );
-                push_transition_result(transition_result, &mut cleanup_errors, "transition");
+                push_transition_result(transition_result, &mut cleanup_errors, "transition")?;
             } else {
                 if let Some(first) = cleanup_errors.first() {
                     pending_payload.borrow_mut().last_error = Some(RuntimeError {
@@ -3280,7 +3320,7 @@ impl Engine {
                     &sink,
                     clock.now_unix(),
                 );
-                push_transition_result(transition_result, &mut cleanup_errors, "transition");
+                push_transition_result(transition_result, &mut cleanup_errors, "transition")?;
             }
         }
         let cleanup_ok = !cleanup_failed
@@ -3349,6 +3389,9 @@ impl Engine {
             if let Err(err) =
                 stage_core::evidence_v2::write_atomic(&marker_path, marker_text.as_bytes())
             {
+                if abort_injected_durable_write(&err) {
+                    return Err(err);
+                }
                 cleanup_errors.push(err);
             }
             sink.emit(
@@ -3365,7 +3408,7 @@ impl Engine {
                     "residual": residual,
                 }),
                 cleanup_errors.first().map(|item| item.code),
-            );
+            )?;
         } else {
             let marker_path = match self.roots.pending_cleanup_path(&run_id) {
                 Ok(path) => path,
@@ -3417,7 +3460,7 @@ impl Engine {
             None,
             json!({"owner": lease_owner, "leased_held": residual.lease_held}),
             None,
-        );
+        )?;
 
         for overflow in writer.take_budget_overflows() {
             warnings.push(
@@ -3540,7 +3583,7 @@ impl Engine {
                 "rc": rc,
             }),
             outcome.envelope.errors.first().map(|item| item.code),
-        );
+        )?;
         let final_event_errors = sink.take_errors();
         if !final_event_errors.is_empty() {
             let mut items = outcome.verdict.errors.clone();
@@ -3591,6 +3634,9 @@ impl Engine {
         let pending_recorded = match pending_result {
             Ok(()) => true,
             Err(err) => {
+                if abort_injected_durable_write(&err) {
+                    return Err(err);
+                }
                 let mut items = outcome.verdict.errors.clone();
                 items.push(err);
                 sorted_errors = sort_errors(&redactor, items);
@@ -3639,12 +3685,18 @@ impl Engine {
                     !pending_recorded,
                     CleanupVerdict::from_residual(residual.clone()),
                 )?;
-                stage_core::error::best_effort(
-                    ledger.materialize_from_journal(&journal),
-                    "run.materialize_outcome",
+                let result = stage_core::durable::with_derived_view(|| {
+                    ledger.materialize_from_journal(&journal)
+                });
+                stage_core::durable::handle_derived_view_failure(
+                    "idempotency.view.materialize",
+                    result,
                 );
             }
             Err(mut seal_err) => {
+                if abort_injected_durable_write(&seal_err) {
+                    return Err(seal_err);
+                }
                 seal_err.phase = Phase::Report;
                 seal_err.code = ErrorCode::HostEvidenceWriteFailed;
                 seal_err.class = seal_err.code.class();
@@ -3933,7 +3985,7 @@ impl Engine {
                         "redaction": record.redaction,
                     }),
                     None,
-                );
+                )?;
                 records.push(record);
             }
         }
@@ -3951,7 +4003,7 @@ impl Engine {
         writer: &BundleWriter,
         redactor: &Redactor,
         sink: &EvidenceSink<'_>,
-    ) -> CaptureOutcome {
+    ) -> Result<CaptureOutcome, StageError> {
         let mut outcome = CaptureOutcome::default();
         for selector in selectors {
             match selector {
@@ -3982,12 +4034,7 @@ impl Engine {
                                         reason: Some(String::from("size_limit")),
                                         remediation: None,
                                     };
-                                    if writer.add_capture(decision).is_err() {
-                                        outcome.degraded.push(format!(
-                                            "capture.decision_write_failed:{}",
-                                            sanitize_log_name(&test.name)
-                                        ));
-                                    }
+                                    writer.add_capture(decision)?;
                                 }
                                 Ok(record) => {
                                     let decision = CaptureDecision {
@@ -4000,12 +4047,7 @@ impl Engine {
                                         reason: None,
                                         remediation: None,
                                     };
-                                    if writer.add_capture(decision).is_err() {
-                                        outcome.degraded.push(format!(
-                                            "capture.decision_write_failed:{}",
-                                            sanitize_log_name(&test.name)
-                                        ));
-                                    }
+                                    writer.add_capture(decision)?;
                                     outcome.artifacts.push(record.clone());
                                     sink.emit(
                                         "artifact.captured",
@@ -4021,30 +4063,9 @@ impl Engine {
                                             "truncated": record.truncated,
                                         }),
                                         None,
-                                    );
+                                    )?;
                                 }
-                                Err(err) => {
-                                    let decision = CaptureDecision {
-                                        selector: String::from("screenshot"),
-                                        test_id: Some(test.name.clone()),
-                                        attempt: Some(attempt),
-                                        status: CaptureStatus::Failed,
-                                        artifact_id: None,
-                                        path: None,
-                                        reason: Some(String::from("host.io_error")),
-                                        remediation: Some(redactor.scrub_str(&err.message)),
-                                    };
-                                    if writer.add_capture(decision).is_err() {
-                                        outcome.degraded.push(format!(
-                                            "capture.decision_write_failed:{}",
-                                            sanitize_log_name(&test.name)
-                                        ));
-                                    }
-                                    outcome.degraded.push(format!(
-                                        "capture.screenshot.failed:{}",
-                                        sanitize_log_name(&test.name)
-                                    ));
-                                }
+                                Err(err) => return Err(err),
                             },
                             Err(err) => {
                                 let decision = CaptureDecision {
@@ -4057,12 +4078,7 @@ impl Engine {
                                     reason: Some(String::from("capture_unavailable")),
                                     remediation: Some(redactor.scrub_str(&err.message)),
                                 };
-                                if writer.add_capture(decision).is_err() {
-                                    outcome.degraded.push(format!(
-                                        "capture.decision_write_failed:{}",
-                                        sanitize_log_name(&test.name)
-                                    ));
-                                }
+                                writer.add_capture(decision)?;
                                 outcome.degraded.push(format!(
                                     "capture.screenshot.failed:{}",
                                     sanitize_log_name(&test.name)
@@ -4082,12 +4098,7 @@ impl Engine {
                                 "viewer binding unavailable when capture was requested",
                             )),
                         };
-                        if writer.add_capture(decision).is_err() {
-                            outcome.degraded.push(format!(
-                                "capture.decision_write_failed:{}",
-                                sanitize_log_name(&test.name)
-                            ));
-                        }
+                        writer.add_capture(decision)?;
                         outcome.degraded.push(format!(
                             "capture.screenshot.failed:{}",
                             sanitize_log_name(&test.name)
@@ -4105,12 +4116,7 @@ impl Engine {
                         reason: Some(String::from("logs_collected_by_shell_adapter")),
                         remediation: None,
                     };
-                    if writer.add_capture(decision).is_err() {
-                        outcome.degraded.push(format!(
-                            "capture.decision_write_failed:{}",
-                            sanitize_log_name(&test.name)
-                        ));
-                    }
+                    writer.add_capture(decision)?;
                 }
                 other => {
                     let decision = CaptureDecision {
@@ -4125,12 +4131,7 @@ impl Engine {
                             "capture selector is not implemented by the current backend",
                         )),
                     };
-                    if writer.add_capture(decision).is_err() {
-                        outcome.degraded.push(format!(
-                            "capture.decision_write_failed:{}",
-                            sanitize_log_name(&test.name)
-                        ));
-                    }
+                    writer.add_capture(decision)?;
                     outcome.degraded.push(format!(
                         "capture.{}.failed:{}",
                         other.as_str(),
@@ -4139,7 +4140,7 @@ impl Engine {
                 }
             }
         }
-        outcome
+        Ok(outcome)
     }
 
     pub fn recover(
@@ -4392,7 +4393,7 @@ impl Engine {
             }
         }
         let recovery_owner = format!("recovery:{}", std::process::id());
-        let mut held_locks = Vec::new();
+        let mut held_locks: Vec<(String, StageLock)> = Vec::new();
         let mut skipped: Vec<RecoverySkip> = Vec::new();
         let mut skipped_stages: BTreeSet<String> = BTreeSet::new();
         for stage in &stages {
@@ -4455,13 +4456,13 @@ impl Engine {
                         holder: serde_json::to_value(holder).ok(),
                     });
                     skipped_stages.insert(stage.clone());
-                    held_locks.push(stage_lock);
+                    held_locks.push((slot.clone(), stage_lock));
                     continue;
                 }
                 Err(err) => return Err(err),
             }
-            held_locks.push(stage_lock);
-            held_locks.push(workspace_lock);
+            held_locks.push((slot.clone(), stage_lock));
+            held_locks.push((slot.clone(), workspace_lock));
         }
         match &ledger_records {
             Ok(records) => {
@@ -4519,7 +4520,9 @@ impl Engine {
                 }
             }
         }
-        drop(held_locks);
+        for (slot, lock) in held_locks {
+            lock.release(&recovery_owner, &slot)?;
+        }
         Ok(RecoveryReport {
             recovered_staging,
             recovered_operations,
@@ -5881,16 +5884,15 @@ impl Engine {
             }
             let cleaned = residual.verified_clean();
             if cleaned {
-                stage_core::error::best_effort(
-                    Self::lifecycle_release(
-                        &workspace_lock,
-                        &stage_lock,
-                        &host_lease,
-                        &lease_owner,
-                        &request.op_id,
-                    ),
-                    "lifecycle.up.release_after_failure",
-                );
+                if let Err(err) = Self::lifecycle_release(
+                    &workspace_lock,
+                    &stage_lock,
+                    &host_lease,
+                    &lease_owner,
+                    &request.op_id,
+                ) {
+                    terminal_error = merge_release_errors(terminal_error, Some(err));
+                }
             }
             let cleanup_verdict = CleanupVerdict::from_residual(ResidualState {
                 lease_held: Some(host_lease.exists()),
@@ -6431,34 +6433,54 @@ impl Engine {
                 Some(durable_write_error("lifecycle_transition", err)),
             );
         }
-        let marker_path = self.roots.pending_cleanup_path(&request.op_id)?;
-        let marker = json!({
-            "schema_version": 1,
-            "kind": "pending_cleanup",
-            "run_id": request.op_id,
-            "mode": mode,
-            "created_at": stage_core::evidence_v2::format_timestamp(now_unix),
-            "errors": cleanup_errors.iter().map(|item| json!({
-                "code": item.code.as_str(),
-                "message": item.message,
-            })).collect::<Vec<_>>(),
-            "failed_steps": steps
-                .iter()
-                .filter(|step| step.status == CleanupStepStatus::Failed)
-                .map(|step| step.step.clone())
-                .collect::<Vec<_>>(),
-            "residual": residual,
-        });
-        let marker_text =
-            serde_json::to_string_pretty(&marker).unwrap_or_else(|_| String::from("{}"));
-        stage_platform::store::write_atomic_private(&marker_path, marker_text.as_bytes(), 0o600)?;
+        let marker_path = match self.roots.pending_cleanup_path(&request.op_id) {
+            Ok(path) => Some(path),
+            Err(err) => {
+                terminal_error = merge_release_errors(
+                    terminal_error,
+                    Some(durable_write_error("pending_cleanup_marker", err)),
+                );
+                None
+            }
+        };
+        if let Some(marker_path) = marker_path {
+            let marker = json!({
+                "schema_version": 1,
+                "kind": "pending_cleanup",
+                "run_id": request.op_id,
+                "mode": mode,
+                "created_at": stage_core::evidence_v2::format_timestamp(now_unix),
+                "errors": cleanup_errors.iter().map(|item| json!({
+                    "code": item.code.as_str(),
+                    "message": item.message,
+                })).collect::<Vec<_>>(),
+                "failed_steps": steps
+                    .iter()
+                    .filter(|step| step.status == CleanupStepStatus::Failed)
+                    .map(|step| step.step.clone())
+                    .collect::<Vec<_>>(),
+                "residual": residual,
+            });
+            let marker_text =
+                serde_json::to_string_pretty(&marker).unwrap_or_else(|_| String::from("{}"));
+            if let Err(err) = stage_platform::store::write_atomic_private(
+                &marker_path,
+                marker_text.as_bytes(),
+                0o600,
+            ) {
+                terminal_error = merge_release_errors(
+                    terminal_error,
+                    Some(durable_write_error("pending_cleanup_marker", err)),
+                );
+            }
+        }
         if let Err(err) = self.append_wal(
             &journal,
             &JournalEntry::new(
                 now_unix,
                 &request.op_id,
                 JournalEvent::OutcomeFailed {
-                    error: failure.clone(),
+                    error: terminal_error.clone(),
                     cleanup: CleanupVerdict::from_residual(residual),
                 },
             ),
@@ -6474,7 +6496,7 @@ impl Engine {
                 &request.op_id,
                 JournalEvent::OpCompleted {
                     status: String::from("failed"),
-                    error_code: Some(failure.code),
+                    error_code: Some(terminal_error.code),
                 },
             ),
         ) {

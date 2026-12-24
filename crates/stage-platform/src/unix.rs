@@ -89,7 +89,7 @@ pub fn set_file_permissions(path: &std::path::Path, mode: u32) -> Result<(), Sta
             format!("permission error for socket file: {error}"),
         )
     })?;
-    stage_core::durable::observe("unix.set_file_permissions");
+    stage_core::durable::observe("unix.set_file_permissions")?;
     Ok(())
 }
 

@@ -1,3 +1,68 @@
+/// Typed classification of an observed durable boundary. Derived views are rebuildable
+/// from the authoritative journal; all other observed boundaries are authoritative writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DurableWriteClass {
+    Authoritative,
+    DerivedView,
+}
+
+thread_local! {
+    static DERIVED_VIEW_SCOPE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub fn boundary_class(boundary: &str) -> DurableWriteClass {
+    if DERIVED_VIEW_SCOPE.with(std::cell::Cell::get) {
+        return DurableWriteClass::DerivedView;
+    }
+    match boundary {
+        "idempotency.view.materialize" | "idempotency.view.write" | "runtime.view.save" => {
+            DurableWriteClass::DerivedView
+        }
+        _ => DurableWriteClass::Authoritative,
+    }
+}
+
+struct DerivedViewScopeGuard {
+    previous: bool,
+}
+
+impl Drop for DerivedViewScopeGuard {
+    fn drop(&mut self) {
+        DERIVED_VIEW_SCOPE.with(|slot| slot.set(self.previous));
+    }
+}
+
+pub fn with_derived_view<T>(body: impl FnOnce() -> T) -> T {
+    let previous = DERIVED_VIEW_SCOPE.with(|slot| slot.replace(true));
+    let _guard = DerivedViewScopeGuard { previous };
+    body()
+}
+
+/// Derived views (for example the idempotency ledger projection) are rebuildable
+/// from the authoritative journal; a write failure defers to the next rebuild.
+pub fn handle_derived_view_failure(boundary: &str, result: Result<(), crate::error::StageError>) {
+    debug_assert_eq!(boundary_class(boundary), DurableWriteClass::DerivedView);
+    if let Err(error) = result {
+        eprintln!("stage: derived view write deferred ({boundary}): {error:?}");
+    }
+}
+
+thread_local! {
+    static WRITE_FAILURE_SEEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub fn begin_operation() {
+    WRITE_FAILURE_SEEN.with(|slot| slot.set(false));
+}
+
+fn mark_write_failure() {
+    WRITE_FAILURE_SEEN.with(|slot| slot.set(true));
+}
+
+pub fn write_failure_seen() -> bool {
+    WRITE_FAILURE_SEEN.with(std::cell::Cell::get)
+}
+
 #[cfg(any(test, feature = "fault-injection"))]
 pub type DurableObserver = std::sync::Arc<dyn Fn(&str) + Send + Sync>;
 
@@ -6,11 +71,17 @@ mod seam {
     use super::DurableObserver;
     use std::cell::{Cell, RefCell};
 
+    #[derive(Clone)]
+    struct FailureTarget {
+        boundary: String,
+        skip: usize,
+    }
+
     thread_local! {
         static OBSERVER: RefCell<Option<DurableObserver>> = const { RefCell::new(None) };
         static CRASHING: Cell<bool> = const { Cell::new(false) };
         static ALLOW_UNCONSUMED_FINALIZER: Cell<bool> = const { Cell::new(false) };
-        static FAIL_NEXT: RefCell<Option<String>> = const { RefCell::new(None) };
+        static FAIL_NEXT: RefCell<Option<FailureTarget>> = const { RefCell::new(None) };
     }
 
     #[derive(Debug)]
@@ -50,16 +121,37 @@ mod seam {
     }
 
     pub fn fail_next(boundary: &str) {
-        FAIL_NEXT.with(|slot| *slot.borrow_mut() = Some(boundary.to_owned()));
+        fail_next_nth(boundary, 0);
+    }
+
+    pub fn fail_next_nth(boundary: &str, skip: usize) {
+        FAIL_NEXT.with(|slot| {
+            *slot.borrow_mut() = Some(FailureTarget {
+                boundary: boundary.to_owned(),
+                skip,
+            });
+        });
+    }
+
+    pub fn failure_armed() -> bool {
+        FAIL_NEXT.with(|slot| slot.borrow().is_some())
     }
 
     pub fn take_failure(boundary: &str) -> bool {
         FAIL_NEXT.with(|slot| {
-            let matches = slot.borrow().as_deref() == Some(boundary);
-            if matches {
-                slot.borrow_mut().take();
+            let mut guard = slot.borrow_mut();
+            let Some(target) = guard.as_mut() else {
+                return false;
+            };
+            if target.boundary != boundary {
+                return false;
             }
-            matches
+            if target.skip > 0 {
+                target.skip -= 1;
+                return false;
+            }
+            *guard = None;
+            true
         })
     }
 
@@ -94,14 +186,18 @@ mod seam {
 
 #[cfg(any(test, feature = "fault-injection"))]
 pub use seam::{
-    allow_unconsumed_finalizer_once, crashing, fail_next, inject_crash, observe,
-    take_unconsumed_finalizer_allowed, with_observer, InjectedCrash,
+    allow_unconsumed_finalizer_once, crashing, fail_next, fail_next_nth, failure_armed,
+    inject_crash, take_unconsumed_finalizer_allowed, with_observer, InjectedCrash,
 };
 
+/// Record a durable boundary observation and, under fault injection, return a
+/// non-crash write failure when the next armed boundary matches.
 #[cfg(any(test, feature = "fault-injection"))]
 #[allow(clippy::result_large_err)]
-pub fn fail_if_requested(boundary: &str) -> Result<(), crate::error::StageError> {
+pub fn observe(boundary: &str) -> Result<(), crate::error::StageError> {
+    seam::observe(boundary);
     if seam::take_failure(boundary) {
+        mark_write_failure();
         return Err(crate::error::StageError::new(
             crate::error::ErrorCode::HostIoError,
             crate::error::Phase::Report,
@@ -112,13 +208,18 @@ pub fn fail_if_requested(boundary: &str) -> Result<(), crate::error::StageError>
 }
 
 #[cfg(not(any(test, feature = "fault-injection")))]
-pub fn observe(_boundary: &str) {}
-
-#[cfg(not(any(test, feature = "fault-injection")))]
 #[allow(clippy::result_large_err)]
-pub fn fail_if_requested(_boundary: &str) -> Result<(), crate::error::StageError> {
+pub fn observe(_boundary: &str) -> Result<(), crate::error::StageError> {
     Ok(())
 }
 
 #[cfg(not(any(test, feature = "fault-injection")))]
 pub fn fail_next(_boundary: &str) {}
+
+#[cfg(not(any(test, feature = "fault-injection")))]
+pub fn fail_next_nth(_boundary: &str, _skip: usize) {}
+
+#[cfg(not(any(test, feature = "fault-injection")))]
+pub fn failure_armed() -> bool {
+    false
+}

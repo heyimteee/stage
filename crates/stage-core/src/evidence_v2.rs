@@ -1068,7 +1068,7 @@ fn ensure_dir(path: &Path) -> Result<(), StageError> {
     }
     match builder.create(path) {
         Ok(()) => {
-            crate::durable::observe("evidence.ensure_dir");
+            crate::durable::observe("evidence.ensure_dir")?;
             Ok(())
         }
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && path.is_dir() => Ok(()),
@@ -1108,7 +1108,7 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), StageError> {
         path.file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| String::from("unknown"))
-    ));
+    ))?;
     Ok(())
 }
 
@@ -1376,7 +1376,7 @@ impl BundleWriter {
             .map_err(|error| write_error(format!("open events file for sync: {error}")))?;
         file.sync_all()
             .map_err(|error| write_error(format!("sync run events: {error}")))?;
-        crate::durable::observe("evidence.events_flush");
+        crate::durable::observe("evidence.events_flush")?;
         Ok(())
     }
 
@@ -1568,7 +1568,7 @@ impl BundleWriter {
         }
         mark_read_only_tree(&final_path)?;
         fsync_dir(&parent)?;
-        crate::durable::observe("evidence.seal_published");
+        crate::durable::observe("evidence.seal_published")?;
         Ok(SealedBundle {
             run_id: self.run_id.clone(),
             mode: self.mode,
@@ -1629,7 +1629,7 @@ fn mark_read_only_tree(root: &Path) -> Result<(), StageError> {
             .map_err(|error| write_error(format!("sealed permissions: {error}")))
     }
     apply(root)?;
-    crate::durable::observe("evidence.chmod_tree");
+    crate::durable::observe("evidence.chmod_tree")?;
     Ok(())
 }
 
@@ -2202,7 +2202,7 @@ fn recover_one_staging(
             "publish recovered staging bundle: {error}"
         )));
     }
-    crate::durable::observe("evidence.recover_rename");
+    crate::durable::observe("evidence.recover_rename")?;
     mark_read_only_tree(&destination)?;
     fsync_dir(&destination_dir)?;
     if let Some(parent) = destination_dir.parent() {

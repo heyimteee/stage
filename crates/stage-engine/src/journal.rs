@@ -563,7 +563,7 @@ fn repair_journal_tail(path: &Path) -> Result<(), StageError> {
     }
     file.sync_all()
         .map_err(|error| journal_error(format!("sync repaired journal: {error}")))?;
-    crate::durable::observe("journal.tail_repair");
+    crate::durable::observe("journal.tail_repair")?;
     Ok(())
 }
 
@@ -920,7 +920,7 @@ impl Journal {
         }
         let text = encode_journal(snapshot.generation, &snapshot.retained_entries)?;
         store::write_atomic_private(&self.path, text.as_bytes(), 0o600)?;
-        crate::durable::observe("journal.generation_repair");
+        crate::durable::observe("journal.generation_repair")?;
         let generation = snapshot.generation;
         let repaired = CachedJournal {
             active: snapshot.retained_entries.clone(),
@@ -981,13 +981,12 @@ impl Journal {
         entry: &JournalEntry,
     ) -> Result<(), StageError> {
         let kind = Self::journal_entry_kind(entry);
-        stage_core::durable::fail_if_requested(&format!("journal.append_synced.{kind}"))?;
         self.append_unlocked(cache, entry)?;
-        crate::durable::observe("journal.append");
+        crate::durable::observe("journal.append")?;
         self.sync_unlocked()?;
         cache.journal_sig = file_sig(&self.path);
-        crate::durable::observe("journal.sync");
-        crate::durable::observe(&format!("journal.append_synced.{kind}"));
+        crate::durable::observe("journal.sync")?;
+        crate::durable::observe(&format!("journal.append_synced.{kind}"))?;
         self.maybe_compact_unlocked(cache, entry.ts_unix)
     }
 
@@ -995,14 +994,14 @@ impl Journal {
         let _guard = store::lock_exclusive(&self.lock_path())?;
         let mut cache = self.cache();
         self.append_unlocked(&mut cache, entry)?;
-        crate::durable::observe("journal.append");
+        crate::durable::observe("journal.append")?;
         Ok(())
     }
 
     pub fn sync(&self) -> Result<(), StageError> {
         let _guard = store::lock_exclusive(&self.lock_path())?;
         self.sync_unlocked()?;
-        crate::durable::observe("journal.sync");
+        crate::durable::observe("journal.sync")?;
         Ok(())
     }
 
@@ -1166,10 +1165,10 @@ impl Journal {
             .map_err(|error| journal_error(format!("serialize journal snapshot: {error}")))?;
         snapshot_text.push('\n');
         store::write_atomic_private(&self.snapshot_path(), snapshot_text.as_bytes(), 0o600)?;
-        crate::durable::observe("journal.compact_snapshot_published");
+        crate::durable::observe("journal.compact_snapshot_published")?;
         let journal_text = encode_journal(generation, &retained_entries)?;
         store::write_atomic_private(&self.path, journal_text.as_bytes(), 0o600)?;
-        crate::durable::observe("journal.compact_journal_published");
+        crate::durable::observe("journal.compact_journal_published")?;
         let updated = CachedJournal {
             snapshot: Some(snapshot),
             active: retained_entries,
@@ -1632,6 +1631,8 @@ impl Journal {
     pub fn pending_operations(&self) -> Result<Vec<PendingOperation>, StageError> {
         let loaded = self.load_cached()?;
         let mut pending: Vec<PendingOperation> = Vec::new();
+        let mut outcomes: BTreeSet<String> = BTreeSet::new();
+        let mut completed: BTreeSet<String> = BTreeSet::new();
         for entry in &loaded.active {
             match &entry.event {
                 JournalEvent::OpCreated {
@@ -1678,13 +1679,15 @@ impl Journal {
                 | JournalEvent::MutationIntent { .. }
                 | JournalEvent::MutationLinked { .. }
                 | JournalEvent::MutationOutcome { .. } => {}
-                JournalEvent::OutcomeCommitted { .. }
-                | JournalEvent::OutcomeFailed { .. }
-                | JournalEvent::OpCompleted { .. } => {
-                    pending.retain(|op| op.op_id != entry.op_id);
+                JournalEvent::OutcomeCommitted { .. } | JournalEvent::OutcomeFailed { .. } => {
+                    outcomes.insert(entry.op_id.clone());
+                }
+                JournalEvent::OpCompleted { .. } => {
+                    completed.insert(entry.op_id.clone());
                 }
             }
         }
+        pending.retain(|op| !(outcomes.contains(&op.op_id) && completed.contains(&op.op_id)));
         Ok(pending)
     }
 }
@@ -1723,7 +1726,7 @@ impl IdempotencyLedger {
             map.insert(record.scope.ledger_key(), value);
         }
         self.write_map(&map)?;
-        crate::durable::observe("idempotency.view.materialize");
+        crate::durable::observe("idempotency.view.materialize")?;
         Ok(())
     }
 
@@ -1732,7 +1735,7 @@ impl IdempotencyLedger {
             .map_err(|error| journal_error(format!("render idempotency ledger: {error}")))?;
         text.push('\n');
         store::write_atomic_private(&self.path, text.as_bytes(), 0o600)?;
-        crate::durable::observe("idempotency.view.write");
+        crate::durable::observe("idempotency.view.write")?;
         Ok(())
     }
 }

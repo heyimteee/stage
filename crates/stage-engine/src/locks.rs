@@ -340,7 +340,7 @@ fn open_private_file(path: &Path, create_parent: bool) -> Result<File, StageErro
     let file = options
         .open(path)
         .map_err(|error| io_error(format!("open lock file: {error}")))?;
-    crate::durable::observe("lock.open_private_file");
+    crate::durable::observe("lock.open_private_file")?;
     Ok(file)
 }
 
@@ -402,14 +402,14 @@ fn write_holder_atomic(path: &Path, value: &impl Serialize) -> Result<(), StageE
             }
         }
     }
-    crate::durable::observe("lock.write_holder_atomic");
+    crate::durable::observe("lock.write_holder_atomic")?;
     Ok(())
 }
 
 fn remove_file_if_present(path: &Path) -> Result<(), StageError> {
     match fs::remove_file(path) {
         Ok(()) => {
-            crate::durable::observe("lock.remove_file_if_present");
+            crate::durable::observe("lock.remove_file_if_present")?;
             Ok(())
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -777,7 +777,7 @@ fn write_lock_holder(file: &mut File, holder: &LockHolder) -> Result<(), StageEr
         .map_err(|error| io_error(format!("write lock holder: {error}")))?;
     file.sync_all()
         .map_err(|error| io_error(format!("sync lock holder: {error}")))?;
-    crate::durable::observe("lock.write_lock_holder");
+    crate::durable::observe("lock.write_lock_holder")?;
     Ok(())
 }
 
@@ -788,7 +788,7 @@ fn clear_lock_file(file: &mut File) -> Result<(), StageError> {
         .map_err(|error| io_error(format!("truncate lock file: {error}")))?;
     file.sync_all()
         .map_err(|error| io_error(format!("sync lock file: {error}")))?;
-    crate::durable::observe("lock.clear_lock_file");
+    crate::durable::observe("lock.clear_lock_file")?;
     Ok(())
 }
 
