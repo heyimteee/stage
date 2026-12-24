@@ -304,28 +304,7 @@ pub(crate) fn cmd_doctor(
     match &loaded_config {
         Some(config) => {
             let now_unix = now().max(0) as u64;
-            let shadow_enabled = config.shadow.enabled;
-            let shadow_details = json!({
-                "enabled": shadow_enabled,
-                "default_off_safe": !shadow_enabled,
-            });
-            if shadow_enabled {
-                checks.push(
-                    DoctorCheck::warn_summary(
-                        "shadow",
-                        "shadow",
-                        None,
-                        "shadow.enabled is true (opt-in; requires per-run consent)",
-                        None,
-                    )
-                    .with_details(shadow_details),
-                );
-            } else {
-                checks.push(
-                    DoctorCheck::pass("shadow", "shadow", "shadow.enabled is false (safe default)")
-                        .with_details(shadow_details),
-                );
-            }
+            checks.push(stage_platform::doctor::shadow_check(config));
 
             match lease_status(&lease_path(config), now_unix) {
                 Ok(None) => checks.push(
@@ -384,150 +363,15 @@ pub(crate) fn cmd_doctor(
                 )),
             }
 
-            let registry = registry_path(config);
-            match list_stages(&registry, true) {
-                Ok(stages) => {
-                    let destroyed = stages
-                        .iter()
-                        .filter(|stage| stage.state == StageLifecycleState::Destroyed)
-                        .count();
-                    match check_concurrency_budget(&registry, 16) {
-                        Ok(budget) => {
-                            let details = json!({
-                                "path": "registry",
-                                "count": stages.len(),
-                                "destroyed": destroyed,
-                                "running": stages.iter().filter(|stage| stage.state == StageLifecycleState::Running).count(),
-                                "concurrency_budget_16gb": budget,
-                            });
-                            if budget.ok {
-                                checks.push(
-                                    DoctorCheck::pass(
-                                        "stages",
-                                        "registry",
-                                        "stages registry is within budget",
-                                    )
-                                    .with_details(details),
-                                );
-                            } else {
-                                checks.push(
-                                    DoctorCheck::fail_summary(
-                                        "stages",
-                                        "registry",
-                                        ErrorCode::HostDiskPressure,
-                                        "stages registry exceeds the 16 GB concurrency budget",
-                                        "Stop idle running stages or reduce profile resource budgets.",
-                                    )
-                                    .with_details(details),
-                                );
-                            }
-                        }
-                        Err(error) => checks.push(DoctorCheck::fail_summary(
-                            "stages",
-                            "registry",
-                            stage_core::error::from_legacy_error(&error).code,
-                            format!(
-                                "stages registry budget could not be computed for {}: {error}",
-                                registry.display()
-                            ),
-                            "Inspect the stages registry for malformed records.",
-                        )),
-                    }
-                }
-                Err(error) => checks.push(DoctorCheck::fail_summary(
-                    "stages",
-                    "registry",
-                    stage_core::error::from_legacy_error(&error).code,
-                    format!(
-                        "stages registry {} could not be read: {error}",
-                        registry.display()
-                    ),
-                    "Inspect the stages registry file for malformed JSON.",
-                )),
-            }
+            checks.push(stage_platform::doctor::stages_registry_check(config));
 
-            match list_requests(&approvals_path(config), None, None, now_unix) {
-                Ok(requests) => {
-                    let pending = requests
-                        .iter()
-                        .filter(|request| request.status == ApprovalStatus::Pending)
-                        .count();
-                    let expired = requests
-                        .iter()
-                        .filter(|request| request.status == ApprovalStatus::Expired)
-                        .count();
-                    let details = json!({
-                        "pending": pending,
-                        "expired": expired,
-                        "total": requests.len(),
-                    });
-                    checks.push(
-                        DoctorCheck::pass("approvals", "approvals", "approvals queue readable")
-                            .with_details(details),
-                    );
-                }
-                Err(error) => checks.push(DoctorCheck::fail_summary(
-                    "approvals",
-                    "approvals",
-                    stage_core::error::from_legacy_error(&error).code,
-                    format!(
-                        "approvals queue {} could not be read: {error}",
-                        approvals_path(config).display()
-                    ),
-                    "Inspect the approvals queue file for malformed JSON.",
-                )),
-            }
+            checks.push(stage_platform::doctor::approvals_queue_check(
+                config, now_unix,
+            ));
 
-            match stage_platform::evidence_ops::audit_evidence_tree(&config.evidence_root(), false)
-            {
-                Ok(audit) => {
-                    let mut problems = audit.invalid.clone();
-                    problems.extend(audit.symlinks.iter().cloned());
-                    problems.extend(audit.unreadable.iter().cloned());
-                    if problems.is_empty() {
-                        checks.push(
-                            DoctorCheck::pass(
-                                "evidence",
-                                "evidence",
-                                format!(
-                                    "evidence inventory readable ({} bundles metadata scanned)",
-                                    audit.bundles
-                                ),
-                            )
-                            .with_details(json!({
-                                "total": audit.bundles,
-                                "twin": audit.twin,
-                                "shadow": audit.shadow,
-                                "bare": audit.bare,
-                                "composite": audit.composite,
-                                "bundles": audit.bundles,
-                                "root": config.evidence_root().display().to_string(),
-                            })),
-                        );
-                    } else {
-                        checks.push(
-                            DoctorCheck::fail_summary(
-                                "evidence",
-                                "evidence",
-                                ErrorCode::HarnessEvidenceIntegrityFailed,
-                                format!(
-                                    "evidence metadata unreadable or invalid: {}",
-                                    problems.join("; ")
-                                ),
-                                "Inspect the evidence directory permissions and malformed entries.",
-                            )
-                            .with_details(json!({"paths": problems})),
-                        );
-                    }
-                }
-                Err(error) => checks.push(DoctorCheck::fail_summary(
-                    "evidence",
-                    "evidence",
-                    error.code,
-                    error.message,
-                    "Inspect the evidence directory permissions and malformed entries.",
-                )),
-            }
+            checks.push(stage_platform::doctor::legacy_evidence_inventory_check(
+                &config.evidence_root(),
+            ));
 
             match read_events(&events_path(config), None, None, None, None) {
                 Ok(events) => {
@@ -548,39 +392,9 @@ pub(crate) fn cmd_doctor(
                 )),
             }
 
-            match stage_platform::evidence_ops::pending_cleanup_markers(&config.evidence_root()) {
-                Ok(markers) if markers.is_empty() => checks.push(
-                    DoctorCheck::pass("evidence.cleanup", "evidence", "no pending cleanup markers")
-                        .with_details(json!({"pending_cleanup_markers": 0})),
-                ),
-                Ok(markers) => checks.push(
-                    DoctorCheck::fail(
-                        "evidence.cleanup",
-                        "evidence",
-                        ErrorCode::CleanupIncomplete,
-                        format!("{} pending cleanup marker(s) present", markers.len()),
-                        Remediation::for_code(
-                            ErrorCode::CleanupIncomplete,
-                            "Run `stage recover` and verify residual state before starting new work.",
-                        )
-                        .step(RemediationStep::stage_command(
-                            "recover",
-                            &["stage", "recover"],
-                        )),
-                    )
-                    .with_details(json!({
-                        "pending_cleanup_markers": markers.len(),
-                        "markers": markers,
-                    })),
-                ),
-                Err(error) => checks.push(DoctorCheck::fail_summary(
-                    "evidence.cleanup",
-                    "evidence",
-                    error.code,
-                    error.message,
-                    "Inspect pending-cleanup directory permissions.",
-                )),
-            }
+            checks.push(stage_platform::doctor::evidence_cleanup_check(
+                &config.evidence_root(),
+            ));
 
             let socket_path = stage_platform::config::socket_path(config);
             match std::fs::symlink_metadata(&socket_path) {
@@ -695,59 +509,8 @@ pub(crate) fn cmd_doctor(
     // Lockfile consistency and provenance summary.
     match discover_manifest(None).and_then(stage_project::load_discovered) {
         Ok(loaded) => match stage_project::build_plan(&loaded, &PlanOptions::default()) {
-            Ok(outcome) => match outcome.plan.lock.status {
-                stage_core::stagefile::LockStatus::Current => checks.push(
-                    DoctorCheck::pass(
-                        "lockfile",
-                        "lockfile",
-                        "Stagefile.lock matches the manifest, files and plan hash",
-                    )
-                    .with_details(json!({
-                        "status": "current",
-                        "plan_hash": outcome.plan.plan_hash,
-                        "lockfile_sha256": outcome.plan.lock.sha256,
-                    })),
-                ),
-                stage_core::stagefile::LockStatus::Missing => {
-                    checks.push(DoctorCheck::warn_summary(
-                        "lockfile",
-                        "lockfile",
-                        Some(ErrorCode::ConfigLockMissing),
-                        "Stagefile.lock is missing; plan has not been pinned",
-                        Some("Run `stage lock` to pin manifest/file hashes and plan_hash."),
-                    ))
-                }
-                stage_core::stagefile::LockStatus::Stale => checks.push(DoctorCheck::fail_summary(
-                    "lockfile",
-                    "lockfile",
-                    ErrorCode::ConfigPlanStale,
-                    "Stagefile.lock is stale relative to the Stagefile or inputs",
-                    "Re-plan and run `stage lock` before running tests.",
-                )),
-            },
-            Err(error) => {
-                let code = error
-                    .errors
-                    .first()
-                    .map(|item| item.code)
-                    .unwrap_or(ErrorCode::ConfigStagefileInvalid);
-                let detail = error
-                    .errors
-                    .iter()
-                    .map(|item| item.message.clone())
-                    .collect::<Vec<_>>()
-                    .join("; ");
-                checks.push(
-                    DoctorCheck::fail_summary(
-                        "lockfile",
-                        "lockfile",
-                        code,
-                        format!("plan could not be built for lockfile verification: {detail}"),
-                        "Restore read access to project inputs and re-run `stage doctor --json`.",
-                    )
-                    .with_details(json!({"errors": error.errors})),
-                );
-            }
+            Ok(outcome) => checks.push(stage_platform::doctor::lockfile_outcome_check(&outcome)),
+            Err(error) => checks.push(stage_platform::doctor::lockfile_plan_failure(&error)),
         },
         Err(_) => checks.push(DoctorCheck::not_checked(
             "lockfile",
@@ -755,187 +518,20 @@ pub(crate) fn cmd_doctor(
             "lockfile/provenance consistency not checked without a valid manifest",
         )),
     }
-    match stage_platform::evidence_ops::audit_evidence_tree(&evidence_root, deep) {
-        Ok(audit) => {
-            let mut problems = audit.invalid.clone();
-            problems.extend(audit.symlinks.iter().cloned());
-            problems.extend(audit.unreadable.iter().cloned());
-            problems.sort();
-            problems.dedup();
-            if !problems.is_empty() {
-                checks.push(
-                    DoctorCheck::fail_summary(
-                        "evidence.integrity",
-                        "evidence",
-                        ErrorCode::HarnessEvidenceIntegrityFailed,
-                        format!(
-                            "evidence integrity could not be established for: {}",
-                            problems.join("; ")
-                        ),
-                        "Restore corrupted/unreadable evidence from a trusted copy.",
-                    )
-                    .with_details(json!({"paths": problems, "deep": deep})),
-                );
-            } else if deep {
-                checks.push(
-                    DoctorCheck::pass(
-                        "evidence.integrity",
-                        "evidence",
-                        format!(
-                            "{} sealed evidence bundle(s) passed deep byte integrity verification",
-                            audit.verified
-                        ),
-                    )
-                    .with_details(json!({"bundles": audit.verified, "deep": true})),
-                );
-            } else {
-                checks.push(
-                    DoctorCheck::not_checked(
-                        "evidence.integrity",
-                        "evidence",
-                        "byte-level evidence integrity not checked by default; run `stage evidence verify` or `stage doctor --deep`",
-                    )
-                    .with_details(json!({
-                        "bundles": audit.bundles,
-                        "deep": false,
-                        "reason": "deferred_to_verify_or_deep",
-                    })),
-                );
-            }
-            let mut permission_problems = audit.unreadable.clone();
-            permission_problems.extend(audit.symlinks.iter().cloned());
-            if !permission_problems.is_empty() {
-                checks.push(
-                    DoctorCheck::fail_summary(
-                        "evidence.permissions",
-                        "evidence",
-                        ErrorCode::HarnessEvidenceIntegrityFailed,
-                        format!(
-                            "evidence paths unreadable or not private: {}",
-                            permission_problems.join("; ")
-                        ),
-                        "Set evidence directories to 0700 (or sealed 0500) and files to 0600 (or sealed 0400).",
-                    )
-                    .with_details(json!({"paths": permission_problems})),
-                );
-            } else if !audit.lax_permissions.is_empty() {
-                checks.push(
-                    DoctorCheck::fail_summary(
-                        "evidence.permissions",
-                        "evidence",
-                        ErrorCode::HarnessEvidenceIntegrityFailed,
-                        format!(
-                            "evidence permissions are too broad: {}",
-                            audit.lax_permissions.join(", ")
-                        ),
-                        "Set evidence directories to 0700 (or sealed 0500) and files to 0600 (or sealed 0400).",
-                    )
-                    .with_details(json!({"paths": audit.lax_permissions})),
-                );
-            } else {
-                checks.push(DoctorCheck::pass(
-                    "evidence.permissions",
-                    "evidence",
-                    "evidence paths are private and readable",
-                ));
-            }
-        }
-        Err(error) => {
-            checks.push(DoctorCheck::fail_summary(
-                "evidence.integrity",
-                "evidence",
-                error.code,
-                error.message.clone(),
-                "Inspect the evidence root permissions and malformed entries.",
-            ));
-            checks.push(DoctorCheck::fail_summary(
-                "evidence.permissions",
-                "evidence",
-                error.code,
-                error.message,
-                "Inspect the evidence root permissions and malformed entries.",
-            ));
-        }
-    }
-    match stage_platform::disk::free_bytes(&evidence_root) {
-        Some(free) if free < 100 * 1024 * 1024 => checks.push(
-            DoctorCheck::fail_summary(
-                "evidence.free_space",
-                "evidence",
-                ErrorCode::HostDiskPressure,
-                "critical free disk space below evidence root (<100 MiB)",
-                "Free disk space before running tests or archiving evidence.",
-            )
-            .with_details(json!({"free_space_bucket": "critical", "threshold_mib": 100})),
-        ),
-        Some(free) if free < 1024 * 1024 * 1024 => checks.push(
-            DoctorCheck::warn(
-                "evidence.free_space",
-                "evidence",
-                Some(ErrorCode::HostDiskPressure),
-                "low free disk space below evidence root (<1 GiB)",
-                None,
-            )
-            .with_details(json!({"free_space_bucket": "low", "threshold_mib": 1024})),
-        ),
-        Some(_) => checks.push(
-            DoctorCheck::pass(
-                "evidence.free_space",
-                "evidence",
-                "sufficient free disk space below evidence root (>=1 GiB)",
-            )
-            .with_details(json!({"free_space_bucket": "ok", "threshold_mib": 1024})),
-        ),
-        None => checks.push(DoctorCheck::not_checked(
-            "evidence.free_space",
-            "evidence",
-            "filesystem free-space probe unavailable",
-        )),
-    }
-    match stage_platform::evidence_ops::stale_staging_dirs(
+    checks.extend(
+        stage_platform::doctor::evidence_integrity_permissions_checks(&evidence_root, deep),
+    );
+
+    checks.push(stage_platform::doctor::evidence_free_space_check(
+        &evidence_root,
+    ));
+
+    checks.push(stage_platform::doctor::evidence_staging_check(
         &evidence_root,
         now_unix,
         stage_platform::evidence_ops::RETENTION_STAGING_GRACE_SECS,
-    ) {
-        Ok(staging) => {
-            let stale_staging = staging
-                .iter()
-                .filter(|item| item.get("stale").and_then(Value::as_bool) == Some(true))
-                .count();
-            if stale_staging > 0 {
-                checks.push(
-                    DoctorCheck::fail_summary(
-                        "evidence.staging",
-                        "evidence",
-                        ErrorCode::DaemonStateStale,
-                        format!("{stale_staging} stale staging run(s) require crash recovery"),
-                        "Start or restart staged (or run `stage test`) so stale staging is recovered as incomplete evidence.",
-                    )
-                    .with_details(json!({"staging": staging})),
-                );
-            } else {
-                checks.push(
-                    DoctorCheck::pass(
-                        "evidence.staging",
-                        "evidence",
-                        if staging.is_empty() {
-                            "no staging entries present"
-                        } else {
-                            "staging entries are fresh and owned"
-                        },
-                    )
-                    .with_details(json!({"staging": staging})),
-                );
-            }
-        }
-        Err(error) => checks.push(DoctorCheck::fail_summary(
-            "evidence.staging",
-            "evidence",
-            error.code,
-            error.message,
-            "Inspect staging directory permissions.",
-        )),
-    }
+    ));
+
     match stage_platform::events_v2::EventLog::new(evidence_root.clone())
         .validate_all()
         .and_then(|()| {
@@ -1075,29 +671,10 @@ pub(crate) fn cmd_doctor(
         )),
     }
     let daemon_log_path = state_root.join("logs").join("daemon.ndjson");
-    let daemon_logs = stage_platform::evidence_ops::read_ndjson_tail(&daemon_log_path, 50);
-    match daemon_logs {
-        Ok(lines) if daemon_log_path.exists() => checks.push(
-            DoctorCheck::pass(
-                "daemon.logs",
-                "daemon",
-                format!("daemon log readable ({} recent line(s))", lines.len()),
-            )
-            .with_details(json!({"path": "logs/daemon.ndjson", "lines": lines.len()})),
-        ),
-        Ok(_) => checks.push(DoctorCheck::not_checked(
-            "daemon.logs",
-            "daemon",
-            "no daemon log file present yet",
-        )),
-        Err(error) => checks.push(DoctorCheck::fail_summary(
-            "daemon.logs",
-            "daemon",
-            error.code,
-            error.message,
-            "Inspect the daemon log permissions.",
-        )),
-    }
+    checks.push(stage_platform::doctor::daemon_logs_check(
+        stage_platform::evidence_ops::read_ndjson_tail(&daemon_log_path, 50),
+        daemon_log_path.exists(),
+    ));
     let health_path = state_root.join("health.json");
     match std::fs::read_to_string(&health_path) {
         Ok(text) => match serde_json::from_str::<Value>(&text) {
@@ -1265,89 +842,15 @@ pub(crate) fn cmd_doctor(
             "protected login-quorum profile validation requires the macOS login session",
         ));
     }
-    for (id, category, message) in [
-        (
-            "guard.restore",
-            "security",
-            "restore-guard state probe requires the macOS Stage guard",
-        ),
-        (
-            "display.probe",
-            "display",
-            "display/panel probe requires the macOS host display",
-        ),
-        (
-            "identity.signing",
-            "identity",
-            "local self-signed signing identity probe requires macOS keychain access",
-        ),
-        (
-            "tcc.grants",
-            "tcc",
-            "TCC grant state probe requires the macOS stage session",
-        ),
-        (
-            "helper.install",
-            "helper",
-            "stage-helper install/signature probe requires the macOS helper boundary",
-        ),
-        (
-            "protected.label_catalog",
-            "security",
-            "protected-label catalog validation requires the macOS host policy catalog",
-        ),
-    ] {
-        checks.push(DoctorCheck::not_checked(id, category, message));
-    }
-    match stage_platform::evidence_ops::latest_failed_runs(&evidence_root, 10) {
-        Ok(failed_runs) if failed_runs.is_empty() => checks.push(DoctorCheck::pass(
-            "runs.recent_failed",
-            "runs",
-            "no recent failed/error/incomplete runs",
-        )),
-        Ok(failed_runs) => checks.push(
-            DoctorCheck::warn(
-                "runs.recent_failed",
-                "runs",
-                Some(ErrorCode::TestAssertionFailed),
-                format!(
-                    "{} recent failed/error/incomplete run(s)",
-                    failed_runs.len()
-                ),
-                None,
-            )
-            .with_details(json!({"runs": failed_runs})),
-        ),
-        Err(error) => checks.push(DoctorCheck::fail_summary(
-            "runs.recent_failed",
-            "runs",
-            error.code,
-            error.message,
-            "Inspect evidence metadata readability.",
-        )),
-    }
+    checks.extend(stage_platform::doctor::platform_probe_not_checked_checks());
+    checks.push(stage_platform::doctor::recent_failed_runs_check(
+        &evidence_root,
+    ));
     let mut fixes = Vec::new();
     if fix {
-        match stage_platform::evidence_ops::safe_user_scope_fixes(&evidence_root, now_unix) {
-            Ok(applied) => {
-                fixes = applied.clone();
-                checks.push(
-                    DoctorCheck::pass(
-                        "fix.apply",
-                        "fix",
-                        format!("{} safe user-scope repair(s) applied", applied.len()),
-                    )
-                    .with_details(json!({"fixes": applied})),
-                );
-            }
-            Err(error) => checks.push(DoctorCheck::fail_summary(
-                "fix.apply",
-                "fix",
-                error.code,
-                error.message,
-                "Inspect evidence root permissions and retry `stage doctor --fix`.",
-            )),
-        }
+        let (applied, check) = stage_platform::doctor::fix_apply_check(&evidence_root, now_unix);
+        fixes = applied;
+        checks.push(check);
     }
     let report = DoctorReport::new(offline, parsed_mode, checks);
     let errors = report.failing_errors(0);

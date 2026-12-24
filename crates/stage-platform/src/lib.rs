@@ -5,6 +5,7 @@ pub mod approvals;
 pub mod config;
 pub mod daemon_log;
 pub mod disk;
+pub mod doctor;
 pub mod events_v2;
 pub mod evidence_archive;
 pub mod evidence_ops;
