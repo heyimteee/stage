@@ -5,9 +5,14 @@ use serde_json::json;
 use stage_core::api::IdempotencyScope;
 use stage_core::durable;
 use stage_core::evidence_v2::EventCategoryV2;
+use stage_core::lifecycle::StageState;
+use stage_core::mode::ModeId;
+use stage_engine::engine::{Engine, LifecycleRequest};
 use stage_engine::journal::{Journal, JournalEntry, JournalEvent, MutationBegin};
+use stage_engine::roots::EngineRoots;
 use stage_platform::approvals::{self, ApprovalRecord};
 use stage_platform::events_v2::{EventFilter, EventLog, EventLogConfig, EventV2};
+use stage_testkit::FakePlatform;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -487,4 +492,69 @@ fn event_append_io_is_independent_of_existing_archives() {
         zero_boundaries, many_boundaries,
         "per-append durable observations must be identical with 0 vs 50 archives"
     );
+}
+
+#[test]
+fn crash_matrix_journals_baseline_epoch_intent_before_snapshot_and_recovers_down() {
+    let root = temp_root("baseline-intent");
+    let roots = EngineRoots::under(&root);
+    let platform = FakePlatform::new(1_790_000_000);
+    let platform_hook = platform.clone();
+    let crashed_once = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let hook_crashed = crashed_once.clone();
+    let hook = Arc::new(
+        move |_boundary: &str, _class: stage_core::durable::DurableWriteClass| {
+            if platform_hook.snapshot().baseline_snapshotted
+                && !hook_crashed.swap(true, std::sync::atomic::Ordering::SeqCst)
+            {
+                durable::inject_crash();
+            }
+        },
+    );
+    let engine = Engine::new(roots.clone(), platform.bundle());
+    let request = |op_id: &str| LifecycleRequest {
+        op_id: op_id.to_owned(),
+        stage: String::from("demo"),
+        mode: ModeId::Twin,
+        owner: String::from("test-owner"),
+        idempotency_scope: None,
+        params_hash: format!("hash-{op_id}"),
+        lease_ttl_secs: 60,
+    };
+    let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        durable::with_observer(Some(hook.clone()), || {
+            let _ = engine.lifecycle_up(&request("up-baseline-crash"));
+        });
+    }));
+    assert!(
+        crashed.is_err(),
+        "crash injection after snapshot before SessionAcquired must fire"
+    );
+    assert!(
+        platform.snapshot().baseline_snapshotted,
+        "snapshot completed before crash"
+    );
+    // The Up transition persisted the baseline epoch intent before snapshotting.
+    let runtime = engine.lifecycle_status("demo").unwrap();
+    assert_eq!(runtime.state, StageState::Starting);
+    assert_eq!(runtime.session().baseline_epoch, Some(1));
+
+    // Recovery clears the stale pending up operation, then down restores/verifies the snapshot.
+    let recovered = engine.recover(1_790_000_100, 600).unwrap();
+    assert!(
+        recovered.errors.is_empty(),
+        "recovery errors: {:?}",
+        recovered.errors
+    );
+    let after_recover = engine.lifecycle_status("demo").unwrap();
+    assert_eq!(after_recover.state, StageState::Down);
+    assert_eq!(after_recover.session().baseline_epoch, None);
+    assert!(platform.snapshot().baseline_restored);
+    let down = engine
+        .lifecycle_down(&request("down-baseline-crash"))
+        .unwrap();
+    assert!(down.idempotent);
+    assert_eq!(down.state, StageState::Down);
+    assert_eq!(down.runtime.session().baseline_epoch, None);
+    cleanup(&root);
 }

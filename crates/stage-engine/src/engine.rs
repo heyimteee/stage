@@ -5329,7 +5329,11 @@ impl Engine {
                     LifecycleEvent::CleanupVerified,
                     &store,
                     now_unix,
-                    TransitionPayload::default(),
+                    TransitionPayload {
+                        clear_taint: true,
+                        clear_baseline: true,
+                        ..TransitionPayload::default()
+                    },
                 )?;
             } else {
                 append_runtime(
@@ -5355,7 +5359,11 @@ impl Engine {
                 LifecycleEvent::RecoveryCompleteNoSession,
                 &store,
                 now_unix,
-                TransitionPayload::default(),
+                TransitionPayload {
+                    clear_taint: true,
+                    clear_baseline: true,
+                    ..TransitionPayload::default()
+                },
             )?;
             runtime.state
         } else {
@@ -6265,6 +6273,7 @@ impl Engine {
         let mut probes: Option<Value> = None;
         let mut baseline_snapshot_epoch: Option<u64> = None;
         let operation = (|| -> Result<(), StageError> {
+            let intended_baseline_epoch = runtime.epoch.saturating_add(1);
             self.lifecycle_transition(
                 &journal,
                 &store,
@@ -6274,6 +6283,10 @@ impl Engine {
                 now_unix,
                 TransitionPayload {
                     mode: Some(request.mode),
+                    // Write-ahead intent: journal the baseline epoch before invoking the helper
+                    // snapshot so a crash between snapshot completion and SessionAcquired can
+                    // still restore against this epoch.
+                    baseline_epoch: Some(intended_baseline_epoch),
                     ..TransitionPayload::default()
                 },
             )?;
@@ -6371,6 +6384,10 @@ impl Engine {
             let failing = cleanup_error.unwrap_or_else(|| terminal_error.clone());
             let failure_payload = TransitionPayload {
                 baseline_epoch: baseline_snapshot_epoch,
+                // If the snapshot itself never completed (e.g. helper failure), clear the
+                // pre-recorded intent so down fails closed with recovery required. If it did
+                // complete, retain/persist the snapshot epoch across failure/failed-state cleanup.
+                clear_baseline: baseline_snapshot_epoch.is_none(),
                 last_error: Some(RuntimeError {
                     code: failing.code,
                     step: String::from("up"),
