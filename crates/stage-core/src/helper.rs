@@ -2490,6 +2490,146 @@ mod tests {
     }
 
     #[test]
+    fn approval_gated_ops_actions_are_context_independent_and_rederive_verified() {
+        let account = String::from("stageaccount");
+        let uid = 502u32;
+        let all_ops = vec![
+            HelperOp::CreateStageAccount {
+                account: account.clone(),
+                uid,
+                full_name: String::from("Stage Account"),
+                admin: false,
+            },
+            HelperOp::CreateStageAccount {
+                account: account.clone(),
+                uid,
+                full_name: String::from("Stage Account"),
+                admin: true,
+            },
+            HelperOp::RemoveStageAccount {
+                account: account.clone(),
+                uid,
+            },
+            HelperOp::SeedGoldenHome {
+                account: account.clone(),
+                uid,
+                profile_hash: String::from("abc123"),
+                prelogin_disable_labels: vec![String::from("com.example.prelogin")],
+            },
+            HelperOp::ResetHomeFromGolden {
+                account: account.clone(),
+                uid,
+                golden_home_tag: String::from("golden-1"),
+            },
+            HelperOp::VerifyStageAccount {
+                account: account.clone(),
+                uid,
+            },
+            HelperOp::VerifyStageAccountAbsent {
+                account: account.clone(),
+                uid,
+            },
+            HelperOp::VerifyGoldenHome {
+                account: account.clone(),
+                uid,
+                golden_home_tag: String::from("golden-1"),
+            },
+            HelperOp::SnapshotBaseline {
+                account: account.clone(),
+                uid,
+            },
+            HelperOp::RestoreBaseline {
+                account: account.clone(),
+                uid,
+            },
+            HelperOp::VerifyBaseline {
+                account: account.clone(),
+                uid,
+            },
+            HelperOp::LogoutStageSession {
+                account: account.clone(),
+                uid,
+            },
+            HelperOp::ApplyFirewallRules {
+                uid,
+                allow_localhost_only: true,
+            },
+            HelperOp::SeedTccApproval {
+                account: account.clone(),
+                uid,
+                service: String::from("screen_capture"),
+                bundle_id: String::from("com.example.app"),
+            },
+        ];
+        let gated: Vec<HelperOp> = all_ops
+            .into_iter()
+            .filter(helper_requires_approval)
+            .collect();
+        assert_eq!(gated.len(), 3, "expected all approval-gated ops: {gated:?}");
+        let baseline = HelperBaselineRecord {
+            schema_version: 1,
+            uid,
+            disabled_labels: vec![String::from("com.example.baseline")],
+            snapshot_at_unix: 1_000,
+        };
+        let observation = vec![String::from("com.example.observed")];
+        let contexts: Vec<(
+            &std::path::Path,
+            Option<&HelperBaselineRecord>,
+            Option<&[String]>,
+        )> = vec![
+            (std::path::Path::new(DEFAULT_HELPER_STATE_DIR), None, None),
+            (
+                std::path::Path::new("/private/var/tmp/stage-helper-state-a"),
+                Some(&baseline),
+                Some(&observation),
+            ),
+            (
+                std::path::Path::new("/private/var/tmp/stage-helper-state-b"),
+                Some(&baseline),
+                Some(&[]),
+            ),
+        ];
+        let approval = approved("apr-1", &account, 1_000);
+        for op in gated {
+            let mut baseline_plan = None;
+            let mut baseline_digest = None;
+            for (state_dir, baseline, observed) in &contexts {
+                let plan = plan_helper_op_with_context(
+                    op.clone(),
+                    Some(&approval),
+                    100,
+                    None,
+                    *baseline,
+                    state_dir,
+                    *observed,
+                )
+                .unwrap_or_else(|error| panic!("plan {op:?} in {}: {error}", state_dir.display()));
+                let request = HelperApprovalRequest::from_plan(&op, &plan, 100)
+                    .unwrap_or_else(|error| panic!("approval request {op:?}: {error}"));
+                let rederived = request.rederive_verified().unwrap_or_else(|error| {
+                    panic!("rederive {op:?} from non-default context: {error}")
+                });
+                assert_eq!(rederived, request, "rederived approval drifted for {op:?}");
+                if let Some(expected) = &baseline_plan {
+                    assert_eq!(
+                        plan.details, *expected,
+                        "approval-gated action list changed with context for {op:?}"
+                    );
+                    assert_eq!(
+                        request.digest,
+                        *baseline_digest.as_ref().expect("digest"),
+                        "approval digest changed with context for {op:?}"
+                    );
+                } else {
+                    baseline_plan = Some(plan.details.clone());
+                    baseline_digest = Some(request.digest.clone());
+                }
+            }
+        }
+    }
+
+    #[test]
     fn approval_guards_check_status_expiry_match_and_nonempty_id() {
         let create_admin = HelperOp::CreateStageAccount {
             account: String::from("glance-stage"),
