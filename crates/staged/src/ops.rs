@@ -31,7 +31,9 @@ use stage_engine::locks::HostLease;
 use stage_platform::events_v2::{EventFilter, EventV2, SubscriptionNext};
 use stage_platform::store;
 
-use crate::daemon::{run_meta_for, ApprovalRecord, DaemonInner};
+use crate::daemon::{
+    run_meta_for, stamp_envelope_backend, ApprovalRecord, DaemonInner, DaemonResponse,
+};
 use crate::runs::{finished_from_error, finished_from_outcome, FinishedRun, RunHandle};
 
 fn request_error(code: ErrorCode, message: impl Into<String>) -> StageError {
@@ -662,11 +664,24 @@ fn emit_run_event(
     inner.emit_event(event)
 }
 
+fn envelope_from_stored(value: &Value) -> Option<ErrorEnvelope> {
+    if let Some(envelope) = value.get("envelope").filter(|item| item.is_object()) {
+        return serde_json::from_value::<ErrorEnvelope>(envelope.clone()).ok();
+    }
+    if value.get("ok").is_some()
+        && value.get("operation").is_some()
+        && value.get("schema_version").is_some()
+    {
+        return serde_json::from_value::<ErrorEnvelope>(value.clone()).ok();
+    }
+    None
+}
+
 fn replay_stored_response(
     inner: &Arc<DaemonInner>,
-    mut stored: Value,
+    stored: Value,
     request: &RpcRequest,
-) -> Value {
+) -> DaemonResponse {
     let detached_run_id = {
         let ok = stored.get("ok").and_then(Value::as_bool) == Some(true);
         let result = stored.get("result").cloned().unwrap_or(Value::Null);
@@ -682,11 +697,7 @@ fn replay_stored_response(
     if let Some(run_id) = detached_run_id {
         if let Some(handle) = find_handle(inner, &run_id) {
             if let Some(finished) = handle.snapshot() {
-                let mut envelope = finished.envelope;
-                envelope = envelope.with_protocol(PROTOCOL_VERSION, request.id.clone());
-                envelope.replayed = Some(true);
-                envelope = attach_daemon_backend(inner, envelope);
-                return api::envelope_json(&envelope);
+                return inner.finalize_response(request.id.clone(), finished.envelope, true);
             }
         } else if let Some(view) = persisted_run_view(inner, &run_id) {
             let state = view
@@ -694,10 +705,9 @@ fn replay_stored_response(
                 .and_then(Value::as_str)
                 .unwrap_or("unknown");
             if state != "running" {
-                if let Some(mut envelope) = view.get("envelope").cloned() {
-                    if envelope.get("errors").and_then(Value::as_array).is_some() {
-                        stamp_replayed_response(inner, &mut envelope, request);
-                        return envelope;
+                if let Some(envelope) = view.get("envelope").and_then(envelope_from_stored) {
+                    if !envelope.errors.is_empty() {
+                        return inner.finalize_response(request.id.clone(), envelope, true);
                     }
                 }
                 let mut error = StageError::new(
@@ -722,49 +732,35 @@ fn replay_stored_response(
                     None,
                     Some(view),
                 );
-                let mut envelope = envelope;
-                envelope.replayed = Some(true);
-                return api::envelope_json(&envelope);
+                return inner.finalize_response(request.id.clone(), envelope, true);
             }
         }
     }
-    stamp_replayed_response(inner, &mut stored, request);
-    stored
+    let envelope = serde_json::from_value::<ErrorEnvelope>(stored).unwrap_or_else(|parse_error| {
+        let mut error = StageError::new(
+            ErrorCode::DaemonStateStale,
+            Phase::Report,
+            format!("stored replay response is unreadable: {parse_error}"),
+        );
+        error.details = json!({"status": "failed", "recoverable": false});
+        inner.failure_envelope(
+            request.op.as_str(),
+            request,
+            None,
+            vec![error],
+            None,
+            None,
+            None,
+        )
+    });
+    inner.finalize_response(request.id.clone(), envelope, true)
 }
 
-fn stamp_replayed_response(inner: &DaemonInner, value: &mut Value, request: &RpcRequest) {
-    if let Some(object) = value.as_object_mut() {
-        object.insert(String::from("protocol_version"), json!(PROTOCOL_VERSION));
-        if let Some(id) = &request.id {
-            object.insert(String::from("id"), json!(id));
-        }
-        object.insert(String::from("replayed"), json!(true));
-        if !object.contains_key("backend") {
-            object.insert(
-                String::from("backend"),
-                serde_json::to_value(&inner.backend).unwrap_or(Value::Null),
-            );
-        }
-        object
-            .entry(String::from("backend_kind"))
-            .or_insert_with(|| json!(inner.backend.kind));
-        if let Some(errors) = object.get_mut("errors").and_then(Value::as_array_mut) {
-            for error in errors {
-                if let Some(error_object) = error.as_object_mut() {
-                    let details = error_object
-                        .entry(String::from("details"))
-                        .or_insert_with(|| json!({}));
-                    if let Some(details_object) = details.as_object_mut() {
-                        details_object.insert(String::from("status"), json!("failed"));
-                        details_object.insert(String::from("recoverable"), json!(false));
-                    }
-                }
-            }
-        }
-    }
-}
-
-pub fn dispatch(inner: &Arc<DaemonInner>, request: &RpcRequest, peer_uid: u32) -> Value {
+pub fn dispatch(
+    inner: &Arc<DaemonInner>,
+    request: &RpcRequest,
+    peer_uid: u32,
+) -> DaemonResponse {
     let Some(descriptor) = api::operation(&request.op) else {
         let envelope = inner.failure_envelope(
             &request.op,
@@ -965,17 +961,12 @@ pub fn dispatch(inner: &Arc<DaemonInner>, request: &RpcRequest, peer_uid: u32) -
         }
         let result = execute_op(inner, descriptor, request, Some(scope), &params_hash);
         let envelope = envelope_from_result(inner, descriptor, request, result);
-        let envelope = attach_daemon_backend(inner, envelope);
-        let envelope = envelope.with_protocol(PROTOCOL_VERSION, request.id.clone());
-        let value = api::envelope_json(&envelope);
-        let mut value = value;
-        if let Some(object) = value.as_object_mut() {
-            object.insert(String::from("protocol_version"), json!(PROTOCOL_VERSION));
-            if let Some(id) = &request.id {
-                object.insert(String::from("id"), json!(id));
-            }
-        }
-        if let Err(error) = journal.mutation_complete(scope, value.clone(), inner.now()) {
+        let response = inner.finalize_response(request.id.clone(), envelope, false);
+        if let Err(error) = journal.mutation_complete(
+            scope,
+            response.as_value().clone(),
+            inner.now(),
+        ) {
             let failure = inner.failure_envelope(
                 descriptor.name,
                 request,
@@ -987,7 +978,7 @@ pub fn dispatch(inner: &Arc<DaemonInner>, request: &RpcRequest, peer_uid: u32) -
             );
             return finish_response(inner, request, failure);
         }
-        return value;
+        return response;
     }
     let envelope = envelope_from_result(
         inner,
@@ -1002,17 +993,8 @@ fn finish_response(
     inner: &Arc<DaemonInner>,
     request: &RpcRequest,
     envelope: ErrorEnvelope,
-) -> Value {
-    let envelope = attach_daemon_backend(inner, envelope);
-    let envelope = envelope.with_protocol(PROTOCOL_VERSION, request.id.clone());
-    let mut value = api::envelope_json(&envelope);
-    if let Some(object) = value.as_object_mut() {
-        object.insert(String::from("protocol_version"), json!(PROTOCOL_VERSION));
-        if let Some(id) = &request.id {
-            object.insert(String::from("id"), json!(id));
-        }
-    }
-    value
+) -> DaemonResponse {
+    inner.finalize_response(request.id.clone(), envelope, false)
 }
 
 fn envelope_from_result(
@@ -1090,11 +1072,8 @@ fn finish_replayed_envelope(
     inner: &Arc<DaemonInner>,
     request: &RpcRequest,
     envelope: ErrorEnvelope,
-) -> Value {
-    let envelope = attach_daemon_backend(inner, envelope);
-    let mut value = api::envelope_json(&envelope);
-    stamp_replayed_response(inner, &mut value, request);
-    value
+) -> DaemonResponse {
+    inner.finalize_response(request.id.clone(), envelope, true)
 }
 
 fn replay_journal_record(
@@ -1102,29 +1081,15 @@ fn replay_journal_record(
     scope: &IdempotencyScope,
     record: &JournalIdempotencyRecord,
     request: &RpcRequest,
-) -> Value {
+) -> DaemonResponse {
     if let Some(committed) = record.committed.clone() {
-        if let Some(envelope) = committed
-            .get("envelope")
-            .filter(|value| value.is_object())
-            .cloned()
-        {
-            let mut value = envelope;
-            stamp_replayed_response(inner, &mut value, request);
-            return value;
-        }
-        if committed.get("ok").is_some()
-            && committed.get("operation").is_some()
-            && committed.get("schema_version").is_some()
-        {
-            let mut value = committed;
-            stamp_replayed_response(inner, &mut value, request);
-            return value;
+        if let Some(envelope) = envelope_from_stored(&committed) {
+            return inner.finalize_response(request.id.clone(), envelope, true);
         }
         if scope.op == "runs.start" {
-            if let Ok(outcome) = serde_json::from_value::<stage_engine::engine::LowLevelRunOutcome>(
-                committed.clone(),
-            ) {
+            if let Ok(outcome) =
+                serde_json::from_value::<stage_engine::engine::LowLevelRunOutcome>(committed.clone())
+            {
                 let run_id = if record.run_id.is_empty() {
                     outcome.run_id.clone()
                 } else {
@@ -1212,14 +1177,6 @@ fn replay_journal_record(
         None,
     );
     finish_replayed_envelope(inner, request, envelope)
-}
-
-fn attach_daemon_backend(inner: &Arc<DaemonInner>, envelope: ErrorEnvelope) -> ErrorEnvelope {
-    if envelope.backend.is_some() {
-        envelope
-    } else {
-        envelope.with_backend(inner.backend.clone())
-    }
 }
 
 struct InflightGuard<'a> {
@@ -2148,7 +2105,7 @@ fn spawn_single_run(
             let mut envelope = finished.envelope;
             envelope.operation = operation.to_owned();
             envelope.run_id = run_id;
-            return Ok(attach_daemon_backend(inner, envelope));
+            return Ok(envelope);
         }
     }
     Ok(inner.success_envelope(
@@ -2230,7 +2187,6 @@ fn finish_run(
     }
     finished.envelope.operation = operation.to_owned();
     finished.envelope.run_id = run_id;
-    finished.envelope = attach_daemon_backend(inner, finished.envelope);
     handle.finish(finished);
 }
 
@@ -2758,7 +2714,7 @@ fn spawn_matrix_run(
             let mut envelope = finished.envelope;
             envelope.operation = String::from("tests.run");
             envelope.run_id = parent_id;
-            return Ok(attach_daemon_backend(inner, envelope));
+            return Ok(envelope);
         }
     }
     let children_list: Vec<Value> = children
@@ -2816,9 +2772,7 @@ fn matrix_summary(
         .or(primary_capabilities)
         .unwrap_or(Value::Null);
     let mut envelope = finished.envelope.clone();
-    if envelope.backend.is_none() {
-        envelope = envelope.with_backend(backend.clone());
-    }
+    stamp_envelope_backend(backend, &mut envelope);
     let envelope_value = api::envelope_json(&envelope);
     json!({
         "run_id": run_id,
@@ -3093,7 +3047,6 @@ fn handle_runs_wait(
             let mut envelope = finished.envelope;
             envelope.run_id = handle.meta.run_id.clone();
             envelope.operation = String::from("runs.wait");
-            envelope = attach_daemon_backend(inner, envelope);
             return Ok(envelope);
         }
         return Ok(inner.success_envelope(
@@ -3270,7 +3223,6 @@ fn handle_runs_cancel(
         if let Some(finished) = handle.snapshot() {
             let mut envelope = finished.envelope;
             envelope.operation = String::from("runs.cancel");
-            envelope = attach_daemon_backend(inner, envelope);
             return Ok(envelope);
         }
     }
@@ -3296,7 +3248,6 @@ fn handle_runs_cancel(
         let mut envelope = finished.envelope;
         envelope.run_id = handle.meta.run_id.clone();
         envelope.operation = String::from("runs.cancel");
-        envelope = attach_daemon_backend(inner, envelope);
         return Ok(envelope);
     }
     Ok(inner.success_envelope(
@@ -3397,7 +3348,7 @@ fn handle_runs_show(
         .ok_or_else(|| request_error(ErrorCode::RequestInvalid, "run_id is required"))?;
     if let Some(handle) = find_handle(inner, run_id) {
         let view = if handle.meta.run_id == run_id {
-            run_view_from_handle(&handle)
+            run_view_from_handle(&handle, &inner.backend)
         } else {
             alias_child_view(&handle, run_id)
         };
@@ -3463,7 +3414,10 @@ fn alias_child_view(handle: &Arc<RunHandle>, child_id: &str) -> Value {
     })
 }
 
-fn run_view_from_handle(handle: &Arc<RunHandle>) -> Value {
+fn run_view_from_handle(
+    handle: &Arc<RunHandle>,
+    backend: &stage_core::evidence_v2::BackendIdentity,
+) -> Value {
     let base = json!({
         "run_id": handle.meta.run_id,
         "operation": handle.meta.operation,
@@ -3496,10 +3450,9 @@ fn run_view_from_handle(handle: &Arc<RunHandle>) -> Value {
                     object.insert(String::from("runs"), runs.clone());
                 }
             }
-            object.insert(
-                String::from("envelope"),
-                api::envelope_json(&finished.envelope),
-            );
+            let mut envelope = finished.envelope.clone();
+            stamp_envelope_backend(backend, &mut envelope);
+            object.insert(String::from("envelope"), api::envelope_json(&envelope));
         }
     } else if let Some(object) = view.as_object_mut() {
         object.insert(String::from("state"), json!("running"));
@@ -3507,7 +3460,10 @@ fn run_view_from_handle(handle: &Arc<RunHandle>) -> Value {
     view
 }
 
-fn run_view_from_journal(record: &stage_engine::journal::JournalRunRecord) -> Value {
+fn run_view_from_journal(
+    record: &stage_engine::journal::JournalRunRecord,
+    backend: &stage_core::evidence_v2::BackendIdentity,
+) -> Value {
     let operation = if record.op_kind == "stage.test" {
         "tests.run"
     } else {
@@ -3546,6 +3502,10 @@ fn run_view_from_journal(record: &stage_engine::journal::JournalRunRecord) -> Va
             );
             envelope_value = api::envelope_json(&envelope);
         }
+    }
+    if let Ok(mut envelope) = serde_json::from_value::<ErrorEnvelope>(envelope_value.clone()) {
+        stamp_envelope_backend(backend, &mut envelope);
+        envelope_value = api::envelope_json(&envelope);
     }
     let result = outcome
         .and_then(|value| value.get("verdict"))
@@ -3621,7 +3581,7 @@ fn all_run_views(inner: &DaemonInner) -> Vec<Value> {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         for (id, handle) in runs.iter() {
-            by_id.insert(id.clone(), run_view_from_handle(handle));
+            by_id.insert(id.clone(), run_view_from_handle(handle, &inner.backend));
         }
     }
     let journal = Journal::new(inner.roots.journal_path());
@@ -3630,7 +3590,7 @@ fn all_run_views(inner: &DaemonInner) -> Vec<Value> {
             if record.op_kind == "stage.test" || record.op_kind == "runs.start" {
                 by_id
                     .entry(run_id)
-                    .or_insert_with(|| run_view_from_journal(&record));
+                    .or_insert_with(|| run_view_from_journal(&record, &inner.backend));
             }
         }
     }
@@ -3639,19 +3599,6 @@ fn all_run_views(inner: &DaemonInner) -> Vec<Value> {
             by_id
                 .entry(summary.run_id.clone())
                 .or_insert_with(|| run_view_from_bundle(&summary));
-        }
-    }
-    let backend = serde_json::to_value(&inner.backend).unwrap_or(Value::Null);
-    for view in by_id.values_mut() {
-        if let Some(object) = view.as_object_mut() {
-            if let Some(envelope) = object.get_mut("envelope").and_then(Value::as_object_mut) {
-                envelope
-                    .entry(String::from("backend"))
-                    .or_insert_with(|| backend.clone());
-                envelope
-                    .entry(String::from("backend_kind"))
-                    .or_insert_with(|| json!(inner.backend.kind));
-            }
         }
     }
     by_id.into_values().collect()
@@ -4226,7 +4173,9 @@ fn send_subscription_error(
         .and_then(|item| item.details.get("retry_after_ms"))
         .cloned();
     envelope.operation = String::from("events.subscribe");
-    let mut frame = api::envelope_json(&envelope);
+    let mut frame = inner
+        .finalize_response(request.id.clone(), envelope, false)
+        .into_value();
     if let Some(object) = frame.as_object_mut() {
         object.insert(String::from("type"), json!("error"));
         if let Some(retry) = retry_after {

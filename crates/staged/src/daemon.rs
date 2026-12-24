@@ -52,6 +52,41 @@ impl Default for DaemonConfig {
     }
 }
 
+/// Stamped wire response. The inner value is private so responses can only be created
+/// through `DaemonInner::finalize_response`, which attaches the selected backend.
+#[derive(Debug, Clone)]
+pub struct DaemonResponse(Value);
+
+impl DaemonResponse {
+    pub fn as_value(&self) -> &Value {
+        &self.0
+    }
+
+    pub fn into_value(self) -> Value {
+        self.0
+    }
+
+    fn value_mut(&mut self) -> &mut Value {
+        &mut self.0
+    }
+}
+
+pub(crate) fn stamp_backend_map(
+    backend: &BackendIdentity,
+    object: &mut serde_json::Map<String, Value>,
+) {
+    object.insert(
+        String::from("backend"),
+        serde_json::to_value(backend).unwrap_or(Value::Null),
+    );
+    object.insert(String::from("backend_kind"), json!(backend.kind));
+}
+
+pub(crate) fn stamp_envelope_backend(backend: &BackendIdentity, envelope: &mut ErrorEnvelope) {
+    envelope.backend = Some(backend.clone());
+    envelope.backend_kind = Some(backend.kind.clone());
+}
+
 pub struct DaemonInner {
     pub roots: EngineRoots,
     pub factory: PlatformFactory,
@@ -251,8 +286,6 @@ impl Daemon {
                 "pid": std::process::id(),
                 "instance_id": inner.instance_id,
                 "protocol_version": PROTOCOL_VERSION,
-                "backend": inner.backend,
-                "backend_kind": inner.backend.kind,
                 "recovered_operations": recovery.recovered_operations.len(),
                 "recovered_staging": recovery.recovered_staging.len(),
                 "recovery_errors": recovery.errors.len(),
@@ -269,8 +302,6 @@ impl Daemon {
                 )
                 .with_data(json!({
                     "instance_id": inner.instance_id,
-                    "backend": inner.backend,
-                    "backend_kind": inner.backend.kind,
                     "recovery": recovery_value,
                     "tail_recovered": tail_marker.is_some(),
                 })),
@@ -444,7 +475,8 @@ fn accept_loop(
                         None,
                         None,
                     );
-                    let _ignored = write_json_line(&mut stream, &api::envelope_json(&envelope));
+                    let response = inner.finalize_response(request.id.clone(), envelope, false);
+                    let _ignored = write_json_line(&mut stream, response.as_value());
                     continue;
                 }
                 let client_inner = inner.clone();
@@ -561,7 +593,8 @@ fn serve_connection(inner: Arc<DaemonInner>, stream: UnixStream) {
                 None,
                 None,
             );
-            let _ignored = write_json_line(&mut stream, &api::envelope_json(&envelope));
+            let response = inner.finalize_response(None, envelope, false);
+            let _ignored = write_json_line(&mut stream, response.as_value());
             return;
         }
     };
@@ -589,7 +622,8 @@ fn serve_connection(inner: Arc<DaemonInner>, stream: UnixStream) {
             None,
             None,
         );
-        let _ignored = write_json_line(&mut stream, &api::envelope_json(&envelope));
+        let response = inner.finalize_response(None, envelope, false);
+        let _ignored = write_json_line(&mut stream, response.as_value());
         return;
     }
     let Ok(read_stream) = stream.try_clone() else {
@@ -618,7 +652,8 @@ fn serve_connection(inner: Arc<DaemonInner>, stream: UnixStream) {
                     None,
                     None,
                 );
-                let _ignored = write_json_line(&mut writer, &api::envelope_json(&envelope));
+                let response = inner.finalize_response(request.id.clone(), envelope, false);
+                let _ignored = write_json_line(&mut writer, response.as_value());
                 break;
             }
             Err(_) => break,
@@ -643,7 +678,8 @@ fn serve_connection(inner: Arc<DaemonInner>, stream: UnixStream) {
                     None,
                     None,
                 );
-                let _ignored = write_json_line(&mut writer, &api::envelope_json(&envelope));
+                let response = inner.finalize_response(None, envelope, false);
+                let _ignored = write_json_line(&mut writer, response.as_value());
                 break;
             }
         };
@@ -664,7 +700,7 @@ fn serve_connection(inner: Arc<DaemonInner>, stream: UnixStream) {
                     ErrorCode::DaemonProtocolUnsupported,
                     format!("hello handshake is required before operation '{op_name}'"),
                 );
-                let mut envelope = inner.failure_envelope(
+                let envelope = inner.failure_envelope(
                     if op_name.is_empty() {
                         "hello"
                     } else {
@@ -677,8 +713,8 @@ fn serve_connection(inner: Arc<DaemonInner>, stream: UnixStream) {
                     None,
                     None,
                 );
-                envelope.id = request_id;
-                let _ignored = write_json_line(&mut writer, &api::envelope_json(&envelope));
+                let response = inner.finalize_response(request_id, envelope, false);
+                let _ignored = write_json_line(&mut writer, response.as_value());
                 break;
             }
             match api::parse_hello(&value) {
@@ -687,7 +723,7 @@ fn serve_connection(inner: Arc<DaemonInner>, stream: UnixStream) {
                         let error =
                             api::protocol_error(&[PROTOCOL_VERSION], hello.protocol_version);
                         let request = blank_request("hello");
-                        let mut envelope = inner.failure_envelope(
+                        let envelope = inner.failure_envelope(
                             "hello",
                             &request,
                             None,
@@ -696,19 +732,19 @@ fn serve_connection(inner: Arc<DaemonInner>, stream: UnixStream) {
                             None,
                             None,
                         );
-                        envelope.id = request_id;
-                        let _ignored = write_json_line(&mut writer, &api::envelope_json(&envelope));
+                        let response = inner.finalize_response(request_id, envelope, false);
+                        let _ignored = write_json_line(&mut writer, response.as_value());
                         break;
                     }
                     let response = inner.hello_response(request_id);
-                    if !write_json_line(&mut writer, &response) {
+                    if !write_json_line(&mut writer, response.as_value()) {
                         break;
                     }
                     authenticated = true;
                 }
                 Err(error) => {
                     let request = blank_request("hello");
-                    let mut envelope = inner.failure_envelope(
+                    let envelope = inner.failure_envelope(
                         "hello",
                         &request,
                         None,
@@ -717,8 +753,8 @@ fn serve_connection(inner: Arc<DaemonInner>, stream: UnixStream) {
                         None,
                         None,
                     );
-                    envelope.id = request_id;
-                    let _ignored = write_json_line(&mut writer, &api::envelope_json(&envelope));
+                    let response = inner.finalize_response(request_id, envelope, false);
+                    let _ignored = write_json_line(&mut writer, response.as_value());
                     break;
                 }
             }
@@ -732,7 +768,7 @@ fn serve_connection(inner: Arc<DaemonInner>, stream: UnixStream) {
                 } else {
                     &op_name
                 });
-                let mut envelope = inner.failure_envelope(
+                let envelope = inner.failure_envelope(
                     if op_name.is_empty() {
                         "request"
                     } else {
@@ -745,8 +781,8 @@ fn serve_connection(inner: Arc<DaemonInner>, stream: UnixStream) {
                     None,
                     None,
                 );
-                envelope.id = request_id;
-                let _ignored = write_json_line(&mut writer, &api::envelope_json(&envelope));
+                let response = inner.finalize_response(request_id, envelope, false);
+                let _ignored = write_json_line(&mut writer, response.as_value());
                 break;
             }
         };
@@ -762,13 +798,14 @@ fn serve_connection(inner: Arc<DaemonInner>, stream: UnixStream) {
                     None,
                     None,
                 );
-                let _ignored = write_json_line(&mut writer, &api::envelope_json(&envelope));
+                let response = inner.finalize_response(request.id.clone(), envelope, false);
+                let _ignored = write_json_line(&mut writer, response.as_value());
                 break;
             }
         }
         if request.op == "hello" {
             let response = inner.hello_response(request.id.clone());
-            if !write_json_line(&mut writer, &response) {
+            if !write_json_line(&mut writer, response.as_value()) {
                 break;
             }
             continue;
@@ -791,9 +828,10 @@ fn serve_connection(inner: Arc<DaemonInner>, stream: UnixStream) {
                 "wait for in-flight work to finish before retrying",
             );
             error.details = json!({"retry_after_ms": 1000, "limit": max_in_flight});
-            let response =
+            let envelope =
                 inner.failure_envelope(&request.op, &request, None, vec![error], None, None, None);
-            if !write_json_line(&mut writer, &api::envelope_json(&response)) {
+            let response = inner.finalize_response(request.id.clone(), envelope, false);
+            if !write_json_line(&mut writer, response.as_value()) {
                 break;
             }
             continue;
@@ -808,7 +846,7 @@ fn serve_connection(inner: Arc<DaemonInner>, stream: UnixStream) {
             let _guard = InFlightGuard(&inner.in_flight);
             ops::dispatch(&inner, &request, peer_uid)
         };
-        if !write_json_line(&mut writer, &response) {
+        if !write_json_line(&mut writer, response.as_value()) {
             break;
         }
     }
@@ -837,7 +875,32 @@ impl DaemonInner {
         Ok(Engine::new(self.roots.clone(), bundle))
     }
 
-    pub fn hello_response(&self, request_id: Option<String>) -> Value {
+    pub fn finalize_response(
+        &self,
+        request_id: Option<String>,
+        mut envelope: ErrorEnvelope,
+        replayed: bool,
+    ) -> DaemonResponse {
+        stamp_envelope_backend(&self.backend, &mut envelope);
+        envelope.protocol_version = Some(PROTOCOL_VERSION);
+        envelope.id = request_id;
+        if replayed {
+            envelope.replayed = Some(true);
+            for error in &mut envelope.errors {
+                let mut details = error
+                    .details
+                    .as_object()
+                    .cloned()
+                    .unwrap_or_default();
+                details.insert(String::from("status"), json!("failed"));
+                details.insert(String::from("recoverable"), json!(false));
+                error.details = Value::Object(details);
+            }
+        }
+        DaemonResponse(api::envelope_json(&envelope))
+    }
+
+    pub fn hello_response(&self, request_id: Option<String>) -> DaemonResponse {
         let ops = {
             let mut names = vec![String::from("hello")];
             names.extend(api::operation_names().into_iter().map(str::to_owned));
@@ -860,11 +923,9 @@ impl DaemonInner {
             RunContext::new("", "hello"),
             payload_value.clone(),
             CleanupReport::not_required(),
-        )
-        .with_backend(self.backend.clone())
-        .with_protocol(PROTOCOL_VERSION, request_id);
-        let mut value = api::envelope_json(&envelope);
-        if let Some(object) = value.as_object_mut() {
+        );
+        let mut response = self.finalize_response(request_id, envelope, false);
+        if let Some(object) = response.value_mut().as_object_mut() {
             if let Some(payload_obj) = payload_value.as_object() {
                 for (key, item) in payload_obj {
                     if key != "protocol_version" {
@@ -872,34 +933,26 @@ impl DaemonInner {
                     }
                 }
             }
-        }
-        if let Some(object) = value.as_object_mut() {
+            stamp_backend_map(&self.backend, object);
             object.insert(String::from("protocol_version"), json!(PROTOCOL_VERSION));
         }
-        value
+        response
     }
 
     pub fn emit_event(&self, mut event: EventV2) -> Result<EventV2, StageError> {
         let now = self.now();
-        let backend_kind = self.backend.kind.clone();
-        let backend = serde_json::to_value(&self.backend).unwrap_or(Value::Null);
         event.backend = Some(self.backend.clone());
-        match &mut event.data {
-            Value::Object(object) => {
-                object.insert(String::from("backend"), backend);
-                object.insert(String::from("backend_kind"), json!(backend_kind));
-            }
-            Value::Null => {
-                event.data = json!({"backend": backend, "backend_kind": backend_kind});
-            }
+        let mut data_object = match std::mem::take(&mut event.data) {
+            Value::Object(object) => object,
+            Value::Null => serde_json::Map::new(),
             other => {
-                *other = json!({
-                    "value": other.clone(),
-                    "backend": backend,
-                    "backend_kind": backend_kind,
-                });
+                let mut object = serde_json::Map::new();
+                object.insert(String::from("value"), other);
+                object
             }
-        }
+        };
+        stamp_backend_map(&self.backend, &mut data_object);
+        event.data = Value::Object(data_object);
         self.events.append(event, now).map_err(event_log_error)
     }
 
@@ -917,7 +970,6 @@ impl DaemonInner {
         let run_id = run_id.unwrap_or_default();
         let ctx = api::context_for(operation, request, &run_id);
         ErrorEnvelope::success(ctx, result, CleanupReport::not_required())
-            .with_backend(self.backend.clone())
             .with_protocol(PROTOCOL_VERSION, request.id.clone())
     }
 
@@ -974,9 +1026,7 @@ impl DaemonInner {
             ),
             None => ErrorEnvelope::failure(ctx, errors, cleanup, partial_state),
         };
-        envelope
-            .with_backend(self.backend.clone())
-            .with_protocol(PROTOCOL_VERSION, request.id.clone())
+        envelope.with_protocol(PROTOCOL_VERSION, request.id.clone())
     }
 
     pub fn error_envelope(
