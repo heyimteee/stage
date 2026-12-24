@@ -18,10 +18,11 @@ pub use config::{
     read_root_file_metadata, IdentityConfig, InstallConfig, RootFileMetadata,
 };
 pub use plan::{
-    check_privileged_invocation, plan_for_verb, plan_install, plan_status, plan_uninstall,
-    InstallFileSpec, InstallPlan, InstallPlanStep, InstallVerb,
+    check_privileged_invocation, plan_for_verb, plan_install, plan_install_with_hashes,
+    plan_status, plan_uninstall, InstallFileSpec, InstallPlan, InstallPlanStep, InstallVerb,
 };
 pub use runtime::{
-    check_layout_file, check_layout_trust, execute_install, execute_status, execute_uninstall,
-    verify_plan_files, StatusReport,
+    check_layout_file, check_layout_trust, check_layout_trust_with_verifier,
+    create_private_staging_dir, execute_install, execute_status, execute_uninstall,
+    remove_staging_dir, verify_install_trust, verify_plan_files, StatusReport,
 };

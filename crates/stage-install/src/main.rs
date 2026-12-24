@@ -227,37 +227,51 @@ fn run(cli: &Cli) -> Result<Value, StageError> {
     }
     let clock: Arc<dyn stage_engine::platform::Clock> = Arc::new(SystemClock);
     let runner = Arc::new(SystemProcessRunner::new(clock));
-    let verifier = MacSignatureVerifier::new(runner.clone(), std::env::temp_dir());
-    match verb {
-        InstallVerb::InstallHelper => {
-            plan_preflight_plan(&config, &current_exe, verb)?;
-            execute_install(&config, &current_exe, bootstrap, &verifier, runner.as_ref())
-        }
-        InstallVerb::UninstallHelper => {
-            plan_preflight_plan(&config, &current_exe, verb)?;
-            execute_uninstall(&config, &verifier, runner.as_ref())
-        }
-        InstallVerb::Status => {
-            let report = execute_status(&config, &current_exe, &verifier, runner.as_ref());
-            if report.healthy() {
-                serde_json::to_value(&report).map_err(|error| {
-                    StageError::new(
-                        ErrorCode::HarnessInternalError,
-                        Phase::Report,
-                        format!("serialize installer status: {error}"),
-                    )
-                })
-            } else {
-                let mut error = report.first_error().unwrap_or_else(|| {
-                    StageError::new(
-                        ErrorCode::PolicyHelperIdentityMismatch,
-                        Phase::Preflight,
-                        "installer status is unhealthy",
-                    )
-                });
-                error.details["report"] = serde_json::to_value(&report).unwrap_or(Value::Null);
-                Err(error)
+    let temp_root = stage_install::create_private_staging_dir(&config, "verify")?;
+    let verifier = MacSignatureVerifier::new(runner.clone(), temp_root.clone());
+    let result = (|| -> Result<Value, StageError> {
+        match verb {
+            InstallVerb::InstallHelper => {
+                plan_preflight_plan(&config, &current_exe, verb)?;
+                execute_install(&config, &current_exe, bootstrap, &verifier, runner.as_ref())
             }
+            InstallVerb::UninstallHelper => {
+                plan_preflight_plan(&config, &current_exe, verb)?;
+                execute_uninstall(&config, &verifier, runner.as_ref())
+            }
+            InstallVerb::Status => {
+                let report = execute_status(&config, &current_exe, &verifier, runner.as_ref());
+                if report.healthy() {
+                    serde_json::to_value(&report).map_err(|error| {
+                        StageError::new(
+                            ErrorCode::HarnessInternalError,
+                            Phase::Report,
+                            format!("serialize installer status: {error}"),
+                        )
+                    })
+                } else {
+                    let mut error = report.first_error().unwrap_or_else(|| {
+                        StageError::new(
+                            ErrorCode::PolicyHelperIdentityMismatch,
+                            Phase::Preflight,
+                            "installer status is unhealthy",
+                        )
+                    });
+                    error.details["report"] = serde_json::to_value(&report).unwrap_or(Value::Null);
+                    Err(error)
+                }
+            }
+        }
+    })();
+    let cleanup = stage_install::remove_staging_dir(&temp_root);
+    match (result, cleanup) {
+        (Ok(value), Ok(())) => Ok(value),
+        (Err(error), Ok(())) => Err(error),
+        (Ok(_), Err(cleanup_error)) => Err(cleanup_error),
+        (Err(error), Err(cleanup_error)) => {
+            let mut combined = error;
+            combined.details["temp_cleanup_error"] = serde_json::json!(cleanup_error.message);
+            Err(combined)
         }
     }
 }

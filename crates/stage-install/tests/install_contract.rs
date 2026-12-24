@@ -74,17 +74,24 @@ impl Drop for TempRoot {
 }
 
 fn fixture_config(root: &Path) -> InstallConfig {
+    let helper_source = root.join("built/stage-helper");
+    std::fs::create_dir_all(helper_source.parent().unwrap()).unwrap();
+    if !helper_source.exists() {
+        std::fs::write(&helper_source, b"helper-binary").unwrap();
+    }
     let config = InstallConfig {
         schema_version: 1,
         owner: String::from("operator"),
         owner_uid: 502,
-        installer_path: PathBuf::from("/usr/local/libexec/stage-install"),
-        helper_source: root.join("built/stage-helper"),
-        helper_dest: PathBuf::from("/Library/PrivilegedHelperTools/stage-helper"),
+        installer_path: PathBuf::from("/Library/PrivilegedHelperTools/io.stage/stage-install"),
+        helper_source,
+        helper_dest: PathBuf::from("/Library/PrivilegedHelperTools/io.stage/stage-helper"),
         helper_label: String::from("io.stage.helper"),
         helper_plist_path: PathBuf::from("/Library/LaunchDaemons/io.stage.helper.plist"),
         sudoers_path: PathBuf::from("/etc/sudoers.d/stage-install"),
-        trust_anchor_path: PathBuf::from("/Library/Application Support/Stage/trust.json"),
+        trust_anchor_path: PathBuf::from("/Library/PrivilegedHelperTools/io.stage/trust.json"),
+        installer_identifier: String::from("stage-install"),
+        helper_identifier: String::from("stage-helper"),
         identity: IdentityConfig {
             name: String::from("Stage Local Signing"),
             certificate_sha256: CERT.to_owned(),
@@ -117,13 +124,9 @@ fn write_config(root: &TempRoot, config: &InstallConfig) -> PathBuf {
 fn install_plan_renders_files_modes_owners_labels_sudoers_and_shell_free_steps() {
     let root = TempRoot::new("plan-install");
     let config = fixture_config(&root);
-    let plan = plan_for_verb(
-        &config,
-        Path::new("/tmp/build/stage-install"),
-        InstallVerb::InstallHelper,
-        true,
-    )
-    .unwrap();
+    let installer_source = root.join("built/stage-install");
+    std::fs::write(&installer_source, b"installer-binary").unwrap();
+    let plan = plan_for_verb(&config, &installer_source, InstallVerb::InstallHelper, true).unwrap();
     assert_eq!(plan.verb, "install-helper");
     assert_eq!(plan.owner, "operator");
     assert_eq!(plan.owner_uid, 502);
@@ -131,7 +134,7 @@ fn install_plan_renders_files_modes_owners_labels_sudoers_and_shell_free_steps()
     assert_eq!(plan.files.len(), 6);
     let sudoers = plan.sudoers_drop_in.as_ref().unwrap();
     assert!(sudoers.contains(
-        "operator ALL=(root) NOPASSWD: /usr/local/libexec/stage-install install-helper, /usr/local/libexec/stage-install uninstall-helper, /usr/local/libexec/stage-install status"
+        "operator ALL=(root) NOPASSWD: /Library/PrivilegedHelperTools/io.stage/stage-install install-helper, /Library/PrivilegedHelperTools/io.stage/stage-install uninstall-helper, /Library/PrivilegedHelperTools/io.stage/stage-install status"
     ));
     assert!(!sudoers.contains("ALL=(root) ALL"));
     assert!(!sudoers.contains("NOPASSWD: ALL"));
@@ -147,7 +150,8 @@ fn install_plan_renders_files_modes_owners_labels_sudoers_and_shell_free_steps()
             assert_eq!(spec.mode, "0644");
             let plist = spec.contents.as_ref().unwrap();
             assert!(plist.contains("<string>io.stage.helper</string>"));
-            assert!(plist.contains("<string>/Library/PrivilegedHelperTools/stage-helper</string>"));
+            assert!(plist
+                .contains("<string>/Library/PrivilegedHelperTools/io.stage/stage-helper</string>"));
         }
         if spec.path == config.helper_dest || spec.path == config.installer_path {
             assert_eq!(spec.mode, "0555");
@@ -211,9 +215,11 @@ fn install_plan_renders_files_modes_owners_labels_sudoers_and_shell_free_steps()
 fn uninstall_and_status_plans_render_scoped_removal_and_checks() {
     let root = TempRoot::new("plan-other");
     let config = fixture_config(&root);
+    let installer_source = root.join("built/stage-install");
+    std::fs::write(&installer_source, b"installer-binary").unwrap();
     let uninstall = plan_for_verb(
         &config,
-        Path::new("/tmp/build/stage-install"),
+        &installer_source,
         InstallVerb::UninstallHelper,
         true,
     )
@@ -242,13 +248,7 @@ fn uninstall_and_status_plans_render_scoped_removal_and_checks() {
         .iter()
         .any(|step| step.id == "verify-removed" && step.kind == "verify"));
 
-    let status = plan_for_verb(
-        &config,
-        Path::new("/tmp/build/stage-install"),
-        InstallVerb::Status,
-        true,
-    )
-    .unwrap();
+    let status = plan_for_verb(&config, &installer_source, InstallVerb::Status, true).unwrap();
     assert_eq!(status.verb, "status");
     assert!(status
         .steps
@@ -295,7 +295,9 @@ fn installer_cli_plan_works_unprivileged_and_execute_refuses_non_root() {
     assert!(envelope["result"]["sudoers_drop_in"]
         .as_str()
         .unwrap()
-        .contains("NOPASSWD: /usr/local/libexec/stage-install install-helper"));
+        .contains(
+            "NOPASSWD: /Library/PrivilegedHelperTools/io.stage/stage-install install-helper"
+        ));
     assert!(envelope["result"]["bootstrap_command"]
         .as_str()
         .unwrap()
@@ -359,6 +361,12 @@ fn config_validation_identity_and_root_owned_binary_checks_fail_closed() {
         duplicate.validate().unwrap_err().code,
         ErrorCode::ConfigUsageInvalid
     );
+    let mut usr_local = config.clone();
+    usr_local.installer_path = PathBuf::from("/usr/local/bin/stage-install");
+    assert_eq!(
+        usr_local.validate().unwrap_err().code,
+        ErrorCode::ConfigUsageInvalid
+    );
     let mut bad_cert = config.clone();
     bad_cert.identity.certificate_sha256 = String::from("deadbeef");
     assert_eq!(
@@ -388,7 +396,7 @@ fn config_validation_identity_and_root_owned_binary_checks_fail_closed() {
         is_regular_file: true,
         is_symlink: false,
     };
-    let path = Path::new("/usr/local/libexec/stage-install");
+    let path = Path::new("/Library/PrivilegedHelperTools/io.stage/stage-install");
     assert!(check_root_owned_file(path, &good, Some(0o555)).is_ok());
     let not_root = RootFileMetadata {
         uid: 502,
@@ -428,4 +436,192 @@ fn config_validation_identity_and_root_owned_binary_checks_fail_closed() {
         Some(0o644)
     )
     .is_ok());
+}
+
+#[test]
+fn plan_refuses_unreadable_sources_layout_digest_and_unsafe_ancestors() {
+    let root = TempRoot::new("source-errors");
+    let config = fixture_config(&root);
+    let installer_source = root.join("built/stage-install");
+    std::fs::write(&installer_source, b"installer-binary").unwrap();
+    let plan = plan_for_verb(&config, &installer_source, InstallVerb::InstallHelper, true).unwrap();
+    let layout_text = config.layout_json().unwrap();
+    let layout_digest = stage_core::evidence_v2::sha256_hex(layout_text.as_bytes());
+    assert_eq!(
+        plan.trust_anchor.layout_sha256.as_deref(),
+        Some(layout_digest.as_str()),
+        "trust anchor pins the layout digest"
+    );
+    assert_eq!(plan.trust_anchor.certificate_sha256, CERT);
+
+    let mut missing_helper = config.clone();
+    missing_helper.helper_source = root.join("built/missing-helper");
+    assert_eq!(
+        plan_for_verb(
+            &missing_helper,
+            &installer_source,
+            InstallVerb::InstallHelper,
+            true,
+        )
+        .unwrap_err()
+        .code,
+        ErrorCode::HostIoError
+    );
+    let missing_installer = config.clone();
+    let missing_installer_path = root.join("built/missing-installer");
+    assert_eq!(
+        plan_for_verb(
+            &missing_installer,
+            &missing_installer_path,
+            InstallVerb::InstallHelper,
+            true,
+        )
+        .unwrap_err()
+        .code,
+        ErrorCode::HostIoError
+    );
+    let mut usr_local = config.clone();
+    usr_local.helper_dest = PathBuf::from("/usr/local/libexec/io.stage/stage-helper");
+    assert_eq!(
+        usr_local.validate().unwrap_err().code,
+        ErrorCode::ConfigUsageInvalid
+    );
+    #[cfg(not(target_os = "macos"))]
+    {
+        let mut through_symlink = config.clone();
+        through_symlink.installer_path = PathBuf::from("/bin/stage-install");
+        assert_eq!(
+            through_symlink.validate().unwrap_err().code,
+            ErrorCode::ConfigUsageInvalid,
+            "symlinked ancestors must be refused"
+        );
+    }
+}
+
+#[test]
+fn ancestor_checks_reject_non_root_writable_symlinked_and_missing_ancestors() {
+    use stage_install::config::verify_path_ancestors;
+
+    let root = TempRoot::new("ancestors");
+    let under_temp = root.join("io.stage/stage-install");
+    // Temp root is owned by the test uid (not root): refused even when the leaf is missing.
+    assert_eq!(
+        verify_path_ancestors("installer_path", &under_temp, false)
+            .unwrap_err()
+            .code,
+        ErrorCode::ConfigUsageInvalid
+    );
+    assert_eq!(
+        verify_path_ancestors("installer_path", &under_temp, true)
+            .unwrap_err()
+            .code,
+        ErrorCode::ConfigUsageInvalid
+    );
+    // A symlinked ancestor (/bin -> /usr/bin on Linux) is refused before any side effect.
+    assert_eq!(
+        verify_path_ancestors("installer_path", Path::new("/bin/stage-install"), false)
+            .unwrap_err()
+            .code,
+        ErrorCode::ConfigUsageInvalid
+    );
+    // Missing root-owned ancestry is refused when ancestors are required.
+    assert_eq!(
+        verify_path_ancestors(
+            "installer_path",
+            Path::new("/nonexistent-stage-root-7f2c/stage-install/io.stage/stage-install"),
+            true
+        )
+        .unwrap_err()
+        .code,
+        ErrorCode::ConfigUsageInvalid
+    );
+    // /usr/local is explicitly rejected for any artifact path.
+    for path in [
+        Path::new("/usr/local/bin/stage-install"),
+        Path::new("/usr/local/libexec/io.stage/stage-helper"),
+    ] {
+        assert_eq!(
+            verify_path_ancestors("installer_path", path, false)
+                .unwrap_err()
+                .code,
+            ErrorCode::ConfigUsageInvalid
+        );
+    }
+}
+
+#[test]
+fn staged_plan_pins_single_read_hashes_while_plan_rereads_sources() {
+    let root = TempRoot::new("toctou-hash");
+    let config = fixture_config(&root);
+    let installer_source = root.join("built/stage-install");
+    std::fs::write(&installer_source, b"installer-original").unwrap();
+    let helper_bytes = std::fs::read(&config.helper_source).unwrap();
+    let installer_sha = stage_core::evidence_v2::sha256_hex(b"installer-original");
+    let helper_sha = stage_core::evidence_v2::sha256_hex(&helper_bytes);
+    let staged_plan = stage_install::plan_install_with_hashes(
+        &config,
+        &installer_source,
+        &installer_sha,
+        &helper_sha,
+        false,
+    )
+    .unwrap();
+    let installer_spec = staged_plan
+        .files
+        .iter()
+        .find(|spec| spec.path == config.installer_path)
+        .unwrap();
+    assert_eq!(
+        installer_spec.sha256.as_deref(),
+        Some(installer_sha.as_str())
+    );
+
+    // Replacing the source after bytes were staged cannot change the pinned install digest.
+    std::fs::write(&installer_source, b"installer-replaced").unwrap();
+    let still_staged = stage_install::plan_install_with_hashes(
+        &config,
+        &installer_source,
+        &installer_sha,
+        &helper_sha,
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        still_staged
+            .files
+            .iter()
+            .find(|spec| spec.path == config.installer_path)
+            .and_then(|spec| spec.sha256.as_deref()),
+        Some(installer_sha.as_str())
+    );
+    // A fresh plan re-reads and would install different bytes only after re-verifying signatures.
+    let reread =
+        plan_for_verb(&config, &installer_source, InstallVerb::InstallHelper, true).unwrap();
+    assert_ne!(
+        reread
+            .files
+            .iter()
+            .find(|spec| spec.path == config.installer_path)
+            .and_then(|spec| spec.sha256.as_deref()),
+        Some(installer_sha.as_str())
+    );
+}
+
+#[test]
+fn identifiers_must_be_non_empty_safe_signing_names() {
+    let root = TempRoot::new("identifiers");
+    let config = fixture_config(&root);
+    for mutate in [
+        |config: &mut InstallConfig| config.installer_identifier.clear(),
+        |config: &mut InstallConfig| config.helper_identifier = String::from("bad identifier"),
+        |config: &mut InstallConfig| config.helper_identifier = String::from("bad/slash"),
+        |config: &mut InstallConfig| config.installer_identifier = "x".repeat(129),
+    ] {
+        let mut bad = config.clone();
+        mutate(&mut bad);
+        assert_eq!(
+            bad.validate().unwrap_err().code,
+            ErrorCode::ConfigUsageInvalid
+        );
+    }
 }

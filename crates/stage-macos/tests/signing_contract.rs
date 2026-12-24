@@ -158,6 +158,8 @@ fn wrong_identity_or_requirement_is_rejected() {
         identity_name: Some(IDENTITY.to_owned()),
         designated_requirement: None,
         certificate_sha256: vec![CERT_A.to_owned()],
+        cdhash: Some(String::from("1111111111111111111111111111111111111111")),
+        requirement_verified: false,
         failure: None,
     };
     let verifier = FakeVerifier {
@@ -167,7 +169,7 @@ fn wrong_identity_or_requirement_is_rejected() {
     let error = policy()
         .verify(&verifier, Path::new("/bin/missing-req"))
         .unwrap_err();
-    assert_eq!(error.details["reason"], "designated_requirement_missing");
+    assert_eq!(error.details["reason"], "designated_requirement_mismatch");
     let error = TrustAnchor::new(IDENTITY, "not-a-sha", REQUIREMENT).unwrap_err();
     assert_eq!(error.code, ErrorCode::PolicyHelperIdentityMismatch);
     assert_eq!(error.details["reason"], "invalid_certificate_sha256");
@@ -175,7 +177,7 @@ fn wrong_identity_or_requirement_is_rejected() {
 
 #[test]
 fn observed_macos_codesign_output_parses_into_metadata_and_requirement() {
-    let text = "Executable=/bin/stage-helper\nIdentifier=stage-helper\nFormat=Mach-O thin (arm64)\nCodeDirectory v=20500 size=1 flags=0x10000(runtime) hashes=1\nSignature size=1\nAuthority=Stage Local Signing\nAuthority=Local Root\nTeamIdentifier=not set\nSealed Resources=none\nInternal requirements count=1 size=1\n";
+    let text = "Executable=/bin/stage-helper\nIdentifier=stage-helper\nFormat=Mach-O thin (arm64)\nCodeDirectory v=20500 size=1 flags=0x10000(runtime) hashes=1\nSignature size=1\nAuthority=Stage Local Signing\nAuthority=Local Root\nTeamIdentifier=not set\nSealed Resources=none\nInternal requirements count=1 size=1\nCDHash=abcdef0123456789abcdef0123456789abcdef01\n";
     let metadata = parse_codesign_metadata(text);
     assert_eq!(metadata.identifier.as_deref(), Some("stage-helper"));
     assert_eq!(
@@ -183,10 +185,74 @@ fn observed_macos_codesign_output_parses_into_metadata_and_requirement() {
         Some("Stage Local Signing")
     );
     assert_eq!(metadata.authorities.len(), 2);
+    assert_eq!(
+        metadata.cdhash.as_deref(),
+        Some("abcdef0123456789abcdef0123456789abcdef01")
+    );
     let requirement = "designated => identifier \"stage-helper\" and certificate leaf = H\"abc\"\n";
     assert_eq!(
         parse_designated_requirement(requirement).as_deref(),
         Some(REQUIREMENT)
     );
     assert!(parse_designated_requirement("no requirement here").is_none());
+}
+
+#[test]
+fn policy_checks_identifier_and_cdhash_not_only_requirement_text() {
+    let record = record_valid();
+    let expected_cd = record.cdhash.clone().unwrap();
+    let verifier = FakeVerifier {
+        records: BTreeMap::new(),
+    }
+    .with("/bin/stage-helper", record.clone());
+    let ok = policy()
+        .verify_expected(
+            &verifier,
+            Path::new("/bin/stage-helper"),
+            Some("stage-helper"),
+            Some(&expected_cd),
+        )
+        .unwrap();
+    assert_eq!(ok.identifier.as_deref(), Some("stage-helper"));
+
+    let err = policy()
+        .verify_expected(
+            &verifier,
+            Path::new("/bin/stage-helper"),
+            Some("other-identifier"),
+            Some(&expected_cd),
+        )
+        .unwrap_err();
+    assert_eq!(err.details["reason"], "identifier_mismatch");
+    let err = policy()
+        .verify_expected(
+            &verifier,
+            Path::new("/bin/stage-helper"),
+            Some("stage-helper"),
+            Some("ffffffffffffffffffffffffffffffffffffffff"),
+        )
+        .unwrap_err();
+    assert_eq!(err.details["reason"], "cdhash_mismatch");
+
+    let mut no_cd = record.clone();
+    no_cd.cdhash = None;
+    let verifier = FakeVerifier {
+        records: BTreeMap::new(),
+    }
+    .with("/bin/no-cd", no_cd);
+    let err = policy()
+        .verify(&verifier, Path::new("/bin/no-cd"))
+        .unwrap_err();
+    assert_eq!(err.details["reason"], "missing_cdhash");
+
+    let mut no_id = record;
+    no_id.identifier = None;
+    let verifier = FakeVerifier {
+        records: BTreeMap::new(),
+    }
+    .with("/bin/no-id", no_id);
+    let err = policy()
+        .verify(&verifier, Path::new("/bin/no-id"))
+        .unwrap_err();
+    assert_eq!(err.details["reason"], "missing_identifier");
 }

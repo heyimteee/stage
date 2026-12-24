@@ -103,8 +103,14 @@ fn xml_escape(text: &str) -> String {
         .replace('"', "&quot;")
 }
 
-fn source_sha256(path: &Path) -> Option<String> {
-    std::fs::read(path).ok().map(|bytes| sha256_hex(&bytes))
+fn source_sha256(path: &Path) -> Result<String, StageError> {
+    let bytes = std::fs::read(path).map_err(|error| {
+        plan_error(
+            ErrorCode::HostIoError,
+            format!("read install source {}: {error}", path.display()),
+        )
+    })?;
+    Ok(sha256_hex(&bytes))
 }
 
 fn file_mode(mode: &str) -> Result<u32, StageError> {
@@ -241,6 +247,24 @@ pub fn plan_install(
     installer_source: &Path,
     dry_run: bool,
 ) -> Result<InstallPlan, StageError> {
+    let installer_sha = source_sha256(installer_source)?;
+    let helper_sha = source_sha256(&config.helper_source)?;
+    plan_install_with_hashes(
+        config,
+        installer_source,
+        &installer_sha,
+        &helper_sha,
+        dry_run,
+    )
+}
+
+pub fn plan_install_with_hashes(
+    config: &InstallConfig,
+    installer_source: &Path,
+    installer_sha: &str,
+    helper_sha: &str,
+    dry_run: bool,
+) -> Result<InstallPlan, StageError> {
     config.validate()?;
     let installer_source_text = installer_source.to_string_lossy();
     if !installer_source.is_absolute() {
@@ -249,12 +273,13 @@ pub fn plan_install(
             "installer source path must be absolute",
         ));
     }
-    let anchor = config.trust_anchor()?;
+    let layout_path = layout_path_for_installer(&config.installer_path);
+    let layout_text = config.layout_json()?;
+    let layout_digest = sha256_hex(layout_text.as_bytes());
+    let anchor = config.trust_anchor()?.with_layout_sha256(&layout_digest)?;
     let sudoers = config.sudoers_content()?;
     let sudoers_temp = config.sudoers_temp_path()?;
-    let layout_path = layout_path_for_installer(&config.installer_path);
     let anchor_text = anchor_json(&anchor)?;
-    let layout_text = config.layout_json()?;
     let plist = plist_xml(config);
 
     let installer_spec = InstallFileSpec {
@@ -264,7 +289,7 @@ pub fn plan_install(
         group: String::from("wheel"),
         source: Some(installer_source.to_path_buf()),
         contents: None,
-        sha256: source_sha256(installer_source),
+        sha256: Some(installer_sha.to_owned()),
     };
     let helper_spec = InstallFileSpec {
         path: config.helper_dest.clone(),
@@ -273,7 +298,7 @@ pub fn plan_install(
         group: String::from("wheel"),
         source: Some(config.helper_source.clone()),
         contents: None,
-        sha256: source_sha256(&config.helper_source),
+        sha256: Some(helper_sha.to_owned()),
     };
     let trust_spec = InstallFileSpec {
         path: config.trust_anchor_path.clone(),
@@ -333,8 +358,9 @@ pub fn plan_install(
         "verify-helper-signature",
         "verify-signature",
         format!(
-            "verify helper signature satisfies pinned Stage identity '{}' and designated requirement",
-            anchor.identity_name
+            "verify helper signature satisfies pinned identity '{}' (identifier '{}', designated requirement, CDHash)",
+            anchor.identity_name,
+            config.helper_identifier
         ),
         true,
     );
@@ -345,8 +371,10 @@ pub fn plan_install(
         "verify-installer-signature",
         "verify-signature",
         format!(
-            "verify installer source '{}' satisfies pinned Stage identity '{}'",
-            installer_source_text, anchor.identity_name
+            "verify installer source '{}' satisfies pinned identity '{}' (identifier '{}', designated requirement, CDHash)",
+            installer_source_text,
+            anchor.identity_name,
+            config.installer_identifier
         ),
         true,
     );
@@ -740,6 +768,18 @@ pub fn plan_status(config: &InstallConfig, dry_run: bool) -> Result<InstallPlan,
         check.in_process = Some(String::from("check_file"));
         steps.push(check);
     }
+    let mut check_installer_signature = step(
+        "check-installer-signature",
+        "verify-signature",
+        format!(
+            "installer satisfies pinned identity '{}' (identifier '{}', designated requirement, CDHash)",
+            anchor.identity_name, config.installer_identifier
+        ),
+        false,
+    );
+    check_installer_signature.target_path = Some(config.installer_path.clone());
+    check_installer_signature.in_process = Some(String::from("verify_signature"));
+    steps.push(check_installer_signature);
     let mut check_signature = step(
         "check-helper-signature",
         "verify-signature",

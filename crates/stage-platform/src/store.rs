@@ -113,6 +113,90 @@ fn ensure_private_dir_inner(path: &Path, class: DurableWriteClass) -> Result<(),
     Ok(())
 }
 
+/// Create a private 0700 directory and verify it is a real directory owned by `expected_uid`
+/// with no group/other access. Existing paths are validated without chmodding.
+pub fn create_private_dir_checked(path: &Path, expected_uid: u32) -> Result<(), StageError> {
+    durable::tag(
+        "store.create_private_dir_checked",
+        DurableWriteClass::Authoritative,
+        create_private_dir_checked_inner(path, expected_uid),
+    )
+}
+
+fn create_private_dir_checked_inner(path: &Path, expected_uid: u32) -> Result<(), StageError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                return Err(io_error(
+                    "create checked private directory",
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("'{}' is not a real directory", path.display()),
+                    ),
+                ));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::{MetadataExt, PermissionsExt};
+                if metadata.uid() != expected_uid || metadata.permissions().mode() & 0o777 != 0o700
+                {
+                    return Err(io_error(
+                        "checked private directory ownership/mode",
+                        std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            format!(
+                                "'{}' must be mode 0700 owned by uid {expected_uid} (found {:o} uid {})",
+                                path.display(),
+                                metadata.permissions().mode() & 0o777,
+                                metadata.uid()
+                            ),
+                        ),
+                    ));
+                }
+            }
+            Ok(())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let parent = path.parent().ok_or_else(|| {
+                io_error(
+                    "create checked private directory",
+                    std::io::Error::new(std::io::ErrorKind::InvalidInput, "path has no parent"),
+                )
+            })?;
+            create_private_dir(path)
+                .map_err(|error| io_error("create private directory", error))?;
+            if let Ok(meta) = std::fs::symlink_metadata(path) {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+                    if meta.uid() != expected_uid || meta.permissions().mode() & 0o777 != 0o700 {
+                        return Err(io_error(
+                            "created private directory ownership",
+                            std::io::Error::new(
+                                std::io::ErrorKind::PermissionDenied,
+                                format!(
+                                    "'{}' must be mode 0700 owned by uid {expected_uid}",
+                                    path.display()
+                                ),
+                            ),
+                        ));
+                    }
+                }
+            }
+            if !parent.as_os_str().is_empty() {
+                dir_sync(parent)?;
+            }
+            durable::observe(
+                "store.create_private_dir_checked",
+                DurableWriteClass::Authoritative,
+            )
+            .map_err(|error| io_error("create checked private directory", error))?;
+            Ok(())
+        }
+        Err(error) => Err(io_error("stat private directory", error)),
+    }
+}
+
 /// Atomically replace a private state file with `bytes`, ensuring private parents and 0600.
 pub fn write_atomic_private(path: &Path, bytes: &[u8], mode: u32) -> Result<(), StageError> {
     durable::tag(
@@ -525,6 +609,7 @@ fn open_lock_file_inner(path: &Path) -> Result<File, StageError> {
 #[doc(hidden)]
 pub const DURABLE_PRIMITIVES: &[&str] = &[
     "ensure_private_dir_inner",
+    "create_private_dir_checked_inner",
     "write_atomic_private_inner",
     "write_atomic_user_inner",
     "append_bytes_private_inner",

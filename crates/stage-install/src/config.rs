@@ -38,6 +38,8 @@ pub struct InstallConfig {
     pub helper_plist_path: PathBuf,
     pub sudoers_path: PathBuf,
     pub trust_anchor_path: PathBuf,
+    pub installer_identifier: String,
+    pub helper_identifier: String,
     pub identity: IdentityConfig,
 }
 
@@ -107,6 +109,108 @@ fn sudoers_safe_path(path: &str) -> bool {
             .all(|ch| ch.is_ascii_graphic() && !matches!(ch, ',' | ':' | '=' | '\\' | '#' | '"'))
 }
 
+fn validate_identifier(name: &str, value: &str) -> Result<(), StageError> {
+    if value.is_empty()
+        || value.len() > 128
+        || !value
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_'))
+    {
+        return Err(config_error(format!(
+            "{name} must be a non-empty signing identifier ([A-Za-z0-9._-]+)"
+        )));
+    }
+    Ok(())
+}
+
+fn reject_non_root_install_root(name: &str, path: &Path) -> Result<(), StageError> {
+    let text = path.to_string_lossy();
+    for denied in [
+        "/usr/local",
+        "/usr/local/",
+        "/Users/",
+        "/home/",
+        "/tmp/",
+        "/private/tmp/",
+        "/var/folders/",
+    ] {
+        if text == denied.trim_end_matches('/') || text.starts_with(denied) {
+            return Err(config_error(format!(
+                "{name} must live under a root-only system tree, not '{text}'"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Validate every existing component of an artifact's ancestry with lstat: real directories
+/// (symlinks refused), root-owned, and not group/other writable. Missing trailing components are
+/// allowed only when `require_ancestors` is false (plan/bootstrap validates before creating them).
+pub fn verify_path_ancestors(
+    name: &str,
+    path: &Path,
+    require_ancestors: bool,
+) -> Result<(), StageError> {
+    reject_non_root_install_root(name, path)?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| config_error(format!("{name} must have a parent directory")))?;
+    let mut ancestors: Vec<PathBuf> = Vec::new();
+    let mut current = Some(parent.to_path_buf());
+    while let Some(dir) = current {
+        ancestors.push(dir.clone());
+        if dir == Path::new("/") {
+            break;
+        }
+        let Some(next) = dir.parent() else { break };
+        if next == dir {
+            break;
+        }
+        current = Some(next.to_path_buf());
+    }
+    ancestors.reverse();
+    for dir in ancestors {
+        match std::fs::symlink_metadata(&dir) {
+            Ok(metadata) => {
+                if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                    return Err(config_error(format!(
+                        "{name} ancestor '{}' must be a real directory (symlink refused)",
+                        dir.display()
+                    )));
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+                    if metadata.uid() != 0 || metadata.permissions().mode() & 0o022 != 0 {
+                        return Err(config_error(format!(
+                            "{name} ancestor '{}' must be root-owned and not group/world writable (uid {}, mode {:04o})",
+                            dir.display(),
+                            metadata.uid(),
+                            metadata.permissions().mode() & 0o777
+                        )));
+                    }
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if require_ancestors {
+                    return Err(config_error(format!(
+                        "{name} ancestor '{}' is missing",
+                        dir.display()
+                    )));
+                }
+                break;
+            }
+            Err(error) => {
+                return Err(config_error(format!(
+                    "stat {name} ancestor '{}': {error}",
+                    dir.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 impl InstallConfig {
     pub fn validate(&self) -> Result<(), StageError> {
         if self.schema_version != INSTALL_CONFIG_SCHEMA_VERSION {
@@ -131,6 +235,17 @@ impl InstallConfig {
         validate_absolute_path("helper_plist_path", &self.helper_plist_path)?;
         validate_absolute_path("sudoers_path", &self.sudoers_path)?;
         validate_absolute_path("trust_anchor_path", &self.trust_anchor_path)?;
+        validate_identifier("installer_identifier", &self.installer_identifier)?;
+        validate_identifier("helper_identifier", &self.helper_identifier)?;
+        for (name, path) in [
+            ("installer_path", &self.installer_path),
+            ("helper_dest", &self.helper_dest),
+            ("helper_plist_path", &self.helper_plist_path),
+            ("sudoers_path", &self.sudoers_path),
+            ("trust_anchor_path", &self.trust_anchor_path),
+        ] {
+            verify_path_ancestors(name, path, false)?;
+        }
         let targets = [
             self.installer_path.as_path(),
             self.helper_dest.as_path(),

@@ -1,18 +1,26 @@
-use std::path::Path;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use stage_core::error::{ErrorCode, Phase, StageError};
 use stage_core::evidence_v2::sha256_hex;
-use stage_macos::process::ProcessRunner;
-use stage_macos::signing::{SignatureVerifier, SignedArtifactPolicy, TrustAnchor};
+use stage_engine::platform::SystemClock;
+use stage_macos::process::{ProcessRunner, SystemProcessRunner};
+use stage_macos::signing::{
+    MacSignatureVerifier, SignatureRecord, SignatureVerifier, SignedArtifactPolicy, TrustAnchor,
+};
 
 use crate::config::{
     check_root_owned_file, check_root_owned_path, layout_path_for_installer,
-    read_root_file_metadata, InstallConfig, RootFileMetadata,
+    read_root_file_metadata, verify_path_ancestors, InstallConfig,
 };
 use crate::plan::{InstallFileSpec, InstallPlan};
+
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StatusCheck {
@@ -40,7 +48,10 @@ impl StatusReport {
 
     pub fn first_error(&self) -> Option<StageError> {
         let failed = self.checks.iter().find(|check| !check.ok)?;
-        let code = if failed.id.contains("signature") || failed.id.contains("trust") {
+        let code = if failed.id.contains("signature")
+            || failed.id.contains("trust")
+            || failed.id.contains("layout")
+        {
             ErrorCode::PolicyHelperIdentityMismatch
         } else {
             ErrorCode::HostIoError
@@ -151,45 +162,22 @@ fn run_step_command(
 }
 
 pub fn verify_file_spec(spec: &InstallFileSpec, check_contents: bool) -> Result<(), StageError> {
+    verify_path_ancestors("installed_file", &spec.path, true)?;
     let metadata = read_root_file_metadata(&spec.path).map_err(|error| {
         policy_error(
             "missing_or_unreadable_installed_file",
             format!("{}: {}", spec.path.display(), error.message),
         )
     })?;
-    if metadata.is_symlink || !metadata.is_regular_file {
+    check_root_owned_file(&spec.path, &metadata, Some(spec.mode_u32()?))?;
+    if metadata.gid != 0 {
         return Err(policy_error(
-            "not_regular_file",
-            format!("{} is not a regular file", spec.path.display()),
-        ));
-    }
-    if metadata.uid != 0 || metadata.gid != 0 {
-        return Err(policy_error(
-            "wrong_owner",
+            "wrong_group",
             format!(
-                "{} is owned by {}:{} (expected 0:0)",
+                "{} is owned by gid {} (expected 0)",
                 spec.path.display(),
-                metadata.uid,
                 metadata.gid
             ),
-        ));
-    }
-    let expected_mode = spec.mode_u32()?;
-    if metadata.mode & 0o777 != expected_mode {
-        return Err(policy_error(
-            "wrong_mode",
-            format!(
-                "{} has mode {:04o} (expected {:04o})",
-                spec.path.display(),
-                metadata.mode,
-                expected_mode
-            ),
-        ));
-    }
-    if metadata.mode & 0o022 != 0 {
-        return Err(policy_error(
-            "writable_by_non_root",
-            format!("{} must not be group/world writable", spec.path.display()),
         ));
     }
     if check_contents {
@@ -219,53 +207,13 @@ pub fn verify_plan_files(plan: &InstallPlan) -> Result<(), StageError> {
 }
 
 pub fn check_installer_binary(path: &Path) -> Result<(), StageError> {
-    check_root_owned_path(path, Some(0o555))?;
-    check_ancestor_directories(path)
-}
-
-fn check_ancestor_directories(path: &Path) -> Result<(), StageError> {
-    let mut current = path.parent().map(std::path::Path::to_path_buf);
-    while let Some(dir) = current {
-        let metadata = read_root_file_metadata(&dir)?;
-        if metadata.is_symlink || !metadata.is_regular_file {
-            // Directory metadata uses the same uid/mode fields.
-            if metadata.uid != 0 || metadata.mode & 0o022 != 0 {
-                return Err(policy_error(
-                    "untrusted_parent_directory",
-                    format!(
-                        "parent directory {} must be root-owned and not group/world writable (uid {}, mode {:04o})",
-                        dir.display(),
-                        metadata.uid,
-                        metadata.mode
-                    ),
-                ));
-            }
-        }
-        if dir.to_string_lossy() == "/" {
-            break;
-        }
-        let Some(parent) = dir.parent() else {
-            break;
-        };
-        if parent == dir {
-            break;
-        }
-        current = Some(parent.to_path_buf());
-    }
-    Ok(())
+    verify_path_ancestors("installer_path", path, true)?;
+    check_root_owned_path(path, Some(0o555))
 }
 
 fn load_trust_anchor(path: &Path) -> Result<TrustAnchor, StageError> {
-    let metadata = read_root_file_metadata(path)?;
-    if metadata.uid != 0 || metadata.mode & 0o022 != 0 || metadata.is_symlink {
-        return Err(policy_error(
-            "untrusted_trust_anchor",
-            format!(
-                "trust anchor {} must be root-owned and read-only",
-                path.display()
-            ),
-        ));
-    }
+    verify_path_ancestors("trust_anchor_path", path, true)?;
+    check_root_owned_path(path, Some(0o444))?;
     let text = std::fs::read_to_string(path)
         .map_err(|error| file_error(format!("read trust anchor {}: {error}", path.display())))?;
     let anchor: TrustAnchor = serde_json::from_str(&text).map_err(|error| {
@@ -275,7 +223,48 @@ fn load_trust_anchor(path: &Path) -> Result<TrustAnchor, StageError> {
         )
     })?;
     anchor.validate()?;
+    if anchor.layout_sha256.is_none() {
+        return Err(policy_error(
+            "missing_layout_digest",
+            "trust anchor must pin the installed layout SHA-256",
+        ));
+    }
     Ok(anchor)
+}
+
+fn verify_layout_digest(config: &InstallConfig, anchor: &TrustAnchor) -> Result<(), StageError> {
+    let layout_path = layout_path_for_installer(&config.installer_path);
+    let expected = anchor.layout_sha256.as_deref().ok_or_else(|| {
+        policy_error(
+            "missing_layout_digest",
+            "trust anchor does not pin a layout digest",
+        )
+    })?;
+    let bytes = std::fs::read(&layout_path).map_err(|error| {
+        file_error(format!(
+            "read install layout {}: {error}",
+            layout_path.display()
+        ))
+    })?;
+    let actual = sha256_hex(&bytes);
+    if actual != expected {
+        return Err(policy_error(
+            "layout_digest_mismatch",
+            format!(
+                "install layout {} digest does not match the pinned trust anchor",
+                layout_path.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn same_identity(left: &TrustAnchor, right: &TrustAnchor) -> Result<bool, StageError> {
+    let l = left.normalized()?;
+    let r = right.normalized()?;
+    Ok(l.identity_name == r.identity_name
+        && l.certificate_sha256 == r.certificate_sha256
+        && l.designated_requirement == r.designated_requirement)
 }
 
 fn resolve_policy(
@@ -285,12 +274,13 @@ fn resolve_policy(
     let configured = config.trust_anchor()?;
     if config.trust_anchor_path.exists() {
         let existing = load_trust_anchor(&config.trust_anchor_path)?;
-        if existing.normalized()? != configured.normalized()? {
+        if !same_identity(&existing, &configured)? {
             return Err(policy_error(
                 "trust_anchor_mismatch",
                 "existing root-owned trust anchor does not match the configured Stage identity",
             ));
         }
+        verify_layout_digest(config, &existing)?;
         SignedArtifactPolicy::new(existing)
     } else if bootstrap {
         SignedArtifactPolicy::new(configured)
@@ -305,209 +295,259 @@ fn resolve_policy(
     }
 }
 
-fn write_plan_file(
-    runner: &dyn ProcessRunner,
-    spec: &InstallFileSpec,
-    expected_source_sha: Option<&str>,
-) -> Result<(), StageError> {
-    let bytes = if let Some(source) = &spec.source {
-        let bytes = std::fs::read(source).map_err(|error| {
-            file_error(format!("read install source {}: {error}", source.display()))
-        })?;
-        let digest = sha256_hex(&bytes);
-        if let Some(expected) = expected_source_sha {
-            if digest != expected {
-                return Err(policy_error(
-                    "source_changed",
-                    format!("install source {} changed after planning", source.display()),
-                ));
-            }
+fn deepest_existing_ancestor(path: &Path) -> Result<PathBuf, StageError> {
+    let mut current = path.parent().map(Path::to_path_buf);
+    while let Some(dir) = current {
+        if dir.exists() {
+            return Ok(dir);
         }
-        bytes
-    } else if let Some(contents) = &spec.contents {
-        contents.as_bytes().to_vec()
+        let Some(parent) = dir.parent() else {
+            break;
+        };
+        if parent == dir {
+            break;
+        }
+        current = Some(parent.to_path_buf());
+    }
+    Err(file_error(format!(
+        "no existing trusted ancestor for {}",
+        path.display()
+    )))
+}
+
+/// Create a private 0700 root-owned staging directory via the store ownership-checked primitive.
+pub fn create_private_staging_dir(
+    config: &InstallConfig,
+    label: &str,
+) -> Result<PathBuf, StageError> {
+    let base = deepest_existing_ancestor(&config.installer_path)?;
+    let uid = stage_platform::unix::current_uid()?;
+    if uid == 0 {
+        verify_path_ancestors("installer_path", &config.installer_path, false)?;
     } else {
-        return Err(runtime_error(
-            ErrorCode::HarnessInvariantViolation,
-            format!(
-                "plan write step for {} has no source or contents",
-                spec.path.display()
-            ),
+        return Err(policy_error(
+            "root_required_for_root_temp",
+            "private staging directories for root installation require root",
         ));
-    };
+    }
+    let seq = TEMP_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let dir = base.join(format!(
+        ".stage-install-{label}-{}-{seq}",
+        std::process::id()
+    ));
+    stage_platform::store::create_private_dir_checked(&dir, uid)?;
+    Ok(dir)
+}
+
+pub fn remove_staging_dir(path: &Path) -> Result<(), StageError> {
+    stage_platform::store::remove_dir_all_if_exists(path)
+}
+
+fn create_temp_root_for_verify(config: &InstallConfig, label: &str) -> Result<PathBuf, StageError> {
+    let uid = stage_platform::unix::current_uid()?;
+    if uid == 0 {
+        return create_private_staging_dir(config, label);
+    }
+    let base = std::env::temp_dir();
+    let seq = TEMP_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let dir = base.join(format!(
+        ".stage-install-{label}-{}-{seq}",
+        std::process::id()
+    ));
+    stage_platform::store::create_private_dir_checked(&dir, uid)?;
+    Ok(dir)
+}
+
+fn verify_signatures(
+    config: &InstallConfig,
+    policy: &SignedArtifactPolicy,
+    verifier: &dyn SignatureVerifier,
+    installer_path: &Path,
+    helper_path: &Path,
+) -> Result<(SignatureRecord, SignatureRecord), StageError> {
+    let installer = policy.verify_expected(
+        verifier,
+        installer_path,
+        Some(&config.installer_identifier),
+        None,
+    )?;
+    let helper =
+        policy.verify_expected(verifier, helper_path, Some(&config.helper_identifier), None)?;
+    Ok((installer, helper))
+}
+
+fn write_bytes_to(
+    spec: &InstallFileSpec,
+    bytes: &[u8],
+    content_check: bool,
+) -> Result<(), StageError> {
     let parent = spec
         .path
         .parent()
         .ok_or_else(|| file_error(format!("{} has no parent directory", spec.path.display())))?;
     if !parent.exists() {
-        let dir_argv = vec![
-            String::from("/bin/mkdir"),
-            String::from("-p"),
-            String::from("-m"),
-            String::from("0755"),
-            parent.to_string_lossy().into_owned(),
-        ];
-        run_step_command(runner, &dir_argv, false)?;
+        return Err(file_error(format!(
+            "parent directory {} was not created before write",
+            parent.display()
+        )));
     }
-    stage_platform::store::write_atomic_private(&spec.path, &bytes, spec.mode_u32()?)?;
-    verify_file_spec(spec, spec.contents.is_some())
+    verify_path_ancestors("install_write", &spec.path, true)?;
+    stage_platform::store::write_atomic_private(&spec.path, bytes, spec.mode_u32()?)?;
+    verify_file_spec(spec, content_check)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn apply_step(
-    plan: &InstallPlan,
-    config: &InstallConfig,
-    step: &crate::plan::InstallPlanStep,
-    verifier: &dyn SignatureVerifier,
-    policy: &SignedArtifactPolicy,
-    runner: &dyn ProcessRunner,
-) -> Result<(), StageError> {
-    let in_process = step.in_process.as_deref().unwrap_or("");
-    match step.kind.as_str() {
-        "verify-signature" => {
-            let target = step.target_path.as_deref().ok_or_else(|| {
-                runtime_error(
-                    ErrorCode::HarnessInvariantViolation,
-                    "verify-signature step has no target path",
-                )
-            })?;
-            policy.verify(verifier, target)?;
-            Ok(())
-        }
-        "command" => {
-            let tolerate = step.id == "bootout-launch-daemon";
-            run_step_command(runner, &step.argv, tolerate).map(|_| ())
-        }
-        "write-file" => {
-            let spec = step.file.as_ref().ok_or_else(|| {
-                runtime_error(
-                    ErrorCode::HarnessInvariantViolation,
-                    "write-file step has no file spec",
-                )
-            })?;
-            let expected_source_sha = plan
-                .files
-                .iter()
-                .find(|item| item.path == spec.path)
-                .and_then(|item| item.sha256.as_deref())
-                .or(spec.sha256.as_deref());
-            write_plan_file(runner, spec, expected_source_sha)
-        }
-        _ => match in_process {
-            "write_root_file" => {
+fn read_staged(path: &Path) -> Result<Vec<u8>, StageError> {
+    std::fs::read(path).map_err(|error| file_error(format!("read {}: {error}", path.display())))
+}
+
+struct InstallStepContext<'a> {
+    plan: &'a InstallPlan,
+    config: &'a InstallConfig,
+    verifier: &'a dyn SignatureVerifier,
+    policy: &'a SignedArtifactPolicy,
+    runner: &'a dyn ProcessRunner,
+    staged: &'a BTreeMap<PathBuf, PathBuf>,
+    records: &'a BTreeMap<PathBuf, SignatureRecord>,
+}
+
+impl InstallStepContext<'_> {
+    fn apply(&self, step: &crate::plan::InstallPlanStep) -> Result<(), StageError> {
+        let InstallStepContext {
+            plan,
+            config,
+            verifier,
+            policy,
+            runner,
+            staged,
+            records,
+        } = *self;
+        let in_process = step.in_process.as_deref().unwrap_or("");
+        match step.kind.as_str() {
+            "verify-signature" => Ok(()),
+            "command" => {
+                let tolerate = step.id == "bootout-launch-daemon";
+                run_step_command(runner, &step.argv, tolerate).map(|_| ())
+            }
+            "write-file" => {
                 let spec = step.file.as_ref().ok_or_else(|| {
                     runtime_error(
                         ErrorCode::HarnessInvariantViolation,
-                        "write step has no file spec",
+                        "write-file step has no file spec",
                     )
                 })?;
-                write_plan_file(runner, spec, spec.sha256.as_deref())
-            }
-            "rename_sudoers" => {
-                let temp = config.sudoers_temp_path()?;
-                let final_spec = step.file.as_ref().ok_or_else(|| {
-                    runtime_error(
+                if let Some(staged_path) = staged.get(&spec.path) {
+                    let bytes = read_staged(staged_path)?;
+                    write_bytes_to(spec, &bytes, false)?;
+                    let record = records.get(&spec.path).ok_or_else(|| {
+                        runtime_error(
+                            ErrorCode::HarnessInvariantViolation,
+                            "missing staged signature record",
+                        )
+                    })?;
+                    let identifier = if spec.path == config.installer_path {
+                        &config.installer_identifier
+                    } else {
+                        &config.helper_identifier
+                    };
+                    let cdhash = record.cdhash.as_deref().ok_or_else(|| {
+                        policy_error("missing_cdhash", "staged artifact record has no CDHash")
+                    })?;
+                    policy.verify_expected(verifier, &spec.path, Some(identifier), Some(cdhash))?;
+                    Ok(())
+                } else if let Some(contents) = &spec.contents {
+                    write_bytes_to(spec, contents.as_bytes(), true)
+                } else {
+                    Err(runtime_error(
                         ErrorCode::HarnessInvariantViolation,
-                        "sudoers move step has no final spec",
-                    )
-                })?;
-                let temp_meta = read_root_file_metadata(&temp)?;
-                if temp_meta.uid != 0 || temp_meta.mode & 0o777 != 0o440 {
-                    return Err(policy_error(
-                        "untrusted_sudoers_temp",
-                        "validated sudoers temp file must be root-owned 0440",
-                    ));
+                        format!(
+                            "plan write step for {} has no contents",
+                            spec.path.display()
+                        ),
+                    ))
                 }
-                stage_platform::store::rename_file(&temp, &final_spec.path)?;
-                verify_file_spec(final_spec, true)
             }
-            "verify_installed" => {
-                verify_plan_files(plan)?;
-                let print_argv = vec![
-                    String::from("/bin/launchctl"),
-                    String::from("print"),
-                    format!("system/{}", config.helper_label),
-                ];
-                validate_argv(&print_argv)?;
-                let output = runner.run(&print_argv, 15_000)?;
-                if !output.success {
-                    return Err(command_error(format!(
-                        "LaunchDaemon label {} is not loaded after bootstrap",
-                        config.helper_label
-                    )));
+            other => match in_process {
+                "rename_sudoers" if other == "atomic-move" => {
+                    let temp = config.sudoers_temp_path()?;
+                    let final_spec = step.file.as_ref().ok_or_else(|| {
+                        runtime_error(
+                            ErrorCode::HarnessInvariantViolation,
+                            "sudoers move step has no final spec",
+                        )
+                    })?;
+                    let temp_meta = read_root_file_metadata(&temp)?;
+                    check_root_owned_file(&temp, &temp_meta, Some(0o440))?;
+                    stage_platform::store::rename_file(&temp, &final_spec.path)?;
+                    verify_file_spec(final_spec, true)
                 }
-                Ok(())
-            }
-            "verify_installer_trust" => {
-                check_installer_binary(&config.installer_path)?;
-                policy.verify(verifier, &config.installer_path)?;
-                Ok(())
-            }
-            "remove_file" => {
-                let path = step.target_path.as_deref().ok_or_else(|| {
-                    runtime_error(
-                        ErrorCode::HarnessInvariantViolation,
-                        "remove step has no target path",
-                    )
-                })?;
-                stage_platform::store::remove_file_if_exists(path)
-            }
-            "verify_removed" => {
-                for path in [
-                    &config.installer_path,
-                    &config.helper_dest,
-                    &config.helper_plist_path,
-                    &config.trust_anchor_path,
-                    &config.sudoers_path,
-                ] {
-                    match std::fs::symlink_metadata(path) {
-                        Ok(_) => {
-                            return Err(policy_error(
-                                "removal_incomplete",
-                                format!("{} still exists after uninstall", path.display()),
-                            ))
-                        }
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(error) => {
-                            return Err(file_error(format!(
-                                "inspect {} after uninstall: {error}",
-                                path.display()
-                            )))
-                        }
+                "verify_installed" => {
+                    verify_plan_files(plan)?;
+                    for path in [&config.installer_path, &config.helper_dest] {
+                        let record = records.get(path).ok_or_else(|| {
+                            runtime_error(
+                                ErrorCode::HarnessInvariantViolation,
+                                "missing installed signature record",
+                            )
+                        })?;
+                        let identifier = if path == &config.installer_path {
+                            &config.installer_identifier
+                        } else {
+                            &config.helper_identifier
+                        };
+                        let cdhash = record.cdhash.as_deref().ok_or_else(|| {
+                            policy_error(
+                                "missing_cdhash",
+                                "installed artifact record has no CDHash",
+                            )
+                        })?;
+                        policy.verify_expected(verifier, path, Some(identifier), Some(cdhash))?;
                     }
+                    let print_argv = vec![
+                        String::from("/bin/launchctl"),
+                        String::from("print"),
+                        format!("system/{}", config.helper_label),
+                    ];
+                    validate_argv(&print_argv)?;
+                    let output = runner.run(&print_argv, 15_000)?;
+                    if !output.success {
+                        return Err(command_error(format!(
+                            "LaunchDaemon label {} is not loaded after bootstrap",
+                            config.helper_label
+                        )));
+                    }
+                    Ok(())
                 }
-                let temp = config.sudoers_temp_path()?;
-                if temp.exists() {
-                    return Err(policy_error(
-                        "removal_incomplete",
-                        format!("temporary sudoers file {} still exists", temp.display()),
-                    ));
+                "verify_installer_trust" => {
+                    check_installer_binary(&config.installer_path)?;
+                    policy.verify_expected(
+                        verifier,
+                        &config.installer_path,
+                        Some(&config.installer_identifier),
+                        None,
+                    )?;
+                    Ok(())
                 }
-                let print_argv = vec![
-                    String::from("/bin/launchctl"),
-                    String::from("print"),
-                    format!("system/{}", config.helper_label),
-                ];
-                validate_argv(&print_argv)?;
-                let output = runner.run(&print_argv, 15_000)?;
-                if output.success {
-                    return Err(policy_error(
-                        "removal_incomplete",
-                        format!("LaunchDaemon label {} is still loaded", config.helper_label),
-                    ));
+                "remove_file" => {
+                    let path = step.target_path.as_deref().ok_or_else(|| {
+                        runtime_error(
+                            ErrorCode::HarnessInvariantViolation,
+                            "remove step has no target path",
+                        )
+                    })?;
+                    stage_platform::store::remove_file_if_exists(path)
                 }
-                Ok(())
-            }
-            other => Err(runtime_error(
-                ErrorCode::HarnessInvariantViolation,
-                format!("unknown in-process installer action '{other}'"),
-            )),
-        },
+                "verify_removed" => verify_removed_check(config, runner),
+                other => Err(runtime_error(
+                    ErrorCode::HarnessInvariantViolation,
+                    format!("unknown installer in-process action '{other}'"),
+                )),
+            },
+        }
     }
 }
 
 fn rollback_install(
-    plan: &InstallPlan,
+    written: &[PathBuf],
     config: &InstallConfig,
     runner: &dyn ProcessRunner,
 ) -> Vec<String> {
@@ -520,9 +560,9 @@ fn rollback_install(
     if let Err(error) = run_step_command(runner, &bootout, true) {
         errors.push(format!("bootout: {}", error.message));
     }
-    for spec in plan.files.iter().rev() {
-        if let Err(error) = stage_platform::store::remove_file_if_exists(&spec.path) {
-            errors.push(format!("remove {}: {}", spec.path.display(), error.message));
+    for path in written.iter().rev() {
+        if let Err(error) = stage_platform::store::remove_file_if_exists(path) {
+            errors.push(format!("remove {}: {}", path.display(), error.message));
         }
     }
     if let Ok(temp) = config.sudoers_temp_path() {
@@ -545,48 +585,110 @@ pub fn execute_install(
         check_installer_binary(&config.installer_path)?;
     }
     let policy = resolve_policy(config, bootstrap)?;
-    policy.verify(verifier, installer_source)?;
-    policy.verify(verifier, &config.helper_source)?;
-    let plan = crate::plan::plan_install(config, installer_source, false)?;
-    // Validate all shell-free command steps before side effects.
-    for step in &plan.steps {
-        if step.kind == "command" {
-            validate_argv(&step.argv)?;
+    let staging = create_private_staging_dir(config, "bootstrap")?;
+    let outcome = (|| -> Result<serde_json::Value, StageError> {
+        // Read each source once and stage root-owned 0600 copies; verify signatures on the copies.
+        let installer_bytes = read_staged(installer_source)
+            .map_err(|error| file_error(format!("read installer source: {}", error.message)))?;
+        let helper_bytes = read_staged(&config.helper_source)
+            .map_err(|error| file_error(format!("read helper source: {}", error.message)))?;
+        let staged_installer = staging.join("installer.bin");
+        let staged_helper = staging.join("helper.bin");
+        stage_platform::store::write_atomic_private(&staged_installer, &installer_bytes, 0o600)?;
+        stage_platform::store::write_atomic_private(&staged_helper, &helper_bytes, 0o600)?;
+        let (installer_record, helper_record) =
+            verify_signatures(config, &policy, verifier, &staged_installer, &staged_helper)?;
+        if installer_record.cdhash.is_none() || helper_record.cdhash.is_none() {
+            return Err(policy_error(
+                "missing_cdhash",
+                "staged artifact signature did not provide a CDHash",
+            ));
         }
-    }
-    for step in &plan.steps {
-        if let Err(error) = apply_step(&plan, config, step, verifier, &policy, runner) {
-            let rollback_errors = rollback_install(&plan, config, runner);
-            if rollback_errors.is_empty() {
-                return Err(error);
+        let installer_sha = sha256_hex(&installer_bytes);
+        let helper_sha = sha256_hex(&helper_bytes);
+        let plan = crate::plan::plan_install_with_hashes(
+            config,
+            installer_source,
+            &installer_sha,
+            &helper_sha,
+            false,
+        )?;
+        let mut staged = BTreeMap::new();
+        staged.insert(config.installer_path.clone(), staged_installer);
+        staged.insert(config.helper_dest.clone(), staged_helper);
+        let mut records = BTreeMap::new();
+        records.insert(config.installer_path.clone(), installer_record);
+        records.insert(config.helper_dest.clone(), helper_record);
+        for step in &plan.steps {
+            if step.kind == "command" {
+                validate_argv(&step.argv)?;
             }
-            let mut cleanup = StageError::new(
-                ErrorCode::CleanupIncomplete,
-                Phase::Cleanup,
-                format!(
-                    "{}; rollback incomplete: {}",
-                    error.message,
-                    rollback_errors.join("; ")
-                ),
-            );
-            cleanup.details = json!({
-                "primary_code": error.code.as_str(),
-                "rollback_errors": rollback_errors,
-            });
-            return Err(cleanup);
         }
-    }
-    Ok(json!({
-        "verb": "install-helper",
-        "installed": true,
-        "installer": config.installer_path,
-        "helper": config.helper_dest,
-        "helper_label": config.helper_label,
-        "sudoers_drop_in": config.sudoers_path,
-        "trust_anchor": config.trust_anchor_path,
-        "layout": layout_path_for_installer(&config.installer_path),
-        "bootstrap": bootstrap,
-    }))
+        let mut written: Vec<PathBuf> = Vec::new();
+        for step in &plan.steps {
+            let context = InstallStepContext {
+                plan: &plan,
+                config,
+                verifier,
+                policy: &policy,
+                runner,
+                staged: &staged,
+                records: &records,
+            };
+            if let Err(error) = context.apply(step) {
+                let rollback_errors = rollback_install(&written, config, runner);
+                if rollback_errors.is_empty() {
+                    return Err(error);
+                }
+                let mut cleanup = StageError::new(
+                    ErrorCode::CleanupIncomplete,
+                    Phase::Cleanup,
+                    format!(
+                        "{}; rollback incomplete: {}",
+                        error.message,
+                        rollback_errors.join("; ")
+                    ),
+                );
+                cleanup.details = json!({
+                    "primary_code": error.code.as_str(),
+                    "rollback_errors": rollback_errors,
+                });
+                return Err(cleanup);
+            }
+            if step.kind == "write-file" || step.in_process.as_deref() == Some("atomic-move") {
+                if let Some(spec) = &step.file {
+                    written.push(spec.path.clone());
+                }
+            }
+        }
+        Ok(json!({
+            "verb": "install-helper",
+            "installed": true,
+            "installer": config.installer_path,
+            "helper": config.helper_dest,
+            "helper_label": config.helper_label,
+            "sudoers_drop_in": config.sudoers_path,
+            "trust_anchor": config.trust_anchor_path,
+            "layout": layout_path_for_installer(&config.installer_path),
+            "bootstrap": bootstrap,
+        }))
+    })();
+    let cleanup = remove_staging_dir(&staging);
+    let result = match (outcome, cleanup) {
+        (Ok(value), Ok(())) => Ok(value),
+        (Err(error), Ok(())) => Err(error),
+        (Ok(_), Err(cleanup_error)) => Err(file_error(format!(
+            "remove staging dir {}: {}",
+            staging.display(),
+            cleanup_error.message
+        ))),
+        (Err(error), Err(cleanup_error)) => {
+            let mut combined = error;
+            combined.details["staging_cleanup_error"] = json!(cleanup_error.message);
+            Err(combined)
+        }
+    };
+    result
 }
 
 pub fn execute_uninstall(
@@ -596,16 +698,39 @@ pub fn execute_uninstall(
 ) -> Result<serde_json::Value, StageError> {
     config.validate()?;
     check_installer_binary(&config.installer_path)?;
-    let policy = resolve_policy(config, false)
-        .or_else(|_| SignedArtifactPolicy::new(config.trust_anchor()?))?;
+    let policy = resolve_policy(config, false)?;
     if config.helper_dest.exists() {
-        policy.verify(verifier, &config.helper_dest)?;
+        policy.verify_expected(
+            verifier,
+            &config.helper_dest,
+            Some(&config.helper_identifier),
+            None,
+        )?;
     }
-    policy.verify(verifier, &config.installer_path)?;
+    policy.verify_expected(
+        verifier,
+        &config.installer_path,
+        Some(&config.installer_identifier),
+        None,
+    )?;
     let plan = crate::plan::plan_uninstall(config, false)?;
     let mut first_error: Option<StageError> = None;
+    let empty_staged = BTreeMap::new();
+    let empty_records = BTreeMap::new();
     for step in &plan.steps {
-        if let Err(error) = apply_step(&plan, config, step, verifier, &policy, runner) {
+        if step.kind == "command" {
+            validate_argv(&step.argv)?;
+        }
+        let context = InstallStepContext {
+            plan: &plan,
+            config,
+            verifier,
+            policy: &policy,
+            runner,
+            staged: &empty_staged,
+            records: &empty_records,
+        };
+        if let Err(error) = context.apply(step) {
             if step.id == "verify-removed" {
                 return Err(error);
             }
@@ -672,6 +797,121 @@ fn verify_removed_check(
     Ok(())
 }
 
+fn expect_file_check(
+    path: &Path,
+    expected_mode: u32,
+    require_ancestors: bool,
+    ancestors_name: &str,
+) -> Result<String, StageError> {
+    if require_ancestors {
+        verify_path_ancestors(ancestors_name, path, true)?;
+    }
+    let metadata = read_root_file_metadata(path)?;
+    check_root_owned_file(path, &metadata, Some(expected_mode))?;
+    Ok(format!(
+        "{} verified mode {expected_mode:04o}",
+        path.display()
+    ))
+}
+
+pub fn verify_install_trust(
+    config: &InstallConfig,
+    verifier: &dyn SignatureVerifier,
+) -> Result<TrustAnchor, StageError> {
+    config.validate()?;
+    for (name, path) in [
+        ("installer_path", &config.installer_path),
+        ("helper_dest", &config.helper_dest),
+        ("helper_plist_path", &config.helper_plist_path),
+        ("sudoers_path", &config.sudoers_path),
+        ("trust_anchor_path", &config.trust_anchor_path),
+    ] {
+        verify_path_ancestors(name, path, true)?;
+    }
+    let layout_path = layout_path_for_installer(&config.installer_path);
+    verify_path_ancestors("layout_path", &layout_path, true)?;
+    let anchor = load_trust_anchor(&config.trust_anchor_path)?;
+    if !same_identity(&anchor, &config.trust_anchor()?)? {
+        return Err(policy_error(
+            "trust_anchor_mismatch",
+            "installed trust anchor does not match configured identity",
+        ));
+    }
+    verify_file_spec(
+        &InstallFileSpec {
+            path: layout_path,
+            mode: String::from("0444"),
+            owner: String::from("root"),
+            group: String::from("wheel"),
+            source: None,
+            contents: None,
+            sha256: None,
+        },
+        false,
+    )?;
+    verify_layout_digest(config, &anchor)?;
+    let policy = SignedArtifactPolicy::new(anchor.clone())?;
+    verify_file_spec(
+        &InstallFileSpec {
+            path: config.installer_path.clone(),
+            mode: String::from("0555"),
+            owner: String::from("root"),
+            group: String::from("wheel"),
+            source: None,
+            contents: None,
+            sha256: None,
+        },
+        false,
+    )?;
+    verify_file_spec(
+        &InstallFileSpec {
+            path: config.helper_dest.clone(),
+            mode: String::from("0555"),
+            owner: String::from("root"),
+            group: String::from("wheel"),
+            source: None,
+            contents: None,
+            sha256: None,
+        },
+        false,
+    )?;
+    verify_file_spec(
+        &InstallFileSpec {
+            path: config.helper_plist_path.clone(),
+            mode: String::from("0644"),
+            owner: String::from("root"),
+            group: String::from("wheel"),
+            source: None,
+            contents: None,
+            sha256: None,
+        },
+        false,
+    )?;
+    let sudoers_spec = InstallFileSpec {
+        path: config.sudoers_path.clone(),
+        mode: String::from("0440"),
+        owner: String::from("root"),
+        group: String::from("wheel"),
+        source: None,
+        contents: Some(config.sudoers_content()?),
+        sha256: Some(sha256_hex(config.sudoers_content()?.as_bytes())),
+    };
+    verify_file_spec(&sudoers_spec, true)?;
+    policy.verify_expected(
+        verifier,
+        &config.installer_path,
+        Some(&config.installer_identifier),
+        None,
+    )?;
+    policy.verify_expected(
+        verifier,
+        &config.helper_dest,
+        Some(&config.helper_identifier),
+        None,
+    )?;
+    Ok(anchor)
+}
+
 pub fn execute_status(
     config: &InstallConfig,
     current_exe: &Path,
@@ -708,23 +948,32 @@ pub fn execute_status(
     let installer_trusted = installer_trust.is_ok();
     push(
         "check-installer-binary",
-        "installer binary is root-owned, non-writable, at configured path",
+        "installer binary is root-owned, non-writable, at configured path with trusted ancestors",
         installer_trust.map(|()| format!("{} trusted", config.installer_path.display())),
     );
     let anchor_result = load_trust_anchor(&config.trust_anchor_path).and_then(|anchor| {
-        let configured = config.trust_anchor()?;
-        if anchor.normalized()? != configured.normalized()? {
-            Err(policy_error(
+        if !same_identity(&anchor, &config.trust_anchor()?)? {
+            return Err(policy_error(
                 "trust_anchor_mismatch",
                 "installed trust anchor does not match configured identity",
-            ))
-        } else {
-            Ok(anchor)
+            ));
         }
+        let layout_spec = InstallFileSpec {
+            path: layout_path_for_installer(&config.installer_path),
+            mode: String::from("0444"),
+            owner: String::from("root"),
+            group: String::from("wheel"),
+            source: None,
+            contents: None,
+            sha256: None,
+        };
+        verify_file_spec(&layout_spec, false)?;
+        verify_layout_digest(config, &anchor)?;
+        Ok(anchor)
     });
     push(
         "check-trust-anchor",
-        "root-owned trust anchor matches configured Stage identity",
+        "root-owned trust anchor matches configured Stage identity and pins layout digest",
         anchor_result
             .as_ref()
             .map(|anchor| {
@@ -733,59 +982,97 @@ pub fn execute_status(
                     anchor.certificate_sha256, anchor.designated_requirement
                 )
             })
-            .map_err(|error| error.clone()),
+            .map_err(Clone::clone),
     );
     let policy = match anchor_result {
         Ok(anchor) => SignedArtifactPolicy::new(anchor).ok(),
         Err(_) => None,
     };
     push(
-        "check-helper-signature",
-        "helper satisfies pinned code signature identity and designated requirement",
+        "check-installer-signature",
+        "installer satisfies pinned identity, identifier, designated requirement and CDHash",
         match &policy {
-            Some(policy) => policy.verify(verifier, &config.helper_dest).map(|record| {
-                format!(
-                    "signed identifier {}",
-                    record.identifier.as_deref().unwrap_or("-")
+            Some(policy) => policy
+                .verify_expected(
+                    verifier,
+                    &config.installer_path,
+                    Some(&config.installer_identifier),
+                    None,
                 )
-            }),
+                .map(|record| {
+                    format!(
+                        "signed identifier {} cdhash {}",
+                        record.identifier.as_deref().unwrap_or("-"),
+                        record.cdhash.as_deref().unwrap_or("-")
+                    )
+                }),
+            None => Err(policy_error(
+                "trust_anchor_unavailable",
+                "cannot verify installer signature without a valid trust anchor",
+            )),
+        },
+    );
+    push(
+        "check-helper-signature",
+        "helper satisfies pinned identity, identifier, designated requirement and CDHash",
+        match &policy {
+            Some(policy) => policy
+                .verify_expected(
+                    verifier,
+                    &config.helper_dest,
+                    Some(&config.helper_identifier),
+                    None,
+                )
+                .map(|record| {
+                    format!(
+                        "signed identifier {} cdhash {}",
+                        record.identifier.as_deref().unwrap_or("-"),
+                        record.cdhash.as_deref().unwrap_or("-")
+                    )
+                }),
             None => Err(policy_error(
                 "trust_anchor_unavailable",
                 "cannot verify helper signature without a valid trust anchor",
             )),
         },
     );
-    for (id, path, expected_mode, description) in [
+    for (id, name, path, mode, description) in [
         (
             "check-helper-binary",
+            "helper_dest",
             config.helper_dest.clone(),
-            Some(0o555),
-            "helper binary is root-owned and non-writable",
+            0o555,
+            "helper binary is root-owned and non-writable with trusted ancestors",
         ),
         (
             "check-launch-daemon-plist",
+            "helper_plist_path",
             config.helper_plist_path.clone(),
-            Some(0o644),
-            "LaunchDaemon plist is root-owned (0644)",
+            0o644,
+            "LaunchDaemon plist is root-owned (0644) with trusted ancestors",
         ),
         (
             "check-layout",
+            "layout_path",
             layout_path_for_installer(&config.installer_path),
-            Some(0o444),
-            "install layout is root-owned read-only (0444)",
+            0o444,
+            "install layout is root-owned read-only (0444) and matches trust digest",
+        ),
+        (
+            "check-trust-anchor-file",
+            "trust_anchor_path",
+            config.trust_anchor_path.clone(),
+            0o444,
+            "trust anchor file is root-owned read-only (0444)",
         ),
     ] {
-        push(
-            id,
-            description,
-            check_root_owned_path(&path, expected_mode)
-                .map(|()| format!("{} verified", path.display())),
-        );
+        push(id, description, expect_file_check(&path, mode, true, name));
     }
     push(
         "check-sudoers-drop-in",
         "sudoers drop-in is root-owned 0440 and matches the exact scoped verbs",
         (|| -> Result<String, StageError> {
+            verify_path_ancestors("sudoers_path", &config.sudoers_path, true)?;
             let root_metadata = read_root_file_metadata(&config.sudoers_path)?;
             check_root_owned_file(&config.sudoers_path, &root_metadata, Some(0o440))?;
             let text = std::fs::read_to_string(&config.sudoers_path)
@@ -836,17 +1123,42 @@ pub fn execute_status(
     }
 }
 
-/// Read-only installer trust check for `stage doctor`: verifies a root-owned layout/binary if a
-/// layout path is configured, otherwise reports not checked by the caller.
+/// Read-only install layout validation: ancestors, root ownership/mode and no symlink.
 pub fn check_layout_file(path: &Path) -> Result<InstallConfig, StageError> {
-    let metadata: RootFileMetadata = read_root_file_metadata(path)?;
+    verify_path_ancestors("layout_path", path, true)?;
+    let metadata = read_root_file_metadata(path)?;
     check_root_owned_file(path, &metadata, Some(0o444))?;
-    InstallConfig::load(path)
+    let config = InstallConfig::load(path)?;
+    Ok(config)
 }
 
-/// Check that an installed layout is root-owned 0444 and its configured installer binary is
-/// root-owned non-writable 0555. Used by `stage doctor` and `stage-install status`.
+/// Shared installer-trust check for `stage doctor` and `stage-install status`: validates
+/// ancestors, layout metadata/digest, trust anchor, installer/helper modes and both signatures.
+pub fn check_layout_trust_with_verifier(
+    layout_path: &Path,
+    verifier: &dyn SignatureVerifier,
+) -> Result<InstallConfig, StageError> {
+    let config = check_layout_file(layout_path)?;
+    verify_install_trust(&config, verifier)?;
+    Ok(config)
+}
+
 pub fn check_layout_trust(path: &Path) -> Result<(), StageError> {
     let config = check_layout_file(path)?;
-    check_root_owned_path(&config.installer_path, Some(0o555))
+    let temp_root = create_temp_root_for_verify(&config, "doctor")?;
+    let clock: Arc<dyn stage_engine::platform::Clock> = Arc::new(SystemClock);
+    let runner: Arc<dyn ProcessRunner> = Arc::new(SystemProcessRunner::new(clock));
+    let verifier = MacSignatureVerifier::new(runner, temp_root.clone());
+    let result = verify_install_trust(&config, &verifier);
+    let cleanup = remove_staging_dir(&temp_root);
+    match (result, cleanup) {
+        (Ok(_), Ok(())) => Ok(()),
+        (Err(error), Ok(())) => Err(error),
+        (Ok(_), Err(cleanup_error)) => Err(cleanup_error),
+        (Err(error), Err(cleanup_error)) => {
+            let mut combined = error;
+            combined.details["cleanup_error"] = json!(cleanup_error.message);
+            Err(combined)
+        }
+    }
 }
