@@ -52,14 +52,16 @@ impl HelperConfig {
             ));
         }
         if self.stage_account.is_empty()
+            || self.stage_account.len() > stage_core::helper::MAX_ACCOUNT_LEN
             || !self
                 .stage_account
                 .chars()
                 .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || matches!(ch, '_' | '-'))
         {
             return Err(anyhow!(
-                "configured stage account '{}' is not a safe account name",
-                self.stage_account
+                "configured stage account '{}' is not a safe account name (1-{} chars)",
+                self.stage_account,
+                stage_core::helper::MAX_ACCOUNT_LEN
             ));
         }
         if !self.socket.is_absolute() || !self.state_dir.is_absolute() {

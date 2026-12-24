@@ -165,8 +165,13 @@ pub fn helper_op_account(op: &HelperOp) -> Option<&str> {
     }
 }
 
+pub const MAX_ACCOUNT_LEN: usize = 32;
+pub const MAX_LABEL_LEN: usize = 255;
+pub const MAX_PRELOGIN_DISABLE_LABELS: usize = 64;
+
 fn valid_account(account: &str) -> bool {
     !account.is_empty()
+        && account.len() <= MAX_ACCOUNT_LEN
         && account
             .chars()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
@@ -174,6 +179,7 @@ fn valid_account(account: &str) -> bool {
 
 fn valid_label(label: &str) -> bool {
     !label.is_empty()
+        && label.len() <= MAX_LABEL_LEN
         && !label.starts_with('.')
         && label
             .chars()
@@ -1094,7 +1100,7 @@ fn build_helper_plan(
     if let Some(account) = helper_op_account(&op) {
         if !valid_account(account) {
             return Err(Error::Refused(vec![format!(
-                "invalid stage account name '{account}' (must match [a-z0-9_-]+)"
+                "invalid stage account name '{account}' (must match [a-z0-9_-]{{1,{MAX_ACCOUNT_LEN}}})"
             )]));
         }
         if RESERVED_ACCOUNTS.contains(&account) {
@@ -1128,6 +1134,12 @@ fn build_helper_plan(
         ..
     } = &op
     {
+        if prelogin_disable_labels.len() > MAX_PRELOGIN_DISABLE_LABELS {
+            return Err(Error::Refused(vec![format!(
+                "too many prelogin disable labels ({} > {MAX_PRELOGIN_DISABLE_LABELS})",
+                prelogin_disable_labels.len()
+            )]));
+        }
         for label in prelogin_disable_labels {
             if !valid_label(label) {
                 return Err(Error::Refused(vec![format!(
@@ -2081,6 +2093,64 @@ mod tests {
         assert!(rendered.contains("\\u{1b}[2J"), "{rendered}");
         assert!(rendered.contains("\\u{202e}"), "{rendered}");
         assert!(rendered.contains("\\u{7}"), "{rendered}");
+    }
+
+    #[test]
+    fn account_label_and_prelogin_list_lengths_are_bounded() {
+        let account_ok = "a".repeat(MAX_ACCOUNT_LEN);
+        let op = HelperOp::SeedGoldenHome {
+            account: account_ok.clone(),
+            uid: 502,
+            profile_hash: String::from("h"),
+            prelogin_disable_labels: Vec::new(),
+        };
+        assert!(preview_helper_op(op, 100, None).is_ok());
+        let account_too_long = "a".repeat(MAX_ACCOUNT_LEN + 1);
+        let op = HelperOp::SeedGoldenHome {
+            account: account_too_long,
+            uid: 502,
+            profile_hash: String::from("h"),
+            prelogin_disable_labels: Vec::new(),
+        };
+        assert!(preview_helper_op(op, 100, None).is_err());
+
+        let label_ok = "a".repeat(MAX_LABEL_LEN);
+        let op = HelperOp::SeedGoldenHome {
+            account: String::from("stageaccount"),
+            uid: 502,
+            profile_hash: String::from("h"),
+            prelogin_disable_labels: vec![label_ok],
+        };
+        assert!(preview_helper_op(op, 100, None).is_ok());
+        let label_too_long = "a".repeat(MAX_LABEL_LEN + 1);
+        let op = HelperOp::SeedGoldenHome {
+            account: String::from("stageaccount"),
+            uid: 502,
+            profile_hash: String::from("h"),
+            prelogin_disable_labels: vec![label_too_long],
+        };
+        assert!(preview_helper_op(op, 100, None).is_err());
+
+        let labels_ok: Vec<String> = (0..MAX_PRELOGIN_DISABLE_LABELS)
+            .map(|index| format!("com.example.label-{index}"))
+            .collect();
+        let op = HelperOp::SeedGoldenHome {
+            account: String::from("stageaccount"),
+            uid: 502,
+            profile_hash: String::from("h"),
+            prelogin_disable_labels: labels_ok,
+        };
+        assert!(preview_helper_op(op, 100, None).is_ok());
+        let labels_too_many: Vec<String> = (0..=MAX_PRELOGIN_DISABLE_LABELS)
+            .map(|index| format!("com.example.label-{index}"))
+            .collect();
+        let op = HelperOp::SeedGoldenHome {
+            account: String::from("stageaccount"),
+            uid: 502,
+            profile_hash: String::from("h"),
+            prelogin_disable_labels: labels_too_many,
+        };
+        assert!(preview_helper_op(op, 100, None).is_err());
     }
 
     #[test]
