@@ -19,10 +19,12 @@ pub fn probe_host_facts() -> HostFacts {
     if posture == SipPosture::Unknown {
         return facts;
     }
-    let observed_at_unix = std::time::SystemTime::now()
+    let Ok(observed_at_unix) = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_secs())
-        .unwrap_or(0);
+    else {
+        return facts;
+    };
     facts.sip_posture = stage_core::observe::Observation::observed(
         posture,
         stage_core::observe::ObservationSource::HostProbe,
