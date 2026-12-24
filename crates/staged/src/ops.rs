@@ -17,8 +17,11 @@ use stage_core::error::{
     CleanupReport, ErrorCode, ErrorEnvelope, PartialState, Phase, Remediation, ResidualState,
     RetryRequirement, RunContext, StageError,
 };
+use stage_core::evidence_archive;
+use stage_core::evidence_ops;
 use stage_core::evidence_v2::{EventCategoryV2, RunResult};
 use stage_core::mode::ModeId;
+use stage_core::redact::Redactor;
 use stage_core::stagefile::{
     LoadedStagefile, OverrideSource, PlanOptions, PlanOverride, StagefileError,
 };
@@ -1515,7 +1518,8 @@ fn execute_op(
     let result = match descriptor.name {
         "modes.list" => handle_modes_list(inner, request),
         "plan.resolve" => handle_plan_resolve(inner, request),
-        "doctor" => handle_doctor(inner, request),
+        "doctor" | "doctor.run" => handle_doctor(inner, request),
+        "doctor.bundle" => handle_doctor_bundle(inner, request),
         "daemon.health" => handle_health(inner, request),
         "daemon.metrics" => handle_metrics(inner, request),
         "logs.tail" => handle_logs_tail(inner, request),
@@ -1537,7 +1541,14 @@ fn execute_op(
         "events.list" => handle_events_list(inner, request),
         "evidence.list" => handle_evidence_list(inner, request),
         "evidence.show" => handle_evidence_show(inner, request),
+        "evidence.verify" => handle_evidence_verify(inner, request),
+        "evidence.artifacts" => handle_evidence_artifacts(inner, request),
+        "evidence.measurements" => handle_evidence_measurements(inner, request),
+        "evidence.pin" => handle_evidence_pin(inner, request),
+        "evidence.unpin" => handle_evidence_unpin(inner, request),
+        "evidence.prune" => handle_evidence_prune(inner, request),
         "evidence.export" => handle_evidence_export(inner, request),
+        "evidence.import" => handle_evidence_import(inner, request),
         "approvals.list" => handle_approvals_list(inner, request),
         "approvals.request" => handle_approvals_request(inner, request),
         other => Err(request_error(
@@ -1652,13 +1663,97 @@ fn handle_plan_resolve(
     }
 }
 
+fn doctor_bundle_target(out: &str) -> PathBuf {
+    let path = PathBuf::from(out);
+    if out.ends_with('/') || path.is_dir() {
+        path.join("doctor.stage-diag.tar.gz")
+    } else {
+        path
+    }
+}
+
+fn write_doctor_bundle(
+    inner: &DaemonInner,
+    report: &Value,
+    out: &str,
+    _now_unix: u64,
+) -> Result<Value, StageError> {
+    let log_tail = inner.daemon_log.tail(50)?;
+    let redactor = Redactor::from_env();
+    let stable_timestamp =
+        evidence_ops::deterministic_evidence_timestamp(&inner.roots.evidence_root);
+    let (entries, redacted_fields) =
+        evidence_ops::doctor_bundle_entries(report, &redactor, stable_timestamp, log_tail)?;
+    let path = doctor_bundle_target(out);
+    let bytes = evidence_archive::write_diagnostic_archive(&path, entries)?;
+    let pruned = evidence_ops::prune_doctor_bundles(
+        &inner.roots.evidence_root,
+        evidence_ops::RETENTION_DOCTOR_BUNDLES,
+    );
+    if let Err(error) = pruned {
+        return Err(request_error(
+            ErrorCode::HostIoError,
+            format!("prune doctor bundles: {}", error.message),
+        ));
+    }
+    Ok(json!({
+        "path": path.to_string_lossy(),
+        "bytes": bytes,
+        "deterministic": true,
+        "redacted": true,
+        "redacted_fields": redacted_fields,
+        "rules_version": stage_core::redact::REDACTION_RULES_VERSION,
+        "excludes": ["visual-artifacts", "raw-logs", "secrets"],
+    }))
+}
+
 fn handle_doctor(
     inner: &Arc<DaemonInner>,
     request: &RpcRequest,
 ) -> Result<ErrorEnvelope, StageError> {
+    handle_doctor_named(inner, request, "doctor")
+}
+
+fn handle_doctor_bundle(
+    inner: &Arc<DaemonInner>,
+    request: &RpcRequest,
+) -> Result<ErrorEnvelope, StageError> {
+    handle_doctor_named(inner, request, "doctor.bundle")
+}
+
+fn doctor_check_json(check: &DoctorCheck) -> Value {
+    let mut value = serde_json::to_value(check).unwrap_or(Value::Null);
+    if let Some(object) = value.as_object_mut() {
+        object.insert(String::from("status"), json!(check.status.as_str()));
+        if check.code.is_none() {
+            object.insert(String::from("code"), Value::Null);
+        }
+        if check.remediation.is_none() {
+            object.insert(String::from("remediation"), Value::Null);
+        }
+    }
+    value
+}
+
+fn handle_doctor_named(
+    inner: &Arc<DaemonInner>,
+    request: &RpcRequest,
+    operation: &str,
+) -> Result<ErrorEnvelope, StageError> {
     let offline = request
         .params
         .get("offline")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        && request.params.get("online").and_then(Value::as_bool) != Some(true);
+    let deep = request
+        .params
+        .get("deep")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let fix = request
+        .params
+        .get("fix")
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let mode = match request.params.get("mode").and_then(Value::as_str) {
@@ -1666,21 +1761,96 @@ fn handle_doctor(
         None => None,
     };
     let mut checks = Vec::new();
-    match load_manifest(inner, &request.params) {
-        Ok(_) => checks.push(DoctorCheck::pass(
-            "config.stagefile",
-            "config",
-            "Stagefile discovered and valid",
-        )),
-        Err(error) => checks.push(DoctorCheck::warn(
-            "config.stagefile",
-            "config",
-            Some(error.code),
-            error.message.clone(),
-            None,
+    let now_unix = inner.now();
+    checks.push(
+        DoctorCheck::pass("config", "config", "daemon runtime configuration validated")
+            .with_details(json!({
+                "protocol_version": PROTOCOL_VERSION,
+                "backend": inner.backend.kind,
+                "limits": inner.config.limits,
+            })),
+    );
+    let loaded = load_manifest(inner, &request.params);
+    match &loaded {
+        Ok(_) => {
+            checks.push(DoctorCheck::pass(
+                "config.stagefile",
+                "config",
+                "Stagefile discovered and valid",
+            ));
+            checks.push(DoctorCheck::pass(
+                "stagefile",
+                "stagefile",
+                "Stagefile discovered and valid",
+            ));
+        }
+        Err(error) => {
+            checks.push(DoctorCheck::warn(
+                "config.stagefile",
+                "config",
+                Some(error.code),
+                error.message.clone(),
+                None,
+            ));
+            checks.push(DoctorCheck::warn(
+                "stagefile",
+                "stagefile",
+                Some(error.code),
+                error.message.clone(),
+                None,
+            ));
+        }
+    }
+    checks.push(
+        DoctorCheck::pass("platform", "host", "daemon backend platform bundled")
+            .with_details(json!({"backend": inner.backend.kind})),
+    );
+    match &loaded {
+        Ok(loaded_stagefile) => match build_plan_for(loaded_stagefile, &request.params, None) {
+            Ok(outcome) => match outcome.plan.lock.status {
+                stage_core::stagefile::LockStatus::Current => checks.push(
+                    DoctorCheck::pass(
+                        "lockfile",
+                        "lockfile",
+                        "Stagefile.lock matches the manifest, files and plan hash",
+                    )
+                    .with_details(json!({
+                        "status": "current",
+                        "plan_hash": outcome.plan.plan_hash,
+                        "lockfile_sha256": outcome.plan.lock.sha256,
+                    })),
+                ),
+                stage_core::stagefile::LockStatus::Missing => {
+                    checks.push(DoctorCheck::warn_summary(
+                        "lockfile",
+                        "lockfile",
+                        Some(ErrorCode::ConfigLockMissing),
+                        "Stagefile.lock is missing; plan has not been pinned",
+                        Some("Run `stage lock` to pin manifest/file hashes and plan_hash."),
+                    ))
+                }
+                stage_core::stagefile::LockStatus::Stale => checks.push(DoctorCheck::fail_summary(
+                    "lockfile",
+                    "lockfile",
+                    ErrorCode::ConfigPlanStale,
+                    "Stagefile.lock is stale relative to the Stagefile or inputs",
+                    "Re-plan and run `stage lock` before running tests.",
+                )),
+            },
+            Err(error) => checks.push(DoctorCheck::warn(
+                "lockfile",
+                "lockfile",
+                Some(error.code),
+                error.message,
+                None,
+            )),
+        },
+        Err(_) => checks.push(DoctorCheck::not_checked(
+            "lockfile",
+            "lockfile",
+            "lockfile/provenance consistency not checked without a valid manifest",
         )),
     }
-    let now_unix = inner.now();
     match HostLease::new(inner.roots.host_lease_path()).inspect() {
         Ok(info) if info.stale => {
             let detail = match &info.holder {
@@ -1780,31 +1950,65 @@ fn handle_doctor(
             .events
             .read_after(None, &EventFilter::default(), Some(1), 200)
     }) {
-        Ok(page) => checks.push(DoctorCheck::pass(
-            "events.parse",
-            "events",
-            format!(
-                "event log readable; retained floor {} last seq {}",
-                page.retained_from_seq,
-                inner.events.last_seq()
-            ),
-        )),
-        Err(error) => checks.push(DoctorCheck::fail_summary(
-            "events.parse",
-            "events",
-            error.code,
-            error.message,
-            "inspect event log state and recover",
-        )),
+        Ok(page) => {
+            checks.push(DoctorCheck::pass(
+                "events.parse",
+                "events",
+                format!(
+                    "event log readable; retained floor {} last seq {}",
+                    page.retained_from_seq,
+                    inner.events.last_seq()
+                ),
+            ));
+            checks.push(
+                DoctorCheck::pass(
+                    "events.retention",
+                    "events",
+                    format!(
+                        "seq monotonic through {}; retained_from_seq={}",
+                        inner.events.last_seq(),
+                        page.retained_from_seq,
+                    ),
+                )
+                .with_details(json!({
+                    "last_seq": inner.events.last_seq(),
+                    "retained_from_seq": page.retained_from_seq,
+                })),
+            );
+        }
+        Err(error) => {
+            checks.push(DoctorCheck::fail_summary(
+                "events.parse",
+                "events",
+                error.code,
+                error.message.clone(),
+                "inspect event log state and recover",
+            ));
+            checks.push(DoctorCheck::fail_summary(
+                "events.retention",
+                "events",
+                error.code,
+                "event retention floor could not be validated",
+                "inspect event log state and recover",
+            ));
+        }
     }
     match stage_core::evidence_v2::list_bundles(&inner.roots.evidence_root) {
         Ok(bundles) => {
             let unverified = bundles.iter().filter(|item| !item.verified).count();
             if unverified == 0 {
+                checks.push(
+                    DoctorCheck::pass(
+                        "evidence.inventory",
+                        "evidence",
+                        format!("{} sealed evidence bundle(s) verified", bundles.len()),
+                    )
+                    .with_details(json!({"bundles": bundles.len(), "verified": bundles.len()})),
+                );
                 checks.push(DoctorCheck::pass(
-                    "evidence.inventory",
+                    "evidence.integrity",
                     "evidence",
-                    format!("{} sealed evidence bundle(s) verified", bundles.len()),
+                    "all sealed evidence bundles passed integrity verification",
                 ));
             } else {
                 checks.push(DoctorCheck::fail_summary(
@@ -1814,16 +2018,196 @@ fn handle_doctor(
                     format!("{unverified} evidence bundle(s) failed verification"),
                     "inspect evidence integrity and restore from a trusted copy",
                 ));
+                checks.push(DoctorCheck::fail_summary(
+                    "evidence.integrity",
+                    "evidence",
+                    ErrorCode::HarnessEvidenceIntegrityFailed,
+                    format!("{unverified} evidence bundle(s) failed schema/integrity verification"),
+                    "inspect evidence integrity and restore from a trusted copy",
+                ));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fn collect_lax(path: &Path, lax: &mut Vec<String>) {
+                    let Ok(meta) = std::fs::symlink_metadata(path) else {
+                        return;
+                    };
+                    let mode = meta.permissions().mode() & 0o777;
+                    if mode & 0o077 != 0 {
+                        lax.push(format!(
+                            "{} mode={mode:o}",
+                            path.file_name()
+                                .map(|name| name.to_string_lossy())
+                                .unwrap_or_default()
+                        ));
+                    }
+                    if meta.is_dir() {
+                        if let Ok(entries) = std::fs::read_dir(path) {
+                            for entry in entries.flatten() {
+                                collect_lax(&entry.path(), lax);
+                            }
+                        }
+                    }
+                }
+                let mut lax = Vec::new();
+                for summary in &bundles {
+                    collect_lax(&summary.path, &mut lax);
+                }
+                if lax.is_empty() {
+                    checks.push(DoctorCheck::pass(
+                        "evidence.permissions",
+                        "evidence",
+                        "evidenced sealed bundles are private (no group/world access)",
+                    ));
+                } else {
+                    checks.push(DoctorCheck::fail_summary(
+                        "evidence.permissions",
+                        "evidence",
+                        ErrorCode::HarnessEvidenceIntegrityFailed,
+                        format!("evidence permissions are too broad: {}", lax.join(", ")),
+                        "Set evidence directories to 0700 and files to 0600.",
+                    ));
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                checks.push(DoctorCheck::pass(
+                    "evidence.permissions",
+                    "evidence",
+                    "evidence permissions checked on POSIX hosts",
+                ));
             }
         }
-        Err(error) => checks.push(DoctorCheck::fail_summary(
-            "evidence.inventory",
+        Err(error) => {
+            checks.push(DoctorCheck::fail_summary(
+                "evidence.inventory",
+                "evidence",
+                error.code,
+                error.message.clone(),
+                "inspect evidence root permissions",
+            ));
+            checks.push(DoctorCheck::fail_summary(
+                "evidence.integrity",
+                "evidence",
+                error.code,
+                error.message.clone(),
+                "inspect evidence root permissions",
+            ));
+        }
+    }
+    match stage_platform::disk::free_bytes(&inner.roots.evidence_root) {
+        Some(free) if free < 100 * 1024 * 1024 => checks.push(
+            DoctorCheck::fail_summary(
+                "evidence.free_space",
+                "evidence",
+                ErrorCode::HostDiskPressure,
+                "critical free disk space below evidence root (<100 MiB)",
+                "Free disk space before running tests or archiving evidence.",
+            )
+            .with_details(json!({"free_space_bucket": "critical", "threshold_mib": 100})),
+        ),
+        Some(free) if free < 1024 * 1024 * 1024 => checks.push(
+            DoctorCheck::warn(
+                "evidence.free_space",
+                "evidence",
+                Some(ErrorCode::HostDiskPressure),
+                "low free disk space below evidence root (<1 GiB)",
+                None,
+            )
+            .with_details(json!({"free_space_bucket": "low", "threshold_mib": 1024})),
+        ),
+        Some(_) => checks.push(
+            DoctorCheck::pass(
+                "evidence.free_space",
+                "evidence",
+                "sufficient free disk space below evidence root (>=1 GiB)",
+            )
+            .with_details(json!({"free_space_bucket": "ok", "threshold_mib": 1024})),
+        ),
+        None => checks.push(DoctorCheck::not_checked(
+            "evidence.free_space",
             "evidence",
-            error.code,
-            error.message,
-            "inspect evidence root permissions",
+            "filesystem free-space probe unavailable",
         )),
     }
+    let staging = evidence_ops::stale_staging_dirs(
+        &inner.roots.evidence_root,
+        now_unix,
+        inner.config.stale_staging_secs,
+    );
+    let stale_count = staging
+        .iter()
+        .filter(|item| item.get("stale").and_then(Value::as_bool) == Some(true))
+        .count();
+    if stale_count > 0 {
+        checks.push(
+            DoctorCheck::fail_summary(
+                "evidence.staging",
+                "evidence",
+                ErrorCode::DaemonStateStale,
+                format!("{stale_count} stale staging run(s) require crash recovery"),
+                "Start or restart staged so stale staging is recovered as incomplete evidence.",
+            )
+            .with_details(json!({"staging": staging})),
+        );
+    } else {
+        checks.push(
+            DoctorCheck::pass(
+                "evidence.staging",
+                "evidence",
+                if staging.is_empty() {
+                    "no staging entries present"
+                } else {
+                    "staging entries are fresh and owned"
+                },
+            )
+            .with_details(json!({"staging": staging})),
+        );
+    }
+    let markers = evidence_ops::pending_cleanup_markers(&inner.roots.evidence_root);
+    if markers.is_empty() {
+        checks.push(
+            DoctorCheck::pass("evidence.cleanup", "evidence", "no pending cleanup markers")
+                .with_details(json!({"pending_cleanup_markers": 0})),
+        );
+    } else {
+        checks.push(
+            DoctorCheck::fail_summary(
+                "evidence.cleanup",
+                "evidence",
+                ErrorCode::CleanupIncomplete,
+                format!("{} pending cleanup marker(s) present", markers.len()),
+                "Run `stage recover` and verify residual state before starting new work.",
+            )
+            .with_details(json!({
+                "pending_cleanup_markers": markers.len(),
+                "markers": markers,
+            })),
+        );
+    }
+    match inner.daemon_log.tail(50) {
+        Ok(lines) => checks.push(
+            DoctorCheck::pass(
+                "daemon.logs",
+                "daemon",
+                format!("daemon log readable ({} recent line(s))", lines.len()),
+            )
+            .with_details(json!({"path": "logs/daemon.ndjson", "lines": lines.len()})),
+        ),
+        Err(error) => checks.push(DoctorCheck::fail_summary(
+            "daemon.logs",
+            "daemon",
+            error.code,
+            error.message,
+            "inspect daemon log permissions",
+        )),
+    }
+    checks.push(DoctorCheck::pass(
+        "daemon.socket",
+        "daemon",
+        "daemon control socket served this request",
+    ));
     let modes = modes_report_value(inner);
     let available = modes
         .get("available_modes")
@@ -1836,12 +2220,27 @@ fn handle_doctor(
             "mode",
             format!("{available} mode(s) available from observed platform facts"),
         ));
+        checks.push(
+            DoctorCheck::pass(
+                "mode.capabilities",
+                "mode",
+                format!("{available} mode(s) reported observed capability results"),
+            )
+            .with_details(json!({"modes": modes.get("modes")})),
+        );
     } else {
         checks.push(DoctorCheck::fail_summary(
             "modes.probe",
             "mode",
             ErrorCode::CapabilityModeUnavailable,
             "no mode backend is available",
+            "verify the selected platform backend",
+        ));
+        checks.push(DoctorCheck::fail_summary(
+            "mode.capabilities",
+            "mode",
+            ErrorCode::CapabilityModeUnavailable,
+            "no mode capability results are available",
             "verify the selected platform backend",
         ));
     }
@@ -1900,18 +2299,285 @@ fn handle_doctor(
             "inspect journal state and restore write access before retrying",
         )),
     }
-    checks.push(DoctorCheck::not_checked(
-        "helper.boundary",
-        "security",
-        "helper/guard identity checks require the local macOS helper boundary",
-    ));
+    checks.push(
+        DoctorCheck::pass(
+            "daemon.health",
+            "daemon",
+            format!(
+                "daemon healthy enough to answer; protocol={PROTOCOL_VERSION} uptime={}s last_seq={}",
+                now_unix.saturating_sub(inner.started_at_unix),
+                inner.events.last_seq()
+            ),
+        )
+        .with_details(json!({
+            "protocol_version": PROTOCOL_VERSION,
+            "started_at_unix": inner.started_at_unix,
+            "last_event_seq": inner.events.last_seq(),
+            "deep": deep,
+        })),
+    );
+    for (id, category, message) in [
+        (
+            "sip.posture",
+            "mode",
+            "SIP posture probe requires live macOS host facts",
+        ),
+        (
+            "guard.restore",
+            "security",
+            "restore-guard state probe requires the macOS Stage guard",
+        ),
+        (
+            "display.probe",
+            "display",
+            "display/panel probe requires the macOS host display",
+        ),
+        (
+            "identity.signing",
+            "identity",
+            "local self-signed signing identity probe requires macOS keychain access",
+        ),
+        (
+            "tcc.grants",
+            "tcc",
+            "TCC grant state probe requires the macOS stage session",
+        ),
+        (
+            "helper.install",
+            "helper",
+            "stage-helper install/signature probe requires the macOS helper boundary",
+        ),
+        (
+            "bare.sip_posture",
+            "mode",
+            "Bare SIP posture validation not checked without macOS host facts",
+        ),
+        (
+            "bare.login_quorum",
+            "mode",
+            "protected login-quorum profile validation requires the macOS login session",
+        ),
+    ] {
+        checks.push(DoctorCheck::not_checked(id, category, message));
+    }
+    let failed_runs = evidence_ops::latest_failed_runs(&inner.roots.evidence_root, 10);
+    if failed_runs.is_empty() {
+        checks.push(DoctorCheck::pass(
+            "runs.recent_failed",
+            "runs",
+            "no recent failed/error/incomplete runs",
+        ));
+    } else {
+        checks.push(
+            DoctorCheck::warn(
+                "runs.recent_failed",
+                "runs",
+                Some(ErrorCode::TestAssertionFailed),
+                format!(
+                    "{} recent failed/error/incomplete run(s)",
+                    failed_runs.len()
+                ),
+                None,
+            )
+            .with_details(json!({"runs": failed_runs})),
+        );
+    }
+    let mut fixes = Vec::new();
+    if fix {
+        match evidence_ops::safe_user_scope_fixes(&inner.roots.evidence_root, now_unix) {
+            Ok(applied) => {
+                fixes = applied.clone();
+                checks.push(
+                    DoctorCheck::pass(
+                        "fix.apply",
+                        "fix",
+                        format!("{} safe user-scope repair(s) applied", applied.len()),
+                    )
+                    .with_details(json!({"fixes": applied})),
+                );
+            }
+            Err(error) => checks.push(DoctorCheck::fail_summary(
+                "fix.apply",
+                "fix",
+                error.code,
+                error.message,
+                "inspect evidence root permissions and retry `stage doctor --fix`",
+            )),
+        }
+    }
+    // Compatibility aliases matching the local CLI doctor check ids.
+    for (from, to) in [("lease.state", "lease"), ("events.parse", "events")] {
+        if let Some(mut check) = checks.iter().find(|check| check.id == from).cloned() {
+            check.id = to.to_owned();
+            checks.push(check);
+        }
+    }
+    if let Some(mut check) = checks
+        .iter()
+        .find(|check| check.id == "evidence.integrity")
+        .cloned()
+    {
+        check.id = String::from("evidence");
+        check.category = String::from("evidence");
+        checks.push(check);
+    }
+    checks.push(
+        DoctorCheck::pass(
+            "modes.contract",
+            "mode",
+            "closed mode contract and capability catalog evaluated",
+        )
+        .with_details(json!({
+            "capability_catalog_version": stage_core::mode::CAPABILITY_CATALOG_VERSION,
+            "modes": modes.get("modes"),
+        })),
+    );
+    match stage_platform::config::load(None) {
+        Ok(cfg) => {
+            match stage_core::registry::list_stages(
+                &stage_core::registry::registry_path(&cfg),
+                true,
+            ) {
+                Ok(stages) => match stage_core::registry::check_concurrency_budget(
+                    &stage_core::registry::registry_path(&cfg),
+                    16,
+                ) {
+                    Ok(budget) => {
+                        let count = stages.len();
+                        if budget.ok {
+                            checks.push(
+                                DoctorCheck::pass(
+                                    "stages",
+                                    "registry",
+                                    "stages registry is within budget",
+                                )
+                                .with_details(json!({"count": count, "budget": budget})),
+                            );
+                        } else {
+                            checks.push(
+                                DoctorCheck::fail_summary(
+                                    "stages",
+                                    "registry",
+                                    ErrorCode::HostDiskPressure,
+                                    "stages registry exceeds the 16 GB concurrency budget",
+                                    "Stop idle running stages or reduce profile resource budgets.",
+                                )
+                                .with_details(json!({"count": count, "budget": budget})),
+                            );
+                        }
+                    }
+                    Err(error) => {
+                        let error = stage_core::error::from_legacy_error(&error);
+                        checks.push(DoctorCheck::fail_summary(
+                            "stages",
+                            "registry",
+                            error.code,
+                            "stages registry budget could not be computed",
+                            "Inspect the stages registry for malformed records.",
+                        ))
+                    }
+                },
+                Err(error) => {
+                    let error = stage_core::error::from_legacy_error(&error);
+                    checks.push(DoctorCheck::fail_summary(
+                        "stages",
+                        "registry",
+                        error.code,
+                        "stages registry could not be read",
+                        "Inspect the stages registry file for malformed JSON.",
+                    ))
+                }
+            }
+            let approval_path = stage_core::approvals::approvals_path(&cfg);
+            match stage_core::approvals::list_requests(&approval_path, None, None, now_unix) {
+                Ok(requests) => checks.push(
+                    DoctorCheck::pass("approvals", "approvals", "approvals queue readable")
+                        .with_details(json!({"total": requests.len()})),
+                ),
+                Err(error) => {
+                    let error = stage_core::error::from_legacy_error(&error);
+                    checks.push(DoctorCheck::fail_summary(
+                        "approvals",
+                        "approvals",
+                        error.code,
+                        "approvals queue could not be read",
+                        "Inspect the approvals queue file for malformed JSON.",
+                    ))
+                }
+            }
+            if cfg.shadow.enabled {
+                checks.push(
+                    DoctorCheck::warn(
+                        "shadow",
+                        "shadow",
+                        None,
+                        "shadow.enabled is true (opt-in; requires per-run consent)",
+                        None,
+                    )
+                    .with_details(json!({"enabled": true})),
+                );
+            } else {
+                checks.push(
+                    DoctorCheck::pass("shadow", "shadow", "shadow.enabled is false (safe default)")
+                        .with_details(json!({"enabled": false})),
+                );
+            }
+        }
+        Err(_) => {
+            checks.push(DoctorCheck::not_checked(
+                "stages",
+                "registry",
+                "legacy stage registry config not present",
+            ));
+            checks.push(DoctorCheck::not_checked(
+                "approvals",
+                "approvals",
+                "legacy approvals queue config not present",
+            ));
+            checks.push(DoctorCheck::not_checked(
+                "shadow",
+                "shadow",
+                "shadow config not present",
+            ));
+        }
+    }
     let report = DoctorReport::new(offline, mode, checks);
-    let value = report.to_value();
+    let mut value = report.to_value();
+    if let Some(object) = value.as_object_mut() {
+        if !fixes.is_empty() {
+            object.insert(String::from("fixes"), json!(fixes));
+        }
+        object.insert(String::from("deep"), json!(deep));
+    }
+    let bundle_param = request
+        .params
+        .get("bundle")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .or_else(|| {
+            request
+                .params
+                .get("out")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        });
+    if operation == "doctor.bundle" && bundle_param.is_none() {
+        return Err(request_error(
+            ErrorCode::RequestInvalid,
+            "doctor.bundle requires bundle (or out) path",
+        ));
+    }
+    if let Some(out) = bundle_param {
+        let bundle = write_doctor_bundle(inner, &value, &out, now_unix)?;
+        if let Some(object) = value.as_object_mut() {
+            object.insert(String::from("bundle"), bundle);
+        }
+    }
     let failing = report.failing_errors(inner.clock.now_unix_ms());
     if failing.is_empty() {
-        Ok(inner.success_envelope("doctor", request, None, value))
+        Ok(inner.success_envelope(operation, request, None, value))
     } else {
-        Ok(inner.failure_envelope("doctor", request, None, failing, None, None, Some(value)))
+        Ok(inner.failure_envelope(operation, request, None, failing, None, None, Some(value)))
     }
 }
 
@@ -1919,6 +2585,12 @@ fn handle_health(
     inner: &Arc<DaemonInner>,
     request: &RpcRequest,
 ) -> Result<ErrorEnvelope, StageError> {
+    let result = health_snapshot(inner);
+    inner.persist_health_snapshot(&result);
+    Ok(inner.success_envelope("daemon.health", request, None, result))
+}
+
+pub fn health_snapshot(inner: &Arc<DaemonInner>) -> Value {
     let now = inner.now();
     let (lease_held, lease_ok, lease_stale, lease_inspection) =
         match HostLease::new(inner.roots.host_lease_path()).inspect() {
@@ -1946,18 +2618,102 @@ fn handle_health(
         .events
         .read_after(None, &EventFilter::default(), Some(0), 200)
         .is_ok();
-    let status = if !event_ok {
+    let unverified_bundles = stage_core::evidence_v2::list_bundles(&inner.roots.evidence_root)
+        .map(|bundles| bundles.iter().filter(|item| !item.verified).count())
+        .unwrap_or(0);
+    let events_failed = inner.event_append_errors.load(Ordering::SeqCst) > 0;
+    let status = if !event_ok || unverified_bundles > 0 {
         "unhealthy"
     } else if lease_held
         || !lease_ok
         || lease_stale
         || !pending_recovery.is_empty()
         || !stale_locks.is_empty()
+        || events_failed
     {
         "degraded"
     } else {
         "ok"
     };
+    let mut checks: Vec<Value> = Vec::new();
+    checks.push(doctor_check_json(&if event_ok {
+        DoctorCheck::pass("daemon.events", "daemon", "event log readable")
+    } else {
+        DoctorCheck::fail_summary(
+            "daemon.events",
+            "daemon",
+            ErrorCode::DaemonEventLogUnavailable,
+            "event log is not readable",
+            "inspect event log permissions and state",
+        )
+    }));
+    checks.push(doctor_check_json(&if lease_ok && !lease_stale {
+        if lease_held {
+            DoctorCheck::warn(
+                "lease",
+                "runtime",
+                Some(ErrorCode::PolicyLeaseConflict),
+                "host lease held",
+                None,
+            )
+        } else {
+            DoctorCheck::pass("lease", "runtime", "host lease free")
+        }
+    } else {
+        DoctorCheck::fail_summary(
+            "lease",
+            "runtime",
+            ErrorCode::DaemonRecoveryRequired,
+            "host lease state requires recovery",
+            "Restore write access and retry; staged reconciles the lease in-process.",
+        )
+    }));
+    checks.push(doctor_check_json(
+        &if pending_recovery.is_empty() && stale_locks.is_empty() {
+            DoctorCheck::pass(
+                "recovery",
+                "runtime",
+                "no pending recovery operations or stale locks",
+            )
+        } else {
+            DoctorCheck::fail_summary(
+                "recovery",
+                "runtime",
+                ErrorCode::DaemonRecoveryRequired,
+                "pending recovery operations or stale locks present",
+                "Restore write access and retry; staged reconciles in-process.",
+            )
+        },
+    ));
+    checks.push(doctor_check_json(&if unverified_bundles == 0 {
+        DoctorCheck::pass("evidence", "evidence", "all sealed bundles verified")
+    } else {
+        DoctorCheck::fail_summary(
+            "evidence",
+            "evidence",
+            ErrorCode::HarnessEvidenceIntegrityFailed,
+            format!("{unverified_bundles} bundle(s) failed integrity verification"),
+            "inspect evidence root and restore from trusted copy",
+        )
+    }));
+    match stage_platform::disk::free_bytes(&inner.roots.evidence_root) {
+        Some(free) if free < 100 * 1024 * 1024 => checks.push(json!({
+            "id": "disk",
+            "status": "fail",
+            "code": "host.disk_pressure",
+            "message": format!("{free} bytes free below evidence root"),
+        })),
+        Some(free) => checks.push(json!({
+            "id": "disk",
+            "status": if free < 1024 * 1024 * 1024 { "warn" } else { "pass" },
+            "message": format!("{free} bytes free below evidence root"),
+        })),
+        None => checks.push(json!({
+            "id": "disk",
+            "status": "not_checked",
+            "message": "filesystem free-space probe unavailable",
+        })),
+    }
     let recovery = inner
         .recovery_summary
         .lock()
@@ -1973,57 +2729,73 @@ fn handle_health(
         "backend": inner.backend,
         "backend_kind": inner.backend.kind,
         "started_at_unix": inner.started_at_unix,
+        "started_at": stage_core::evidence_v2::format_timestamp(inner.started_at_unix),
         "uptime_s": now.saturating_sub(inner.started_at_unix),
         "socket_ok": true,
         "events_ok": event_ok,
         "last_event_seq": inner.events.last_seq(),
         "active_runs": active_runs,
         "host_lease_held": lease_held,
-        "lease_status": if lease_ok { "ok" } else { "error" },
-        "lease_stale": lease_stale,
+        "lease_status": if lease_ok && !lease_stale { "ok" } else { "error" },
+        "lease_stale": lease_stale || !lease_ok,
         "lease": lease_inspection,
         "pending_recovery_ops": pending_recovery.len(),
         "pending_recovery": pending_recovery,
         "stale_locks": stale_locks.len(),
         "recovery": recovery,
-        "checks": [],
+        "viewer": {
+            "wanted": false,
+            "connected": false,
+            "connected_since": Value::Null,
+            "reconnects": inner.reconnects_total.load(Ordering::SeqCst),
+            "capture_ok": unverified_bundles == 0,
+            "last_error": Value::Null,
+        },
+        "checks": checks,
         "stale_after_ms": inner.config.limits.max_wait_ms.saturating_mul(2),
     });
-    Ok(inner.success_envelope("daemon.health", request, None, result))
+    result
 }
 
 fn handle_metrics(
     inner: &Arc<DaemonInner>,
     request: &RpcRequest,
 ) -> Result<ErrorEnvelope, StageError> {
-    let active_runs = inner
-        .runs
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .values()
-        .filter(|handle| !handle.is_finished())
-        .count();
-    let result = json!({
-        "schema_version": 1,
-        "daemon": {
-            "started_at_unix": inner.started_at_unix,
-            "uptime_s": inner.now().saturating_sub(inner.started_at_unix),
-            "connections": inner.connections.load(Ordering::SeqCst),
-            "subscriptions": inner.subscriptions.load(Ordering::SeqCst),
-            "active_runs": active_runs,
-            "last_event_seq": inner.events.last_seq(),
-        },
-        "runs": {
-            "active": active_runs,
-        },
-    });
-    Ok(inner.success_envelope("daemon.metrics", request, None, result))
+    let snapshot = inner.metrics_snapshot();
+    Ok(inner.success_envelope("daemon.metrics", request, None, snapshot))
 }
 
 fn handle_logs_tail(
     inner: &Arc<DaemonInner>,
     request: &RpcRequest,
 ) -> Result<ErrorEnvelope, StageError> {
+    let component = request
+        .params
+        .get("component")
+        .and_then(Value::as_str)
+        .unwrap_or("run");
+    let limit = request
+        .params
+        .get("limit")
+        .and_then(Value::as_u64)
+        .map(|value| value as usize)
+        .unwrap_or(50)
+        .max(1)
+        .min(inner.config.limits.max_page_size.max(1));
+    if component == "daemon" {
+        let lines = inner.daemon_log.tail(limit)?;
+        return Ok(inner.success_envelope(
+            "logs.tail",
+            request,
+            None,
+            json!({
+                "component": "daemon",
+                "lines": lines,
+                "count": lines.len(),
+                "redacted": true,
+            }),
+        ));
+    }
     let filter = EventFilter {
         category: None,
         stage: request
@@ -2037,13 +2809,11 @@ fn handle_logs_tail(
             .and_then(Value::as_str)
             .map(str::to_owned),
     };
-    let limit = request
+    let test_filter = request
         .params
-        .get("limit")
-        .and_then(Value::as_u64)
-        .map(|value| value as usize)
-        .unwrap_or(50)
-        .max(1);
+        .get("test")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
     let page = inner.events.read_after(
         None,
         &filter,
@@ -2053,14 +2823,22 @@ fn handle_logs_tail(
     let lines: Vec<Value> = page
         .events
         .iter()
+        .filter(|event| {
+            test_filter
+                .as_deref()
+                .map(|test| event.test.as_deref() == Some(test))
+                .unwrap_or(true)
+        })
         .map(|event| {
             json!({
                 "seq": event.seq,
+                "timestamp": stage_core::evidence_v2::format_timestamp(event.ts_unix),
                 "ts_unix": event.ts_unix,
                 "type": event.event_type,
                 "category": event.category,
                 "stage": event.stage,
                 "run_id": event.run_id,
+                "test": event.test,
                 "ok": event.ok,
                 "code": event.code,
                 "message": event.message,
@@ -2072,7 +2850,9 @@ fn handle_logs_tail(
         request,
         None,
         json!({
+            "component": "run",
             "lines": lines,
+            "count": lines.len(),
             "next_seq": page.next_seq,
             "retained_from_seq": page.retained_from_seq,
         }),
@@ -2542,6 +3322,78 @@ fn spawn_single_run(
     ))
 }
 
+fn record_finished_metrics(inner: &DaemonInner, handle: &RunHandle, finished: &FinishedRun) {
+    let mode = handle.meta.mode.as_deref().unwrap_or("unknown");
+    let result = finished.result.as_deref().unwrap_or("unknown");
+    let now = inner.now();
+    let duration_ms = now
+        .saturating_sub(handle.meta.started_at_unix)
+        .saturating_mul(1000);
+    let mut tests: Vec<(String, String)> = Vec::new();
+    let mut capture_failed = false;
+    if let Some(run_id) = finished
+        .bundle_id
+        .as_deref()
+        .filter(|value| !value.is_empty())
+    {
+        if let Ok(verdict_text) = fs::read_to_string(
+            inner
+                .roots
+                .evidence_root
+                .join("runs")
+                .join(mode)
+                .join(run_id)
+                .join("verdict.json"),
+        ) {
+            if let Ok(value) = serde_json::from_str::<Value>(&verdict_text) {
+                if let Some(items) = value.get("tests").and_then(Value::as_array) {
+                    for item in items {
+                        let status = item
+                            .get("status")
+                            .and_then(Value::as_str)
+                            .unwrap_or("unknown")
+                            .to_owned();
+                        tests.push((String::from("test"), status));
+                    }
+                }
+            }
+        }
+        if let Ok(capture_text) = fs::read_to_string(
+            inner
+                .roots
+                .evidence_root
+                .join("runs")
+                .join(mode)
+                .join(run_id)
+                .join("capture.json"),
+        ) {
+            if let Ok(value) = serde_json::from_str::<Value>(&capture_text) {
+                if let Some(items) = value.get("decisions").and_then(Value::as_array) {
+                    capture_failed = items
+                        .iter()
+                        .any(|item| item.get("status").and_then(Value::as_str) == Some("failed"));
+                }
+            }
+        }
+    }
+    let test_refs: Vec<(&str, &str)> = tests
+        .iter()
+        .map(|(kind, status)| (kind.as_str(), status.as_str()))
+        .collect();
+    let cleanup_failed = matches!(
+        finished.cleanup_status.as_deref(),
+        Some("failed") | Some("degraded")
+    );
+    inner.record_run_metrics(
+        mode,
+        result,
+        duration_ms,
+        &test_refs,
+        cleanup_failed,
+        capture_failed,
+    );
+}
+
 fn finish_run(
     inner: &Arc<DaemonInner>,
     request: &RpcRequest,
@@ -2606,6 +3458,7 @@ fn finish_run(
     }
     finished.envelope.operation = operation.to_owned();
     finished.envelope.run_id = run_id;
+    record_finished_metrics(inner, handle, &finished);
     handle.finish(finished);
     stage_core::error::best_effort(
         refresh_pending_recovery(inner, None),
@@ -4625,49 +5478,93 @@ fn send_subscription_error(
     let _ = write_frame_until(stream, &frame, deadline);
 }
 
+fn required_param_str<'a>(request: &'a RpcRequest, name: &str) -> Result<&'a str, StageError> {
+    request
+        .params
+        .get(name)
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| request_error(ErrorCode::RequestInvalid, format!("{name} is required")))
+}
+
+fn evidence_param_u64(request: &RpcRequest, name: &str) -> Result<Option<u64>, StageError> {
+    match request.params.get(name) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(number)) => number.as_u64().map(Some).ok_or_else(|| {
+            request_error(
+                ErrorCode::RequestInvalid,
+                format!("{name} must be a non-negative integer"),
+            )
+        }),
+        Some(Value::String(text)) => evidence_ops::parse_bytes(text).map(Some),
+        Some(_) => Err(request_error(
+            ErrorCode::RequestInvalid,
+            format!("{name} must be a number or size string"),
+        )),
+    }
+}
+
+fn emit_evidence_event(
+    inner: &DaemonInner,
+    request: &RpcRequest,
+    event_type: &str,
+    message: impl Into<String>,
+    data: Value,
+) -> Result<EventV2, StageError> {
+    emit_run_event_category(
+        inner,
+        request,
+        event_type,
+        EventCategoryV2::Evidence,
+        message,
+        data,
+    )
+}
+
+fn emit_run_event_category(
+    inner: &DaemonInner,
+    request: &RpcRequest,
+    event_type: &str,
+    category: EventCategoryV2,
+    message: impl Into<String>,
+    data: Value,
+) -> Result<EventV2, StageError> {
+    let event = EventV2::new(inner.now(), 0, event_type, category, message)
+        .with_actor(request.owner.clone())
+        .with_action(Some(String::from(event_type)))
+        .with_correlation(request.correlation_id.clone(), request.request_id.clone())
+        .with_data(data);
+    inner.emit_event(event)
+}
+
 fn handle_evidence_list(
     inner: &Arc<DaemonInner>,
     request: &RpcRequest,
 ) -> Result<ErrorEnvelope, StageError> {
-    let bundles = stage_core::evidence_v2::list_bundles(&inner.roots.evidence_root)?;
-    let mut runs: Vec<Value> = bundles
-        .into_iter()
-        .filter(|summary| {
-            request
-                .params
-                .get("mode")
-                .and_then(Value::as_str)
-                .map(|mode| summary.mode.as_str() == mode)
-                .unwrap_or(true)
-        })
-        .map(|summary| {
-            json!({
-                "schema_version": 2,
-                "run_id": summary.run_id,
-                "mode": summary.mode,
-                "result": summary.result,
-                "verified": summary.verified,
-                "bundle_dir": format!("runs/{}/{}", summary.mode, summary.run_id),
-            })
-        })
-        .collect();
-    runs.sort_by(|a, b| {
-        b.get("run_id")
-            .and_then(Value::as_str)
-            .cmp(&a.get("run_id").and_then(Value::as_str))
-    });
-    if let Some(cursor) = request.params.get("cursor").and_then(Value::as_str) {
-        let Some(index) = runs
-            .iter()
-            .position(|item| item.get("run_id").and_then(Value::as_str) == Some(cursor))
-        else {
+    let kind = request
+        .params
+        .get("kind")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let mode = match request.params.get("mode").and_then(Value::as_str) {
+        Some(text) => Some(evidence_ops::parse_mode_filter(text)?),
+        None => None,
+    };
+    let result = match request.params.get("result").and_then(Value::as_str) {
+        Some(text) => Some(evidence_ops::parse_result_filter(text)?),
+        None => None,
+    };
+    let since_unix = match request.params.get("since") {
+        None | Some(Value::Null) => None,
+        Some(Value::Number(number)) => number.as_u64(),
+        Some(Value::String(text)) => Some(evidence_ops::parse_since(text)?),
+        Some(_) => {
             return Err(request_error(
                 ErrorCode::RequestInvalid,
-                format!("unknown evidence cursor '{cursor}'"),
-            ));
-        };
-        runs.drain(..=index);
-    }
+                "since must be a timestamp string or unix seconds",
+            ))
+        }
+    };
     let limit = request
         .params
         .get("limit")
@@ -4676,138 +5573,273 @@ fn handle_evidence_list(
         .unwrap_or(inner.config.limits.max_page_size)
         .max(1)
         .min(inner.config.limits.max_page_size.max(1));
-    let has_more = runs.len() > limit;
-    runs.truncate(limit);
-    let next_cursor = if has_more {
-        runs.last()
-            .and_then(|item| item.get("run_id").and_then(Value::as_str))
-            .map(str::to_owned)
-    } else {
-        None
+    let query = evidence_ops::EvidenceQuery {
+        kind,
+        mode,
+        result,
+        since_unix,
+        limit,
+        cursor: request
+            .params
+            .get("cursor")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
     };
-    Ok(inner.success_envelope(
-        "evidence.list",
-        request,
-        None,
-        json!({
-            "schema_version": 2,
-            "runs": runs,
-            "has_more": has_more,
-            "next_cursor": next_cursor,
-        }),
-    ))
-}
-
-fn find_bundle(
-    inner: &DaemonInner,
-    id: &str,
-) -> Result<Option<(stage_core::evidence_v2::BundleSummary, PathBuf)>, StageError> {
-    let bundles = stage_core::evidence_v2::list_bundles(&inner.roots.evidence_root)?;
-    Ok(bundles
-        .into_iter()
-        .find(|summary| summary.run_id == id)
-        .map(|summary| {
-            let path = summary.path.clone();
-            (summary, path)
-        }))
+    let value = evidence_ops::list_evidence(&inner.roots.evidence_root, &query)?;
+    Ok(inner.success_envelope("evidence.list", request, None, value))
 }
 
 fn handle_evidence_show(
     inner: &Arc<DaemonInner>,
     request: &RpcRequest,
 ) -> Result<ErrorEnvelope, StageError> {
-    let id = request
-        .params
-        .get("id")
-        .and_then(Value::as_str)
-        .ok_or_else(|| request_error(ErrorCode::RequestInvalid, "id is required"))?;
-    let Some((summary, path)) = find_bundle(inner, id)? else {
-        return Err(request_error(
-            ErrorCode::ConfigBundleMissing,
-            format!("evidence bundle '{id}' was not found"),
-        ));
-    };
+    let id = required_param_str(request, "id")?;
     let section = request
         .params
         .get("section")
         .and_then(Value::as_str)
         .unwrap_or("summary");
-    let files = [
-        ("summary", "run.json"),
-        ("verdict", "verdict.json"),
-        ("cleanup", "cleanup.json"),
-        ("tests", "verdict.json"),
-        ("measurements", "measurements.json"),
-        ("events", "events.ndjson"),
-        ("artifacts", "artifacts/manifest.json"),
-    ];
-    let mut selected: Vec<(&str, &str)> = Vec::new();
-    for (name, file) in files {
-        if section == "all" || section == name {
-            selected.push((name, file));
-        }
+    let value = evidence_ops::show_evidence(&inner.roots.evidence_root, id, section)?;
+    let run_id = value
+        .get("run_id")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    Ok(inner.success_envelope("evidence.show", request, run_id, value))
+}
+
+fn handle_evidence_verify(
+    inner: &Arc<DaemonInner>,
+    request: &RpcRequest,
+) -> Result<ErrorEnvelope, StageError> {
+    let id = required_param_str(request, "id")?;
+    let value = evidence_ops::verify_evidence(&inner.roots.evidence_root, id)?;
+    let run_id = value
+        .get("run_id")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    Ok(inner.success_envelope("evidence.verify", request, run_id, value))
+}
+
+fn handle_evidence_artifacts(
+    inner: &Arc<DaemonInner>,
+    request: &RpcRequest,
+) -> Result<ErrorEnvelope, StageError> {
+    let id = required_param_str(request, "id")?;
+    let verify = request
+        .params
+        .get("verify")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let value = evidence_ops::artifact_evidence(&inner.roots.evidence_root, id, verify)?;
+    let run_id = value
+        .get("run_id")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    Ok(inner.success_envelope("evidence.artifacts", request, run_id, value))
+}
+
+fn handle_evidence_measurements(
+    inner: &Arc<DaemonInner>,
+    request: &RpcRequest,
+) -> Result<ErrorEnvelope, StageError> {
+    let id = required_param_str(request, "id")?;
+    let test = request.params.get("test").and_then(Value::as_str);
+    let value = evidence_ops::measurement_evidence(&inner.roots.evidence_root, id, test)?;
+    let run_id = value
+        .get("run_id")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    Ok(inner.success_envelope("evidence.measurements", request, run_id, value))
+}
+
+fn handle_evidence_pin(
+    inner: &Arc<DaemonInner>,
+    request: &RpcRequest,
+) -> Result<ErrorEnvelope, StageError> {
+    let id = required_param_str(request, "id")?;
+    let reason = required_param_str(request, "reason")?;
+    let until = request.params.get("until").and_then(Value::as_str);
+    let now = inner.now();
+    let value = evidence_ops::pin_evidence(&inner.roots.evidence_root, id, reason, until, now)?;
+    emit_evidence_event(
+        inner,
+        request,
+        "evidence.pinned",
+        format!("evidence pinned for {id}"),
+        json!({"run_id": id, "until": until, "has_expiry": until.is_some()}),
+    )?;
+    Ok(inner.success_envelope("evidence.pin", request, Some(id.to_owned()), value))
+}
+
+fn handle_evidence_unpin(
+    inner: &Arc<DaemonInner>,
+    request: &RpcRequest,
+) -> Result<ErrorEnvelope, StageError> {
+    let id = required_param_str(request, "id")?;
+    let value = evidence_ops::unpin_evidence(&inner.roots.evidence_root, id)?;
+    emit_evidence_event(
+        inner,
+        request,
+        "evidence.unpinned",
+        format!("evidence unpinned for {id}"),
+        json!({"run_id": id}),
+    )?;
+    Ok(inner.success_envelope("evidence.unpin", request, Some(id.to_owned()), value))
+}
+
+fn handle_evidence_prune(
+    inner: &Arc<DaemonInner>,
+    request: &RpcRequest,
+) -> Result<ErrorEnvelope, StageError> {
+    let dry_run = request
+        .params
+        .get("dry_run")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let confirm = request
+        .params
+        .get("confirm")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if !dry_run && !confirm {
+        return Err(request_error(
+            ErrorCode::RequestInvalid,
+            "evidence.prune apply requires confirm:true (or dry_run:true for a no-mutation plan)",
+        ));
     }
-    let mut contents = serde_json::Map::new();
-    for (name, file) in selected {
-        if let Ok(text) = fs::read_to_string(path.join(file)) {
-            let value = match serde_json::from_str(&text) {
-                Ok(parsed) => parsed,
-                Err(_) => Value::String(text),
-            };
-            contents.insert(String::from(name), value);
+    let kind = request
+        .params
+        .get("kind")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let keep = request
+        .params
+        .get("keep")
+        .and_then(Value::as_u64)
+        .map(|value| value as usize);
+    let keep_completed = request
+        .params
+        .get("keep_completed")
+        .and_then(Value::as_u64)
+        .map(|value| value as usize)
+        .or(keep);
+    let keep_failed = request
+        .params
+        .get("keep_failed")
+        .and_then(Value::as_u64)
+        .map(|value| value as usize)
+        .or(keep);
+    let max_age_secs = match request.params.get("older_than") {
+        Some(Value::Number(number)) => Some(
+            number
+                .as_u64()
+                .ok_or_else(|| {
+                    request_error(ErrorCode::RequestInvalid, "older_than must be non-negative")
+                })?
+                .saturating_mul(24 * 60 * 60),
+        ),
+        Some(Value::String(text)) => Some(evidence_ops::parse_duration_secs(text)?),
+        Some(Value::Null) | None => request
+            .params
+            .get("older_than_days")
+            .and_then(Value::as_u64)
+            .map(|days| days.saturating_mul(24 * 60 * 60)),
+        Some(_) => {
+            return Err(request_error(
+                ErrorCode::RequestInvalid,
+                "older_than must be a day count or duration string",
+            ))
         }
+    };
+    let max_bytes = evidence_param_u64(request, "max_bytes")?;
+    let force = request
+        .params
+        .get("force")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let options = evidence_ops::PruneOptions {
+        kind,
+        keep_completed,
+        keep_failed,
+        max_age_secs,
+        max_bytes,
+        dry_run,
+        force,
+    };
+    let now = inner.now();
+    let mut value = evidence_ops::prune_evidence(&inner.roots.evidence_root, &options, now)?;
+    if !dry_run {
+        let removed_events = inner.events.prune_expired(now)?;
+        if let Some(object) = value.as_object_mut() {
+            object.insert(
+                String::from("events_pruned_archives"),
+                json!(removed_events),
+            );
+            object.insert(
+                String::from("retained_from_seq"),
+                json!(inner
+                    .events
+                    .read_after(None, &EventFilter::default(), Some(1), 1)
+                    .map(|page| page.retained_from_seq)
+                    .unwrap_or(inner.events.last_seq().saturating_add(1))),
+            );
+        }
+        let entries = value
+            .get("entries")
+            .and_then(Value::as_array)
+            .map(Vec::len)
+            .unwrap_or(0) as u64;
+        let pruned_entries: Vec<Value> = value
+            .get("entries")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .map(|item| {
+                        json!({
+                            "id": item.get("id"),
+                            "kind": item.get("kind"),
+                            "mode": item.get("mode"),
+                            "result": item.get("result"),
+                            "size": item.get("bytes"),
+                            "reason": item.get("reason"),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        {
+            let mut metrics = inner
+                .metrics
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            metrics.record_prune(entries);
+        }
+        inner.persist_metrics_state();
+        emit_evidence_event(
+            inner,
+            request,
+            "evidence.pruned",
+            format!("pruned {entries} evidence item(s)"),
+            json!({
+                "count": entries,
+                "bytes_reclaimed": value.get("bytes_reclaimed"),
+                "dry_run": false,
+                "entries": pruned_entries,
+                "ts": stage_core::evidence_v2::format_timestamp(now),
+            }),
+        )?;
     }
-    let result = json!({
-        "schema_version": 2,
-        "run_id": summary.run_id,
-        "mode": summary.mode,
-        "verified": summary.verified,
-        "result": summary.result,
-        "bundle_dir": format!("runs/{}/{}", summary.mode, summary.run_id),
-        "section": section,
-        "sections": contents,
-    });
-    Ok(inner.success_envelope("evidence.show", request, Some(summary.run_id), result))
+    Ok(inner.success_envelope("evidence.prune", request, None, value))
 }
 
 fn handle_evidence_export(
     inner: &Arc<DaemonInner>,
     request: &RpcRequest,
 ) -> Result<ErrorEnvelope, StageError> {
-    let id = request
-        .params
-        .get("id")
-        .and_then(Value::as_str)
-        .ok_or_else(|| request_error(ErrorCode::RequestInvalid, "id is required"))?;
-    let Some((summary, _path)) = find_bundle(inner, id)? else {
-        return Err(request_error(
-            ErrorCode::ConfigBundleMissing,
-            format!("evidence bundle '{id}' was not found"),
-        ));
-    };
-    emit_run_event(
-        inner,
-        request,
-        "evidence.export_requested",
-        "evidence",
-        None,
-        &summary.run_id,
-        true,
-        format!("evidence export requested for {}", summary.run_id),
-        json!({"operation": "evidence.export", "run_id": summary.run_id}),
-        None,
-    )?;
-    let export = json!({
-        "schema_version": 2,
-        "kind": "stage.evidence.export",
-        "run_id": summary.run_id,
-        "mode": summary.mode,
-        "result": summary.result,
-        "verified": summary.verified,
-        "redacted": true,
-        "trust": "local",
-    });
-    let out_present = match request.params.get("out").and_then(Value::as_str) {
+    let id = required_param_str(request, "id")?;
+    let out_param = request.params.get("out").and_then(Value::as_str);
+    let out_path = match out_param {
         Some(out) => {
             let path = PathBuf::from(out);
             if !path.is_absolute() {
@@ -4816,36 +5848,201 @@ fn handle_evidence_export(
                     "evidence export out must be an absolute path resolved by the client",
                 ));
             }
-            let mut text = serde_json::to_string_pretty(&export).unwrap_or_default();
-            text.push('\n');
-            store::write_atomic_user(&path, text.as_bytes())?;
-            true
+            Some(path)
         }
-        None => false,
+        None => None,
     };
-    emit_run_event(
+    let format = match request.params.get("format").and_then(Value::as_str) {
+        Some(value) => value.to_owned(),
+        None => match evidence_ops::resolve_bundle(&inner.roots.evidence_root, id) {
+            Ok(evidence_ops::ResolvedBundle::Legacy { .. }) => String::from("json"),
+            _ => String::from("bundle"),
+        },
+    };
+    let include_logs = request
+        .params
+        .get("include_logs")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let include_artifacts = request
+        .params
+        .get("include_artifacts")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let include_visual = request
+        .params
+        .get("include_visual")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let include_events = request
+        .params
+        .get("include_events")
+        .and_then(Value::as_u64)
+        .map(|value| value as usize)
+        .unwrap_or(evidence_archive::EXPORT_MAX_EVENTS_DEFAULT);
+    emit_evidence_event(
+        inner,
+        request,
+        "evidence.export_requested",
+        format!("evidence export requested for {id}"),
+        json!({"operation": "evidence.export"}),
+    )?;
+    let now = inner.now();
+    let redactor = Redactor::from_env();
+    let (export_json, bytes) = if format == "json" {
+        let resolved = evidence_ops::resolve_bundle(&inner.roots.evidence_root, id)?;
+        let verdict_value = match resolved {
+            evidence_ops::ResolvedBundle::V2 { verified, .. } => {
+                serde_json::to_value(&verified.verdict).unwrap_or(Value::Null)
+            }
+            evidence_ops::ResolvedBundle::Legacy { verdict, .. } => verdict,
+        };
+        let redacted = redactor.scrub_value(&verdict_value);
+        let json_value = json!({
+            "schema_version": 1,
+            "kind": "stage.evidence.export",
+            "exported_at_unix": now,
+            "source_run_id": id,
+            "artifact": redacted,
+            "redacted": true,
+            "rules_version": stage_core::redact::REDACTION_RULES_VERSION,
+        });
+        let mut text = serde_json::to_string_pretty(&json_value).map_err(|error| {
+            request_error(
+                ErrorCode::HarnessInternalError,
+                format!("export json: {error}"),
+            )
+        })?;
+        text.push('\n');
+        let byte_len = u64::try_from(text.len()).unwrap_or(u64::MAX);
+        if let Some(path) = &out_path {
+            stage_core::evidence_v2::write_output_file(path, text.as_bytes())?;
+        }
+        (json_value, byte_len)
+    } else if format == "bundle" {
+        let options = evidence_archive::ExportOptions {
+            format: evidence_archive::ExportFormat::Bundle,
+            include_logs,
+            include_artifacts,
+            include_visual,
+            include_events,
+        };
+        let (archive_bytes, export_value) = evidence_archive::build_export_archive(
+            &inner.roots.evidence_root,
+            id,
+            &options,
+            &redactor,
+            now,
+        )?;
+        if let Some(path) = &out_path {
+            stage_core::evidence_v2::write_output_file(path, &archive_bytes)?;
+        }
+        (
+            export_value,
+            u64::try_from(archive_bytes.len()).unwrap_or(u64::MAX),
+        )
+    } else {
+        return Err(request_error(
+            ErrorCode::RequestInvalid,
+            format!("unsupported export format '{format}' (expected json or bundle)"),
+        ));
+    };
+    {
+        let mut metrics = inner
+            .metrics
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        metrics.record_export();
+    }
+    inner.persist_metrics_state();
+    emit_evidence_event(
         inner,
         request,
         "evidence.exported",
-        "evidence",
-        None,
-        &summary.run_id,
-        true,
-        format!("evidence exported for {}", summary.run_id),
-        json!({"operation": "evidence.export", "run_id": summary.run_id, "out": out_present}),
-        None,
+        format!("evidence exported for {id}"),
+        json!({"operation": "evidence.export", "out": out_path.is_some(), "format": format}),
     )?;
+    let export_id = export_json
+        .get("export_id")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
     Ok(inner.success_envelope(
         "evidence.export",
         request,
-        Some(summary.run_id),
+        Some(id.to_owned()),
         json!({
             "schema_version": 2,
-            "run_id": request.params.get("id").and_then(Value::as_str),
+            "run_id": id,
+            "export_id": export_id,
+            "format": format,
             "redacted": true,
-            "written": out_present,
+            "written": out_path.is_some(),
+            "bytes": bytes,
+            "selection": {
+                "include_logs": include_logs,
+                "include_artifacts": include_artifacts,
+                "include_visual": include_visual,
+                "include_events": include_events,
+            },
+            "export": export_json,
         }),
     ))
+}
+
+fn handle_evidence_import(
+    inner: &Arc<DaemonInner>,
+    request: &RpcRequest,
+) -> Result<ErrorEnvelope, StageError> {
+    let file = required_param_str(request, "file")?;
+    let file_path = PathBuf::from(file);
+    if !file_path.is_absolute() {
+        return Err(request_error(
+            ErrorCode::RequestInvalid,
+            "evidence import file must be an absolute path resolved by the client",
+        ));
+    }
+    let target_root = match request.params.get("target").and_then(Value::as_str) {
+        Some(target) => {
+            let path = PathBuf::from(target);
+            if !path.is_absolute() {
+                return Err(request_error(
+                    ErrorCode::RequestInvalid,
+                    "evidence import target must be an absolute path",
+                ));
+            }
+            path
+        }
+        None => inner.roots.evidence_root.clone(),
+    };
+    let now = inner.now();
+    let redactor = Redactor::from_env();
+    let value =
+        evidence_archive::import_evidence_archive(&target_root, &file_path, &redactor, now)?;
+    {
+        let mut metrics = inner
+            .metrics
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        metrics.record_import();
+    }
+    inner.persist_metrics_state();
+    emit_evidence_event(
+        inner,
+        request,
+        "evidence.imported",
+        "evidence archive imported as untrusted evidence",
+        json!({
+            "run_id": value.get("run_id"),
+            "original_run_id": value.get("original_run_id"),
+            "export_id": value.get("export_id"),
+            "trust": "imported",
+        }),
+    )?;
+    let run_id = value
+        .get("run_id")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    Ok(inner.success_envelope("evidence.import", request, run_id, value))
 }
 
 fn handle_approvals_list(

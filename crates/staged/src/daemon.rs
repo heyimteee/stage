@@ -14,6 +14,7 @@ use std::time::Instant;
 use stage_core::api::{
     self, HelloPayload, Limits, OperationDescriptor, RpcRequest, PROTOCOL_VERSION,
 };
+use stage_core::durable;
 use stage_core::error::{
     CleanupReport, ErrorCode, ErrorEnvelope, PartialState, Phase, ResidualState, RunContext,
     StageError,
@@ -21,10 +22,12 @@ use stage_core::error::{
 use stage_core::evidence_v2::{
     BackendIdentity, EventCategoryV2 as EventCategoryV2Alias, RunResult,
 };
+use stage_core::metrics::{MetricsGauges, MetricsState};
 use stage_core::mode::ModeId;
 use stage_engine::engine::{Engine, RunOutcome};
 use stage_engine::platform::{Clock, PlatformBundle};
 use stage_engine::roots::EngineRoots;
+use stage_platform::daemon_log::DaemonLog;
 use stage_platform::events_v2::{EventLog, EventLogConfig, EventV2};
 
 use crate::ops;
@@ -40,6 +43,8 @@ pub struct DaemonConfig {
     pub event_log: EventLogConfig,
     pub stale_staging_secs: u64,
     pub lease_ttl_secs: u64,
+    pub log_max_bytes: u64,
+    pub log_max_files: usize,
 }
 
 impl Default for DaemonConfig {
@@ -49,6 +54,8 @@ impl Default for DaemonConfig {
             event_log: EventLogConfig::default(),
             stale_staging_secs: 600,
             lease_ttl_secs: 3600,
+            log_max_bytes: stage_platform::daemon_log::DEFAULT_LOG_MAX_BYTES,
+            log_max_files: stage_platform::daemon_log::DEFAULT_LOG_MAX_FILES,
         }
     }
 }
@@ -123,6 +130,11 @@ pub struct DaemonInner {
     pub recovery_summary: Mutex<Value>,
     pub pending_recovery: Mutex<BTreeMap<String, PendingRecovery>>,
     pub recovery_gate: Mutex<()>,
+    pub metrics: Mutex<MetricsState>,
+    pub daemon_log: DaemonLog,
+    pub connections_total: AtomicU64,
+    pub reconnects_total: AtomicU64,
+    pub event_append_errors: AtomicU64,
 }
 
 pub struct Daemon {
@@ -194,6 +206,14 @@ fn generate_instance_id(clock: &dyn Clock) -> String {
     format!("daemon-{}-{}", clock.now_unix(), nanos)
 }
 
+fn load_restart_count(state_root: &Path) -> u64 {
+    std::fs::read_to_string(state_root.join("metrics-state.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .and_then(|value| value.get("restart_count").and_then(Value::as_u64))
+        .unwrap_or(0)
+}
+
 fn probe_backend_identity(factory: &PlatformFactory) -> Result<BackendIdentity, StageError> {
     let mut last_error: Option<StageError> = None;
     for mode in [ModeId::Twin, ModeId::Shadow, ModeId::Bare] {
@@ -257,6 +277,16 @@ impl Daemon {
         let tail_marker = events.recover_tail(started_at_unix)?;
         let backend = probe_backend_identity(&factory)?;
         let approvals = Mutex::new(load_approvals(&roots.state_root)?);
+        let daemon_log = DaemonLog::new(
+            &roots.state_root,
+            config.log_max_bytes,
+            config.log_max_files,
+        );
+        let previous_restart = load_restart_count(&roots.state_root);
+        let metrics_state = MetricsState {
+            restart_count: previous_restart.saturating_add(1),
+            ..MetricsState::default()
+        };
         let inner = Arc::new(DaemonInner {
             roots,
             factory,
@@ -280,6 +310,11 @@ impl Daemon {
             recovery_summary: Mutex::new(Value::Null),
             pending_recovery: Mutex::new(BTreeMap::new()),
             recovery_gate: Mutex::new(()),
+            metrics: Mutex::new(metrics_state),
+            daemon_log,
+            connections_total: AtomicU64::new(0),
+            reconnects_total: AtomicU64::new(0),
+            event_append_errors: AtomicU64::new(0),
         });
         let recovery = ops::recover_on_startup(&inner)?;
         ops::resolve_pending_mutations(&inner)?;
@@ -317,6 +352,9 @@ impl Daemon {
                 "recovery_errors": recovery.errors.len(),
             })),
         )?;
+        inner.persist_metrics_state();
+        let startup_health = ops::health_snapshot(&inner);
+        inner.persist_health_snapshot(&startup_health);
         if restart_needed {
             inner.emit_event(
                 EventV2::new(
@@ -477,6 +515,10 @@ fn accept_loop(
                     .max_in_flight_requests
                     .max(1)
                     .saturating_add(inner.config.limits.max_subscriptions.max(1));
+                inner.connections_total.fetch_add(1, Ordering::SeqCst);
+                if inner.connections_total.load(Ordering::SeqCst) > 1 {
+                    inner.reconnects_total.fetch_add(1, Ordering::SeqCst);
+                }
                 let active = inner.connections.fetch_add(1, Ordering::SeqCst) + 1;
                 if active > max_connections {
                     inner.connections.fetch_sub(1, Ordering::SeqCst);
@@ -1000,7 +1042,159 @@ impl DaemonInner {
         };
         stamp_backend_map(&self.backend, &mut data_object);
         event.data = Value::Object(data_object);
-        self.events.append(event, now).map_err(event_log_error)
+        let recorded = match self.events.append(event, now) {
+            Ok(recorded) => recorded,
+            Err(error) => {
+                self.event_append_errors.fetch_add(1, Ordering::SeqCst);
+                let line = self.daemon_log.record(
+                    now,
+                    "error",
+                    "events",
+                    "daemon.event_append_failed",
+                    None,
+                    None,
+                    Some(error.code.as_str()),
+                    &error.message,
+                );
+                if let Err(log_error) = line {
+                    eprintln!("staged: daemon log write failed: {}", log_error.message);
+                }
+                return Err(event_log_error(error));
+            }
+        };
+        let level = if recorded.severity == "warning" {
+            "warn"
+        } else if recorded.ok {
+            "info"
+        } else {
+            "error"
+        };
+        let logged = self.daemon_log.record(
+            now,
+            level,
+            recorded.category.as_str(),
+            &recorded.event_type,
+            recorded.run_id.as_deref(),
+            recorded.correlation_id.as_deref(),
+            recorded.code.map(|code| code.as_str()),
+            &recorded.message,
+        );
+        if let Err(log_error) = logged {
+            eprintln!("staged: daemon log write failed: {}", log_error.message);
+        }
+        Ok(recorded)
+    }
+
+    pub fn record_run_metrics(
+        &self,
+        mode: &str,
+        result: &str,
+        duration_ms: u64,
+        tests: &[(&str, &str)],
+        cleanup_failed: bool,
+        capture_failed: bool,
+    ) {
+        {
+            let mut metrics = self
+                .metrics
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            metrics.record_run(mode, result, duration_ms, tests);
+            if cleanup_failed {
+                metrics.record_cleanup_failure();
+            }
+            if capture_failed {
+                metrics.record_capture_failure();
+            }
+        }
+        self.persist_metrics_state();
+    }
+
+    pub fn persist_metrics_state(&self) {
+        let snapshot = self.metrics_snapshot();
+        let result = serde_json::to_string_pretty(&snapshot)
+            .map_err(|error| {
+                daemon_error(
+                    ErrorCode::HarnessInternalError,
+                    format!("metrics json: {error}"),
+                )
+            })
+            .and_then(|mut text| {
+                text.push('\n');
+                stage_platform::store::write_derived_view(
+                    &self.roots.state_root.join("metrics-state.json"),
+                    text.as_bytes(),
+                    0o600,
+                )
+            });
+        durable::handle_derived_view_failure("daemon.metrics_persist", result);
+    }
+
+    pub fn metrics_snapshot(&self) -> Value {
+        let state = self
+            .metrics
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let active_runs = self
+            .runs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .values()
+            .filter(|handle| !handle.is_finished())
+            .count() as u64;
+        let bundles =
+            stage_core::evidence_v2::list_bundles(&self.roots.evidence_root).unwrap_or_default();
+        let evidence_runs = bundles.len() as u64;
+        let evidence_bytes = stage_core::evidence_ops::evidence_dir_size(&self.roots.evidence_root);
+        let disk_free_bytes = stage_platform::disk::free_bytes(&self.roots.evidence_root)
+            .or_else(|| stage_platform::disk::free_bytes(&self.roots.state_root));
+        let mut snapshot = state.to_snapshot(&MetricsGauges {
+            active_runs,
+            last_event_seq: self.events.last_seq(),
+            evidence_runs,
+            evidence_bytes,
+            disk_free_bytes,
+            connections_total: self.connections_total.load(Ordering::SeqCst),
+            connections_active: self.connections.load(Ordering::SeqCst) as u64,
+            subscriptions_active: self.subscriptions.load(Ordering::SeqCst) as u64,
+            reconnects_total: self.reconnects_total.load(Ordering::SeqCst),
+            event_append_errors_total: self.event_append_errors.load(Ordering::SeqCst),
+        });
+        if let Some(object) = snapshot.as_object_mut() {
+            object.insert(String::from("started_at_unix"), json!(self.started_at_unix));
+            object.insert(
+                String::from("started_at"),
+                json!(stage_core::evidence_v2::format_timestamp(
+                    self.started_at_unix
+                )),
+            );
+            object.insert(
+                String::from("uptime_s"),
+                json!(self.now().saturating_sub(self.started_at_unix)),
+            );
+        }
+        snapshot
+    }
+
+    pub fn persist_health_snapshot(&self, snapshot: &Value) {
+        for path in [
+            self.roots.state_root.join("health.json"),
+            self.roots.runtime_root.join("health.json"),
+        ] {
+            let result = serde_json::to_string_pretty(snapshot)
+                .map_err(|error| {
+                    daemon_error(
+                        ErrorCode::HarnessInternalError,
+                        format!("health json: {error}"),
+                    )
+                })
+                .and_then(|mut text| {
+                    text.push('\n');
+                    stage_platform::store::write_derived_view(&path, text.as_bytes(), 0o600)
+                });
+            durable::handle_derived_view_failure("daemon.health_persist", result);
+        }
     }
 
     pub fn last_event_seq(&self) -> u64 {

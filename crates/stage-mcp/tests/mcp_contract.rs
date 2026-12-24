@@ -219,6 +219,10 @@ fn mcp_stdio_initialize_tools_pagination_schemas_annotations_and_exclusions() {
         "stage_events",
         "stage_evidence_list",
         "stage_evidence_show",
+        "stage_evidence_verify",
+        "stage_evidence_artifacts",
+        "stage_evidence_measurements",
+        "stage_metrics",
     ] {
         assert!(
             names.contains(&required),
@@ -242,7 +246,7 @@ fn mcp_stdio_initialize_tools_pagination_schemas_annotations_and_exclusions() {
         );
     }
     assert!(
-        tools.len() < 21,
+        tools.len() < 30,
         "expected pagination across at least two pages"
     );
     for tool in &tools {
@@ -381,6 +385,46 @@ fn mcp_tools_call_shared_envelopes_managed_run_and_structured_errors() {
         .unwrap()
         .iter()
         .any(|event| event["type"] == "run.finalized"));
+
+    let verified = h.call_tool(11, "stage_evidence_verify", json!({"id": run_id}));
+    assert_eq!(verified["result"]["isError"], false, "{verified}");
+    assert_eq!(
+        verified["result"]["structuredContent"]["result"]["verified"],
+        true
+    );
+    let artifacts = h.call_tool(
+        12,
+        "stage_evidence_artifacts",
+        json!({"id": run_id, "verify": true}),
+    );
+    assert_eq!(artifacts["result"]["isError"], false, "{artifacts}");
+    assert!(artifacts["result"]["structuredContent"]["result"]["artifacts"].is_array());
+    let measurements = h.call_tool(13, "stage_evidence_measurements", json!({"id": run_id}));
+    assert_eq!(measurements["result"]["isError"], false, "{measurements}");
+    assert!(
+        measurements["result"]["structuredContent"]["result"]["measurements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["quality"] == "not_measured")
+    );
+    let metrics = h.call_tool(14, "stage_metrics", json!({}));
+    assert_eq!(metrics["result"]["isError"], false, "{metrics}");
+    assert_eq!(
+        metrics["result"]["structuredContent"]["result"]["local_only"],
+        true
+    );
+    let denied = h.call_tool(15, "stage_evidence_list", json!({"include_visual": true}));
+    assert_eq!(denied["error"]["code"], -32602, "{denied}");
+    for forbidden in [
+        "stage_evidence_prune",
+        "stage_evidence_pin",
+        "stage_evidence_import",
+        "stage_evidence_export",
+    ] {
+        let call = h.call_tool(16, forbidden, json!({}));
+        assert_eq!(call["error"]["code"], -32601, "{forbidden}: {call}");
+    }
 
     let approval = h.call_tool(
         8,

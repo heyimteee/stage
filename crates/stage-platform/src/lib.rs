@@ -3,6 +3,8 @@
 
 pub mod approvals;
 pub mod config;
+pub mod daemon_log;
+pub mod disk;
 pub mod events_v2;
 pub mod paths;
 pub mod rpc;
