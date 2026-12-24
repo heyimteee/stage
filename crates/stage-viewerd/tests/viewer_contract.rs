@@ -429,8 +429,8 @@ fn viewer_client_rejects_oversize_and_truncated_reply_lines() {
             BufReader::new(stream.try_clone().unwrap())
                 .read_line(&mut line)
                 .unwrap();
-            let _ = stream.write_all(reply.as_bytes());
-            let _ = stream.flush();
+            drop(stream.write_all(reply.as_bytes()));
+            drop(stream.flush());
         });
         let error = ViewerClient::new(&socket)
             .with_timeout_ms(2_000)

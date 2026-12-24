@@ -1766,7 +1766,7 @@ mod tests {
             "a\nb",
         ] {
             let op = HelperOp::VerifyGoldenHome {
-                account: String::from("glance-stage"),
+                account: String::from("stageaccount"),
                 uid: 502,
                 golden_home_tag: tag.to_owned(),
             };

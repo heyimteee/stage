@@ -78,7 +78,7 @@ fn symlinked_ancestor_path(root: &Path) -> PathBuf {
     let real = root.join("real-ancestor");
     std::fs::create_dir_all(&real).unwrap();
     let link = root.join("linked-ancestor");
-    let _ = std::fs::remove_file(&link);
+    stage_platform::store::remove_file_if_exists(&link).unwrap();
     symlink(&real, &link).unwrap();
     link.join("stage-install")
 }

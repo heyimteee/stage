@@ -420,7 +420,10 @@ fn capture_prior_daemon_config(
         Err(error) => {
             return Err(setup_error(
                 ErrorCode::HostIoError,
-                format!("stat prior daemon socket {}: {error}", socket.display()),
+                format!(
+                    "unable to inspect prior daemon socket {}: {error}",
+                    socket.display()
+                ),
             ))
         }
     };
@@ -436,7 +439,7 @@ fn capture_prior_daemon_config(
             return Err(setup_error(
                 ErrorCode::HostCommandFailed,
                 format!(
-                    "launchctl print gui/{uid}/{label} failed (exit {:?}): {}",
+                    "unable to observe launchd label gui/{uid}/{label} (exit {:?}): {}",
                     output.exit_code,
                     output.stderr.trim()
                 ),
@@ -446,7 +449,7 @@ fn capture_prior_daemon_config(
             return Err(setup_error(
                 error.code,
                 format!(
-                    "launchctl print gui/{uid}/{label} failed: {}",
+                    "unable to observe launchd label gui/{uid}/{label}: {}",
                     error.message
                 ),
             ))
@@ -1053,7 +1056,8 @@ mod setup_tests {
                 .map(|duration| duration.as_nanos())
                 .unwrap_or(0)
         ));
-        std::fs::create_dir_all(&root).unwrap();
+        let uid = stage_platform::unix::current_uid().unwrap();
+        stage_platform::store::create_private_dir_checked(&root, uid).unwrap();
         let socket = root.join("control.sock");
         let runner = RecordingRunner {
             calls: Mutex::new(Vec::new()),
@@ -1068,11 +1072,11 @@ mod setup_tests {
         assert!(!prior.socket_existed);
 
         // A directory where the plist file belongs is unreadable, never treated as absent.
-        std::fs::create_dir_all(&plist).unwrap();
+        stage_platform::store::create_private_dir_checked(&plist, uid).unwrap();
         let error = capture_prior_daemon_config("io.stage.staged", 501, &plist, &socket, &runner)
             .unwrap_err();
         assert_eq!(error.code, ErrorCode::HostIoError);
-        std::fs::remove_dir_all(&plist).unwrap();
+        stage_platform::store::remove_dir_all_if_exists(&plist).unwrap();
 
         // Failed launchctl output that is not an absent-service response is an error.
         let failed_runner = FailingRunner {

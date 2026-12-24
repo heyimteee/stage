@@ -1493,11 +1493,7 @@ pub fn bind_helper_socket(socket: &Path, owner_uid: u32, euid: u32) -> Result<Un
     static SOCKET_TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
     let seq = SOCKET_TEMP_COUNTER.fetch_add(1, Ordering::SeqCst);
     let temp = socket.with_file_name(format!(".st{:x}-{:x}.sock", std::process::id(), seq));
-    #[expect(
-        clippy::let_underscore_must_use,
-        reason = "best-effort removal of a stale/private temp socket path before bind"
-    )]
-    let _ = std::fs::remove_file(&temp);
+    stage_platform::store::remove_file_if_exists(&temp).map_err(stage_failure)?;
     let listener = UnixListener::bind(&temp).map_err(|error| {
         failure(
             ErrorCode::HostIoError,
@@ -1520,13 +1516,14 @@ pub fn bind_helper_socket(socket: &Path, owner_uid: u32, euid: u32) -> Result<Un
             ));
         }
     }
-    if let Err(error) = std::fs::rename(&temp, socket) {
+    if let Err(error) = stage_platform::store::rename_file(&temp, socket) {
         remove_temp_socket(&temp);
         return Err(failure(
-            ErrorCode::HostIoError,
+            error.code,
             format!(
-                "commit helper socket {} atomically: {error}",
-                socket.display()
+                "unable to commit helper socket {} atomically: {}",
+                socket.display(),
+                error.message
             ),
         ));
     }
@@ -1534,13 +1531,12 @@ pub fn bind_helper_socket(socket: &Path, owner_uid: u32, euid: u32) -> Result<Un
 }
 
 fn remove_temp_socket(path: &Path) {
-    if let Err(error) = std::fs::remove_file(path) {
-        if error.kind() != std::io::ErrorKind::NotFound {
-            eprintln!(
-                "stage-helper: failed to remove temporary socket {}: {error}",
-                path.display()
-            );
-        }
+    if let Err(error) = stage_platform::store::remove_file_if_exists(path) {
+        eprintln!(
+            "stage-helper: failed to remove temporary socket {}: {}",
+            path.display(),
+            error.message
+        );
     }
 }
 

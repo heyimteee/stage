@@ -523,7 +523,7 @@ fn crash_matrix_journals_baseline_epoch_intent_before_snapshot_and_recovers_down
     };
     let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         durable::with_observer(Some(hook.clone()), || {
-            let _ = engine.lifecycle_up(&request("up-baseline-crash"));
+            drop(engine.lifecycle_up(&request("up-baseline-crash")));
         });
     }));
     assert!(
