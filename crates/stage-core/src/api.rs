@@ -409,6 +409,8 @@ const STAGES_DOWN_SCHEMA: &str = r#"{
   "additionalProperties": false,
   "properties": {
     "stage": {"type": "string", "minLength": 1, "maxLength": 128},
+    "file": {"type": "string"},
+    "cwd": {"type": "string", "minLength": 1, "maxLength": 4096},
     "force": {"type": "boolean"},
     "timeout_ms": {"type": "integer", "minimum": 1}
   }
@@ -1271,7 +1273,13 @@ pub struct HelloRequest {
 pub fn manifest_operation(name: &str) -> bool {
     matches!(
         name,
-        "plan.resolve" | "doctor" | "stages.up" | "tests.run" | "runs.start"
+        "plan.resolve"
+            | "doctor"
+            | "stages.up"
+            | "stages.down"
+            | "stages.reset"
+            | "tests.run"
+            | "runs.start"
     )
 }
 
@@ -1325,6 +1333,40 @@ pub fn attach_manifest_request(
         );
     }
     Ok(())
+}
+
+/// Canonical hash of RPC mutation params for idempotency conflict detection.
+pub fn idempotency_params_hash(params: &Value) -> String {
+    let mut canonical = params.clone();
+    if let Some(object) = canonical.as_object_mut() {
+        object.remove("wait");
+        object.remove("timeout_ms");
+    }
+    let text = serde_json::to_string(&canonical).unwrap_or_default();
+    crate::evidence_v2::sha256_hex(text.as_bytes())
+}
+
+/// Typed idempotency scope shared by daemon and engine journal ledger.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct IdempotencyScope {
+    pub peer_uid: u32,
+    pub op: String,
+    pub key: String,
+}
+
+impl IdempotencyScope {
+    pub fn new(peer_uid: u32, op: impl Into<String>, key: impl Into<String>) -> Self {
+        Self {
+            peer_uid,
+            op: op.into(),
+            key: key.into(),
+        }
+    }
+
+    /// Stable encoded map key for the journal snapshot/idempotency index.
+    pub fn ledger_key(&self) -> String {
+        serde_json::to_string(&(self.peer_uid, &self.op, &self.key)).unwrap_or_default()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

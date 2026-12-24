@@ -85,6 +85,20 @@ fn is_excluded(relative: &str, file_name: &str, set: &GlobSet) -> bool {
     relative.split('/').any(|component| set.is_match(component))
 }
 
+fn create_private_run_dir(path: &Path) -> Result<(), StageError> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder
+        .create(path)
+        .map_err(|error| workspace_error(format!("create private run directory: {error}")))?;
+    Ok(())
+}
+
 fn canonical_or_lexical(path: &Path) -> PathBuf {
     fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
@@ -189,6 +203,7 @@ pub fn prepare_workspace(
         )));
     }
     for dir in [
+        &paths.root,
         &paths.workspace,
         &paths.artifacts,
         &paths.home,
@@ -198,14 +213,7 @@ pub fn prepare_workspace(
         &paths.driver,
         &paths.meta,
     ] {
-        fs::create_dir_all(dir)
-            .map_err(|error| workspace_error(format!("create run root directory: {error}")))?;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&paths.root, fs::Permissions::from_mode(0o700))
-            .map_err(|error| workspace_error(format!("private run root permissions: {error}")))?;
+        create_private_run_dir(dir)?;
     }
     let manifest = &loaded.manifest;
     let excludes = build_exclude_set(&manifest.workspace.exclude)?;
@@ -288,8 +296,7 @@ pub fn reseed_fixture_home(loaded: &LoadedStagefile, paths: &RunPaths) -> Result
             workspace_error(format!("clear run fixture home before reset: {error}"))
         })?;
     }
-    fs::create_dir_all(&paths.home)
-        .map_err(|error| workspace_error(format!("recreate run fixture home: {error}")))?;
+    create_private_run_dir(&paths.home)?;
     let Some(fixture_home) = &loaded.manifest.environment.fixture_home else {
         return Ok(());
     };

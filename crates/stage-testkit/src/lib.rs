@@ -41,6 +41,7 @@ pub struct FakeFaults {
     pub fail_prepare: bool,
     pub fail_secret_resolve: bool,
     pub fail_verify_clean: bool,
+    pub unsupported_input: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -837,6 +838,12 @@ impl ModeBackend for FakeModeBackend {
         viewer: &ViewerBinding,
         request: &InputRequest,
     ) -> Result<InputDelivery, StageError> {
+        if self
+            .inner
+            .with_state(|state| state.faults.unsupported_input)
+        {
+            return Err(stage_engine::platform::unsupported_input_error(request));
+        }
         let capability = stage_engine::platform::input_capability_for_operation(&request.operation);
         let observation = self.observation();
         let Some(result) = observation.capability(capability) else {
@@ -1098,4 +1105,35 @@ impl FakePlatform {
             state.account_present = present;
         });
     }
+}
+
+/// Best-effort recursive removal for test roots that may contain sealed read-only bundles.
+pub fn cleanup_temp_root(root: &std::path::Path) {
+    fn make_writable(path: &std::path::Path) {
+        let Ok(metadata) = std::fs::symlink_metadata(path) else {
+            return;
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if metadata.file_type().is_symlink() {
+                return;
+            }
+            let mode = if metadata.is_dir() { 0o700 } else { 0o600 };
+            let _ignored = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = metadata;
+        }
+        if metadata.is_dir() {
+            if let Ok(entries) = std::fs::read_dir(path) {
+                for entry in entries.flatten() {
+                    make_writable(&entry.path());
+                }
+            }
+        }
+    }
+    make_writable(root);
+    let _ignored = std::fs::remove_dir_all(root);
 }

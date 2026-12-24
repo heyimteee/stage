@@ -30,8 +30,8 @@ use stage_core::stagefile::schema::RetryOn;
 use stage_core::stagefile::LoadedStagefile;
 
 use crate::journal::{
-    CleanupVerdict, IdempotencyLedger, Journal, JournalEntry, JournalEvent, JournalLimits,
-    PendingOperation,
+    CleanupVerdict, IdempotencyLedger, IdempotencyScope, Journal, JournalEntry, JournalEvent,
+    JournalIdempotencyRecord, JournalLimits, PendingOperation,
 };
 use crate::locks::{ensure_local_filesystem, HostLease, StageLock};
 use crate::platform::{
@@ -111,6 +111,20 @@ pub fn cleanup_step_names() -> Vec<&'static str> {
     CLEANUP_ORDER.iter().map(|kind| kind.as_str()).collect()
 }
 
+#[derive(Debug, Clone)]
+pub enum TestIdempotencyLookup {
+    NotRecorded,
+    Pending {
+        run_id: String,
+        op_id: String,
+    },
+    Committed(Box<RunOutcome>),
+    Failed {
+        run_id: String,
+        error: Box<StageError>,
+    },
+}
+
 #[derive(Clone)]
 pub struct TestRunRequest {
     pub run_id: String,
@@ -118,7 +132,7 @@ pub struct TestRunRequest {
     pub mode: ModeId,
     pub owner: String,
     pub correlation_id: Option<String>,
-    pub idempotency_key: Option<String>,
+    pub idempotency_scope: Option<IdempotencyScope>,
     pub loaded: LoadedStagefile,
     pub plan: stage_core::stagefile::Plan,
     pub profile: String,
@@ -1064,28 +1078,6 @@ impl Engine {
         }
     }
 
-    fn incomplete_replay_error(
-        record: &crate::journal::JournalIdempotencyRecord,
-        reason: &str,
-    ) -> StageError {
-        let mut error = error(
-            ErrorCode::DaemonStateStale,
-            Phase::Preflight,
-            format!(
-                "operation '{}' is incomplete and recoverable ({reason}); run recovery before replaying idempotency key '{}'",
-                record.op_id, record.key
-            ),
-        );
-        error.details = json!({
-            "key": record.key,
-            "op_id": record.op_id,
-            "status": "incomplete",
-            "recoverable": true,
-            "pending": record.pending.is_some(),
-        });
-        error
-    }
-
     fn unverifiable_replay_error(
         record: &crate::journal::JournalIdempotencyRecord,
         reason: &str,
@@ -1095,16 +1087,188 @@ impl Engine {
             Phase::Preflight,
             format!(
                 "operation '{}' is incomplete and recoverable ({reason}); committed evidence did not verify for idempotency key '{}'",
-                record.op_id, record.key
+                record.op_id, record.scope.key
             ),
         );
         error.details = json!({
-            "key": record.key,
+            "key": record.scope.key,
             "op_id": record.op_id,
             "status": "incomplete",
             "recoverable": true,
         });
         error
+    }
+
+    fn conflict_for_scope(
+        scope: &IdempotencyScope,
+        params_hash: &str,
+        record: &JournalIdempotencyRecord,
+    ) -> StageError {
+        let mut conflict = error(
+            ErrorCode::DaemonIdempotencyConflict,
+            Phase::Preflight,
+            format!(
+                "idempotency key '{}' for operation '{}' was already used with different parameters",
+                scope.key, scope.op
+            ),
+        );
+        conflict.details = json!({
+            "key": scope.key,
+            "operation": scope.op,
+            "existing_op_id": record.op_id,
+            "params_hash": params_hash,
+            "existing_params_hash": record.params_hash,
+        });
+        conflict
+    }
+
+    fn lookup_test_idempotency_with(
+        &self,
+        request: &TestRunRequest,
+        selected: &[String],
+        params_hash: &str,
+    ) -> Result<TestIdempotencyLookup, StageError> {
+        let Some(scope) = request.idempotency_scope.as_ref() else {
+            return Ok(TestIdempotencyLookup::NotRecorded);
+        };
+        if scope.key.trim().is_empty() {
+            return Ok(TestIdempotencyLookup::NotRecorded);
+        }
+        let _ = selected;
+        let journal = self.journal();
+        let Some(record) = journal.idempotency_record(scope)? else {
+            return Ok(TestIdempotencyLookup::NotRecorded);
+        };
+        if record.params_hash != params_hash {
+            return Err(Self::conflict_for_scope(scope, params_hash, &record));
+        }
+        if let Some(failed) = record.failed.clone() {
+            let mut failure: StageError = serde_json::from_value(failed).map_err(|err| {
+                Self::unverifiable_replay_error(
+                    &record,
+                    &format!("failed outcome is unreadable: {err}"),
+                )
+            })?;
+            failure.details = json!({
+                "key": scope.key,
+                "operation": scope.op,
+                "op_id": record.op_id,
+                "status": "failed",
+                "recoverable": false,
+            });
+            return Ok(TestIdempotencyLookup::Failed {
+                run_id: record.run_id,
+                error: Box::new(failure),
+            });
+        }
+        if let Some(committed) = record.committed.clone() {
+            let outcome: RunOutcome = serde_json::from_value(committed).map_err(|err| {
+                Self::unverifiable_replay_error(
+                    &record,
+                    &format!("committed outcome is unreadable: {err}"),
+                )
+            })?;
+            let Some(bundle_path) = outcome.bundle_path.as_ref() else {
+                if !outcome.envelope.ok {
+                    return Ok(TestIdempotencyLookup::Committed(Box::new(outcome)));
+                }
+                return Err(Self::unverifiable_replay_error(
+                    &record,
+                    "committed success outcome has no sealed bundle",
+                ));
+            };
+            match stage_core::evidence_v2::verify_bundle(bundle_path) {
+                Ok(verified)
+                    if verified.run_id == outcome.run_id && verified.verdict == outcome.verdict =>
+                {
+                    return Ok(TestIdempotencyLookup::Committed(Box::new(outcome)));
+                }
+                Ok(_) => {
+                    return Err(Self::unverifiable_replay_error(
+                        &record,
+                        "sealed bundle does not match committed outcome",
+                    ));
+                }
+                Err(_) => {
+                    return Err(Self::unverifiable_replay_error(
+                        &record,
+                        "sealed bundle is missing or failed verification",
+                    ));
+                }
+            }
+        }
+        Ok(TestIdempotencyLookup::Pending {
+            run_id: record.run_id,
+            op_id: record.op_id,
+        })
+    }
+
+    pub fn lookup_test_idempotency(
+        &self,
+        request: &TestRunRequest,
+    ) -> Result<TestIdempotencyLookup, StageError> {
+        self.ensure_local_roots()?;
+        let selected = resolve_selection(&request.plan, &request.selection)?;
+        let params_hash = params_hash(request, &selected);
+        self.lookup_test_idempotency_with(request, &selected, &params_hash)
+    }
+
+    fn replay_scoped_outcome<T: serde::de::DeserializeOwned>(
+        &self,
+        scope: Option<&IdempotencyScope>,
+        params_hash: &str,
+    ) -> Result<Option<T>, StageError> {
+        let Some(scope) = scope else {
+            return Ok(None);
+        };
+        let journal = self.journal();
+        let Some(record) = journal.idempotency_record(scope)? else {
+            return Ok(None);
+        };
+        if record.params_hash != params_hash {
+            return Err(Self::conflict_for_scope(scope, params_hash, &record));
+        }
+        if let Some(failed) = record.failed.clone() {
+            let mut failure: StageError = serde_json::from_value(failed).map_err(|err| {
+                Self::unverifiable_replay_error(
+                    &record,
+                    &format!("failed outcome is unreadable: {err}"),
+                )
+            })?;
+            failure.details = json!({
+                "key": scope.key,
+                "operation": scope.op,
+                "op_id": record.op_id,
+                "status": "failed",
+                "recoverable": false,
+            });
+            return Err(failure);
+        }
+        if let Some(committed) = record.committed.clone() {
+            let value = serde_json::from_value(committed).map_err(|err| {
+                Self::unverifiable_replay_error(
+                    &record,
+                    &format!("committed outcome is unreadable: {err}"),
+                )
+            })?;
+            return Ok(Some(value));
+        }
+        let mut pending = error(
+            ErrorCode::DaemonStateStale,
+            Phase::Preflight,
+            format!(
+                "operation '{}' is incomplete and recoverable (outcome is pending or was not committed); run recovery before replaying idempotency key '{}'",
+                record.op_id, scope.key
+            ),
+        );
+        pending.details = json!({
+            "key": scope.key,
+            "op_id": record.op_id,
+            "status": "incomplete",
+            "recoverable": true,
+            "pending": true,
+        });
+        Err(pending)
     }
 
     pub fn roots(&self) -> &EngineRoots {
@@ -1162,89 +1326,39 @@ impl Engine {
         let params_hash = params_hash(request, &selected);
         let ledger = IdempotencyLedger::new(self.roots.idempotency_path());
         let journal = self.journal();
-        if let Some(key) = request
-            .idempotency_key
-            .as_deref()
-            .filter(|key| !key.trim().is_empty())
-        {
-            if let Some(record) = journal.idempotency_record(key)? {
-                if record.kind != OP_KIND || record.params_hash != params_hash {
-                    let mut conflict = error(
-                        ErrorCode::DaemonIdempotencyConflict,
+        match self.lookup_test_idempotency_with(request, &selected, &params_hash)? {
+            TestIdempotencyLookup::NotRecorded => {}
+            TestIdempotencyLookup::Pending { op_id, .. } => {
+                let scope = request.idempotency_scope.as_ref().ok_or_else(|| {
+                    error(
+                        ErrorCode::HarnessInvariantViolation,
                         Phase::Preflight,
-                        format!(
-                            "idempotency key '{key}' was already used with different parameters"
-                        ),
-                    );
-                    conflict.details = json!({
-                        "key": key,
-                        "existing_op_id": record.op_id,
-                        "existing_kind": record.kind,
-                    });
-                    return Err(conflict);
-                }
-                if let Some(failed) = record.failed.clone() {
-                    let mut failure: StageError =
-                        serde_json::from_value(failed).map_err(|err| {
-                            Self::unverifiable_replay_error(
-                                &record,
-                                &format!("failed outcome is unreadable: {err}"),
-                            )
-                        })?;
-                    failure.details = json!({
-                        "key": record.key,
-                        "op_id": record.op_id,
-                        "status": "failed",
-                        "recoverable": false,
-                    });
-                    return Err(failure);
-                }
-                if let Some(committed) = record.committed.clone() {
-                    let outcome: RunOutcome = serde_json::from_value(committed).map_err(|err| {
-                        Self::unverifiable_replay_error(
-                            &record,
-                            &format!("committed outcome is unreadable: {err}"),
-                        )
-                    })?;
-                    let Some(bundle_path) = outcome.bundle_path.as_ref() else {
-                        if !outcome.envelope.ok {
-                            let _ignored = ledger.materialize_from_journal(&journal);
-                            return Ok(outcome);
-                        }
-                        return Err(Self::unverifiable_replay_error(
-                            &record,
-                            "committed success outcome has no sealed bundle",
-                        ));
-                    };
-                    match stage_core::evidence_v2::verify_bundle(bundle_path) {
-                        Ok(verified)
-                            if verified.run_id == outcome.run_id
-                                && verified.verdict == outcome.verdict =>
-                        {
-                            let _ignored = ledger.materialize_from_journal(&journal);
-                            return Ok(outcome);
-                        }
-                        Ok(_) => {
-                            return Err(Self::unverifiable_replay_error(
-                                &record,
-                                "sealed bundle does not match committed outcome",
-                            ));
-                        }
-                        Err(_) => {
-                            return Err(Self::unverifiable_replay_error(
-                                &record,
-                                "sealed bundle is missing or failed verification",
-                            ));
-                        }
-                    }
-                }
-                return Err(Self::incomplete_replay_error(
-                    &record,
-                    "outcome is pending or was not committed",
-                ));
+                        "pending idempotency record without scope",
+                    )
+                })?;
+                let mut pending = error(
+                    ErrorCode::DaemonStateStale,
+                    Phase::Preflight,
+                    format!(
+                        "operation '{op_id}' is incomplete and recoverable (outcome is pending or was not committed); run recovery before replaying idempotency key '{}'",
+                        scope.key
+                    ),
+                );
+                pending.details = json!({
+                    "key": scope.key,
+                    "op_id": op_id,
+                    "status": "incomplete",
+                    "recoverable": true,
+                    "pending": true,
+                });
+                return Err(pending);
+            }
+            TestIdempotencyLookup::Failed { error: failure, .. } => return Err(*failure),
+            TestIdempotencyLookup::Committed(outcome) => {
+                let _ignored = ledger.materialize_from_journal(&journal);
+                return Ok(*outcome);
             }
         }
-
         let backend_identity = self.platform.info.backend();
         let observation = self.platform.mode.observation();
         if observation.mode != request.mode {
@@ -1548,8 +1662,9 @@ impl Engine {
                     stage: stage.clone(),
                     run_id: run_id.clone(),
                     mode,
+                    owner: request.owner.clone(),
                     params_hash: params_hash.clone(),
-                    idempotency_key: request.idempotency_key.clone(),
+                    idempotency_scope: request.idempotency_scope.clone(),
                 },
             ),
         ) {
@@ -5205,7 +5320,7 @@ pub struct LifecycleRequest {
     pub stage: String,
     pub mode: ModeId,
     pub owner: String,
-    pub idempotency_key: Option<String>,
+    pub idempotency_scope: Option<IdempotencyScope>,
     pub params_hash: String,
     pub lease_ttl_secs: u64,
 }
@@ -5444,6 +5559,12 @@ impl Engine {
     #[allow(clippy::too_many_lines)]
     pub fn lifecycle_up(&self, request: &LifecycleRequest) -> Result<LifecycleOutcome, StageError> {
         self.ensure_local_roots()?;
+        if let Some(outcome) = self.replay_scoped_outcome::<LifecycleOutcome>(
+            request.idempotency_scope.as_ref(),
+            &request.params_hash,
+        )? {
+            return Ok(outcome);
+        }
         let observation = self.platform.mode.observation();
         if observation.mode != request.mode {
             let mut mismatch = error(
@@ -5584,8 +5705,9 @@ impl Engine {
                     stage: request.stage.clone(),
                     run_id: request.op_id.clone(),
                     mode: request.mode,
+                    owner: request.owner.clone(),
                     params_hash: request.params_hash.clone(),
-                    idempotency_key: request.idempotency_key.clone(),
+                    idempotency_scope: request.idempotency_scope.clone(),
                 },
             ),
         ) {
@@ -5789,6 +5911,12 @@ impl Engine {
         request: &LifecycleRequest,
     ) -> Result<LifecycleOutcome, StageError> {
         self.ensure_local_roots()?;
+        if let Some(outcome) = self.replay_scoped_outcome::<LifecycleOutcome>(
+            request.idempotency_scope.as_ref(),
+            &request.params_hash,
+        )? {
+            return Ok(outcome);
+        }
         let now_unix = self.platform.clock.now_unix();
         let journal = self.journal();
         let runtime_path = self.roots.stage_runtime_path(&request.stage)?;
@@ -5870,8 +5998,9 @@ impl Engine {
                     stage: request.stage.clone(),
                     run_id: request.op_id.clone(),
                     mode,
+                    owner: request.owner.clone(),
                     params_hash: request.params_hash.clone(),
-                    idempotency_key: request.idempotency_key.clone(),
+                    idempotency_scope: request.idempotency_scope.clone(),
                 },
             ),
         ) {
@@ -6474,7 +6603,7 @@ pub struct LowLevelRunRequest {
     pub mode: ModeId,
     pub owner: String,
     pub correlation_id: Option<String>,
-    pub idempotency_key: Option<String>,
+    pub idempotency_scope: Option<IdempotencyScope>,
     pub params_hash: String,
     pub loaded: LoadedStagefile,
     pub plan: stage_core::stagefile::Plan,
@@ -6504,6 +6633,12 @@ impl Engine {
         request: &LowLevelRunRequest,
     ) -> Result<LowLevelRunOutcome, StageError> {
         self.ensure_local_roots()?;
+        if let Some(outcome) = self.replay_scoped_outcome::<LowLevelRunOutcome>(
+            request.idempotency_scope.as_ref(),
+            &request.params_hash,
+        )? {
+            return Ok(outcome);
+        }
         let now_unix = self.platform.clock.now_unix();
         let runtime = self.lifecycle_status(&request.stage)?;
         if runtime.state == StageState::Running {
@@ -6604,8 +6739,9 @@ impl Engine {
                     stage: request.stage.clone(),
                     run_id: request.run_id.clone(),
                     mode,
+                    owner: request.owner.clone(),
                     params_hash: request.params_hash.clone(),
-                    idempotency_key: request.idempotency_key.clone(),
+                    idempotency_scope: request.idempotency_scope.clone(),
                 },
             ),
         ) {

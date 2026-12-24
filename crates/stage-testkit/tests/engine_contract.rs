@@ -73,7 +73,7 @@ fn request(
         mode,
         owner: String::from("test-owner"),
         correlation_id: Some(String::from("corr-test")),
-        idempotency_key: None,
+        idempotency_scope: None,
         loaded: loaded.clone(),
         plan,
         profile: String::from("default"),
@@ -348,7 +348,7 @@ tests:
     assert!(event_types.contains(&String::from("artifact.captured")));
     assert!(event_types.contains(&String::from("run.finalized")));
     assert_eq!(platform.clock().now_unix(), 1_790_000_000);
-    let _ignored = fs::remove_dir_all(&root);
+    stage_testkit::cleanup_temp_root(&root);
 }
 
 fn project_with(
@@ -399,13 +399,21 @@ fn idempotency_replay_returns_recorded_result_without_duplicate_execution_and_re
     let run1 = "run-20261220T153100Z-a1b2c3d4";
     let run2 = "run-20261220T153101Z-b1b2c3d4";
     let mut req1 = request(run1, &loaded, plan.clone(), ModeId::Twin);
-    req1.idempotency_key = Some(String::from("key-1"));
+    req1.idempotency_scope = Some(stage_engine::journal::IdempotencyScope::new(
+        0,
+        "tests.run",
+        "key-1",
+    ));
     let first = engine.run_test(&req1).unwrap();
     assert!(first.envelope.ok);
     let lines_after_first = fs::read_to_string(&counter).unwrap().lines().count();
     assert_eq!(lines_after_first, 1);
     let mut req2 = request(run2, &loaded, plan.clone(), ModeId::Twin);
-    req2.idempotency_key = Some(String::from("key-1"));
+    req2.idempotency_scope = Some(stage_engine::journal::IdempotencyScope::new(
+        0,
+        "tests.run",
+        "key-1",
+    ));
     let replay = engine.run_test(&req2).unwrap();
     assert_eq!(replay, first);
     assert_eq!(replay.run_id, run1);
@@ -422,7 +430,11 @@ fn idempotency_replay_returns_recorded_result_without_duplicate_execution_and_re
     );
 
     let mut conflicting = request(run2, &loaded, plan, ModeId::Twin);
-    conflicting.idempotency_key = Some(String::from("key-1"));
+    conflicting.idempotency_scope = Some(stage_engine::journal::IdempotencyScope::new(
+        0,
+        "tests.run",
+        "key-1",
+    ));
     conflicting.stage = String::from("other-stage");
     let error = engine.run_test(&conflicting).unwrap_err();
     assert_eq!(
@@ -431,7 +443,7 @@ fn idempotency_replay_returns_recorded_result_without_duplicate_execution_and_re
     );
     assert_eq!(error.code.exit(), 2);
     assert_eq!(fs::read_to_string(&counter).unwrap().lines().count(), 1);
-    let _ignored = fs::remove_dir_all(&root);
+    stage_testkit::cleanup_temp_root(&root);
 }
 
 #[test]
@@ -475,7 +487,7 @@ fn invalid_transitions_and_lease_or_lock_conflicts_fail_before_side_effects() {
         .unwrap();
     assert_eq!(saved.state, stage_core::lifecycle::StageState::Ready);
     assert_eq!(saved.epoch, 3);
-    let _ignored = fs::remove_dir_all(&root);
+    stage_testkit::cleanup_temp_root(&root);
 
     let (root, _project, loaded) = project_with(
         "lease-conflict",
@@ -517,7 +529,7 @@ fn invalid_transitions_and_lease_or_lock_conflicts_fail_before_side_effects() {
     assert!(!roots.evidence_root.join("staging").exists());
     assert!(roots.host_lease_path().exists());
     lease.release("other:op", "op").unwrap();
-    let _ignored = fs::remove_dir_all(&root);
+    stage_testkit::cleanup_temp_root(&root);
 
     let (root, _project, loaded) = project_with(
         "stage-lock",
@@ -551,7 +563,7 @@ fn invalid_transitions_and_lease_or_lock_conflicts_fail_before_side_effects() {
     assert!(!roots.evidence_root.join("staging").exists());
     assert!(lock.path().exists());
     lock.release("other:op", "op").unwrap();
-    let _ignored = fs::remove_dir_all(&root);
+    stage_testkit::cleanup_temp_root(&root);
 }
 
 #[test]
@@ -629,7 +641,7 @@ tests:
     assert!(!snapshot.session_present);
     assert!(!snapshot.viewer_connected);
     assert!(!roots.host_lease_path().exists());
-    let _ignored = fs::remove_dir_all(&root);
+    stage_testkit::cleanup_temp_root(&root);
 }
 
 #[test]
@@ -713,7 +725,7 @@ tests:
     assert_eq!(persisted.attempts.len(), 2);
     assert!(persisted.flake);
     assert!(!roots.host_lease_path().exists());
-    let _ignored = fs::remove_dir_all(&root);
+    stage_testkit::cleanup_temp_root(&root);
 }
 
 fn pid_alive(pid: u32) -> bool {
@@ -798,7 +810,7 @@ tests:
     assert!(!platform.snapshot().session_present);
     assert!(!platform.snapshot().viewer_connected);
     assert!(!roots.host_lease_path().exists());
-    let _ignored = fs::remove_dir_all(&root);
+    stage_testkit::cleanup_temp_root(&root);
 }
 
 #[test]
@@ -876,7 +888,7 @@ tests:
     assert!(!platform.snapshot().session_present);
     assert!(!platform.snapshot().viewer_connected);
     assert!(!roots.host_lease_path().exists());
-    let _ignored = fs::remove_dir_all(&root);
+    stage_testkit::cleanup_temp_root(&root);
 }
 
 #[test]
@@ -995,7 +1007,7 @@ tests:
             assert_eq!(outcome.cleanup.residual.viewer_connected, Some(true));
             assert_eq!(outcome.cleanup.residual.lease_held, Some(true));
         }
-        let _ignored = fs::remove_dir_all(&root);
+        stage_testkit::cleanup_temp_root(&root);
     }
 }
 
@@ -1061,7 +1073,7 @@ tests:
         .iter()
         .any(|step| step.step == "teardown:broken-teardown"
             && step.status == stage_core::error::CleanupStepStatus::Failed));
-    let _ignored = fs::remove_dir_all(&root);
+    stage_testkit::cleanup_temp_root(&root);
 }
 
 #[test]
@@ -1126,7 +1138,7 @@ fn managed_run_records_fake_clock_timestamps_and_evidence_metadata_contracts() {
         .contains(&stage_engine::platform::HelperOperation::VerifyBaseline));
     assert_eq!(snapshot.session_login_count, 1);
     assert_eq!(snapshot.viewer_start_count, 1);
-    let _ignored = fs::remove_dir_all(&root);
+    stage_testkit::cleanup_temp_root(&root);
 }
 
 fn plan_hash_of(loaded: &LoadedStagefile) -> String {
@@ -1199,7 +1211,7 @@ tests:
         .load("demo", 1_790_002_200)
         .unwrap();
     assert_eq!(runtime.state, stage_core::lifecycle::StageState::Down);
-    let _ignored = fs::remove_dir_all(&root);
+    stage_testkit::cleanup_temp_root(&root);
 }
 
 #[test]
@@ -1237,7 +1249,7 @@ fn account_verification_failure_fails_preflight_before_any_side_effects() {
     let snapshot = platform.snapshot();
     assert!(!snapshot.session_present);
     assert!(!snapshot.viewer_connected);
-    let _ignored = fs::remove_dir_all(&root);
+    stage_testkit::cleanup_temp_root(&root);
 }
 
 #[test]
@@ -1298,7 +1310,7 @@ tests:
         .any(|decision| decision["selector"] == "logs" && decision["status"] == "captured"));
     assert_eq!(platform.snapshot().capture_count, 0);
     assert!(!roots.host_lease_path().exists());
-    let _ignored = fs::remove_dir_all(&root);
+    stage_testkit::cleanup_temp_root(&root);
 }
 
 #[test]
@@ -1351,7 +1363,7 @@ tests:
     assert!(roots.pending_cleanup_path(run_id).unwrap().is_file());
     assert!(roots.host_lease_path().exists());
     assert_eq!(outcome.cleanup.residual.lease_held, Some(true));
-    let _ignored = fs::remove_dir_all(&root);
+    stage_testkit::cleanup_temp_root(&root);
 }
 
 #[test]
@@ -1403,7 +1415,7 @@ tests:
     assert_eq!(verified.result, RunResult::Pass);
     assert!(!roots.evidence_root.join("staging").join(run_id).exists());
     assert!(!roots.host_lease_path().exists());
-    let _ignored = fs::remove_dir_all(&root);
+    stage_testkit::cleanup_temp_root(&root);
 }
 
 #[test]
@@ -1454,7 +1466,7 @@ tests:
         .live_processes(platform.bundle().probe.as_ref())
         .unwrap()
         .is_empty());
-    let _ignored = fs::remove_dir_all(&root);
+    stage_testkit::cleanup_temp_root(&root);
 }
 
 #[test]
@@ -1564,7 +1576,7 @@ fn cleanup_stop_jobs_and_watchdogs_are_scoped_to_current_owner() {
         remaining.iter().all(|entry| !owned.contains(&entry.pid)),
         "{remaining:?}"
     );
-    let _ignored = fs::remove_dir_all(&root);
+    stage_testkit::cleanup_temp_root(&root);
 }
 #[test]
 fn large_output_is_bounded_with_truncation_marker_and_warning() {
@@ -1619,7 +1631,7 @@ tests:
     }
     assert!(checked);
     assert!(found_marker);
-    let _ignored = fs::remove_dir_all(&root);
+    stage_testkit::cleanup_temp_root(&root);
 }
 
 #[test]
@@ -1707,7 +1719,7 @@ tests:
         );
     }
     assert_eq!(verify_bundle(&bundle_path).unwrap().result, RunResult::Pass);
-    let _ignored = fs::remove_dir_all(&root);
+    stage_testkit::cleanup_temp_root(&root);
 }
 
 #[test]
@@ -1792,7 +1804,7 @@ tests:
         assert_eq!(artifact["bytes"].as_u64().unwrap(), bytes.len() as u64);
     }
     assert_eq!(verify_bundle(&bundle_path).unwrap().result, RunResult::Pass);
-    let _ignored = fs::remove_dir_all(&root);
+    stage_testkit::cleanup_temp_root(&root);
 }
 
 #[test]
@@ -1836,7 +1848,7 @@ fn seal_destination_collision_is_reported_with_matching_verdict_rc() {
             .unwrap()
             .is_none()
     );
-    let _ignored = fs::remove_dir_all(&root);
+    stage_testkit::cleanup_temp_root(&root);
 }
 
 #[test]
@@ -1882,7 +1894,7 @@ fn journal_write_failure_mid_run_is_recorded_as_harness_error() {
     assert!(!snapshot.session_present);
     assert!(!snapshot.viewer_connected);
     assert!(!roots.host_lease_path().exists());
-    let _ignored = fs::remove_dir_all(&root);
+    stage_testkit::cleanup_temp_root(&root);
 }
 
 #[test]
@@ -1921,7 +1933,7 @@ fn event_write_failure_is_recorded_not_ignored() {
         .iter()
         .any(|error| error.code == stage_core::error::ErrorCode::HostEvidenceWriteFailed));
     assert_eq!(outcome.verdict.rc, i32::from(outcome.envelope.exit_code()));
-    let _ignored = fs::remove_dir_all(&root);
+    stage_testkit::cleanup_temp_root(&root);
 }
 
 #[test]
@@ -1960,7 +1972,7 @@ tests:
     let snapshot = platform.snapshot();
     assert!(!snapshot.session_present);
     assert!(!snapshot.viewer_connected);
-    let _ignored = fs::remove_dir_all(&root);
+    stage_testkit::cleanup_temp_root(&root);
     assert!(FakePlatform::for_mode(ModeId::Shadow, 1).is_err());
 }
 
@@ -2028,7 +2040,7 @@ tests:
     let text = all_text_under(&bundle_path);
     assert!(!text.contains("sk-provided-by-platform"));
     assert!(text.contains("<REDACTED>"));
-    let _ignored = fs::remove_dir_all(&root);
+    stage_testkit::cleanup_temp_root(&root);
 
     let root = temp_root("secret-missing");
     let project = root.join("project");
@@ -2053,7 +2065,7 @@ tests:
     assert!(!roots.host_lease_path().exists());
     assert!(!roots.journal_path().exists());
     assert!(!roots.evidence_root.join("staging").exists());
-    let _ignored = fs::remove_dir_all(&root);
+    stage_testkit::cleanup_temp_root(&root);
     let _ignored = Phase::Preflight;
 }
 
@@ -2120,7 +2132,7 @@ tests:
     assert!(!roots.host_lease_path().exists());
     let snapshot = platform.snapshot();
     assert!(!snapshot.session_present);
-    let _ignored = fs::remove_dir_all(&root);
+    stage_testkit::cleanup_temp_root(&root);
 }
 
 #[test]
@@ -2189,7 +2201,7 @@ fn concurrent_stage_test_runs_serialize_with_single_winner_and_clean_residuals()
         .load("demo", 1_790_003_900)
         .unwrap();
     assert_eq!(runtime.state, stage_core::lifecycle::StageState::Down);
-    let _ignored = fs::remove_dir_all(&root);
+    stage_testkit::cleanup_temp_root(&root);
 }
 
 #[test]
@@ -2240,7 +2252,7 @@ tests:
     assert!(test.flake);
     assert_eq!(platform.snapshot().home_reset_count, 2);
     assert!(!roots.host_lease_path().exists());
-    let _ignored = fs::remove_dir_all(&root);
+    stage_testkit::cleanup_temp_root(&root);
 }
 
 #[test]
@@ -2274,7 +2286,7 @@ fn workspace_source_inside_stage_owned_root_is_refused_without_recursive_copy() 
     assert_eq!(outcome.cleanup.status.as_str(), "clean");
     assert!(!roots.run_root(run_id).unwrap().join("workspace").exists());
     assert!(!roots.host_lease_path().exists());
-    let _ignored = fs::remove_dir_all(&root);
+    stage_testkit::cleanup_temp_root(&root);
 }
 
 #[test]
@@ -2317,7 +2329,7 @@ fn failing_verify_clean_leaves_unknown_residuals_and_never_grades_clean() {
     let verified = verify_bundle(&outcome.bundle_path.clone().unwrap()).unwrap();
     assert_eq!(verified.verdict.rc, i32::from(outcome.envelope.exit_code()));
     assert_eq!(verified.verdict.cleanup.residual.machine_state_drift, None);
-    let _ignored = fs::remove_dir_all(&root);
+    stage_testkit::cleanup_temp_root(&root);
 }
 
 #[test]
@@ -2345,7 +2357,11 @@ fn idempotency_view_failure_does_not_mask_committed_outcome_or_replay() {
     let engine = Engine::new(roots.clone(), platform.bundle());
     let run_id = "run-20261220T160500Z-a1b2c3d4";
     let mut req = request(run_id, &loaded, plan.clone(), ModeId::Twin);
-    req.idempotency_key = Some(String::from("h1-key"));
+    req.idempotency_scope = Some(stage_engine::journal::IdempotencyScope::new(
+        0,
+        "tests.run",
+        "h1-key",
+    ));
     let outcome = engine
         .run_test(&req)
         .expect("materialized-view failure must not mask a committed journal outcome");
@@ -2355,11 +2371,15 @@ fn idempotency_view_failure_does_not_mask_committed_outcome_or_replay() {
     let verified = verify_bundle(&bundle_path).unwrap();
     assert_eq!(verified.verdict.rc, 0);
     let mut replay_req = request("run-20261220T160501Z-b1b2c3d4", &loaded, plan, ModeId::Twin);
-    replay_req.idempotency_key = Some(String::from("h1-key"));
+    replay_req.idempotency_scope = Some(stage_engine::journal::IdempotencyScope::new(
+        0,
+        "tests.run",
+        "h1-key",
+    ));
     let replay = engine.run_test(&replay_req).unwrap();
     assert_eq!(replay, outcome);
     assert_eq!(fs::read_to_string(&counter).unwrap().lines().count(), 1);
-    let _ignored = fs::remove_dir_all(&root);
+    stage_testkit::cleanup_temp_root(&root);
 }
 
 #[test]
@@ -2376,7 +2396,11 @@ fn uncommitted_seal_failure_is_reported_as_incomplete_on_replay() {
     fs::create_dir_all(roots.evidence_root.join("runs/twin").join(run_id)).unwrap();
     let engine = Engine::new(roots.clone(), platform.bundle());
     let mut req = request(run_id, &loaded, plan.clone(), ModeId::Twin);
-    req.idempotency_key = Some(String::from("h1-seal-fail"));
+    req.idempotency_scope = Some(stage_engine::journal::IdempotencyScope::new(
+        0,
+        "tests.run",
+        "h1-seal-fail",
+    ));
     let first = engine.run_test(&req).unwrap();
     assert!(!first.envelope.ok);
     assert_eq!(first.envelope.exit_code(), 6);
@@ -2384,13 +2408,17 @@ fn uncommitted_seal_failure_is_reported_as_incomplete_on_replay() {
     assert!(first.bundle_path.is_none());
     assert_eq!(first.envelope.evidence.bundle_id, None);
     let mut replay_req = request("run-20261220T160601Z-b1b2c3d4", &loaded, plan, ModeId::Twin);
-    replay_req.idempotency_key = Some(String::from("h1-seal-fail"));
+    replay_req.idempotency_scope = Some(stage_engine::journal::IdempotencyScope::new(
+        0,
+        "tests.run",
+        "h1-seal-fail",
+    ));
     let replay = engine.run_test(&replay_req).unwrap();
     assert_eq!(replay, first);
     assert_eq!(replay.run_id, run_id);
     assert!(replay.bundle_path.is_none());
     assert!(!replay.envelope.ok);
-    let _ignored = fs::remove_dir_all(&root);
+    stage_testkit::cleanup_temp_root(&root);
 }
 
 #[test]
@@ -2448,7 +2476,7 @@ tests:
         stage_core::evidence_v2::sha256_hex(expected)
     );
     assert_eq!(verify_bundle(&bundle_path).unwrap().result, RunResult::Pass);
-    let _ignored = fs::remove_dir_all(&root);
+    stage_testkit::cleanup_temp_root(&root);
 }
 
 #[test]
@@ -2505,7 +2533,7 @@ tests:
     .unwrap();
     assert_eq!(manifest["artifacts"].as_array().unwrap().len(), 2);
     assert_eq!(verify_bundle(&bundle_path).unwrap().result, RunResult::Pass);
-    let _ignored = fs::remove_dir_all(&root);
+    stage_testkit::cleanup_temp_root(&root);
 }
 
 fn crash_fixture(
@@ -2566,7 +2594,11 @@ fn crash_between_every_durable_write_recovers_and_replays_consistently() {
         plan.clone(),
         ModeId::Twin,
     );
-    req.idempotency_key = Some(String::from("crash-key"));
+    req.idempotency_scope = Some(stage_engine::journal::IdempotencyScope::new(
+        0,
+        "tests.run",
+        "crash-key",
+    ));
     let outcome = engine.run_test(&req).unwrap();
     assert!(outcome.envelope.ok, "{:?}", outcome.envelope.errors);
     let boundaries = recorded.lock().unwrap().clone();
@@ -2583,7 +2615,7 @@ fn crash_between_every_durable_write_recovers_and_replays_consistently() {
             "missing boundary {required} in {boundaries:?}"
         );
     }
-    let _ignored = fs::remove_dir_all(&root);
+    stage_testkit::cleanup_temp_root(&root);
 
     for (index, boundary) in boundaries.iter().enumerate() {
         let run_id = format!("run-20261220T1610{:02}Z-a1b2c3d4", index);
@@ -2601,7 +2633,11 @@ fn crash_between_every_durable_write_recovers_and_replays_consistently() {
         let crash_engine =
             Engine::new(roots.clone(), platform.bundle()).with_durable_write_hook(hook);
         let mut req = request(&run_id, &loaded, plan.clone(), ModeId::Twin);
-        req.idempotency_key = Some(String::from("crash-key"));
+        req.idempotency_scope = Some(stage_engine::journal::IdempotencyScope::new(
+            0,
+            "tests.run",
+            "crash-key",
+        ));
         let crashed =
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crash_engine.run_test(&req)));
         assert!(
@@ -2625,7 +2661,11 @@ fn crash_between_every_durable_write_recovers_and_replays_consistently() {
             "host lease remained after recovery at {boundary}: {report:?}"
         );
         let mut replay_req = request(&format!("{run_id}-replay"), &loaded, plan, ModeId::Twin);
-        replay_req.idempotency_key = Some(String::from("crash-key"));
+        replay_req.idempotency_scope = Some(stage_engine::journal::IdempotencyScope::new(
+            0,
+            "tests.run",
+            "crash-key",
+        ));
         let replay = engine.run_test(&replay_req);
         match replay {
             Ok(outcome) => {
@@ -2689,7 +2729,7 @@ fn crash_between_every_durable_write_recovers_and_replays_consistently() {
                 "unverifiable bundle left after crash at {boundary}: {summary:?}"
             );
         }
-        let _ignored = fs::remove_dir_all(&root);
+        stage_testkit::cleanup_temp_root(&root);
     }
 }
 
@@ -2735,7 +2775,7 @@ fn crash_during_cleanup_failure_recovers_failed_retains_lease_and_marker() {
     assert!(!snapshot.session_present);
     assert!(!snapshot.viewer_connected);
     assert!(!snapshot.baseline_restored);
-    let _ignored = fs::remove_dir_all(&root);
+    stage_testkit::cleanup_temp_root(&root);
 }
 
 #[test]
@@ -2751,7 +2791,11 @@ fn recovery_skips_pending_operation_while_host_claim_is_held_live() {
     });
     let engine = Engine::new(roots.clone(), platform.bundle()).with_durable_write_hook(hook);
     let mut req = request(run_id, &loaded, plan.clone(), ModeId::Twin);
-    req.idempotency_key = Some(String::from("skip-key"));
+    req.idempotency_scope = Some(stage_engine::journal::IdempotencyScope::new(
+        0,
+        "tests.run",
+        "skip-key",
+    ));
     let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| engine.run_test(&req)));
     assert!(crashed.is_err());
     let live_lease = stage_engine::locks::HostLease::new(roots.host_lease_path());
@@ -2790,9 +2834,13 @@ fn recovery_skips_pending_operation_while_host_claim_is_held_live() {
     assert!(!platform.snapshot().viewer_connected);
     let replay_mut = request("run-20261220T162102Z-b1b2c3d4", &loaded, plan, ModeId::Twin);
     let mut replay_mut = replay_mut;
-    replay_mut.idempotency_key = Some(String::from("skip-key"));
+    replay_mut.idempotency_scope = Some(stage_engine::journal::IdempotencyScope::new(
+        0,
+        "tests.run",
+        "skip-key",
+    ));
     assert!(recovery.run_test(&replay_mut).is_err());
-    let _ignored = fs::remove_dir_all(&root);
+    stage_testkit::cleanup_temp_root(&root);
 }
 
 #[test]
@@ -2835,7 +2883,7 @@ fn concurrent_recovery_is_serialized_by_claim_and_locks_with_single_winner() {
     assert!(!snapshot.viewer_connected);
     assert!(snapshot.baseline_restored);
     assert!(!roots.host_lease_path().exists());
-    let _ignored = fs::remove_dir_all(&root);
+    stage_testkit::cleanup_temp_root(&root);
 }
 
 #[test]
@@ -2887,7 +2935,7 @@ fn stale_or_missing_runtime_view_is_repaired_from_journal() {
     let repaired = store.load("demo", now + 1000).unwrap();
     assert_eq!(repaired.state, stage_core::lifecycle::StageState::Down);
     assert!(repaired.epoch > expected.epoch);
-    let _ignored = fs::remove_dir_all(&root);
+    stage_testkit::cleanup_temp_root(&root);
 }
 
 #[test]
@@ -2902,19 +2950,27 @@ fn replay_of_pending_uncommitted_outcome_reports_incomplete_without_rerun() {
     });
     let engine = Engine::new(roots.clone(), platform.bundle()).with_durable_write_hook(hook);
     let mut req = request(run_id, &loaded, plan.clone(), ModeId::Twin);
-    req.idempotency_key = Some(String::from("pending-key"));
+    req.idempotency_scope = Some(stage_engine::journal::IdempotencyScope::new(
+        0,
+        "tests.run",
+        "pending-key",
+    ));
     let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| engine.run_test(&req)));
     assert!(crashed.is_err());
     let replay_engine = Engine::new(roots.clone(), platform.bundle());
     let mut replay_req = request("run-20261220T162401Z-b1b2c3d4", &loaded, plan, ModeId::Twin);
-    replay_req.idempotency_key = Some(String::from("pending-key"));
+    replay_req.idempotency_scope = Some(stage_engine::journal::IdempotencyScope::new(
+        0,
+        "tests.run",
+        "pending-key",
+    ));
     let error = replay_engine.run_test(&replay_req).unwrap_err();
     assert_eq!(error.code, stage_core::error::ErrorCode::DaemonStateStale);
     assert_eq!(error.details["status"], "incomplete");
     assert_eq!(error.details["recoverable"], true);
     assert_eq!(error.details["pending"], true);
     assert_eq!(counter_lines(&counter), 1);
-    let _ignored = fs::remove_dir_all(&root);
+    stage_testkit::cleanup_temp_root(&root);
 }
 
 #[test]
@@ -2930,17 +2986,32 @@ fn replay_repairs_missing_idempotency_view_and_verifies_sealed_bundle() {
     let engine = Engine::new(roots.clone(), platform.bundle());
     let run_id = "run-20261220T162500Z-a1b2c3d4";
     let mut req = request(run_id, &loaded, plan.clone(), ModeId::Twin);
-    req.idempotency_key = Some(String::from("verify-key"));
+    req.idempotency_scope = Some(stage_engine::journal::IdempotencyScope::new(
+        0,
+        "tests.run",
+        "verify-key",
+    ));
     let first = engine.run_test(&req).unwrap();
     assert!(first.envelope.ok, "{:?}", first.envelope.errors);
     let _ignored = fs::remove_file(roots.idempotency_path());
     let mut replay_req = request("run-20261220T162501Z-b1b2c3d4", &loaded, plan, ModeId::Twin);
-    replay_req.idempotency_key = Some(String::from("verify-key"));
+    replay_req.idempotency_scope = Some(stage_engine::journal::IdempotencyScope::new(
+        0,
+        "tests.run",
+        "verify-key",
+    ));
     let replay = engine.run_test(&replay_req).unwrap();
     assert_eq!(replay, first);
     let view: Value =
         serde_json::from_str(&fs::read_to_string(roots.idempotency_path()).unwrap()).unwrap();
-    assert!(view.get("verify-key").is_some(), "{view}");
+    let records = view.as_object().expect("idempotency view object");
+    assert!(!records.is_empty(), "{view}");
+    assert!(
+        records.values().any(|record| {
+            record["scope"]["key"] == "verify-key" && record["scope"]["op"] == "tests.run"
+        }),
+        "{view}"
+    );
 
     let bundle_path = first.bundle_path.clone().unwrap();
     let verdict_path = bundle_path.join("verdict.json");
@@ -2960,7 +3031,7 @@ fn replay_repairs_missing_idempotency_view_and_verifies_sealed_bundle() {
     assert_eq!(error.details["status"], "incomplete");
     assert_eq!(error.details["recoverable"], true);
     fs::write(&verdict_path, original).unwrap();
-    let _ignored = fs::remove_dir_all(&root);
+    stage_testkit::cleanup_temp_root(&root);
 }
 
 #[test]
@@ -3029,7 +3100,7 @@ fn recovery_global_sweep_holds_host_claim_and_stage_locks() {
             .unwrap()
             .is_none()
     );
-    let _ignored = fs::remove_dir_all(&root);
+    stage_testkit::cleanup_temp_root(&root);
 }
 
 #[test]
@@ -3046,7 +3117,11 @@ fn writer_create_failure_appends_and_syncs_terminal_journal_outcome() {
     fs::create_dir_all(roots.evidence_root.join("staging").join(run_id)).unwrap();
     let engine = Engine::new(roots.clone(), platform.bundle());
     let mut req = request(run_id, &loaded, plan.clone(), ModeId::Twin);
-    req.idempotency_key = Some(String::from("writer-create-key"));
+    req.idempotency_scope = Some(stage_engine::journal::IdempotencyScope::new(
+        0,
+        "tests.run",
+        "writer-create-key",
+    ));
     let error = engine.run_test(&req).unwrap_err();
     assert_eq!(
         error.code,
@@ -3061,11 +3136,15 @@ fn writer_create_failure_appends_and_syncs_terminal_journal_outcome() {
     assert!(journal.pending_operations().unwrap().is_empty());
     assert!(!roots.host_lease_path().exists());
     let mut replay = request("run-20261220T162701Z-b1b2c3d4", &loaded, plan, ModeId::Twin);
-    replay.idempotency_key = Some(String::from("writer-create-key"));
+    replay.idempotency_scope = Some(stage_engine::journal::IdempotencyScope::new(
+        0,
+        "tests.run",
+        "writer-create-key",
+    ));
     let replay_error = engine.run_test(&replay).unwrap_err();
     assert_eq!(replay_error.details["status"], "failed");
     assert_eq!(replay_error.details["recoverable"], false);
-    let _ignored = fs::remove_dir_all(&root);
+    stage_testkit::cleanup_temp_root(&root);
 }
 
 #[test]
@@ -3106,7 +3185,7 @@ fn fault_injection_primitives_observe_failure_and_recovery_boundaries() {
             "missing {required} in {observed:?}"
         );
     }
-    let _ignored = fs::remove_dir_all(&root);
+    stage_testkit::cleanup_temp_root(&root);
 
     // Cleanup failure path records terminal outcome boundaries too.
     let (root, _project, loaded) = project_with(
@@ -3142,7 +3221,7 @@ fn fault_injection_primitives_observe_failure_and_recovery_boundaries() {
     assert!(observed
         .iter()
         .any(|item| item == "journal.append_synced.outcome_committed"));
-    let _ignored = fs::remove_dir_all(&root);
+    stage_testkit::cleanup_temp_root(&root);
 
     // Crash during recovery: recover again after a second injected crash succeeds.
     let (root, roots, loaded, plan, _counter, platform) = crash_fixture("recover-crash", now);
@@ -3179,7 +3258,7 @@ fn fault_injection_primitives_observe_failure_and_recovery_boundaries() {
         .unwrap();
     assert_eq!(report.recovered_operations.len(), 1);
     assert!(!platform.snapshot().session_present);
-    let _ignored = fs::remove_dir_all(&root);
+    stage_testkit::cleanup_temp_root(&root);
 }
 
 #[test]
@@ -3212,7 +3291,11 @@ fn recovery_of_sealed_pending_outcome_respects_cleanup_verification() {
         );
         let engine = Engine::new(roots.clone(), platform.bundle()).with_durable_write_hook(hook);
         let mut req = request(&run_id, &loaded, plan.clone(), ModeId::Twin);
-        req.idempotency_key = Some(String::from("sealed-pending-key"));
+        req.idempotency_scope = Some(stage_engine::journal::IdempotencyScope::new(
+            0,
+            "tests.run",
+            "sealed-pending-key",
+        ));
         let crashed =
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| engine.run_test(&req)));
         assert!(crashed.is_err(), "{name}");
@@ -3232,7 +3315,11 @@ fn recovery_of_sealed_pending_outcome_respects_cleanup_verification() {
             assert_eq!(op.to_state, "failed");
         }
         let mut replay = request(&format!("{run_id}-replay"), &loaded, plan, ModeId::Twin);
-        replay.idempotency_key = Some(String::from("sealed-pending-key"));
+        replay.idempotency_scope = Some(stage_engine::journal::IdempotencyScope::new(
+            0,
+            "tests.run",
+            "sealed-pending-key",
+        ));
         let outcome = Engine::new(roots.clone(), platform.bundle())
             .run_test(&replay)
             .unwrap();
@@ -3243,7 +3330,7 @@ fn recovery_of_sealed_pending_outcome_respects_cleanup_verification() {
             assert!(!outcome.envelope.ok);
             assert_eq!(outcome.envelope.exit_code(), 70);
         }
-        let _ignored = fs::remove_dir_all(&root);
+        stage_testkit::cleanup_temp_root(&root);
     }
 }
 
@@ -3361,7 +3448,11 @@ fn matrix_fixture(scenario: MatrixScenario, now: u64, label: &str) -> MatrixFixt
             fixture.plan.clone(),
             ModeId::Twin,
         );
-        req.idempotency_key = Some(String::from("matrix-key"));
+        req.idempotency_scope = Some(stage_engine::journal::IdempotencyScope::new(
+            0,
+            "tests.run",
+            "matrix-key",
+        ));
         let outcome = Engine::new(fixture.roots.clone(), fixture.platform.bundle())
             .run_test(&req)
             .unwrap();
@@ -3380,7 +3471,11 @@ fn matrix_fixture(scenario: MatrixScenario, now: u64, label: &str) -> MatrixFixt
             fixture.plan.clone(),
             ModeId::Twin,
         );
-        req.idempotency_key = Some(String::from("matrix-key"));
+        req.idempotency_scope = Some(stage_engine::journal::IdempotencyScope::new(
+            0,
+            "tests.run",
+            "matrix-key",
+        ));
         let result = engine.run_test(&req);
         assert!(
             result.is_err(),
@@ -3418,7 +3513,11 @@ fn matrix_fixture(scenario: MatrixScenario, now: u64, label: &str) -> MatrixFixt
             fixture.plan.clone(),
             ModeId::Twin,
         );
-        req.idempotency_key = Some(String::from("matrix-key"));
+        req.idempotency_scope = Some(stage_engine::journal::IdempotencyScope::new(
+            0,
+            "tests.run",
+            "matrix-key",
+        ));
         let crashed =
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| engine.run_test(&req)));
         assert!(
@@ -3452,7 +3551,11 @@ fn matrix_action(
         fixture.plan.clone(),
         ModeId::Twin,
     );
-    req.idempotency_key = Some(String::from("matrix-key"));
+    req.idempotency_scope = Some(stage_engine::journal::IdempotencyScope::new(
+        0,
+        "tests.run",
+        "matrix-key",
+    ));
     let _ignored = engine.run_test(&req);
 }
 
@@ -3465,7 +3568,11 @@ fn matrix_replay(
         fixture.plan.clone(),
         ModeId::Twin,
     );
-    req.idempotency_key = Some(String::from("matrix-key"));
+    req.idempotency_scope = Some(stage_engine::journal::IdempotencyScope::new(
+        0,
+        "tests.run",
+        "matrix-key",
+    ));
     Engine::new(fixture.roots.clone(), fixture.platform.bundle()).run_test(&req)
 }
 
@@ -3487,7 +3594,7 @@ fn matrix_cleanup(root: &Path) {
         }
     }
     make_writable(root);
-    let _ignored = fs::remove_dir_all(root);
+    stage_testkit::cleanup_temp_root(root);
 }
 
 #[test]
@@ -3803,7 +3910,7 @@ fn recovery_report_skips_busy_stage_with_holder_and_errors_on_unreadable_busy_lo
         "other-op"
     );
     busy.release("other:op", "other-op").unwrap();
-    let _ignored = fs::remove_dir_all(&root);
+    stage_testkit::cleanup_temp_root(&root);
 
     let (root, roots, loaded, plan, _counter, platform) =
         crash_fixture("recovery-skip-unreadable", now);
@@ -3833,7 +3940,7 @@ fn recovery_report_skips_busy_stage_with_holder_and_errors_on_unreadable_busy_lo
         .unwrap_err();
     assert_eq!(error.code, stage_core::error::ErrorCode::DaemonBusy);
     let _ignored = held.unlock();
-    let _ignored = fs::remove_dir_all(&root);
+    stage_testkit::cleanup_temp_root(&root);
 }
 
 #[test]
@@ -3855,7 +3962,7 @@ fn recovery_reports_terminal_journal_missing_cleanup_verdict() {
         "expected cleanup schema error, got: {}",
         error.message
     );
-    let _ignored = fs::remove_dir_all(&root);
+    stage_testkit::cleanup_temp_root(&root);
 }
 
 #[test]
@@ -3882,8 +3989,9 @@ fn terminal_repair_unverified_cleanup_transitions_idle_and_down_runtime_to_faile
                     stage: String::from("demo"),
                     run_id: String::from(run_id),
                     mode: ModeId::Twin,
+                    owner: String::from("tester"),
                     params_hash: String::from("hash"),
-                    idempotency_key: None,
+                    idempotency_scope: None,
                 },
             ))
             .unwrap();
@@ -3934,7 +4042,7 @@ fn terminal_repair_unverified_cleanup_transitions_idle_and_down_runtime_to_faile
         let report3 = engine.recover(now + 1002, 600).unwrap();
         assert_eq!(report2, report3);
         assert_eq!(journal.read_all().unwrap(), entries);
-        let _ignored = fs::remove_dir_all(&root);
+        stage_testkit::cleanup_temp_root(&root);
     }
 }
 
@@ -4014,7 +4122,7 @@ fn recovery_skips_workspace_lock_busy_and_sweep_spares_skipped_process() {
     assert_eq!(report.recovered_operations.len(), 1, "{report:?}");
     let _ignored = child.wait();
     assert!(!platform.bundle().probe.alive(pid));
-    let _ignored = fs::remove_dir_all(&root);
+    stage_testkit::cleanup_temp_root(&root);
 }
 
 #[test]
@@ -4044,8 +4152,9 @@ fn recovery_skips_busy_stage_while_other_stages_continue() {
                 stage: String::from("other"),
                 run_id: String::from("run-other"),
                 mode: ModeId::Twin,
+                owner: String::from("tester"),
                 params_hash: String::from("hash"),
-                idempotency_key: None,
+                idempotency_scope: None,
             },
         ))
         .unwrap();
@@ -4081,7 +4190,7 @@ fn recovery_skips_busy_stage_while_other_stages_continue() {
     assert!(pending.iter().any(|operation| operation.stage == "demo"));
     assert!(!pending.iter().any(|operation| operation.op_id == other_op));
     busy.release("other:op", "busy-demo").unwrap();
-    let _ignored = fs::remove_dir_all(&root);
+    stage_testkit::cleanup_temp_root(&root);
 }
 
 #[test]
@@ -4127,7 +4236,11 @@ fn generated_crash_matrix_covers_compaction_boundaries() {
     let run_request =
         |run_id: &str, loaded: &LoadedStagefile, plan: &stage_core::stagefile::Plan| {
             let mut req = request(run_id, loaded, plan.clone(), ModeId::Twin);
-            req.idempotency_key = Some(String::from("compact-key"));
+            req.idempotency_scope = Some(stage_engine::journal::IdempotencyScope::new(
+                0,
+                "tests.run",
+                "compact-key",
+            ));
             req
         };
 
@@ -4164,7 +4277,7 @@ fn generated_crash_matrix_covers_compaction_boundaries() {
         .unwrap()
         .expect("snapshot written");
     assert!(snapshot.generation >= 1);
-    let _ignored = fs::remove_dir_all(&root);
+    stage_testkit::cleanup_temp_root(&root);
 
     for (index, boundary) in boundaries.iter().enumerate() {
         let (root, roots, loaded, plan, counter, platform) = build(&format!("crash-{index}"));
@@ -4225,7 +4338,11 @@ fn generated_crash_matrix_covers_compaction_boundaries() {
             plan.clone(),
             ModeId::Twin,
         );
-        replay_req.idempotency_key = Some(String::from("compact-key"));
+        replay_req.idempotency_scope = Some(stage_engine::journal::IdempotencyScope::new(
+            0,
+            "tests.run",
+            "compact-key",
+        ));
         let replay = Engine::new(roots.clone(), platform.bundle())
             .with_journal_limits(limits)
             .run_test(&replay_req);
@@ -4250,7 +4367,14 @@ fn generated_crash_matrix_covers_compaction_boundaries() {
             );
         }
         assert!(
-            journal.idempotency_record("compact-key").unwrap().is_some(),
+            journal
+                .idempotency_record(&stage_engine::journal::IdempotencyScope::new(
+                    0,
+                    "tests.run",
+                    "compact-key"
+                ))
+                .unwrap()
+                .is_some(),
             "idempotency record lost after crash at {boundary}"
         );
         let mut ops = std::collections::BTreeSet::new();
@@ -4341,7 +4465,7 @@ fn generated_crash_matrix_covers_compaction_boundaries() {
                 "unverified bundle left after crash at {boundary}: {summary:?}"
             );
         }
-        let _ignored = fs::remove_dir_all(&root);
+        stage_testkit::cleanup_temp_root(&root);
     }
 }
 
@@ -4359,7 +4483,7 @@ fn explicit_lifecycle_up_down_verifies_session_viewer_and_idempotence() {
         stage: String::from("demo"),
         mode: ModeId::Twin,
         owner: String::from("tester"),
-        idempotency_key: None,
+        idempotency_scope: None,
         params_hash: String::from("hash"),
         lease_ttl_secs: 60,
     };
@@ -4403,5 +4527,5 @@ fn explicit_lifecycle_up_down_verifies_session_viewer_and_idempotence() {
         .unwrap();
     assert!(again.idempotent);
     assert_eq!(again.state, StageState::Down);
-    let _ignored = fs::remove_dir_all(&root);
+    stage_testkit::cleanup_temp_root(&root);
 }

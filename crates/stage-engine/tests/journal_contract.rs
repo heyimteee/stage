@@ -94,6 +94,10 @@ fn terminal_outcome_without_cleanup_verdict_is_a_schema_error() {
     cleanup(&root);
 }
 
+fn scope(key: &str) -> stage_engine::journal::IdempotencyScope {
+    stage_engine::journal::IdempotencyScope::new(0, "tests.run", key)
+}
+
 fn created(op_id: &str, run_id: &str, key: Option<&str>) -> JournalEntry {
     JournalEntry::new(
         100,
@@ -103,8 +107,10 @@ fn created(op_id: &str, run_id: &str, key: Option<&str>) -> JournalEntry {
             stage: String::from("demo"),
             run_id: run_id.to_owned(),
             mode: stage_core::mode::ModeId::Twin,
+            owner: String::from("tester"),
             params_hash: String::from("hash-1"),
-            idempotency_key: key.map(str::to_owned),
+            idempotency_scope: key
+                .map(|key| stage_engine::journal::IdempotencyScope::new(0, "tests.run", key)),
         },
     )
 }
@@ -226,11 +232,14 @@ fn snapshot_compaction_bounds_journal_and_preserves_replay_and_idempotency() {
     assert!(journal.read_all().unwrap().len() <= limits.max_entries);
     assert!(fs::metadata(&path).unwrap().len() <= limits.max_bytes);
     let record = journal
-        .idempotency_record("key-2")
+        .idempotency_record(&scope("key-2"))
         .unwrap()
         .expect("committed key retained");
     assert_eq!(record.committed.unwrap()["ok"], true);
-    assert!(journal.idempotency_record("key-1").unwrap().is_none());
+    assert!(journal
+        .idempotency_record(&scope("key-1"))
+        .unwrap()
+        .is_none());
     let records = journal.committed_idempotency_records().unwrap();
     assert_eq!(records.len(), 2);
     let runtime = journal
@@ -277,7 +286,10 @@ fn append_repairs_generation_when_snapshot_published_before_journal_rewrite() {
         .unwrap()
     );
     fs::write(&path, stale).unwrap();
-    assert!(journal.idempotency_record("key-1").unwrap().is_some());
+    assert!(journal
+        .idempotency_record(&scope("key-1"))
+        .unwrap()
+        .is_some());
     assert!(journal.read_all().unwrap().is_empty());
     journal
         .append_synced(&JournalEntry::new(
@@ -295,7 +307,10 @@ fn append_repairs_generation_when_snapshot_published_before_journal_rewrite() {
         JournalEvent::Header { generation } if generation == snapshot.generation
     ));
     assert_eq!(journal.read_all().unwrap().len(), 1);
-    assert!(journal.idempotency_record("key-1").unwrap().is_some());
+    assert!(journal
+        .idempotency_record(&scope("key-1"))
+        .unwrap()
+        .is_some());
     cleanup(&root);
 }
 
@@ -337,7 +352,10 @@ fn pending_operation_entries_survive_compaction_until_completed() {
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0].op_id, "op-open");
     assert_eq!(pending[0].last_phase, "execute");
-    assert!(journal.idempotency_record("key-open").unwrap().is_some());
+    assert!(journal
+        .idempotency_record(&scope("key-open"))
+        .unwrap()
+        .is_some());
     let open_entries: Vec<String> = journal
         .read_all()
         .unwrap()
@@ -355,36 +373,27 @@ fn journal_backed_mutation_ledger_is_keyed_persistent_and_replayable() {
     let root = temp_root("mutation-ledger");
     let path = root.join("journal.jsonl");
     let journal = Journal::new(&path);
-    let scope = "mutation:v1:502:tests.run:key-1";
-    let begin = journal
-        .mutation_begin(scope, "key-1", "tests.run", 502, "hash-a", 100)
-        .unwrap();
+    let scope = stage_engine::journal::IdempotencyScope::new(502, "tests.run", "key-1");
+    let begin = journal.mutation_begin(&scope, "hash-a", 100).unwrap();
     assert!(matches!(begin, MutationBegin::Execute { .. }));
     let pending = journal.pending_mutations().unwrap();
     assert_eq!(pending.len(), 1);
-    assert_eq!(pending[0].key, "key-1");
+    assert_eq!(pending[0].scope.key, "key-1");
     assert_eq!(pending[0].scope, scope);
-    let pre = journal
-        .mutation_begin(scope, "key-1", "tests.run", 502, "hash-a", 101)
-        .unwrap();
+    let pre = journal.mutation_begin(&scope, "hash-a", 101).unwrap();
     assert!(matches!(pre, MutationBegin::Pending { .. }));
-    let conflict = journal
-        .mutation_begin(scope, "key-1", "tests.run", 502, "hash-b", 102)
-        .unwrap_err();
+    let conflict = journal.mutation_begin(&scope, "hash-b", 102).unwrap_err();
     assert_eq!(
         conflict.code,
         stage_core::error::ErrorCode::DaemonIdempotencyConflict
     );
     let outcome = serde_json::json!({"ok": false, "errors": [{"code": "daemon.state_stale"}]});
     journal
-        .mutation_complete(scope, outcome.clone(), 103)
+        .mutation_complete(&scope, outcome.clone(), 103)
         .unwrap();
     assert!(journal.pending_mutations().unwrap().is_empty());
     let reopened = Journal::new(&path);
-    match reopened
-        .mutation_begin(scope, "key-1", "tests.run", 502, "hash-a", 104)
-        .unwrap()
-    {
+    match reopened.mutation_begin(&scope, "hash-a", 104).unwrap() {
         MutationBegin::Replay(stored) => assert_eq!(stored, outcome),
         other => panic!("expected replay, got {other:?}"),
     }
@@ -401,10 +410,7 @@ fn journal_backed_mutation_ledger_is_keyed_persistent_and_replayable() {
             .unwrap();
     }
     reopened.compact(300).unwrap();
-    match reopened
-        .mutation_begin(scope, "key-1", "tests.run", 502, "hash-a", 301)
-        .unwrap()
-    {
+    match reopened.mutation_begin(&scope, "hash-a", 301).unwrap() {
         MutationBegin::Replay(stored) => assert_eq!(stored, outcome),
         other => panic!("expected compacted replay, got {other:?}"),
     }

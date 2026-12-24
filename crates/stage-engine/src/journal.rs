@@ -6,6 +6,7 @@ use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+pub use stage_core::api::IdempotencyScope;
 use stage_core::error::{ErrorCode, Phase, ResidualState, StageError};
 use stage_core::lifecycle::{LifecycleEvent, StageRuntime, StageState};
 use stage_core::mode::ModeId;
@@ -86,9 +87,11 @@ pub enum JournalEvent {
         stage: String,
         run_id: String,
         mode: ModeId,
+        #[serde(default)]
+        owner: String,
         params_hash: String,
         #[serde(default)]
-        idempotency_key: Option<String>,
+        idempotency_scope: Option<IdempotencyScope>,
     },
     Phase {
         phase: String,
@@ -118,10 +121,7 @@ pub enum JournalEvent {
         error_code: Option<ErrorCode>,
     },
     MutationIntent {
-        scope: String,
-        key: String,
-        op: String,
-        peer_uid: u32,
+        scope: IdempotencyScope,
         params_hash: String,
         #[serde(default)]
         run_id: Option<String>,
@@ -131,7 +131,7 @@ pub enum JournalEvent {
         mode: Option<ModeId>,
     },
     MutationLinked {
-        scope: String,
+        scope: IdempotencyScope,
         run_id: String,
         #[serde(default)]
         stage: Option<String>,
@@ -139,18 +139,15 @@ pub enum JournalEvent {
         mode: Option<ModeId>,
     },
     MutationOutcome {
-        scope: String,
+        scope: IdempotencyScope,
         outcome: Value,
     },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingMutation {
-    pub scope: String,
-    pub key: String,
-    pub op: String,
+    pub scope: IdempotencyScope,
     pub op_id: String,
-    pub peer_uid: u32,
     pub params_hash: String,
     pub run_id: Option<String>,
     pub stage: Option<String>,
@@ -161,7 +158,7 @@ pub struct PendingMutation {
 #[derive(Debug, Clone, PartialEq)]
 pub enum MutationBegin {
     Execute {
-        scope: String,
+        scope: IdempotencyScope,
         op_id: String,
     },
     Replay(Value),
@@ -201,7 +198,7 @@ pub struct PendingOperation {
     pub run_id: String,
     pub mode: ModeId,
     pub params_hash: String,
-    pub idempotency_key: Option<String>,
+    pub idempotency_scope: Option<IdempotencyScope>,
     pub last_phase: String,
     pub last_transition: Option<(StageState, StageState, LifecycleEvent, u64)>,
     pub created_at_unix: u64,
@@ -209,7 +206,7 @@ pub struct PendingOperation {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct JournalIdempotencyRecord {
-    pub key: String,
+    pub scope: IdempotencyScope,
     pub op_id: String,
     pub kind: String,
     pub params_hash: String,
@@ -232,8 +229,11 @@ pub struct JournalRunRecord {
     pub op_kind: String,
     pub stage: String,
     pub mode: ModeId,
+    #[serde(default)]
+    pub owner: String,
     pub params_hash: String,
-    pub idempotency_key: Option<String>,
+    #[serde(default)]
+    pub idempotency_scope: Option<IdempotencyScope>,
     pub created_at_unix: u64,
     pub updated_at_unix: u64,
     #[serde(default)]
@@ -273,7 +273,7 @@ fn journal_error(message: impl Into<String>) -> StageError {
 
 #[derive(Default)]
 struct IdempotencyAccum {
-    key: String,
+    scope: Option<IdempotencyScope>,
     op_id: String,
     kind: String,
     params_hash: String,
@@ -285,10 +285,17 @@ struct IdempotencyAccum {
 }
 
 impl IdempotencyAccum {
+    fn scope(&self) -> IdempotencyScope {
+        self.scope
+            .clone()
+            .unwrap_or_else(|| IdempotencyScope::new(0, "", ""))
+    }
+
     fn into_record(self) -> (JournalIdempotencyRecord, u64) {
+        let scope = self.scope();
         (
             JournalIdempotencyRecord {
-                key: self.key,
+                scope,
                 op_id: self.op_id,
                 kind: self.kind,
                 params_hash: self.params_hash,
@@ -305,7 +312,8 @@ impl IdempotencyAccum {
 fn collect_idempotency(
     entries: &[JournalEntry],
 ) -> BTreeMap<String, (JournalIdempotencyRecord, u64)> {
-    let mut created: BTreeMap<String, (String, String, String, String)> = BTreeMap::new();
+    let mut created: BTreeMap<String, (String, String, String, String, IdempotencyScope)> =
+        BTreeMap::new();
     let mut records: BTreeMap<String, IdempotencyAccum> = BTreeMap::new();
     for entry in entries {
         match &entry.event {
@@ -313,9 +321,10 @@ fn collect_idempotency(
                 op_kind,
                 run_id,
                 params_hash,
-                idempotency_key: Some(key),
+                idempotency_scope: Some(scope),
                 ..
             } => {
+                let key = scope.ledger_key();
                 created.insert(
                     entry.op_id.clone(),
                     (
@@ -323,15 +332,16 @@ fn collect_idempotency(
                         op_kind.clone(),
                         params_hash.clone(),
                         run_id.clone(),
+                        scope.clone(),
                     ),
                 );
                 records
-                    .entry(key.clone())
+                    .entry(key)
                     .and_modify(|item| {
                         item.updated_at_unix = item.updated_at_unix.max(entry.ts_unix)
                     })
                     .or_insert_with(|| IdempotencyAccum {
-                        key: key.clone(),
+                        scope: Some(scope.clone()),
                         op_id: entry.op_id.clone(),
                         kind: op_kind.clone(),
                         params_hash: params_hash.clone(),
@@ -343,7 +353,7 @@ fn collect_idempotency(
                     });
             }
             JournalEvent::OutcomePending { outcome } => {
-                if let Some((key, _, _, _)) = created.get(&entry.op_id) {
+                if let Some((key, _, _, _, _)) = created.get(&entry.op_id) {
                     if let Some(item) = records.get_mut(key) {
                         item.pending = Some(outcome.clone());
                         item.updated_at_unix = item.updated_at_unix.max(entry.ts_unix);
@@ -351,7 +361,7 @@ fn collect_idempotency(
                 }
             }
             JournalEvent::OutcomeCommitted { outcome, .. } => {
-                if let Some((key, _, _, _)) = created.get(&entry.op_id) {
+                if let Some((key, _, _, _, _)) = created.get(&entry.op_id) {
                     if let Some(item) = records.get_mut(key) {
                         item.committed = Some(outcome.clone());
                         item.updated_at_unix = item.updated_at_unix.max(entry.ts_unix);
@@ -359,7 +369,7 @@ fn collect_idempotency(
                 }
             }
             JournalEvent::OutcomeFailed { error, .. } => {
-                if let Some((key, _, _, _)) = created.get(&entry.op_id) {
+                if let Some((key, _, _, _, _)) = created.get(&entry.op_id) {
                     if let Some(item) = records.get_mut(key) {
                         item.failed = Some(serde_json::to_value(error).unwrap_or(Value::Null));
                         item.updated_at_unix = item.updated_at_unix.max(entry.ts_unix);
@@ -368,17 +378,17 @@ fn collect_idempotency(
             }
             JournalEvent::MutationIntent {
                 scope,
-                op,
                 params_hash,
                 run_id,
                 ..
             } => {
+                let key = scope.ledger_key();
                 records.insert(
-                    scope.clone(),
+                    key,
                     IdempotencyAccum {
-                        key: scope.clone(),
+                        scope: Some(scope.clone()),
                         op_id: entry.op_id.clone(),
-                        kind: op.clone(),
+                        kind: scope.op.clone(),
                         params_hash: params_hash.clone(),
                         run_id: run_id.clone().unwrap_or_default(),
                         pending: Some(serde_json::json!({"state": "in_flight"})),
@@ -389,13 +399,13 @@ fn collect_idempotency(
                 );
             }
             JournalEvent::MutationLinked { scope, run_id, .. } => {
-                if let Some(item) = records.get_mut(scope) {
+                if let Some(item) = records.get_mut(&scope.ledger_key()) {
                     item.run_id = run_id.clone();
                     item.updated_at_unix = item.updated_at_unix.max(entry.ts_unix);
                 }
             }
             JournalEvent::MutationOutcome { scope, outcome } => {
-                if let Some(item) = records.get_mut(scope) {
+                if let Some(item) = records.get_mut(&scope.ledger_key()) {
                     item.pending = None;
                     item.committed = Some(outcome.clone());
                     item.updated_at_unix = item.updated_at_unix.max(entry.ts_unix);
@@ -403,7 +413,7 @@ fn collect_idempotency(
             }
             JournalEvent::Header { .. }
             | JournalEvent::OpCreated {
-                idempotency_key: None,
+                idempotency_scope: None,
                 ..
             }
             | JournalEvent::Phase { .. }
@@ -424,8 +434,9 @@ fn apply_run_record(records: &mut BTreeMap<String, JournalRunRecord>, entry: &Jo
             stage,
             run_id,
             mode,
+            owner,
             params_hash,
-            idempotency_key,
+            idempotency_scope,
         } => {
             if run_id.is_empty() {
                 return;
@@ -438,8 +449,9 @@ fn apply_run_record(records: &mut BTreeMap<String, JournalRunRecord>, entry: &Jo
                     op_kind: op_kind.clone(),
                     stage: stage.clone(),
                     mode: *mode,
+                    owner: owner.clone(),
                     params_hash: params_hash.clone(),
-                    idempotency_key: idempotency_key.clone(),
+                    idempotency_scope: idempotency_scope.clone(),
                     created_at_unix: entry.ts_unix,
                     updated_at_unix: entry.ts_unix,
                     completed: false,
@@ -909,18 +921,11 @@ impl Journal {
         let text = encode_journal(snapshot.generation, &snapshot.retained_entries)?;
         store::write_atomic_private(&self.path, text.as_bytes(), 0o600)?;
         crate::durable::observe("journal.generation_repair");
+        let generation = snapshot.generation;
         let repaired = CachedJournal {
             active: snapshot.retained_entries.clone(),
             snapshot: Some(snapshot),
-            journal_generation: loaded.journal_generation.max(1),
-        };
-        let repaired = CachedJournal {
-            journal_generation: repaired
-                .snapshot
-                .as_ref()
-                .map(|item| item.generation)
-                .unwrap_or(0),
-            ..repaired
+            journal_generation: generation,
         };
         self.write_loaded_into_cache(cache, repaired);
         Ok(())
@@ -1256,31 +1261,32 @@ impl Journal {
 
     pub fn idempotency_record(
         &self,
-        key: &str,
+        scope: &IdempotencyScope,
     ) -> Result<Option<JournalIdempotencyRecord>, StageError> {
         let loaded = self.load_cached()?;
-        Ok(Self::lookup_idempotency(&loaded, key))
+        Ok(Self::lookup_idempotency(&loaded, scope))
     }
 
-    fn lookup_idempotency(loaded: &CachedJournal, key: &str) -> Option<JournalIdempotencyRecord> {
+    fn lookup_idempotency(
+        loaded: &CachedJournal,
+        scope: &IdempotencyScope,
+    ) -> Option<JournalIdempotencyRecord> {
+        let key = scope.ledger_key();
         let active = collect_idempotency(&loaded.active);
-        if let Some((record, _)) = active.get(key) {
+        if let Some((record, _)) = active.get(&key) {
             return Some(record.clone());
         }
         loaded
             .snapshot
             .as_ref()
-            .and_then(|snapshot| snapshot.idempotency.get(key).cloned())
+            .and_then(|snapshot| snapshot.idempotency.get(&key).cloned())
             .map(|item| item.record)
     }
 
     #[allow(clippy::too_many_lines)]
     pub fn mutation_begin(
         &self,
-        scope: &str,
-        key: &str,
-        op: &str,
-        peer_uid: u32,
+        scope: &IdempotencyScope,
         params_hash: &str,
         now_unix: u64,
     ) -> Result<MutationBegin, StageError> {
@@ -1288,17 +1294,18 @@ impl Journal {
         let mut cache = self.cache();
         let loaded = self.refresh_unlocked(&mut cache, true)?;
         if let Some(record) = Self::lookup_idempotency(&loaded, scope) {
-            if record.kind != op || record.params_hash != params_hash {
+            if record.params_hash != params_hash {
                 let mut error = ledger_error(
                     ErrorCode::DaemonIdempotencyConflict,
                     format!(
-                        "idempotency key for operation '{op}' was already used with different parameters"
+                        "idempotency key for operation '{}' was already used with different parameters",
+                        scope.op
                     ),
                 );
                 error.details = serde_json::json!({
-                    "key": scope,
-                    "operation": op,
-                    "existing_operation": record.kind,
+                    "key": scope.key,
+                    "operation": scope.op,
+                    "existing_operation": record.scope.op,
                     "params_hash": params_hash,
                     "existing_params_hash": record.params_hash,
                 });
@@ -1312,8 +1319,8 @@ impl Journal {
                     journal_error(format!("mutation failure record is corrupt: {error}"))
                 })?;
                 failure.details = serde_json::json!({
-                    "key": scope,
-                    "operation": op,
+                    "key": scope.key,
+                    "operation": scope.op,
                     "status": "failed",
                     "recoverable": false,
                 });
@@ -1365,16 +1372,13 @@ impl Journal {
                 mode,
             });
         }
-        let hash = stage_core::evidence_v2::sha256_hex(scope.as_bytes());
+        let hash = stage_core::evidence_v2::sha256_hex(scope.ledger_key().as_bytes());
         let op_id = format!("mut-{}", &hash[..16]);
         let entry = JournalEntry::new(
             now_unix,
             &op_id,
             JournalEvent::MutationIntent {
-                scope: scope.to_owned(),
-                key: key.to_owned(),
-                op: op.to_owned(),
-                peer_uid,
+                scope: scope.clone(),
                 params_hash: params_hash.to_owned(),
                 run_id: None,
                 stage: None,
@@ -1383,14 +1387,14 @@ impl Journal {
         );
         self.append_synced_unlocked(&mut cache, &entry)?;
         Ok(MutationBegin::Execute {
-            scope: scope.to_owned(),
+            scope: scope.clone(),
             op_id,
         })
     }
 
     pub fn mutation_link_run(
         &self,
-        scope: &str,
+        scope: &IdempotencyScope,
         run_id: &str,
         stage: Option<&str>,
         mode: Option<ModeId>,
@@ -1424,14 +1428,17 @@ impl Journal {
             .ok_or_else(|| {
                 ledger_error(
                     ErrorCode::HarnessInvariantViolation,
-                    format!("mutation intent '{scope}' not found for run link"),
+                    format!(
+                        "mutation intent for '{}' key '{}' not found for run link",
+                        scope.op, scope.key
+                    ),
                 )
             })?;
         let entry = JournalEntry::new(
             now_unix,
             &op_id,
             JournalEvent::MutationLinked {
-                scope: scope.to_owned(),
+                scope: scope.clone(),
                 run_id: run_id.to_owned(),
                 stage: stage.map(str::to_owned),
                 mode,
@@ -1442,7 +1449,7 @@ impl Journal {
 
     pub fn mutation_complete(
         &self,
-        scope: &str,
+        scope: &IdempotencyScope,
         outcome: Value,
         now_unix: u64,
     ) -> Result<(), StageError> {
@@ -1479,14 +1486,17 @@ impl Journal {
             .ok_or_else(|| {
                 ledger_error(
                     ErrorCode::HarnessInvariantViolation,
-                    format!("mutation intent '{scope}' not found for completion"),
+                    format!(
+                        "mutation intent for '{}' key '{}' not found for completion",
+                        scope.op, scope.key
+                    ),
                 )
             })?;
         let entry = JournalEntry::new(
             now_unix,
             &op_id,
             JournalEvent::MutationOutcome {
-                scope: scope.to_owned(),
+                scope: scope.clone(),
                 outcome,
             },
         );
@@ -1500,22 +1510,16 @@ impl Journal {
             match &entry.event {
                 JournalEvent::MutationIntent {
                     scope,
-                    key,
-                    op,
-                    peer_uid,
                     params_hash,
                     run_id,
                     stage,
                     mode,
                 } => {
                     pending.insert(
-                        scope.clone(),
+                        scope.ledger_key(),
                         PendingMutation {
                             scope: scope.clone(),
-                            key: key.clone(),
-                            op: op.clone(),
                             op_id: entry.op_id.clone(),
-                            peer_uid: *peer_uid,
                             params_hash: params_hash.clone(),
                             run_id: run_id.clone(),
                             stage: stage.clone(),
@@ -1530,7 +1534,7 @@ impl Journal {
                     stage,
                     mode,
                 } => {
-                    if let Some(item) = pending.get_mut(scope) {
+                    if let Some(item) = pending.get_mut(&scope.ledger_key()) {
                         item.run_id = Some(run_id.clone());
                         if stage.is_some() {
                             item.stage = stage.clone();
@@ -1541,7 +1545,7 @@ impl Journal {
                     }
                 }
                 JournalEvent::MutationOutcome { scope, .. } => {
-                    pending.remove(scope);
+                    pending.remove(&scope.ledger_key());
                 }
                 _ => {}
             }
@@ -1561,7 +1565,7 @@ impl Journal {
                         key.clone(),
                         IdempotencyRecord {
                             schema_version: IDEMPOTENCY_SCHEMA_VERSION,
-                            key: key.clone(),
+                            scope: item.record.scope.clone(),
                             op_id: item.record.op_id.clone(),
                             kind: item.record.kind.clone(),
                             params_hash: item.record.params_hash.clone(),
@@ -1576,10 +1580,10 @@ impl Journal {
         for (key, (record, updated_at_unix)) in active {
             if let Some(outcome) = record.committed {
                 records.insert(
-                    key.clone(),
+                    key,
                     IdempotencyRecord {
                         schema_version: IDEMPOTENCY_SCHEMA_VERSION,
-                        key,
+                        scope: record.scope,
                         op_id: record.op_id,
                         kind: record.kind,
                         params_hash: record.params_hash,
@@ -1635,7 +1639,8 @@ impl Journal {
                     run_id,
                     mode,
                     params_hash,
-                    idempotency_key,
+                    idempotency_scope,
+                    ..
                 } => {
                     pending.retain(|op| op.op_id != entry.op_id);
                     pending.push(PendingOperation {
@@ -1645,7 +1650,7 @@ impl Journal {
                         run_id: run_id.clone(),
                         mode: *mode,
                         params_hash: params_hash.clone(),
-                        idempotency_key: idempotency_key.clone(),
+                        idempotency_scope: idempotency_scope.clone(),
                         last_phase: String::from("created"),
                         last_transition: None,
                         created_at_unix: entry.ts_unix,
@@ -1686,7 +1691,7 @@ impl Journal {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct IdempotencyRecord<T> {
     pub schema_version: u32,
-    pub key: String,
+    pub scope: IdempotencyScope,
     pub op_id: String,
     pub kind: String,
     pub params_hash: String,
@@ -1714,7 +1719,7 @@ impl IdempotencyLedger {
         for record in records {
             let value = serde_json::to_value(&record)
                 .map_err(|error| journal_error(format!("serialize idempotency record: {error}")))?;
-            map.insert(record.key.clone(), value);
+            map.insert(record.scope.ledger_key(), value);
         }
         self.write_map(&map)?;
         crate::durable::observe("idempotency.view.materialize");

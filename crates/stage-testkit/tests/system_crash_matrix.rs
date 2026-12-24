@@ -2,9 +2,11 @@
 #![allow(clippy::result_large_err)]
 
 use serde_json::json;
+use stage_core::api::IdempotencyScope;
 use stage_core::durable;
 use stage_core::evidence_v2::EventCategoryV2;
 use stage_engine::journal::{Journal, JournalEntry, JournalEvent, MutationBegin};
+use stage_platform::approvals::{self, ApprovalRecord};
 use stage_platform::events_v2::{EventFilter, EventLog, EventLogConfig, EventV2};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -24,27 +26,35 @@ fn temp_root(name: &str) -> PathBuf {
 }
 
 fn cleanup(root: &Path) {
-    let _ignored = fs::remove_dir_all(root);
+    stage_testkit::cleanup_temp_root(root);
 }
 
 #[test]
 fn crash_matrix_covers_journal_mutation_ledger_writes() {
-    let scope = "mutation:v1:501:tests.run:crash-key";
+    let scope = IdempotencyScope::new(501, "tests.run", "crash-key");
     let outcome = json!({"ok": false, "errors": [{"code": "daemon.state_stale"}]});
     let run = |journal: &Journal, complete: bool| -> Result<(), stage_core::error::StageError> {
-        match journal
-            .mutation_begin(scope, "crash-key", "tests.run", 501, "hash", 100)
-            .unwrap_or(MutationBegin::Pending {
-                run_id: None,
-                op_id: String::new(),
-                stage: None,
-                mode: None,
-            }) {
-            MutationBegin::Replay(_) => {}
-            MutationBegin::Execute { .. } | MutationBegin::Pending { .. } => {}
+        match journal.mutation_begin(&scope, "hash", 100)? {
+            MutationBegin::Replay(stored) => assert_eq!(stored, outcome),
+            MutationBegin::Execute { scope: begun, .. } => assert_eq!(begun, scope),
+            MutationBegin::Pending {
+                run_id,
+                stage,
+                mode,
+                ..
+            } => {
+                let _ = (run_id, stage, mode);
+            }
         }
+        let _ignored = journal.mutation_link_run(
+            &scope,
+            "run-crash",
+            Some("demo"),
+            Some(stage_core::mode::ModeId::Twin),
+            101,
+        );
         if complete {
-            journal.mutation_complete(scope, outcome.clone(), 101)?;
+            journal.mutation_complete(&scope, outcome.clone(), 102)?;
         }
         Ok(())
     };
@@ -58,17 +68,25 @@ fn crash_matrix_covers_journal_mutation_ledger_writes() {
             rec.lock().unwrap().push(boundary.to_owned());
         })),
         || {
+            journal.mutation_begin(&scope, "hash", 100).unwrap();
             journal
-                .mutation_begin(scope, "crash-key", "tests.run", 501, "hash", 100)
+                .mutation_link_run(
+                    &scope,
+                    "run-crash",
+                    Some("demo"),
+                    Some(stage_core::mode::ModeId::Twin),
+                    101,
+                )
                 .unwrap();
             journal
-                .mutation_complete(scope, outcome.clone(), 101)
+                .mutation_complete(&scope, outcome.clone(), 102)
                 .unwrap();
         },
     );
     let boundaries = recorded.lock().unwrap().clone();
     for required in [
         "journal.append_synced.mutation_intent",
+        "journal.append_synced.mutation_linked",
         "journal.append_synced.mutation_outcome",
         "store.append_bytes_private",
         "store.sync_file",
@@ -105,23 +123,126 @@ fn crash_matrix_covers_journal_mutation_ledger_writes() {
         let pending = journal
             .pending_mutations()
             .unwrap_or_else(|error| panic!("journal unreadable after {boundary}: {error:?}"));
-        if !pending.is_empty() {
-            // Simulated recovery finalizes the interrupted intent from journal state.
-            for item in pending {
-                journal
-                    .mutation_complete(&item.scope, outcome.clone(), 200)
-                    .unwrap_or_else(|error| panic!("recovery failed at {boundary}: {error:?}"));
-            }
+        for item in &pending {
+            assert_eq!(item.scope, scope, "pending scope mismatch at {boundary}");
+            journal
+                .mutation_complete(&item.scope, outcome.clone(), 200)
+                .unwrap_or_else(|error| panic!("recovery failed at {boundary}: {error:?}"));
         }
-        match journal
-            .mutation_begin(scope, "crash-key", "tests.run", 501, "hash", 201)
-            .unwrap_or_else(|error| panic!("replay begin failed at {boundary}: {error:?}"))
-        {
+        let after = journal
+            .mutation_begin(&scope, "hash", 201)
+            .unwrap_or_else(|error| panic!("replay begin failed at {boundary}: {error:?}"));
+        match after {
             MutationBegin::Replay(stored) => assert_eq!(stored, outcome, "at {boundary}"),
             MutationBegin::Pending { .. } => {
-                // Crash happened before intent append; retry executes once.
+                // Crash happened before the intent append; a retry executes once.
+                let executed = journal
+                    .mutation_begin(&scope, "hash", 201)
+                    .unwrap_or_else(|error| panic!("retry begin failed at {boundary}: {error:?}"));
+                assert!(
+                    matches!(executed, MutationBegin::Execute { .. }),
+                    "pending intent retry must execute at {boundary}: {executed:?}"
+                );
+                journal
+                    .mutation_complete(&scope, outcome.clone(), 202)
+                    .unwrap_or_else(|error| {
+                        panic!("retry complete failed at {boundary}: {error:?}")
+                    });
+                let replay = journal
+                    .mutation_begin(&scope, "hash", 203)
+                    .unwrap_or_else(|error| panic!("replay begin failed at {boundary}: {error:?}"));
+                assert!(
+                    matches!(replay, MutationBegin::Replay(ref stored) if stored == &outcome),
+                    "completed retry must replay at {boundary}: {replay:?}"
+                );
             }
-            MutationBegin::Execute { .. } => {}
+            MutationBegin::Execute { .. } => {
+                journal
+                    .mutation_complete(&scope, outcome.clone(), 202)
+                    .unwrap_or_else(|error| {
+                        panic!("post-crash complete failed at {boundary}: {error:?}")
+                    });
+                let replay = journal
+                    .mutation_begin(&scope, "hash", 203)
+                    .unwrap_or_else(|error| panic!("replay begin failed at {boundary}: {error:?}"));
+                assert!(
+                    matches!(replay, MutationBegin::Replay(ref stored) if stored == &outcome),
+                    "completed post-crash attempt must replay at {boundary}: {replay:?}"
+                );
+            }
+        }
+        cleanup(&root);
+    }
+}
+
+#[test]
+fn crash_matrix_covers_approval_wal_snapshot_and_compaction_writes() {
+    let record = |id: &str, status: &str| ApprovalRecord {
+        id: id.to_owned(),
+        kind: String::from("root_action"),
+        summary: format!("approval {id}"),
+        stage: Some(String::from("demo")),
+        mode: None,
+        requester: String::from("agent-a"),
+        status: status.to_owned(),
+        created_at_unix: 100,
+    };
+    let exercise = |root: &Path| {
+        approvals::append_wal(root, &record("apr-1", "pending")).unwrap();
+        approvals::publish_snapshot(root, &[record("apr-1", "denied")]).unwrap();
+        approvals::compact_wal(root).unwrap();
+        approvals::append_wal(root, &record("apr-2", "pending")).unwrap();
+    };
+    let record_root = temp_root("approvals-observe");
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let rec = recorded.clone();
+    durable::with_observer(
+        Some(Arc::new(move |boundary: &str| {
+            rec.lock().unwrap().push(boundary.to_owned());
+        })),
+        || exercise(&record_root),
+    );
+    let boundaries = recorded.lock().unwrap().clone();
+    for required in [
+        "store.append_bytes_private",
+        "store.write_atomic_private",
+        "store.sync_file",
+    ] {
+        assert!(
+            boundaries.iter().any(|item| item == required),
+            "missing boundary {required} in {boundaries:?}"
+        );
+    }
+    cleanup(&record_root);
+
+    for (index, boundary) in boundaries.iter().enumerate() {
+        let root = temp_root(&format!("approvals-crash-{index}"));
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hook_calls = calls.clone();
+        let target = index;
+        let hook = Arc::new(move |_boundary: &str| {
+            if hook_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == target {
+                durable::inject_crash();
+            }
+        });
+        let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            durable::with_observer(Some(hook), || exercise(&root));
+        }));
+        assert!(
+            crashed.is_err(),
+            "crash at approval boundary {index} ({boundary}) did not inject"
+        );
+        let loaded = approvals::load_approvals(&root)
+            .unwrap_or_else(|error| panic!("approvals unreadable after {boundary}: {error:?}"));
+        assert!(
+            loaded.len() <= 2,
+            "unexpected approval count after {boundary}: {loaded:?}"
+        );
+        for item in &loaded {
+            assert!(
+                item.id == "apr-1" || item.id == "apr-2",
+                "unexpected approval record after {boundary}: {item:?}"
+            );
         }
         cleanup(&root);
     }
@@ -232,4 +353,100 @@ fn journal_events_helpers_stay_serializable() {
         },
     );
     assert_eq!(entry.op_id, "op");
+}
+
+#[test]
+fn event_append_observations_are_independent_of_existing_archives() {
+    let root = temp_root("events-perf");
+    let rotating = EventLog::with_config(
+        &root,
+        EventLogConfig {
+            max_active_bytes: 320,
+            max_archives: 64,
+            archive_retention_secs: 10_000_000,
+            subscriber_queue_frames: 4,
+        },
+    );
+    let mut seq_index = 0u64;
+    loop {
+        let mut event = EventV2::new(
+            1000 + seq_index,
+            seq_index,
+            "run.finished",
+            EventCategoryV2::Run,
+            "perf archive",
+        );
+        event.data = json!({"padding": "x".repeat(180), "index": seq_index});
+        rotating.append(event, 1000 + seq_index).unwrap();
+        seq_index += 1;
+        let archives = fs::read_dir(&root)
+            .unwrap()
+            .flatten()
+            .filter(|entry| {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                name.starts_with("events.") && name.contains('-')
+            })
+            .count();
+        if archives >= 12 || seq_index > 400 {
+            break;
+        }
+    }
+    let archives_before = fs::read_dir(&root)
+        .unwrap()
+        .flatten()
+        .filter(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            name.starts_with("events.") && name.contains('-')
+        })
+        .count();
+    assert!(
+        archives_before >= 12,
+        "expected many archives, got {archives_before}"
+    );
+
+    let steady = EventLog::with_config(
+        &root,
+        EventLogConfig {
+            max_active_bytes: 50 * 1024 * 1024,
+            max_archives: 64,
+            archive_retention_secs: 10_000_000,
+            subscriber_queue_frames: 4,
+        },
+    );
+    let boundaries = Arc::new(Mutex::new(Vec::new()));
+    let rec = boundaries.clone();
+    let appends = 200u64;
+    durable::with_observer(
+        Some(Arc::new(move |boundary: &str| {
+            rec.lock().unwrap().push(boundary.to_owned());
+        })),
+        || {
+            for index in 0..appends {
+                let mut event = EventV2::new(
+                    5000 + index,
+                    index,
+                    "run.finished",
+                    EventCategoryV2::Run,
+                    "steady append",
+                );
+                event.data = json!({"index": index});
+                steady.append(event, 5000 + index).unwrap();
+            }
+        },
+    );
+    let recorded = boundaries.lock().unwrap().clone();
+    let expected = vec![
+        String::from("store.lock_exclusive"),
+        String::from("store.append_bytes_private"),
+        String::from("store.sync_file"),
+    ];
+    assert_eq!(
+        recorded.len() as u64,
+        appends * expected.len() as u64,
+        "per-append boundaries must stay constant independent of archives: {recorded:?}"
+    );
+    for chunk in recorded.chunks(expected.len()) {
+        assert_eq!(chunk, expected.as_slice());
+    }
+    cleanup(&root);
 }

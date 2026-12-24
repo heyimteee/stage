@@ -430,8 +430,37 @@ fn conflict_unreadable() -> StageError {
     error
 }
 
-pub struct HostClaimGuard {
+#[derive(Debug)]
+struct LockedFile {
     file: File,
+}
+
+impl LockedFile {
+    fn new(file: File) -> Self {
+        Self { file }
+    }
+
+    fn file_mut(&mut self) -> &mut File {
+        &mut self.file
+    }
+
+    fn try_clone(&self) -> std::io::Result<File> {
+        self.file.try_clone()
+    }
+
+    fn unlock(&self) {
+        let _ignored = self.file.unlock();
+    }
+}
+
+impl Drop for LockedFile {
+    fn drop(&mut self) {
+        let _ignored = self.file.unlock();
+    }
+}
+
+pub struct HostClaimGuard {
+    file: LockedFile,
     path: PathBuf,
 }
 
@@ -469,14 +498,14 @@ impl HostClaimGuard {
 
 impl Drop for HostClaimGuard {
     fn drop(&mut self) {
-        let _ignored = self.file.unlock();
+        self.file.unlock();
     }
 }
 
 #[derive(Debug)]
 pub struct HostLease {
     path: PathBuf,
-    claim: Mutex<Option<File>>,
+    claim: Mutex<Option<LockedFile>>,
 }
 
 impl HostLease {
@@ -519,7 +548,7 @@ impl HostLease {
         let file = open_private_file(&claim_path, true)?;
         match file.try_lock() {
             Ok(()) => Ok(Some(HostClaimGuard {
-                file,
+                file: LockedFile::new(file),
                 path: self.path.clone(),
             })),
             Err(TryLockError::WouldBlock) => Ok(None),
@@ -575,7 +604,7 @@ impl HostLease {
         let new_claim = if guard.is_none() {
             let claim_file = open_private_file(&self.claim_path(), true)?;
             match claim_file.try_lock() {
-                Ok(()) => Some(claim_file),
+                Ok(()) => Some(LockedFile::new(claim_file)),
                 Err(TryLockError::WouldBlock) => {
                     return Err(match read_holder_lenient(&self.path) {
                         Some(holder) => conflict_error(
@@ -651,7 +680,7 @@ impl HostLease {
             }
             remove_file_if_present(&self.path)?;
             if let Some(file) = guard.take() {
-                let _ignored = file.unlock();
+                file.unlock();
             }
             return Ok(());
         }
@@ -669,6 +698,7 @@ impl HostLease {
         let claim_file = open_private_file(&self.claim_path(), true)?;
         match claim_file.try_lock() {
             Ok(()) => {
+                let claim_file = LockedFile::new(claim_file);
                 if let Some(holder) = read_holder_lenient(&self.path) {
                     if holder.owner != owner || holder.op_id != op_id {
                         return Err(lease_error(
@@ -681,7 +711,7 @@ impl HostLease {
                     }
                 }
                 remove_file_if_present(&self.path)?;
-                let _ignored = claim_file.unlock();
+                claim_file.unlock();
                 drop(claim_file);
                 Ok(())
             }
@@ -700,7 +730,7 @@ impl Drop for HostLease {
     fn drop(&mut self) {
         if let Ok(mut guard) = self.claim.lock() {
             if let Some(file) = guard.take() {
-                let _ignored = file.unlock();
+                file.unlock();
             }
         }
     }
@@ -710,7 +740,7 @@ impl Drop for HostLease {
 pub struct StageLock {
     path: PathBuf,
     name: String,
-    held: Mutex<Option<(File, LockHolder)>>,
+    held: Mutex<Option<(LockedFile, LockHolder)>>,
 }
 
 fn safe_lock_component(value: &str) -> bool {
@@ -857,7 +887,7 @@ impl StageLock {
             });
             return Err(error);
         }
-        let mut file = open_private_file(&self.path, true)?;
+        let file = open_private_file(&self.path, true)?;
         match file.try_lock() {
             Ok(()) => {}
             Err(TryLockError::WouldBlock) => {
@@ -879,6 +909,7 @@ impl StageLock {
                 return Err(io_error(format!("lock stage lock file: {error}")));
             }
         }
+        let mut file = LockedFile::new(file);
         let holder = LockHolder {
             schema_version: LOCK_SCHEMA_VERSION,
             name: self.name.clone(),
@@ -887,7 +918,7 @@ impl StageLock {
             pid,
             acquired_at_unix: now_unix,
         };
-        write_lock_holder(&mut file, &holder)?;
+        write_lock_holder(file.file_mut(), &holder)?;
         *guard = Some((file, holder.clone()));
         Ok(holder)
     }
@@ -907,9 +938,9 @@ impl StageLock {
                     ),
                 ));
             }
-            clear_lock_file(file)?;
+            clear_lock_file(file.file_mut())?;
             if let Some((file, _)) = guard.take() {
-                let _ignored = file.unlock();
+                file.unlock();
             }
             return Ok(());
         }
@@ -924,9 +955,10 @@ impl StageLock {
                 ));
             }
         }
-        let mut file = open_private_file(&self.path, true)?;
+        let file = open_private_file(&self.path, true)?;
         match file.try_lock() {
             Ok(()) => {
+                let mut file = LockedFile::new(file);
                 if let Some(holder) = read_lock_holder_lenient(&self.path) {
                     if holder.owner != owner || holder.op_id != op_id {
                         return Err(lease_error(
@@ -938,8 +970,8 @@ impl StageLock {
                         ));
                     }
                 }
-                clear_lock_file(&mut file)?;
-                let _ignored = file.unlock();
+                clear_lock_file(file.file_mut())?;
+                file.unlock();
                 drop(file);
                 Ok(())
             }
@@ -958,8 +990,8 @@ impl Drop for StageLock {
     fn drop(&mut self) {
         if let Ok(mut guard) = self.held.lock() {
             if let Some((mut file, _)) = guard.take() {
-                drop(clear_lock_file(&mut file));
-                let _ignored = file.unlock();
+                drop(clear_lock_file(file.file_mut()));
+                file.unlock();
             }
         }
     }
