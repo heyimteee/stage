@@ -477,7 +477,7 @@ const OP_SPECS: &[OpSpec] = &[
 ];
 
 #[test]
-fn generated_read_failure_matrix_has_no_false_claims_or_missing_paths() {
+fn read_failure_matrix_covers_every_read_boundary() {
     let opt_out = std::env::var(ROOT_OPT_OUT_ENV).as_deref() == Ok("1");
     match privilege_matrix_action(privileged(), opt_out) {
         Ok(false) => {}
