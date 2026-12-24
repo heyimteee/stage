@@ -2616,6 +2616,29 @@ fn mode_availability(
     }
 }
 
+/// A dedicated-account session presents a virtual display matching the observed built-in panel
+/// geometry, backing scale, refresh cadence (including 120 Hz) and notch safe area. The mode
+/// supplies only this presentation; all facts still come from the accepted panel observation.
+fn virtual_display_matching_panel(
+    fallback: DisplayDescriptor,
+    panel: &PhysicalPanelFacts,
+) -> DisplayDescriptor {
+    let Some(observed) = panel.display.as_ref() else {
+        return fallback;
+    };
+    let notch = observed.notch.or(panel.notch);
+    DisplayDescriptor {
+        kind: DisplayKind::VirtualDisplay,
+        physical: false,
+        width_pt: observed.width_pt,
+        height_pt: observed.height_pt,
+        backing_scale: observed.backing_scale,
+        refresh_hz: observed.refresh_hz,
+        safe_area_top_pt: observed.safe_area_top_pt,
+        notch,
+    }
+}
+
 pub fn observe(mode: ModeId, facts: &HostFacts, policy: ObservationPolicy) -> ModeObservation {
     observe_with_app_cooperation(mode, facts, policy, AppCooperation::Unknown)
 }
@@ -2666,6 +2689,8 @@ pub fn observe_with_app_cooperation(
                 display = *observed_display;
             }
         }
+    } else if let Some(panel) = filtered.physical_panel.value() {
+        display = virtual_display_matching_panel(spec.display, panel);
     }
     let presentation = PresentationDescriptor::from_display(display);
     let inputs = CapabilityInputs {
@@ -4943,5 +4968,50 @@ mod tests {
             "{:?}",
             check.missing
         );
+    }
+
+    #[test]
+    fn twin_virtual_display_matches_observed_panel_geometry_scale_refresh_and_notch_safe_area() {
+        let panel_display = DisplayDescriptor {
+            kind: DisplayKind::PhysicalPanel,
+            physical: true,
+            width_pt: Some(1728),
+            height_pt: Some(1117),
+            backing_scale: Some(2),
+            refresh_hz: Some(120),
+            safe_area_top_pt: Some(38),
+            notch: Some(true),
+        };
+        let facts = HostFacts {
+            sip_posture: observed(SipPosture::Full),
+            physical_panel: observed(PhysicalPanelFacts {
+                physical: true,
+                builtin: true,
+                notch: Some(true),
+                display: Some(panel_display),
+            }),
+            virtual_display_support: observed(true),
+            ..HostFacts::default()
+        };
+        let twin = observe(ModeId::Twin, &facts, ObservationPolicy::Real);
+        assert_eq!(twin.display.kind, DisplayKind::VirtualDisplay);
+        assert!(!twin.display.physical);
+        assert_eq!(twin.display.width_pt, Some(1728));
+        assert_eq!(twin.display.height_pt, Some(1117));
+        assert_eq!(twin.display.backing_scale, Some(2));
+        assert_eq!(twin.display.refresh_hz, Some(120));
+        assert_eq!(twin.display.safe_area_top_pt, Some(38));
+        assert_eq!(twin.display.notch, Some(true));
+        assert_eq!(
+            twin.capabilities["physical-panel"].fidelity(),
+            Some(CapabilityFidelity::Emulated)
+        );
+        assert_eq!(
+            twin.capabilities["hardware-notch"].fidelity(),
+            Some(CapabilityFidelity::Emulated)
+        );
+
+        let unobserved = observe(ModeId::Twin, &HostFacts::default(), ObservationPolicy::Real);
+        assert_eq!(unobserved.display, DisplayDescriptor::virtual_canonical());
     }
 }

@@ -5,6 +5,8 @@ members = [
     "crates/stage-core",
     "crates/stage-platform",
     "crates/stage-engine",
+    "crates/stage-viewerd",
+    "crates/stage-macos",
     "crates/stage-testkit",
     "crates/stage-project",
     "crates/stage",

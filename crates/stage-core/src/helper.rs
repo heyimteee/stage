@@ -18,6 +18,37 @@ const RESERVED_ACCOUNTS: [&str; 7] = [
 ];
 const TCC_SERVICES: [&str; 3] = ["accessibility", "listen_event", "screen_capture"];
 const PROTECTED_BUNDLES: [&str; 2] = ["com.heyimteee.glance", "com.hnc.Discord"];
+/// Protected login-quorum/session/capture labels that the helper never disables.
+const PROTECTED_LABELS: [&str; 14] = [
+    "com.apple.SystemUIServer.agent",
+    "com.apple.Finder",
+    "com.apple.Dock.agent",
+    "com.apple.controlcenter",
+    "com.apple.notificationcenterui.agent",
+    "com.apple.pboard",
+    "com.apple.universalaccessd",
+    "com.apple.AccessibilityUIServer",
+    "com.apple.TextInputMenuAgent",
+    "com.apple.tccd",
+    "com.apple.secd",
+    "com.apple.trustd.agent",
+    "com.apple.screensharing.agent",
+    "com.apple.screensharing",
+];
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConsoleIdentity {
+    pub account: String,
+    pub uid: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct HelperPlanDetails {
+    pub users: Vec<String>,
+    pub files: Vec<String>,
+    pub launchd_labels: Vec<String>,
+    pub privileges: Vec<String>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -43,6 +74,27 @@ pub enum HelperOp {
         uid: u32,
         golden_home_tag: String,
     },
+    VerifyStageAccount {
+        account: String,
+        uid: u32,
+    },
+    VerifyGoldenHome {
+        account: String,
+        uid: u32,
+        golden_home_tag: String,
+    },
+    SnapshotBaseline {
+        account: String,
+        uid: u32,
+    },
+    RestoreBaseline {
+        account: String,
+        uid: u32,
+    },
+    VerifyBaseline {
+        account: String,
+        uid: u32,
+    },
     ApplyFirewallRules {
         uid: u32,
         allow_localhost_only: bool,
@@ -62,6 +114,8 @@ pub struct HelperPlan {
     pub argv: Vec<String>,
     pub summary: String,
     pub requires_approval: bool,
+    #[serde(default)]
+    pub details: HelperPlanDetails,
 }
 
 fn op_uid(op: &HelperOp) -> u32 {
@@ -70,6 +124,11 @@ fn op_uid(op: &HelperOp) -> u32 {
         | HelperOp::RemoveStageAccount { uid, .. }
         | HelperOp::SeedGoldenHome { uid, .. }
         | HelperOp::ResetHomeFromGolden { uid, .. }
+        | HelperOp::VerifyStageAccount { uid, .. }
+        | HelperOp::VerifyGoldenHome { uid, .. }
+        | HelperOp::SnapshotBaseline { uid, .. }
+        | HelperOp::RestoreBaseline { uid, .. }
+        | HelperOp::VerifyBaseline { uid, .. }
         | HelperOp::ApplyFirewallRules { uid, .. }
         | HelperOp::SeedTccApproval { uid, .. } => *uid,
     }
@@ -81,6 +140,11 @@ fn op_account(op: &HelperOp) -> Option<&str> {
         | HelperOp::RemoveStageAccount { account, .. }
         | HelperOp::SeedGoldenHome { account, .. }
         | HelperOp::ResetHomeFromGolden { account, .. }
+        | HelperOp::VerifyStageAccount { account, .. }
+        | HelperOp::VerifyGoldenHome { account, .. }
+        | HelperOp::SnapshotBaseline { account, .. }
+        | HelperOp::RestoreBaseline { account, .. }
+        | HelperOp::VerifyBaseline { account, .. }
         | HelperOp::SeedTccApproval { account, .. } => Some(account),
         HelperOp::ApplyFirewallRules { .. } => None,
     }
@@ -91,6 +155,22 @@ fn valid_account(account: &str) -> bool {
         && account
             .chars()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
+}
+
+fn valid_label(label: &str) -> bool {
+    !label.is_empty()
+        && !label.starts_with('.')
+        && label
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+}
+
+pub fn is_protected_label(label: &str) -> bool {
+    PROTECTED_LABELS.contains(&label)
+}
+
+pub fn protected_labels() -> &'static [&'static str] {
+    &PROTECTED_LABELS
 }
 
 fn push_flag(argv: &mut Vec<String>, flag: &str, value: impl Into<String>) {
@@ -141,7 +221,45 @@ pub fn plan_helper_op(
     approval: Option<&ApprovalRequest>,
     now_unix: u64,
 ) -> Result<HelperPlan> {
+    plan_helper_op_with_console(op, approval, now_unix, None)
+}
+
+pub fn plan_helper_op_with_console(
+    op: HelperOp,
+    approval: Option<&ApprovalRequest>,
+    now_unix: u64,
+    console: Option<&ConsoleIdentity>,
+) -> Result<HelperPlan> {
+    build_helper_plan(op, approval, now_unix, console, true)
+}
+
+/// Render an allowlisted helper plan without requiring an approval to exist yet; the
+/// `requires_approval` flag and `approval_id: None` show the owner what will be needed.
+pub fn preview_helper_op(
+    op: HelperOp,
+    now_unix: u64,
+    console: Option<&ConsoleIdentity>,
+) -> Result<HelperPlan> {
+    build_helper_plan(op, None, now_unix, console, false)
+}
+
+fn build_helper_plan(
+    op: HelperOp,
+    approval: Option<&ApprovalRequest>,
+    now_unix: u64,
+    console: Option<&ConsoleIdentity>,
+    enforce_approval: bool,
+) -> Result<HelperPlan> {
     let uid = op_uid(&op);
+    if let Some(console) = console {
+        let account_conflict = op_account(&op).is_some_and(|account| account == console.account);
+        if account_conflict || uid == console.uid {
+            return Err(Error::Refused(vec![format!(
+                "refusing to touch the console user (account '{}', uid {uid})",
+                op_account(&op).unwrap_or("")
+            )]));
+        }
+    }
     if uid < 502 {
         return Err(Error::Refused(vec![format!(
             "uid {uid} is below 502 (console uid 501 and system uids are protected by R1)"
@@ -156,6 +274,43 @@ pub fn plan_helper_op(
         if RESERVED_ACCOUNTS.contains(&account) {
             return Err(Error::Refused(vec![format!(
                 "reserved account '{account}' cannot be used for a stage"
+            )]));
+        }
+    }
+    if let HelperOp::SeedGoldenHome {
+        prelogin_disable_labels,
+        ..
+    } = &op
+    {
+        for label in prelogin_disable_labels {
+            if !valid_label(label) {
+                return Err(Error::Refused(vec![format!(
+                    "invalid launchd label '{label}' for prelogin disable"
+                )]));
+            }
+            if is_protected_label(label) {
+                return Err(Error::Refused(vec![format!(
+                    "protected login/session/capture label '{label}' cannot be disabled"
+                )]));
+            }
+        }
+    }
+    if let Some(label) = match &op {
+        HelperOp::ResetHomeFromGolden {
+            golden_home_tag, ..
+        }
+        | HelperOp::VerifyGoldenHome {
+            golden_home_tag, ..
+        } => Some(golden_home_tag),
+        _ => None,
+    } {
+        if label.is_empty()
+            || !label
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        {
+            return Err(Error::Refused(vec![format!(
+                "invalid golden-home tag '{label}'"
             )]));
         }
     }
@@ -186,7 +341,7 @@ pub fn plan_helper_op(
         HelperOp::SeedTccApproval { account, .. } => (true, Some(account.as_str())),
         _ => (false, None),
     };
-    let approval_id = if requires_approval {
+    let approval_id = if requires_approval && enforce_approval {
         Some(require_approval(
             "this helper operation",
             approval,
@@ -249,6 +404,41 @@ pub fn plan_helper_op(
             push_flag(&mut argv, "--golden-home-tag", golden_home_tag.clone());
             format!("reset home for {account} (uid {uid}) from {golden_home_tag}")
         }
+        HelperOp::VerifyStageAccount { account, uid } => {
+            argv.push(String::from("verify-account"));
+            push_flag(&mut argv, "--account", account.clone());
+            push_flag(&mut argv, "--uid", uid.to_string());
+            format!("verify stage account {account} (uid {uid}) is provisioned and non-admin")
+        }
+        HelperOp::VerifyGoldenHome {
+            account,
+            uid,
+            golden_home_tag,
+        } => {
+            argv.push(String::from("verify-golden-home"));
+            push_flag(&mut argv, "--account", account.clone());
+            push_flag(&mut argv, "--uid", uid.to_string());
+            push_flag(&mut argv, "--golden-home-tag", golden_home_tag.clone());
+            format!("verify golden home {golden_home_tag} for {account} (uid {uid})")
+        }
+        HelperOp::SnapshotBaseline { account, uid } => {
+            argv.push(String::from("snapshot-baseline"));
+            push_flag(&mut argv, "--account", account.clone());
+            push_flag(&mut argv, "--uid", uid.to_string());
+            format!("snapshot baseline labels for {account} (uid {uid})")
+        }
+        HelperOp::RestoreBaseline { account, uid } => {
+            argv.push(String::from("restore-baseline"));
+            push_flag(&mut argv, "--account", account.clone());
+            push_flag(&mut argv, "--uid", uid.to_string());
+            format!("restore baseline labels for {account} (uid {uid})")
+        }
+        HelperOp::VerifyBaseline { account, uid } => {
+            argv.push(String::from("verify-baseline"));
+            push_flag(&mut argv, "--account", account.clone());
+            push_flag(&mut argv, "--uid", uid.to_string());
+            format!("verify baseline labels for {account} (uid {uid})")
+        }
         HelperOp::ApplyFirewallRules {
             uid,
             allow_localhost_only,
@@ -283,13 +473,134 @@ pub fn plan_helper_op(
         }
     };
 
+    let details = plan_details(&op);
     Ok(HelperPlan {
         op,
         approval_id,
         argv,
         summary,
         requires_approval,
+        details,
     })
+}
+
+pub fn plan_details(op: &HelperOp) -> HelperPlanDetails {
+    let mut details = HelperPlanDetails::default();
+    match op {
+        HelperOp::CreateStageAccount { account, admin, .. } => {
+            details.users.push(account.clone());
+            details.files.push(format!("/Users/{account}"));
+            details
+                .privileges
+                .push(String::from("root helper (account create)"));
+            if *admin {
+                details
+                    .privileges
+                    .push(String::from("administrator membership (requires approval)"));
+            } else {
+                details
+                    .privileges
+                    .push(String::from("standard non-admin account"));
+            }
+        }
+        HelperOp::RemoveStageAccount { account, .. } => {
+            details.users.push(account.clone());
+            details.files.push(format!("/Users/{account}"));
+            details
+                .files
+                .push(String::from("/Library/Application Support/Stage/golden"));
+            details.privileges.push(String::from(
+                "root helper (account removal, requires approval)",
+            ));
+        }
+        HelperOp::SeedGoldenHome {
+            account,
+            prelogin_disable_labels,
+            ..
+        } => {
+            details.users.push(account.clone());
+            details.files.push(format!("/Users/{account}"));
+            details
+                .files
+                .push(String::from("/Library/Application Support/Stage/golden"));
+            for label in prelogin_disable_labels {
+                details
+                    .launchd_labels
+                    .push(format!("gui/{account}/{label}"));
+            }
+            details
+                .privileges
+                .push(String::from("root helper (golden home layout)"));
+        }
+        HelperOp::ResetHomeFromGolden {
+            account,
+            golden_home_tag,
+            ..
+        } => {
+            details.users.push(account.clone());
+            details.files.push(format!("/Users/{account}"));
+            details.files.push(format!(
+                "/Library/Application Support/Stage/golden/{golden_home_tag}"
+            ));
+            details
+                .privileges
+                .push(String::from("root helper (golden home restore)"));
+        }
+        HelperOp::VerifyStageAccount { account, .. } => {
+            details.users.push(account.clone());
+            details.files.push(format!("/Users/{account}"));
+            details
+                .privileges
+                .push(String::from("read-only account probe"));
+        }
+        HelperOp::VerifyGoldenHome {
+            account,
+            golden_home_tag,
+            ..
+        } => {
+            details.users.push(account.clone());
+            details.files.push(format!("/Users/{account}"));
+            details.files.push(format!(
+                "/Library/Application Support/Stage/golden/{golden_home_tag}"
+            ));
+            details
+                .privileges
+                .push(String::from("read-only golden-home probe"));
+        }
+        HelperOp::SnapshotBaseline { uid, .. }
+        | HelperOp::RestoreBaseline { uid, .. }
+        | HelperOp::VerifyBaseline { uid, .. } => {
+            details
+                .launchd_labels
+                .push(format!("gui/{uid}/* (protected labels verified enabled)"));
+            details
+                .privileges
+                .push(String::from("root helper (baseline)"));
+        }
+        HelperOp::ApplyFirewallRules { uid, .. } => {
+            details
+                .files
+                .push(format!("/etc/stage/pf/{uid}-localhost.conf"));
+            details
+                .privileges
+                .push(String::from("root helper (pf localhost rules)"));
+        }
+        HelperOp::SeedTccApproval {
+            account, service, ..
+        } => {
+            details.users.push(account.clone());
+            details.files.push(format!(
+                "/Users/{account}/Library/Application Support/com.apple.TCC/TCC.db"
+            ));
+            details
+                .launchd_labels
+                .push(format!("TCC service {service} (stage user db only)"));
+            details
+                .privileges
+                .push(String::from("root helper (TCC seed, requires approval)"));
+        }
+    }
+    details
 }
 
 #[cfg(test)]

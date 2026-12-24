@@ -443,6 +443,8 @@ pub struct TransitionPayload {
     pub viewer: Option<ViewerRuntime>,
     pub last_error: Option<RuntimeError>,
     pub mode: Option<ModeId>,
+    pub session_taint: Option<String>,
+    pub clear_taint: bool,
 }
 
 impl StageRuntime {
@@ -558,6 +560,14 @@ impl StageRuntime {
         }
         if let Some(mode) = payload.mode {
             next.mode = Some(mode);
+        }
+        if let Some(taint) = payload.session_taint {
+            if !taint.is_empty() && !next.session.taint.iter().any(|item| item == &taint) {
+                next.session.taint.push(taint);
+            }
+        }
+        if payload.clear_taint {
+            next.session.taint.clear();
         }
         Ok(next)
     }

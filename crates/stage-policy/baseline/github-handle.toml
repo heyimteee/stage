@@ -9,11 +9,6 @@ pattern = "heyimteee"
 count = 8
 
 [[finding]]
-path = "crates/stage-helper/src/main.rs"
-pattern = "heyimteee"
-count = 2
-
-[[finding]]
 path = "crates/stage-helper/tests/helper_cli.rs"
 pattern = "heyimteee"
 count = 1

@@ -1,0 +1,753 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::collections::BTreeMap;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+use serde_json::json;
+use stage_core::error::{ErrorCode, StageError};
+use stage_core::helper::{ConsoleIdentity, HelperOp};
+use stage_core::mode::{CapabilityFidelity, CapabilityStatus, ModeId, SipPosture};
+use stage_core::observe::{ObservationPolicy, ObservationSource};
+use stage_engine::platform::{Clock, HelperClient, HelperOperation, HelperRequest};
+use stage_engine::roots::EngineRoots;
+use stage_macos::plan::PlanAction;
+use stage_macos::probe::{CommandProbeSource, ProbeConfig};
+use stage_macos::{
+    plan_account_setup, plan_daemon_setup, AccountPlanInputs, CommandOutput, DaemonPlanInputs,
+    MacHostConfig, MacPlatform, ProcessRunner, SystemProcessRunner,
+};
+
+struct FakeRunner {
+    responses: BTreeMap<String, Result<CommandOutput, StageError>>,
+}
+
+impl FakeRunner {
+    fn new() -> Self {
+        Self {
+            responses: BTreeMap::new(),
+        }
+    }
+
+    fn on(mut self, argv: &[&str], output: CommandOutput) -> Self {
+        self.responses.insert(argv.join(" "), Ok(output));
+        self
+    }
+
+    fn err(mut self, argv: &[&str], error: StageError) -> Self {
+        self.responses.insert(argv.join(" "), Err(error));
+        self
+    }
+}
+
+impl ProcessRunner for FakeRunner {
+    fn run(&self, argv: &[String], _timeout_ms: u64) -> Result<CommandOutput, StageError> {
+        let key = argv.join(" ");
+        match self.responses.get(&key) {
+            Some(Ok(output)) => Ok(output.clone()),
+            Some(Err(error)) => Err(error.clone()),
+            None => Err(StageError::new(
+                ErrorCode::HostCommandFailed,
+                stage_core::error::Phase::Execute,
+                format!("unexpected command in test: {key}"),
+            )),
+        }
+    }
+}
+
+struct TestClock {
+    now_ms: AtomicU64,
+}
+
+impl TestClock {
+    fn new(unix: u64) -> Self {
+        Self {
+            now_ms: AtomicU64::new(unix * 1000),
+        }
+    }
+}
+
+impl Clock for TestClock {
+    fn now_unix(&self) -> u64 {
+        self.now_ms.load(Ordering::SeqCst) / 1000
+    }
+
+    fn now_unix_ms(&self) -> u64 {
+        self.now_ms.load(Ordering::SeqCst)
+    }
+
+    fn sleep_ms(&self, ms: u64) {
+        self.now_ms.fetch_add(ms, Ordering::SeqCst);
+    }
+}
+
+fn temp_root(name: &str) -> PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root =
+        std::env::temp_dir().join(format!("stage-macos-{name}-{}-{nanos}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    root
+}
+
+fn cleanup(root: &Path) {
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "test cleanup of the temporary directory is best-effort"
+    )]
+    let _ = std::fs::remove_dir_all(root);
+}
+
+const SIP_FULL: &str = "System Integrity Protection status: enabled.\n\nConfiguration:\n\tApple Internal: enabled\n\tKext Signing: enabled\n\tFilesystem Protections: enabled\n\tDebugging Restrictions: enabled\n\tDTrace Restrictions: enabled\n\tNVRAM Protections: enabled\n";
+
+fn fixture_runner(panel: &str, id_output: &str, console_uid: &str) -> FakeRunner {
+    FakeRunner::new()
+        .on(
+            &["/usr/bin/csrutil", "status"],
+            CommandOutput::succeed(SIP_FULL),
+        )
+        .on(
+            &["/bin/ps", "-axo", "comm="],
+            CommandOutput::succeed("/System/Library/CoreServices/WindowServer\n"),
+        )
+        .on(
+            &["/bin/launchctl", "list"],
+            CommandOutput::succeed("PID\tStatus\tLabel\n"),
+        )
+        .on(
+            &["/usr/bin/sw_vers", "-productVersion"],
+            CommandOutput::succeed("15.1\n"),
+        )
+        .on(
+            &["/sbin/route", "-n", "get", "default"],
+            CommandOutput::succeed("gateway: 127.0.0.1\n"),
+        )
+        .on(
+            &["/usr/bin/locale", "-a"],
+            CommandOutput::succeed("en_US.UTF-8\n"),
+        )
+        .on(
+            &["/usr/bin/stat", "-f", "%u", "/dev/console"],
+            CommandOutput::succeed(format!("{console_uid}\n")),
+        )
+        .on(
+            &["/usr/bin/stat", "-f", "%Su", "/dev/console"],
+            CommandOutput::succeed("consoleowner\n"),
+        )
+        .on(
+            &["/usr/bin/id", "-u", "stageaccount"],
+            CommandOutput::succeed(format!("{id_output}\n")),
+        )
+        .on(&["/path/to/panelprobe"], CommandOutput::succeed(panel))
+}
+
+fn probe_config(uid: u32) -> ProbeConfig {
+    ProbeConfig {
+        account: String::from("stageaccount"),
+        uid,
+        console_account: Some(String::from("consoleowner")),
+        console_uid: Some(501),
+        rfb_endpoint: None,
+        panel_probe: Some(vec![String::from("/path/to/panelprobe")]),
+    }
+}
+
+const PANEL_JSON: &str = r#"{"is_builtin":true,"width":1728.0,"height":1117.0,"backing_scale":2,"max_fps":120,"safe_area_top":38}"#;
+
+#[test]
+fn probe_facts_are_tri_state_and_twin_presents_panel_virtual_display() {
+    let clock = Arc::new(TestClock::new(1_000));
+    let runner: Arc<dyn ProcessRunner> = Arc::new(fixture_runner(PANEL_JSON, "502", "501"));
+    let source = CommandProbeSource::new(runner, clock.clone(), true);
+    let facts = source.probe_facts(&probe_config(502), 1_000);
+    assert_eq!(
+        facts.sip_posture.source(),
+        Some(ObservationSource::HostProbe)
+    );
+    assert_eq!(
+        facts.sip_posture.value(),
+        Some(&SipPosture::Full),
+        "fixture SIP parsed"
+    );
+    let observation = stage_core::mode::observe(ModeId::Twin, &facts, ObservationPolicy::Real);
+    assert!(observation.available);
+    assert_eq!(observation.display.width_pt, Some(1728));
+    assert_eq!(observation.display.height_pt, Some(1117));
+    assert_eq!(observation.display.backing_scale, Some(2));
+    assert_eq!(observation.display.refresh_hz, Some(120));
+    assert_eq!(observation.display.safe_area_top_pt, Some(38));
+    assert_eq!(observation.display.notch, Some(true));
+    assert!(!observation.display.physical);
+    assert_eq!(
+        observation.display.kind,
+        stage_core::mode::DisplayKind::VirtualDisplay
+    );
+    let panel = observation
+        .capability(stage_core::mode::CapabilityId::PhysicalPanel)
+        .unwrap();
+    assert_eq!(panel.status(), CapabilityStatus::Available);
+    assert_eq!(panel.fidelity(), Some(CapabilityFidelity::Emulated));
+    assert_eq!(
+        panel.observation_source(),
+        Some(ObservationSource::HostProbe)
+    );
+    let sip = observation
+        .capability(stage_core::mode::CapabilityId::FullSip)
+        .unwrap();
+    assert_eq!(sip.status(), CapabilityStatus::Available);
+    assert_eq!(sip.fidelity(), Some(CapabilityFidelity::Native));
+
+    let isolated = observation
+        .capability(stage_core::mode::CapabilityId::IsolatedSession)
+        .unwrap();
+    assert_eq!(isolated.status(), CapabilityStatus::Available);
+    assert_eq!(isolated.fidelity(), Some(CapabilityFidelity::Native));
+
+    // Unavailable facts are observed, never assumed available.
+    let runner: Arc<dyn ProcessRunner> = Arc::new(fixture_runner(PANEL_JSON, "777", "501"));
+    let source = CommandProbeSource::new(runner, clock.clone(), true);
+    let facts = source.probe_facts(&probe_config(502), 1_000);
+    let observation = stage_core::mode::observe(ModeId::Twin, &facts, ObservationPolicy::Real);
+    let isolated = observation
+        .capability(stage_core::mode::CapabilityId::IsolatedSession)
+        .unwrap();
+    assert_eq!(isolated.status(), CapabilityStatus::Unavailable);
+
+    // Console account identity is refused / unavailable.
+    let runner: Arc<dyn ProcessRunner> = Arc::new(fixture_runner(PANEL_JSON, "501", "501"));
+    let source = CommandProbeSource::new(runner, clock.clone(), true);
+    let facts = source.probe_facts(&probe_config(502), 1_000);
+    let observation = stage_core::mode::observe(ModeId::Twin, &facts, ObservationPolicy::Real);
+    let isolated = observation
+        .capability(stage_core::mode::CapabilityId::IsolatedSession)
+        .unwrap();
+    assert_eq!(isolated.status(), CapabilityStatus::Unavailable);
+}
+
+#[test]
+fn failing_probes_yield_unprobed_never_assumed_capabilities() {
+    let clock = Arc::new(TestClock::new(1_000));
+    let runner: Arc<dyn ProcessRunner> = Arc::new(FakeRunner::new().err(
+        &["/usr/bin/csrutil", "status"],
+        StageError::new(
+            ErrorCode::HostCommandFailed,
+            stage_core::error::Phase::Execute,
+            "probe failed",
+        ),
+    ));
+    let source = CommandProbeSource::new(runner, clock, true);
+    let facts = source.probe_facts(&probe_config(502), 1_000);
+    assert!(facts.sip_posture.is_unprobed());
+    assert!(facts.gui_session.is_unprobed());
+    assert!(facts.pointer_input.is_unprobed());
+    let observation = stage_core::mode::observe(ModeId::Twin, &facts, ObservationPolicy::Real);
+    assert_eq!(observation.status, stage_core::mode::ProbeState::Unprobed);
+    assert!(!observation.available);
+    let full_sip = observation
+        .capability(stage_core::mode::CapabilityId::FullSip)
+        .unwrap();
+    assert_eq!(full_sip.status(), CapabilityStatus::Unprobed);
+    assert_eq!(full_sip.fidelity(), None);
+    let capture = observation
+        .capability(stage_core::mode::CapabilityId::CaptureScreenshot)
+        .unwrap();
+    assert_eq!(capture.status(), CapabilityStatus::Unprobed);
+}
+
+#[test]
+fn non_macos_probe_source_probes_nothing() {
+    let clock = Arc::new(TestClock::new(1_000));
+    let runner: Arc<dyn ProcessRunner> = Arc::new(FakeRunner::new());
+    let source = CommandProbeSource::new(runner, clock, false);
+    let facts = source.probe_facts(&probe_config(502), 1_000);
+    assert!(facts.sip_posture.is_unprobed());
+    assert!(facts
+        .sip_posture
+        .value_from(ObservationPolicy::Real)
+        .is_none());
+    let observation = stage_core::mode::observe(ModeId::Twin, &facts, ObservationPolicy::Real);
+    assert!(!observation.available);
+}
+
+#[test]
+fn loopback_rfb_probe_observes_capture_and_input_facts() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let clock = Arc::new(TestClock::new(1_000));
+    let runner: Arc<dyn ProcessRunner> = Arc::new(fixture_runner(PANEL_JSON, "502", "501"));
+    let source = CommandProbeSource::new(runner, clock, true);
+    let mut config = probe_config(502);
+    config.rfb_endpoint = Some((String::from("127.0.0.1"), port));
+    let facts = source.probe_facts(&config, 1_000);
+    let observation = stage_core::mode::observe(ModeId::Twin, &facts, ObservationPolicy::Real);
+    for id in [
+        stage_core::mode::CapabilityId::CaptureScreenshot,
+        stage_core::mode::CapabilityId::PointerInput,
+        stage_core::mode::CapabilityId::KeyboardInput,
+        stage_core::mode::CapabilityId::InputUnicode,
+        stage_core::mode::CapabilityId::RealCursor,
+    ] {
+        let result = observation.capability(id).unwrap();
+        assert_eq!(result.status(), CapabilityStatus::Available, "{id}");
+        assert_eq!(result.fidelity(), Some(CapabilityFidelity::Native), "{id}");
+        assert_eq!(
+            result.observation_source(),
+            Some(ObservationSource::HostProbe),
+            "{id}"
+        );
+    }
+    drop(listener);
+}
+
+#[test]
+fn daemon_and_account_setup_plans_render_exact_steps_and_refuse_console() {
+    let root = temp_root("plans");
+    let daemon = plan_daemon_setup(&DaemonPlanInputs {
+        label: String::from("io.stage.staged"),
+        backend: String::from("macos"),
+        program: root.join("bin/staged"),
+        socket: root.join("run/control.sock"),
+        launch_agents_dir: root.join("LaunchAgents"),
+        logs_dir: root.join("logs"),
+        uid: 502,
+        action: PlanAction::Setup,
+    })
+    .unwrap();
+    assert_eq!(daemon.kind, "daemon");
+    assert_eq!(daemon.action, "setup");
+    assert!(daemon
+        .files
+        .iter()
+        .any(|file| file.ends_with("io.stage.staged.plist")));
+    assert_eq!(daemon.launchd_labels, vec![String::from("io.stage.staged")]);
+    assert!(daemon
+        .steps
+        .iter()
+        .any(|step| step.argv.contains(&String::from("bootstrap"))));
+    let uninstall = plan_daemon_setup(&DaemonPlanInputs {
+        label: String::from("io.stage.staged"),
+        backend: String::from("macos"),
+        program: root.join("bin/staged"),
+        socket: root.join("run/control.sock"),
+        launch_agents_dir: root.join("LaunchAgents"),
+        logs_dir: root.join("logs"),
+        uid: 502,
+        action: PlanAction::Uninstall,
+    })
+    .unwrap();
+    assert_eq!(uninstall.action, "uninstall");
+    assert!(uninstall
+        .steps
+        .iter()
+        .any(|step| step.argv.contains(&String::from("bootout"))));
+    assert!(plan_daemon_setup(&DaemonPlanInputs {
+        label: String::from("bad label"),
+        backend: String::from("macos"),
+        program: root.join("bin/staged"),
+        socket: root.join("run/control.sock"),
+        launch_agents_dir: root.join("LaunchAgents"),
+        logs_dir: root.join("logs"),
+        uid: 502,
+        action: PlanAction::Setup,
+    })
+    .is_err());
+
+    let console = ConsoleIdentity {
+        account: String::from("consoleowner"),
+        uid: 501,
+    };
+    let inputs = AccountPlanInputs {
+        account: String::from("stageaccount"),
+        uid: 502,
+        full_name: String::from("Stage Account"),
+        profile_hash: String::from("abc123"),
+        golden_home_tag: String::from("golden-abc123"),
+        prelogin_disable_labels: vec![String::from("com.example.noncritical")],
+        console: Some(console.clone()),
+        helper_binary: PathBuf::from("/Library/PrivilegedHelperTools/stage-helper"),
+        approvals_file: None,
+        approval_id: None,
+        now_unix: 1_000,
+        action: PlanAction::Setup,
+    };
+    let account = plan_account_setup(&inputs).unwrap();
+    assert_eq!(account.kind, "account");
+    assert_eq!(account.steps.len(), 4);
+    let ids: Vec<&str> = account.steps.iter().map(|step| step.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        vec![
+            "create-account",
+            "seed-golden-home",
+            "verify-account",
+            "verify-golden-home"
+        ]
+    );
+    assert!(account.users.contains(&String::from("stageaccount")));
+    assert!(account
+        .files
+        .iter()
+        .any(|file| file == "/Users/stageaccount"));
+    assert!(account
+        .launchd_labels
+        .iter()
+        .any(|label| label.contains("com.example.noncritical")));
+    assert!(account.steps[0]
+        .privileges
+        .iter()
+        .any(|item| item.contains("standard")));
+
+    let mut uninstall_inputs = inputs.clone();
+    uninstall_inputs.action = PlanAction::Uninstall;
+    let uninstall = plan_account_setup(&uninstall_inputs).unwrap();
+    assert_eq!(uninstall.action, "uninstall");
+    assert!(uninstall.steps[0].requires_approval);
+    assert!(uninstall.helper_plans[0].requires_approval);
+
+    let mut console_inputs = inputs.clone();
+    console_inputs.account = String::from("consoleowner");
+    console_inputs.uid = 501;
+    let error = plan_account_setup(&console_inputs).unwrap_err();
+    assert_eq!(error.code, ErrorCode::PolicyConsoleUserTarget);
+    let mut console_uid = inputs.clone();
+    console_uid.uid = 501;
+    let error = plan_account_setup(&console_uid).unwrap_err();
+    assert_eq!(error.code, ErrorCode::PolicyConsoleUserTarget);
+    let mut protected = inputs.clone();
+    protected.prelogin_disable_labels = vec![String::from("com.apple.SystemUIServer.agent")];
+    let error = plan_account_setup(&protected).unwrap_err();
+    assert_eq!(error.code, ErrorCode::PolicyProtectedLabel);
+
+    // Previewing uninstall without approval still renders the approval requirement.
+    let op = HelperOp::RemoveStageAccount {
+        account: String::from("stageaccount"),
+        uid: 502,
+    };
+    let preview = stage_core::helper::preview_helper_op(op, 1_000, Some(&console)).unwrap();
+    assert!(preview.requires_approval);
+    assert!(preview.approval_id.is_none());
+    cleanup(&root);
+}
+
+#[test]
+fn helper_client_maps_timeout_refusal_and_console_refusal_codes() {
+    let root = temp_root("helper");
+    let runner: Arc<dyn ProcessRunner> = Arc::new(FakeRunner::new().err(
+        &[
+            "/fake/helper",
+            "--execute",
+            "--json",
+            "verify-baseline",
+            "--account",
+            "stageaccount",
+            "--uid",
+            "502",
+        ],
+        StageError::new(
+            ErrorCode::TimeoutOperation,
+            stage_core::error::Phase::Execute,
+            "command timed out",
+        ),
+    ));
+    let client = stage_macos::MacHelperClient::new(
+        runner,
+        PathBuf::from("/fake/helper"),
+        String::from("stageaccount"),
+        502,
+        None,
+        100,
+    );
+    let error = client
+        .invoke(&HelperRequest {
+            op_id: String::from("op-1"),
+            run_id: String::from("run-1"),
+            operation: HelperOperation::VerifyBaseline,
+        })
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::TimeoutOperation);
+
+    let refusal_runner: Arc<dyn ProcessRunner> = Arc::new(FakeRunner::new().on(
+        &[
+            "/fake/helper",
+            "--execute",
+            "--json",
+            "restore-baseline",
+            "--account",
+            "stageaccount",
+            "--uid",
+            "502",
+        ],
+        CommandOutput::fail(97, r#"{"ok":false,"error":"approval is not approved"}"#),
+    ));
+    let client = stage_macos::MacHelperClient::new(
+        refusal_runner,
+        PathBuf::from("/fake/helper"),
+        String::from("stageaccount"),
+        502,
+        Some(ConsoleIdentity {
+            account: String::from("consoleowner"),
+            uid: 501,
+        }),
+        100,
+    );
+    let error = client
+        .invoke(&HelperRequest {
+            op_id: String::from("op-2"),
+            run_id: String::from("run-2"),
+            operation: HelperOperation::RestoreBaseline,
+        })
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::PolicyHelperOpUnapproved);
+
+    let console_client = stage_macos::MacHelperClient::new(
+        Arc::new(FakeRunner::new()),
+        PathBuf::from("/fake/helper"),
+        String::from("consoleowner"),
+        501,
+        Some(ConsoleIdentity {
+            account: String::from("consoleowner"),
+            uid: 501,
+        }),
+        100,
+    );
+    let error = console_client
+        .invoke(&HelperRequest {
+            op_id: String::from("op-3"),
+            run_id: String::from("run-3"),
+            operation: HelperOperation::VerifyBaseline,
+        })
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::PolicyConsoleUserTarget);
+    cleanup(&root);
+}
+
+#[test]
+fn system_runner_times_out_and_reaps_child_process() {
+    let root = temp_root("timeout");
+    let script = root.join("slow-helper");
+    let pid_file = root.join("pid");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\necho $$ > '{}'\nexec sleep 30\n",
+            pid_file.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let clock: Arc<dyn Clock> = Arc::new(stage_engine::platform::SystemClock);
+    let runner = SystemProcessRunner::new(clock);
+    let argv = vec![script.to_string_lossy().into_owned()];
+    let error = runner.run(&argv, 250).unwrap_err();
+    assert_eq!(error.code, ErrorCode::TimeoutOperation);
+    let pid: u32 = std::fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let alive = std::process::Command::new("/bin/kill")
+        .args(["-0", &pid.to_string()])
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false);
+    assert!(
+        !alive,
+        "timed-out helper child {pid} must be killed and reaped"
+    );
+    cleanup(&root);
+}
+
+#[test]
+fn macos_platform_builds_real_observation_bundle_from_probe_source() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let root = temp_root("platform");
+    let clock = Arc::new(TestClock::new(1_000));
+    let runner: Arc<dyn ProcessRunner> = Arc::new(fixture_runner(PANEL_JSON, "502", "501"));
+    let probe = Arc::new(CommandProbeSource::new(runner.clone(), clock.clone(), true));
+    let mut config =
+        MacHostConfig::new("stageaccount", 502, root.join("secret"), "127.0.0.1", port);
+    config.panel_probe = Some(vec![String::from("/path/to/panelprobe")]);
+    config.console_account = Some(String::from("consoleowner"));
+    config.console_uid = Some(501);
+    config.viewerd_bin = root.join("stage-viewerd");
+    let roots = EngineRoots::under(&root);
+    let platform = MacPlatform::new(config, roots, clock, runner, probe).unwrap();
+    let observation = platform.observation();
+    assert_eq!(observation.mode, ModeId::Twin);
+    assert!(observation.available);
+    assert_eq!(observation.display.refresh_hz, Some(120));
+    assert_eq!(observation.display.safe_area_top_pt, Some(38));
+    let bundle = platform.bundle();
+    assert_eq!(bundle.info.backend().kind, "macos");
+    assert_eq!(bundle.observation_policy(), ObservationPolicy::Real);
+    assert_eq!(
+        bundle.info.host_facts().sip_posture.source(),
+        Some(ObservationSource::HostProbe)
+    );
+    let snapshot = stage_macos::probe_summary(&platform, SipPosture::Full, Some(501));
+    assert_eq!(snapshot["backend"]["kind"], "macos");
+    assert_eq!(
+        snapshot["capabilities"]["physical-panel"]["fidelity"],
+        "emulated"
+    );
+    cleanup(&root);
+}
+
+#[test]
+fn host_config_refuses_console_and_non_loopback_endpoint() {
+    let root = temp_root("config");
+    let mut config =
+        MacHostConfig::new("consoleowner", 502, root.join("secret"), "127.0.0.1", 5901);
+    config.console_account = Some(String::from("consoleowner"));
+    assert_eq!(
+        config.validate().unwrap_err().code,
+        ErrorCode::PolicyConsoleUserTarget
+    );
+    let config = MacHostConfig::new("stageaccount", 502, root.join("secret"), "192.0.2.7", 5901);
+    assert_eq!(
+        config.validate().unwrap_err().code,
+        ErrorCode::ConfigUsageInvalid
+    );
+    let config = MacHostConfig::new("stageaccount", 501, root.join("secret"), "127.0.0.1", 5901);
+    assert_eq!(
+        config.validate().unwrap_err().code,
+        ErrorCode::ConfigUsageInvalid
+    );
+    cleanup(&root);
+}
+
+#[test]
+fn viewer_driver_verifies_captures_reattaches_taints_and_stops_cleanly() {
+    use stage_engine::platform::{OpContext, SessionBinding, ViewerDriver};
+    use stage_rfb::Frame;
+    use stage_viewerd::{
+        InputCommand, ViewerConfig, ViewerServer, ViewerTransport, ViewerTransportError,
+    };
+
+    struct FrameTransport {
+        black: bool,
+    }
+    impl ViewerTransport for FrameTransport {
+        fn capture(&mut self, _timeout_ms: u64) -> Result<Frame, ViewerTransportError> {
+            let mut rgb = vec![0u8; 4 * 2 * 3];
+            if !self.black {
+                rgb[0] = 200;
+            }
+            Ok(Frame {
+                width: 4,
+                height: 2,
+                rgb,
+            })
+        }
+        fn input(&mut self, _command: &InputCommand) -> Result<u64, ViewerTransportError> {
+            Ok(1)
+        }
+        fn size(&self) -> (u32, u32) {
+            (4, 2)
+        }
+        fn is_alive(&self) -> bool {
+            true
+        }
+    }
+
+    let root = temp_root("viewer-driver");
+    let clock = Arc::new(TestClock::new(5_000));
+    let roots = EngineRoots::under(&root);
+    let socket = roots.runtime_root.join("viewers/demo.sock");
+    let metadata = roots.state_root.join("viewers/demo.json");
+    let config = MacHostConfig::new("stageaccount", 502, root.join("secret"), "127.0.0.1", 5901);
+    let driver = stage_macos::MacViewerDriver::new(
+        Arc::new(config),
+        roots.clone(),
+        clock.clone(),
+        Arc::new(stage_macos::SystemViewerSpawner),
+        1,
+    );
+    let ctx = OpContext::new(
+        "op-1",
+        "run-1",
+        "demo",
+        ModeId::Twin,
+        roots.run_root("run-1").unwrap(),
+    );
+    let start_server = |black: bool| {
+        ViewerServer::new(
+            ViewerConfig {
+                socket_path: socket.clone(),
+                metadata_path: metadata.clone(),
+                generation: 9,
+                stage: String::from("demo"),
+                login_epoch: Some(33),
+                capture_timeout_ms: 1_000,
+                black_fraction_threshold: 0.001,
+                connected_since: 4_900,
+            },
+            Box::new(FrameTransport { black }),
+        )
+        .start()
+        .unwrap()
+    };
+
+    let running = start_server(false);
+    let binding = stage_engine::platform::ViewerBinding {
+        generation: 9,
+        owner_pid: std::process::id(),
+        connected_since: 4_900,
+    };
+    driver.verify_ready(&ctx, &binding).unwrap();
+    assert!(driver.reattach(&ctx, &binding, 100).unwrap());
+    let session = SessionBinding {
+        session_id: String::from("session-33"),
+        login_epoch: 33,
+    };
+    let started = driver.start(&ctx, &session).unwrap();
+    assert_eq!(started.generation, 9);
+    let captured = driver
+        .capture(
+            &ctx,
+            &binding,
+            &stage_engine::platform::CaptureRequest {
+                test_id: None,
+                attempt: None,
+                selector: String::from("screenshot"),
+            },
+        )
+        .unwrap();
+    assert!(captured.bytes.starts_with(b"\x89PNG"));
+    let delivery = driver
+        .input(
+            &ctx,
+            &binding,
+            &stage_engine::platform::InputRequest {
+                operation: String::from("input.click"),
+                action: json!({"x": 1, "y": 2}),
+            },
+        )
+        .unwrap();
+    assert_eq!(delivery.events, 1);
+    driver.stop(&ctx, &binding).unwrap();
+    assert!(driver.verify_absent(&ctx).unwrap());
+    drop(running);
+
+    // A dropped viewer fails re-attach deterministically and taints.
+    let error = driver.reattach(&ctx, &binding, 5).unwrap_err();
+    assert_eq!(error.code, ErrorCode::ViewerDropped);
+
+    // A black frame taints the viewer instead of passing capture readiness.
+    let running_black = start_server(true);
+    let error = driver.verify_ready(&ctx, &binding).unwrap_err();
+    assert_eq!(error.code, ErrorCode::ViewerCaptureBroken);
+    let client = stage_viewerd::ViewerClient::new(&socket);
+    assert_eq!(
+        client.status().unwrap().tainted.as_deref(),
+        Some("viewer.capture_broken")
+    );
+    client.shutdown().unwrap();
+    running_black.wait();
+    cleanup(&root);
+}

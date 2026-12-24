@@ -13,7 +13,7 @@ use std::process::Command as ProcessCommand;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use stage_core::approvals::{verify_executable, ApprovalRequest};
-use stage_core::helper::{plan_helper_op, HelperOp, HelperPlan};
+use stage_core::helper::{plan_helper_op_with_console, ConsoleIdentity, HelperOp, HelperPlan};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -28,7 +28,7 @@ struct Cli {
     #[arg(long, global = true)]
     approval_id: Option<String>,
     /// Plan and print the exact macOS commands without executing (default on non-macOS)
-    #[arg(long, global = true, conflicts_with = "execute")]
+    #[arg(long, alias = "plan", global = true, conflicts_with = "execute")]
     dry_run: bool,
     /// Execute the commands (macOS only; fails closed with exit 97 elsewhere)
     #[arg(long, global = true, conflicts_with = "dry_run")]
@@ -36,6 +36,12 @@ struct Cli {
     /// Structured JSON output
     #[arg(long, global = true)]
     json: bool,
+    /// Console user account to refuse touching (default: probe read-only on macOS)
+    #[arg(long, global = true)]
+    console_account: Option<String>,
+    /// Console user uid to refuse touching (default: probe read-only on macOS)
+    #[arg(long, global = true)]
+    console_uid: Option<u32>,
     #[command(subcommand)]
     command: HelperCommand,
 }
@@ -70,6 +76,43 @@ enum HelperCommand {
         profile_hash: String,
         #[arg(long = "disable-label", alias = "prelogin-disable-label")]
         disable_labels: Vec<String>,
+    },
+    /// Verify a provisioned stage account is present, non-admin and matches the uid
+    VerifyAccount {
+        #[arg(long)]
+        account: String,
+        #[arg(long)]
+        uid: u32,
+    },
+    /// Verify a stage golden-home snapshot exists
+    VerifyGoldenHome {
+        #[arg(long)]
+        account: String,
+        #[arg(long)]
+        uid: u32,
+        #[arg(long = "golden-tag", alias = "golden-home-tag")]
+        golden_tag: String,
+    },
+    /// Snapshot the stage account baseline label state
+    SnapshotBaseline {
+        #[arg(long)]
+        account: String,
+        #[arg(long)]
+        uid: u32,
+    },
+    /// Restore the stage account baseline label state
+    RestoreBaseline {
+        #[arg(long)]
+        account: String,
+        #[arg(long)]
+        uid: u32,
+    },
+    /// Verify the stage account baseline label state
+    VerifyBaseline {
+        #[arg(long)]
+        account: String,
+        #[arg(long)]
+        uid: u32,
     },
     /// Reset a stage home from its golden snapshot
     ResetHome {
@@ -147,6 +190,31 @@ fn to_helper_op(command: &HelperCommand) -> HelperOp {
             account: account.clone(),
             uid: *uid,
             golden_home_tag: golden_tag.clone(),
+        },
+        HelperCommand::VerifyAccount { account, uid } => HelperOp::VerifyStageAccount {
+            account: account.clone(),
+            uid: *uid,
+        },
+        HelperCommand::VerifyGoldenHome {
+            account,
+            uid,
+            golden_tag,
+        } => HelperOp::VerifyGoldenHome {
+            account: account.clone(),
+            uid: *uid,
+            golden_home_tag: golden_tag.clone(),
+        },
+        HelperCommand::SnapshotBaseline { account, uid } => HelperOp::SnapshotBaseline {
+            account: account.clone(),
+            uid: *uid,
+        },
+        HelperCommand::RestoreBaseline { account, uid } => HelperOp::RestoreBaseline {
+            account: account.clone(),
+            uid: *uid,
+        },
+        HelperCommand::VerifyBaseline { account, uid } => HelperOp::VerifyBaseline {
+            account: account.clone(),
+            uid: *uid,
         },
         HelperCommand::ApplyFirewall {
             uid,
@@ -280,7 +348,7 @@ fn underlying_commands(op: &HelperOp) -> Vec<Vec<String>> {
             commands.push(os_argv(vec![
                 String::from("/usr/bin/xattr"),
                 String::from("-w"),
-                String::from("com.heyimteee.stage.profile"),
+                String::from("org.stage.profile"),
                 profile_hash.clone(),
                 home,
             ]));
@@ -310,6 +378,55 @@ fn underlying_commands(op: &HelperOp) -> Vec<Vec<String>> {
                 home,
             ]));
         }
+        HelperOp::VerifyStageAccount { account, uid } => {
+            commands.push(os_argv(vec![
+                String::from("/usr/bin/id"),
+                String::from("-u"),
+                account.clone(),
+            ]));
+            commands.push(os_argv(vec![
+                String::from("/usr/bin/dscl"),
+                String::from("."),
+                String::from("-read"),
+                format!("/Users/{account}"),
+                String::from("UniqueID"),
+            ]));
+            commands.push(os_argv(vec![
+                String::from("/usr/bin/dscl"),
+                String::from("."),
+                String::from("-read"),
+                String::from("/Groups/admin"),
+                String::from("GroupMembership"),
+            ]));
+            if *uid < 502 {
+                commands.clear();
+            }
+        }
+        HelperOp::VerifyGoldenHome {
+            account,
+            golden_home_tag,
+            ..
+        } => {
+            commands.push(os_argv(vec![
+                String::from("/bin/ls"),
+                String::from("-ld"),
+                format!("/Library/Application Support/Stage/golden/{golden_home_tag}"),
+            ]));
+            commands.push(os_argv(vec![
+                String::from("/bin/ls"),
+                String::from("-ld"),
+                format!("/Users/{account}"),
+            ]));
+        }
+        HelperOp::SnapshotBaseline { uid, .. }
+        | HelperOp::RestoreBaseline { uid, .. }
+        | HelperOp::VerifyBaseline { uid, .. } => {
+            commands.push(os_argv(vec![
+                String::from("/bin/launchctl"),
+                String::from("print-disabled"),
+                format!("gui/{uid}"),
+            ]));
+        }
         HelperOp::ApplyFirewallRules {
             uid,
             allow_localhost_only,
@@ -322,7 +439,7 @@ fn underlying_commands(op: &HelperOp) -> Vec<Vec<String>> {
             commands.push(os_argv(vec![
                 String::from("/sbin/pfctl"),
                 String::from("-a"),
-                format!("com.heyimteee.stage/{uid}"),
+                format!("org.stage/{uid}"),
                 String::from("-f"),
                 format!("/etc/stage/pf/{uid}-{suffix}.conf"),
             ]));
@@ -337,12 +454,6 @@ fn underlying_commands(op: &HelperOp) -> Vec<Vec<String>> {
             bundle_id,
             ..
         } => {
-            commands.push(os_argv(vec![
-                String::from("/usr/bin/tccutil"),
-                String::from("reset"),
-                service.clone(),
-                bundle_id.clone(),
-            ]));
             let tcc_db =
                 format!("/Users/{account}/Library/Application Support/com.apple.TCC/TCC.db");
             let sql = format!(
@@ -380,17 +491,79 @@ fn ensure_shell_free(commands: &[Vec<String>]) -> Result<()> {
     Ok(())
 }
 
-fn execute_commands(commands: &[Vec<String>]) -> Result<()> {
+fn execute_commands(commands: &[Vec<String>]) -> Result<Vec<String>> {
     ensure_shell_free(commands)?;
+    let mut outputs = Vec::new();
     for argv in commands {
         let program = argv.first().ok_or_else(|| anyhow!("empty command argv"))?;
-        let status = ProcessCommand::new(program)
+        let output = ProcessCommand::new(program)
             .args(&argv[1..])
-            .status()
+            .output()
             .map_err(|error| anyhow!("run {}: {error}", argv.join(" ")))?;
-        if !status.success() {
-            return Err(anyhow!("command failed ({}): {}", status, argv.join(" ")));
+        if !output.status.success() {
+            return Err(anyhow!(
+                "command failed ({}): {}",
+                output.status,
+                argv.join(" ")
+            ));
         }
+        outputs.push(String::from_utf8_lossy(&output.stdout).into_owned());
+    }
+    Ok(outputs)
+}
+
+pub fn validate_execution(op: &HelperOp, outputs: &[String]) -> Result<()> {
+    match op {
+        HelperOp::VerifyStageAccount { account, uid } => {
+            let reported_uid = outputs
+                .first()
+                .map(|value| value.trim().to_owned())
+                .unwrap_or_default();
+            if reported_uid != uid.to_string() {
+                return Err(anyhow!(
+                    "stage account {account} uid mismatch: expected {uid}, found '{reported_uid}'"
+                ));
+            }
+            if outputs
+                .get(2)
+                .map(|membership| {
+                    membership
+                        .split(|ch: char| ch.is_whitespace() || ch == ',')
+                        .any(|member| member == account)
+                })
+                .unwrap_or(false)
+            {
+                return Err(anyhow!(
+                    "stage account {account} must not be a member of the admin group"
+                ));
+            }
+        }
+        HelperOp::VerifyGoldenHome { golden_home_tag, .. } => {
+            if outputs.is_empty() {
+                return Err(anyhow!(
+                    "golden-home verification returned no observed paths for {golden_home_tag}"
+                ));
+            }
+        }
+        HelperOp::SnapshotBaseline { .. }
+        | HelperOp::RestoreBaseline { .. }
+        | HelperOp::VerifyBaseline { .. } => {
+            let printed = outputs.join("\n");
+            for line in printed.lines() {
+                let trimmed = line.trim();
+                for label in stage_core::helper::protected_labels() {
+                    let quoted = format!("\"{label}\"");
+                    if trimmed.contains(&quoted)
+                        && (trimmed.contains("=> true") || trimmed.contains("=> disabled"))
+                    {
+                        return Err(anyhow!(
+                            "protected label {label} is disabled; baseline restore required"
+                        ));
+                    }
+                }
+            }
+        }
+        _ => {}
     }
     Ok(())
 }
@@ -409,6 +582,11 @@ fn print_output(
         "summary": plan.summary,
         "approval_id": plan.approval_id,
         "requires_approval": plan.requires_approval,
+        "users": plan.details.users,
+        "files": plan.details.files,
+        "launchd_labels": plan.details.launchd_labels,
+        "privileges": plan.details.privileges,
+        "details": &plan.details,
         "helper_argv": plan.argv,
         "commands": commands,
     });
@@ -425,11 +603,100 @@ fn print_output(
             plan.approval_id.as_deref().unwrap_or("-"),
             plan.requires_approval
         );
+        if !plan.details.users.is_empty() {
+            println!("users: {}", plan.details.users.join(", "));
+        }
+        if !plan.details.files.is_empty() {
+            println!("files: {}", plan.details.files.join(", "));
+        }
+        if !plan.details.launchd_labels.is_empty() {
+            println!("launchd_labels: {}", plan.details.launchd_labels.join(", "));
+        }
+        if !plan.details.privileges.is_empty() {
+            println!("privileges: {}", plan.details.privileges.join(", "));
+        }
         for argv in commands {
             println!("argv: {}", serde_json::to_string(argv)?);
         }
     }
     Ok(())
+}
+
+fn mutating_op(op: &HelperOp) -> bool {
+    matches!(
+        op,
+        HelperOp::CreateStageAccount { .. }
+            | HelperOp::RemoveStageAccount { .. }
+            | HelperOp::SeedGoldenHome { .. }
+            | HelperOp::ResetHomeFromGolden { .. }
+            | HelperOp::ApplyFirewallRules { .. }
+            | HelperOp::SeedTccApproval { .. }
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn parse_console_probe(uid_out: &str, account_out: &str) -> Option<ConsoleIdentity> {
+    let uid = uid_out.trim().parse::<u32>().ok()?;
+    let account = account_out.trim().trim_start_matches('_').to_owned();
+    if account.is_empty() || account == "root" || account == "loginwindow" {
+        return None;
+    }
+    Some(ConsoleIdentity { account, uid })
+}
+
+fn probe_console_identity() -> Option<ConsoleIdentity> {
+    #[cfg(target_os = "macos")]
+    {
+        let uid = ProcessCommand::new("/usr/bin/stat")
+            .args(["-f", "%u", "/dev/console"])
+            .output()
+            .ok()?;
+        let account = ProcessCommand::new("/usr/bin/stat")
+            .args(["-f", "%Su", "/dev/console"])
+            .output()
+            .ok()?;
+        if !uid.status.success() || !account.status.success() {
+            return None;
+        }
+        parse_console_probe(
+            &String::from_utf8_lossy(&uid.stdout),
+            &String::from_utf8_lossy(&account.stdout),
+        )
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
+fn resolve_console_identity(cli: &Cli) -> Option<ConsoleIdentity> {
+    let probed = probe_console_identity();
+    let account = cli
+        .console_account
+        .clone()
+        .or_else(|| probed.as_ref().map(|item| item.account.clone()));
+    let uid = cli
+        .console_uid
+        .or_else(|| probed.as_ref().map(|item| item.uid));
+    match (account, uid) {
+        (Some(account), Some(uid)) => Some(ConsoleIdentity { account, uid }),
+        (Some(account), None) => Some(ConsoleIdentity { account, uid: 501 }),
+        (None, Some(uid)) => Some(ConsoleIdentity {
+            account: String::new(),
+            uid,
+        }),
+        (None, None) => None,
+    }
+}
+
+fn current_euid() -> u32 {
+    ProcessCommand::new("/usr/bin/id")
+        .arg("-u")
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .and_then(|output| String::from_utf8_lossy(&output.stdout).trim().parse().ok())
+        .unwrap_or(1)
 }
 
 fn run(cli: Cli) -> Result<i32> {
@@ -450,7 +717,8 @@ fn run(cli: Cli) -> Result<i32> {
     let op = to_helper_op(&cli.command);
     let now = now_unix();
     let approval = load_approval(&cli, &op, now)?;
-    let plan = plan_helper_op(op, approval.as_ref(), now)?;
+    let console = resolve_console_identity(&cli);
+    let plan = plan_helper_op_with_console(op, approval.as_ref(), now, console.as_ref())?;
     let commands = underlying_commands(&plan.op);
     ensure_shell_free(&commands)?;
 
@@ -458,7 +726,13 @@ fn run(cli: Cli) -> Result<i32> {
         print_output(cli.json, &plan, &commands, true)?;
         return Ok(0);
     }
-    execute_commands(&commands)?;
+    if mutating_op(&plan.op) && current_euid() != 0 {
+        return Err(refusal(
+            "mutating helper operations must run as root (local approvals/owner only)",
+        ));
+    }
+    let outputs = execute_commands(&commands)?;
+    validate_execution(&plan.op, &outputs)?;
     print_output(cli.json, &plan, &commands, false)?;
     Ok(0)
 }

@@ -1,0 +1,256 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use serde_json::json;
+use stage_core::error::ErrorCode;
+use stage_rfb::Frame;
+use stage_viewerd::{
+    InputCommand, RfbTransport, ViewerClient, ViewerConfig, ViewerServer, ViewerTransport,
+    ViewerTransportError, ViewerTransportErrorKind,
+};
+
+struct FakeTransport {
+    black: bool,
+    closed: bool,
+    alive: Arc<AtomicBool>,
+    inputs: Arc<Mutex<Vec<InputCommand>>>,
+}
+
+impl ViewerTransport for FakeTransport {
+    fn capture(&mut self, _timeout_ms: u64) -> Result<Frame, ViewerTransportError> {
+        if self.closed || !self.alive.load(Ordering::SeqCst) {
+            return Err(ViewerTransportError::closed("fake RFB connection dropped"));
+        }
+        let rgb = if self.black {
+            vec![0u8; 4 * 2 * 3]
+        } else {
+            let mut rgb = vec![0u8; 4 * 2 * 3];
+            rgb[0] = 200;
+            rgb[3] = 120;
+            rgb[6] = 30;
+            rgb
+        };
+        Ok(Frame {
+            width: 4,
+            height: 2,
+            rgb,
+        })
+    }
+
+    fn input(&mut self, command: &InputCommand) -> Result<u64, ViewerTransportError> {
+        if self.closed || !self.alive.load(Ordering::SeqCst) {
+            return Err(ViewerTransportError::closed("fake RFB connection dropped"));
+        }
+        self.inputs.lock().unwrap().push(command.clone());
+        Ok(1)
+    }
+
+    fn size(&self) -> (u32, u32) {
+        (4, 2)
+    }
+
+    fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::SeqCst) && !self.closed
+    }
+}
+
+fn temp_root(name: &str) -> PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!(
+        "stage-viewerd-{name}-{}-{nanos}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+    root
+}
+
+fn cleanup(root: &Path) {
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "test cleanup of the temporary directory is best-effort"
+    )]
+    let _ = std::fs::remove_dir_all(root);
+}
+
+fn start_viewer(
+    root: &Path,
+    black: bool,
+    generation: u64,
+) -> (
+    stage_viewerd::server::RunningViewer,
+    ViewerClient,
+    Arc<AtomicBool>,
+    Arc<Mutex<Vec<InputCommand>>>,
+) {
+    let alive = Arc::new(AtomicBool::new(true));
+    let inputs = Arc::new(Mutex::new(Vec::new()));
+    let config = ViewerConfig {
+        socket_path: root.join("run/viewers/demo.sock"),
+        metadata_path: root.join("state/viewers/demo.json"),
+        generation,
+        stage: String::from("demo"),
+        login_epoch: Some(11),
+        capture_timeout_ms: 1_000,
+        black_fraction_threshold: 0.001,
+        connected_since: 100,
+    };
+    let transport = FakeTransport {
+        black,
+        closed: false,
+        alive: alive.clone(),
+        inputs: inputs.clone(),
+    };
+    let running = ViewerServer::new(config, Box::new(transport))
+        .start()
+        .unwrap();
+    let client = ViewerClient::new(running.socket_path()).with_timeout_ms(2_000);
+    (running, client, alive, inputs)
+}
+
+#[test]
+fn viewer_serves_private_socket_status_capture_and_input() {
+    let root = temp_root("basic");
+    let (running, client, _alive, inputs) = start_viewer(&root, false, 7);
+    let socket = running.socket_path().to_path_buf();
+    assert_eq!(
+        std::fs::metadata(&socket).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(
+        std::fs::metadata(socket.parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+    let status = client.status().unwrap();
+    assert_eq!(status.generation, 7);
+    assert_eq!(status.stage, "demo");
+    assert_eq!(status.login_epoch, Some(11));
+    assert!(status.connected);
+    assert!(status.tainted.is_none());
+
+    let capture = client.capture("screenshot", 1).unwrap();
+    assert_eq!(capture.media_type, "image/png");
+    assert_eq!(capture.extension, "png");
+    assert!(capture.bytes.starts_with(b"\x89PNG"));
+    assert_eq!(capture.width, 4);
+    assert_eq!(capture.height, 2);
+
+    let delivery = client
+        .input("input.click", &json!({"x": 10, "y": 20}))
+        .unwrap();
+    assert_eq!(delivery.events, 1);
+    assert_eq!(delivery.mechanism, "viewer RFB HID");
+    assert_eq!(delivery.observation_source, "host_probe");
+    let recorded = inputs.lock().unwrap().clone();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].operation, "input.click");
+    assert_eq!(recorded[0].action, json!({"x": 10, "y": 20}));
+
+    client.set_session(42).unwrap();
+    assert_eq!(client.status().unwrap().login_epoch, Some(42));
+
+    let state = stage_viewerd::ViewerStateFile::load(&running.metadata_path()).unwrap();
+    assert_eq!(state.schema_version, 1);
+    assert_eq!(state.status.generation, 7);
+    assert_eq!(state.status.login_epoch, Some(42));
+
+    client.shutdown().unwrap();
+    running.wait();
+    assert!(!socket.exists(), "viewer shutdown must remove its socket");
+    let after = client.status().unwrap_err();
+    assert_eq!(after.code, ErrorCode::ViewerDropped);
+    cleanup(&root);
+}
+
+#[test]
+fn black_frame_taints_viewer_and_requires_reset() {
+    let root = temp_root("black");
+    let (running, client, _alive, _inputs) = start_viewer(&root, true, 3);
+    let error = client.capture("screenshot", 1).unwrap_err();
+    assert_eq!(error.code, ErrorCode::ViewerCaptureBroken);
+    assert_eq!(error.details["requires_reset"], true);
+    let status = client.status().unwrap();
+    assert_eq!(status.tainted.as_deref(), Some("viewer.capture_broken"));
+    assert!(!status.capture_ok);
+    let again = client.capture("screenshot", 1).unwrap_err();
+    assert_eq!(again.code, ErrorCode::ViewerCaptureBroken);
+    let input = client
+        .input("input.click", &json!({"x": 1, "y": 1}))
+        .unwrap_err();
+    assert_eq!(input.code, ErrorCode::ViewerCaptureBroken);
+    client.shutdown().unwrap();
+    running.wait();
+    cleanup(&root);
+}
+
+#[test]
+fn dropped_connection_taints_viewer_and_blocks_capture_and_input() {
+    let root = temp_root("drop");
+    let (running, client, alive, _inputs) = start_viewer(&root, false, 4);
+    alive.store(false, Ordering::SeqCst);
+    let error = client.capture("screenshot", 1).unwrap_err();
+    assert_eq!(error.code, ErrorCode::ViewerDropped);
+    let status = client.status().unwrap();
+    assert_eq!(status.tainted.as_deref(), Some("viewer.dropped"));
+    assert!(!status.connected);
+    let input = client
+        .input("input.move", &json!({"x": 1, "y": 1}))
+        .unwrap_err();
+    assert_eq!(input.code, ErrorCode::ViewerDropped);
+    client.shutdown().unwrap();
+    running.wait();
+    cleanup(&root);
+}
+
+#[test]
+fn rfb_transport_refuses_non_loopback_endpoints() {
+    for host in ["192.0.2.1", "example.com", "10.0.0.5"] {
+        let error = RfbTransport::connect(host, 5900, "user", "secret", 100, 1)
+            .err()
+            .expect("non-loopback refused");
+        assert_eq!(error.kind, ViewerTransportErrorKind::Protocol);
+        assert!(error.message.contains("loopback"));
+    }
+}
+
+#[test]
+fn viewer_refuses_existing_live_socket_and_unsafe_paths() {
+    let root = temp_root("dupe");
+    let (running, _client, _alive, _inputs) = start_viewer(&root, false, 5);
+    let alive = Arc::new(AtomicBool::new(true));
+    let transport = FakeTransport {
+        black: false,
+        closed: false,
+        alive,
+        inputs: Arc::new(Mutex::new(Vec::new())),
+    };
+    let config = ViewerConfig {
+        socket_path: running.socket_path().to_path_buf(),
+        metadata_path: root.join("state/viewers/other.json"),
+        generation: 6,
+        stage: String::from("demo"),
+        login_epoch: None,
+        capture_timeout_ms: 1_000,
+        black_fraction_threshold: 0.001,
+        connected_since: 100,
+    };
+    let error = ViewerServer::new(config, Box::new(transport))
+        .start()
+        .err()
+        .expect("live socket refused");
+    assert_eq!(error.code, ErrorCode::DaemonBusy);
+    // Shut the live server down via the protocol so the thread exits cleanly.
+    ViewerClient::new(running.socket_path()).shutdown().unwrap();
+    running.wait();
+    cleanup(&root);
+}

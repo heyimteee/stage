@@ -302,6 +302,7 @@ pub fn recover_on_startup(inner: &Arc<DaemonInner>) -> Result<RecoveryReport, St
     let mut merged = RecoveryReport {
         recovered_staging: Vec::new(),
         recovered_operations: Vec::new(),
+        viewer_recovery: Vec::new(),
         skipped: Vec::new(),
         errors: Vec::new(),
     };
@@ -311,6 +312,7 @@ pub fn recover_on_startup(inner: &Arc<DaemonInner>) -> Result<RecoveryReport, St
         merged
             .recovered_operations
             .extend(report.recovered_operations);
+        merged.viewer_recovery.extend(report.viewer_recovery);
         merged.skipped.extend(report.skipped);
         merged.errors.extend(report.errors);
     }
@@ -1900,6 +1902,113 @@ fn handle_doctor(
             "inspect journal state and restore write access before retrying",
         )),
     }
+    let health_runtimes = any_engine(inner)
+        .ok()
+        .and_then(|engine| engine.lifecycle_stages().ok())
+        .unwrap_or_default();
+    if health_runtimes.is_empty() {
+        checks.push(
+            DoctorCheck::pass("session.state", "runtime", "no stage session is active")
+                .with_details(json!({"present": false, "tainted": []})),
+        );
+        checks.push(
+            DoctorCheck::pass("viewer.state", "runtime", "no persistent viewer is active")
+                .with_details(json!({"wanted": false, "connected": false})),
+        );
+    } else {
+        let mut taints = Vec::new();
+        let mut present = false;
+        let mut viewer_wanted = false;
+        let mut viewer_connected = false;
+        let mut stage_views = Vec::new();
+        for runtime in &health_runtimes {
+            let active = matches!(
+                runtime.state,
+                stage_core::lifecycle::StageState::Ready
+                    | stage_core::lifecycle::StageState::Running
+            );
+            present |= active;
+            viewer_wanted |= active;
+            let connected =
+                active && runtime.viewer().generation > 0 && runtime.viewer().owner_pid.is_some();
+            viewer_connected |= connected;
+            taints.extend(runtime.session().taint.iter().cloned());
+            stage_views.push(json!({
+                "stage": runtime.stage,
+                "state": runtime.state.as_str(),
+                "session_present": active,
+                "viewer_wanted": active,
+                "viewer_connected": connected,
+                "viewer_generation": runtime.viewer().generation,
+                "tainted": runtime.session().taint,
+            }));
+        }
+        if taints.is_empty() && (!viewer_wanted || viewer_connected) {
+            checks.push(
+                DoctorCheck::pass("session.state", "runtime", "stage session state is healthy")
+                    .with_details(json!({
+                        "present": present,
+                        "tainted": taints,
+                        "stages": stage_views,
+                    })),
+            );
+            checks.push(
+                DoctorCheck::pass(
+                    "viewer.state",
+                    "runtime",
+                    if viewer_wanted {
+                        "persistent viewer is connected"
+                    } else {
+                        "persistent viewer is not required"
+                    },
+                )
+                .with_details(json!({
+                    "wanted": viewer_wanted,
+                    "connected": viewer_connected,
+                    "stages": stage_views,
+                })),
+            );
+        } else {
+            let tainted_details = json!({
+                "present": present,
+                "tainted": taints,
+                "stages": stage_views,
+            });
+            checks.push(
+                DoctorCheck::fail(
+                    "session.state",
+                    "runtime",
+                    ErrorCode::SessionTainted,
+                    format!(
+                        "tainted session or dropped viewer requires reset (taints: {})",
+                        taints.join(", ")
+                    ),
+                    Remediation::for_code(
+                        ErrorCode::SessionTainted,
+                        "Run `stage down` and `stage up` (or `stage reset`) after fixing the viewer/session fault.",
+                    ),
+                )
+                .with_details(tainted_details),
+            );
+            checks.push(
+                DoctorCheck::fail(
+                    "viewer.state",
+                    "runtime",
+                    ErrorCode::ViewerDropped,
+                    "persistent viewer is wanted but not connected",
+                    Remediation::for_code(
+                        ErrorCode::ViewerDropped,
+                        "Reset the stage session; a dropped viewer must not be silently reattached.",
+                    ),
+                )
+                .with_details(json!({
+                    "wanted": viewer_wanted,
+                    "connected": viewer_connected,
+                    "stages": stage_views,
+                })),
+            );
+        }
+    }
     checks.push(DoctorCheck::not_checked(
         "helper.boundary",
         "security",
@@ -1946,6 +2055,72 @@ fn handle_health(
         .events
         .read_after(None, &EventFilter::default(), Some(0), 200)
         .is_ok();
+    let recovery = inner
+        .recovery_summary
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    let runtimes = any_engine(inner)
+        .ok()
+        .and_then(|engine| engine.lifecycle_stages().ok())
+        .unwrap_or_default();
+    let mut stage_views = Vec::new();
+    let mut viewer_wanted = false;
+    let mut viewer_connected = false;
+    let mut viewer_generation = 0u64;
+    let mut viewer_connected_since = None;
+    let mut viewer_capture_ok = true;
+    let mut session_present = false;
+    let mut session_login_epoch = None;
+    let mut session_taint: Vec<String> = Vec::new();
+    let mut stage_state = "down";
+    for runtime in &runtimes {
+        let state_text = runtime.state.as_str();
+        let active = matches!(
+            runtime.state,
+            stage_core::lifecycle::StageState::Ready | stage_core::lifecycle::StageState::Running
+        );
+        let viewer = runtime.viewer();
+        let connected = active && viewer.generation > 0 && viewer.owner_pid.is_some();
+        if active {
+            viewer_wanted = true;
+            viewer_connected = connected;
+            viewer_generation = viewer.generation;
+            viewer_connected_since = viewer.connected_since;
+            viewer_capture_ok = viewer.capture_ok;
+            session_present = true;
+            session_login_epoch = runtime.session().login_epoch;
+            stage_state = state_text;
+        }
+        if !runtime.session().taint.is_empty() {
+            session_taint.extend(runtime.session().taint.clone());
+            viewer_capture_ok = false;
+            if stage_state == "down" {
+                stage_state = state_text;
+            }
+        }
+        stage_views.push(json!({
+            "stage": runtime.stage,
+            "state": state_text,
+            "mode": runtime.mode(),
+            "epoch": runtime.epoch,
+            "session": {
+                "present": active,
+                "login_epoch": runtime.session().login_epoch,
+                "tainted": runtime.session().taint,
+            },
+            "viewer": {
+                "wanted": active,
+                "connected": connected,
+                "generation": viewer.generation,
+                "owner_pid": viewer.owner_pid,
+                "connected_since": viewer.connected_since,
+                "capture_ok": viewer.capture_ok && runtime.session().taint.is_empty(),
+            },
+            "last_error": runtime.last_error(),
+        }));
+    }
+    let viewer_reconnecting = viewer_wanted && !viewer_connected;
     let status = if !event_ok {
         "unhealthy"
     } else if lease_held
@@ -1953,16 +2128,13 @@ fn handle_health(
         || lease_stale
         || !pending_recovery.is_empty()
         || !stale_locks.is_empty()
+        || viewer_reconnecting
+        || !session_taint.is_empty()
     {
         "degraded"
     } else {
         "ok"
     };
-    let recovery = inner
-        .recovery_summary
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .clone();
     let result = json!({
         "schema_version": 1,
         "status": status,
@@ -1972,6 +2144,31 @@ fn handle_health(
         "instance_id": inner.instance_id,
         "backend": inner.backend,
         "backend_kind": inner.backend.kind,
+        "daemon": {
+            "status": status,
+            "pid": std::process::id(),
+            "instance_id": inner.instance_id,
+            "started_at_unix": inner.started_at_unix,
+            "uptime_s": now.saturating_sub(inner.started_at_unix),
+            "socket_ok": true,
+        },
+        "viewer": {
+            "wanted": viewer_wanted,
+            "connected": viewer_connected,
+            "generation": viewer_generation,
+            "connected_since": viewer_connected_since,
+            "capture_ok": viewer_capture_ok,
+            "dropped": viewer_reconnecting,
+            "tainted": !session_taint.is_empty(),
+            "stages": stage_views.iter().filter(|view| view["viewer"]["wanted"] == true).count(),
+        },
+        "session": {
+            "present": session_present,
+            "state": stage_state,
+            "login_epoch": session_login_epoch,
+            "tainted": session_taint,
+        },
+        "stages": stage_views,
         "started_at_unix": inner.started_at_unix,
         "uptime_s": now.saturating_sub(inner.started_at_unix),
         "socket_ok": true,

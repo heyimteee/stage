@@ -1,0 +1,132 @@
+use std::io::Read;
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+
+use stage_core::error::{ErrorCode, Phase, StageError};
+use stage_engine::platform::Clock;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandOutput {
+    pub success: bool,
+    pub exit_code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+impl CommandOutput {
+    pub fn succeed(stdout: impl Into<String>) -> Self {
+        Self {
+            success: true,
+            exit_code: Some(0),
+            stdout: stdout.into(),
+            stderr: String::new(),
+        }
+    }
+
+    pub fn fail(exit_code: i32, stderr: impl Into<String>) -> Self {
+        Self {
+            success: false,
+            exit_code: Some(exit_code),
+            stdout: String::new(),
+            stderr: stderr.into(),
+        }
+    }
+}
+
+/// Shell-free process invocation seam with an explicit bounded timeout.
+pub trait ProcessRunner: Send + Sync {
+    fn run(&self, argv: &[String], timeout_ms: u64) -> Result<CommandOutput, StageError>;
+}
+
+pub struct SystemProcessRunner {
+    clock: Arc<dyn Clock>,
+}
+
+impl SystemProcessRunner {
+    pub fn new(clock: Arc<dyn Clock>) -> Self {
+        Self { clock }
+    }
+}
+
+fn command_error(message: impl Into<String>) -> StageError {
+    StageError::new(ErrorCode::HostCommandFailed, Phase::Execute, message)
+}
+
+impl ProcessRunner for SystemProcessRunner {
+    fn run(&self, argv: &[String], timeout_ms: u64) -> Result<CommandOutput, StageError> {
+        let Some(program) = argv.first() else {
+            return Err(StageError::new(
+                ErrorCode::ConfigUsageInvalid,
+                Phase::Execute,
+                "empty process argv",
+            ));
+        };
+        let mut command = Command::new(program);
+        command
+            .args(&argv[1..])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = command
+            .spawn()
+            .map_err(|error| command_error(format!("spawn {program}: {error}")))?;
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        let stdout_reader = std::thread::spawn(move || read_pipe(stdout));
+        let stderr_reader = std::thread::spawn(move || read_pipe(stderr));
+        let start_ms = self.clock.now_unix_ms();
+        let deadline = start_ms.saturating_add(timeout_ms.max(1));
+        let mut timed_out = false;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break Some(status),
+                Ok(None) => {
+                    if self.clock.now_unix_ms() >= deadline {
+                        timed_out = true;
+                        stage_core::error::best_effort(child.kill(), "macos.runner.kill_timeout");
+                        break child.wait().ok();
+                    }
+                    self.clock.sleep_ms(5);
+                }
+                Err(error) => {
+                    stage_core::error::best_effort(child.kill(), "macos.runner.kill_error");
+                    return Err(command_error(format!("wait {program}: {error}")));
+                }
+            }
+        };
+        let stdout_text = stdout_reader.join().unwrap_or_default();
+        let stderr_text = stderr_reader.join().unwrap_or_default();
+        if timed_out {
+            let mut error = StageError::new(
+                ErrorCode::TimeoutOperation,
+                Phase::Execute,
+                format!("command timed out after {timeout_ms} ms: {program}"),
+            );
+            error.details = serde_json::json!({
+                "timeout_ms": timeout_ms,
+                "program": program,
+            });
+            return Err(error);
+        }
+        let Some(status) = status else {
+            return Err(command_error(format!("{program} exited without status")));
+        };
+        Ok(CommandOutput {
+            success: status.success(),
+            exit_code: status.code(),
+            stdout: stdout_text,
+            stderr: stderr_text,
+        })
+    }
+}
+
+fn read_pipe(pipe: Option<impl Read>) -> String {
+    let Some(mut pipe) = pipe else {
+        return String::new();
+    };
+    let mut bytes = Vec::new();
+    if pipe.read_to_end(&mut bytes).is_err() {
+        return String::new();
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+}

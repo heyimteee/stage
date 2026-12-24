@@ -792,6 +792,7 @@ dependencies = [
  "signal-hook",
  "stage-core",
  "stage-engine",
+ "stage-macos",
  "stage-platform",
  "stage-project",
  "stage-rfb",
@@ -841,6 +842,19 @@ name = "stage-input"
 version = "0.1.0"
 dependencies = [
  "stage-rfb",
+]
+
+[[package]]
+name = "stage-macos"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "stage-core",
+ "stage-engine",
+ "stage-platform",
+ "stage-rfb",
+ "stage-viewerd",
 ]
 
 [[package]]
@@ -913,6 +927,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "stage-viewerd"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "serde",
+ "serde_json",
+ "stage-core",
+ "stage-platform",
+ "stage-rfb",
+]
+
+[[package]]
 name = "staged"
 version = "0.1.0"
 dependencies = [
@@ -921,6 +947,7 @@ dependencies = [
  "serde_json",
  "stage-core",
  "stage-engine",
+ "stage-macos",
  "stage-platform",
  "stage-project",
  "stage-testkit",

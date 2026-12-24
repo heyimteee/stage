@@ -175,10 +175,22 @@ pub struct RecoverySkip {
     pub holder: Option<Value>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewerRecovery {
+    pub stage: String,
+    pub generation: u64,
+    pub action: String,
+    pub detail: String,
+    #[serde(default)]
+    pub tainted: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RecoveryReport {
     pub recovered_staging: Vec<RecoveredStaging>,
     pub recovered_operations: Vec<RecoveredOperation>,
+    #[serde(default)]
+    pub viewer_recovery: Vec<ViewerRecovery>,
     #[serde(default)]
     pub skipped: Vec<RecoverySkip>,
     #[serde(default)]
@@ -322,6 +334,7 @@ pub struct Engine {
     durable_write_hook: Option<DurableWriteHook>,
     #[cfg(any(test, feature = "fault-injection"))]
     simulate_unconsumed_finalizer: bool,
+    viewer_reattach_grace_ms: u64,
 }
 
 fn cleanup_allows_release(verdict: &CleanupVerdict) -> bool {
@@ -1028,6 +1041,7 @@ impl Engine {
             durable_write_hook: None,
             #[cfg(any(test, feature = "fault-injection"))]
             simulate_unconsumed_finalizer: false,
+            viewer_reattach_grace_ms: 5_000,
         }
     }
 
@@ -1046,6 +1060,7 @@ impl Engine {
             durable_write_hook: None,
             #[cfg(any(test, feature = "fault-injection"))]
             simulate_unconsumed_finalizer: false,
+            viewer_reattach_grace_ms: 5_000,
         }
     }
 
@@ -1067,6 +1082,7 @@ impl Engine {
             durable_write_hook: None,
             #[cfg(any(test, feature = "fault-injection"))]
             simulate_unconsumed_finalizer: false,
+            viewer_reattach_grace_ms: 5_000,
         }
     }
 
@@ -1077,6 +1093,11 @@ impl Engine {
 
     pub fn with_journal_limits(mut self, limits: JournalLimits) -> Self {
         self.journal_limits = limits;
+        self
+    }
+
+    pub fn with_viewer_reattach_grace_ms(mut self, grace_ms: u64) -> Self {
+        self.viewer_reattach_grace_ms = grace_ms.max(1);
         self
     }
 
@@ -1122,6 +1143,275 @@ impl Engine {
                 Ok(runtime)
             }
             None => store.load(stage, now),
+        }
+    }
+
+    fn viewer_fault_reason(code: ErrorCode) -> String {
+        match code {
+            ErrorCode::ViewerCaptureBroken => String::from("viewer.capture_broken"),
+            _ => String::from("viewer.dropped"),
+        }
+    }
+
+    fn viewer_fault_error_code(code: ErrorCode) -> ErrorCode {
+        match code {
+            ErrorCode::ViewerCaptureBroken => ErrorCode::ViewerCaptureBroken,
+            _ => ErrorCode::ViewerDropped,
+        }
+    }
+
+    fn is_viewer_fault(code: ErrorCode) -> bool {
+        matches!(
+            code,
+            ErrorCode::ViewerDropped
+                | ErrorCode::ViewerCaptureBroken
+                | ErrorCode::ViewerDisconnected
+        )
+    }
+
+    fn attach_taint_failure(mut original: StageError, taint_error: StageError) -> StageError {
+        if taint_error.durable_write.is_some() {
+            return taint_error;
+        }
+        if let Some(details) = original.details.as_object_mut() {
+            details.insert(
+                String::from("taint_recording_error"),
+                json!({
+                    "code": taint_error.code.as_str(),
+                    "message": taint_error.message,
+                }),
+            );
+        } else {
+            original.details = json!({
+                "taint_recording_error": {
+                    "code": taint_error.code.as_str(),
+                    "message": taint_error.message,
+                }
+            });
+        }
+        original
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "taint transition needs journal, store, runtime, op id, clock and error context"
+    )]
+    fn taint_runtime_locked(
+        &self,
+        journal: &Journal,
+        store: &RuntimeStore,
+        runtime: &mut StageRuntime,
+        op_id: &str,
+        now_unix: u64,
+        code: ErrorCode,
+        taint: &str,
+        message: &str,
+    ) -> Result<(), StageError> {
+        let payload = TransitionPayload {
+            last_error: Some(RuntimeError {
+                code,
+                step: String::from("viewer"),
+                message: message.to_owned(),
+                retryable: false,
+            }),
+            session_taint: Some(taint.to_owned()),
+            ..TransitionPayload::default()
+        };
+        self.lifecycle_transition(
+            journal,
+            store,
+            runtime,
+            LifecycleEvent::HealthViolation,
+            op_id,
+            now_unix,
+            payload,
+        )
+    }
+
+    fn taint_stage_session(
+        &self,
+        stage: &str,
+        op_id_base: &str,
+        code: ErrorCode,
+        message: &str,
+    ) -> Result<StageRuntime, StageError> {
+        self.ensure_local_roots()?;
+        let now_unix = self.platform.clock.now_unix();
+        let journal = self.journal();
+        let runtime_path = self.roots.stage_runtime_path(stage)?;
+        let store = RuntimeStore::new(runtime_path);
+        let precheck = self.load_runtime(&journal, &store, stage, now_unix, false)?;
+        if !matches!(precheck.state, StageState::Ready | StageState::Running) {
+            return Ok(precheck);
+        }
+        let op_id = format!("{op_id_base}:taint");
+        let lease_owner = format!("{stage}:{op_id}");
+        let (host_lease, stage_lock, workspace_lock) =
+            self.lifecycle_acquire(stage, &op_id, &lease_owner, 60, now_unix)?;
+        let mut runtime = match self.load_runtime(&journal, &store, stage, now_unix, true) {
+            Ok(runtime) => runtime,
+            Err(error) => {
+                let release = Self::lifecycle_release(
+                    &workspace_lock,
+                    &stage_lock,
+                    &host_lease,
+                    &lease_owner,
+                    &op_id,
+                );
+                return Err(merge_release_error(error, release));
+            }
+        };
+        let taint = Self::viewer_fault_reason(code);
+        let result = if matches!(runtime.state, StageState::Ready | StageState::Running) {
+            self.taint_runtime_locked(
+                &journal,
+                &store,
+                &mut runtime,
+                &op_id,
+                now_unix,
+                Self::viewer_fault_error_code(code),
+                &taint,
+                message,
+            )
+        } else {
+            Ok(())
+        };
+        let release = Self::lifecycle_release(
+            &workspace_lock,
+            &stage_lock,
+            &host_lease,
+            &lease_owner,
+            &op_id,
+        );
+        match (result, release) {
+            (Ok(()), Ok(())) => Ok(runtime),
+            (Err(error), Ok(())) => Err(error),
+            (Ok(()), Err(error)) => Err(error),
+            (Err(error), Err(release_error)) => {
+                Err(merge_release_errors(error, Some(release_error)))
+            }
+        }
+    }
+
+    fn recover_viewer_after_restart(
+        &self,
+        stage: &str,
+        journal: &Journal,
+        now_unix: u64,
+        errors: &mut Vec<StageError>,
+    ) -> Result<Option<ViewerRecovery>, StageError> {
+        let runtime_path = self.roots.stage_runtime_path(stage)?;
+        let store = RuntimeStore::new(runtime_path);
+        let mut runtime = self.load_runtime(journal, &store, stage, now_unix, true)?;
+        if !matches!(runtime.state, StageState::Ready | StageState::Running) {
+            return Ok(None);
+        }
+        if runtime.mode() == Some(ModeId::Shadow) {
+            return Ok(None);
+        }
+        let mode = runtime.mode().unwrap_or_else(|| self.platform.mode.mode());
+        let op_id = format!("recover-viewer-{stage}");
+        let ctx = OpContext::new(
+            op_id.clone(),
+            format!("recovery-{stage}"),
+            stage,
+            mode,
+            self.roots.run_root("recovery")?,
+        );
+        let (_, viewer) = Self::lifecycle_bindings(&runtime);
+        let Some(viewer) = viewer else {
+            let message = format!("stage '{stage}' is ready without a viewer binding");
+            if let Err(err) = self.taint_runtime_locked(
+                journal,
+                &store,
+                &mut runtime,
+                &op_id,
+                now_unix,
+                ErrorCode::ViewerDropped,
+                "viewer.dropped",
+                &message,
+            ) {
+                record_durable_error(errors, "recovery_viewer_taint", err)?;
+                return Ok(Some(ViewerRecovery {
+                    stage: stage.to_owned(),
+                    generation: 0,
+                    action: String::from("taint_failed"),
+                    detail: message,
+                    tainted: Some(String::from("viewer.dropped")),
+                }));
+            }
+            return Ok(Some(ViewerRecovery {
+                stage: stage.to_owned(),
+                generation: 0,
+                action: String::from("tainted"),
+                detail: message,
+                tainted: Some(String::from("viewer.dropped")),
+            }));
+        };
+        let grace_ms = self.viewer_reattach_grace_ms;
+        match self.platform.viewer.reattach(&ctx, &viewer, grace_ms) {
+            Ok(true) => Ok(Some(ViewerRecovery {
+                stage: stage.to_owned(),
+                generation: viewer.generation,
+                action: String::from("reattached"),
+                detail: format!(
+                    "re-attached to viewer generation {} within grace {} ms",
+                    viewer.generation, grace_ms
+                ),
+                tainted: None,
+            })),
+            Ok(false) => {
+                let message = format!(
+                    "viewer generation {} did not re-attach within {} ms",
+                    viewer.generation, grace_ms
+                );
+                if let Err(err) = self.taint_runtime_locked(
+                    journal,
+                    &store,
+                    &mut runtime,
+                    &op_id,
+                    now_unix,
+                    ErrorCode::ViewerDropped,
+                    "viewer.dropped",
+                    &message,
+                ) {
+                    record_durable_error(errors, "recovery_viewer_taint", err)?;
+                }
+                Ok(Some(ViewerRecovery {
+                    stage: stage.to_owned(),
+                    generation: viewer.generation,
+                    action: String::from("tainted"),
+                    detail: message,
+                    tainted: Some(String::from("viewer.dropped")),
+                }))
+            }
+            Err(error) => {
+                let code = if Self::is_viewer_fault(error.code) {
+                    Self::viewer_fault_error_code(error.code)
+                } else {
+                    ErrorCode::ViewerDropped
+                };
+                let taint = Self::viewer_fault_reason(code);
+                if let Err(err) = self.taint_runtime_locked(
+                    journal,
+                    &store,
+                    &mut runtime,
+                    &op_id,
+                    now_unix,
+                    code,
+                    &taint,
+                    &error.message,
+                ) {
+                    record_durable_error(errors, "recovery_viewer_taint", err)?;
+                }
+                Ok(Some(ViewerRecovery {
+                    stage: stage.to_owned(),
+                    generation: viewer.generation,
+                    action: String::from("tainted"),
+                    detail: error.message,
+                    tainted: Some(taint),
+                }))
+            }
         }
     }
 
@@ -4279,6 +4569,7 @@ impl Engine {
             return Ok(RecoveryReport {
                 recovered_staging: Vec::new(),
                 recovered_operations: Vec::new(),
+                viewer_recovery: Vec::new(),
                 skipped: vec![RecoverySkip {
                     stage: String::from("*"),
                     reason: String::from("host_claim_held"),
@@ -4652,6 +4943,17 @@ impl Engine {
                 recovered_operations.push(recovered);
             }
         }
+        let mut viewer_recovery = Vec::new();
+        for stage in stages
+            .iter()
+            .filter(|stage| !skipped_stages.contains(*stage))
+        {
+            if let Some(entry) =
+                self.recover_viewer_after_restart(stage, &journal, now_unix, &mut repair_errors)?
+            {
+                viewer_recovery.push(entry);
+            }
+        }
         if let Some(holder) = host_claim.holder() {
             if !op_created.contains_key(&holder.op_id) {
                 if let Err(err) = host_claim.release_holder(&holder.owner, &holder.op_id) {
@@ -4665,6 +4967,7 @@ impl Engine {
         Ok(RecoveryReport {
             recovered_staging,
             recovered_operations,
+            viewer_recovery,
             skipped,
             errors: repair_errors,
         })
@@ -5552,6 +5855,8 @@ pub struct LifecycleOutcome {
     pub runtime: StageRuntime,
     pub idempotent: bool,
     pub cleanup: CleanupReport,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probes: Option<Value>,
 }
 
 impl Engine {
@@ -5831,6 +6136,23 @@ impl Engine {
         let store = RuntimeStore::new(runtime_path);
         let precheck = self.load_runtime(&journal, &store, &request.stage, now_unix, false)?;
         self.ensure_no_pending_operation(&journal, "stages.up")?;
+        if precheck.state == StageState::Failed && !precheck.session().taint.is_empty() {
+            let mut tainted = error(
+                ErrorCode::SessionTainted,
+                Phase::Preflight,
+                format!(
+                    "stage '{}' session is tainted ({}); reset or down/up before starting again",
+                    request.stage,
+                    precheck.session().taint.join(", ")
+                ),
+            );
+            tainted.details = json!({
+                "stage": request.stage,
+                "taint": precheck.session().taint,
+                "requires_reset": true,
+            });
+            return Err(tainted);
+        }
         if precheck.state == StageState::Ready || precheck.state == StageState::Running {
             if let Some(existing) = precheck.mode() {
                 if existing != request.mode {
@@ -5860,6 +6182,7 @@ impl Engine {
                 runtime: precheck,
                 idempotent: true,
                 cleanup: CleanupReport::not_required(),
+                probes: None,
             });
         }
         lifecycle::transition(precheck.state, LifecycleEvent::Up)?;
@@ -5939,6 +6262,7 @@ impl Engine {
         }
         let mut session: Option<SessionBinding> = None;
         let mut viewer: Option<ViewerBinding> = None;
+        let mut probes: Option<Value> = None;
         let operation = (|| -> Result<(), StageError> {
             self.lifecycle_transition(
                 &journal,
@@ -5972,6 +6296,7 @@ impl Engine {
                 TransitionPayload {
                     session_login_epoch: Some(binding.login_epoch),
                     mode: Some(request.mode),
+                    clear_taint: true,
                     ..TransitionPayload::default()
                 },
             )?;
@@ -6006,6 +6331,7 @@ impl Engine {
                 },
             )?;
             self.lifecycle_phase(&journal, &request.op_id, "ready", now_unix)?;
+            probes = self.platform.mode.lifecycle_probes(&ctx)?;
             Ok(())
         })();
         if let Err(operation_error) = operation {
@@ -6024,6 +6350,11 @@ impl Engine {
                     message: failing.message.clone(),
                     retryable: failing.retryable,
                 }),
+                session_taint: if Self::is_viewer_fault(terminal_error.code) {
+                    Some(Self::viewer_fault_reason(terminal_error.code))
+                } else {
+                    None
+                },
                 ..TransitionPayload::default()
             };
             if let Err(err) = self.lifecycle_transition(
@@ -6104,6 +6435,7 @@ impl Engine {
             runtime: runtime.clone(),
             idempotent: false,
             cleanup: CleanupReport::not_required(),
+            probes,
         };
         let value = serde_json::to_value(&outcome).map_err(|err| {
             durable_write_error(
@@ -6193,6 +6525,7 @@ impl Engine {
                 runtime: precheck,
                 idempotent: true,
                 cleanup: CleanupReport::not_required(),
+                probes: None,
             });
         }
         let down_event = match precheck.state {
@@ -6541,8 +6874,12 @@ impl Engine {
                 LifecycleEvent::CleanupVerified,
                 &request.op_id,
                 now_unix,
-                TransitionPayload::default(),
+                TransitionPayload {
+                    clear_taint: true,
+                    ..TransitionPayload::default()
+                },
             )?;
+            let down_probes = self.platform.mode.lifecycle_probes(&ctx)?;
             let outcome = LifecycleOutcome {
                 schema_version: 1,
                 run_id: request.op_id.clone(),
@@ -6553,6 +6890,7 @@ impl Engine {
                 runtime: runtime.clone(),
                 idempotent: false,
                 cleanup: cleanup_report,
+                probes: down_probes,
             };
             let value = serde_json::to_value(&outcome).map_err(|err| {
                 durable_write_error(
@@ -6722,6 +7060,23 @@ impl Engine {
         self.ensure_local_roots()?;
         let runtime = self.lifecycle_status(stage)?;
         if !matches!(runtime.state, StageState::Ready | StageState::Running) {
+            if runtime.state == StageState::Failed && !runtime.session().taint.is_empty() {
+                let mut tainted = error(
+                    ErrorCode::SessionTainted,
+                    Phase::Preflight,
+                    format!(
+                        "stage '{}' is tainted ({}); reset or down/up before capture",
+                        stage,
+                        runtime.session().taint.join(", ")
+                    ),
+                );
+                tainted.details = json!({
+                    "stage": stage,
+                    "taint": runtime.session().taint,
+                    "requires_reset": true,
+                });
+                return Err(tainted);
+            }
             return Err(error(
                 ErrorCode::SessionNotUp,
                 Phase::Preflight,
@@ -6744,7 +7099,7 @@ impl Engine {
         let capture_id = format!("capture-{now}");
         let run_root = self.roots.run_root(&capture_id)?;
         let ctx = OpContext::new(capture_id.clone(), capture_id, stage, mode, run_root);
-        self.platform.viewer.capture(
+        let result = self.platform.viewer.capture(
             &ctx,
             &viewer,
             &CaptureRequest {
@@ -6752,7 +7107,23 @@ impl Engine {
                 attempt: None,
                 selector: selector.to_owned(),
             },
-        )
+        );
+        match result {
+            Ok(bytes) => Ok(bytes),
+            Err(capture_error) => {
+                if Self::is_viewer_fault(capture_error.code) {
+                    if let Err(taint_error) = self.taint_stage_session(
+                        stage,
+                        &ctx.op_id,
+                        capture_error.code,
+                        &capture_error.message,
+                    ) {
+                        return Err(Self::attach_taint_failure(capture_error, taint_error));
+                    }
+                }
+                Err(capture_error)
+            }
+        }
     }
 
     /// Deliver one semantic input event through the active mode backend and return an
@@ -6767,6 +7138,23 @@ impl Engine {
         self.ensure_local_roots()?;
         let runtime = self.lifecycle_status(stage)?;
         if !matches!(runtime.state, StageState::Ready | StageState::Running) {
+            if runtime.state == StageState::Failed && !runtime.session().taint.is_empty() {
+                let mut tainted = error(
+                    ErrorCode::SessionTainted,
+                    Phase::Preflight,
+                    format!(
+                        "stage '{}' is tainted ({}); reset or down/up before input",
+                        stage,
+                        runtime.session().taint.join(", ")
+                    ),
+                );
+                tainted.details = json!({
+                    "stage": stage,
+                    "taint": runtime.session().taint,
+                    "requires_reset": true,
+                });
+                return Err(tainted);
+            }
             return Err(error(
                 ErrorCode::SessionNotUp,
                 Phase::Preflight,
@@ -6793,7 +7181,22 @@ impl Engine {
             operation: operation.to_owned(),
             action,
         };
-        let delivery = self.platform.mode.deliver_input(&ctx, &viewer, &request)?;
+        let delivery = match self.platform.mode.deliver_input(&ctx, &viewer, &request) {
+            Ok(delivery) => delivery,
+            Err(input_error) => {
+                if Self::is_viewer_fault(input_error.code) {
+                    if let Err(taint_error) = self.taint_stage_session(
+                        stage,
+                        &ctx.op_id,
+                        input_error.code,
+                        &input_error.message,
+                    ) {
+                        return Err(Self::attach_taint_failure(input_error, taint_error));
+                    }
+                }
+                return Err(input_error);
+            }
+        };
         if delivery.operation != request.operation
             || delivery.action != request.action
             || delivery.events == 0

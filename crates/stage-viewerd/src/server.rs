@@ -1,0 +1,598 @@
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+
+use stage_core::error::{ErrorCode, Phase, StageError};
+use stage_core::observe::ObservationSource;
+
+use crate::protocol::{InputCommand, ViewerStatus};
+use crate::transport::{ViewerTransport, ViewerTransportErrorKind};
+
+const STATE_SCHEMA_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewerStateFile {
+    pub schema_version: u32,
+    #[serde(flatten)]
+    pub status: ViewerStatus,
+}
+
+impl ViewerStateFile {
+    pub fn new(status: ViewerStatus) -> Self {
+        Self {
+            schema_version: STATE_SCHEMA_VERSION,
+            status,
+        }
+    }
+
+    pub fn load(path: &Path) -> Result<Self, StageError> {
+        let text = std::fs::read_to_string(path).map_err(|error| {
+            StageError::new(
+                ErrorCode::HostIoError,
+                Phase::Viewer,
+                format!("read viewer state {}: {error}", path.display()),
+            )
+        })?;
+        serde_json::from_str(&text).map_err(|error| {
+            StageError::new(
+                ErrorCode::DaemonStateStale,
+                Phase::Viewer,
+                format!("viewer state {} is invalid: {error}", path.display()),
+            )
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ViewerConfig {
+    pub socket_path: PathBuf,
+    pub metadata_path: PathBuf,
+    pub generation: u64,
+    pub stage: String,
+    pub login_epoch: Option<u64>,
+    pub capture_timeout_ms: u64,
+    pub black_fraction_threshold: f64,
+    pub connected_since: u64,
+}
+
+struct ViewerInner {
+    status: ViewerStatus,
+    config: ViewerConfig,
+    transport: Box<dyn ViewerTransport>,
+    stopping: bool,
+}
+
+impl ViewerInner {
+    fn persist(&self) -> Result<(), StageError> {
+        let file = ViewerStateFile::new(self.status.clone());
+        let mut text = serde_json::to_string_pretty(&file).map_err(|error| {
+            StageError::new(
+                ErrorCode::HarnessInternalError,
+                Phase::Viewer,
+                format!("serialize viewer state: {error}"),
+            )
+        })?;
+        text.push('\n');
+        stage_platform::store::write_atomic_private(
+            &self.config.metadata_path,
+            text.as_bytes(),
+            0o600,
+        )
+    }
+
+    fn error(code: ErrorCode, phase: Phase, message: impl Into<String>) -> StageError {
+        StageError::new(code, phase, message)
+    }
+
+    fn mark_taint(&mut self, code: ErrorCode, message: &str) -> StageError {
+        let reason = code.as_str().to_owned();
+        if self.status.tainted.is_none() {
+            self.status.tainted = Some(reason.clone());
+        }
+        self.status.capture_ok = false;
+        if code == ErrorCode::ViewerDropped {
+            self.status.connected = false;
+        }
+        if let Err(error) = self.persist() {
+            let mut combined = Self::error(code, Phase::Viewer, message.to_owned());
+            combined.details = json!({
+                "taint": reason,
+                "viewer_state_write_error": error.code.as_str(),
+                "viewer_state_write_message": error.message,
+                "requires_reset": true,
+            });
+            return combined;
+        }
+        let mut error = Self::error(code, Phase::Viewer, message.to_owned());
+        error.details =
+            json!({"taint": reason, "generation": self.status.generation, "requires_reset": true});
+        error
+    }
+
+    fn taint_code(&self) -> Option<ErrorCode> {
+        self.status.tainted.as_deref().and_then(|reason| {
+            if reason == ErrorCode::ViewerDropped.as_str() {
+                Some(ErrorCode::ViewerDropped)
+            } else if reason == ErrorCode::ViewerCaptureBroken.as_str() {
+                Some(ErrorCode::ViewerCaptureBroken)
+            } else {
+                ErrorCode::from_code(reason)
+            }
+        })
+    }
+
+    fn tainted_error(&self) -> StageError {
+        let code = self.taint_code().unwrap_or(ErrorCode::ViewerCaptureBroken);
+        let mut error = Self::error(
+            code,
+            Phase::Viewer,
+            format!(
+                "viewer generation {} is tainted ({}); reset the stage session",
+                self.status.generation,
+                self.status.tainted.as_deref().unwrap_or("tainted")
+            ),
+        );
+        error.details = json!({
+            "generation": self.status.generation,
+            "tainted": self.status.tainted,
+            "requires_reset": true,
+        });
+        error
+    }
+
+    fn handle(&mut self, request: &Value) -> Value {
+        let op = request.get("op").and_then(Value::as_str).unwrap_or("");
+        match op {
+            "status" | "ping" => self.status.to_json(),
+            "set_session" => {
+                let Some(login_epoch) = request.get("login_epoch").and_then(Value::as_u64) else {
+                    return error_json(&Self::error(
+                        ErrorCode::RequestInvalid,
+                        Phase::Viewer,
+                        "set_session requires integer login_epoch",
+                    ));
+                };
+                self.status.login_epoch = Some(login_epoch);
+                match self.persist() {
+                    Ok(()) => json!({"ok": true, "login_epoch": login_epoch}),
+                    Err(error) => error_json(&error),
+                }
+            }
+            "capture" | "shot" => {
+                if let Some(code) = self.taint_code() {
+                    return error_json(&self.tainted_error_with(code));
+                }
+                if !self.status.connected || !self.transport.is_alive() {
+                    let error = self.mark_taint(
+                        ErrorCode::ViewerDropped,
+                        "viewer connection dropped before capture",
+                    );
+                    return error_json(&error);
+                }
+                let timeout_ms = request
+                    .get("timeout_ms")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(self.config.capture_timeout_ms);
+                let scale = request.get("scale").and_then(Value::as_u64).unwrap_or(1) as u32;
+                match self.transport.capture(timeout_ms.max(1)) {
+                    Ok(frame) => {
+                        let nonblack = frame.nonblack_fraction();
+                        if nonblack <= self.config.black_fraction_threshold {
+                            let error = self.mark_taint(
+                                ErrorCode::ViewerCaptureBroken,
+                                &format!("capture returned a black frame (nonblack={nonblack:.4})"),
+                            );
+                            return error_json(&error);
+                        }
+                        let png = frame.to_png(scale);
+                        if png.is_empty() {
+                            let error = self.mark_taint(
+                                ErrorCode::ViewerCaptureBroken,
+                                "capture frame could not be encoded",
+                            );
+                            return error_json(&error);
+                        }
+                        self.status.captures = self.status.captures.saturating_add(1);
+                        self.status.capture_ok = true;
+                        json!({
+                            "ok": true,
+                            "media_type": "image/png",
+                            "extension": "png",
+                            "png_hex": hex_encode(&png),
+                            "width": frame.width,
+                            "height": frame.height,
+                            "nonblack": nonblack,
+                            "observation_source": ObservationSource::HostProbe.as_str(),
+                            "generation": self.status.generation,
+                        })
+                    }
+                    Err(error) => {
+                        let (code, taints) = match error.kind {
+                            ViewerTransportErrorKind::Closed => (ErrorCode::ViewerDropped, true),
+                            ViewerTransportErrorKind::Timeout
+                            | ViewerTransportErrorKind::Protocol => {
+                                (ErrorCode::ViewerCaptureBroken, true)
+                            }
+                            ViewerTransportErrorKind::Input => {
+                                (ErrorCode::ViewerInputNotLive, false)
+                            }
+                        };
+                        if taints {
+                            error_json(&self.mark_taint(code, &error.message))
+                        } else {
+                            error_json(&Self::error(code, Phase::Artifact, error.message))
+                        }
+                    }
+                }
+            }
+            "input" => {
+                if let Some(code) = self.taint_code() {
+                    return error_json(&self.tainted_error_with(code));
+                }
+                if !self.status.connected || !self.transport.is_alive() {
+                    let error = self.mark_taint(
+                        ErrorCode::ViewerDropped,
+                        "viewer connection dropped before input",
+                    );
+                    return error_json(&error);
+                }
+                let operation = request
+                    .get("operation")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let action = request.get("action").cloned().unwrap_or(Value::Null);
+                if operation.is_empty() || !action.is_object() {
+                    return error_json(&Self::error(
+                        ErrorCode::DriverInvalidArgument,
+                        Phase::Execute,
+                        "input requires operation and object action",
+                    ));
+                }
+                let command = InputCommand { operation, action };
+                match self.transport.input(&command) {
+                    Ok(events) => {
+                        self.status.inputs = self.status.inputs.saturating_add(events);
+                        json!({
+                            "ok": true,
+                            "events": events,
+                            "operation": command.operation,
+                            "action": command.action,
+                            "mechanism": "viewer RFB HID",
+                            "observation_source": ObservationSource::HostProbe.as_str(),
+                            "generation": self.status.generation,
+                        })
+                    }
+                    Err(error) => match error.kind {
+                        ViewerTransportErrorKind::Closed => {
+                            error_json(&self.mark_taint(ErrorCode::ViewerDropped, &error.message))
+                        }
+                        _ => error_json(&Self::error(
+                            ErrorCode::ViewerInputNotLive,
+                            Phase::Execute,
+                            error.message,
+                        )),
+                    },
+                }
+            }
+            "shutdown" | "stop" => {
+                self.status.connected = false;
+                self.status.capture_ok = false;
+                self.stopping = true;
+                let persist = self.persist();
+                if let Err(error) = persist {
+                    return error_json(&error);
+                }
+                json!({"ok": true, "stopping": true, "generation": self.status.generation})
+            }
+            other => error_json(
+                &Self::error(
+                    ErrorCode::RequestUnknownOp,
+                    Phase::Viewer,
+                    format!("unknown viewer op '{other}'"),
+                )
+                .with_details(json!({"op": other})),
+            ),
+        }
+    }
+
+    fn tainted_error_with(&self, code: ErrorCode) -> StageError {
+        let mut error = self.tainted_error();
+        error.code = code;
+        error
+    }
+}
+
+fn error_json(error: &StageError) -> Value {
+    json!({
+        "ok": false,
+        "code": error.code.as_str(),
+        "message": error.message,
+        "details": error.details,
+    })
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
+/// Owns a bound viewer control socket and the serving thread.
+pub struct ViewerServer {
+    config: ViewerConfig,
+    transport: Box<dyn ViewerTransport>,
+}
+
+impl ViewerServer {
+    pub fn new(config: ViewerConfig, transport: Box<dyn ViewerTransport>) -> Self {
+        Self { config, transport }
+    }
+
+    /// Bind the control socket, publish state metadata and start serving.
+    pub fn start(self) -> Result<RunningViewer, StageError> {
+        let socket_path = self.config.socket_path.clone();
+        let parent = socket_path
+            .parent()
+            .ok_or_else(|| {
+                StageError::new(
+                    ErrorCode::ConfigUsageInvalid,
+                    Phase::Viewer,
+                    "viewer socket path has no parent directory",
+                )
+            })?
+            .to_path_buf();
+        stage_platform::store::ensure_private_dir(&parent)?;
+        let owner_uid = stage_platform::unix::current_uid()?;
+        if let Some(existing) = stage_platform::unix::socket_identity(&socket_path)? {
+            if existing.uid != owner_uid {
+                return Err(StageError::new(
+                    ErrorCode::PolicyPeerDenied,
+                    Phase::Viewer,
+                    format!(
+                        "refusing to replace viewer socket {} owned by uid {} (current uid {owner_uid})",
+                        socket_path.display(),
+                        existing.uid
+                    ),
+                ));
+            }
+            match UnixStream::connect(&socket_path) {
+                Ok(_) => {
+                    return Err(StageError::new(
+                        ErrorCode::DaemonBusy,
+                        Phase::Viewer,
+                        format!(
+                            "another viewer already listens on {}",
+                            socket_path.display()
+                        ),
+                    ));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
+                    stage_platform::store::remove_file_if_exists(&socket_path)?;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(StageError::new(
+                        ErrorCode::HostIoError,
+                        Phase::Viewer,
+                        format!(
+                            "cannot verify existing viewer socket {}: {error}",
+                            socket_path.display()
+                        ),
+                    ));
+                }
+            }
+        }
+        let listener = UnixListener::bind(&socket_path).map_err(|error| {
+            StageError::new(
+                ErrorCode::HostIoError,
+                Phase::Viewer,
+                format!("bind viewer socket {}: {error}", socket_path.display()),
+            )
+        })?;
+        stage_platform::unix::set_file_permissions(&socket_path, 0o600)?;
+        let status = ViewerStatus {
+            generation: self.config.generation,
+            stage: self.config.stage.clone(),
+            login_epoch: self.config.login_epoch,
+            owner_pid: std::process::id(),
+            connected: self.transport.is_alive(),
+            capture_ok: false,
+            connected_since: self.config.connected_since,
+            tainted: None,
+            captures: 0,
+            inputs: 0,
+        };
+        let inner = ViewerInner {
+            status,
+            config: self.config,
+            transport: self.transport,
+            stopping: false,
+        };
+        if let Err(error) = inner.persist() {
+            stage_core::error::best_effort(
+                stage_platform::store::remove_file_if_exists(&socket_path),
+                "viewerd.start_cleanup_socket",
+            );
+            return Err(error);
+        }
+        let shared = Arc::new(Mutex::new(inner));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_flag = shutdown.clone();
+        let thread_socket = socket_path.clone();
+        let worker = shared.clone();
+        let join = std::thread::Builder::new()
+            .name(String::from("stage-viewerd"))
+            .spawn(move || {
+                accept_loop(listener, worker, shutdown_flag);
+                cleanup_socket(&thread_socket);
+            })
+            .map_err(|error| {
+                cleanup_socket(&socket_path);
+                StageError::new(
+                    ErrorCode::HostIoError,
+                    Phase::Viewer,
+                    format!("spawn viewer control thread: {error}"),
+                )
+            })?;
+        Ok(RunningViewer {
+            socket_path,
+            join: Some(join),
+            shared,
+            shutdown,
+        })
+    }
+}
+
+fn cleanup_socket(path: &Path) {
+    stage_core::error::best_effort(
+        stage_platform::store::remove_file_if_exists(path),
+        "viewerd.cleanup_socket",
+    );
+}
+
+fn accept_loop(listener: UnixListener, state: Arc<Mutex<ViewerInner>>, shutdown: Arc<AtomicBool>) {
+    loop {
+        if shutdown.load(Ordering::SeqCst) {
+            break;
+        }
+        let stream = match listener.accept() {
+            Ok((stream, _)) => stream,
+            Err(_error) => {
+                if shutdown.load(Ordering::SeqCst) {
+                    break;
+                }
+                let mut guard = state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard.status.capture_ok = false;
+                guard.status.connected = false;
+                guard.status.tainted = Some(ErrorCode::ViewerDropped.as_str().to_owned());
+                stage_core::error::best_effort(guard.persist(), "viewerd.accept_loop_persist");
+                break;
+            }
+        };
+        serve_connection(stream, &state, &shutdown);
+        if shutdown.load(Ordering::SeqCst) {
+            break;
+        }
+    }
+}
+
+fn serve_connection(
+    stream: UnixStream,
+    state: &Arc<Mutex<ViewerInner>>,
+    shutdown: &Arc<AtomicBool>,
+) {
+    let Ok(read_stream) = stream.try_clone() else {
+        return;
+    };
+    let mut reader = BufReader::new(read_stream);
+    let mut writer = stream;
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let read = match reader.read_line(&mut line) {
+            Ok(read) => read,
+            Err(_) => break,
+        };
+        if read == 0 {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let response = match serde_json::from_str::<Value>(trimmed) {
+            Ok(request) => {
+                let mut guard = state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let response = guard.handle(&request);
+                let stopping = guard.stopping;
+                drop(guard);
+                if stopping {
+                    shutdown.store(true, Ordering::SeqCst);
+                }
+                response
+            }
+            Err(error) => error_json(&StageError::new(
+                ErrorCode::RequestInvalid,
+                Phase::Viewer,
+                format!("invalid viewer request JSON: {error}"),
+            )),
+        };
+        if let Ok(text) = serde_json::to_string(&response) {
+            if writer.write_all(text.as_bytes()).is_err() {
+                break;
+            }
+            if writer.write_all(b"\n").is_err() || writer.flush().is_err() {
+                break;
+            }
+        }
+        if shutdown.load(Ordering::SeqCst) {
+            break;
+        }
+    }
+}
+
+/// Running viewer server handle; keeps socket/metadata available until shut down.
+pub struct RunningViewer {
+    socket_path: PathBuf,
+    join: Option<JoinHandle<()>>,
+    shared: Arc<Mutex<ViewerInner>>,
+    shutdown: Arc<AtomicBool>,
+}
+
+impl RunningViewer {
+    pub fn socket_path(&self) -> &Path {
+        &self.socket_path
+    }
+
+    pub fn metadata_path(&self) -> PathBuf {
+        self.shared
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .config
+            .metadata_path
+            .clone()
+    }
+
+    pub fn status(&self) -> ViewerStatus {
+        self.shared
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .status
+            .clone()
+    }
+
+    pub fn shutdown(mut self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        stage_core::error::best_effort(
+            UnixStream::connect(&self.socket_path),
+            "viewerd.shutdown_wake",
+        );
+        self.join_thread();
+    }
+
+    /// Wait until the viewer stops (for example after a `shutdown` control request).
+    pub fn wait(mut self) {
+        self.join_thread();
+    }
+
+    fn join_thread(&mut self) {
+        if let Some(join) = self.join.take() {
+            stage_core::error::best_effort(join.join().map_err(|_| ()), "viewerd.join");
+        }
+        cleanup_socket(&self.socket_path);
+    }
+}

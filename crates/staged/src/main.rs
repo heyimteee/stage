@@ -10,7 +10,6 @@ use std::sync::Arc;
 
 use stage_core::api::Limits;
 use stage_core::error::{ErrorCode, Phase, StageError};
-#[cfg(feature = "fake-backend")]
 use stage_core::mode::ModeId;
 #[cfg(feature = "fake-backend")]
 use stage_engine::platform::PlatformBundle;
@@ -77,6 +76,26 @@ fn fake_factory(clock: Arc<dyn Clock>) -> Result<PlatformFactory, StageError> {
     }
 }
 
+fn macos_factory(clock: Arc<dyn Clock>) -> Result<PlatformFactory, StageError> {
+    if !cfg!(target_os = "macos") {
+        return Err(startup_error(
+            ErrorCode::CapabilityModeUnavailable,
+            "the macOS platform backend is only available on macOS; Linux uses the deterministic fake backend",
+        ));
+    }
+    let roots = EngineRoots::from_env();
+    let platform = Arc::new(stage_macos::MacPlatform::from_env(roots, clock)?);
+    Ok(Arc::new(move |mode| {
+        if mode != ModeId::Twin {
+            return Err(startup_error(
+                ErrorCode::CapabilityModeUnavailable,
+                format!("macOS backend currently provides the twin mode, not '{mode}'"),
+            ));
+        }
+        Ok(platform.bundle())
+    }))
+}
+
 fn build_config(cli: &Cli) -> DaemonConfig {
     let mut config = DaemonConfig::default();
     config.limits = Limits {
@@ -114,6 +133,7 @@ fn run(cli: Cli) -> Result<(), StageError> {
     let backend = cli.backend.as_deref().unwrap_or("");
     let factory = match backend {
         "fake" => fake_factory(clock.clone())?,
+        "macos" => macos_factory(clock.clone())?,
         "" => {
             return Err(startup_error(
                 ErrorCode::CapabilityModeUnavailable,

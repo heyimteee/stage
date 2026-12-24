@@ -379,6 +379,16 @@ pub trait ViewerDriver: Send + Sync {
     fn start(&self, ctx: &OpContext, session: &SessionBinding)
         -> Result<ViewerBinding, StageError>;
     fn verify_ready(&self, ctx: &OpContext, viewer: &ViewerBinding) -> Result<(), StageError>;
+    /// Re-attach to an existing viewer generation after a daemon restart. The default performs a
+    /// single readiness probe; real viewers may use the grace window to wait for their socket.
+    fn reattach(
+        &self,
+        ctx: &OpContext,
+        viewer: &ViewerBinding,
+        _grace_ms: u64,
+    ) -> Result<bool, StageError> {
+        self.verify_ready(ctx, viewer).map(|()| true)
+    }
     fn capture(
         &self,
         ctx: &OpContext,
@@ -441,6 +451,10 @@ pub trait ModeBackend: Send + Sync {
         ctx: &stage_core::error::RunContext,
         environment: &EnvironmentMetadata,
     ) -> Result<ModeMetadata, StageError>;
+    /// Optional read-only host probes recorded with a lifecycle outcome (console/machine state).
+    fn lifecycle_probes(&self, _ctx: &OpContext) -> Result<Option<serde_json::Value>, StageError> {
+        Ok(None)
+    }
 }
 
 pub trait PlatformInfo: Send + Sync {

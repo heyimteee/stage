@@ -3805,6 +3805,8 @@ enum MatrixScenario {
     FinalizerDropped,
     LifecycleUp,
     LifecycleDown,
+    ViewerTaint,
+    ViewerReattachTaint,
     MutationLedger,
     ApprovalsWal,
 }
@@ -3823,7 +3825,7 @@ impl MatrixScenario {
         MatrixScenario::CrashDuringRecovery,
         MatrixScenario::FinalizerDropped,
     ];
-    const ALL: [MatrixScenario; 15] = [
+    const ALL: [MatrixScenario; 17] = [
         MatrixScenario::Success,
         MatrixScenario::TestFail,
         MatrixScenario::CleanupFail,
@@ -3837,6 +3839,8 @@ impl MatrixScenario {
         MatrixScenario::FinalizerDropped,
         MatrixScenario::LifecycleUp,
         MatrixScenario::LifecycleDown,
+        MatrixScenario::ViewerTaint,
+        MatrixScenario::ViewerReattachTaint,
         MatrixScenario::MutationLedger,
         MatrixScenario::ApprovalsWal,
     ];
@@ -3855,13 +3859,18 @@ impl MatrixScenario {
             MatrixScenario::FinalizerDropped => "finalizer_dropped",
             MatrixScenario::LifecycleUp => "lifecycle_up",
             MatrixScenario::LifecycleDown => "lifecycle_down",
+            MatrixScenario::ViewerTaint => "viewer_taint",
+            MatrixScenario::ViewerReattachTaint => "viewer_reattach_taint",
             MatrixScenario::MutationLedger => "mutation_ledger",
             MatrixScenario::ApprovalsWal => "approvals_wal",
         }
     }
     fn family(self) -> MatrixFamily {
         match self {
-            MatrixScenario::LifecycleUp | MatrixScenario::LifecycleDown => MatrixFamily::Lifecycle,
+            MatrixScenario::LifecycleUp
+            | MatrixScenario::LifecycleDown
+            | MatrixScenario::ViewerTaint
+            | MatrixScenario::ViewerReattachTaint => MatrixFamily::Lifecycle,
             MatrixScenario::MutationLedger => MatrixFamily::MutationLedger,
             MatrixScenario::ApprovalsWal => MatrixFamily::ApprovalsWal,
             _ => MatrixFamily::RunRecovery,
@@ -4051,7 +4060,12 @@ fn matrix_fixture_tracked(
             scenario.name()
         );
     }
-    if scenario == MatrixScenario::LifecycleDown {
+    if matches!(
+        scenario,
+        MatrixScenario::LifecycleDown
+            | MatrixScenario::ViewerTaint
+            | MatrixScenario::ViewerReattachTaint
+    ) {
         let request = matrix_lifecycle_request(&format!("{}-setup-up", fixture.run_id), "setup-up");
         let outcome = Engine::new(fixture.roots.clone(), fixture.platform.bundle())
             .lifecycle_up(&request)
@@ -4059,8 +4073,11 @@ fn matrix_fixture_tracked(
         assert_eq!(
             outcome.state,
             stage_core::lifecycle::StageState::Ready,
-            "lifecycle down setup failed"
+            "lifecycle setup failed"
         );
+    }
+    if scenario == MatrixScenario::ViewerReattachTaint {
+        fixture.platform.force_residual(false, false, true);
     }
     fixture
 }
@@ -4073,6 +4090,7 @@ enum MatrixActionResult {
     Run(Result<stage_engine::engine::RunOutcome, stage_core::error::StageError>),
     Recover(Result<stage_engine::engine::RecoveryReport, stage_core::error::StageError>),
     Lifecycle(Result<stage_engine::engine::LifecycleOutcome, stage_core::error::StageError>),
+    Capture(Result<(), stage_core::error::StageError>),
     Mutation(Result<(), stage_core::error::StageError>),
     Approvals(Result<(), stage_core::error::StageError>),
 }
@@ -4197,6 +4215,26 @@ fn matrix_action_result(
                 None => run(),
             };
             MatrixActionResult::Lifecycle(result)
+        }
+        MatrixScenario::ViewerTaint => {
+            fixture.platform.set_faults(stage_testkit::FakeFaults {
+                fail_viewer_capture: true,
+                ..stage_testkit::FakeFaults::default()
+            });
+            let engine = Engine::new(fixture.roots.clone(), fixture.platform.bundle());
+            let run = || engine.capture_viewer("demo", "screenshot").map(|_| ());
+            let result = match hook {
+                Some(hook) => stage_core::durable::with_observer(Some(hook), run),
+                None => run(),
+            };
+            MatrixActionResult::Capture(result)
+        }
+        MatrixScenario::ViewerReattachTaint => {
+            let mut engine = Engine::new(fixture.roots.clone(), fixture.platform.bundle());
+            if let Some(hook) = hook {
+                engine = engine.with_durable_write_hook(hook);
+            }
+            MatrixActionResult::Recover(engine.recover(now + 1000, 600))
         }
         MatrixScenario::MutationLedger => {
             let journal = Journal::new(fixture.roots.journal_path());
@@ -4930,6 +4968,8 @@ fn matrix_action_errors(action: &MatrixActionResult) -> Vec<stage_core::error::S
         MatrixActionResult::Recover(Err(error)) => vec![error.clone()],
         MatrixActionResult::Lifecycle(Ok(_)) => Vec::new(),
         MatrixActionResult::Lifecycle(Err(error)) => vec![error.clone()],
+        MatrixActionResult::Capture(Ok(())) => Vec::new(),
+        MatrixActionResult::Capture(Err(error)) => vec![error.clone()],
         MatrixActionResult::Mutation(Ok(())) => Vec::new(),
         MatrixActionResult::Mutation(Err(error)) => vec![error.clone()],
         MatrixActionResult::Approvals(Ok(())) => Vec::new(),

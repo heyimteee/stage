@@ -24,6 +24,7 @@ stage-engine = { path = "../stage-engine" }
 staged = { path = "../staged" }
 stage-project = { path = "../stage-project" }
 stage-rfb = { path = "../stage-rfb" }
+stage-macos = { path = "../stage-macos" }
 stage-testkit = { path = "../stage-testkit", optional = true }
 serde_json = "1"
 anyhow = "1"

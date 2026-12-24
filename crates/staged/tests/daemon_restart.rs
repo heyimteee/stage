@@ -271,3 +271,107 @@ tests:
     let _ignored = fs::set_permissions(&root, fs::Permissions::from_mode(0o700));
     stage_testkit::cleanup_temp_root(&root);
 }
+
+#[test]
+fn daemon_restart_reattach_or_taints_viewer_and_requires_reset() {
+    let root = temp_root("viewer-restart");
+    let socket = root.join("runtime/control.sock");
+    let mut child = spawn_staged(&root, &socket);
+    let up = call(
+        &socket,
+        json!({
+            "op": "stages.up",
+            "id": "up-1",
+            "owner": "agent-a",
+            "params": {"stage": "demo", "mode": "twin"},
+        }),
+    );
+    assert_eq!(up["ok"], true, "{up}");
+    assert_eq!(up["result"]["state"], "ready");
+    child.kill().unwrap();
+    let _ignored = child.wait();
+
+    let mut child2 = spawn_staged(&root, &socket);
+    let shown = call(
+        &socket,
+        json!({"op": "stages.show", "id": "show", "params": {"stage": "demo"}}),
+    );
+    assert_eq!(shown["ok"], true, "{shown}");
+    // The deterministic fake viewer is not re-attached across processes, so recovery must taint.
+    assert_eq!(shown["result"]["state"], "failed", "{shown}");
+    let taint = shown["result"]["session"]["taint"]
+        .as_array()
+        .expect("taint array");
+    assert!(
+        taint.iter().any(|item| item == "viewer.dropped"),
+        "expected viewer.dropped taint: {shown}"
+    );
+    let events = call(
+        &socket,
+        json!({"op": "events.list", "id": "events", "params": {}}),
+    );
+    let types: Vec<&str> = events["result"]["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|event| event["type"].as_str())
+        .collect();
+    assert!(
+        types.contains(&"session.tainted") || types.contains(&"daemon.restarted"),
+        "{types:?}"
+    );
+    let health = call(
+        &socket,
+        json!({"op": "daemon.health", "id": "health", "params": {}}),
+    );
+    assert_eq!(health["ok"], true, "{health}");
+    assert_eq!(health["result"]["session"]["present"], false);
+    assert_eq!(health["result"]["viewer"]["connected"], false);
+    assert_eq!(
+        health["result"]["session"]["tainted"][0], "viewer.dropped",
+        "{health}"
+    );
+
+    // Tainted sessions require down/reset before the next up; down clears taint after verification.
+    let up_blocked = call(
+        &socket,
+        json!({
+            "op": "stages.up",
+            "id": "up-blocked",
+            "owner": "agent-a",
+            "params": {"stage": "demo", "mode": "twin"},
+        }),
+    );
+    assert_eq!(up_blocked["ok"], false, "{up_blocked}");
+    assert_eq!(
+        up_blocked["errors"][0]["code"], "session.tainted",
+        "{up_blocked}"
+    );
+    let down = call(
+        &socket,
+        json!({
+            "op": "stages.down",
+            "id": "down-1",
+            "owner": "agent-a",
+            "params": {"stage": "demo"},
+        }),
+    );
+    assert_eq!(down["ok"], true, "{down}");
+    assert_eq!(down["result"]["state"], "down", "{down}");
+    assert_eq!(down["result"]["cleanup"]["status"], "clean", "{down}");
+    let up2 = call(
+        &socket,
+        json!({
+            "op": "stages.up",
+            "id": "up-2",
+            "owner": "agent-a",
+            "params": {"stage": "demo", "mode": "twin"},
+        }),
+    );
+    assert_eq!(up2["ok"], true, "{up2}");
+    assert_eq!(up2["result"]["state"], "ready");
+    let _ignored = child2.kill();
+    let _ignored = child2.wait();
+    let _ignored = fs::set_permissions(&root, fs::Permissions::from_mode(0o700));
+    stage_testkit::cleanup_temp_root(&root);
+}

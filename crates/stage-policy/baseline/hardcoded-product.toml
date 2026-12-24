@@ -99,16 +99,6 @@ pattern = "glance"
 count = 16
 
 [[finding]]
-path = "crates/stage-helper/src/main.rs"
-pattern = "com.heyimteee.stage"
-count = 1
-
-[[finding]]
-path = "crates/stage-helper/src/main.rs"
-pattern = "com.heyimteee.stage.profile"
-count = 1
-
-[[finding]]
 path = "crates/stage/src/main.rs"
 pattern = "glance"
 count = 6

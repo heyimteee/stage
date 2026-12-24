@@ -54,6 +54,7 @@ use stage_core::stagefile::{
     LoadedStagefile, OverrideSource, PlanOptions, PlanOverride, StagefileError,
 };
 use stage_core::{job, mac, Config};
+use stage_macos::ProcessRunner;
 
 mod client;
 mod sip;
@@ -381,6 +382,23 @@ enum Cmd {
         #[arg(long)]
         detach: bool,
     },
+    /// Provision local setup artifacts: per-user daemon LaunchAgent or stage account
+    Setup {
+        #[command(subcommand)]
+        action: SetupCmd,
+    },
+    /// Opt-in lab-Mac acceptance selftest: provision(verify) -> up -> shot -> input -> down
+    Selftest {
+        /// Explicit opt-in required to run acceptance side effects
+        #[arg(long)]
+        enable_selftest: bool,
+        /// Stage name to use (defaults to host config / manifest name)
+        #[arg(long)]
+        stage: Option<String>,
+        /// Mode to exercise (lab acceptance requires twin)
+        #[arg(long, default_value = "twin")]
+        mode: String,
+    },
     /// Legacy hidden alias for the local staged daemon
     #[command(hide = true)]
     Daemon {
@@ -406,12 +424,93 @@ enum Cmd {
 }
 
 #[derive(Subcommand)]
+enum SetupCmd {
+    /// Install, plan or remove the per-user `staged` LaunchAgent
+    Daemon {
+        /// Render the exact plan without executing (dry-run)
+        #[arg(long)]
+        plan: bool,
+        /// Alias for --plan
+        #[arg(long)]
+        dry_run: bool,
+        /// Remove the LaunchAgent and socket plan
+        #[arg(long)]
+        uninstall: bool,
+        /// Remove artifacts from a failed install (rollback)
+        #[arg(long)]
+        rollback: bool,
+        /// Launchd label (from config/env when omitted)
+        #[arg(long)]
+        label: Option<String>,
+        /// Backend passed to `staged`
+        #[arg(long)]
+        backend: Option<String>,
+        /// Path to the staged binary
+        #[arg(long)]
+        program: Option<PathBuf>,
+        /// Control socket path
+        #[arg(long)]
+        socket: Option<PathBuf>,
+        /// LaunchAgents directory override
+        #[arg(long)]
+        launch_agents_dir: Option<PathBuf>,
+    },
+    /// Provision, plan, verify or remove the stage account and golden home via helper plans
+    Account {
+        /// Render the exact helper steps without executing (dry-run)
+        #[arg(long)]
+        plan: bool,
+        /// Alias for --plan
+        #[arg(long)]
+        dry_run: bool,
+        /// Remove/rollback the stage account (requires helper approval)
+        #[arg(long)]
+        uninstall: bool,
+        /// Roll back a failed provision by removing the created account
+        #[arg(long)]
+        rollback: bool,
+        #[arg(long)]
+        account: Option<String>,
+        #[arg(long)]
+        uid: Option<u32>,
+        #[arg(long)]
+        full_name: Option<String>,
+        #[arg(long)]
+        profile_hash: Option<String>,
+        #[arg(long)]
+        golden_tag: Option<String>,
+        #[arg(long = "disable-label")]
+        disable_label: Vec<String>,
+        #[arg(long)]
+        console_account: Option<String>,
+        #[arg(long)]
+        console_uid: Option<u32>,
+        #[arg(long)]
+        approvals_file: Option<PathBuf>,
+        #[arg(long)]
+        approval_id: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
 enum HelperCmd {
     /// Plan one narrow helper operation and print shell-free argv
     Plan {
         #[arg(
             long,
-            value_parser = ["create", "remove", "seed-golden", "reset-home", "firewall", "tcc"]
+            value_parser = [
+                "create",
+                "remove",
+                "seed-golden",
+                "reset-home",
+                "verify-account",
+                "verify-golden",
+                "snapshot-baseline",
+                "restore-baseline",
+                "verify-baseline",
+                "firewall",
+                "tcc"
+            ]
         )]
         op: String,
         #[arg(long)]
@@ -3226,6 +3325,8 @@ fn command_operation(cmd: &Cmd) -> &'static str {
         Cmd::Lock { .. } => "stage.lock",
         Cmd::Test { .. } => "stage.test",
         Cmd::Doctor { .. } => "stage.doctor",
+        Cmd::Setup { .. } => "stage.setup",
+        Cmd::Selftest { .. } => "stage.selftest",
         _ => "stage",
     }
 }
@@ -3668,10 +3769,17 @@ fn try_daemon_command(cli: &Cli) -> Result<Option<i32>> {
             let value = client.call("daemon.health", json!({}));
             Ok(Some(print_daemon_response(cli, value, |result| {
                 format!(
-                    "daemon {} pid={} uptime={}s",
+                    "daemon {} pid={} uptime={}s viewer={} connected={} session={} tainted={}",
                     result["status"].as_str().unwrap_or("unknown"),
                     result["pid"].as_u64().unwrap_or(0),
-                    result["uptime_s"].as_u64().unwrap_or(0)
+                    result["uptime_s"].as_u64().unwrap_or(0),
+                    result["viewer"]["wanted"].as_bool().unwrap_or(false),
+                    result["viewer"]["connected"].as_bool().unwrap_or(false),
+                    result["session"]["state"].as_str().unwrap_or("unknown"),
+                    result["session"]["tainted"]
+                        .as_array()
+                        .map(|items| items.len())
+                        .unwrap_or(0)
                 )
             })))
         }
@@ -3989,6 +4097,878 @@ fn run_staged_alias(cli: &Cli) -> Result<i32> {
     Ok(status.code().unwrap_or(5))
 }
 
+fn setup_error(code: ErrorCode, message: impl Into<String>) -> StageError {
+    StageError::new(code, Phase::Plan, message)
+}
+
+fn now_unix_u64() -> u64 {
+    now().max(0) as u64
+}
+
+fn setup_runner() -> stage_macos::SystemProcessRunner {
+    let clock: std::sync::Arc<dyn stage_engine::platform::Clock> =
+        std::sync::Arc::new(stage_engine::platform::SystemClock);
+    stage_macos::SystemProcessRunner::new(clock)
+}
+
+#[expect(clippy::result_large_err, reason = "stage error envelope is shared")]
+fn plan_value(plan: &stage_macos::SetupPlan) -> std::result::Result<Value, StageError> {
+    serde_json::to_value(plan).map_err(|error| {
+        setup_error(
+            ErrorCode::HarnessInternalError,
+            format!("serialize setup plan: {error}"),
+        )
+    })
+}
+
+fn default_home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
+#[expect(clippy::result_large_err, reason = "stage error envelope is shared")]
+fn setup_account_inputs(
+    cli: &Cli,
+    action: &SetupCmd,
+) -> std::result::Result<(stage_macos::AccountPlanInputs, PathBuf), StageError> {
+    let SetupCmd::Account {
+        account,
+        uid,
+        full_name,
+        profile_hash,
+        golden_tag,
+        disable_label,
+        console_account,
+        console_uid,
+        approvals_file,
+        approval_id,
+        uninstall,
+        rollback,
+        ..
+    } = action
+    else {
+        return Err(setup_error(
+            ErrorCode::HarnessInternalError,
+            "account inputs requested for non-account setup",
+        ));
+    };
+    let explicit_config = cli.config.is_some() || std::env::var_os("STAGE_CONFIG").is_some();
+    let config = match stage_platform::config::load(cli.config.as_deref()) {
+        Ok(cfg) => Some(cfg),
+        Err(_) if !explicit_config => None,
+        Err(error) => {
+            return Err(setup_error(
+                ErrorCode::ConfigInvalidToml,
+                format!("load host config: {error}"),
+            ))
+        }
+    };
+    let account_name = account
+        .clone()
+        .or_else(|| config.as_ref().map(|cfg| cfg.stage.account.clone()))
+        .ok_or_else(|| {
+            setup_error(
+                ErrorCode::ConfigUsageInvalid,
+                "stage setup account requires --account or a host config with [stage].account",
+            )
+        })?;
+    let account_uid = uid
+        .or_else(|| config.as_ref().map(|cfg| cfg.stage.uid))
+        .ok_or_else(|| {
+            setup_error(
+                ErrorCode::ConfigUsageInvalid,
+                "stage setup account requires --uid or a host config with [stage].uid",
+            )
+        })?;
+    let profile = profile_hash
+        .clone()
+        .or_else(|| {
+            std::env::var("STAGE_PROFILE_HASH")
+                .ok()
+                .filter(|value| !value.is_empty())
+        })
+        .unwrap_or_else(|| format!("stage-default-{account_uid}"));
+    let golden = golden_tag
+        .clone()
+        .or_else(|| {
+            std::env::var("STAGE_GOLDEN_HOME_TAG")
+                .ok()
+                .filter(|value| !value.is_empty())
+        })
+        .unwrap_or_else(|| format!("golden-{profile}"));
+    let labels = if disable_label.is_empty() {
+        std::env::var("STAGE_PRELOGIN_DISABLE_LABELS")
+            .map(|text| {
+                text.split(',')
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default()
+    } else {
+        disable_label.clone()
+    };
+    let console_name = console_account
+        .clone()
+        .or_else(|| {
+            std::env::var("STAGE_CONSOLE_ACCOUNT")
+                .ok()
+                .filter(|value| !value.is_empty())
+        })
+        .or_else(|| config.as_ref().map(|cfg| cfg.mac.console_user.clone()));
+    let parsed_console_uid = match console_uid {
+        Some(value) => Some(*value),
+        None => std::env::var("STAGE_CONSOLE_UID")
+            .ok()
+            .and_then(|value| value.parse::<u32>().ok()),
+    };
+    let console = match (console_name, parsed_console_uid) {
+        (Some(account), Some(uid)) => Some(stage_core::helper::ConsoleIdentity { account, uid }),
+        (Some(account), None) => Some(stage_core::helper::ConsoleIdentity { account, uid: 0 }),
+        (None, Some(uid)) => Some(stage_core::helper::ConsoleIdentity {
+            account: String::new(),
+            uid,
+        }),
+        (None, None) => None,
+    };
+    let helper_binary = std::env::var_os("STAGE_HELPER_BIN")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/Library/PrivilegedHelperTools/stage-helper"));
+    let plan_action = if *uninstall {
+        stage_macos::plan::PlanAction::Uninstall
+    } else if *rollback {
+        stage_macos::plan::PlanAction::Rollback
+    } else {
+        stage_macos::plan::PlanAction::Setup
+    };
+    let inputs = stage_macos::AccountPlanInputs {
+        account: account_name.clone(),
+        uid: account_uid,
+        full_name: full_name
+            .clone()
+            .unwrap_or_else(|| format!("Stage Account {account_name}")),
+        profile_hash: profile.clone(),
+        golden_home_tag: golden.clone(),
+        prelogin_disable_labels: labels,
+        console,
+        helper_binary: helper_binary.clone(),
+        approvals_file: approvals_file.clone(),
+        approval_id: approval_id.clone(),
+        now_unix: now_unix_u64(),
+        action: plan_action,
+    };
+    Ok((inputs, helper_binary))
+}
+
+#[expect(clippy::result_large_err, reason = "stage error envelope is shared")]
+fn execute_helper_plans(
+    plan: &stage_macos::SetupPlan,
+    helper_binary: &Path,
+    approvals_file: Option<&Path>,
+    approval_id: Option<&str>,
+) -> std::result::Result<Vec<Value>, StageError> {
+    let runner = setup_runner();
+    let mut results = Vec::new();
+    for helper_plan in &plan.helper_plans {
+        let mut argv = helper_plan.argv.clone();
+        if let Some(first) = argv.first_mut() {
+            *first = helper_binary.to_string_lossy().into_owned();
+        }
+        let mut with_flags = vec![argv[0].clone()];
+        if let (Some(file), Some(id)) = (approvals_file, approval_id) {
+            with_flags.push(String::from("--approvals-file"));
+            with_flags.push(file.to_string_lossy().into_owned());
+            with_flags.push(String::from("--approval-id"));
+            with_flags.push(id.to_owned());
+        }
+        with_flags.push(String::from("--execute"));
+        with_flags.push(String::from("--json"));
+        with_flags.extend(argv.into_iter().skip(1));
+        let output = runner.run(&with_flags, 30_000)?;
+        if !output.success {
+            let parsed: Option<Value> = serde_json::from_str(output.stdout.trim()).ok();
+            let message = parsed
+                .as_ref()
+                .and_then(|value| value.get("error"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .unwrap_or_else(|| {
+                    if output.stderr.trim().is_empty() {
+                        format!("stage-helper exited with {:?}", output.exit_code)
+                    } else {
+                        output.stderr.trim().to_owned()
+                    }
+                });
+            let code = match output.exit_code {
+                Some(97) if message.contains("console user") => ErrorCode::PolicyConsoleUserTarget,
+                Some(97) if message.contains("protected") => ErrorCode::PolicyProtectedLabel,
+                Some(97) => ErrorCode::PolicyHelperOpUnapproved,
+                Some(98) => ErrorCode::TimeoutOperation,
+                _ => ErrorCode::HostCommandFailed,
+            };
+            let mut error = setup_error(code, message.clone());
+            error.details = json!({
+                "helper_exit_code": output.exit_code,
+                "helper_message": message,
+            });
+            return Err(error);
+        }
+        results.push(
+            serde_json::from_str::<Value>(output.stdout.trim())
+                .unwrap_or_else(|_| json!({"ok": true, "stdout": output.stdout.trim()})),
+        );
+    }
+    Ok(results)
+}
+
+#[expect(clippy::result_large_err, reason = "stage error envelope is shared")]
+fn run_setup_action(cli: &Cli, action: &SetupCmd) -> std::result::Result<Value, StageError> {
+    let dry_run = match action {
+        SetupCmd::Daemon { plan, dry_run, .. } | SetupCmd::Account { plan, dry_run, .. } => {
+            *plan || *dry_run
+        }
+    };
+    match action {
+        SetupCmd::Daemon {
+            uninstall,
+            rollback,
+            label,
+            backend,
+            program,
+            socket,
+            launch_agents_dir,
+            ..
+        } => {
+            if *uninstall && *rollback {
+                return Err(setup_error(
+                    ErrorCode::ConfigOptionConflict,
+                    "--uninstall and --rollback cannot be combined",
+                ));
+            }
+            let home = default_home_dir().ok_or_else(|| {
+                setup_error(
+                    ErrorCode::ConfigUsageInvalid,
+                    "HOME is required to resolve the per-user LaunchAgents directory",
+                )
+            })?;
+            let program_path = program.clone().unwrap_or_else(|| {
+                std::env::current_exe()
+                    .ok()
+                    .and_then(|exe| exe.parent().map(|dir| dir.join("staged")))
+                    .unwrap_or_else(|| PathBuf::from("staged"))
+            });
+            let agents_dir = launch_agents_dir
+                .clone()
+                .unwrap_or_else(|| home.join("Library/LaunchAgents"));
+            let inputs = stage_macos::DaemonPlanInputs {
+                label: label
+                    .clone()
+                    .or_else(|| {
+                        std::env::var("STAGE_LAUNCHD_LABEL")
+                            .ok()
+                            .filter(|value| !value.is_empty())
+                    })
+                    .unwrap_or_else(|| String::from("io.stage.staged")),
+                backend: backend.clone().unwrap_or_else(|| String::from("macos")),
+                program: program_path,
+                socket: socket
+                    .clone()
+                    .unwrap_or_else(stage_platform::paths::default_socket_path),
+                launch_agents_dir: agents_dir.clone(),
+                logs_dir: stage_engine::roots::EngineRoots::from_env()
+                    .state_root
+                    .join("logs"),
+                uid: stage_platform::unix::current_uid()?,
+                action: if *uninstall {
+                    stage_macos::plan::PlanAction::Uninstall
+                } else if *rollback {
+                    stage_macos::plan::PlanAction::Rollback
+                } else {
+                    stage_macos::plan::PlanAction::Setup
+                },
+            };
+            let plan = stage_macos::plan_daemon_setup(&inputs)?;
+            if dry_run {
+                return plan_value(&plan);
+            }
+            if !cfg!(target_os = "macos") {
+                return Err(setup_error(
+                    ErrorCode::CapabilityModeUnavailable,
+                    "stage setup daemon executes on macOS only; use --plan for a dry-run plan",
+                ));
+            }
+            let plist_path = agents_dir.join(format!("{}.plist", inputs.label));
+            if matches!(inputs.action, stage_macos::plan::PlanAction::Setup) {
+                let contents = plan
+                    .steps
+                    .iter()
+                    .find(|step| step.id == "write-launch-agent")
+                    .and_then(|step| step.file_contents.clone())
+                    .ok_or_else(|| {
+                        setup_error(
+                            ErrorCode::HarnessInvariantViolation,
+                            "daemon setup plan is missing the LaunchAgent plist content",
+                        )
+                    })?;
+                stage_platform::store::write_atomic_user(&plist_path, contents.as_bytes())?;
+            }
+            let runner = setup_runner();
+            let mut completed = Vec::new();
+            for step in &plan.steps {
+                if step.id == "write-launch-agent" {
+                    completed.push(json!({"id": step.id, "ok": true, "detail": "plist written"}));
+                    continue;
+                }
+                let output = runner.run(&step.argv, 15_000)?;
+                if !output.success && step.id != "verify-absent" {
+                    return Err(setup_error(
+                        ErrorCode::HostCommandFailed,
+                        format!(
+                            "setup step {} failed (exit {:?}): {}",
+                            step.id,
+                            output.exit_code,
+                            output.stderr.trim()
+                        ),
+                    ));
+                }
+                completed.push(json!({
+                    "id": step.id,
+                    "ok": output.success,
+                    "exit_code": output.exit_code,
+                }));
+            }
+            Ok(json!({
+                "plan": plan,
+                "executed": true,
+                "completed_steps": completed,
+            }))
+        }
+        SetupCmd::Account {
+            uninstall,
+            rollback,
+            approvals_file,
+            approval_id,
+            ..
+        } => {
+            if *uninstall && *rollback {
+                return Err(setup_error(
+                    ErrorCode::ConfigOptionConflict,
+                    "--uninstall and --rollback cannot be combined",
+                ));
+            }
+            let (inputs, helper_binary) = setup_account_inputs(cli, action)?;
+            let plan = stage_macos::plan_account_setup(&inputs)?;
+            if dry_run {
+                return plan_value(&plan);
+            }
+            if !cfg!(target_os = "macos") {
+                return Err(setup_error(
+                    ErrorCode::CapabilityModeUnavailable,
+                    "stage setup account executes on macOS only; use --plan for a dry-run plan",
+                ));
+            }
+            let helper_results = execute_helper_plans(
+                &plan,
+                &helper_binary,
+                approvals_file.as_deref(),
+                approval_id.as_deref(),
+            )?;
+            Ok(json!({
+                "plan": plan,
+                "executed": true,
+                "helper_results": helper_results,
+            }))
+        }
+    }
+}
+
+fn cmd_setup(cli: &Cli, action: &SetupCmd) -> i32 {
+    match run_setup_action(cli, action) {
+        Ok(result) => {
+            let envelope = ErrorEnvelope::success(
+                deterministic_ctx("stage.setup", None),
+                result,
+                CleanupReport::not_required(),
+            );
+            print_envelope(cli, &envelope, |value| {
+                let kind = value["kind"].as_str().unwrap_or("setup");
+                let action = value["action"].as_str().unwrap_or("setup");
+                let steps = value["steps"].as_array().map(Vec::len).unwrap_or(0);
+                format!("{kind} {action} plan: {steps} step(s)")
+            })
+        }
+        Err(error) => {
+            let envelope = failure_envelope("stage.setup", None, vec![error], None);
+            print_envelope(cli, &envelope, |_| String::new())
+        }
+    }
+}
+
+fn daemon_errors(response: &Value) -> Vec<StageError> {
+    if let Some(errors) = response.get("errors").and_then(Value::as_array) {
+        let parsed: Vec<StageError> = errors
+            .iter()
+            .filter_map(|value| serde_json::from_value::<StageError>(value.clone()).ok())
+            .collect();
+        if !parsed.is_empty() {
+            return parsed;
+        }
+        if let Some(first) = errors.first() {
+            let code = first
+                .get("code")
+                .and_then(Value::as_str)
+                .and_then(ErrorCode::from_code)
+                .unwrap_or(ErrorCode::HarnessInternalError);
+            let message = first
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("daemon operation failed")
+                .to_owned();
+            return vec![StageError::new(code, Phase::Report, message)];
+        }
+    }
+    vec![StageError::new(
+        ErrorCode::HarnessInternalError,
+        Phase::Report,
+        "daemon operation failed without a canonical error",
+    )]
+}
+
+#[expect(clippy::result_large_err, reason = "stage error envelope is shared")]
+#[cfg(target_os = "macos")]
+fn selftest_machine_snapshot() -> std::result::Result<Value, StageError> {
+    let runner = setup_runner();
+    let run = |argv: &[&str]| -> std::result::Result<String, StageError> {
+        let owned: Vec<String> = argv.iter().map(|arg| (*arg).to_owned()).collect();
+        let output = runner.run(&owned, 5_000)?;
+        if !output.success {
+            return Err(StageError::new(
+                ErrorCode::HostCommandFailed,
+                Phase::Preflight,
+                format!("read-only probe '{}' failed", argv.join(" ")),
+            ));
+        }
+        Ok(output.stdout.trim().to_owned())
+    };
+    let console_uid = run(&["/usr/bin/stat", "-f", "%u", "/dev/console"])?
+        .parse::<u32>()
+        .map_err(|_| {
+            StageError::new(
+                ErrorCode::HarnessInvariantViolation,
+                Phase::Preflight,
+                "console uid probe returned non-numeric output",
+            )
+        })?;
+    let console_account = run(&["/usr/bin/stat", "-f", "%Su", "/dev/console"])?;
+    let machine_model = run(&["/usr/sbin/sysctl", "-n", "hw.model"])?;
+    let power = run(&["/usr/bin/pmset", "-g", "custom"])?;
+    Ok(json!({
+        "schema_version": 1,
+        "source": "host_probe",
+        "console_uid": console_uid,
+        "console_account_sha256": stage_core::evidence_v2::sha256_hex(console_account.as_bytes()),
+        "machine_model": machine_model,
+        "power_settings_sha256": stage_core::evidence_v2::sha256_hex(power.as_bytes()),
+    }))
+}
+
+fn selftest_verify_provision(stage: &str) -> std::result::Result<Value, StageError> {
+    #[cfg(target_os = "macos")]
+    {
+        let roots = stage_engine::roots::EngineRoots::from_env();
+        let clock: std::sync::Arc<dyn stage_engine::platform::Clock> =
+            std::sync::Arc::new(stage_engine::platform::SystemClock);
+        let platform = stage_macos::MacPlatform::from_env(roots, clock)?;
+        let run_root = platform.roots().run_root("selftest-verify")?;
+        let ctx = stage_engine::platform::OpContext::new(
+            "selftest-verify",
+            "selftest-verify",
+            stage,
+            ModeId::Twin,
+            run_root,
+        );
+        let account = platform.account().verify_account(&ctx)?;
+        let mut result = json!({
+            "account": account.account,
+            "uid": account.uid,
+            "verified": account.verified,
+        });
+        if let Some(tag) = platform.config().golden_home_tag.clone() {
+            let op = HelperOp::VerifyGoldenHome {
+                account: platform.config().account.clone(),
+                uid: platform.config().uid,
+                golden_home_tag: tag,
+            };
+            let verified = platform.helper().invoke_op(&op, Phase::Preflight)?;
+            result["golden_home_verified"] = json!(verified.ok);
+        }
+        Ok(result)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _stage = stage;
+        Err(StageError::new(
+            ErrorCode::CapabilityModeUnavailable,
+            Phase::Preflight,
+            "selftest provisioning verification requires the real macOS backend",
+        ))
+    }
+}
+
+fn selftest_failure(cli: &Cli, mode: &str, errors: Vec<StageError>, partial: Value) -> i32 {
+    let envelope = failure_envelope(
+        "stage.selftest",
+        Some(mode.to_owned()),
+        errors,
+        Some(partial),
+    );
+    print_envelope(cli, &envelope, |_| String::new())
+}
+
+fn selftest_record_step(partial: &mut Value, step: Value) {
+    if let Some(steps) = partial["steps"].as_array_mut() {
+        steps.push(step);
+    }
+}
+
+fn run_selftest(cli: &Cli, enable: bool, stage_arg: Option<&str>, mode_text: &str) -> i32 {
+    let enabled = enable
+        || matches!(
+            std::env::var("STAGE_SELFTEST_ENABLED").as_deref(),
+            Ok("1") | Ok("true")
+        );
+    if !enabled {
+        let mut error = StageError::new(
+            ErrorCode::PolicyApprovalRequired,
+            Phase::Preflight,
+            "lab acceptance selftest is opt-in and refused unless explicitly enabled with --enable-selftest",
+        );
+        error.details = json!({"requires": "--enable-selftest", "side_effects": true});
+        return selftest_failure(cli, mode_text, vec![error], Value::Null);
+    }
+    let mode = match mode_text.parse::<ModeId>() {
+        Ok(mode) => mode,
+        Err(error) => {
+            return selftest_failure(
+                cli,
+                mode_text,
+                vec![StageError::new(
+                    ErrorCode::ConfigModeUnknown,
+                    Phase::Parse,
+                    error,
+                )],
+                Value::Null,
+            )
+        }
+    };
+    if mode != ModeId::Twin {
+        return selftest_failure(
+            cli,
+            mode_text,
+            vec![StageError::new(
+                ErrorCode::ConfigModeIncompatibleOption,
+                Phase::Plan,
+                "lab acceptance selftest exercises the twin mode lifecycle",
+            )],
+            Value::Null,
+        );
+    }
+    let Some(client) = client::DaemonClient::connect(cli.socket.as_deref(), cli.owner.as_deref())
+    else {
+        return selftest_failure(
+            cli,
+            mode_text,
+            vec![StageError::new(
+                ErrorCode::DaemonUnavailable,
+                Phase::Preflight,
+                "staged daemon is not reachable; start it before running selftest",
+            )],
+            Value::Null,
+        );
+    };
+    let health = client.call("daemon.health", json!({}));
+    if health.get("ok").and_then(Value::as_bool) != Some(true) {
+        return selftest_failure(cli, mode_text, daemon_errors(&health), Value::Null);
+    }
+    let backend_kind = health["result"]["backend_kind"]
+        .as_str()
+        .unwrap_or("unknown");
+    if backend_kind != "macos" {
+        return selftest_failure(
+            cli,
+            mode_text,
+            vec![StageError::new(
+                ErrorCode::CapabilityModeUnavailable,
+                Phase::Preflight,
+                format!(
+                    "lab acceptance selftest requires the real macOS backend; backend '{backend_kind}' cannot pass for real"
+                ),
+            )],
+            json!({"backend_kind": backend_kind}),
+        );
+    }
+    let stage_name = match stage_arg {
+        Some(stage) if !stage.trim().is_empty() => stage.to_owned(),
+        _ => {
+            let cfg = stage_platform::config::load(cli.config.as_deref()).ok();
+            match cfg {
+                Some(cfg) => cfg.stage.name,
+                None => {
+                    return selftest_failure(
+                        cli,
+                        mode_text,
+                        vec![StageError::new(
+                            ErrorCode::ConfigUsageInvalid,
+                            Phase::Plan,
+                            "selftest requires --stage or a host config with [stage].name",
+                        )],
+                        Value::Null,
+                    )
+                }
+            }
+        }
+    };
+    let mut partial = json!({
+        "schema_version": 1,
+        "backend_kind": backend_kind,
+        "stage": stage_name,
+        "mode": mode_text,
+        "steps": [],
+    });
+    let provision = match selftest_verify_provision(&stage_name) {
+        Ok(value) => value,
+        Err(error) => {
+            partial["failed_step"] = json!("provision_verify");
+            return selftest_failure(cli, mode_text, vec![error], partial);
+        }
+    };
+    partial["provision"] = provision.clone();
+    selftest_record_step(&mut partial, json!({"step": "provision_verify", "ok": true}));
+    #[cfg(target_os = "macos")]
+    let snapshot_before = match selftest_machine_snapshot() {
+        Ok(snapshot) => {
+            let provisioned_account = provision["account"].as_str().unwrap_or("");
+            let provisioned_uid = provision["uid"].as_u64().unwrap_or(0);
+            let console_uid = snapshot["console_uid"].as_u64().unwrap_or(0);
+            let console_hash = snapshot["console_account_sha256"].as_str().unwrap_or("");
+            if console_uid == provisioned_uid
+                || console_hash
+                    == stage_core::evidence_v2::sha256_hex(provisioned_account.as_bytes())
+            {
+                partial["failed_step"] = json!("console_target_refused");
+                return selftest_failure(
+                    cli,
+                    mode_text,
+                    vec![StageError::new(
+                        ErrorCode::PolicyConsoleUserTarget,
+                        Phase::Preflight,
+                        "selftest refuses to act on the console user",
+                    )],
+                    partial,
+                );
+            }
+            partial["console_machine_before"] = snapshot.clone();
+            snapshot
+        }
+        Err(error) => {
+            partial["failed_step"] = json!("console_probe");
+            return selftest_failure(cli, mode_text, vec![error], partial);
+        }
+    };
+    let up = client.call("stages.up", json!({"stage": stage_name, "mode": mode_text}));
+    if up.get("ok").and_then(Value::as_bool) != Some(true)
+        || up["result"]["state"].as_str() != Some("ready")
+    {
+        partial["failed_step"] = json!("up");
+        return selftest_failure(cli, mode_text, daemon_errors(&up), partial);
+    }
+    selftest_record_step(&mut partial, json!({"step": "up", "ok": true}));
+    let modes = client.call("modes.list", json!({"mode": mode_text}));
+    let display = modes["result"]["modes"]
+        .as_array()
+        .and_then(|entries| {
+            entries
+                .iter()
+                .find(|entry| entry["id"].as_str() == Some(mode_text))
+        })
+        .and_then(|entry| entry.get("display"))
+        .cloned()
+        .unwrap_or(Value::Null);
+    let width = display.get("width_pt").and_then(Value::as_u64).unwrap_or(0);
+    let height = display
+        .get("height_pt")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    if width == 0 || height == 0 {
+        let down = client.call("stages.down", json!({"stage": stage_name}));
+        let mut errors = vec![StageError::new(
+            ErrorCode::HarnessInvariantViolation,
+            Phase::Viewer,
+            "modes.list did not report display geometry for selftest input coordinates",
+        )];
+        if down.get("ok").and_then(Value::as_bool) != Some(true) {
+            errors.extend(daemon_errors(&down));
+        }
+        partial["failed_step"] = json!("display");
+        return selftest_failure(cli, mode_text, errors, partial);
+    }
+    let center_x = width / 2;
+    let center_y = height / 2;
+    let shot = client.call(
+        "shots.capture",
+        json!({"stage": stage_name, "selector": "selftest"}),
+    );
+    if shot.get("ok").and_then(Value::as_bool) != Some(true) {
+        let down = client.call("stages.down", json!({"stage": stage_name}));
+        let mut errors = daemon_errors(&shot);
+        if down.get("ok").and_then(Value::as_bool) != Some(true) {
+            errors.extend(daemon_errors(&down));
+        }
+        partial["failed_step"] = json!("shot");
+        return selftest_failure(cli, mode_text, errors, partial);
+    }
+    partial["shot"] = shot["result"].clone();
+    selftest_record_step(&mut partial, json!({"step": "shot", "ok": true}));
+    let input = client.call(
+        "input.click",
+        json!({"stage": stage_name, "x": center_x, "y": center_y}),
+    );
+    if input.get("ok").and_then(Value::as_bool) != Some(true) {
+        let down = client.call("stages.down", json!({"stage": stage_name}));
+        let mut errors = daemon_errors(&input);
+        if down.get("ok").and_then(Value::as_bool) != Some(true) {
+            errors.extend(daemon_errors(&down));
+        }
+        partial["failed_step"] = json!("input");
+        return selftest_failure(cli, mode_text, errors, partial);
+    }
+    partial["input"] = input["result"].clone();
+    selftest_record_step(&mut partial, json!({"step": "input", "ok": true}));
+    let down = client.call("stages.down", json!({"stage": stage_name}));
+    if down.get("ok").and_then(Value::as_bool) != Some(true) {
+        partial["failed_step"] = json!("down");
+        return selftest_failure(cli, mode_text, daemon_errors(&down), partial);
+    }
+    partial["down"] = down["result"].clone();
+    let down_clean = down["result"]["state"].as_str() == Some("down")
+        && down["result"]["cleanup"]["status"].as_str() == Some("clean");
+    if !down_clean {
+        partial["failed_step"] = json!("cleanup_verify");
+        return selftest_failure(
+            cli,
+            mode_text,
+            vec![StageError::new(
+                ErrorCode::CleanupIncomplete,
+                Phase::Cleanup,
+                "stage down did not finish in a verified clean state",
+            )],
+            partial,
+        );
+    }
+    selftest_record_step(
+        &mut partial,
+        json!({"step": "down", "ok": true, "cleanup": "clean"}),
+    );
+    let show = client.call("stages.show", json!({"stage": stage_name}));
+    let health_after = client.call("daemon.health", json!({}));
+    let clean_baseline = show["result"]["state"].as_str() == Some("down")
+        && health_after["result"]["host_lease_held"].as_bool() != Some(true)
+        && health_after["result"]["viewer"]["wanted"].as_bool() != Some(true)
+        && health_after["result"]["status"].as_str() == Some("ok");
+    if !clean_baseline {
+        partial["failed_step"] = json!("baseline_verify");
+        return selftest_failure(
+            cli,
+            mode_text,
+            vec![StageError::new(
+                ErrorCode::CleanupVerificationFailed,
+                Phase::Cleanup,
+                "selftest baseline verification found residual state",
+            )],
+            partial,
+        );
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let snapshot_after = match selftest_machine_snapshot() {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                partial["failed_step"] = json!("console_probe_after");
+                return selftest_failure(cli, mode_text, vec![error], partial);
+            }
+        };
+        partial["console_machine_after"] = snapshot_after.clone();
+        if snapshot_after != snapshot_before {
+            partial["failed_step"] = json!("console_machine_diff");
+            return selftest_failure(
+                cli,
+                mode_text,
+                vec![StageError::new(
+                    ErrorCode::CleanupVerificationFailed,
+                    Phase::Cleanup,
+                    "console or machine-state probes changed across the selftest lifecycle",
+                )],
+                partial,
+            );
+        }
+        partial["console_machine_clean"] = json!(true);
+    }
+    partial["verified_clean_baseline"] = json!(true);
+    partial["health"] = health_after["result"].clone();
+    let evidence_dir = stage_engine::roots::EngineRoots::from_env()
+        .evidence_root
+        .join("selftest");
+    let evidence_path = evidence_dir.join(format!("selftest-{}.json", now_unix_u64()));
+    let mut evidence_text = match serde_json::to_string_pretty(&partial) {
+        Ok(text) => text,
+        Err(error) => {
+            return selftest_failure(
+                cli,
+                mode_text,
+                vec![StageError::new(
+                    ErrorCode::HarnessInternalError,
+                    Phase::Report,
+                    format!("serialize selftest evidence: {error}"),
+                )],
+                partial,
+            )
+        }
+    };
+    evidence_text.push('\n');
+    if let Err(error) =
+        stage_platform::store::write_atomic_private(&evidence_path, evidence_text.as_bytes(), 0o600)
+    {
+        return selftest_failure(
+            cli,
+            mode_text,
+            vec![StageError::new(
+                ErrorCode::HostEvidenceWriteFailed,
+                Phase::Report,
+                format!("write selftest evidence: {}", error.message),
+            )],
+            partial,
+        );
+    }
+    partial["evidence"] = json!({"path": evidence_path.to_string_lossy(), "kind": "selftest"});
+    let envelope = ErrorEnvelope::success(
+        deterministic_ctx("stage.selftest", Some(mode_text.to_owned())),
+        partial,
+        CleanupReport::not_required(),
+    );
+    print_envelope(cli, &envelope, |value| {
+        format!(
+            "selftest ok: stage={} mode={} clean_baseline={} evidence={}",
+            value["stage"].as_str().unwrap_or("-"),
+            value["mode"].as_str().unwrap_or("-"),
+            value["verified_clean_baseline"] == true,
+            value["evidence"]["path"].as_str().unwrap_or("-")
+        )
+    })
+}
+
 fn real_main(cli: &Cli) -> Result<i32> {
     if matches!(cli.cmd, Cmd::Daemon { .. }) {
         return match run_staged_alias(cli) {
@@ -4047,6 +5027,17 @@ fn real_main(cli: &Cli) -> Result<i32> {
             },
         );
     }
+    if let Cmd::Setup { action } = &cli.cmd {
+        return Ok(cmd_setup(cli, action));
+    }
+    if let Cmd::Selftest {
+        enable_selftest,
+        stage,
+        mode,
+    } = &cli.cmd
+    {
+        return Ok(run_selftest(cli, *enable_selftest, stage.as_deref(), mode));
+    }
     if let Cmd::Plan {
         file,
         mode,
@@ -4079,6 +5070,8 @@ fn real_main(cli: &Cli) -> Result<i32> {
         Cmd::Validate { .. } => bail!("validate command must be handled before loading config"),
         Cmd::Lock { .. } => bail!("lock command must be handled before loading config"),
         Cmd::Test { .. } => bail!("test command must be handled before loading config"),
+        Cmd::Setup { .. } => bail!("setup command must be handled before loading config"),
+        Cmd::Selftest { .. } => bail!("selftest command must be handled before loading config"),
         Cmd::Evidence { action } => match action {
             EvidenceCmd::List { kind, limit } => {
                 let filter = match kind.as_str() {
@@ -4473,6 +5466,27 @@ fn real_main(cli: &Cli) -> Result<i32> {
                         account: required_helper_arg(account, "--account")?,
                         uid,
                         golden_home_tag: required_helper_arg(golden_tag, "--golden-tag")?,
+                    },
+                    "verify-account" => HelperOp::VerifyStageAccount {
+                        account: required_helper_arg(account, "--account")?,
+                        uid,
+                    },
+                    "verify-golden" => HelperOp::VerifyGoldenHome {
+                        account: required_helper_arg(account, "--account")?,
+                        uid,
+                        golden_home_tag: required_helper_arg(golden_tag, "--golden-tag")?,
+                    },
+                    "snapshot-baseline" => HelperOp::SnapshotBaseline {
+                        account: required_helper_arg(account, "--account")?,
+                        uid,
+                    },
+                    "restore-baseline" => HelperOp::RestoreBaseline {
+                        account: required_helper_arg(account, "--account")?,
+                        uid,
+                    },
+                    "verify-baseline" => HelperOp::VerifyBaseline {
+                        account: required_helper_arg(account, "--account")?,
+                        uid,
                     },
                     "firewall" => HelperOp::ApplyFirewallRules {
                         uid,

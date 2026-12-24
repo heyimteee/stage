@@ -395,3 +395,170 @@ fn refuses_reserved_account_protected_tcc_wrong_stage_and_expired_approvals() {
     };
     cleanup(&root);
 }
+
+#[test]
+fn plan_alias_renders_verify_and_baseline_ops_shell_free_with_details() {
+    for (op, args, expected_op) in [
+        (
+            "verify-account",
+            vec!["--account", "smoke", "--uid", "502"],
+            "verify_stage_account",
+        ),
+        (
+            "verify-golden-home",
+            vec![
+                "--account",
+                "smoke",
+                "--uid",
+                "502",
+                "--golden-tag",
+                "golden-1",
+            ],
+            "verify_golden_home",
+        ),
+        (
+            "snapshot-baseline",
+            vec!["--account", "smoke", "--uid", "502"],
+            "snapshot_baseline",
+        ),
+        (
+            "restore-baseline",
+            vec!["--account", "smoke", "--uid", "502"],
+            "restore_baseline",
+        ),
+        (
+            "verify-baseline",
+            vec!["--account", "smoke", "--uid", "502"],
+            "verify_baseline",
+        ),
+    ] {
+        let mut argv = vec!["--json", "--plan", op];
+        argv.extend(args);
+        let output = Command::new(binary())
+            .args(&argv)
+            .output()
+            .expect("run helper");
+        assert_eq!(output.status.code(), Some(0), "{op}");
+        let value: Value = serde_json::from_slice(&output.stdout).expect("json");
+        assert_eq!(value["ok"], true, "{op}");
+        assert_eq!(value["dry_run"], true, "{op}");
+        assert_eq!(value["op"]["op"], expected_op, "{op}");
+        assert_shell_free(&shell_free_commands(&value));
+        assert!(value["users"].is_array(), "{op}");
+        assert!(value["files"].is_array(), "{op}");
+        assert!(value["launchd_labels"].is_array(), "{op}");
+        assert!(value["privileges"].is_array(), "{op}");
+        assert!(!value["privileges"].as_array().unwrap().is_empty(), "{op}");
+    }
+}
+
+#[test]
+fn protected_labels_console_user_and_sip_are_refused_by_helper() {
+    let protected = Command::new(binary())
+        .args([
+            "--json",
+            "--plan",
+            "seed-golden-home",
+            "--account",
+            "smoke",
+            "--uid",
+            "502",
+            "--profile-hash",
+            "h",
+            "--disable-label",
+            "com.apple.SystemUIServer.agent",
+        ])
+        .output()
+        .expect("protected");
+    assert_eq!(protected.status.code(), Some(97));
+    let value: Value = serde_json::from_slice(&protected.stdout).expect("json");
+    assert_eq!(value["ok"], false);
+    assert!(value["error"].as_str().unwrap_or("").contains("protected"));
+
+    let console = Command::new(binary())
+        .args([
+            "--json",
+            "--plan",
+            "--console-account",
+            "owner",
+            "--console-uid",
+            "501",
+            "create-account",
+            "--account",
+            "owner",
+            "--uid",
+            "502",
+        ])
+        .output()
+        .expect("console");
+    assert_eq!(console.status.code(), Some(97));
+    let value: Value = serde_json::from_slice(&console.stdout).expect("json");
+    assert!(value["error"]
+        .as_str()
+        .unwrap_or("")
+        .contains("console user"));
+
+    let console_uid = Command::new(binary())
+        .args([
+            "--json",
+            "--plan",
+            "--console-account",
+            "owner",
+            "--console-uid",
+            "502",
+            "verify-account",
+            "--account",
+            "smoke",
+            "--uid",
+            "502",
+        ])
+        .output()
+        .expect("console uid");
+    assert_eq!(console_uid.status.code(), Some(97));
+
+    let source = include_str!("../src/main.rs");
+    assert!(
+        !source.contains("tccutil"),
+        "helper must not use global tccutil"
+    );
+}
+
+#[test]
+fn seed_tcc_plan_targets_only_stage_user_db_without_global_tccutil() {
+    let root = temp_root("tcc-plan");
+    let (approval_file, approval_id) = approved_request(&root, "smoke");
+    let output = Command::new(binary())
+        .args([
+            "--json",
+            "--plan",
+            "--approvals-file",
+            &approval_file.to_string_lossy(),
+            "--approval-id",
+            &approval_id,
+            "seed-tcc",
+            "--account",
+            "smoke",
+            "--uid",
+            "502",
+            "--service",
+            "screen_capture",
+            "--bundle-id",
+            "com.example.app",
+        ])
+        .output()
+        .expect("seed tcc");
+    assert_eq!(output.status.code(), Some(0));
+    let value: Value = serde_json::from_slice(&output.stdout).expect("json");
+    let commands = shell_free_commands(&value);
+    assert_shell_free(&commands);
+    let flat: Vec<&str> = commands
+        .iter()
+        .flat_map(|argv| argv.iter().map(String::as_str))
+        .collect();
+    assert!(!flat.contains(&"tccutil"));
+    assert!(flat
+        .iter()
+        .any(|token| token.starts_with("/Users/") && token.ends_with("TCC.db")));
+    assert_eq!(value["privileges"].as_array().unwrap().len(), 1);
+    cleanup(&root);
+}

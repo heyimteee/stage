@@ -40,6 +40,7 @@ pub struct DaemonConfig {
     pub event_log: EventLogConfig,
     pub stale_staging_secs: u64,
     pub lease_ttl_secs: u64,
+    pub viewer_reattach_grace_ms: u64,
 }
 
 impl Default for DaemonConfig {
@@ -49,6 +50,7 @@ impl Default for DaemonConfig {
             event_log: EventLogConfig::default(),
             stale_staging_secs: 600,
             lease_ttl_secs: 3600,
+            viewer_reattach_grace_ms: 5_000,
         }
     }
 }
@@ -290,6 +292,7 @@ impl Daemon {
         let restart_needed = tail_marker.is_some()
             || !recovery.recovered_staging.is_empty()
             || !recovery.recovered_operations.is_empty()
+            || !recovery.viewer_recovery.is_empty()
             || !recovery.skipped.is_empty()
             || !recovery.errors.is_empty();
         let recovery_value = serde_json::to_value(&recovery).unwrap_or(Value::Null);
@@ -314,6 +317,7 @@ impl Daemon {
                 "protocol_version": PROTOCOL_VERSION,
                 "recovered_operations": recovery.recovered_operations.len(),
                 "recovered_staging": recovery.recovered_staging.len(),
+                "viewer_recovery": recovery.viewer_recovery.len(),
                 "recovery_errors": recovery.errors.len(),
             })),
         )?;
@@ -349,6 +353,25 @@ impl Daemon {
                     .with_stage(Some(op.stage.clone()))
                     .with_run(Some(op.run_id.clone()), None)
                     .with_data(serde_json::to_value(op).unwrap_or(Value::Null)),
+                )?;
+            }
+            for viewer in &recovery.viewer_recovery {
+                let ok = viewer.tainted.is_none();
+                inner.emit_event(
+                    EventV2::new(
+                        started_at_unix,
+                        0,
+                        if ok {
+                            "viewer.reattached"
+                        } else {
+                            "session.tainted"
+                        },
+                        EventCategoryV2Alias::Stage,
+                        viewer.detail.clone(),
+                    )
+                    .with_ok(ok)
+                    .with_stage(Some(viewer.stage.clone()))
+                    .with_data(serde_json::to_value(viewer).unwrap_or(Value::Null)),
                 )?;
             }
         }
@@ -923,7 +946,8 @@ impl DaemonInner {
 
     pub fn engine_for(&self, mode: ModeId) -> Result<Engine, StageError> {
         let bundle = (self.factory)(mode)?;
-        Ok(Engine::new(self.roots.clone(), bundle))
+        Ok(Engine::new(self.roots.clone(), bundle)
+            .with_viewer_reattach_grace_ms(self.config.viewer_reattach_grace_ms))
     }
 
     pub fn finalize_response(
