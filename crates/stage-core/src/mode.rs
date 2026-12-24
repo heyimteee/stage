@@ -1056,22 +1056,6 @@ impl Serialize for CapabilityResult {
 impl<'de> Deserialize<'de> for CapabilityResult {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let wire = CapabilityResultWire::deserialize(deserializer)?;
-        let accepted_observation =
-            |source: ObservationSource| -> Result<ObservationSource, D::Error> {
-                if matches!(
-                    source,
-                    ObservationSource::HostProbe
-                        | ObservationSource::HostConfig
-                        | ObservationSource::Operator
-                ) || source.is_simulated()
-                {
-                    Ok(source)
-                } else {
-                    Err(D::Error::custom(format!(
-                        "capability result observation_source '{source}' is not an accepted observation source"
-                    )))
-                }
-            };
         let state = match wire.status {
             CapabilityStatus::Available => {
                 if wire.expected_fidelity.is_some() {
@@ -1095,29 +1079,36 @@ impl<'de> Deserialize<'de> for CapabilityResult {
                         "available capability result requires observation_source",
                     ));
                 };
-                let observation = accepted_observation(observation)?;
-                let fidelity = if observation.is_simulated() {
-                    if wire.fidelity.is_some() {
-                        return Err(D::Error::custom(
-                            "simulated capability result must use fidelity null, never native or emulated",
-                        ));
+                let fidelity = match observation.accepted_policy() {
+                    Some(ObservationPolicy::Simulated) => {
+                        if wire.fidelity.is_some() {
+                            return Err(D::Error::custom(
+                                "simulated capability result must use fidelity null, never native or emulated",
+                            ));
+                        }
+                        None
                     }
-                    None
-                } else {
-                    let Some(fidelity) = wire.fidelity else {
-                        return Err(D::Error::custom(
-                            "available capability result requires fidelity",
-                        ));
-                    };
-                    if !matches!(
-                        fidelity,
-                        CapabilityFidelity::Native | CapabilityFidelity::Emulated
-                    ) {
-                        return Err(D::Error::custom(
-                            "available capability result requires native or emulated fidelity",
-                        ));
+                    Some(ObservationPolicy::Real) => {
+                        let Some(fidelity) = wire.fidelity else {
+                            return Err(D::Error::custom(
+                                "available capability result requires fidelity",
+                            ));
+                        };
+                        if !matches!(
+                            fidelity,
+                            CapabilityFidelity::Native | CapabilityFidelity::Emulated
+                        ) {
+                            return Err(D::Error::custom(
+                                "available capability result requires native or emulated fidelity",
+                            ));
+                        }
+                        Some(fidelity)
                     }
-                    Some(fidelity)
+                    None => {
+                        return Err(D::Error::custom(format!(
+                            "capability result observation_source '{observation}' is not an accepted observation source"
+                        )));
+                    }
                 };
                 CapabilityState::Available {
                     fidelity,
@@ -1146,9 +1137,14 @@ impl<'de> Deserialize<'de> for CapabilityResult {
                         "unavailable capability result requires observation_source",
                     ));
                 };
+                if observation.accepted_policy().is_none() {
+                    return Err(D::Error::custom(format!(
+                        "capability result observation_source '{observation}' is not an accepted observation source"
+                    )));
+                }
                 CapabilityState::Unavailable {
                     reason,
-                    observation: accepted_observation(observation)?,
+                    observation,
                 }
             }
             CapabilityStatus::Unprobed => {

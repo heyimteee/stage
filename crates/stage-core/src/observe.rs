@@ -26,6 +26,14 @@ impl ObservationSource {
         matches!(self, ObservationSource::Simulated)
     }
 
+    pub const fn accepted_policy(self) -> Option<ObservationPolicy> {
+        match self {
+            Self::HostProbe | Self::HostConfig | Self::Operator => Some(ObservationPolicy::Real),
+            Self::Simulated => Some(ObservationPolicy::Simulated),
+            Self::Stagefile | Self::Evidence => None,
+        }
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             ObservationSource::HostProbe => "host_probe",
@@ -55,22 +63,14 @@ pub const SIMULATED_OBSERVATION_SOURCES: &[ObservationSource] = &[ObservationSou
 
 /// Backend-selected observation provenance policy. Real backends accept host
 /// observations; simulated backends accept only simulated observations.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ObservationPolicy {
-    #[default]
     Real,
     Simulated,
 }
 
 impl ObservationPolicy {
-    pub const fn sources(self) -> &'static [ObservationSource] {
-        match self {
-            Self::Real => REAL_OBSERVATION_SOURCES,
-            Self::Simulated => SIMULATED_OBSERVATION_SOURCES,
-        }
-    }
-
     pub const fn is_simulated(self) -> bool {
         matches!(self, Self::Simulated)
     }
