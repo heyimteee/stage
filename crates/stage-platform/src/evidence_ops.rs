@@ -11,12 +11,13 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::events_v2::{EventFilter, EventLog, EventV2};
 use crate::store;
 
 use stage_core::error::{ErrorCode, Phase, StageError};
 use stage_core::evidence_v2::{
-    self, format_timestamp, parse_timestamp, BundleSummary, MeasurementsDocument, RunResult,
-    VerifiedBundle, EVIDENCE_SCHEMA_VERSION,
+    self, format_timestamp, parse_timestamp, BundleSummary, EventCategoryV2, MeasurementsDocument,
+    RunResult, VerifiedBundle, EVIDENCE_SCHEMA_VERSION,
 };
 use stage_core::redact::Redactor;
 
@@ -92,10 +93,11 @@ pub fn parse_since(text: &str) -> Result<u64, StageError> {
         return Ok(stamp);
     }
     if let Ok(date) = chrono::NaiveDate::parse_from_str(trimmed, "%Y-%m-%d") {
-        return Ok(date
+        let stamp = date
             .and_hms_opt(0, 0, 0)
             .and_then(|value| value.and_utc().timestamp().try_into().ok())
-            .unwrap_or(0));
+            .ok_or_else(|| query_error(format!("--since date out of range '{text}'")))?;
+        return Ok(stamp);
     }
     Err(query_error(format!(
         "invalid --since value '{text}' (expected unix seconds, YYYY-MM-DD or RFC3339)"
@@ -227,30 +229,32 @@ pub fn decode_cursor(token: &str) -> Result<(String, String), StageError> {
     Ok((stamp.to_owned(), id.to_owned()))
 }
 
-fn compact_stamp_to_rfc3339(date: &str, time: &str) -> String {
+fn compact_stamp_to_rfc3339(date: &[u8], time: &[u8]) -> String {
+    let digit = |bytes: &[u8], start: usize, end: usize| -> String {
+        String::from_utf8_lossy(&bytes[start..end]).into_owned()
+    };
     format!(
         "{}-{}-{}T{}:{}:{}Z",
-        &date[..4],
-        &date[4..6],
-        &date[6..8],
-        &time[..2],
-        &time[2..4],
-        &time[4..6]
+        digit(date, 0, 4),
+        digit(date, 4, 6),
+        digit(date, 6, 8),
+        digit(time, 0, 2),
+        digit(time, 2, 4),
+        digit(time, 4, 6)
     )
 }
 
 fn stamp_from_compact_run_id(run_id: &str) -> String {
-    // run-YYYYMMDDTHHMMSSZ-xxxxxxxx -> normalized RFC3339 sortable stamp
+    // run-YYYYMMDDTHHMMSSZ-xxxxxxxx -> normalized RFC3339 sortable stamp; validate
+    // bytes before slicing so arbitrary non-ASCII directory names cannot panic.
     if let Some(rest) = run_id.strip_prefix("run-") {
-        if rest.len() >= 16 {
-            let date = &rest[..8];
-            let time = &rest[9..15];
-            if date.chars().all(|c| c.is_ascii_digit())
-                && time.chars().all(|c| c.is_ascii_digit())
-                && rest.as_bytes().get(8) == Some(&b'T')
-            {
-                return compact_stamp_to_rfc3339(date, time);
-            }
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 16
+            && bytes.get(8) == Some(&b'T')
+            && bytes[..8].iter().all(u8::is_ascii_digit)
+            && bytes[9..15].iter().all(u8::is_ascii_digit)
+        {
+            return compact_stamp_to_rfc3339(&bytes[..8], &bytes[9..15]);
         }
     }
     run_id.to_owned()
@@ -263,29 +267,72 @@ fn legacy_stamp_from_name(name: &str) -> String {
         && bytes[..8].iter().all(u8::is_ascii_digit)
         && bytes[9..15].iter().all(u8::is_ascii_digit)
     {
-        compact_stamp_to_rfc3339(&name[..8], &name[9..15])
+        compact_stamp_to_rfc3339(&bytes[..8], &bytes[9..15])
     } else {
         name.to_owned()
     }
 }
 
-fn file_size_tree(path: &Path) -> u64 {
-    let Ok(meta) = fs::symlink_metadata(path) else {
-        return 0;
-    };
-    if meta.is_file() {
-        return meta.len();
-    }
-    if meta.is_dir() {
-        let mut total = 0u64;
-        if let Ok(entries) = fs::read_dir(path) {
-            for entry in entries.flatten() {
-                total = total.saturating_add(file_size_tree(&entry.path()));
-            }
+fn file_size_tree(path: &Path) -> Result<u64, StageError> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => {
+            return Err(io_error(format!(
+                "stat evidence path {}: {error}",
+                path.display()
+            )))
         }
-        return total;
+    };
+    if meta.file_type().is_symlink() {
+        return Err(io_error(format!(
+            "evidence path {} is a symlink",
+            path.display()
+        )));
     }
-    0
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = meta.permissions().mode();
+        if meta.is_dir() && (mode & 0o500) != 0o500 {
+            return Err(io_error(format!(
+                "evidence directory {} is not readable",
+                path.display()
+            )));
+        }
+        if meta.is_file() && (mode & 0o400) == 0 {
+            return Err(io_error(format!(
+                "evidence file {} is not readable",
+                path.display()
+            )));
+        }
+    }
+    if meta.is_file() {
+        return Ok(meta.len());
+    }
+    if !meta.is_dir() {
+        return Err(io_error(format!(
+            "evidence path {} is not a regular file or directory",
+            path.display()
+        )));
+    }
+    let entries = fs::read_dir(path).map_err(|error| {
+        io_error(format!(
+            "read evidence directory {}: {error}",
+            path.display()
+        ))
+    })?;
+    let mut total = 0u64;
+    for entry in entries {
+        let entry = entry.map_err(|error| {
+            io_error(format!(
+                "read evidence directory {}: {error}",
+                path.display()
+            ))
+        })?;
+        total = total.saturating_add(file_size_tree(&entry.path())?);
+    }
+    Ok(total)
 }
 
 fn summary_value_v2(summary: &BundleSummary, root: &Path) -> Value {
@@ -304,6 +351,8 @@ fn summary_value_v2(summary: &BundleSummary, root: &Path) -> Value {
         "mode": summary.mode.as_str(),
         "result": summary.result.map(|result| result.as_str()),
         "verified": summary.verified,
+        "integrity": summary.integrity,
+        "error": summary.error,
         "trust": summary.trust,
         "counts": summary.summary,
         "created_at": summary.created_at,
@@ -312,14 +361,30 @@ fn summary_value_v2(summary: &BundleSummary, root: &Path) -> Value {
     })
 }
 
-fn read_legacy_verdict(path: &Path) -> Option<Value> {
-    let text = fs::read_to_string(path).ok()?;
-    let value: Value = serde_json::from_str(&text).ok()?;
-    if value.is_object() {
-        Some(value)
-    } else {
-        None
+fn read_optional_legacy_json(path: &Path, context: &str) -> Result<Option<Value>, StageError> {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(io_error(format!(
+                "read {context} {}: {error}",
+                path.display()
+            )))
+        }
+    };
+    let value: Value = serde_json::from_str(&text)
+        .map_err(|error| schema_error(format!("invalid {context} {}: {error}", path.display())))?;
+    if !value.is_object() {
+        return Err(schema_error(format!(
+            "{context} {} is not a JSON object",
+            path.display()
+        )));
     }
+    Ok(Some(value))
+}
+
+fn read_legacy_verdict(path: &Path) -> Result<Option<Value>, StageError> {
+    read_optional_legacy_json(path, "legacy verdict")
 }
 
 fn legacy_result(value: &Value) -> Option<&'static str> {
@@ -342,6 +407,7 @@ fn legacy_result(value: &Value) -> Option<&'static str> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn legacy_summary_item(
     root: &Path,
     id: &str,
@@ -350,6 +416,8 @@ fn legacy_summary_item(
     stamp: &str,
     path: &Path,
     verdict: &Value,
+    schema: &str,
+    legacy: bool,
 ) -> Value {
     let relative = path
         .strip_prefix(root)
@@ -360,28 +428,79 @@ fn legacy_summary_item(
         .get("created_at")
         .and_then(Value::as_str)
         .map(str::to_owned);
-    json!({
+    let mut value = json!({
         "schema_version": 2,
-        "schema": "v1",
+        "schema": schema,
         "id": id,
         "run_id": id,
         "kind": kind,
         "mode": mode,
         "result": legacy_result(verdict),
         "verified": false,
-        "legacy": true,
+        "integrity": "not_checked",
+        "legacy": legacy,
         "trust": "local",
         "counts": null,
         "created_at": created_at,
         "stamp": stamp,
         "path": relative,
         "bundle_dir": relative,
-    })
+    });
+    if !legacy {
+        if let Some(overall) = verdict.get("overall") {
+            value["overall"] = overall.clone();
+        }
+    }
+    value
 }
 
-fn enumerate_entries(root: &Path, now_unix: u64) -> Result<Vec<IndexedEntry>, StageError> {
+fn entry_is_dir(path: &Path) -> Result<bool, StageError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => Ok(meta.is_dir()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(io_error(format!(
+            "stat evidence path {}: {error}",
+            path.display()
+        ))),
+    }
+}
+
+fn entry_is_file(path: &Path) -> Result<bool, StageError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => Ok(meta.is_file()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(io_error(format!(
+            "stat evidence path {}: {error}",
+            path.display()
+        ))),
+    }
+}
+
+fn read_dir_if_present(path: &Path) -> Result<Option<Vec<fs::DirEntry>>, StageError> {
+    match fs::read_dir(path) {
+        Ok(entries) => {
+            let mut out = Vec::new();
+            for entry in entries {
+                out.push(entry.map_err(|error| {
+                    io_error(format!(
+                        "read evidence directory {}: {error}",
+                        path.display()
+                    ))
+                })?);
+            }
+            Ok(Some(out))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(io_error(format!(
+            "read evidence directory {}: {error}",
+            path.display()
+        ))),
+    }
+}
+
+fn enumerate_entries(root: &Path, _now_unix: u64) -> Result<Vec<IndexedEntry>, StageError> {
     let mut entries: Vec<IndexedEntry> = Vec::new();
-    // v2 bundles
+    // v2 bundles (lightweight metadata summaries; full verification happens on show/verify)
     for summary in evidence_v2::list_bundles(root)? {
         let key_stamp = summary
             .created_at
@@ -398,10 +517,10 @@ fn enumerate_entries(root: &Path, now_unix: u64) -> Result<Vec<IndexedEntry>, St
     }
     // legacy runs/<stamp>-<name>/verdict.json (skip mode directories)
     let runs_dir = root.join("runs");
-    if let Ok(dir) = fs::read_dir(&runs_dir) {
-        for entry in dir.flatten() {
+    if let Some(entries_iter) = read_dir_if_present(&runs_dir)? {
+        for entry in entries_iter {
             let path = entry.path();
-            if !path.is_dir() {
+            if !entry_is_dir(&path)? {
                 continue;
             }
             let name = entry.file_name().to_string_lossy().into_owned();
@@ -409,7 +528,7 @@ fn enumerate_entries(root: &Path, now_unix: u64) -> Result<Vec<IndexedEntry>, St
                 continue;
             }
             let verdict_path = path.join("verdict.json");
-            let Some(verdict) = read_legacy_verdict(&verdict_path) else {
+            let Some(verdict) = read_legacy_verdict(&verdict_path)? else {
                 continue;
             };
             let stamp = legacy_stamp_from_name(&name);
@@ -424,6 +543,8 @@ fn enumerate_entries(root: &Path, now_unix: u64) -> Result<Vec<IndexedEntry>, St
                     &stamp,
                     &verdict_path,
                     &verdict,
+                    "v1",
+                    true,
                 ),
                 is_composite: false,
             });
@@ -431,15 +552,15 @@ fn enumerate_entries(root: &Path, now_unix: u64) -> Result<Vec<IndexedEntry>, St
     }
     // legacy shadow/<stamp>-<name>/verdict.json
     let shadow_dir = root.join("shadow");
-    if let Ok(dir) = fs::read_dir(&shadow_dir) {
-        for entry in dir.flatten() {
+    if let Some(entries_iter) = read_dir_if_present(&shadow_dir)? {
+        for entry in entries_iter {
             let path = entry.path();
-            if !path.is_dir() {
+            if !entry_is_dir(&path)? {
                 continue;
             }
             let name = entry.file_name().to_string_lossy().into_owned();
             let verdict_path = path.join("verdict.json");
-            let Some(verdict) = read_legacy_verdict(&verdict_path) else {
+            let Some(verdict) = read_legacy_verdict(&verdict_path)? else {
                 continue;
             };
             let stamp = legacy_stamp_from_name(&name);
@@ -454,25 +575,25 @@ fn enumerate_entries(root: &Path, now_unix: u64) -> Result<Vec<IndexedEntry>, St
                     &stamp,
                     &verdict_path,
                     &verdict,
+                    "v1",
+                    true,
                 ),
                 is_composite: false,
             });
         }
     }
     // legacy composite-*.json at root
-    if let Ok(dir) = fs::read_dir(root) {
-        for entry in dir.flatten() {
+    if let Some(entries_iter) = read_dir_if_present(root)? {
+        for entry in entries_iter {
             let path = entry.path();
-            let Some(name) = path
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-            else {
-                continue;
-            };
-            if !path.is_file() || !name.starts_with("composite-") || !name.ends_with(".json") {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !name.starts_with("composite-") || !name.ends_with(".json") {
                 continue;
             }
-            let Some(verdict) = read_legacy_verdict(&path) else {
+            if !entry_is_file(&path)? {
+                continue;
+            }
+            let Some(verdict) = read_legacy_verdict(&path)? else {
                 continue;
             };
             let stem = name
@@ -483,12 +604,61 @@ fn enumerate_entries(root: &Path, now_unix: u64) -> Result<Vec<IndexedEntry>, St
             entries.push(IndexedEntry {
                 key_stamp: stamp.clone(),
                 id: stem.to_owned(),
-                value: legacy_summary_item(root, stem, "composite", None, &stamp, &path, &verdict),
+                value: legacy_summary_item(
+                    root,
+                    stem,
+                    "composite",
+                    None,
+                    &stamp,
+                    &path,
+                    &verdict,
+                    "v1",
+                    true,
+                ),
                 is_composite: true,
             });
         }
     }
-    let _ = now_unix;
+    // v2 composites/composites/<id>.json
+    let composites_dir = root.join("composites");
+    if let Some(entries_iter) = read_dir_if_present(&composites_dir)? {
+        for entry in entries_iter {
+            let path = entry.path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+                continue;
+            }
+            if !entry_is_file(&path)? {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let stem = name.strip_suffix(".json").unwrap_or(&name).to_owned();
+            let Some(verdict) = read_legacy_verdict(&path)? else {
+                continue;
+            };
+            let stamp = verdict
+                .get("created_at")
+                .and_then(Value::as_str)
+                .and_then(parse_timestamp)
+                .map(format_timestamp)
+                .unwrap_or_else(|| legacy_stamp_from_name(&stem));
+            entries.push(IndexedEntry {
+                key_stamp: stamp.clone(),
+                id: stem.clone(),
+                value: legacy_summary_item(
+                    root,
+                    &stem,
+                    "composite",
+                    None,
+                    &stamp,
+                    &path,
+                    &verdict,
+                    "v2",
+                    false,
+                ),
+                is_composite: true,
+            });
+        }
+    }
     entries.sort_by(|a, b| b.key_stamp.cmp(&a.key_stamp).then_with(|| b.id.cmp(&a.id)));
     Ok(entries)
 }
@@ -625,6 +795,7 @@ pub enum ResolvedBundle {
         verdict: Value,
         path: PathBuf,
         relative: String,
+        legacy: bool,
     },
 }
 
@@ -652,7 +823,7 @@ pub fn resolve_bundle(root: &Path, id: &str) -> Result<ResolvedBundle, StageErro
     // v2 lookup first
     for mode in stage_core::mode::ModeId::ALL {
         let path = root.join("runs").join(mode.as_str()).join(id);
-        if path.is_dir() {
+        if entry_is_dir(&path)? {
             let verified = evidence_v2::verify_bundle(&path)?;
             let relative = format!("runs/{}/{}", mode.as_str(), id);
             return Ok(ResolvedBundle::V2 {
@@ -663,8 +834,8 @@ pub fn resolve_bundle(root: &Path, id: &str) -> Result<ResolvedBundle, StageErro
     }
     // legacy twin-ish runs/<id>/verdict.json
     let legacy_runs = root.join("runs").join(id).join("verdict.json");
-    if legacy_runs.is_file() {
-        let verdict = read_legacy_verdict(&legacy_runs)
+    if entry_is_file(&legacy_runs)? {
+        let verdict = read_legacy_verdict(&legacy_runs)?
             .ok_or_else(|| schema_error(format!("legacy verdict for '{id}' is not valid JSON")))?;
         return Ok(ResolvedBundle::Legacy {
             id: id.to_owned(),
@@ -677,11 +848,12 @@ pub fn resolve_bundle(root: &Path, id: &str) -> Result<ResolvedBundle, StageErro
             verdict,
             path: legacy_runs,
             relative: format!("runs/{id}/verdict.json"),
+            legacy: true,
         });
     }
     let legacy_shadow = root.join("shadow").join(id).join("verdict.json");
-    if legacy_shadow.is_file() {
-        let verdict = read_legacy_verdict(&legacy_shadow)
+    if entry_is_file(&legacy_shadow)? {
+        let verdict = read_legacy_verdict(&legacy_shadow)?
             .ok_or_else(|| schema_error(format!("legacy verdict for '{id}' is not valid JSON")))?;
         return Ok(ResolvedBundle::Legacy {
             id: id.to_owned(),
@@ -690,11 +862,12 @@ pub fn resolve_bundle(root: &Path, id: &str) -> Result<ResolvedBundle, StageErro
             verdict,
             path: legacy_shadow,
             relative: format!("shadow/{id}/verdict.json"),
+            legacy: true,
         });
     }
     let legacy_composite = root.join(format!("composite-{id}.json"));
-    if legacy_composite.is_file() {
-        let verdict = read_legacy_verdict(&legacy_composite)
+    if entry_is_file(&legacy_composite)? {
+        let verdict = read_legacy_verdict(&legacy_composite)?
             .ok_or_else(|| schema_error(format!("legacy composite '{id}' is not valid JSON")))?;
         return Ok(ResolvedBundle::Legacy {
             id: id.to_owned(),
@@ -703,6 +876,21 @@ pub fn resolve_bundle(root: &Path, id: &str) -> Result<ResolvedBundle, StageErro
             verdict,
             path: legacy_composite,
             relative: format!("composite-{id}.json"),
+            legacy: true,
+        });
+    }
+    let v2_composite = root.join("composites").join(format!("{id}.json"));
+    if entry_is_file(&v2_composite)? {
+        let verdict = read_legacy_verdict(&v2_composite)?
+            .ok_or_else(|| schema_error(format!("v2 composite '{id}' is not valid JSON")))?;
+        return Ok(ResolvedBundle::Legacy {
+            id: id.to_owned(),
+            kind: String::from("composite"),
+            mode: None,
+            verdict,
+            path: v2_composite,
+            relative: format!("composites/{id}.json"),
+            legacy: false,
         });
     }
     Err(missing_error(format!(
@@ -714,7 +902,12 @@ fn read_events_lines(path: &Path) -> Result<Vec<Value>, StageError> {
     let text = match fs::read_to_string(path) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(io_error(format!("read events.ndjson: {error}"))),
+        Err(error) => {
+            return Err(io_error(format!(
+                "read events file {}: {error}",
+                path.display()
+            )))
+        }
     };
     let mut events = Vec::new();
     for line in text.lines() {
@@ -722,10 +915,9 @@ fn read_events_lines(path: &Path) -> Result<Vec<Value>, StageError> {
         if trimmed.is_empty() {
             continue;
         }
-        events.push(
-            serde_json::from_str(trimmed)
-                .map_err(|error| schema_error(format!("events.ndjson line: {error}")))?,
-        );
+        events.push(serde_json::from_str(trimmed).map_err(|error| {
+            schema_error(format!("events file {} line: {error}", path.display()))
+        })?);
     }
     Ok(events)
 }
@@ -831,10 +1023,19 @@ pub fn show_evidence(root: &Path, id: &str, section: &str) -> Result<Value, Stag
                         );
                     }
                     "cleanup" => {
-                        let text = fs::read_to_string(verified.path.join("cleanup.json"))
-                            .map_err(|error| io_error(format!("read cleanup.json: {error}")))?;
-                        let value: Value = serde_json::from_str(&text)
-                            .map_err(|error| schema_error(format!("cleanup.json: {error}")))?;
+                        let cleanup_path = verified.path.join("cleanup.json");
+                        let text = fs::read_to_string(&cleanup_path).map_err(|error| {
+                            io_error(format!(
+                                "read cleanup file {}: {error}",
+                                cleanup_path.display()
+                            ))
+                        })?;
+                        let value: Value = serde_json::from_str(&text).map_err(|error| {
+                            schema_error(format!(
+                                "invalid cleanup json {}: {error}",
+                                cleanup_path.display()
+                            ))
+                        })?;
                         map.insert(String::from(name), value);
                     }
                     _ => {}
@@ -861,6 +1062,7 @@ pub fn show_evidence(root: &Path, id: &str, section: &str) -> Result<Value, Stag
             verdict,
             path,
             relative,
+            legacy,
         } => {
             let mut map = serde_json::Map::new();
             for name in sections {
@@ -874,7 +1076,7 @@ pub fn show_evidence(root: &Path, id: &str, section: &str) -> Result<Value, Stag
                                 "kind": kind,
                                 "result": legacy_result(&verdict),
                                 "created_at": verdict.get("created_at"),
-                                "legacy": true,
+                                "legacy": legacy,
                                 "path": relative,
                             }),
                         );
@@ -894,25 +1096,34 @@ pub fn show_evidence(root: &Path, id: &str, section: &str) -> Result<Value, Stag
                         map.insert(String::from("events"), Value::Array(events));
                     }
                     "artifacts" => {
-                        let manifest = read_legacy_verdict(&path.with_file_name("manifest.json"))
-                            .unwrap_or_else(|| json!({"schema_version": 1, "artifacts": []}));
+                        let manifest = read_optional_legacy_json(
+                            &path.with_file_name("manifest.json"),
+                            "legacy artifact manifest",
+                        )?
+                        .unwrap_or_else(|| json!({"schema_version": 1, "artifacts": []}));
                         map.insert(String::from("artifacts"), manifest);
                     }
                     "measurements" => {
-                        let doc = read_legacy_verdict(&path.with_file_name("measurements.json"))
-                            .unwrap_or_else(|| {
-                                json!({
-                                    "schema_version": 1,
-                                    "run_id": id,
-                                    "measurements": [],
-                                    "legacy": true
-                                })
-                            });
+                        let doc = read_optional_legacy_json(
+                            &path.with_file_name("measurements.json"),
+                            "legacy measurements",
+                        )?
+                        .unwrap_or_else(|| {
+                            json!({
+                                "schema_version": 1,
+                                "run_id": id,
+                                "measurements": [],
+                                "legacy": true
+                            })
+                        });
                         map.insert(String::from("measurements"), doc);
                     }
                     "cleanup" => {
-                        let cleanup = read_legacy_verdict(&path.with_file_name("cleanup.json"))
-                            .unwrap_or(Value::Null);
+                        let cleanup = read_optional_legacy_json(
+                            &path.with_file_name("cleanup.json"),
+                            "legacy cleanup",
+                        )?
+                        .unwrap_or(Value::Null);
                         map.insert(String::from("cleanup"), cleanup);
                     }
                     _ => {}
@@ -920,14 +1131,14 @@ pub fn show_evidence(root: &Path, id: &str, section: &str) -> Result<Value, Stag
             }
             Ok(json!({
                 "schema_version": 2,
-                "schema": "v1",
+                "schema": if legacy { "v1" } else { "v2" },
                 "id": id,
                 "run_id": id,
                 "kind": kind,
                 "mode": mode,
                 "result": legacy_result(&verdict),
                 "verified": false,
-                "legacy": true,
+                "legacy": legacy,
                 "bundle_dir": relative,
                 "section": section,
                 "sections": Value::Object(map),
@@ -939,11 +1150,30 @@ pub fn show_evidence(root: &Path, id: &str, section: &str) -> Result<Value, Stag
 pub fn verify_evidence(root: &Path, id: &str) -> Result<Value, StageError> {
     match resolve_bundle(root, id)? {
         ResolvedBundle::V2 { verified, relative } => {
-            let integrity_files = fs::read_to_string(verified.path.join("integrity.json"))
-                .ok()
-                .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-                .and_then(|value| value.get("files").and_then(Value::as_array).map(Vec::len))
-                .unwrap_or(0);
+            let integrity_path = verified.path.join("integrity.json");
+            let integrity_text = fs::read_to_string(&integrity_path).map_err(|error| {
+                integrity_error(format!(
+                    "read evidence file {}: {error}",
+                    integrity_path.display()
+                ))
+            })?;
+            let integrity_value: Value =
+                serde_json::from_str(&integrity_text).map_err(|error| {
+                    schema_error(format!(
+                        "invalid evidence json in {}: {error}",
+                        integrity_path.display()
+                    ))
+                })?;
+            let integrity_files = integrity_value
+                .get("files")
+                .and_then(Value::as_array)
+                .ok_or_else(|| {
+                    schema_error(format!(
+                        "integrity manifest {} is missing files array",
+                        integrity_path.display()
+                    ))
+                })?
+                .len();
             Ok(json!({
                 "schema_version": 2,
                 "schema": "v2",
@@ -968,18 +1198,19 @@ pub fn verify_evidence(root: &Path, id: &str) -> Result<Value, StageError> {
             mode,
             path,
             relative,
+            legacy,
             ..
         } => {
             // Legacy v1 has no integrity manifest; readable, but never claimed sealed/verified.
             Ok(json!({
                 "schema_version": 2,
-                "schema": "v1",
+                "schema": if legacy { "v1" } else { "v2" },
                 "id": id,
                 "run_id": id,
                 "kind": kind,
                 "mode": mode,
                 "verified": false,
-                "legacy": true,
+                "legacy": legacy,
                 "readable": true,
                 "bundle_dir": relative,
                 "path": path.to_string_lossy(),
@@ -1012,25 +1243,25 @@ pub fn artifact_evidence(root: &Path, id: &str, verify: bool) -> Result<Value, S
                 let path = verified.path.join(&artifact.path);
                 let metadata = fs::symlink_metadata(&path).map_err(|error| {
                     integrity_error(format!(
-                        "artifact '{}' is missing or unreadable: {error}",
-                        artifact.path
+                        "artifact {} is missing or unreadable: {error}",
+                        path.display()
                     ))
                 })?;
                 if metadata.file_type().is_symlink() || !metadata.is_file() {
                     return Err(integrity_error(format!(
-                        "artifact '{}' is not a regular file",
-                        artifact.path
+                        "artifact {} is not a regular file",
+                        path.display()
                     )));
                 }
                 let (bytes, sha256) = rehash_file(&path)?;
                 let matches = bytes == artifact.bytes && sha256 == artifact.sha256;
                 if verify && !matches {
                     return Err(integrity_error(format!(
-                        "artifact '{}' failed rehash verification",
-                        artifact.path
+                        "artifact {} failed rehash verification",
+                        path.display()
                     ))
                     .with_details(json!({
-                        "path": artifact.path,
+                        "path": path.display().to_string(),
                         "expected_bytes": artifact.bytes,
                         "actual_bytes": bytes,
                         "expected_sha256": artifact.sha256,
@@ -1162,7 +1393,12 @@ pub fn load_pins(root: &Path) -> Result<PinsFile, StageError> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return Ok(PinsFile::default())
         }
-        Err(error) => return Err(io_error(format!("read pins.json: {error}"))),
+        Err(error) => {
+            return Err(io_error(format!(
+                "read pins file {}: {error}",
+                path.display()
+            )))
+        }
     };
     let pins: PinsFile = serde_json::from_str(&text)
         .map_err(|error| schema_error(format!("pins.json is invalid: {error}")))?;
@@ -1191,10 +1427,11 @@ fn parse_until(until: &str) -> Result<u64, StageError> {
         return Ok(stamp);
     }
     if let Ok(date) = chrono::NaiveDate::parse_from_str(trimmed, "%Y-%m-%d") {
-        return Ok(date
+        let stamp = date
             .and_hms_opt(23, 59, 59)
             .and_then(|value| value.and_utc().timestamp().try_into().ok())
-            .unwrap_or(0));
+            .ok_or_else(|| query_error(format!("--until date out of range '{until}'")))?;
+        return Ok(stamp);
     }
     Err(query_error(format!(
         "invalid --until '{until}' (expected YYYY-MM-DD or RFC3339)"
@@ -1363,14 +1600,14 @@ impl Candidate {
     }
 }
 
-fn candidate_size(path: &Path) -> u64 {
+fn candidate_size(path: &Path) -> Result<u64, StageError> {
     file_size_tree(path)
 }
 
 fn composite_references_excluding(
     root: &Path,
     removed_composites: &BTreeSet<String>,
-) -> BTreeSet<String> {
+) -> Result<BTreeSet<String>, StageError> {
     let mut refs = BTreeSet::new();
     let mut consider = |id: &str, value: &Value| {
         if removed_composites.contains(id) {
@@ -1394,58 +1631,68 @@ fn composite_references_excluding(
             }
         }
     };
-    if let Ok(entries) = fs::read_dir(root) {
-        for entry in entries.flatten() {
+    if let Some(entries) = read_dir_if_present(root)? {
+        for entry in entries {
             let name = entry.file_name().to_string_lossy().into_owned();
             if name.starts_with("composite-") && name.ends_with(".json") {
                 let stem = name
                     .trim_start_matches("composite-")
                     .trim_end_matches(".json")
                     .to_owned();
-                if let Some(value) = read_legacy_verdict(&entry.path()) {
+                if let Some(value) = read_legacy_verdict(&entry.path())? {
                     consider(&stem, &value);
                 }
             }
         }
     }
     let composites_dir = root.join("composites");
-    if let Ok(entries) = fs::read_dir(&composites_dir) {
-        for entry in entries.flatten() {
+    if let Some(entries) = read_dir_if_present(&composites_dir)? {
+        for entry in entries {
             if entry.path().extension().and_then(|ext| ext.to_str()) == Some("json") {
                 let stem = entry
                     .path()
                     .file_stem()
                     .map(|value| value.to_string_lossy().into_owned())
                     .unwrap_or_default();
-                if let Some(value) = read_legacy_verdict(&entry.path()) {
+                if let Some(value) = read_legacy_verdict(&entry.path())? {
                     consider(&stem, &value);
                 }
             }
         }
     }
-    refs
+    Ok(refs)
 }
 
-fn pending_cleanup_ids(root: &Path) -> BTreeSet<String> {
+fn pending_cleanup_ids(root: &Path) -> Result<BTreeSet<String>, StageError> {
     let mut ids = BTreeSet::new();
-    if let Ok(entries) = fs::read_dir(root.join("pending-cleanup")) {
-        for entry in entries.flatten() {
+    let dir = root.join("pending-cleanup");
+    if let Some(entries) = read_dir_if_present(&dir)? {
+        for entry in entries {
             let path = entry.path();
-            if path.is_file() {
-                if let Some(stem) = path.file_stem().and_then(|value| value.to_str()) {
-                    ids.insert(stem.to_owned());
-                }
-                if let Ok(text) = fs::read_to_string(&path) {
-                    if let Ok(value) = serde_json::from_str::<Value>(&text) {
-                        if let Some(run_id) = value.get("run_id").and_then(Value::as_str) {
-                            ids.insert(run_id.to_owned());
-                        }
-                    }
-                }
+            if !entry_is_file(&path)? {
+                continue;
+            }
+            if let Some(stem) = path.file_stem().and_then(|value| value.to_str()) {
+                ids.insert(stem.to_owned());
+            }
+            let text = fs::read_to_string(&path).map_err(|error| {
+                io_error(format!(
+                    "read pending cleanup marker {}: {error}",
+                    path.display()
+                ))
+            })?;
+            let value: Value = serde_json::from_str(&text).map_err(|error| {
+                schema_error(format!(
+                    "invalid pending cleanup marker {}: {error}",
+                    path.display()
+                ))
+            })?;
+            if let Some(run_id) = value.get("run_id").and_then(Value::as_str) {
+                ids.insert(run_id.to_owned());
             }
         }
     }
-    ids
+    Ok(ids)
 }
 
 fn collect_candidates(root: &Path, kind: Option<&str>) -> Result<Vec<Candidate>, StageError> {
@@ -1453,6 +1700,12 @@ fn collect_candidates(root: &Path, kind: Option<&str>) -> Result<Vec<Candidate>,
     // v2 bundles
     let summaries = evidence_v2::list_bundles(root)?;
     for summary in summaries {
+        if let Some(error) = &summary.error {
+            return Err(integrity_error(format!(
+                "evidence bundle {} metadata is unreadable or invalid: {error}",
+                summary.path.display()
+            )));
+        }
         let entry_kind = summary.mode.as_str().to_owned();
         if let Some(filter) = kind {
             let matches = filter == "all"
@@ -1467,30 +1720,83 @@ fn collect_candidates(root: &Path, kind: Option<&str>) -> Result<Vec<Candidate>,
             .created_at
             .as_deref()
             .and_then(parse_timestamp)
-            .unwrap_or_else(|| {
-                let stamp = stamp_from_compact_run_id(&summary.run_id);
-                parse_timestamp(&stamp).unwrap_or(0)
-            });
+            .or_else(|| parse_timestamp(&stamp_from_compact_run_id(&summary.run_id)))
+            .ok_or_else(|| {
+                schema_error(format!(
+                    "evidence bundle {} has an invalid created_at timestamp",
+                    summary.path.display()
+                ))
+            })?;
         candidates.push(Candidate {
             id: summary.run_id,
             kind: entry_kind,
             mode: Some(summary.mode.as_str().to_owned()),
             result: summary.result.map(|value| value.as_str().to_owned()),
-            bytes: candidate_size(&summary.path),
+            bytes: candidate_size(&summary.path)?,
             created_unix,
             path: summary.path,
             is_composite: false,
         });
+    }
+    // v2 composites
+    let composites_dir = root.join("composites");
+    if let Some(entries) = read_dir_if_present(&composites_dir)? {
+        for entry in entries {
+            let path = entry.path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+                continue;
+            }
+            if !entry_is_file(&path)? {
+                continue;
+            }
+            let include = match kind {
+                None | Some("all") | Some("composite") => true,
+                Some("legacy") => false,
+                _ => false,
+            };
+            if !include {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let stem = name.strip_suffix(".json").unwrap_or(&name).to_owned();
+            let verdict = read_legacy_verdict(&path)?.ok_or_else(|| {
+                io_error(format!(
+                    "v2 composite {} disappeared during prune",
+                    path.display()
+                ))
+            })?;
+            let created_unix = verdict
+                .get("created_at")
+                .and_then(Value::as_str)
+                .and_then(parse_timestamp)
+                .or_else(|| parse_timestamp(&legacy_stamp_from_name(&stem)))
+                .ok_or_else(|| {
+                    schema_error(format!(
+                        "v2 composite {} has an invalid timestamp",
+                        path.display()
+                    ))
+                })?;
+            candidates.push(Candidate {
+                id: stem,
+                kind: String::from("composite"),
+                mode: None,
+                result: legacy_result(&verdict).map(str::to_owned),
+                bytes: candidate_size(&path)?,
+                created_unix,
+                path,
+                is_composite: true,
+            });
+        }
     }
     // legacy runs and shadow dirs
     for (dir_path, dir_kind, mode) in [
         (root.join("runs"), "twin", Some("twin")),
         (root.join("shadow"), "shadow", Some("shadow")),
     ] {
-        if let Ok(dir) = fs::read_dir(&dir_path) {
-            for entry in dir.flatten() {
+        if let Some(entries) = read_dir_if_present(&dir_path)? {
+            for entry in entries {
                 let path = entry.path();
-                if !path.is_dir() {
+                if !entry_is_dir(&path)? {
                     continue;
                 }
                 let name = entry.file_name().to_string_lossy().into_owned();
@@ -1499,7 +1805,7 @@ fn collect_candidates(root: &Path, kind: Option<&str>) -> Result<Vec<Candidate>,
                 {
                     continue;
                 }
-                if !path.join("verdict.json").is_file() {
+                if !entry_is_file(&path.join("verdict.json"))? {
                     continue;
                 }
                 let include_legacy = match kind {
@@ -1509,16 +1815,27 @@ fn collect_candidates(root: &Path, kind: Option<&str>) -> Result<Vec<Candidate>,
                 if !include_legacy {
                     continue;
                 }
-                let verdict =
-                    read_legacy_verdict(&path.join("verdict.json")).unwrap_or(Value::Null);
-                let created_unix = parse_timestamp(&legacy_stamp_from_name(&name)).unwrap_or(0);
+                let verdict_path = path.join("verdict.json");
+                let verdict = read_legacy_verdict(&verdict_path)?.ok_or_else(|| {
+                    io_error(format!(
+                        "legacy verdict {} disappeared during prune",
+                        verdict_path.display()
+                    ))
+                })?;
+                let created_unix =
+                    parse_timestamp(&legacy_stamp_from_name(&name)).ok_or_else(|| {
+                        schema_error(format!(
+                            "legacy evidence directory {} has an invalid timestamp",
+                            path.display()
+                        ))
+                    })?;
                 let result = legacy_result(&verdict).map(str::to_owned);
                 candidates.push(Candidate {
                     id: name,
                     kind: dir_kind.to_owned(),
                     mode: mode.map(str::to_owned),
                     result,
-                    bytes: candidate_size(&path),
+                    bytes: candidate_size(&path)?,
                     created_unix,
                     path,
                     is_composite: false,
@@ -1527,16 +1844,14 @@ fn collect_candidates(root: &Path, kind: Option<&str>) -> Result<Vec<Candidate>,
         }
     }
     // legacy composites
-    if let Ok(dir) = fs::read_dir(root) {
-        for entry in dir.flatten() {
+    if let Some(entries) = read_dir_if_present(root)? {
+        for entry in entries {
             let path = entry.path();
-            let Some(name) = path
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-            else {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !name.starts_with("composite-") || !name.ends_with(".json") {
                 continue;
-            };
-            if !path.is_file() || !name.starts_with("composite-") || !name.ends_with(".json") {
+            }
+            if !entry_is_file(&path)? {
                 continue;
             }
             match kind {
@@ -1551,14 +1866,24 @@ fn collect_candidates(root: &Path, kind: Option<&str>) -> Result<Vec<Candidate>,
                 .and_then(|value| value.strip_suffix(".json"))
                 .unwrap_or(&name)
                 .to_owned();
-            let verdict = read_legacy_verdict(&path).unwrap_or(Value::Null);
+            let verdict = read_legacy_verdict(&path)?.ok_or_else(|| {
+                io_error(format!(
+                    "legacy composite {} disappeared during prune",
+                    path.display()
+                ))
+            })?;
             candidates.push(Candidate {
                 id: stem.clone(),
                 kind: String::from("composite"),
                 mode: None,
                 result: legacy_result(&verdict).map(str::to_owned),
-                bytes: candidate_size(&path),
-                created_unix: parse_timestamp(&legacy_stamp_from_name(&stem)).unwrap_or(0),
+                bytes: candidate_size(&path)?,
+                created_unix: parse_timestamp(&legacy_stamp_from_name(&stem)).ok_or_else(|| {
+                    schema_error(format!(
+                        "legacy composite {} has an invalid timestamp",
+                        path.display()
+                    ))
+                })?,
                 path,
                 is_composite: true,
             });
@@ -1578,8 +1903,16 @@ fn tombstone_path(root: &Path) -> PathBuf {
 
 fn append_tombstone(root: &Path, entry: &Value) -> Result<(), StageError> {
     let path = tombstone_path(root);
-    let existing = fs::read_to_string(&path).unwrap_or_default();
-    let mut next = existing;
+    let mut next = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => {
+            return Err(io_error(format!(
+                "read tombstone log {}: {error}",
+                path.display()
+            )))
+        }
+    };
     next.push_str(
         &serde_json::to_string(entry)
             .map_err(|error| schema_error(format!("serialize prune tombstone: {error}")))?,
@@ -1593,14 +1926,29 @@ fn clean_trash(root: &Path) -> Result<usize, StageError> {
     let entries = match fs::read_dir(&trash) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
-        Err(error) => return Err(io_error(format!("read evidence trash: {error}"))),
+        Err(error) => {
+            return Err(io_error(format!(
+                "read evidence trash {}: {error}",
+                trash.display()
+            )))
+        }
     };
-    let mut paths: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|error| {
+            io_error(format!("read evidence trash {}: {error}", trash.display()))
+        })?;
+        paths.push(entry.path());
+    }
     paths.sort();
     let mut cleaned = 0usize;
     for path in paths {
-        let meta = fs::symlink_metadata(&path)
-            .map_err(|error| io_error(format!("stat evidence trash entry: {error}")))?;
+        let meta = fs::symlink_metadata(&path).map_err(|error| {
+            io_error(format!(
+                "stat evidence trash entry {}: {error}",
+                path.display()
+            ))
+        })?;
         if meta.is_dir() {
             store::remove_dir_all_if_exists(&path)?;
         } else {
@@ -1636,7 +1984,7 @@ fn prune_one(root: &Path, candidate: &Candidate) -> Result<(), StageError> {
         name = format!("{}-{suffix}", trash_name(&candidate.kind, &candidate.id));
         target = trash_dir.join(&name);
     }
-    let was_dir = candidate.path.is_dir();
+    let was_dir = entry_is_dir(&candidate.path)?;
     if was_dir {
         store::make_tree_writable(&candidate.path)?;
     }
@@ -1681,6 +2029,8 @@ pub fn prune_evidence(
     {
         return Err(query_error(format!("unknown prune kind '{kind}'")));
     }
+    let mut effective_options = options.clone();
+    effective_options.kind = Some(kind.to_owned());
     let mut pins = load_pins(root)?;
     let now_text = format_timestamp(now_unix);
     let pinned: BTreeSet<String> = pins
@@ -1695,8 +2045,8 @@ pub fn prune_evidence(
         })
         .map(|pin| pin.run_id.clone())
         .collect();
-    let cleanup_ids = pending_cleanup_ids(root);
-    let candidates = collect_candidates(root, options.kind.as_deref())?;
+    let cleanup_ids = pending_cleanup_ids(root)?;
+    let candidates = collect_candidates(root, Some(kind))?;
     let mut selected: Vec<(usize, &Candidate, String)> = Vec::new();
     let mut skipped: Vec<Value> = Vec::new();
 
@@ -1722,7 +2072,7 @@ pub fn prune_evidence(
         }
     }
     // References from composites that are NOT selected remain protected.
-    let remaining_refs = composite_references_excluding(root, &composite_selected_ids);
+    let remaining_refs = composite_references_excluding(root, &composite_selected_ids)?;
 
     // Helper deciding reasons for a run candidate given retention thresholds.
     let mut run_candidates: Vec<&Candidate> = candidates
@@ -1881,8 +2231,8 @@ pub fn prune_evidence(
                 "ts": now_text,
                 "ts_unix": now_unix,
             });
-            prune_one(root, candidate)?;
             append_tombstone(root, &tombstone)?;
+            prune_one(root, candidate)?;
         }
         // Remove expired pins and write control metadata.
         if !expired_pins.is_empty() {
@@ -1913,24 +2263,110 @@ pub fn prune_evidence(
     }))
 }
 
+/// Shared prune path for CLI-offline and daemon: prune evidence, prune expired event archives,
+/// expose the retained event floor and emit the durable `evidence.pruned` event through `emit`.
+pub fn prune_evidence_shared<F>(
+    root: &Path,
+    options: &PruneOptions,
+    now_unix: u64,
+    event_log: &EventLog,
+    emit: F,
+) -> Result<Value, StageError>
+where
+    F: FnOnce(EventV2) -> Result<EventV2, StageError>,
+{
+    let mut value = prune_evidence(root, options, now_unix)?;
+    if options.dry_run {
+        return Ok(value);
+    }
+    let removed_events = event_log.prune_expired(now_unix)?;
+    let page = event_log.read_after(None, &EventFilter::default(), Some(1), 1)?;
+    if let Some(object) = value.as_object_mut() {
+        object.insert(
+            String::from("events_pruned_archives"),
+            json!(removed_events),
+        );
+        object.insert(
+            String::from("retained_from_seq"),
+            json!(page.retained_from_seq),
+        );
+    }
+    let entries = value
+        .get("entries")
+        .and_then(Value::as_array)
+        .map(Vec::len)
+        .unwrap_or(0) as u64;
+    let pruned_entries: Vec<Value> = value
+        .get("entries")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .map(|item| {
+                    json!({
+                        "id": item.get("id"),
+                        "kind": item.get("kind"),
+                        "mode": item.get("mode"),
+                        "result": item.get("result"),
+                        "size": item.get("bytes"),
+                        "reason": item.get("reason"),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let event = EventV2::new(
+        now_unix,
+        0,
+        "evidence.pruned",
+        EventCategoryV2::Evidence,
+        format!("pruned {entries} evidence item(s)"),
+    )
+    .with_action(Some(String::from("evidence.pruned")))
+    .with_data(json!({
+        "count": entries,
+        "bytes_reclaimed": value.get("bytes_reclaimed"),
+        "dry_run": false,
+        "entries": pruned_entries,
+        "ts": format_timestamp(now_unix),
+    }));
+    emit(event)?;
+    Ok(value)
+}
+
 pub fn prune_doctor_bundles(root: &Path, keep: usize) -> Result<usize, StageError> {
     let dir = root.join("doctor-bundles");
     let entries = match fs::read_dir(&dir) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
-        Err(error) => return Err(io_error(format!("read doctor bundles: {error}"))),
+        Err(error) => {
+            return Err(io_error(format!(
+                "read doctor bundles directory {}: {error}",
+                dir.display()
+            )))
+        }
     };
-    let mut files: Vec<PathBuf> = entries
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| {
-            path.is_file()
-                && path
-                    .file_name()
-                    .map(|name| name.to_string_lossy().ends_with(".stage-diag.tar.gz"))
-                    .unwrap_or(false)
-        })
-        .collect();
+    let mut files: Vec<PathBuf> = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|error| {
+            io_error(format!(
+                "read doctor bundles directory {}: {error}",
+                dir.display()
+            ))
+        })?;
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|error| io_error(format!("stat doctor bundle {}: {error}", path.display())))?;
+        if meta.is_file()
+            && !meta.file_type().is_symlink()
+            && path
+                .file_name()
+                .map(|name| name.to_string_lossy().ends_with(".stage-diag.tar.gz"))
+                .unwrap_or(false)
+        {
+            files.push(path);
+        }
+    }
     files.sort();
     let remove = files.len().saturating_sub(keep);
     for path in files.into_iter().take(remove) {
@@ -1976,16 +2412,20 @@ pub fn safe_user_scope_fixes(root: &Path, now_unix: u64) -> Result<Vec<Value>, S
 }
 
 /// Stable timestamp derived from retained evidence metadata for deterministic diagnostic bundles.
-pub fn deterministic_evidence_timestamp(root: &Path) -> u64 {
+pub fn deterministic_evidence_timestamp(root: &Path) -> Result<u64, StageError> {
     let mut latest = 0u64;
-    if let Ok(bundles) = evidence_v2::list_bundles(root) {
-        for bundle in bundles {
-            if let Some(stamp) = bundle.created_at.as_deref().and_then(parse_timestamp) {
-                latest = latest.max(stamp);
-            }
+    for bundle in evidence_v2::list_bundles(root)? {
+        if let Some(error) = bundle.error {
+            return Err(integrity_error(format!(
+                "evidence bundle {} metadata is unreadable: {error}",
+                bundle.path.display()
+            )));
+        }
+        if let Some(stamp) = bundle.created_at.as_deref().and_then(parse_timestamp) {
+            latest = latest.max(stamp);
         }
     }
-    latest
+    Ok(latest)
 }
 
 /// Compute a deterministic doctor JSON value with a redaction report for the bundle.
@@ -2046,25 +2486,29 @@ pub fn redaction_report_value(redactor: &Redactor, value: &Value, now_unix: u64)
     })
 }
 
-pub fn evidence_dir_size(root: &Path) -> u64 {
+pub fn evidence_dir_size(root: &Path) -> Result<u64, StageError> {
     file_size_tree(root)
 }
 
-pub fn latest_failed_runs(root: &Path, limit: usize) -> Vec<Value> {
-    let Ok(query_result) = list_evidence(
+pub fn latest_failed_runs(root: &Path, limit: usize) -> Result<Vec<Value>, StageError> {
+    let query_result = list_evidence(
         root,
         &EvidenceQuery {
             limit: 200,
             ..EvidenceQuery::default()
         },
-    ) else {
-        return Vec::new();
-    };
+    )?;
     let mut out = Vec::new();
-    let Some(items) = query_result.get("runs").and_then(Value::as_array) else {
-        return out;
-    };
+    let items = query_result
+        .get("runs")
+        .and_then(Value::as_array)
+        .ok_or_else(|| schema_error("evidence list result missing runs array"))?;
     for item in items {
+        if let Some(error) = item.get("error").and_then(Value::as_str) {
+            return Err(integrity_error(format!(
+                "cannot inspect recent runs: evidence summary is unreadable: {error}"
+            )));
+        }
         let result = item.get("result").and_then(Value::as_str).unwrap_or("");
         if matches!(
             result,
@@ -2084,29 +2528,33 @@ pub fn latest_failed_runs(root: &Path, limit: usize) -> Vec<Value> {
             }
         }
     }
-    out
+    Ok(out)
 }
 
-pub fn stale_staging_dirs(root: &Path, now_unix: u64, grace_secs: u64) -> Vec<Value> {
+pub fn stale_staging_dirs(
+    root: &Path,
+    now_unix: u64,
+    grace_secs: u64,
+) -> Result<Vec<Value>, StageError> {
     let staging = root.join("staging");
-    let Ok(entries) = fs::read_dir(&staging) else {
-        return Vec::new();
+    let entries = match read_dir_if_present(&staging)? {
+        Some(entries) => entries,
+        None => return Ok(Vec::new()),
     };
     let mut out = Vec::new();
-    for entry in entries.flatten() {
+    for entry in entries {
         let path = entry.path();
-        if !path.is_dir() {
+        if !entry_is_dir(&path)? {
             continue;
         }
-        let Ok(meta) = fs::metadata(&path) else {
-            continue;
-        };
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|error| io_error(format!("stat staging entry {}: {error}", path.display())))?;
         let modified = meta
             .modified()
-            .ok()
-            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|duration| duration.as_secs())
-            .unwrap_or(0);
+            .map_err(|error| io_error(format!("read staging mtime {}: {error}", path.display())))?
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|error| io_error(format!("read staging mtime {}: {error}", path.display())))?
+            .as_secs();
         let stale = now_unix > modified.saturating_add(grace_secs);
         out.push(json!({
             "id": entry.file_name().to_string_lossy(),
@@ -2119,7 +2567,7 @@ pub fn stale_staging_dirs(root: &Path, now_unix: u64, grace_secs: u64) -> Vec<Va
             .and_then(Value::as_str)
             .cmp(&b.get("id").and_then(Value::as_str))
     });
-    out
+    Ok(out)
 }
 
 /// Read the tail of an NDJSON log file bounded to `max_lines`.
@@ -2146,19 +2594,178 @@ pub fn read_ndjson_tail(path: &Path, max_lines: usize) -> Result<Vec<Value>, Sta
 }
 
 /// Return the first bundle with a pending-cleanup marker, used by doctor and tests.
-pub fn pending_cleanup_markers(root: &Path) -> Vec<String> {
+pub fn pending_cleanup_markers(root: &Path) -> Result<Vec<String>, StageError> {
     let mut out = Vec::new();
-    if let Ok(entries) = fs::read_dir(root.join("pending-cleanup")) {
-        for entry in entries.flatten() {
-            if entry.path().is_file() {
+    let dir = root.join("pending-cleanup");
+    if let Some(entries) = read_dir_if_present(&dir)? {
+        for entry in entries {
+            if entry_is_file(&entry.path())? {
                 out.push(entry.file_name().to_string_lossy().into_owned());
             }
         }
     }
     out.sort();
-    out
+    Ok(out)
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EvidenceAudit {
+    pub bundles: usize,
+    pub verified: usize,
+    pub twin: usize,
+    pub shadow: usize,
+    pub bare: usize,
+    pub composite: usize,
+    pub invalid: Vec<String>,
+    pub unreadable: Vec<String>,
+    pub lax_permissions: Vec<String>,
+    pub symlinks: Vec<String>,
+}
+
+fn audit_walk(root: &Path, path: &Path, bundle_roots: &[PathBuf], audit: &mut EvidenceAudit) {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+        Err(error) => {
+            audit
+                .unreadable
+                .push(format!("{}: {error}", path.display()));
+            return;
+        }
+    };
+    if meta.file_type().is_symlink() {
+        audit.symlinks.push(path.display().to_string());
+        return;
+    }
+    let in_sealed_bundle = bundle_roots.iter().any(|base| path.starts_with(base));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = meta.permissions().mode() & 0o777;
+        if in_sealed_bundle && mode & 0o077 != 0 {
+            audit_lax_push(path, mode, audit);
+        }
+        if meta.is_dir() {
+            if (mode & 0o500) != 0o500 {
+                audit
+                    .unreadable
+                    .push(format!("{} mode={mode:o}", path.display()));
+                return;
+            }
+        } else if meta.is_file() && (mode & 0o444) == 0 {
+            audit
+                .unreadable
+                .push(format!("{} mode={mode:o}", path.display()));
+            return;
+        }
+    }
+    if meta.is_dir() {
+        match fs::read_dir(path) {
+            Ok(entries) => {
+                for entry in entries {
+                    match entry {
+                        Ok(entry) => audit_walk(root, &entry.path(), bundle_roots, audit),
+                        Err(error) => audit
+                            .unreadable
+                            .push(format!("{}: {error}", path.display())),
+                    }
+                }
+            }
+            Err(error) => audit
+                .unreadable
+                .push(format!("{}: {error}", path.display())),
+        }
+    } else if !meta.is_file() {
+        audit.unreadable.push(format!(
+            "{}: not a regular file or directory",
+            path.display()
+        ));
+    }
+    let _ = root;
+}
+
+#[cfg(unix)]
+fn audit_lax_push(path: &Path, mode: u32, audit: &mut EvidenceAudit) {
+    audit
+        .lax_permissions
+        .push(format!("{} mode={mode:o}", path.display()));
+}
+
+#[cfg(not(unix))]
+fn audit_lax_push(_path: &Path, _mode: u32, _audit: &mut EvidenceAudit) {}
+
+/// Read-only evidence audit used by doctor/health: scans metadata and permission readability
+/// (never artifact bytes unless `deep`), reports unreadable/invalid paths explicitly, and
+/// optionally performs full byte verification.
+pub fn audit_evidence_tree(root: &Path, deep: bool) -> Result<EvidenceAudit, StageError> {
+    let mut audit = EvidenceAudit::default();
+    let bundles = evidence_v2::list_bundles(root)?;
+    audit.bundles = bundles.len();
+    for bundle in &bundles {
+        match bundle.mode {
+            stage_core::mode::ModeId::Twin => audit.twin += 1,
+            stage_core::mode::ModeId::Shadow => audit.shadow += 1,
+            stage_core::mode::ModeId::Bare => audit.bare += 1,
+        }
+        if let Some(error) = &bundle.error {
+            audit
+                .invalid
+                .push(format!("{}: {error}", bundle.path.display()));
+        }
+    }
+    if root.exists() {
+        let bundle_roots: Vec<PathBuf> = bundles.iter().map(|bundle| bundle.path.clone()).collect();
+        audit_walk(root, root, &bundle_roots, &mut audit);
+    }
+    if deep {
+        for bundle in &bundles {
+            if bundle.error.is_some() {
+                continue;
+            }
+            match evidence_v2::verify_bundle(&bundle.path) {
+                Ok(_) => audit.verified = audit.verified.saturating_add(1),
+                Err(error) => {
+                    audit
+                        .invalid
+                        .push(format!("{}: {}", bundle.path.display(), error.message))
+                }
+            }
+        }
+    }
+    audit.invalid.sort();
+    audit.invalid.dedup();
+    audit.unreadable.sort();
+    audit.unreadable.dedup();
+    audit.lax_permissions.sort();
+    audit.lax_permissions.dedup();
+    audit.symlinks.sort();
+    audit.symlinks.dedup();
+    Ok(audit)
 }
 
 pub fn schema_version() -> u32 {
     EVIDENCE_SCHEMA_VERSION
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compact_and_legacy_stamp_parsers_guard_non_ascii_names() {
+        let non_ascii = format!("run-{}", "\u{20ac}".repeat(8));
+        assert_eq!(stamp_from_compact_run_id(&non_ascii), non_ascii);
+        let legacy = "\u{20ac}".repeat(8);
+        assert_eq!(legacy_stamp_from_name(&legacy), legacy);
+        let short = format!("run-{}", "\u{e9}".repeat(4));
+        assert_eq!(stamp_from_compact_run_id(&short), short);
+        assert_eq!(
+            stamp_from_compact_run_id("run-20261220T150000Z-aaaaaaaa"),
+            "2026-12-20T15:00:00Z"
+        );
+        assert_eq!(
+            legacy_stamp_from_name("20261220-150000-demo"),
+            "2026-12-20T15:00:00Z"
+        );
+    }
 }

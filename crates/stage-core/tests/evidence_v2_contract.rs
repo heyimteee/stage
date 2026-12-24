@@ -389,7 +389,8 @@ fn sealing_writes_complete_atomic_immutable_integrity_verified_bundle() {
     assert_eq!(items.len(), 1);
     assert_eq!(items[0].run_id, run_id);
     assert_eq!(items[0].result, Some(RunResult::Pass));
-    assert!(items[0].verified);
+    assert!(!items[0].verified);
+    assert_eq!(items[0].integrity, "not_checked");
     cleanup(&root);
 }
 
@@ -509,7 +510,8 @@ fn staging_is_never_listed_and_stale_or_corrupt_staging_recovers_as_incomplete()
     let listed = list_bundles(&root).unwrap();
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].result, Some(RunResult::Incomplete));
-    assert!(listed[0].verified);
+    assert!(!listed[0].verified);
+    assert_eq!(listed[0].integrity, "not_checked");
     cleanup(&root);
 
     let root = temp_root("corrupt-staging");
@@ -534,7 +536,44 @@ fn staging_is_never_listed_and_stale_or_corrupt_staging_recovers_as_incomplete()
     // A truncated/corrupt sealed bundle is never listed as complete.
     let listed = list_bundles(&root).unwrap();
     assert_eq!(listed.len(), 1);
-    assert!(listed[0].verified);
+    assert!(!listed[0].verified);
+    assert_eq!(listed[0].integrity, "not_checked");
+    cleanup(&root);
+}
+
+#[test]
+fn verify_bundle_caches_verified_metadata_and_invalidates_on_tamper() {
+    let root = temp_root("verify-cache");
+    let run_id = "run-20261220T153004Z-c1a2b3c4";
+    let path = seal_basic(&root, run_id, 1_790_000_004);
+    let first = verify_bundle(&path).unwrap();
+    let second = verify_bundle(&path).unwrap();
+    assert_eq!(first.run_id, second.run_id);
+    assert_eq!(first.verdict.result, second.verdict.result);
+
+    let verdict = path.join("verdict.json");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&verdict, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let original = fs::read(&verdict).unwrap();
+    let mut tampered = original.clone();
+    let index = tampered
+        .windows(4)
+        .position(|window| window == b"pass")
+        .unwrap_or(tampered.len() / 2);
+    tampered[index] = if tampered[index] == b'p' { b'q' } else { b'p' };
+    fs::write(&verdict, &tampered).unwrap();
+    let error = verify_bundle(&path).unwrap_err();
+    assert_eq!(
+        error.code,
+        stage_core::error::ErrorCode::HarnessEvidenceIntegrityFailed,
+        "{error:?}"
+    );
+    fs::write(&verdict, &original).unwrap();
+    let restored = verify_bundle(&path).unwrap();
+    assert_eq!(restored.run_id, run_id);
     cleanup(&root);
 }
 

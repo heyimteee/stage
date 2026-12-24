@@ -35,6 +35,17 @@ pub const EVIDENCE_KIND_IMPORT: &str = "import";
 
 pub const STALE_STAGING_GRACE_SECS: u64 = 24 * 60 * 60;
 
+static LIGHT_READS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Number of lightweight metadata files read by `list_bundles` since the last reset.
+pub fn lightweight_read_count() -> u64 {
+    LIGHT_READS.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+pub fn reset_lightweight_read_count() {
+    LIGHT_READS.store(0, std::sync::atomic::Ordering::SeqCst);
+}
+
 fn evidence_error(code: ErrorCode, message: impl Into<String>) -> StageError {
     StageError::new(code, Phase::Report, message)
 }
@@ -1165,6 +1176,16 @@ pub struct BundleSummary {
     pub trust: String,
     #[serde(default)]
     pub summary: Option<RunSummary>,
+    /// `not_checked` for lightweight list summaries, `verified` after a full verify.
+    #[serde(default = "default_integrity_label")]
+    pub integrity: String,
+    /// Present when a lightweight bundle summary could not be read/validated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+fn default_integrity_label() -> String {
+    String::from("not_checked")
 }
 
 fn default_schema_label() -> String {
@@ -1953,16 +1974,27 @@ fn collect_relative_files_inner(
     current: &Path,
     out: &mut Vec<String>,
 ) -> Result<(), StageError> {
-    let entries = fs::read_dir(current)
-        .map_err(|error| integrity_error(format!("read evidence directory: {error}")))?;
-    let mut sorted: Vec<PathBuf> = entries
-        .filter_map(std::result::Result::ok)
-        .map(|entry| entry.path())
-        .collect();
+    let entries = fs::read_dir(current).map_err(|error| {
+        integrity_error(format!(
+            "read evidence directory {}: {error}",
+            current.display()
+        ))
+    })?;
+    let mut sorted: Vec<PathBuf> = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|error| {
+            integrity_error(format!(
+                "read evidence directory {}: {error}",
+                current.display()
+            ))
+        })?;
+        sorted.push(entry.path());
+    }
     sorted.sort();
     for path in sorted {
-        let metadata = fs::symlink_metadata(&path)
-            .map_err(|error| integrity_error(format!("stat evidence file: {error}")))?;
+        let metadata = fs::symlink_metadata(&path).map_err(|error| {
+            integrity_error(format!("stat evidence file {}: {error}", path.display()))
+        })?;
         if metadata.file_type().is_symlink() {
             return Err(integrity_error("evidence bundle contains a symlink")
                 .with_details(serde_json::json!({"path": relative_display(base, &path)})));
@@ -2023,9 +2055,9 @@ fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, StageErro
     let text = fs::read_to_string(path).map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
             integrity_error(format!("missing evidence file {}", path.display()))
-                .with_details(serde_json::json!({"path": path.file_name().map(|name| name.to_string_lossy().into_owned())}))
+                .with_details(serde_json::json!({"path": path.display().to_string()}))
         } else {
-            integrity_error(format!("read evidence file: {error}"))
+            integrity_error(format!("read evidence file {}: {error}", path.display()))
         }
     })?;
     serde_json::from_str(&text).map_err(|error| {
@@ -2045,25 +2077,132 @@ fn check_schema_version(value: u32, kind: &str) -> Result<(), StageError> {
     Ok(())
 }
 
+struct VerifyCacheEntry {
+    verified: VerifiedBundle,
+}
+
+fn verify_cache() -> &'static std::sync::Mutex<BTreeMap<String, VerifyCacheEntry>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<BTreeMap<String, VerifyCacheEntry>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(BTreeMap::new()))
+}
+
+fn bundle_metadata_fingerprint(bundle_dir: &Path) -> Result<String, StageError> {
+    let mut parts = String::new();
+    let mut stack = vec![bundle_dir.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        let meta = fs::symlink_metadata(&current).map_err(|error| {
+            integrity_error(format!("stat evidence path {}: {error}", current.display()))
+        })?;
+        let relative = current
+            .strip_prefix(bundle_dir)
+            .unwrap_or(&current)
+            .to_string_lossy()
+            .into_owned();
+        if meta.file_type().is_symlink() {
+            return Err(integrity_error(format!(
+                "evidence bundle contains symlink {}",
+                current.display()
+            )));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            parts.push_str(&format!(
+                "{}|{}|{}|{}|{}|{}|{}|{}|{}\n",
+                relative,
+                meta.dev(),
+                meta.ino(),
+                meta.mode(),
+                meta.len(),
+                meta.mtime(),
+                meta.mtime_nsec(),
+                meta.ctime(),
+                meta.ctime_nsec(),
+            ));
+        }
+        #[cfg(not(unix))]
+        {
+            let modified = meta
+                .modified()
+                .ok()
+                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0);
+            parts.push_str(&format!("{}|{}|{}\n", relative, meta.len(), modified));
+        }
+        if meta.is_dir() {
+            let entries = fs::read_dir(&current).map_err(|error| {
+                integrity_error(format!(
+                    "read evidence directory {}: {error}",
+                    current.display()
+                ))
+            })?;
+            let mut children = Vec::new();
+            for entry in entries {
+                let entry = entry.map_err(|error| {
+                    integrity_error(format!(
+                        "read evidence directory {}: {error}",
+                        current.display()
+                    ))
+                })?;
+                children.push(entry.path());
+            }
+            children.sort();
+            stack.extend(children.into_iter().rev());
+        }
+    }
+    Ok(sha256_hex(parts.as_bytes()))
+}
+
 pub fn verify_bundle(bundle_dir: &Path) -> Result<VerifiedBundle, StageError> {
-    let bundle_meta = fs::symlink_metadata(bundle_dir)
-        .map_err(|error| integrity_error(format!("evidence bundle is not readable: {error}")))?;
+    let bundle_meta = fs::symlink_metadata(bundle_dir).map_err(|error| {
+        integrity_error(format!(
+            "read evidence bundle {}: {error}",
+            bundle_dir.display()
+        ))
+    })?;
     if !bundle_meta.is_dir() || bundle_meta.file_type().is_symlink() {
         return Err(integrity_error("evidence bundle path is not a directory"));
     }
     let integrity_path = bundle_dir.join("integrity.json");
-    let integrity: IntegrityManifest = read_json(&integrity_path).map_err(|error| {
-        if error.code == ErrorCode::HarnessEvidenceSchemaInvalid {
-            error
+    let integrity_text = fs::read_to_string(&integrity_path).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            integrity_error(format!(
+                "missing evidence file {}",
+                integrity_path.display()
+            ))
         } else {
-            integrity_error("missing or unreadable integrity manifest")
+            integrity_error(format!(
+                "read evidence file {}: {error}",
+                integrity_path.display()
+            ))
         }
+    })?;
+    let integrity_hash = sha256_hex(integrity_text.as_bytes());
+    let integrity: IntegrityManifest = serde_json::from_str(&integrity_text).map_err(|error| {
+        schema_error(format!(
+            "invalid evidence json in {}: {error}",
+            integrity_path.display()
+        ))
     })?;
     check_schema_version(integrity.schema_version, EVIDENCE_KIND_INTEGRITY)?;
     if integrity.kind != EVIDENCE_KIND_INTEGRITY || integrity.algorithm != "sha256" {
         return Err(schema_error(
             "integrity manifest has an unsupported kind or algorithm",
         ));
+    }
+    let metadata_fingerprint = bundle_metadata_fingerprint(bundle_dir)?;
+    let cache_key = format!(
+        "{}|{}|{}",
+        bundle_dir.to_string_lossy(),
+        integrity_hash,
+        metadata_fingerprint
+    );
+    if let Ok(cache) = verify_cache().lock() {
+        if let Some(entry) = cache.get(&cache_key) {
+            return Ok(entry.verified.clone());
+        }
     }
     let mut previous: Option<&str> = None;
     for entry in &integrity.files {
@@ -2100,8 +2239,8 @@ pub fn verify_bundle(bundle_dir: &Path) -> Result<VerifiedBundle, StageError> {
             .with_details(serde_json::json!({"path": entry.path})));
         }
         let (bytes, sha256) = stream_file_sha256(&path).map_err(|error| {
-            integrity_error(format!("read bundle file '{}': {error}", entry.path))
-                .with_details(serde_json::json!({"path": entry.path}))
+            integrity_error(format!("read bundle file {}: {error}", path.display()))
+                .with_details(serde_json::json!({"path": path.display().to_string()}))
         })?;
         if bytes != entry.bytes {
             return Err(
@@ -2265,7 +2404,7 @@ pub fn verify_bundle(bundle_dir: &Path) -> Result<VerifiedBundle, StageError> {
         }
         last_seq = event.run_seq;
     }
-    Ok(VerifiedBundle {
+    let verified = VerifiedBundle {
         run_id: run.run_id.clone(),
         mode: run.mode,
         result: verdict.result,
@@ -2275,9 +2414,145 @@ pub fn verify_bundle(bundle_dir: &Path) -> Result<VerifiedBundle, StageError> {
         measurements,
         import,
         path: bundle_dir.to_path_buf(),
+    };
+    if let Ok(mut cache) = verify_cache().lock() {
+        if cache.len() >= 64 {
+            cache.clear();
+        }
+        cache.insert(
+            cache_key,
+            VerifyCacheEntry {
+                verified: verified.clone(),
+            },
+        );
+    }
+    Ok(verified)
+}
+
+fn read_light_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, StageError> {
+    let text = fs::read_to_string(path).map_err(|error| {
+        integrity_error(format!("read evidence file {}: {error}", path.display()))
+    })?;
+    LIGHT_READS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    serde_json::from_str(&text).map_err(|error| {
+        schema_error(format!(
+            "invalid evidence json in {}: {error}",
+            path.display()
+        ))
     })
 }
 
+fn invalid_summary(
+    mode: ModeId,
+    run_id: String,
+    path: PathBuf,
+    error: StageError,
+) -> BundleSummary {
+    BundleSummary {
+        run_id,
+        mode,
+        result: None,
+        verified: false,
+        path,
+        schema: String::from("v2"),
+        created_at: None,
+        trust: String::from("unknown"),
+        summary: None,
+        integrity: String::from("unknown"),
+        error: Some(error.message),
+    }
+}
+
+fn light_bundle_summary(
+    path: &Path,
+    mode: ModeId,
+    dir_name: &str,
+) -> Result<BundleSummary, StageError> {
+    let run: RunRecord = read_light_json(&path.join("run.json"))?;
+    check_schema_version(run.schema_version, EVIDENCE_KIND_RUN)?;
+    if run.kind != EVIDENCE_KIND_RUN {
+        return Err(schema_error(format!(
+            "{} has an invalid run.json kind",
+            path.display()
+        )));
+    }
+    if run.run_id != dir_name {
+        return Err(schema_error(format!(
+            "{} run.json run_id '{}' does not match directory '{}'",
+            path.display(),
+            run.run_id,
+            dir_name
+        )));
+    }
+    if run.mode != mode {
+        return Err(schema_error(format!(
+            "{} run.json mode '{}' does not match mode directory '{}'",
+            path.display(),
+            run.mode,
+            mode
+        )));
+    }
+    let verdict: Verdict = read_light_json(&path.join("verdict.json"))?;
+    check_schema_version(verdict.schema_version, EVIDENCE_KIND_VERDICT)?;
+    if verdict.kind != EVIDENCE_KIND_VERDICT {
+        return Err(schema_error(format!(
+            "{} has an invalid verdict.json kind",
+            path.display()
+        )));
+    }
+    if verdict.run_id != run.run_id || verdict.mode != run.mode {
+        return Err(schema_error(format!(
+            "{} verdict.json disagrees with run.json",
+            path.display()
+        )));
+    }
+    let import_path = path.join("import.json");
+    let trust = match fs::read_to_string(&import_path) {
+        Ok(text) => {
+            LIGHT_READS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let record: ImportRecord = serde_json::from_str(&text).map_err(|error| {
+                schema_error(format!(
+                    "invalid import.json in {}: {error}",
+                    import_path.display()
+                ))
+            })?;
+            if record.schema_version != EVIDENCE_SCHEMA_VERSION
+                || record.kind != EVIDENCE_KIND_IMPORT
+                || record.run_id != run.run_id
+                || record.trust != "imported"
+            {
+                return Err(schema_error(format!(
+                    "invalid import.json metadata in {}",
+                    import_path.display()
+                )));
+            }
+            String::from("imported")
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::from("local"),
+        Err(error) => {
+            return Err(integrity_error(format!(
+                "read evidence file {}: {error}",
+                import_path.display()
+            )))
+        }
+    };
+    Ok(BundleSummary {
+        run_id: run.run_id,
+        mode: run.mode,
+        result: Some(verdict.result),
+        verified: false,
+        path: path.to_path_buf(),
+        schema: String::from("v2"),
+        created_at: Some(run.created_at),
+        trust,
+        summary: Some(verdict.summary),
+        integrity: String::from("not_checked"),
+        error: None,
+    })
+}
+
+/// Lightweight v2 bundle enumeration from `run.json`/`verdict.json` only. This never reads
+/// artifact bytes or re-verifies integrity; use `verify_bundle` for byte-level verification.
 pub fn list_bundles(evidence_root: &Path) -> Result<Vec<BundleSummary>, StageError> {
     let mut summaries = Vec::new();
     for mode in ModeId::ALL {
@@ -2287,44 +2562,38 @@ pub fn list_bundles(evidence_root: &Path) -> Result<Vec<BundleSummary>, StageErr
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(error) => {
                 return Err(integrity_error(format!(
-                    "read evidence runs directory: {error}"
+                    "read evidence directory {}: {error}",
+                    mode_dir.display()
                 )))
             }
         };
-        for entry in entries.filter_map(std::result::Result::ok) {
-            let path = entry.path();
-            if !path.is_dir() {
+        let mut paths = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|error| {
+                integrity_error(format!(
+                    "read evidence directory {}: {error}",
+                    mode_dir.display()
+                ))
+            })?;
+            paths.push(entry.path());
+        }
+        paths.sort();
+        for path in paths {
+            let meta = fs::symlink_metadata(&path).map_err(|error| {
+                integrity_error(format!("stat evidence bundle {}: {error}", path.display()))
+            })?;
+            if !meta.is_dir() || meta.file_type().is_symlink() {
                 continue;
             }
-            let run_id = entry.file_name().to_string_lossy().into_owned();
-            match verify_bundle(&path) {
-                Ok(verified) => summaries.push(BundleSummary {
-                    run_id: verified.run_id,
-                    mode: verified.mode,
-                    result: Some(verified.result),
-                    verified: true,
-                    path,
-                    schema: String::from("v2"),
-                    created_at: Some(verified.run.created_at.clone()),
-                    trust: if verified.import.is_some() {
-                        String::from("imported")
-                    } else {
-                        String::from("local")
-                    },
-                    summary: Some(verified.verdict.summary),
-                }),
-                Err(_) => summaries.push(BundleSummary {
-                    run_id,
-                    mode: *mode,
-                    result: None,
-                    verified: false,
-                    path,
-                    schema: String::from("v2"),
-                    created_at: None,
-                    trust: String::from("local"),
-                    summary: None,
-                }),
-            }
+            let dir_name = path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let summary = match light_bundle_summary(&path, *mode, &dir_name) {
+                Ok(summary) => summary,
+                Err(error) => invalid_summary(*mode, dir_name, path, error),
+            };
+            summaries.push(summary);
         }
     }
     summaries.sort_by(|a, b| b.run_id.cmp(&a.run_id).then_with(|| a.path.cmp(&b.path)));

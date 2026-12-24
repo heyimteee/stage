@@ -22,14 +22,15 @@ use stage_core::mode::{
 };
 use stage_core::observe::{Observation, ObservationSource};
 use stage_core::redact::Redactor;
+use stage_platform::events_v2::{EventFilter, EventLog, EventLogConfig, EventV2};
 use stage_platform::evidence_archive::{
     build_export_archive, deterministic_tar_gz, import_evidence_archive, read_tar_gz,
     write_diagnostic_archive, write_export_file, ExportOptions,
 };
 use stage_platform::evidence_ops::{
     artifact_evidence, list_evidence, list_pins, measurement_evidence, pin_evidence,
-    prune_evidence, resolve_bundle, show_evidence, unpin_evidence, verify_evidence, EvidenceQuery,
-    PruneOptions,
+    prune_evidence, prune_evidence_shared, resolve_bundle, show_evidence, unpin_evidence,
+    verify_evidence, EvidenceQuery, PruneOptions,
 };
 use std::cell::Cell;
 use std::fs;
@@ -482,7 +483,8 @@ fn query_verify_artifacts_measurements_and_legacy_compatibility() {
     assert_eq!(runs.len(), 3, "{listed}");
     assert_eq!(runs[0]["id"], new);
     assert_eq!(runs[0]["schema"], "v2");
-    assert_eq!(runs[0]["verified"], true);
+    assert_eq!(runs[0]["verified"], false);
+    assert_eq!(runs[0]["integrity"], "not_checked");
     assert_eq!(runs[0]["counts"]["passed"], 1);
     assert_eq!(runs[1]["id"], old);
     assert_eq!(runs[2]["id"], legacy_id);
@@ -724,7 +726,7 @@ fn pins_prune_retention_protection_dry_run_apply_and_trash_recovery() {
     fs::write(trash.join("leftover-run/file"), b"left").unwrap();
 
     let options = PruneOptions {
-        kind: None,
+        kind: Some(String::from("run")),
         keep_completed: Some(1),
         keep_failed: Some(0),
         max_age_secs: None,
@@ -829,6 +831,177 @@ fn pins_prune_retention_protection_dry_run_apply_and_trash_recovery() {
     let unpin = unpin_evidence(&root, &ids[0]).unwrap();
     assert_eq!(unpin["removed"], true);
     assert_eq!(unpin_evidence(&root, &ids[0]).unwrap()["removed"], false);
+    drop(root);
+    TempRoot::check_no_leaks();
+}
+
+#[test]
+fn v2_composites_are_enumerated_shown_pinned_and_pruned() {
+    let root = temp_root("v2-composite");
+    let run_id = "run-20261220T130000Z-77777777";
+    let _bundle = build_bundle(&root, run_id, 1_790_010_000, false);
+    let comp_id = "comp-20261220T140000Z";
+    let composites = root.join("composites");
+    fs::create_dir_all(&composites).unwrap();
+    let comp_path = composites.join(format!("{comp_id}.json"));
+    fs::write(
+        &comp_path,
+        serde_json::to_string_pretty(&json!({
+            "created_at": "2026-12-20T14:00:00Z",
+            "overall": "certified",
+            "twin_run_id": run_id,
+            "shadow_run_id": ""
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let listed = list_evidence(
+        &root,
+        &EvidenceQuery {
+            limit: 10,
+            ..EvidenceQuery::default()
+        },
+    )
+    .unwrap();
+    let item = listed["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["id"] == comp_id)
+        .unwrap_or_else(|| panic!("missing v2 composite in {listed}"));
+    assert_eq!(item["schema"], "v2");
+    assert_eq!(item["kind"], "composite");
+    assert_eq!(item["overall"], "certified");
+    assert_eq!(item["legacy"], false);
+
+    let shown = show_evidence(&root, comp_id, "all").unwrap();
+    assert_eq!(shown["schema"], "v2");
+    assert_eq!(shown["kind"], "composite");
+    assert_eq!(shown["legacy"], false);
+    assert_eq!(shown["verified"], false);
+    assert_eq!(shown["sections"]["verdict"]["overall"], "certified");
+    assert_eq!(shown["sections"]["verdict"]["twin_run_id"], run_id);
+    let verified = verify_evidence(&root, comp_id).unwrap();
+    assert_eq!(verified["schema"], "v2");
+    assert_eq!(verified["legacy"], false);
+    assert_eq!(verified["readable"], true);
+    assert_eq!(verified["verified"], false);
+
+    let pinned = pin_evidence(&root, comp_id, "keep composite", None, 1_790_020_000).unwrap();
+    assert_eq!(pinned["pin"]["run_id"], comp_id);
+    let options = PruneOptions {
+        kind: Some(String::from("composite")),
+        keep_completed: Some(0),
+        keep_failed: Some(0),
+        max_age_secs: None,
+        max_bytes: None,
+        dry_run: false,
+        force: false,
+    };
+    let protected = prune_evidence(&root, &options, 1_790_020_000).unwrap();
+    assert!(protected["skipped"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|item| item["id"] == comp_id && item["reason"] == "pinned"));
+    assert!(comp_path.is_file());
+    unpin_evidence(&root, comp_id).unwrap();
+    let applied = prune_evidence(&root, &options, 1_790_020_000).unwrap();
+    assert!(applied["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|item| item["id"] == comp_id && item["kind"] == "composite"));
+    assert!(!comp_path.exists());
+    assert!(root.join("runs/twin").join(run_id).is_dir());
+    drop(root);
+    TempRoot::check_no_leaks();
+}
+
+#[test]
+fn shared_prune_emits_event_and_prunes_expired_event_archives() {
+    let root = temp_root("shared-prune");
+    let now = 1_790_000_000u64;
+    let old_id = "20200101-000000-old";
+    let candidate = root.join("runs").join(old_id);
+    fs::create_dir_all(&candidate).unwrap();
+    fs::write(
+        candidate.join("verdict.json"),
+        r#"{"rc":0,"created_at":"2020-01-01T00:00:00Z"}"#,
+    )
+    .unwrap();
+    let log = EventLog::with_config(
+        &*root,
+        EventLogConfig {
+            max_active_bytes: 120,
+            max_archives: 8,
+            archive_retention_secs: 1,
+            ..EventLogConfig::default()
+        },
+    );
+    for index in 0..4u64 {
+        let mut event = EventV2::new(
+            now - 1000 + index,
+            0,
+            "matrix.event",
+            EventCategoryV2::System,
+            format!("fixture event {index}"),
+        );
+        event.data = json!({"padding": "x".repeat(120)});
+        log.append(event, now - 1000 + index).unwrap();
+    }
+    let archives_before = fs::read_dir(&root)
+        .unwrap()
+        .flatten()
+        .filter(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            name.starts_with("events.") && name.contains('-') && name.ends_with(".jsonl")
+        })
+        .count();
+    assert!(archives_before > 0, "fixture failed to create archives");
+
+    let options = PruneOptions {
+        kind: Some(String::from("legacy")),
+        keep_completed: Some(0),
+        keep_failed: Some(0),
+        max_age_secs: None,
+        max_bytes: None,
+        dry_run: false,
+        force: false,
+    };
+    let mut emitted = Vec::new();
+    let applied = prune_evidence_shared(&root, &options, now, &log, |event| {
+        let recorded = log.append(event, now)?;
+        emitted.push(recorded.clone());
+        Ok(recorded)
+    })
+    .unwrap();
+    assert_eq!(
+        applied["events_pruned_archives"].as_u64(),
+        Some(archives_before as u64),
+        "{applied}"
+    );
+    assert!(applied["retained_from_seq"].as_u64().is_some());
+    assert!(applied["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|item| item["id"] == old_id));
+    assert!(!candidate.exists());
+    assert_eq!(emitted.len(), 1);
+    assert_eq!(emitted[0].event_type, "evidence.pruned");
+    assert_eq!(emitted[0].category, EventCategoryV2::Evidence);
+    assert_eq!(emitted[0].data["count"], 1);
+    let tombstones = fs::read_to_string(root.join("tombstones.jsonl")).unwrap();
+    assert!(tombstones.contains("evidence.pruned") && tombstones.contains(old_id));
+    let page = EventLog::new(&*root)
+        .read_after(None, &EventFilter::default(), None, 200)
+        .unwrap();
+    assert!(page
+        .events
+        .iter()
+        .any(|event| event.event_type == "evidence.pruned"));
     drop(root);
     TempRoot::check_no_leaks();
 }

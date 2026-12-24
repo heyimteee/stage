@@ -488,3 +488,56 @@ fn event_append_io_is_independent_of_existing_archives() {
         "per-append durable observations must be identical with 0 vs 50 archives"
     );
 }
+
+#[test]
+fn crash_matrix_covers_prune_tombstone_before_delete() {
+    use stage_platform::evidence_ops::{prune_evidence, PruneOptions};
+
+    let root = temp_root("prune-tombstone");
+    let evidence = root.join("evidence");
+    let old_id = "20200101-000000-old";
+    let candidate = evidence.join("runs").join(old_id);
+    fs::create_dir_all(&candidate).unwrap();
+    fs::write(
+        candidate.join("verdict.json"),
+        r#"{"rc":0,"created_at":"2020-01-01T00:00:00Z"}"#,
+    )
+    .unwrap();
+    let options = PruneOptions {
+        kind: Some(String::from("legacy")),
+        keep_completed: Some(0),
+        keep_failed: Some(0),
+        max_age_secs: None,
+        max_bytes: None,
+        dry_run: false,
+        force: false,
+    };
+    let crash_evidence = evidence.clone();
+    let crash_options = options.clone();
+    let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        durable::with_observer(
+            Some(Arc::new(|boundary: &str, _class| {
+                if boundary == "store.write_atomic_private" {
+                    durable::inject_crash();
+                }
+            })),
+            || {
+                let _ignored = prune_evidence(&crash_evidence, &crash_options, 1_790_000_000);
+            },
+        )
+    }));
+    assert!(crashed.is_err(), "crash injection did not fire");
+    assert!(
+        candidate.exists(),
+        "candidate was deleted before the tombstone write became durable"
+    );
+    let tombstones = fs::read_to_string(evidence.join("tombstones.jsonl")).unwrap();
+    assert!(
+        tombstones.contains("evidence.pruned") && tombstones.contains(old_id),
+        "tombstone missing after crash: {tombstones}"
+    );
+    let applied = prune_evidence(&evidence, &options, 1_790_000_000).unwrap();
+    assert_eq!(applied["entries"].as_array().unwrap().len(), 1);
+    assert!(!candidate.exists());
+    cleanup(&root);
+}

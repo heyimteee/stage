@@ -1206,12 +1206,18 @@ fn find_v2_bundle(
                 .cmp(&a.created_at)
                 .then_with(|| b.run_id.cmp(&a.run_id))
         });
-        let Some(first) = bundles.into_iter().find(|item| item.verified) else {
+        let Some(first) = bundles.into_iter().next() else {
             return Err(archive_error(
                 ErrorCode::ConfigBundleMissing,
                 "no sealed evidence bundle found",
             ));
         };
+        if let Some(error) = first.error {
+            return Err(integrity_error(format!(
+                "evidence bundle {} metadata is unreadable or invalid: {error}",
+                first.path.display()
+            )));
+        }
         first.run_id
     } else {
         run_id.to_owned()
@@ -1219,8 +1225,16 @@ fn find_v2_bundle(
     let mut candidates = Vec::new();
     for mode in stage_core_mode_all() {
         let path = evidence_root.join("runs").join(mode.as_str()).join(&id);
-        if path.is_dir() {
-            candidates.push(path);
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => candidates.push(path),
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(integrity_error(format!(
+                    "stat evidence bundle {}: {error}",
+                    path.display()
+                )))
+            }
         }
     }
     let path = candidates.into_iter().next().ok_or_else(|| {
@@ -1576,6 +1590,10 @@ pub fn import_evidence_archive(
             "import staging directory already exists; retry",
         ));
     }
+    let mut staging_guard = StagingCleanupGuard {
+        path: &staging_dir,
+        armed: true,
+    };
     store::ensure_private_dir(&staging_dir)?;
     let write_result: Result<(), StageError> = (|| {
         for (relative, bytes) in &prepared {
@@ -1583,21 +1601,19 @@ pub fn import_evidence_archive(
         }
         Ok(())
     })();
-    if let Err(error) = write_result {
-        cleanup_failed_staging(&staging_dir);
-        return Err(error);
-    }
-    let published = match publish_staging_bundle(target_root, &staging_dir, &new_run_id, run.mode) {
-        Ok(path) => path,
-        Err(error) => {
-            cleanup_failed_staging(&staging_dir);
-            return Err(error);
-        }
-    };
+    write_result?;
+    let published = publish_staging_bundle(target_root, &staging_dir, &new_run_id, run.mode)?;
+    staging_guard.armed = false;
     let verified = match verify_bundle(&published) {
         Ok(verified) => verified,
         Err(error) => {
-            let _ = store::remove_dir_all_if_exists(&published);
+            if let Err(cleanup_error) = store::remove_dir_all_if_exists(&published) {
+                eprintln!(
+                    "stage-platform: cleanup unauthorized import published bundle {}: {}",
+                    published.display(),
+                    cleanup_error.message
+                );
+            }
             return Err(error);
         }
     };
@@ -1620,9 +1636,28 @@ pub fn import_evidence_archive(
     }))
 }
 
+struct StagingCleanupGuard<'a> {
+    path: &'a Path,
+    armed: bool,
+}
+
+impl Drop for StagingCleanupGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            cleanup_failed_staging(self.path);
+        }
+    }
+}
+
 fn cleanup_failed_staging(staging_dir: &Path) {
     if staging_dir.exists() {
-        let _ = store::remove_dir_all_if_exists(staging_dir);
+        if let Err(cleanup_error) = store::remove_dir_all_if_exists(staging_dir) {
+            eprintln!(
+                "stage-platform: cleanup failed import staging {}: {}",
+                staging_dir.display(),
+                cleanup_error.message
+            );
+        }
     }
 }
 

@@ -2197,7 +2197,8 @@ fn concurrent_stage_test_runs_serialize_with_single_winner_and_clean_residuals()
     );
     let listed = stage_core::evidence_v2::list_bundles(&roots.evidence_root).unwrap();
     assert_eq!(listed.len(), 1);
-    assert!(listed[0].verified);
+    assert!(!listed[0].verified);
+    assert_eq!(listed[0].integrity, "not_checked");
     assert!(!roots.host_lease_path().exists());
     assert!(
         stage_engine::locks::StageLock::new(&roots.runtime_root, "demo")
@@ -3133,7 +3134,7 @@ fn crash_between_every_durable_write_recovers_and_replays_consistently() {
         );
         for summary in stage_core::evidence_v2::list_bundles(&roots.evidence_root).unwrap() {
             assert!(
-                summary.verified,
+                summary.error.is_none() && verify_bundle(&summary.path).is_ok(),
                 "unverifiable bundle left after crash at {boundary}: {summary:?}"
             );
         }
@@ -4839,7 +4840,7 @@ fn generated_crash_matrix_covers_every_observed_boundary() {
                 stage_core::evidence_v2::list_bundles(&fixture.roots.evidence_root).unwrap()
             {
                 assert!(
-                    summary.verified,
+                    summary.error.is_none() && verify_bundle(&summary.path).is_ok(),
                     "scenario {} boundary {boundary}: unverified bundle",
                     scenario.name()
                 );
@@ -6435,7 +6436,7 @@ fn generated_crash_matrix_covers_compaction_boundaries() {
         }
         for summary in stage_core::evidence_v2::list_bundles(&roots.evidence_root).unwrap() {
             assert!(
-                summary.verified,
+                summary.error.is_none() && verify_bundle(&summary.path).is_ok(),
                 "unverified bundle left after crash at {boundary}: {summary:?}"
             );
         }
