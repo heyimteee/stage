@@ -507,13 +507,8 @@ pub fn load_profile(path: &Path) -> Result<StageProfile> {
     }
 }
 
-/// Save a profile as TOML (default) or JSON by file extension.
-pub fn save_profile(path: &Path, profile: &StageProfile) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-        }
-    }
+/// Render a profile as TOML (default) or JSON by file extension.
+pub fn render_profile(path: &Path, profile: &StageProfile) -> Result<String> {
     let ext = path
         .extension()
         .and_then(|value| value.to_str())
@@ -530,7 +525,13 @@ pub fn save_profile(path: &Path, profile: &StageProfile) -> Result<()> {
             )))
         }
     };
-    std::fs::write(path, format!("{text}\n"))?;
+    Ok(format!("{text}\n"))
+}
+
+/// Save a profile as TOML (default) or JSON by file extension.
+pub fn save_profile(path: &Path, profile: &StageProfile) -> Result<()> {
+    let text = render_profile(path, profile)?;
+    std::fs::write(path, text)?;
     Ok(())
 }
 

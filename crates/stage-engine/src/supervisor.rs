@@ -67,17 +67,6 @@ pub struct StopReport {
     pub remaining: Vec<u32>,
 }
 
-fn create_private_dir(path: &Path) -> std::io::Result<()> {
-    let mut builder = fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    builder.create(path)
-}
-
 #[derive(Debug, Clone)]
 pub struct ProcessLedger {
     path: PathBuf,
@@ -188,8 +177,7 @@ impl ProcessLedger {
     fn append_inner(&self, record: &ProcessLedgerRecord) -> Result<(), StageError> {
         if let Some(parent) = self.path.parent() {
             if !parent.as_os_str().is_empty() {
-                create_private_dir(parent)
-                    .map_err(|error| ledger_error(format!("create ledger directory: {error}")))?;
+                stage_platform::store::ensure_private_dir(parent)?;
             }
         }
         repair_ledger_tail(&self.path)?;
@@ -546,8 +534,7 @@ fn create_output(path: &Path) -> Result<File, StageError> {
 
 fn create_output_inner(path: &Path) -> Result<File, StageError> {
     if let Some(parent) = path.parent() {
-        create_private_dir(parent)
-            .map_err(|error| command_error(format!("create process log directory: {error}")))?;
+        stage_platform::store::ensure_private_dir(parent)?;
     }
     let file = File::create(path)
         .map_err(|error| command_error(format!("create process log file: {error}")))?;

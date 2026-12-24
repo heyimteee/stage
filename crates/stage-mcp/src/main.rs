@@ -591,8 +591,6 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
-    use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::UnixListener;
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
@@ -609,8 +607,7 @@ mod tests {
                 .map(|duration| duration.as_nanos())
                 .unwrap_or(0)
         ));
-        fs::create_dir_all(&root).expect("temp dir");
-        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).expect("private temp dir");
+        stage_platform::store::ensure_private_dir(&root).expect("private temp dir");
         let socket = root.join("control.sock");
         let listener = UnixListener::bind(&socket).expect("bind listener");
         let received = Arc::new(Mutex::new(Vec::new()));
@@ -654,6 +651,6 @@ mod tests {
             received.lock().expect("received lock").is_empty(),
             "foreign daemon must receive no hello or request bytes"
         );
-        fs::remove_dir_all(&root).unwrap();
+        stage_platform::store::remove_dir_all_if_exists(&root).expect("cleanup temp dir");
     }
 }

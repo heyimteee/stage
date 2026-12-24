@@ -1595,7 +1595,7 @@ fn socket_bind_revalidates_parent_chain_and_leaves_stale_socket_untouched() {
     let err = daemon
         .start(Some(socket_path.clone()))
         .err()
-        .expect("unsafe parent ancestor must refuse bind");
+        .expect("writable parent ancestor must refuse bind");
     assert_eq!(
         err.code,
         stage_core::error::ErrorCode::HostIoError,
@@ -1619,7 +1619,7 @@ fn socket_bind_revalidates_parent_chain_and_leaves_stale_socket_untouched() {
     let err = daemon
         .start(Some(fresh_socket.clone()))
         .err()
-        .expect("unsafe parent must refuse bind");
+        .expect("writable parent must refuse bind");
     assert_eq!(
         err.code,
         stage_core::error::ErrorCode::HostIoError,

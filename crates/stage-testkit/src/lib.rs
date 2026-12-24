@@ -339,12 +339,14 @@ impl ViewerDriver for FakeViewer {
             })
         })?;
         let driver_dir = ctx.run_root.join("driver");
-        fs::create_dir_all(&driver_dir).map_err(|error| {
-            fake_error(
+        stage_platform::store::ensure_private_dir(&driver_dir).map_err(|error| {
+            let mut mapped = fake_error(
                 ErrorCode::HostIoError,
                 Phase::Viewer,
-                format!("create fake driver directory: {error}"),
-            )
+                format!("create fake driver directory: {}", error.message),
+            );
+            mapped.durable_write = error.durable_write.clone();
+            mapped
         })?;
         let token_path = driver_dir.join("token");
         fs::write(&token_path, "fake-driver-token\n").map_err(|error| {

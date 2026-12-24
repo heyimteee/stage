@@ -51,6 +51,31 @@ fn temp_root(name: &str) -> PathBuf {
     root
 }
 
+fn ensure_test_dir(path: &Path) -> Result<(), StageError> {
+    fs::create_dir_all(path).map_err(|error| {
+        StageError::new(
+            stage_core::error::ErrorCode::HostEvidenceWriteFailed,
+            Phase::Report,
+            format!("create test directory: {error}"),
+        )
+    })
+}
+
+fn create_writer(root: &Path, run_id: &str, mode: ModeId, run: &RunRecord) -> BundleWriter {
+    let staging = root.join("staging").join(run_id);
+    for dir in [
+        staging.clone(),
+        staging.join("artifacts"),
+        staging.join("screenshots"),
+        staging.join("logs"),
+        staging.join("logs/tests"),
+        root.join("runs").join(mode.as_str()),
+    ] {
+        fs::create_dir_all(&dir).unwrap();
+    }
+    BundleWriter::create(root, run_id, mode, run).unwrap()
+}
+
 fn make_writable_tree(path: &Path) {
     let Ok(metadata) = fs::symlink_metadata(path) else {
         return;
@@ -208,7 +233,7 @@ fn verdict_pass(run: &RunRecord) -> Verdict {
 
 fn seal_basic(root: &Path, run_id: &str, created_unix: u64) -> PathBuf {
     let run = run_record(run_id, created_unix);
-    let writer = BundleWriter::create(root, run_id, ModeId::Twin, &run).unwrap();
+    let writer = create_writer(root, run_id, ModeId::Twin, &run);
     let mut event = RunEvent::new(
         run_id,
         "demo",
@@ -254,7 +279,7 @@ fn sealing_writes_complete_atomic_immutable_integrity_verified_bundle() {
     let root = temp_root("seal");
     let run_id = "run-20261220T153000Z-a1b2c3d4";
     let run = run_record(run_id, 1_790_000_000);
-    let writer = BundleWriter::create(&root, run_id, ModeId::Twin, &run).unwrap();
+    let writer = create_writer(&root, run_id, ModeId::Twin, &run);
     assert!(root.join("staging").join(run_id).is_dir());
     writer
         .write_text("logs/tests/smoke.stdout.log", "hello\n")
@@ -468,7 +493,7 @@ fn tamper_missing_extra_symlink_and_schema_corruption_are_rejected() {
     let root = temp_root("schema");
     let run_id = "run-20261220T153002Z-c1b2c3d4";
     let run = run_record(run_id, 1_790_000_002);
-    let writer = BundleWriter::create(&root, run_id, ModeId::Twin, &run).unwrap();
+    let writer = create_writer(&root, run_id, ModeId::Twin, &run);
     let mut verdict = verdict_pass(&run);
     verdict.schema_version = 3;
     let sealed = writer
@@ -493,7 +518,7 @@ fn staging_is_never_listed_and_stale_or_corrupt_staging_recovers_as_incomplete()
     let root = temp_root("staging");
     let run_id = "run-20261220T153003Z-d1b2c3d4";
     let run = run_record(run_id, 1_790_000_003);
-    let writer = BundleWriter::create(&root, run_id, ModeId::Twin, &run).unwrap();
+    let writer = create_writer(&root, run_id, ModeId::Twin, &run);
     writer
         .write_text("logs/partial.log", "partial output\n")
         .unwrap();
@@ -503,11 +528,11 @@ fn staging_is_never_listed_and_stale_or_corrupt_staging_recovers_as_incomplete()
     assert!(list_bundles(&root).unwrap().is_empty());
     assert!(!root.join("runs/twin").join(run_id).exists());
 
-    let fresh = recover_staging(&root, 1_790_000_003 + 10, 600).unwrap();
+    let fresh = recover_staging(&root, 1_790_000_003 + 10, 600, &ensure_test_dir).unwrap();
     assert!(fresh.is_empty());
     assert!(root.join("staging").join(run_id).is_dir());
 
-    let recovered = recover_staging(&root, 1_790_000_003 + 601, 600).unwrap();
+    let recovered = recover_staging(&root, 1_790_000_003 + 601, 600, &ensure_test_dir).unwrap();
     assert_eq!(recovered.len(), 1);
     assert_eq!(recovered[0].run_id, run_id);
     assert_eq!(recovered[0].mode, ModeId::Twin);
@@ -542,7 +567,7 @@ fn staging_is_never_listed_and_stale_or_corrupt_staging_recovers_as_incomplete()
     .unwrap();
     fs::write(staging.join("logs/partial.log"), "kept\n").unwrap();
     assert!(list_bundles(&root).unwrap().is_empty());
-    let recovered = recover_staging(&root, u64::MAX / 2, 0).unwrap();
+    let recovered = recover_staging(&root, u64::MAX / 2, 0, &ensure_test_dir).unwrap();
     assert_eq!(recovered.len(), 1);
     assert_eq!(recovered[0].run_id, corrupt_id);
     let verified = verify_bundle(&recovered[0].path).unwrap();
@@ -614,7 +639,7 @@ fn sealed_bundle_tree_is_private_read_only_and_verify_flags_added_files() {
     let root = temp_root("immutable");
     let run_id = "run-20261220T153006Z-a1b2c3d4";
     let run = run_record(run_id, 1_790_000_006);
-    let writer = BundleWriter::create(&root, run_id, ModeId::Twin, &run).unwrap();
+    let writer = create_writer(&root, run_id, ModeId::Twin, &run);
     writer
         .write_text("logs/tests/smoke.stdout.log", "bounded log\n")
         .unwrap();
@@ -710,9 +735,9 @@ fn stale_staging_without_fingerprint_recovers_with_unknown_facts_and_never_guess
     let root = temp_root("recovery-facts");
     let run_id = "run-20261220T153007Z-a1b2c3d4";
     let run = run_record(run_id, 1_790_000_007);
-    let writer = BundleWriter::create(&root, run_id, ModeId::Twin, &run).unwrap();
+    let writer = create_writer(&root, run_id, ModeId::Twin, &run);
     drop(writer);
-    let recovered = recover_staging(&root, 1_790_000_007 + 601, 600).unwrap();
+    let recovered = recover_staging(&root, 1_790_000_007 + 601, 600, &ensure_test_dir).unwrap();
     assert_eq!(recovered.len(), 1);
     let _verified = verify_bundle(&recovered[0].path).unwrap();
     let fingerprint: Value = serde_json::from_str(
@@ -736,7 +761,7 @@ fn stale_staging_without_fingerprint_recovers_with_unknown_facts_and_never_guess
     let staging = root.join("staging").join(missing_mode_id);
     fs::create_dir_all(&staging).unwrap();
     fs::write(staging.join("run.json"), "{\"schema_version\":2,").unwrap();
-    let not_recovered = recover_staging(&root, u64::MAX / 2, 0).unwrap();
+    let not_recovered = recover_staging(&root, u64::MAX / 2, 0, &ensure_test_dir).unwrap();
     assert!(not_recovered
         .iter()
         .all(|item| item.run_id != missing_mode_id));
@@ -751,7 +776,7 @@ fn bundle_writer_enforces_single_bundle_count_limits_for_all_artifact_kinds() {
     let root = temp_root("budgets");
     let run_id = "run-20261220T153010Z-a1b2c3d4";
     let run = run_record(run_id, 1_790_000_010);
-    let writer = BundleWriter::create(&root, run_id, ModeId::Twin, &run).unwrap();
+    let writer = create_writer(&root, run_id, ModeId::Twin, &run);
     writer.set_artifact_limits(ArtifactLimits {
         single_bytes: 8,
         bundle_bytes: 14,
@@ -857,7 +882,7 @@ fn recover_staging_read_errors_are_not_labeled_durable_writes() {
         staging.join("unexpected-link"),
     )
     .unwrap();
-    let error = recover_staging(&root, u64::MAX / 2, 0).unwrap_err();
+    let error = recover_staging(&root, u64::MAX / 2, 0, &ensure_test_dir).unwrap_err();
     assert_eq!(
         error.code,
         stage_core::error::ErrorCode::HarnessEvidenceIntegrityFailed,

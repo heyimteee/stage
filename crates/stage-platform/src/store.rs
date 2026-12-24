@@ -839,6 +839,7 @@ fn open_lock_file_inner(path: &Path) -> Result<File, StageError> {
 #[doc(hidden)]
 pub const DURABLE_PRIMITIVES: &[&str] = &[
     "ensure_private_dir_inner",
+    "walk_private_dir",
     "write_atomic_private_inner",
     "write_atomic_user_inner",
     "append_bytes_private_inner",

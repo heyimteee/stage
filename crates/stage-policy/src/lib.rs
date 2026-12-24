@@ -146,6 +146,12 @@ pub const RULES: &[Rule] = &[
         matcher: rule_durable_writes,
     },
     Rule {
+        id: "private-dir-creation",
+        description: "product src may create directories only through the store private-dir primitive",
+        include_policy_crate: false,
+        matcher: rule_private_dir_creation,
+    },
+    Rule {
         id: "simulated-production",
         description: "production crates must not construct simulated observations",
         include_policy_crate: false,
@@ -1851,6 +1857,211 @@ fn rule_simulated_backend_claims(_repo: &Repo, file: &RepoFile) -> Vec<String> {
     findings.into_iter().collect()
 }
 
+fn rule_private_dir_creation(_repo: &Repo, file: &RepoFile) -> Vec<String> {
+    if !file.path.starts_with("crates/")
+        || !file.path.contains("/src/")
+        || file.path == "crates/stage-platform/src/store.rs"
+    {
+        return Vec::new();
+    }
+    let Ok(parsed) = syn::parse_file(&file.text) else {
+        return vec![String::from("parse-error")];
+    };
+    fn cfg_meta_is_test_only(attr: &syn::Attribute) -> bool {
+        if !attr.path().is_ident("cfg") {
+            return false;
+        }
+        fn requires_test_only(meta: &syn::Meta) -> bool {
+            match meta {
+                syn::Meta::Path(path) => path.is_ident("test"),
+                syn::Meta::NameValue(name_value) if name_value.path.is_ident("feature") => {
+                    matches!(
+                        &name_value.value,
+                        syn::Expr::Lit(syn::ExprLit {
+                            lit: syn::Lit::Str(text),
+                            ..
+                        }) if text.value() == "fault-injection"
+                    )
+                }
+                syn::Meta::List(list) if list.path.is_ident("any") => list
+                    .parse_args_with(
+                        syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+                    )
+                    .map(|metas| !metas.is_empty() && metas.iter().all(requires_test_only))
+                    .unwrap_or(false),
+                syn::Meta::List(list) if list.path.is_ident("all") => list
+                    .parse_args_with(
+                        syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+                    )
+                    .map(|metas| metas.iter().any(requires_test_only))
+                    .unwrap_or(false),
+                _ => false,
+            }
+        }
+        attr.parse_args::<syn::Meta>()
+            .map(|meta| requires_test_only(&meta))
+            .unwrap_or(false)
+    }
+    fn attrs_are_test_only(attrs: &[syn::Attribute]) -> bool {
+        attrs
+            .iter()
+            .any(|attr| attr.path().is_ident("test") || cfg_meta_is_test_only(attr))
+    }
+    let mut aliases = BTreeMap::new();
+    for item in &parsed.items {
+        if let syn::Item::Use(item_use) = item {
+            collect_use_aliases("", &item_use.tree, &mut aliases);
+        }
+    }
+    struct Scanner<'a> {
+        aliases: &'a BTreeMap<String, String>,
+        findings: BTreeSet<String>,
+    }
+    impl Scanner<'_> {
+        fn resolved_segments(&self, path: &syn::Path) -> Vec<String> {
+            let mut parts: Vec<String> = path
+                .segments
+                .iter()
+                .map(|segment| segment.ident.to_string())
+                .collect();
+            if let Some(first) = parts.first() {
+                if let Some(full) = self.aliases.get(first) {
+                    let rest = parts[1..].join("::");
+                    parts = if rest.is_empty() {
+                        full.split("::").map(str::to_owned).collect()
+                    } else {
+                        format!("{full}::{rest}")
+                            .split("::")
+                            .map(str::to_owned)
+                            .collect()
+                    };
+                }
+            }
+            parts
+        }
+        fn record_path(&mut self, path: &syn::Path) {
+            let segments = self.resolved_segments(path);
+            if segments.iter().any(|segment| segment == "DirBuilder") {
+                self.findings.insert(String::from("DirBuilder"));
+            }
+            if let Some(last) = segments.last() {
+                if matches!(last.as_str(), "create_dir" | "create_dir_all")
+                    || last.starts_with("mkdir")
+                {
+                    self.findings.insert(format!("dir-creation:{last}"));
+                }
+            }
+        }
+    }
+    impl<'ast> syn::visit::Visit<'ast> for Scanner<'_> {
+        fn visit_path(&mut self, node: &'ast syn::Path) {
+            self.record_path(node);
+            syn::visit::visit_path(self, node);
+        }
+        fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
+            let method = node.method.to_string();
+            if matches!(method.as_str(), "create_dir" | "create_dir_all")
+                || method.starts_with("mkdir")
+            {
+                self.findings.insert(format!("dir-creation:{method}"));
+            }
+            syn::visit::visit_expr_method_call(self, node);
+        }
+    }
+    fn inspect_items(
+        items: &[syn::Item],
+        test_only_scope: bool,
+        aliases: &BTreeMap<String, String>,
+        findings: &mut BTreeSet<String>,
+    ) {
+        for item in items {
+            match item {
+                syn::Item::Mod(module) => {
+                    let test_only = test_only_scope || attrs_are_test_only(&module.attrs);
+                    if !test_only {
+                        if let Some((_, items)) = &module.content {
+                            inspect_items(items, false, aliases, findings);
+                        }
+                    }
+                }
+                syn::Item::Fn(function) => {
+                    if test_only_scope || attrs_are_test_only(&function.attrs) {
+                        continue;
+                    }
+                    let mut scanner = Scanner {
+                        aliases,
+                        findings: std::mem::take(findings),
+                    };
+                    syn::visit::Visit::visit_block(&mut scanner, &function.block);
+                    *findings = scanner.findings;
+                }
+                syn::Item::Impl(item_impl) => {
+                    if test_only_scope || attrs_are_test_only(&item_impl.attrs) {
+                        continue;
+                    }
+                    for impl_item in &item_impl.items {
+                        if let syn::ImplItem::Fn(method) = impl_item {
+                            if attrs_are_test_only(&method.attrs) {
+                                continue;
+                            }
+                            let mut scanner = Scanner {
+                                aliases,
+                                findings: std::mem::take(findings),
+                            };
+                            syn::visit::Visit::visit_block(&mut scanner, &method.block);
+                            *findings = scanner.findings;
+                        }
+                    }
+                }
+                syn::Item::Trait(item_trait) => {
+                    if test_only_scope || attrs_are_test_only(&item_trait.attrs) {
+                        continue;
+                    }
+                    for trait_item in &item_trait.items {
+                        if let syn::TraitItem::Fn(method) = trait_item {
+                            if attrs_are_test_only(&method.attrs) {
+                                continue;
+                            }
+                            if let Some(block) = &method.default {
+                                let mut scanner = Scanner {
+                                    aliases,
+                                    findings: std::mem::take(findings),
+                                };
+                                syn::visit::Visit::visit_block(&mut scanner, block);
+                                *findings = scanner.findings;
+                            }
+                        }
+                    }
+                }
+                syn::Item::Const(item_const)
+                    if !test_only_scope && !attrs_are_test_only(&item_const.attrs) =>
+                {
+                    let mut scanner = Scanner {
+                        aliases,
+                        findings: std::mem::take(findings),
+                    };
+                    syn::visit::Visit::visit_expr(&mut scanner, &item_const.expr);
+                    *findings = scanner.findings;
+                }
+                syn::Item::Static(item_static)
+                    if !test_only_scope && !attrs_are_test_only(&item_static.attrs) =>
+                {
+                    let mut scanner = Scanner {
+                        aliases,
+                        findings: std::mem::take(findings),
+                    };
+                    syn::visit::Visit::visit_expr(&mut scanner, &item_static.expr);
+                    *findings = scanner.findings;
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut findings = BTreeSet::new();
+    inspect_items(&parsed.items, false, &aliases, &mut findings);
+    findings.into_iter().collect()
+}
+
 fn rule_simulated_production(_repo: &Repo, file: &RepoFile) -> Vec<String> {
     if !file.path.starts_with("crates/") || !file.path.contains("/src/") {
         return Vec::new();
@@ -3389,5 +3600,60 @@ mod durable_policy_tests2 {
         );
         assert!(!opts.contains(&String::from("File::write")), "{opts:?}");
         assert!(findings("fn x(){ use std::io::Write as W; let mut f = std::fs::File::create(\"a\").unwrap(); W::write_all(&mut f, b\"x\").unwrap(); }").contains(&String::from("std::io::Write::write_all")));
+    }
+}
+
+#[cfg(test)]
+mod private_dir_policy_tests {
+    use super::*;
+
+    fn findings(path: &str, source: &str) -> Vec<String> {
+        let repo = Repo {
+            files: Vec::new(),
+            paths: BTreeSet::new(),
+        };
+        let file = RepoFile {
+            path: path.to_owned(),
+            text: source.to_owned(),
+        };
+        rule_private_dir_creation(&repo, &file)
+    }
+
+    #[test]
+    fn private_dir_rule_rejects_raw_directory_creation_variants() {
+        let cases = [
+            "fn x(){ std::fs::create_dir_all(\"a\").unwrap(); }",
+            "use std::fs; fn x(){ fs::create_dir(\"a\").unwrap(); }",
+            "use std::fs as f; fn x(){ f::create_dir_all(\"a\").unwrap(); }",
+            "fn x(){ let _ = std::fs::DirBuilder::new(); }",
+            "use std::fs::DirBuilder as DB; fn x(){ let _ = DB::new(); }",
+            "fn x(){ nix::sys::stat::mkdirat(&d, name, mode); }",
+            "use nix::sys::stat::mkdirat as md; fn x(){ md(&d, name, mode); }",
+        ];
+        for case in cases {
+            assert!(
+                !findings("crates/stage-engine/src/engine.rs", case).is_empty(),
+                "red fixture must be rejected: {case}"
+            );
+        }
+    }
+
+    #[test]
+    fn private_dir_rule_allows_store_primitive_callers_and_test_only_code() {
+        assert!(findings(
+            "crates/stage-engine/src/engine.rs",
+            "fn x(){ stage_platform::store::ensure_private_dir(path).unwrap(); }"
+        )
+        .is_empty());
+        assert!(findings(
+            "crates/stage-engine/src/engine.rs",
+            "#[cfg(test)] mod tests { fn helper(){ std::fs::create_dir_all(\"a\").unwrap(); } }"
+        )
+        .is_empty());
+        assert!(findings(
+            "crates/stage-platform/src/store.rs",
+            "fn x(){ std::fs::create_dir_all(\"a\").unwrap(); }"
+        )
+        .is_empty());
     }
 }

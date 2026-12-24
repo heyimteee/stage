@@ -25,7 +25,7 @@ fn valid_name(name: &str) -> bool {
         && !name.starts_with('-')
 }
 
-fn audit_dir(cfg: &Config) -> PathBuf {
+pub fn audit_dir(cfg: &Config) -> PathBuf {
     cfg.evidence_root().join("joblog")
 }
 
@@ -44,7 +44,6 @@ pub fn run(
     }
     let id = format!("{}-{}", stamp(), name);
     let dir = audit_dir(cfg);
-    std::fs::create_dir_all(&dir)?;
     let mode_s = if mode == Mode::Apply {
         "apply"
     } else {

@@ -8,7 +8,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
-use crate::{stamp, Config, Error, Result};
+use crate::{Config, Error, Result};
 
 pub struct Bundle {
     pub dir: PathBuf,
@@ -65,23 +65,6 @@ pub struct EvidenceSummary {
 }
 
 impl Bundle {
-    pub fn create(cfg: &Config, name: &str) -> Result<Bundle> {
-        let root = cfg.evidence_root().join("runs");
-        std::fs::create_dir_all(&root)?;
-        let dir = root.join(format!("{}-{}", stamp(), name));
-        std::fs::create_dir_all(&dir)?;
-        Ok(Bundle { dir })
-    }
-
-    /// Shadow bundles live under `evidence_root/shadow/`, separate from Twin `runs/`.
-    pub fn create_shadow(cfg: &Config, name: &str) -> Result<Bundle> {
-        let root = cfg.evidence_root().join("shadow");
-        std::fs::create_dir_all(&root)?;
-        let dir = root.join(format!("{}-{}", stamp(), name));
-        std::fs::create_dir_all(&dir)?;
-        Ok(Bundle { dir })
-    }
-
     pub fn write(&self, file: &str, contents: &str) -> Result<()> {
         std::fs::write(self.dir.join(file), contents)?;
         Ok(())
@@ -412,14 +395,22 @@ mod tests {
     fn shadow_bundles_are_created_under_shadow_not_runs() {
         let root = temp_root("shadow-bundles");
         let cfg = cfg_with_root(&root);
-        let shadow = Bundle::create_shadow(&cfg, "shadow-1").expect("shadow bundle");
+        let make_shadow = |name: &str| {
+            let dir =
+                cfg.evidence_root()
+                    .join("shadow")
+                    .join(format!("{}-{}", crate::stamp(), name));
+            std::fs::create_dir_all(&dir).expect("shadow dir");
+            Bundle { dir }
+        };
+        let shadow = make_shadow("shadow-1");
         assert_eq!(
             shadow.dir.parent().and_then(|p| p.file_name()),
             Some(std::ffi::OsStr::new("shadow"))
         );
         assert!(shadow.dir.is_dir());
         assert!(!root.join("runs").exists());
-        Bundle::create_shadow(&cfg, "shadow-2").expect("shadow bundle 2");
+        make_shadow("shadow-2");
         #[expect(
             clippy::let_underscore_must_use,
             reason = "test cleanup of the temporary directory is best-effort and has no error channel"

@@ -55,6 +55,7 @@ impl Env {
         fs::create_dir_all(xdg.join("home")).unwrap();
         {
             use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
             fs::set_permissions(&xdg, fs::Permissions::from_mode(0o700)).unwrap();
         }
         fs::create_dir_all(project.join("tests")).unwrap();

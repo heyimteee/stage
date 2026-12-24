@@ -231,17 +231,6 @@ pub fn lockfile_sha256(path: &Path) -> Result<Option<String>, StagefileError> {
 }
 
 pub fn write_lockfile(path: &Path, lock: &Lockfile) -> Result<(), StagefileError> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent).map_err(|error| {
-                StagefileError::single(
-                    ErrorCode::HostIoError,
-                    "/Stagefile.lock",
-                    format!("cannot create lockfile directory: {error}"),
-                )
-            })?;
-        }
-    }
     let value = serde_json::to_value(lock).map_err(|error| {
         StagefileError::single(
             ErrorCode::ConfigStagefileInvalid,

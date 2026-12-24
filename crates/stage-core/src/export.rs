@@ -95,11 +95,6 @@ pub fn build_export_bundle(
 
 /// Atomically write an export bundle as pretty JSON (temp file + rename).
 pub fn write_export_bundle(path: &Path, bundle: &Value) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-        }
-    }
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_nanos())
@@ -346,6 +341,7 @@ mod tests {
         let bundle = build_export_bundle(&cfg, "20261219-100000-demo", 50, 42).expect("bundle");
         assert_eq!(bundle["recent_events"], json!([]));
         let out = root.join("export/out.json");
+        std::fs::create_dir_all(out.parent().expect("export parent")).expect("export dir");
         write_export_bundle(&out, &bundle).expect("write export");
         let parsed: Value =
             serde_json::from_str(&std::fs::read_to_string(&out).expect("read")).expect("json");

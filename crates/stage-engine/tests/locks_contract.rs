@@ -53,6 +53,12 @@ fn temp_root(name: &str) -> PathBuf {
     root
 }
 
+fn create_private_dir(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::create_dir_all(path).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
 fn cleanup(root: &Path) {
     let _ignored = fs::remove_dir_all(root);
 }
@@ -267,7 +273,7 @@ fn corrupt_or_torn_lock_metadata_never_wedges_acquire() {
     lease.release("alpha:op-1", "op-1").unwrap();
 
     let lock = StageLock::new(&root, "demo").unwrap();
-    fs::create_dir_all(lock.path().parent().unwrap()).unwrap();
+    create_private_dir(lock.path().parent().unwrap());
     fs::write(lock.path(), "{\"schema_version\":1,").unwrap();
     let holder = lock
         .acquire("op-1", "op-1", 4242, 100, &probe)
@@ -560,7 +566,7 @@ fn live_flock_without_metadata_is_reported_as_conflict_not_transient() {
     let _ignored = claim_file.unlock();
 
     let lock = StageLock::new(&root, "demo").unwrap();
-    fs::create_dir_all(lock.path().parent().unwrap()).unwrap();
+    create_private_dir(lock.path().parent().unwrap());
     let held = OpenOptions::new()
         .read(true)
         .write(true)

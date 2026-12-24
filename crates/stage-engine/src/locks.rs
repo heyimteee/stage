@@ -340,17 +340,6 @@ fn read_lock_holder_lenient(path: &Path) -> Option<LockHolder> {
     serde_json::from_str::<LockHolder>(&text).ok()
 }
 
-fn create_private_dir(path: &Path) -> std::io::Result<()> {
-    let mut builder = fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    builder.create(path)
-}
-
 fn open_private_file(path: &Path, create_parent: bool) -> Result<File, StageError> {
     durable::tag(
         "lock.open_private_file",
@@ -363,8 +352,7 @@ fn open_private_file_inner(path: &Path, create_parent: bool) -> Result<File, Sta
     if create_parent {
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
-                create_private_dir(parent)
-                    .map_err(|error| io_error(format!("create lock directory: {error}")))?;
+                stage_platform::store::ensure_private_dir(parent)?;
             }
         }
     }
@@ -406,8 +394,7 @@ fn write_holder_atomic(path: &Path, value: &impl Serialize) -> Result<(), StageE
 fn write_holder_atomic_inner(path: &Path, value: &impl Serialize) -> Result<(), StageError> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
-            create_private_dir(parent)
-                .map_err(|error| io_error(format!("create lock directory: {error}")))?;
+            stage_platform::store::ensure_private_dir(parent)?;
         }
     }
     let mut text = serde_json::to_string_pretty(value)

@@ -31,6 +31,23 @@ fn safe_temp_base() -> PathBuf {
     }
 }
 
+fn create_private_dir_all(path: impl AsRef<Path>) {
+    let path = path.as_ref();
+    let mut missing = Vec::new();
+    let mut current = path;
+    while !current.exists() {
+        missing.push(current.to_path_buf());
+        let Some(parent) = current.parent() else {
+            break;
+        };
+        current = parent;
+    }
+    for dir in missing.into_iter().rev() {
+        fs::create_dir(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+}
+
 fn temp_root(name: &str) -> PathBuf {
     let seq = COUNTER.fetch_add(1, Ordering::SeqCst);
     let nanos = std::time::SystemTime::now()
@@ -41,7 +58,7 @@ fn temp_root(name: &str) -> PathBuf {
         "stage-engine-{name}-{}-{nanos}-{seq}",
         std::process::id()
     ));
-    fs::create_dir_all(&root).unwrap();
+    create_private_dir_all(&root);
     {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
@@ -52,7 +69,7 @@ fn temp_root(name: &str) -> PathBuf {
 fn write_script(root: &Path, relative: &str, body: &str) {
     let path = root.join(relative);
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).unwrap();
+        create_private_dir_all(parent);
     }
     fs::write(&path, body).unwrap();
     let mut permissions = fs::metadata(&path).unwrap().permissions();
@@ -119,17 +136,17 @@ fn all_text_under(dir: &Path) -> String {
 }
 
 fn copy_fixtures(root: &Path) {
-    fs::create_dir_all(root.join("fixtures/profile")).unwrap();
+    create_private_dir_all(root.join("fixtures/profile"));
     fs::write(root.join("fixtures/profile/prefs.txt"), "seed\n").unwrap();
-    fs::create_dir_all(root.join("tests")).unwrap();
-    fs::create_dir_all(root.join("scripts")).unwrap();
+    create_private_dir_all(root.join("tests"));
+    create_private_dir_all(root.join("scripts"));
 }
 
 #[test]
 fn managed_twin_run_prepares_env_runs_hooks_tests_collects_artifacts_and_seals_clean_evidence() {
     let root = temp_root("success");
     let project = root.join("project");
-    fs::create_dir_all(&project).unwrap();
+    create_private_dir_all(&project);
     copy_fixtures(&project);
     let secret_env = format!("STAGE_TEST_SECRET_{}", std::process::id());
     let secret_value = String::from("sk-canary-secret-value-0123456789");
@@ -181,7 +198,7 @@ tests:
     .replace("__SECRET_ENV__", &secret_env);
     let loaded = load_project(&project, yaml.as_ref());
     fs::write(project.join("excluded.txt"), "excluded\n").unwrap();
-    fs::create_dir_all(project.join(".git")).unwrap();
+    create_private_dir_all(project.join(".git"));
     fs::write(project.join(".git/config"), "ignored\n").unwrap();
     write_script(
         &project,
@@ -376,7 +393,7 @@ fn project_with(
 ) -> (PathBuf, PathBuf, LoadedStagefile) {
     let root = temp_root(name);
     let project = root.join("project");
-    fs::create_dir_all(&project).unwrap();
+    create_private_dir_all(&project);
     copy_fixtures(&project);
     let loaded = load_project(&project, yaml);
     for (relative, body) in scripts {
@@ -397,7 +414,7 @@ const SMOKE_PASS: &str = "#!/bin/sh\nset -eu\nexit 0\n";
 fn idempotency_replay_returns_recorded_result_without_duplicate_execution_and_rejects_conflict() {
     let root = temp_root("idempotency");
     let project = root.join("project");
-    fs::create_dir_all(&project).unwrap();
+    create_private_dir_all(&project);
     copy_fixtures(&project);
     let counter = root.join("counter.txt");
     let yaml = simple_yaml(&format!(
@@ -1396,7 +1413,7 @@ tests:
 fn workspace_copy_inside_project_excludes_all_stage_roots_without_recursing() {
     let root = temp_root("inside-project");
     let project = root.join("project");
-    fs::create_dir_all(project.join("src")).unwrap();
+    create_private_dir_all(project.join("src"));
     fs::write(project.join("src/app.txt"), "app\n").unwrap();
     copy_fixtures(&project);
     let stage_dir = project.join(".stage");
@@ -1664,7 +1681,7 @@ tests:
 fn artifact_metadata_reports_redaction_truthfully_for_text_and_non_utf8() {
     let root = temp_root("artifact-redaction");
     let project = root.join("project");
-    fs::create_dir_all(&project).unwrap();
+    create_private_dir_all(&project);
     copy_fixtures(&project);
     let secret_env = format!("STAGE_ART_SECRET_{}", std::process::id());
     let secret_value = String::from("sk-artifact-canary-987654321");
@@ -1844,7 +1861,7 @@ fn seal_destination_collision_is_reported_with_matching_verdict_rc() {
     let platform = FakePlatform::new(1_790_003_200);
     let roots = EngineRoots::under(&root);
     let run_id = "run-20261220T155400Z-a1b2c3d4";
-    fs::create_dir_all(roots.evidence_root.join("runs/twin").join(run_id)).unwrap();
+    create_private_dir_all(roots.evidence_root.join("runs/twin").join(run_id));
     let engine = Engine::new(roots.clone(), platform.bundle());
     let outcome = engine
         .run_test(&request(run_id, &loaded, plan, ModeId::Twin))
@@ -1881,7 +1898,7 @@ fn seal_destination_collision_is_reported_with_matching_verdict_rc() {
 fn journal_write_failure_mid_run_is_recorded_as_harness_error() {
     let root = temp_root("journal-fail");
     let project = root.join("project");
-    fs::create_dir_all(&project).unwrap();
+    create_private_dir_all(&project);
     copy_fixtures(&project);
     let roots = EngineRoots::under(&root);
     let journal_path = roots.journal_path();
@@ -1924,7 +1941,7 @@ fn journal_write_failure_mid_run_is_recorded_as_harness_error() {
 fn event_write_failure_is_recorded_not_ignored() {
     let root = temp_root("events-fail");
     let project = root.join("project");
-    fs::create_dir_all(&project).unwrap();
+    create_private_dir_all(&project);
     copy_fixtures(&project);
     let roots = EngineRoots::under(&root);
     let run_id = "run-20261220T155600Z-a1b2c3d4";
@@ -2021,7 +2038,7 @@ fn secrets_resolve_only_through_platform_trait() {
     type StageErrorResult = stage_core::error::StageError;
     let root = temp_root("secret-trait");
     let project = root.join("project");
-    fs::create_dir_all(&project).unwrap();
+    create_private_dir_all(&project);
     copy_fixtures(&project);
     let yaml = r#"
 version: 1
@@ -2071,7 +2088,7 @@ tests:
 
     let root = temp_root("secret-missing");
     let project = root.join("project");
-    fs::create_dir_all(&project).unwrap();
+    create_private_dir_all(&project);
     copy_fixtures(&project);
     let loaded = load_project(&project, yaml.as_ref());
     write_script(&project, "tests/smoke.sh", SMOKE_PASS);
@@ -2121,7 +2138,7 @@ fn epoch_fencing_reloads_under_lock_and_rejects_stale_state() {
     }
     let root = temp_root("epoch-fence");
     let project = root.join("project");
-    fs::create_dir_all(&project).unwrap();
+    create_private_dir_all(&project);
     copy_fixtures(&project);
     let yaml = r#"
 version: 1
@@ -2262,7 +2279,7 @@ fn tests_run_lock_release_does_not_unlink_inode_held_open_by_waiter() {
         while !*released_guard {
             released_guard = release_cond.wait(released_guard).unwrap();
         }
-        fs::create_dir_all(runtime_path.parent().unwrap()).unwrap();
+        create_private_dir_all(runtime_path.parent().unwrap());
         fs::write(&runtime_path, b"{broken").unwrap();
     })));
     let holder_bundle = platform.bundle();
@@ -2632,7 +2649,7 @@ fn injected_outcome_failed_append_surfaces_both_errors_and_requires_recovery() {
 fn retry_reset_home_reseeds_run_home_from_fixture_template() {
     let root = temp_root("retry-reset-home");
     let project = root.join("project");
-    fs::create_dir_all(&project).unwrap();
+    create_private_dir_all(&project);
     copy_fixtures(&project);
     let attempt_file = root.join("attempt.marker");
     let yaml = r#"
@@ -2683,7 +2700,7 @@ tests:
 fn workspace_source_inside_stage_owned_root_is_refused_without_recursive_copy() {
     let root = temp_root("source-inside-root");
     let project = root.join("runs/project");
-    fs::create_dir_all(&project).unwrap();
+    create_private_dir_all(&project);
     copy_fixtures(&project);
     let roots = EngineRoots {
         state_root: root.join("state"),
@@ -2760,7 +2777,7 @@ fn failing_verify_clean_leaves_unknown_residuals_and_never_grades_clean() {
 fn idempotency_view_failure_does_not_mask_committed_outcome_or_replay() {
     let root = temp_root("idem-fail");
     let project = root.join("project");
-    fs::create_dir_all(&project).unwrap();
+    create_private_dir_all(&project);
     copy_fixtures(&project);
     let roots = EngineRoots::under(&root);
     let idem_path = roots.idempotency_path();
@@ -2817,7 +2834,7 @@ fn uncommitted_seal_failure_is_reported_as_incomplete_on_replay() {
     let platform = FakePlatform::new(1_790_004_400);
     let roots = EngineRoots::under(&root);
     let run_id = "run-20261220T160600Z-a1b2c3d4";
-    fs::create_dir_all(roots.evidence_root.join("runs/twin").join(run_id)).unwrap();
+    create_private_dir_all(roots.evidence_root.join("runs/twin").join(run_id));
     let engine = Engine::new(roots.clone(), platform.bundle());
     let mut req = request(run_id, &loaded, plan.clone(), ModeId::Twin);
     req.idempotency_scope = Some(stage_engine::journal::IdempotencyScope::new(
@@ -2973,7 +2990,7 @@ fn crash_fixture(
 ) {
     let root = temp_root(name);
     let project = root.join("project");
-    fs::create_dir_all(&project).unwrap();
+    create_private_dir_all(&project);
     copy_fixtures(&project);
     let counter = root.join("counter.txt");
     let yaml = simple_yaml(&format!(
@@ -3552,7 +3569,7 @@ fn writer_create_failure_appends_and_syncs_terminal_journal_outcome() {
     let platform = FakePlatform::new(1_790_005_800);
     let roots = EngineRoots::under(&root);
     let run_id = "run-20261220T162700Z-a1b2c3d4";
-    fs::create_dir_all(roots.evidence_root.join("staging").join(run_id)).unwrap();
+    create_private_dir_all(roots.evidence_root.join("staging").join(run_id));
     let engine = Engine::new(roots.clone(), platform.bundle());
     let mut req = request(run_id, &loaded, plan.clone(), ModeId::Twin);
     req.idempotency_scope = Some(stage_engine::journal::IdempotencyScope::new(
@@ -3919,7 +3936,7 @@ fn matrix_fixture_tracked(
         None => stage_testkit::TempRootGuard::new(root.clone()),
     };
     let project = root.join("project");
-    fs::create_dir_all(&project).unwrap();
+    create_private_dir_all(&project);
     copy_fixtures(&project);
     let loaded = load_project(&project, &simple_yaml(""));
     let script = if scenario == MatrixScenario::TestFail {
@@ -3943,11 +3960,11 @@ fn matrix_fixture_tracked(
     let run_id = format!("run-20261220T1640{:02}Z-a1b2c3d4", scenario as u8);
     if scenario == MatrixScenario::SealFail {
         let collision = roots.evidence_root.join("runs/twin").join(&run_id);
-        fs::create_dir_all(collision.parent().unwrap()).unwrap();
+        create_private_dir_all(collision.parent().unwrap());
         fs::write(collision, b"collision").unwrap();
     }
     if scenario == MatrixScenario::WriterCreateFail {
-        fs::create_dir_all(roots.evidence_root.join("staging").join(&run_id)).unwrap();
+        create_private_dir_all(roots.evidence_root.join("staging").join(&run_id));
     }
     let fixture = MatrixFixture {
         root,
@@ -5443,7 +5460,7 @@ fn recovery_report_skips_busy_stage_with_holder_and_errors_on_unreadable_busy_lo
     }));
     assert!(crashed.is_err());
     let lock = stage_engine::locks::StageLock::new(&roots.runtime_root, "demo").unwrap();
-    fs::create_dir_all(lock.path().parent().unwrap()).unwrap();
+    create_private_dir_all(lock.path().parent().unwrap());
     let held = OpenOptions::new()
         .read(true)
         .write(true)
@@ -5465,7 +5482,7 @@ fn recovery_reports_terminal_journal_missing_cleanup_verdict() {
     let now = 1_790_006_300;
     let root = temp_root("missing-cleanup-recovery");
     let roots = EngineRoots::under(&root);
-    fs::create_dir_all(roots.journal_path().parent().unwrap()).unwrap();
+    create_private_dir_all(roots.journal_path().parent().unwrap());
     fs::write(
         roots.journal_path(),
         "{\"schema_version\":1,\"ts_unix\":1,\"op_id\":\"op\",\"kind\":\"outcome_committed\",\"outcome\":{}}\n",
@@ -5736,7 +5753,7 @@ fn generated_crash_matrix_covers_compaction_boundaries() {
     ) {
         let root = temp_root(&format!("compaction-{label}"));
         let project = root.join("project");
-        fs::create_dir_all(&project).unwrap();
+        create_private_dir_all(&project);
         copy_fixtures(&project);
         let counter = root.join("counter.txt");
         let yaml = simple_yaml(&format!(
@@ -6064,13 +6081,13 @@ fn real_write_failures_without_seam_follow_class_contract() {
     // Authoritative class: a 0500 evidence root makes the real host-lease claim open fail.
     let root = temp_root("real-fail-authoritative");
     let project = root.join("project");
-    fs::create_dir_all(&project).unwrap();
+    create_private_dir_all(&project);
     copy_fixtures(&project);
     let loaded = load_project(&project, &simple_yaml(""));
     write_script(&project, "tests/smoke.sh", SMOKE_PASS);
     let plan = plan_for(&loaded, ModeId::Twin);
     let roots = EngineRoots::under(&root);
-    fs::create_dir_all(&roots.evidence_root).unwrap();
+    create_private_dir_all(&roots.evidence_root);
     fs::set_permissions(&roots.evidence_root, fs::Permissions::from_mode(0o500)).unwrap();
     let probe = roots.evidence_root.join(".permission-probe");
     if fs::write(&probe, b"x").is_ok() {
@@ -6122,7 +6139,7 @@ fn real_write_failures_without_seam_follow_class_contract() {
     let root = temp_root("real-fail-derived");
     let roots = EngineRoots::under(&root);
     let stages_dir = roots.state_root.join("stages");
-    fs::create_dir_all(&stages_dir).unwrap();
+    create_private_dir_all(&stages_dir);
     fs::set_permissions(&roots.state_root, fs::Permissions::from_mode(0o700)).unwrap();
     fs::set_permissions(&stages_dir, fs::Permissions::from_mode(0o500)).unwrap();
     let probe = stages_dir.join(".permission-probe");

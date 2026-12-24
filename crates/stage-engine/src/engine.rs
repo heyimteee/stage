@@ -1054,6 +1054,47 @@ fn merge_release_errors(primary: StageError, release_err: Option<StageError>) ->
     }
 }
 
+fn write_evidence_atomic(path: &Path, bytes: &[u8]) -> Result<(), StageError> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            stage_platform::store::ensure_private_dir(parent)?;
+        }
+    }
+    stage_core::evidence_v2::write_atomic(path, bytes)
+}
+
+fn write_bundle_text(writer: &BundleWriter, relative: &str, text: &str) -> Result<(), StageError> {
+    let path = writer.staging_dir().join(relative);
+    if let Some(parent) = path.parent() {
+        stage_platform::store::ensure_private_dir(parent)?;
+    }
+    writer.write_text(relative, text)
+}
+
+fn prepare_bundle_writer(
+    evidence_root: &Path,
+    run_id: &str,
+    mode: ModeId,
+    run_record: &RunRecord,
+) -> Result<BundleWriter, StageError> {
+    let staging = stage_core::evidence_v2::staging_path(evidence_root, run_id);
+    if staging.exists() {
+        return Err(StageError::new(
+            ErrorCode::HostEvidenceWriteFailed,
+            Phase::Report,
+            format!("staging directory already exists for {run_id}"),
+        ));
+    }
+    for dir in [
+        &staging,
+        &staging.join("artifacts"),
+        &staging.join("screenshots"),
+    ] {
+        stage_platform::store::ensure_private_dir(dir)?;
+    }
+    BundleWriter::create(evidence_root, run_id, mode, run_record)
+}
+
 impl Engine {
     pub fn new(roots: EngineRoots, platform: PlatformBundle) -> Self {
         Self {
@@ -1890,7 +1931,7 @@ impl Engine {
             .with_times(Some(started_unix), None);
 
         let writer =
-            match BundleWriter::create(&self.roots.evidence_root, &run_id, mode, &run_record) {
+            match prepare_bundle_writer(&self.roots.evidence_root, &run_id, mode, &run_record) {
                 Ok(writer) => writer,
                 Err(mut err) => {
                     if abort_on_durable_write(&err) {
@@ -3545,9 +3586,7 @@ impl Engine {
                 Ok(text) => text,
                 Err(err) => String::from("<marker serialization failed>") + &err.to_string(),
             };
-            if let Err(err) =
-                stage_core::evidence_v2::write_atomic(&marker_path, marker_text.as_bytes())
-            {
+            if let Err(err) = write_evidence_atomic(&marker_path, marker_text.as_bytes()) {
                 if abort_on_durable_write(&err) {
                     return Err(err);
                 }
@@ -3825,13 +3864,18 @@ impl Engine {
             .clone()
             .with_state(RunState::Completed)
             .with_times(Some(started_unix), Some(ended_unix));
-        let sealed = writer.seal(
-            &final_run,
-            &outcome.verdict,
-            &provenance,
-            &fingerprint,
-            &CleanupRecord::new(&run_id, cleanup_report.clone()),
-        );
+        let sealed = stage_platform::store::ensure_private_dir(
+            &self.roots.evidence_root.join("runs").join(mode.as_str()),
+        )
+        .and_then(|()| {
+            writer.seal(
+                &final_run,
+                &outcome.verdict,
+                &provenance,
+                &fingerprint,
+                &CleanupRecord::new(&run_id, cleanup_report.clone()),
+            )
+        });
         match sealed {
             Ok(sealed) => {
                 outcome.bundle_path = Some(sealed.path);
@@ -3961,8 +4005,8 @@ impl Engine {
         let stderr_bytes = read_capture_file(&stderr_path, max_capture)?;
         let stdout_text = redactor.scrub_str(&String::from_utf8_lossy(&stdout_bytes));
         let stderr_text = redactor.scrub_str(&String::from_utf8_lossy(&stderr_bytes));
-        writer.write_text(&stdout_rel, &stdout_text)?;
-        writer.write_text(&stderr_rel, &stderr_text)?;
+        write_bundle_text(writer, &stdout_rel, &stdout_text)?;
+        write_bundle_text(writer, &stderr_rel, &stderr_text)?;
         let mut warnings = Vec::new();
         if result.stdout_truncated || result.stderr_truncated {
             warnings.push(
@@ -4444,10 +4488,9 @@ impl Engine {
                             });
                             match serde_json::to_string_pretty(&value) {
                                 Ok(text) => {
-                                    if let Err(err) = stage_core::evidence_v2::write_atomic(
-                                        &marker,
-                                        text.as_bytes(),
-                                    ) {
+                                    if let Err(err) =
+                                        write_evidence_atomic(&marker, text.as_bytes())
+                                    {
                                         record_durable_error(
                                             &mut repair_errors,
                                             "terminal_repair_marker",
@@ -4691,10 +4734,12 @@ impl Engine {
         }
         let idempotency_result = idempotency_ledger.materialize_from_journal(&journal);
         handle_derived_view_result("idempotency.view.materialize", idempotency_result)?;
+        let prepare_recovered_dir = |path: &Path| stage_platform::store::ensure_private_dir(path);
         let recovered_staging = stage_core::evidence_v2::recover_staging(
             &self.roots.evidence_root,
             now_unix,
             stale_staging_secs,
+            &prepare_recovered_dir,
         )?;
         let mut recovered_operations = Vec::new();
         for op in pending {
@@ -4861,12 +4906,10 @@ impl Engine {
                                             });
                                             match serde_json::to_string_pretty(&marker_value) {
                                                 Ok(text) => {
-                                                    if let Err(err) =
-                                                        stage_core::evidence_v2::write_atomic(
-                                                            &marker,
-                                                            text.as_bytes(),
-                                                        )
-                                                    {
+                                                    if let Err(err) = write_evidence_atomic(
+                                                        &marker,
+                                                        text.as_bytes(),
+                                                    ) {
                                                         record_durable_error(
                                                             &mut errors,
                                                             "recovery_marker",
@@ -5248,9 +5291,7 @@ impl Engine {
                 }
             };
             if let (Some(marker_path), false) = (marker_path, marker_text.is_empty()) {
-                if let Err(err) =
-                    stage_core::evidence_v2::write_atomic(&marker_path, marker_text.as_bytes())
-                {
+                if let Err(err) = write_evidence_atomic(&marker_path, marker_text.as_bytes()) {
                     record_durable_error(&mut errors, "recovery_marker", err)?;
                 }
             }

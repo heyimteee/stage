@@ -140,11 +140,6 @@ fn read_requests(path: &Path) -> Result<Vec<ApprovalRequest>> {
 }
 
 fn write_requests(path: &Path, requests: &[ApprovalRequest]) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-        }
-    }
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_nanos())
