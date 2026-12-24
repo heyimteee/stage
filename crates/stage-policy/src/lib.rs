@@ -170,6 +170,12 @@ pub const RULES: &[Rule] = &[
         matcher: rule_ignored_results,
     },
     Rule {
+        id: "defaulting-results",
+        description: "early-signal ratchet: result fallbacks/defaults must only shrink (unwrap_or_default, unwrap_or(0), .ok()?, .ok().flatten(), .flatten(), if let Ok(..) without else)",
+        include_policy_crate: true,
+        matcher: rule_defaulting_results,
+    },
+    Rule {
         id: "durable-best-effort",
         description: "best_effort must not wrap durable journal or store writes",
         include_policy_crate: false,
@@ -2061,6 +2067,94 @@ fn rule_lock_file_removal(_repo: &Repo, file: &RepoFile) -> Vec<String> {
     finder.findings
 }
 
+fn rule_defaulting_results(_repo: &Repo, file: &RepoFile) -> Vec<String> {
+    if !file.path.starts_with("crates/")
+        || !file.path.contains("/src/")
+        || file.path.starts_with("crates/stage-testkit/")
+    {
+        return Vec::new();
+    }
+    let parsed = match syn::parse_file(&file.text) {
+        Ok(parsed) => parsed,
+        Err(_) => return vec![String::from("parse-error")],
+    };
+    struct Finder {
+        findings: Vec<String>,
+    }
+    impl Finder {
+        fn record(&mut self, pattern: &str) {
+            self.findings.push(pattern.to_owned());
+        }
+    }
+    impl<'ast> syn::visit::Visit<'ast> for Finder {
+        fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
+            let name = node.method.to_string();
+            if name == "unwrap_or_default" {
+                self.record("unwrap_or_default");
+            } else if name == "unwrap_or" && node.args.len() == 1 {
+                if let syn::Expr::Lit(syn::ExprLit {
+                    lit: syn::Lit::Int(value),
+                    ..
+                }) = &node.args[0]
+                {
+                    if value.base10_digits() == "0" {
+                        self.record("unwrap_or_zero");
+                    }
+                }
+            } else if name == "flatten" {
+                let receiver_ok = matches!(
+                    node.receiver.as_ref(),
+                    syn::Expr::MethodCall(receiver) if receiver.method == "ok"
+                );
+                if receiver_ok {
+                    self.record("ok_flatten");
+                } else {
+                    self.record("flatten");
+                }
+            }
+            syn::visit::visit_expr_method_call(self, node);
+        }
+
+        fn visit_expr_try(&mut self, node: &'ast syn::ExprTry) {
+            if let syn::Expr::MethodCall(call) = node.expr.as_ref() {
+                if call.method == "ok" {
+                    self.record("ok_try");
+                }
+            }
+            syn::visit::visit_expr_try(self, node);
+        }
+
+        fn visit_expr_if(&mut self, node: &'ast syn::ExprIf) {
+            if node.else_branch.is_none() {
+                if let syn::Expr::Let(let_expr) = node.cond.as_ref() {
+                    let is_ok = match let_expr.pat.as_ref() {
+                        syn::Pat::TupleStruct(tuple) => tuple
+                            .path
+                            .segments
+                            .last()
+                            .is_some_and(|segment| segment.ident == "Ok"),
+                        syn::Pat::Struct(strukt) => strukt
+                            .path
+                            .segments
+                            .last()
+                            .is_some_and(|segment| segment.ident == "Ok"),
+                        _ => false,
+                    };
+                    if is_ok {
+                        self.record("if_let_ok_without_else");
+                    }
+                }
+            }
+            syn::visit::visit_expr_if(self, node);
+        }
+    }
+    let mut finder = Finder {
+        findings: Vec::new(),
+    };
+    syn::visit::Visit::visit_file(&mut finder, &parsed);
+    finder.findings
+}
+
 fn rule_ignored_results(_repo: &Repo, file: &RepoFile) -> Vec<String> {
     if !file.path.starts_with("crates/") || !file.path.contains("/src/") {
         return Vec::new();
@@ -2864,6 +2958,47 @@ mod tests {
             ),
             vec!["missing-lints-workspace"]
         );
+    }
+
+    #[test]
+    fn defaulting_results_rule_flags_result_fallbacks_in_product_sources() {
+        let repo = Repo {
+            files: Vec::new(),
+            paths: BTreeSet::new(),
+        };
+        let file = RepoFile {
+            path: String::from("crates/stage-core/src/example.rs"),
+            text: r#"
+fn probe(a: Result<u64, ()>, b: Result<Option<u64>, ()>) {
+    let _ = a.unwrap_or_default();
+    let _ = a.unwrap_or(0);
+    let _ = a.ok()?;
+    let _ = b.ok().flatten();
+    let _ = vec![a].into_iter().flatten().count();
+    if let Ok(value) = a { let _ = value; }
+    if let Ok(value) = a { let _ = value; } else { let _ = 1; }
+}
+"#
+            .to_owned(),
+        };
+        let findings = rule_defaulting_results(&repo, &file);
+        let count = |token: &str| {
+            findings
+                .iter()
+                .filter(|item| item.as_str() == token)
+                .count()
+        };
+        assert_eq!(count("unwrap_or_default"), 1);
+        assert_eq!(count("unwrap_or_zero"), 1);
+        assert_eq!(count("ok_try"), 1);
+        assert_eq!(count("ok_flatten"), 1);
+        assert_eq!(count("flatten"), 1);
+        assert_eq!(count("if_let_ok_without_else"), 1);
+        let test_file = RepoFile {
+            path: String::from("crates/stage-core/tests/example.rs"),
+            text: file.text.clone(),
+        };
+        assert!(rule_defaulting_results(&repo, &test_file).is_empty());
     }
 
     #[test]
