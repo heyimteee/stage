@@ -1048,7 +1048,7 @@ fn low_level_runs_start_requires_ready_stage_and_runs_tests_and_exec() {
             "params": {
                 "file": file.to_string_lossy(),
                 "stage": "demo",
-                "exec": {"argv": ["/bin/true"], "name": "noop"},
+                "exec": {"argv": ["/usr/bin/true"], "name": "noop"},
                 "wait": true,
             },
         }),

@@ -589,7 +589,10 @@ fn write_baseline(path: &Path, record: &HelperBaselineRecord) -> Result<()> {
     Ok(())
 }
 
-#[expect(clippy::result_large_err, reason = "channel response carries the planned helper summary")]
+#[expect(
+    clippy::result_large_err,
+    reason = "channel response carries the planned helper summary"
+)]
 fn console_probe_checked() -> std::result::Result<ConsoleIdentity, HelperChannelResponse> {
     console_probe().map_err(|error| {
         let message = format!("{error:#}");
@@ -623,7 +626,10 @@ fn failure_from_error(error: anyhow::Error) -> HelperChannelResponse {
     HelperChannelResponse::failure(code, format!("{error:#}"))
 }
 
-#[expect(clippy::result_large_err, reason = "channel response carries the planned helper summary")]
+#[expect(
+    clippy::result_large_err,
+    reason = "channel response carries the planned helper summary"
+)]
 fn preview_for_channel(
     op: &HelperOp,
     now_unix: u64,

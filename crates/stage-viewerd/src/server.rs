@@ -616,9 +616,7 @@ fn serve_connection(
                 if stopping {
                     shutdown.store(true, Ordering::SeqCst);
                     if let Err(error) = UnixStream::connect(&socket_path) {
-                        eprintln!(
-                            "stage-viewerd: shutdown wake connect failed: {error}"
-                        );
+                        eprintln!("stage-viewerd: shutdown wake connect failed: {error}");
                     }
                 }
                 response
