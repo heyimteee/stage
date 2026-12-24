@@ -1,0 +1,4 @@
+[[finding]]
+path = "crates/stage-testkit/tests/evidence_streaming_contract.rs"
+pattern = "unsafe"
+count = 9

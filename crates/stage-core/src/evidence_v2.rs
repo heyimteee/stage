@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Component, Path, PathBuf};
 
 use crate::durable::{self, DurableWriteClass};
@@ -2432,20 +2432,30 @@ pub fn verify_bundle(bundle_dir: &Path) -> Result<VerifiedBundle, StageError> {
     } else {
         None
     };
-    let events_text = fs::read_to_string(bundle_dir.join("events.ndjson"))
+    let events_file = fs::File::open(bundle_dir.join("events.ndjson"))
         .map_err(|error| schema_error(format!("read events.ndjson: {error}")))?;
+    let mut events_reader = BufReader::new(events_file);
     let mut last_seq = 0u64;
-    for (index, line) in events_text.lines().enumerate() {
+    let mut line = String::new();
+    let mut line_number = 0usize;
+    loop {
+        line.clear();
+        let read = events_reader
+            .read_line(&mut line)
+            .map_err(|error| schema_error(format!("read events.ndjson: {error}")))?;
+        if read == 0 {
+            break;
+        }
+        line_number += 1;
         if line.trim().is_empty() {
             continue;
         }
-        let event: RunEvent = serde_json::from_str(line)
-            .map_err(|error| schema_error(format!("events.ndjson line {}: {error}", index + 1)))?;
+        let event: RunEvent = serde_json::from_str(line.trim())
+            .map_err(|error| schema_error(format!("events.ndjson line {line_number}: {error}")))?;
         check_schema_version(event.schema_version, "event")?;
         if event.run_id != run.run_id || event.run_seq <= last_seq {
             return Err(schema_error(format!(
-                "events.ndjson line {} has non-monotonic sequence or wrong run_id",
-                index + 1
+                "events.ndjson line {line_number} has non-monotonic sequence or wrong run_id"
             )));
         }
         last_seq = event.run_seq;

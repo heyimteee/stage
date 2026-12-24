@@ -1487,6 +1487,72 @@ fn traversal_tar_header(path: &str) -> [u8; 512] {
     header
 }
 
+fn sealed_bundle_with_files(
+    root: &Path,
+    run_id: &str,
+    redactor: &Redactor,
+    files: &[(&str, Vec<u8>)],
+) -> PathBuf {
+    let selection = Selection::default();
+    let run = RunRecord::new(
+        run_id,
+        "demo",
+        "smoke",
+        ModeId::Twin,
+        1_790_000_000,
+        selection,
+    );
+    let writer = BundleWriter::create(root, run_id, ModeId::Twin, &run, redactor).unwrap();
+    let metadata = mode_metadata(run_id);
+    let provenance = Provenance::new(
+        run_id,
+        "0.1.0",
+        "sha256:manifest",
+        None,
+        Some(String::from("default")),
+    );
+    let fingerprint = EvidenceFingerprint::new(
+        metadata.clone(),
+        FingerprintExtensions {
+            backend: BackendIdentity {
+                kind: String::from("fake"),
+                version: Some(String::from("test")),
+            },
+            os: Observation::unprobed(),
+            display_identity: Value::String(String::from("virtual")),
+            host_key: Observation::unprobed(),
+            sip: Observation::unprobed(),
+        },
+    );
+    writer.write_provenance(&provenance).unwrap();
+    writer.write_fingerprint(&fingerprint).unwrap();
+    for (relative, bytes) in files {
+        let path = writer.staging_dir().join(relative);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(&path, bytes).unwrap();
+    }
+    let cleanup = CleanupReport::not_required();
+    let verdict = Verdict::new(
+        &run,
+        RunResult::Pass,
+        metadata,
+        cleanup.clone(),
+        PartialState::none(),
+    );
+    writer
+        .seal(
+            &run,
+            &verdict,
+            &provenance,
+            &fingerprint,
+            &CleanupRecord::new(run_id, cleanup),
+        )
+        .unwrap()
+        .path
+}
+
 #[test]
 fn evidence_error_codes_map_to_contract_classes() {
     let root = temp_root("missing");
@@ -1495,4 +1561,158 @@ fn evidence_error_codes_map_to_contract_classes() {
     assert_eq!(error.class, stage_core::error::ErrorClass::UserError);
     drop(root);
     TempRoot::check_no_leaks();
+}
+
+#[test]
+fn streaming_redaction_carries_tokens_across_chunks_and_bounds_json() {
+    const SECRET: &str = "stream-carry-secret-0123456789";
+    let root = temp_root("stream-carry");
+    let target = temp_root("stream-import");
+    let run_id = "run-20261220T170000Z-a1b2c3d4";
+    let redactor = Redactor::for_single_user("local-user", "/tmp/local-home")
+        .with_known_secrets(&[String::from(SECRET)]);
+    // A single line larger than the streaming chunk window, with tokens placed across
+    // likely chunk/carry boundaries.
+    let mut line = String::new();
+    for index in 0..40_000usize {
+        if index == 32_700 || index == 32_768 || index == 49_000 {
+            line.push_str(SECRET);
+            line.push_str(" /tmp/local-home/path");
+        }
+        line.push('x');
+    }
+    line.push('\n');
+    let bundle = sealed_bundle_with_files(
+        &root,
+        run_id,
+        &redactor,
+        &[("logs/tests/chunk.log", line.into_bytes())],
+    );
+    let options = ExportOptions {
+        include_logs: true,
+        ..ExportOptions::default()
+    };
+    let archive = root.join("carry.stage-export.tar.gz");
+    write_export_file(&root, run_id, &archive, &options, &redactor, 50).unwrap();
+    let entries = read_tar_gz(&archive).unwrap();
+    let log = entries
+        .iter()
+        .find(|(name, _)| name == "bundle/logs/tests/chunk.log")
+        .unwrap();
+    let text = String::from_utf8_lossy(&log.1);
+    assert!(!text.contains(SECRET), "secret leaked");
+    assert!(!text.contains("/tmp/local-home"), "home leaked");
+    assert!(text.contains("<REDACTED>"), "missing secret marker");
+    assert!(text.contains("<HOME>"), "missing home marker");
+    let imported = import_evidence_archive(&target, &archive, &redactor, 60).unwrap();
+    assert_eq!(imported["verified"], true);
+    let imported_dir = target
+        .join("runs/twin")
+        .join(imported["run_id"].as_str().unwrap());
+    let imported_log = fs::read_to_string(imported_dir.join("logs/tests/chunk.log")).unwrap();
+    assert!(!imported_log.contains(SECRET));
+    assert!(!imported_log.contains("/tmp/local-home"));
+    assert!(bundle.join("logs/tests/chunk.log").is_file());
+
+    // Whole-document JSON beyond the validated max is a canonical error on export.
+    let oversized =
+        vec![b' '; (stage_platform::evidence_archive::EXPORT_MAX_JSON_BYTES + 1) as usize];
+    let root2 = temp_root("stream-big-json");
+    let big_run_id = "run-20261220T170001Z-b1b2c3d4";
+    let _big = sealed_bundle_with_files(
+        &root2,
+        big_run_id,
+        &redactor,
+        &[("logs/tests/oversized.json", oversized)],
+    );
+    let out = root2.join("oversized.stage-export.tar.gz");
+    let error = write_export_file(
+        &root2,
+        big_run_id,
+        &out,
+        &ExportOptions {
+            include_logs: true,
+            ..ExportOptions::default()
+        },
+        &redactor,
+        70,
+    )
+    .unwrap_err();
+    assert_eq!(
+        error.code,
+        ErrorCode::HarnessEvidenceIntegrityFailed,
+        "{error:?}"
+    );
+    assert!(error.message.contains("validated size limit"), "{error:?}");
+
+    // Import rejects an oversized JSON entry with the same canonical error and no staging leak.
+    let run = RunRecord::new(
+        "run-20261220T170002Z-c1b2c3d4",
+        "demo",
+        "smoke",
+        ModeId::Twin,
+        1_790_000_000,
+        Selection::default(),
+    );
+    let run_bytes = serde_json::to_vec_pretty(&run).unwrap();
+    let valid = b"{}\n".to_vec();
+    let huge = vec![b' '; (stage_platform::evidence_archive::EXPORT_MAX_JSON_BYTES + 1) as usize];
+    let export_json = serde_json::to_vec(&json!({
+        "schema_version": 2,
+        "kind": "stage.evidence.export",
+        "export_id": "export-bigjson"
+    }))
+    .unwrap();
+    let mut files = vec![
+        ("bundle/artifacts/manifest.json", valid.clone()),
+        ("bundle/capture.json", valid.clone()),
+        ("bundle/cleanup.json", valid.clone()),
+        ("bundle/events.ndjson", Vec::new()),
+        ("bundle/fingerprint.json", valid.clone()),
+        ("bundle/logs/huge.json", huge.clone()),
+        ("bundle/provenance.json", valid.clone()),
+        ("bundle/run.json", run_bytes),
+        ("bundle/verdict.json", valid),
+    ];
+    files.sort_by(|a, b| a.0.cmp(b.0));
+    let manifest_files: Vec<Value> = files
+        .iter()
+        .map(|(path, bytes)| {
+            json!({
+                "path": path,
+                "bytes": bytes.len(),
+                "sha256": stage_core::evidence_v2::sha256_hex(bytes)
+            })
+        })
+        .collect();
+    let manifest = serde_json::to_vec(&json!({
+        "schema_version": 2,
+        "kind": "stage.evidence.export_manifest",
+        "export_id": "export-bigjson",
+        "algorithm": "sha256",
+        "files": manifest_files,
+    }))
+    .unwrap();
+    let mut entries = vec![
+        (String::from("EXPORT-MANIFEST.json"), manifest),
+        (String::from("export.json"), export_json),
+    ];
+    entries.extend(files.into_iter().map(|(p, b)| (String::from(p), b)));
+    let archive2 = root.join("oversized-import.tar.gz");
+    fs::write(&archive2, deterministic_tar_gz(&entries).unwrap()).unwrap();
+    let import_target = temp_root("stream-big-import");
+    let error = import_evidence_archive(&import_target, &archive2, &redactor, 80).unwrap_err();
+    assert_eq!(
+        error.code,
+        ErrorCode::HarnessEvidenceIntegrityFailed,
+        "{error:?}"
+    );
+    assert!(error.message.contains("validated size limit"), "{error:?}");
+    assert!(
+        !import_target.join("staging").exists()
+            || fs::read_dir(import_target.join("staging"))
+                .unwrap()
+                .next()
+                .is_none()
+    );
 }

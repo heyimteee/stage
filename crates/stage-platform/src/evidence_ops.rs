@@ -2438,7 +2438,7 @@ pub fn deterministic_evidence_timestamp(root: &Path) -> Result<u64, StageError> 
 }
 
 /// Compute a deterministic doctor JSON value with a redaction report for the bundle.
-pub type DiagnosticEntries = Vec<(String, Vec<u8>)>;
+pub use crate::evidence_archive::{DiagnosticEntries, DiagnosticEntry, DiagnosticSource};
 
 pub fn doctor_bundle_entries(
     report: &Value,
@@ -2448,28 +2448,23 @@ pub fn doctor_bundle_entries(
 ) -> Result<(DiagnosticEntries, u64), StageError> {
     let (scrubbed_report, report_counts) = redactor.scrub_with_report(report, now_unix);
     let mut counts = report_counts.counts_by_rule;
-    let mut doctor_text = serde_json::to_string_pretty(&scrubbed_report)
-        .map_err(|error| schema_error(format!("serialize doctor.json: {error}")))?;
-    doctor_text.push('\n');
-    let mut entries = vec![(String::from("doctor.json"), doctor_text.into_bytes())];
+    let mut entries = vec![DiagnosticEntry {
+        path: String::from("doctor.json"),
+        source: DiagnosticSource::Json(scrubbed_report),
+    }];
     if !log_tail.is_empty() {
         let (scrubbed_logs, local) = redactor.scrub_with_report(&Value::Array(log_tail), now_unix);
         for (key, value) in local.counts_by_rule {
             *counts.entry(key).or_insert(0) += value;
         }
-        let mut log_text = String::new();
-        if let Value::Array(items) = scrubbed_logs {
-            for item in items {
-                log_text.push_str(&serde_json::to_string(&item).map_err(|error| {
-                    schema_error(format!("serialize doctor log tail: {error}"))
-                })?);
-                log_text.push('\n');
-            }
-        }
-        entries.push((
-            String::from("logs/daemon.tail.ndjson"),
-            log_text.into_bytes(),
-        ));
+        let items = match scrubbed_logs {
+            Value::Array(items) => items,
+            _ => Vec::new(),
+        };
+        entries.push(DiagnosticEntry {
+            path: String::from("logs/daemon.tail.ndjson"),
+            source: DiagnosticSource::Ndjson(items),
+        });
     }
     let redaction = json!({
         "schema_version": 2,
@@ -2478,11 +2473,11 @@ pub fn doctor_bundle_entries(
         "applied_at": now_unix,
         "counts_by_rule": counts,
     });
-    let mut redaction_text = serde_json::to_string_pretty(&redaction)
-        .map_err(|error| schema_error(format!("serialize redaction.json: {error}")))?;
-    redaction_text.push('\n');
-    entries.push((String::from("redaction.json"), redaction_text.into_bytes()));
-    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    entries.push(DiagnosticEntry {
+        path: String::from("redaction.json"),
+        source: DiagnosticSource::Json(redaction),
+    });
+    entries.sort_by(|a, b| a.path.cmp(&b.path));
     Ok((entries, counts.values().sum()))
 }
 

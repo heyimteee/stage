@@ -28,24 +28,10 @@ pub mod test_io {
 
     thread_local! {
         static COUNTS: Cell<IoCounts> = const { Cell::new(IoCounts { opens: 0, stats: 0, read_dirs: 0, reads: 0 }) };
-        static PEAK_BUFFERED: Cell<u64> = const { Cell::new(0) };
     }
 
     pub fn reset() {
         COUNTS.with(|counts| counts.set(IoCounts::default()));
-        PEAK_BUFFERED.with(|peak| peak.set(0));
-    }
-
-    pub fn record_buffered(bytes: u64) {
-        PEAK_BUFFERED.with(|peak| {
-            if bytes > peak.get() {
-                peak.set(bytes);
-            }
-        });
-    }
-
-    pub fn peak_buffered() -> u64 {
-        PEAK_BUFFERED.with(Cell::get)
     }
 
     pub fn snapshot() -> IoCounts {
@@ -91,5 +77,4 @@ pub(crate) mod test_io {
     pub fn record_stat() {}
     pub fn record_read_dir() {}
     pub fn record_read() {}
-    pub fn record_buffered(_bytes: u64) {}
 }
