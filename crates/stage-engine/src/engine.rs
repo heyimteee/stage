@@ -6263,6 +6263,7 @@ impl Engine {
         let mut session: Option<SessionBinding> = None;
         let mut viewer: Option<ViewerBinding> = None;
         let mut probes: Option<Value> = None;
+        let mut baseline_snapshot_epoch: Option<u64> = None;
         let operation = (|| -> Result<(), StageError> {
             self.lifecycle_transition(
                 &journal,
@@ -6276,6 +6277,30 @@ impl Engine {
                     ..TransitionPayload::default()
                 },
             )?;
+            self.lifecycle_phase(&journal, &request.op_id, "baseline_snapshot", now_unix)?;
+            match self.platform.helper.invoke(&HelperRequest {
+                op_id: request.op_id.clone(),
+                run_id: request.op_id.clone(),
+                operation: HelperOperation::SnapshotBaseline,
+            }) {
+                Ok(result) if result.ok => {
+                    baseline_snapshot_epoch = Some(runtime.epoch);
+                }
+                Ok(result) => {
+                    return Err(error(
+                        ErrorCode::HostHelperUnavailable,
+                        Phase::SessionStart,
+                        format!("helper snapshot-baseline failed: {}", result.detail),
+                    ))
+                }
+                Err(err) => {
+                    return Err(map_cleanup_step_error(
+                        "snapshot_baseline",
+                        ErrorCode::HostHelperUnavailable,
+                        err,
+                    ))
+                }
+            }
             self.lifecycle_phase(&journal, &request.op_id, "prepare", now_unix)?;
             self.platform.mode.prepare(&ctx)?;
             self.lifecycle_phase(&journal, &request.op_id, "session", now_unix)?;
@@ -6297,6 +6322,7 @@ impl Engine {
                     session_login_epoch: Some(binding.login_epoch),
                     mode: Some(request.mode),
                     clear_taint: true,
+                    baseline_epoch: baseline_snapshot_epoch,
                     ..TransitionPayload::default()
                 },
             )?;
@@ -6344,6 +6370,7 @@ impl Engine {
             let cleanup_failed = cleanup_error.is_some();
             let failing = cleanup_error.unwrap_or_else(|| terminal_error.clone());
             let failure_payload = TransitionPayload {
+                baseline_epoch: baseline_snapshot_epoch,
                 last_error: Some(RuntimeError {
                     code: failing.code,
                     step: String::from("up"),
@@ -6527,6 +6554,22 @@ impl Engine {
                 cleanup: CleanupReport::not_required(),
                 probes: None,
             });
+        }
+        if precheck.session().baseline_epoch.is_none() {
+            let mut missing = error(
+                ErrorCode::DaemonRecoveryRequired,
+                Phase::Preflight,
+                format!(
+                    "stage '{}' has no baseline snapshot recorded for this session epoch; refusing down-restore",
+                    request.stage
+                ),
+            );
+            missing.details = json!({
+                "stage": request.stage,
+                "baseline_epoch": Value::Null,
+                "requires_recovery": true,
+            });
+            return Err(missing);
         }
         let down_event = match precheck.state {
             StageState::Ready => LifecycleEvent::Down,
@@ -6876,6 +6919,7 @@ impl Engine {
                 now_unix,
                 TransitionPayload {
                     clear_taint: true,
+                    clear_baseline: true,
                     ..TransitionPayload::default()
                 },
             )?;

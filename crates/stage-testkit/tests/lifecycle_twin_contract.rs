@@ -310,3 +310,90 @@ fn cleanup_step_failure_returns_cleanup_code_and_retains_host_lease() {
         .join("down.json")
         .exists());
 }
+
+#[test]
+fn up_snapshots_baseline_and_down_restores_same_epoch_or_refuses() {
+    use stage_engine::platform::HelperOperation;
+
+    let root = TempRoot::new("baseline-epoch");
+    let platform = FakePlatform::new(1_790_000_000);
+    let engine = Engine::new(EngineRoots::under(&root), platform.bundle());
+    let up = engine.lifecycle_up(&request("up-1", "demo")).unwrap();
+    assert_eq!(up.state, StageState::Ready);
+    assert_eq!(
+        up.runtime.session().baseline_epoch,
+        Some(1),
+        "snapshot epoch is persisted in the runtime/journal on up"
+    );
+    let snap = platform.snapshot();
+    assert!(snap.baseline_snapshotted);
+    assert_eq!(
+        snap.helper_invocations.first(),
+        Some(&HelperOperation::SnapshotBaseline),
+        "baseline snapshot must be the first helper mutation in up"
+    );
+    assert!(
+        !snap
+            .helper_invocations
+            .contains(&HelperOperation::RestoreBaseline)
+            || snap
+                .helper_invocations
+                .iter()
+                .filter(|op| **op == HelperOperation::RestoreBaseline)
+                .count()
+                <= 1
+    );
+    let down = engine.lifecycle_down(&request("down-1", "demo")).unwrap();
+    assert_eq!(down.state, StageState::Down);
+    assert_eq!(down.runtime.session().baseline_epoch, None);
+    let snap = platform.snapshot();
+    assert!(snap.baseline_restored);
+    assert!(snap
+        .helper_invocations
+        .contains(&HelperOperation::RestoreBaseline));
+    assert!(snap
+        .helper_invocations
+        .contains(&HelperOperation::VerifyBaseline));
+
+    // Crash after snapshot before session ready: baseline epoch persisted, down restores.
+    let root = TempRoot::new("baseline-crash-between");
+    let platform = FakePlatform::new(1_790_000_000);
+    let engine = Engine::new(EngineRoots::under(&root), platform.bundle());
+    platform.set_faults(FakeFaults {
+        fail_prepare: true,
+        ..FakeFaults::default()
+    });
+    assert!(engine.lifecycle_up(&request("up-crash", "demo")).is_err());
+    let failed = engine.lifecycle_status("demo").unwrap();
+    assert_eq!(failed.state, StageState::Failed);
+    assert_eq!(failed.session().baseline_epoch, Some(1));
+    platform.set_faults(FakeFaults::default());
+    let recovered = engine
+        .lifecycle_down(&request("down-crash", "demo"))
+        .unwrap();
+    assert_eq!(recovered.state, StageState::Down);
+    assert_eq!(recovered.runtime.session().baseline_epoch, None);
+    assert_eq!(
+        recovered.cleanup.status,
+        stage_core::error::CleanupStatus::Clean
+    );
+
+    // No snapshot for the session epoch: down-restore fails closed with recovery required.
+    let root = TempRoot::new("baseline-missing");
+    let platform = FakePlatform::new(1_790_000_000);
+    let engine = Engine::new(EngineRoots::under(&root), platform.bundle());
+    platform.set_faults(FakeFaults {
+        fail_helper_snapshot: true,
+        ..FakeFaults::default()
+    });
+    let failed = engine
+        .lifecycle_up(&request("up-no-snapshot", "demo"))
+        .unwrap_err();
+    assert_eq!(failed.code, ErrorCode::HostHelperUnavailable);
+    platform.set_faults(FakeFaults::default());
+    let refused = engine
+        .lifecycle_down(&request("down-no-snapshot", "demo"))
+        .unwrap_err();
+    assert_eq!(refused.code, ErrorCode::DaemonRecoveryRequired);
+    assert_eq!(refused.details["requires_recovery"], true);
+}

@@ -389,6 +389,10 @@ pub struct SessionRuntime {
     pub login_epoch: Option<u64>,
     #[serde(default)]
     pub taint: Vec<String>,
+    /// Runtime epoch at which the root helper baseline snapshot for this stage session was
+    /// recorded; restore is refused if this is absent.
+    #[serde(default)]
+    pub baseline_epoch: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -445,6 +449,8 @@ pub struct TransitionPayload {
     pub mode: Option<ModeId>,
     pub session_taint: Option<String>,
     pub clear_taint: bool,
+    pub baseline_epoch: Option<u64>,
+    pub clear_baseline: bool,
 }
 
 impl StageRuntime {
@@ -568,6 +574,12 @@ impl StageRuntime {
         }
         if payload.clear_taint {
             next.session.taint.clear();
+        }
+        if let Some(epoch) = payload.baseline_epoch {
+            next.session.baseline_epoch = Some(epoch);
+        }
+        if payload.clear_baseline {
+            next.session.baseline_epoch = None;
         }
         Ok(next)
     }
