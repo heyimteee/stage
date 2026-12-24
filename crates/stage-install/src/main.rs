@@ -181,16 +181,25 @@ fn run_approve(
     digest: &str,
 ) -> Result<Value, StageError> {
     config.validate()?;
+    if !stage_core::helper::valid_approval_digest(digest) {
+        return Err(StageError::new(
+            ErrorCode::ConfigUsageInvalid,
+            Phase::Parse,
+            "approval digest must be 64 hexadecimal characters",
+        ));
+    }
+    let digest = digest.to_ascii_lowercase();
     if cli.plan {
         return Ok(json!({
             "verb": "approve",
             "dry_run": true,
-            "digest": digest.to_ascii_lowercase(),
+            "digest": digest,
             "state_dir": config.helper_state_dir.display().to_string(),
             "bootstrap_command": format!("sudo {} approve {}", config.installer_path.display(), digest),
             "nopasswd_sudoers": false,
             "requires_human_password": true,
             "root_required": true,
+            "requires_typed_tty_confirmation": true,
         }));
     }
     let euid = stage_platform::unix::current_uid()?;
@@ -213,9 +222,30 @@ fn run_approve(
     let approved_by_uid = sudo_uid.unwrap_or(config.owner_uid);
     use stage_engine::platform::Clock as _;
     let now_unix = SystemClock.now_unix();
+    let request = stage_install::load_pending_approval_request_in_state_dir(
+        &config.helper_state_dir,
+        &digest,
+        now_unix,
+        0,
+    )?;
+    let summary = request.render_summary();
+    if cli.json {
+        eprintln!("{summary}");
+    } else {
+        print!("{summary}");
+        use std::io::Write as _;
+        std::io::stdout().flush().map_err(|error| {
+            StageError::new(
+                ErrorCode::HostIoError,
+                Phase::Preflight,
+                format!("write approval summary: {error}"),
+            )
+        })?;
+    }
+    stage_install::confirm_approval_on_tty(&request)?;
     stage_install::approve_digest_in_state_dir(
         &config.helper_state_dir,
-        digest,
+        &digest,
         approved_by_uid,
         now_unix,
         0,

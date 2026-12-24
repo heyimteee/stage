@@ -16,8 +16,8 @@ use stage_core::helper::{
     ensure_protected_labels_enabled, helper_is_mutating, helper_op_account,
     helper_op_binding_digest, helper_op_kind, helper_op_uid, helper_policy_digest,
     helper_requires_approval, parse_launchctl_disabled, preview_helper_op, ConsoleIdentity,
-    HelperApprovalStore, HelperBaselineRecord, HelperChannelAction, HelperChannelRequest,
-    HelperChannelResponse, HelperOp, HelperPlan, HelperReceipt,
+    HelperApprovalRequest, HelperApprovalStore, HelperBaselineRecord, HelperChannelAction,
+    HelperChannelRequest, HelperChannelResponse, HelperOp, HelperPlan, HelperReceipt,
 };
 use stage_macos::process::{CommandOutput, ProcessRunner};
 
@@ -1110,11 +1110,31 @@ pub fn handle_channel_request(
                 Ok(value) => value,
                 Err(response) => return response,
             };
+            let mut approval_digest = None;
+            let mut approval_request = None;
+            if helper_requires_approval(&op) {
+                let request = HelperApprovalRequest::from_plan(&op, &plan, now);
+                let path = approvals_store_path(state_dir_for(config));
+                let mut store = match read_approval_store(&path) {
+                    Ok(store) => store,
+                    Err(error) => return failure_from_error(error),
+                };
+                store.schema_version = 1;
+                store.pending.retain(|pending| {
+                    pending.digest != request.digest && pending.expires_at_unix > now
+                });
+                store.pending.push(request.clone());
+                if let Err(error) = write_approval_store(&path, &store) {
+                    return failure_from_error(error);
+                }
+                approval_digest = Some(request.digest.clone());
+                approval_request = Some(request);
+            }
             HelperChannelResponse {
                 ok: true,
                 summary: Some(plan.summary.clone()),
-                approval_digest: helper_requires_approval(&op)
-                    .then(|| helper_op_binding_digest(&op)),
+                approval_digest,
+                approval_request,
                 policy_digest: Some(helper_policy_digest()),
                 stage_account: Some(config.stage_account.clone()),
                 stage_uid: Some(config.stage_uid),

@@ -267,9 +267,13 @@ pub fn helper_op_kind(op: &HelperOp) -> &'static str {
 
 /// Digest of the helper allowlist/policy contract. Approval records pin this so a policy change
 /// invalidates previously issued approvals.
+pub const HELPER_POLICY_VERSION: &str = "stage-helper-policy-v1";
+pub const HELPER_APPROVAL_TTL_SECS: u64 = 600;
+
 pub fn helper_policy_digest() -> String {
     let policy = format!(
-        "stage-helper-policy-v1|uid_min=502|reserved={}|protected={}|tcc_services={}",
+        "{}|uid_min=502|reserved={}|protected={}|tcc_services={}",
+        HELPER_POLICY_VERSION,
         RESERVED_ACCOUNTS.join(","),
         PROTECTED_LABELS.join(","),
         TCC_SERVICES.join(",")
@@ -328,6 +332,8 @@ pub struct HelperChannelResponse {
     #[serde(default)]
     pub approval_digest: Option<String>,
     #[serde(default)]
+    pub approval_request: Option<HelperApprovalRequest>,
+    #[serde(default)]
     pub policy_digest: Option<String>,
     #[serde(default)]
     pub stage_account: Option<String>,
@@ -361,12 +367,114 @@ pub struct HelperApprovalRecord {
     pub used_at_unix: Option<u64>,
 }
 
+/// Human-readable pending request persisted by the root helper when it plans a high-risk
+/// operation. `stage-install approve <digest>` loads this record, renders it, and requires an
+/// interactive typed confirmation bound to the digest before writing a single-use approval.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HelperApprovalRequest {
+    pub digest: String,
+    pub policy_version: String,
+    pub policy_digest: String,
+    pub op_kind: String,
+    pub op: HelperOp,
+    pub target_account: Option<String>,
+    pub target_uid: u32,
+    pub summary: String,
+    pub effects: HelperPlanDetails,
+    pub argv: Vec<String>,
+    pub requested_at_unix: u64,
+    pub expires_at_unix: u64,
+}
+
+impl HelperApprovalRequest {
+    pub fn from_plan(op: &HelperOp, plan: &HelperPlan, now_unix: u64) -> Self {
+        Self {
+            digest: helper_op_binding_digest(op),
+            policy_version: HELPER_POLICY_VERSION.to_owned(),
+            policy_digest: helper_policy_digest(),
+            op_kind: helper_op_kind(op).to_owned(),
+            op: op.clone(),
+            target_account: helper_op_account(op).map(str::to_owned),
+            target_uid: helper_op_uid(op),
+            summary: plan.summary.clone(),
+            effects: plan.details.clone(),
+            argv: plan.argv.clone(),
+            requested_at_unix: now_unix,
+            expires_at_unix: now_unix.saturating_add(HELPER_APPROVAL_TTL_SECS),
+        }
+    }
+
+    /// Shared human-readable rendering used by both the requesting CLI and the passworded
+    /// installer approve confirmation.
+    pub fn render_summary(&self) -> String {
+        let mut out = String::new();
+        out.push_str(&format!("Approval request {}\n", self.digest));
+        out.push_str(&format!(
+            "  operation: {} ({})\n",
+            self.op_kind,
+            serde_json::to_string(&self.op).unwrap_or_else(|_| String::from("{}"))
+        ));
+        out.push_str(&format!(
+            "  target account: {}\n",
+            self.target_account.as_deref().unwrap_or("<none>")
+        ));
+        out.push_str(&format!("  target uid: {}\n", self.target_uid));
+        out.push_str(&format!("  summary: {}\n", self.summary));
+        out.push_str("  effects:\n");
+        out.push_str(&format!(
+            "    users: {}\n",
+            if self.effects.users.is_empty() {
+                String::from("<none>")
+            } else {
+                self.effects.users.join(", ")
+            }
+        ));
+        out.push_str(&format!(
+            "    files: {}\n",
+            if self.effects.files.is_empty() {
+                String::from("<none>")
+            } else {
+                self.effects.files.join(", ")
+            }
+        ));
+        out.push_str(&format!(
+            "    launchd_labels: {}\n",
+            if self.effects.launchd_labels.is_empty() {
+                String::from("<none>")
+            } else {
+                self.effects.launchd_labels.join(", ")
+            }
+        ));
+        out.push_str(&format!(
+            "    privileges: {}\n",
+            if self.effects.privileges.is_empty() {
+                String::from("<none>")
+            } else {
+                self.effects.privileges.join(", ")
+            }
+        ));
+        out.push_str(&format!(
+            "  argv: {}\n",
+            serde_json::to_string(&self.argv).unwrap_or_else(|_| String::from("[]"))
+        ));
+        out.push_str(&format!(
+            "  policy: {} ({})\n",
+            self.policy_version, self.policy_digest
+        ));
+        out.push_str(&format!("  expires_at_unix: {}\n", self.expires_at_unix));
+        out.push_str("  confirmation: type the approval digest at /dev/tty\n");
+        out
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HelperApprovalStore {
     #[serde(default = "helper_store_schema")]
     pub schema_version: u32,
     #[serde(default)]
     pub records: Vec<HelperApprovalRecord>,
+    #[serde(default)]
+    pub pending: Vec<HelperApprovalRequest>,
 }
 
 fn helper_store_schema() -> u32 {
@@ -378,6 +486,7 @@ impl Default for HelperApprovalStore {
         Self {
             schema_version: helper_store_schema(),
             records: Vec::new(),
+            pending: Vec::new(),
         }
     }
 }

@@ -23,8 +23,9 @@ pub use plan::{
 };
 pub use runtime::{
     approve_digest_in_state_dir, check_layout_file, check_layout_trust,
-    check_layout_trust_with_verifier, create_private_staging_dir, execute_install, execute_status,
-    execute_uninstall, installer_trust_doctor_check, load_pinned_layout, remove_staging_dir,
-    validate_helper_ping_response, verify_install_trust, verify_plan_files, verify_staged_bytes,
-    verify_state_dir, StatusReport,
+    check_layout_trust_with_verifier, confirm_approval_at_path, confirm_approval_on_tty,
+    confirm_approval_with_io, create_private_staging_dir, execute_install, execute_status,
+    execute_uninstall, installer_trust_doctor_check, load_pending_approval_request_in_state_dir,
+    load_pinned_layout, remove_staging_dir, validate_helper_ping_response, verify_install_trust,
+    verify_plan_files, verify_staged_bytes, verify_state_dir, StatusReport,
 };

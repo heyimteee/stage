@@ -395,62 +395,76 @@ pub fn load_pinned_layout(current_exe: &Path) -> Result<InstallConfig, StageErro
     Ok(config)
 }
 
-/// Write a single-use approval bound to `digest` into the root-private helper store. Only
-/// `sudo stage-install approve <digest>` invokes this path.
-pub fn approve_digest_in_state_dir(
+fn verify_existing_private_state_dir(
     state_dir: &Path,
-    digest: &str,
-    approved_by_uid: u32,
-    now_unix: u64,
     expected_dir_uid: u32,
-) -> Result<serde_json::Value, StageError> {
-    if !stage_core::helper::valid_approval_digest(digest) {
-        return Err(StageError::new(
-            ErrorCode::ConfigUsageInvalid,
-            Phase::Parse,
-            "approval digest must be 64 hexadecimal characters",
-        ));
+) -> Result<(), StageError> {
+    let metadata = std::fs::symlink_metadata(state_dir).map_err(|error| {
+        file_error(format!(
+            "stat helper state dir {}: {error}",
+            state_dir.display()
+        ))
+    })?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err(file_error(format!(
+            "helper state dir {} must be a real directory",
+            state_dir.display()
+        )));
     }
-    stage_platform::store::create_private_dir_checked(state_dir, expected_dir_uid)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if metadata.uid() != expected_dir_uid || metadata.permissions().mode() & 0o777 != 0o700 {
+            return Err(StageError::new(
+                ErrorCode::PolicyHelperIdentityMismatch,
+                Phase::Preflight,
+                format!(
+                    "helper state dir {} must be mode 0700 owned by uid {expected_dir_uid} (found {:04o} uid {})",
+                    state_dir.display(),
+                    metadata.permissions().mode() & 0o777,
+                    metadata.uid()
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn read_approval_store_checked(
+    state_dir: &Path,
+    expected_dir_uid: u32,
+) -> Result<stage_core::helper::HelperApprovalStore, StageError> {
+    verify_existing_private_state_dir(state_dir, expected_dir_uid)?;
     let path = state_dir.join("helper-approvals.json");
-    let mut store = match std::fs::read_to_string(&path) {
-        Ok(text) => serde_json::from_str::<stage_core::helper::HelperApprovalStore>(&text)
-            .map_err(|error| {
-                policy_error(
-                    "approval_store_invalid",
+    match std::fs::read_to_string(&path) {
+        Ok(text) => serde_json::from_str::<stage_core::helper::HelperApprovalStore>(&text).map_err(
+            |error| {
+                StageError::new(
+                    ErrorCode::PolicyHelperOpUnapproved,
+                    Phase::Preflight,
                     format!("parse helper approval store {}: {error}", path.display()),
                 )
-            })?,
+                .with_details(serde_json::json!({"reason": "approval_store_invalid"}))
+            },
+        ),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            stage_core::helper::HelperApprovalStore::default()
+            Ok(stage_core::helper::HelperApprovalStore::default())
         }
-        Err(error) => {
-            return Err(file_error(format!(
-                "read helper approval store {}: {error}",
-                path.display()
-            )))
-        }
-    };
-    let digest = digest.to_ascii_lowercase();
-    let id = format!("apr-approve-{now_unix}-{}", store.records.len() + 1);
-    let expires_at_unix = now_unix.saturating_add(600);
-    store.schema_version = 1;
-    store
-        .records
-        .push(stage_core::helper::HelperApprovalRecord {
-            id: id.clone(),
-            op_digest: digest.clone(),
-            policy_digest: stage_core::helper::helper_policy_digest(),
-            summary: format!(
-                "owner-approved via sudo stage-install approve {}",
-                &digest[..16]
-            ),
-            approved_by_uid,
-            created_at_unix: now_unix,
-            expires_at_unix,
-            used_at_unix: None,
-        });
-    let mut text = serde_json::to_string_pretty(&store).map_err(|error| {
+        Err(error) => Err(file_error(format!(
+            "read helper approval store {}: {error}",
+            path.display()
+        ))),
+    }
+}
+
+fn write_approval_store_checked(
+    state_dir: &Path,
+    expected_dir_uid: u32,
+    store: &stage_core::helper::HelperApprovalStore,
+) -> Result<(), StageError> {
+    stage_platform::store::create_private_dir_checked(state_dir, expected_dir_uid)?;
+    let path = state_dir.join("helper-approvals.json");
+    let mut text = serde_json::to_string_pretty(store).map_err(|error| {
         StageError::new(
             ErrorCode::HarnessInternalError,
             Phase::Report,
@@ -458,7 +472,99 @@ pub fn approve_digest_in_state_dir(
         )
     })?;
     text.push('\n');
-    stage_platform::store::write_atomic_private(&path, text.as_bytes(), 0o600)?;
+    stage_platform::store::write_atomic_private(&path, text.as_bytes(), 0o600)
+}
+
+/// Load the pending request persisted by the helper's read-only Plan action. The installer refuses
+/// to approve a bare digest with no matching current-policy, unexpired pending plan.
+pub fn load_pending_approval_request_in_state_dir(
+    state_dir: &Path,
+    digest: &str,
+    now_unix: u64,
+    expected_dir_uid: u32,
+) -> Result<stage_core::helper::HelperApprovalRequest, StageError> {
+    if !stage_core::helper::valid_approval_digest(digest) {
+        return Err(StageError::new(
+            ErrorCode::ConfigUsageInvalid,
+            Phase::Parse,
+            "approval digest must be 64 hexadecimal characters",
+        ));
+    }
+    let digest = digest.to_ascii_lowercase();
+    let store = read_approval_store_checked(state_dir, expected_dir_uid)?;
+    let Some(request) = store
+        .pending
+        .iter()
+        .find(|pending| pending.digest.eq_ignore_ascii_case(&digest))
+    else {
+        return Err(StageError::new(
+            ErrorCode::PolicyApprovalRequired,
+            Phase::Preflight,
+            format!(
+                "no pending approval request is bound to digest {digest}; request the operation plan through the helper first"
+            ),
+        )
+        .with_details(serde_json::json!({"reason": "pending_approval_missing"})));
+    };
+    if request.policy_digest != stage_core::helper::helper_policy_digest() {
+        return Err(StageError::new(
+            ErrorCode::PolicyApprovalRequired,
+            Phase::Preflight,
+            "pending approval request is bound to a stale helper policy digest; request a fresh plan"
+                .to_owned(),
+        )
+        .with_details(serde_json::json!({"reason": "pending_policy_mismatch"})));
+    }
+    if now_unix >= request.expires_at_unix {
+        return Err(StageError::new(
+            ErrorCode::PolicyApprovalExpired,
+            Phase::Preflight,
+            format!("pending approval request for digest {digest} is expired"),
+        )
+        .with_details(serde_json::json!({"reason": "pending_approval_expired"})));
+    }
+    if request.digest != stage_core::helper::helper_op_binding_digest(&request.op) {
+        return Err(StageError::new(
+            ErrorCode::PolicyHelperIdentityMismatch,
+            Phase::Preflight,
+            "pending approval request digest does not match its normalized operation",
+        )
+        .with_details(serde_json::json!({"reason": "pending_request_digest_mismatch"})));
+    }
+    Ok(request.clone())
+}
+
+/// Write a single-use approval bound to `digest` into the root-private helper store. Only
+/// `sudo stage-install approve <digest>` invokes this path after loading the pending request and
+/// collecting an explicit typed TTY confirmation.
+pub fn approve_digest_in_state_dir(
+    state_dir: &Path,
+    digest: &str,
+    approved_by_uid: u32,
+    now_unix: u64,
+    expected_dir_uid: u32,
+) -> Result<serde_json::Value, StageError> {
+    let request =
+        load_pending_approval_request_in_state_dir(state_dir, digest, now_unix, expected_dir_uid)?;
+    let digest = request.digest.clone();
+    let mut store = read_approval_store_checked(state_dir, expected_dir_uid)?;
+    let id = format!("apr-approve-{now_unix}-{}", store.records.len() + 1);
+    let expires_at_unix = now_unix.saturating_add(stage_core::helper::HELPER_APPROVAL_TTL_SECS);
+    store.schema_version = 1;
+    store
+        .records
+        .push(stage_core::helper::HelperApprovalRecord {
+            id: id.clone(),
+            op_digest: digest.clone(),
+            policy_digest: stage_core::helper::helper_policy_digest(),
+            summary: request.summary.clone(),
+            approved_by_uid,
+            created_at_unix: now_unix,
+            expires_at_unix,
+            used_at_unix: None,
+        });
+    store.pending.retain(|pending| pending.digest != digest);
+    write_approval_store_checked(state_dir, expected_dir_uid, &store)?;
     Ok(json!({
         "verb": "approve",
         "digest": digest,
@@ -466,7 +572,74 @@ pub fn approve_digest_in_state_dir(
         "expires_at_unix": expires_at_unix,
         "state_dir": state_dir.display().to_string(),
         "single_use": true,
+        "summary": request.render_summary(),
+        "approval_request": request,
     }))
+}
+
+#[expect(clippy::result_large_err, reason = "shared Stage error envelope")]
+pub fn confirm_approval_with_io(
+    request: &stage_core::helper::HelperApprovalRequest,
+    reader: &mut dyn std::io::BufRead,
+    writer: &mut dyn std::io::Write,
+) -> Result<(), StageError> {
+    write!(
+        writer,
+        "Type the approval digest {} to confirm: ",
+        request.digest
+    )
+    .and_then(|()| writer.flush())
+    .map_err(|error| file_error(format!("write approval confirmation prompt: {error}")))?;
+    let mut line = String::new();
+    let read = reader
+        .read_line(&mut line)
+        .map_err(|error| file_error(format!("read approval confirmation from TTY: {error}")))?;
+    if read == 0 || line.trim().to_ascii_lowercase() != request.digest {
+        return Err(StageError::new(
+            ErrorCode::PolicyApprovalDenied,
+            Phase::Preflight,
+            "typed approval confirmation did not match the approval digest",
+        )
+        .with_details(serde_json::json!({"reason": "typed_confirmation_mismatch"})));
+    }
+    Ok(())
+}
+
+/// Require a local controlling terminal at `tty_path` (`/dev/tty` in production) and an explicit
+/// typed digest confirmation read from that terminal, never from stdin or an env/file input.
+pub fn confirm_approval_at_path(
+    request: &stage_core::helper::HelperApprovalRequest,
+    tty_path: &Path,
+) -> Result<(), StageError> {
+    let mut tty = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(tty_path)
+        .map_err(|error| {
+            StageError::new(
+                ErrorCode::PolicyApprovalRequired,
+                Phase::Preflight,
+                format!(
+                    "approval requires an interactive local TTY at {}; refusing without a terminal ({error})",
+                    tty_path.display()
+                ),
+            )
+            .with_details(serde_json::json!({"reason": "tty_required"}))
+        })?;
+    let read_tty = tty.try_clone().map_err(|error| {
+        file_error(format!(
+            "clone approval terminal {}: {error}",
+            tty_path.display()
+        ))
+    })?;
+    let mut reader = std::io::BufReader::new(read_tty);
+    confirm_approval_with_io(request, &mut reader, &mut tty)
+}
+
+pub fn confirm_approval_on_tty(
+    request: &stage_core::helper::HelperApprovalRequest,
+) -> Result<(), StageError> {
+    confirm_approval_at_path(request, Path::new("/dev/tty"))
 }
 
 fn create_temp_root_for_verify(config: &InstallConfig, label: &str) -> Result<PathBuf, StageError> {

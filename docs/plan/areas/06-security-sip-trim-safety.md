@@ -202,7 +202,11 @@ not console); other accounts/uids and mismatched name↔uid are refused. High-ri
 consume single-use approvals from the root-private helper store bound to normalized operation
 arguments and the helper policy digest; approvals are granted only by the password-gated
 `sudo <stage-install> approve <digest>` installer verb that is deliberately excluded from the
-three-verb NOPASSWD sudoers drop-in (the helper socket has no approve action). Baseline
+three-verb NOPASSWD sudoers drop-in (the helper socket has no approve action). The helper persists
+a pending approval request with the plan/target/effects/argv/policy/expiry; the requesting CLI
+prints that summary and exact command, and `approve` loads the pending request from the root
+store, prints the same summary, and requires an explicit typed digest confirmation read from
+/dev/tty (refusing without a controlling terminal; stdin is never accepted). Baseline
 snapshot/restore and verification persist/observe launchd label state under the root-private
 state dir; lifecycle up snapshots before mutating and persists the snapshot epoch in the journal,
 and down refuses restore with `daemon.recovery_required` if no snapshot exists for that epoch. The

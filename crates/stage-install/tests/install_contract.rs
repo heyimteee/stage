@@ -682,14 +682,34 @@ fn approve_digest_store_is_bound_single_use_and_plan_describes_password_gate() {
 
     let state_dir = root.join("helper-state");
     let uid = stage_platform::unix::current_uid().unwrap();
+    let remove = stage_core::helper::HelperOp::RemoveStageAccount {
+        account: String::from("stageaccount"),
+        uid: 503,
+    };
+    let preview = stage_core::helper::preview_helper_op(remove.clone(), 1_000, None).unwrap();
+    let pending = stage_core::helper::HelperApprovalRequest::from_plan(&remove, &preview, 1_000);
+    let digest = stage_core::helper::helper_op_binding_digest(&remove);
+    let store_path = state_dir.join("helper-approvals.json");
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::create_dir_all(&state_dir).unwrap();
+    std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let pending_store = stage_core::helper::HelperApprovalStore {
+        schema_version: 1,
+        records: Vec::new(),
+        pending: vec![pending],
+    };
+    std::fs::write(
+        &store_path,
+        serde_json::to_string_pretty(&pending_store).unwrap(),
+    )
+    .unwrap();
+    std::fs::set_permissions(&store_path, std::fs::Permissions::from_mode(0o600)).unwrap();
     let first =
         stage_install::approve_digest_in_state_dir(&state_dir, &digest, 501, 1_000, uid).unwrap();
     assert_eq!(first["verb"], "approve");
     assert_eq!(first["digest"], digest);
     assert_eq!(first["expires_at_unix"], 1_600);
-    let store_path = state_dir.join("helper-approvals.json");
     let metadata = std::fs::metadata(&store_path).unwrap();
-    use std::os::unix::fs::PermissionsExt;
     assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
     let dir_meta = std::fs::metadata(&state_dir).unwrap();
     assert_eq!(dir_meta.permissions().mode() & 0o777, 0o700);
@@ -711,6 +731,109 @@ fn approve_digest_store_is_bound_single_use_and_plan_describes_password_gate() {
         uid
     )
     .is_err());
+}
+
+#[test]
+fn approve_loads_pending_plan_requires_tty_digest_and_consumes_pending() {
+    let root = TempRoot::new("approve-confirm");
+    let state_dir = root.join("state");
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::create_dir_all(&state_dir).unwrap();
+    std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let uid = stage_platform::unix::current_uid().unwrap();
+    let op = stage_core::helper::HelperOp::CreateStageAccount {
+        account: String::from("stageaccount"),
+        uid: 503,
+        full_name: String::from("Stage Account"),
+        admin: true,
+    };
+    let preview = stage_core::helper::preview_helper_op(op.clone(), 1_000, None).unwrap();
+    let pending = stage_core::helper::HelperApprovalRequest::from_plan(&op, &preview, 1_000);
+    let digest = pending.digest.clone();
+    let store_path = state_dir.join("helper-approvals.json");
+    let store = stage_core::helper::HelperApprovalStore {
+        schema_version: 1,
+        records: Vec::new(),
+        pending: vec![pending.clone()],
+    };
+    std::fs::write(&store_path, serde_json::to_string_pretty(&store).unwrap()).unwrap();
+    std::fs::set_permissions(&store_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let loaded =
+        stage_install::load_pending_approval_request_in_state_dir(&state_dir, &digest, 1_000, uid)
+            .unwrap();
+    assert_eq!(loaded, pending);
+    let summary = loaded.render_summary();
+    for expected in [
+        "create-account",
+        "stageaccount",
+        "503",
+        "argv:",
+        stage_core::helper::HELPER_POLICY_VERSION,
+        "expires_at_unix: 1600",
+        "effects:",
+    ] {
+        assert!(
+            summary.contains(expected),
+            "summary missing {expected}: {summary}"
+        );
+    }
+
+    // No controlling TTY path: refuse without writing an approval.
+    let missing_tty = root.join("no-such-tty");
+    let no_tty = stage_install::confirm_approval_at_path(&loaded, &missing_tty).unwrap_err();
+    assert_eq!(no_tty.code, ErrorCode::PolicyApprovalRequired);
+    assert_eq!(no_tty.details["reason"], "tty_required");
+    let untouched: stage_core::helper::HelperApprovalStore =
+        serde_json::from_str(&std::fs::read_to_string(&store_path).unwrap()).unwrap();
+    assert!(untouched.records.is_empty());
+    assert_eq!(untouched.pending.len(), 1);
+
+    // Wrong or empty typed input is refused; the exact digest confirms.
+    let mut wrong_reader = std::io::Cursor::new(b"yes\n".to_vec());
+    let mut prompt_out = Vec::new();
+    let wrong =
+        stage_install::confirm_approval_with_io(&loaded, &mut wrong_reader, &mut prompt_out)
+            .unwrap_err();
+    assert_eq!(wrong.code, ErrorCode::PolicyApprovalDenied);
+    assert!(String::from_utf8_lossy(&prompt_out).contains(&digest));
+    let mut empty_reader = std::io::Cursor::new(b"\n".to_vec());
+    let mut prompt_out = Vec::new();
+    assert_eq!(
+        stage_install::confirm_approval_with_io(&loaded, &mut empty_reader, &mut prompt_out)
+            .unwrap_err()
+            .code,
+        ErrorCode::PolicyApprovalDenied
+    );
+    let mut right_reader = std::io::Cursor::new(format!("{digest}\n").into_bytes());
+    let mut prompt_out = Vec::new();
+    stage_install::confirm_approval_with_io(&loaded, &mut right_reader, &mut prompt_out).unwrap();
+    assert!(String::from_utf8_lossy(&prompt_out).contains(&digest));
+
+    // Missing pending request and expiry are refused before writing.
+    let missing = "b".repeat(64);
+    assert_eq!(
+        stage_install::load_pending_approval_request_in_state_dir(&state_dir, &missing, 1_000, uid)
+            .unwrap_err()
+            .code,
+        ErrorCode::PolicyApprovalRequired
+    );
+    assert_eq!(
+        stage_install::load_pending_approval_request_in_state_dir(&state_dir, &digest, 1_600, uid)
+            .unwrap_err()
+            .code,
+        ErrorCode::PolicyApprovalExpired
+    );
+
+    let approved =
+        stage_install::approve_digest_in_state_dir(&state_dir, &digest, 501, 1_000, uid).unwrap();
+    assert_eq!(approved["approval_id"], "apr-approve-1000-1");
+    let after: stage_core::helper::HelperApprovalStore =
+        serde_json::from_str(&std::fs::read_to_string(&store_path).unwrap()).unwrap();
+    assert!(after.pending.is_empty());
+    assert_eq!(after.records.len(), 1);
+    assert_eq!(after.records[0].op_digest, digest);
+    assert_eq!(after.records[0].summary, pending.summary);
 }
 
 #[test]

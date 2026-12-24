@@ -543,8 +543,24 @@ fn execute_helper_plans(
                     "helper plan omitted the approval digest for a high-risk operation",
                 )
             })?;
+            let approval_request = preview.approval_request.ok_or_else(|| {
+                setup_error(
+                    ErrorCode::HarnessInvariantViolation,
+                    "helper plan omitted the human-readable approval request for a high-risk operation",
+                )
+            })?;
+            if approval_request.digest != digest
+                || approval_request.policy_digest != stage_core::helper::helper_policy_digest()
+                || approval_request.op != *op
+            {
+                return Err(setup_error(
+                    ErrorCode::PolicyHelperIdentityMismatch,
+                    "helper approval request is not bound to the planned operation and current policy",
+                ));
+            }
+            println!("{}", approval_request.render_summary());
             println!(
-                "High-risk helper operation requires the owner's password:\\n  sudo {} approve {digest}",
+                "Approve from a local TTY (owner password + typed digest confirmation):\n  sudo {} approve {digest}",
                 installer_path.display()
             );
             let status = std::process::Command::new("/usr/bin/sudo")

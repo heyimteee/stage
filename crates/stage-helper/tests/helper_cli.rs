@@ -856,6 +856,42 @@ fn channel_never_approves_and_executes_only_with_bound_single_use_approval() {
     );
     assert!(plan.ok, "{plan:?}");
     assert_eq!(plan.approval_digest.as_deref(), Some(digest.as_str()));
+    let pending_store_path = config.state_dir.join("helper-approvals.json");
+    let pending_store: HelperApprovalStore =
+        serde_json::from_str(&std::fs::read_to_string(&pending_store_path).unwrap()).unwrap();
+    assert_eq!(pending_store.pending.len(), 1);
+    let pending = &pending_store.pending[0];
+    assert_eq!(pending.digest, digest);
+    assert_eq!(pending.op, remove);
+    assert_eq!(pending.op_kind, "remove-account");
+    assert_eq!(pending.target_account.as_deref(), Some("stageaccount"));
+    assert_eq!(pending.target_uid, 502);
+    assert_eq!(
+        pending.policy_version,
+        stage_core::helper::HELPER_POLICY_VERSION
+    );
+    assert_eq!(pending.policy_digest, helper_policy_digest());
+    assert_eq!(
+        pending.expires_at_unix,
+        1_000 + stage_core::helper::HELPER_APPROVAL_TTL_SECS
+    );
+    assert!(pending.argv.iter().any(|arg| arg == "remove-account"));
+    assert_eq!(plan.approval_request.as_ref(), Some(pending));
+    let summary = pending.render_summary();
+    for expected in [
+        digest.as_str(),
+        "remove-account",
+        "stageaccount",
+        "502",
+        "argv:",
+        stage_core::helper::HELPER_POLICY_VERSION,
+        "expires_at_unix: 1600",
+    ] {
+        assert!(
+            summary.contains(expected),
+            "summary missing {expected}: {summary}"
+        );
+    }
 
     // No approval record: refused before any side effect.
     let refused = handle_channel_request(
@@ -892,6 +928,7 @@ fn channel_never_approves_and_executes_only_with_bound_single_use_approval() {
             expires_at_unix: 2_000,
             used_at_unix: None,
         }],
+        pending: Vec::new(),
     };
     std::fs::write(&store_path, serde_json::to_string_pretty(&store).unwrap()).unwrap();
     let executed = handle_channel_request(
@@ -998,6 +1035,7 @@ fn channel_create_admin_grant_requires_approval_root_and_verifies_admin() {
             expires_at_unix: 2_000,
             used_at_unix: None,
         }],
+        pending: Vec::new(),
     };
     std::fs::write(&store_path, serde_json::to_string_pretty(&store).unwrap()).unwrap();
 

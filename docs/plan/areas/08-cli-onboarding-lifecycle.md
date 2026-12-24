@@ -273,7 +273,12 @@ read-only and returns an `approval_digest` for high-risk operations, and `Execut
 unused approval record bound to the operation's normalized arguments and helper policy digest
 before side effects and returns a verified platform receipt. There is no approval action on the
 channel: approvals are granted only by the password-gated `sudo <stage-install> approve <digest>`
-verb, which writes the root-private store. Caller-supplied approvals files/ids are removed.
+verb. The helper's read-only Plan persists the human-readable pending request (operation, target
+account/uid, effects, argv, policy version/digest, expiry); the requesting CLI prints the same
+summary plus exact command, and `approve` loads that pending request from the root-private store,
+prints the summary, and requires typing the digest on `/dev/tty` (no TTY = refusal, never stdin)
+before writing the single-use record and consuming the pending request. Caller-supplied
+approvals files/ids are removed.
 `lifecycle up` snapshots the baseline before mutating via the helper and persists its epoch in the
 journal; `down` restores/verifies against that snapshot and refuses with `daemon.recovery_required`
 when no snapshot exists for the session epoch. `snapshot-baseline` persists the observed
