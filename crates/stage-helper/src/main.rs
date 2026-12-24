@@ -91,7 +91,12 @@ fn run_one_shot(cli: Cli) -> Result<i32> {
     let host = SystemHost::new();
     let console = host.console()?;
     let observed_disabled = match &op {
-        HelperOp::RestoreBaseline { uid, .. } if cfg!(target_os = "macos") => {
+        HelperOp::RestoreBaseline { uid, .. } => {
+            if !is_macos {
+                return Err(refusal(format!(
+                    "current disabled-label observation unavailable on non-macOS for restore-baseline (uid {uid}); launchctl print-disabled requires macOS"
+                )));
+            }
             let argv = vec![
                 String::from("/bin/launchctl"),
                 String::from("print-disabled"),
@@ -100,7 +105,7 @@ fn run_one_shot(cli: Cli) -> Result<i32> {
             let output = host.run(&argv, 5_000)?;
             if !output.success {
                 return Err(refusal(format!(
-                    "observe current disabled labels for uid {uid} failed"
+                    "current disabled-label observation unavailable for uid {uid}: launchctl print-disabled failed"
                 )));
             }
             Some(

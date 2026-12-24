@@ -377,11 +377,6 @@ fn plan_alias_renders_verify_and_baseline_ops_shell_free_with_details() {
             "snapshot_baseline",
         ),
         (
-            "restore-baseline",
-            vec!["--account", "smoke", "--uid", "502"],
-            "restore_baseline",
-        ),
-        (
             "verify-baseline",
             vec!["--account", "smoke", "--uid", "502"],
             "verify_baseline",
@@ -410,13 +405,40 @@ fn plan_alias_renders_verify_and_baseline_ops_shell_free_with_details() {
         assert!(value["privileges"].is_array(), "{op}");
         assert!(!value["privileges"].as_array().unwrap().is_empty(), "{op}");
     }
+    if !cfg!(target_os = "macos") {
+        let output = Command::new(binary())
+            .args([
+                "--json",
+                "--plan",
+                "--state-dir",
+                &state_dir.to_string_lossy(),
+                "restore-baseline",
+                "--account",
+                "smoke",
+                "--uid",
+                "502",
+            ])
+            .output()
+            .expect("run helper restore preview");
+        assert_eq!(output.status.code(), Some(97));
+        let value: Value = serde_json::from_slice(&output.stdout).expect("json");
+        assert_eq!(value["ok"], false);
+        assert!(
+            value["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("unavailable"),
+            "{value}"
+        );
+    }
     cleanup(&root);
 }
 
 #[test]
 fn every_planned_helper_argv_round_trips_through_real_helper_parser() {
     use stage_core::helper::{
-        helper_op_argv_tail, preview_helper_op_with_baseline, HelperBaselineRecord,
+        helper_op_argv_tail, preview_helper_op_with_baseline, preview_helper_op_with_context,
+        HelperBaselineRecord,
     };
 
     let now = now_secs();
@@ -510,8 +532,19 @@ fn every_planned_helper_argv_round_trips_through_real_helper_parser() {
     for op in &ops {
         let operation_baseline =
             matches!(op, HelperOp::RestoreBaseline { .. }).then_some(&baseline);
-        let plan = preview_helper_op_with_baseline(op.clone(), now, None, operation_baseline)
-            .expect("plan render");
+        let plan = if operation_baseline.is_some() {
+            preview_helper_op_with_context(
+                op.clone(),
+                now,
+                None,
+                operation_baseline,
+                &restore_state,
+                Some(&[]),
+            )
+        } else {
+            preview_helper_op_with_baseline(op.clone(), now, None, operation_baseline)
+        }
+        .expect("plan render");
         assert_eq!(&plan.argv[1..], helper_op_argv_tail(op).as_slice());
         let tail = &plan.argv[1..];
         let mut argv = vec![String::from("--json"), String::from("--plan")];
@@ -524,6 +557,19 @@ fn every_planned_helper_argv_round_trips_through_real_helper_parser() {
             .args(&argv)
             .output()
             .expect("run helper");
+        if operation_baseline.is_some() && !cfg!(target_os = "macos") {
+            assert_eq!(output.status.code(), Some(97), "op {op:?}");
+            let value: Value = serde_json::from_slice(&output.stdout).expect("json");
+            assert_eq!(value["ok"], false);
+            assert!(
+                value["error"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("unavailable"),
+                "{value}"
+            );
+            continue;
+        }
         assert_eq!(
             output.status.code(),
             Some(0),
@@ -1677,20 +1723,23 @@ fn every_op_rendered_actions_equal_executor_commands_and_approval_render() {
             });
         let state_dir_placeholder = root.join(format!("case-{index}-state-pre"));
         let state_dir = root.join(format!("case-{index}-state"));
+        let observed_owned =
+            matches!(op, HelperOp::RestoreBaseline { .. }).then(|| Vec::<String>::new());
+        let observed = observed_owned.as_deref();
         let plan = stage_core::helper::preview_helper_op_with_context(
             op.clone(),
             now,
             None,
             baseline_record.as_ref(),
             &state_dir,
-            None,
+            observed,
         )
         .expect("preview");
         let actions = stage_core::helper::helper_actions_with_context(
             &op,
             baseline_record.as_ref(),
             &state_dir,
-            None,
+            observed,
         )
         .expect("actions");
         assert_eq!(
@@ -1816,9 +1865,7 @@ fn every_op_rendered_actions_equal_executor_commands_and_approval_render() {
 
 #[test]
 fn restore_baseline_actions_are_concrete_from_snapshot_and_executor_uses_only_them() {
-    use stage_core::helper::{
-        helper_actions, preview_helper_op_with_baseline, HelperBaselineRecord,
-    };
+    use stage_core::helper::{helper_actions_with_context, HelperBaselineRecord};
 
     let root = short_root("restore-concrete");
     let config = test_config(&root);
@@ -1848,7 +1895,8 @@ fn restore_baseline_actions_are_concrete_from_snapshot_and_executor_uses_only_th
         account: String::from("stageaccount"),
         uid,
     };
-    let actions = helper_actions(&op, Some(&baseline)).expect("actions");
+    let actions =
+        helper_actions_with_context(&op, Some(&baseline), &state_dir, Some(&[])).expect("actions");
     let expected_commands = vec![
         vec![
             String::from("/bin/launchctl"),
@@ -1929,10 +1977,18 @@ fn restore_baseline_actions_are_concrete_from_snapshot_and_executor_uses_only_th
             snapshot_at_unix: now,
         };
         assert!(
-            helper_actions(&op, Some(&bad)).is_err(),
+            helper_actions_with_context(&op, Some(&bad), &state_dir, Some(&[])).is_err(),
             "invalid baseline labels must be refused"
         );
-        assert!(preview_helper_op_with_baseline(op.clone(), now, None, Some(&bad)).is_err());
+        assert!(stage_core::helper::preview_helper_op_with_context(
+            op.clone(),
+            now,
+            None,
+            Some(&bad),
+            &state_dir,
+            Some(&[])
+        )
+        .is_err());
     }
     cleanup(&root);
 }
@@ -2280,14 +2336,16 @@ fn restore_baseline_plan_observes_current_disabled_and_enables_post_snapshot_lab
         response.approval_digest, None,
         "restore-baseline is not approval-gated; its action digest is still computed and bound"
     );
-    // The plan-time observation is part of the digest: the old baseline-only list differs.
-    let without_observation =
-        helper_actions_with_context(&op, Some(&baseline), &config.state_dir, None)
-            .expect("baseline-only actions");
+    // The plan-time observation is part of the digest: a plan with no post-snapshot labels
+    // differs, and omitting the observation entirely is refused rather than treated as empty.
+    let without_post_snapshot_enables =
+        helper_actions_with_context(&op, Some(&baseline), &config.state_dir, Some(&[]))
+            .expect("observed-empty actions");
     assert_ne!(
         digest,
-        helper_approval_digest(&op, &without_observation).expect("digest")
+        helper_approval_digest(&op, &without_post_snapshot_enables).expect("digest")
     );
+    assert!(helper_actions_with_context(&op, Some(&baseline), &config.state_dir, None).is_err());
 
     // Executor consumes the exact plan including the enable command.
     let override_host = FakeHost::new(true, 0);

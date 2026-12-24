@@ -1745,6 +1745,11 @@ pub fn helper_actions_with_context(
                     baseline.uid
                 )]));
             }
+            let Some(observed) = observed_disabled else {
+                return Err(Error::Refused(vec![String::from(
+                    "current disabled-label observation required for restore-baseline",
+                )]));
+            };
             let mut labels = baseline.disabled_labels.clone();
             labels.sort();
             labels.dedup();
@@ -1767,27 +1772,25 @@ pub fn helper_actions_with_context(
                 ]);
                 details.launchd_labels.push(target);
             }
-            if let Some(observed) = observed_disabled {
-                let mut observed_labels = observed.to_vec();
-                observed_labels.sort();
-                observed_labels.dedup();
-                for label in &observed_labels {
-                    if !valid_label(label) {
-                        return Err(Error::Refused(vec![format!(
-                            "invalid label '{label}' observed in launchctl disabled set"
-                        )]));
-                    }
-                    if labels.iter().any(|baseline_label| baseline_label == label) {
-                        continue;
-                    }
-                    let target = format!("gui/{uid}/{label}");
-                    details.commands.push(vec![
-                        String::from("/bin/launchctl"),
-                        String::from("enable"),
-                        target.clone(),
-                    ]);
-                    details.launchd_labels.push(target);
+            let mut observed_labels = observed.to_vec();
+            observed_labels.sort();
+            observed_labels.dedup();
+            for label in &observed_labels {
+                if !valid_label(label) {
+                    return Err(Error::Refused(vec![format!(
+                        "invalid label '{label}' observed in launchctl disabled set"
+                    )]));
                 }
+                if labels.iter().any(|baseline_label| baseline_label == label) {
+                    continue;
+                }
+                let target = format!("gui/{uid}/{label}");
+                details.commands.push(vec![
+                    String::from("/bin/launchctl"),
+                    String::from("enable"),
+                    target.clone(),
+                ]);
+                details.launchd_labels.push(target);
             }
             let verify_target = format!("gui/{uid}");
             details.commands.push(vec![
@@ -2465,6 +2468,54 @@ mod tests {
                 assert!(plan.argv.windows(2).any(|w| w == ["--bundle-id", bundle]));
             }
         }
+    }
+
+    #[test]
+    fn restore_baseline_refuses_missing_disabled_label_observation() {
+        let uid = 502u32;
+        let baseline = HelperBaselineRecord {
+            schema_version: 1,
+            uid,
+            disabled_labels: vec![String::from("com.example.baseline")],
+            snapshot_at_unix: 1_000,
+        };
+        let op = HelperOp::RestoreBaseline {
+            account: String::from("stageaccount"),
+            uid,
+        };
+        let state_dir = std::path::Path::new(DEFAULT_HELPER_STATE_DIR);
+        let error = helper_actions_with_context(&op, Some(&baseline), state_dir, None)
+            .expect_err("missing observation must be refused");
+        assert!(matches!(error, Error::Refused(_)), "{error:?}");
+        assert!(
+            error
+                .to_string()
+                .contains("current disabled-label observation required for restore-baseline"),
+            "{error}"
+        );
+        let error = helper_actions(&op, Some(&baseline))
+            .expect_err("legacy wrapper must also refuse missing observation");
+        assert!(matches!(error, Error::Refused(_)), "{error:?}");
+        let error = preview_helper_op_with_baseline(op.clone(), 100, None, Some(&baseline))
+            .expect_err("preview must refuse missing observation");
+        assert!(matches!(error, Error::Refused(_)), "{error:?}");
+        let plan = helper_actions_with_context(&op, Some(&baseline), state_dir, Some(&[]))
+            .expect("explicit empty observation is accepted");
+        assert_eq!(
+            plan.commands,
+            vec![
+                vec![
+                    String::from("/bin/launchctl"),
+                    String::from("disable"),
+                    format!("gui/{uid}/com.example.baseline"),
+                ],
+                vec![
+                    String::from("/bin/launchctl"),
+                    String::from("print-disabled"),
+                    format!("gui/{uid}"),
+                ],
+            ]
+        );
     }
 
     #[test]
