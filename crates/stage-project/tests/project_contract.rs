@@ -615,8 +615,12 @@ fn discovery_respects_explicit_env_precedence_ambiguity_and_git_root() {
     let found_both =
         discover_with(Some(&repo.join("Stagefile.yaml")), Some(&explicit), &nested).unwrap();
     assert_eq!(found_both.path, repo.join("Stagefile.yaml"));
+    if fs::hard_link(repo.join("Stagefile.yaml"), repo.join("stagefile.yaml")).is_ok() {
+        let same_file = discover_with(None, None, &nested).unwrap();
+        assert_eq!(same_file.path, repo.join("Stagefile.yaml"));
+    }
     fs::write(
-        repo.join("stagefile.yaml"),
+        repo.join("Stagefile.yml"),
         "version: 1\nname: demo\ntests: []\n",
     )
     .unwrap();
