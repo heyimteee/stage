@@ -7,6 +7,7 @@
   "helper_dest": "/Library/PrivilegedHelperTools/io.stage/stage-helper",
   "helper_label": "io.stage.helper",
   "helper_plist_path": "/Library/LaunchDaemons/io.stage.helper.plist",
+  "helper_socket_path": "/Library/PrivilegedHelperTools/io.stage/helper.sock",
   "sudoers_path": "/etc/sudoers.d/stage-install",
   "trust_anchor_path": "/Library/PrivilegedHelperTools/io.stage/trust.json",
   "identity": {

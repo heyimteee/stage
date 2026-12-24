@@ -1,12 +1,19 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use serde_json::Value;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::process::{Child, Command};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use stage_core::approvals::{create_request, decide_request, ApprovalKind};
-use stage_core::helper::HelperOp;
+use stage_core::helper::{
+    approval_confirmation_phrase, helper_op_binding_digest, helper_policy_digest,
+    HelperApprovalStore, HelperChannelAction, HelperChannelRequest, HelperChannelResponse,
+    HelperOp,
+};
 
 fn binary() -> &'static str {
     env!("CARGO_BIN_EXE_stage-helper")
@@ -19,16 +26,19 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-fn temp_root(name: &str) -> PathBuf {
-    let root = std::env::temp_dir().join(format!(
-        "stage-helper-test-{name}-{}-{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|duration| duration.as_nanos())
-            .unwrap_or(0)
-    ));
-    std::fs::create_dir_all(&root).expect("temp dir");
+static SHORT_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+fn short_root(tag: &str) -> PathBuf {
+    let base = if Path::new("/tmp").is_dir() {
+        PathBuf::from("/tmp")
+    } else {
+        std::env::temp_dir()
+    };
+    let counter = SHORT_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let root = base.join(format!("sth-{tag}-{}-{counter}", std::process::id()));
+    std::fs::create_dir_all(&root).expect("short temp dir");
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755))
+        .expect("socket parent permissions");
     root
 }
 
@@ -38,29 +48,6 @@ fn cleanup(root: &Path) {
         reason = "test cleanup of the temporary directory is best-effort and has no error channel"
     )]
     let _ = std::fs::remove_dir_all(root);
-}
-
-fn approved_request(root: &Path, stage: &str) -> (PathBuf, String) {
-    let path = root.join("approvals.json");
-    let now = now_secs();
-    let request = create_request(
-        &path,
-        stage,
-        ApprovalKind::HelperAction,
-        "agent-a",
-        "approved helper action",
-        "remove test stage account",
-        300,
-        now,
-    )
-    .expect("create approval");
-    let approved =
-        decide_request(&path, &request.id, true, "owner-human", "ok", now).expect("approve");
-    assert_eq!(
-        approved.status,
-        stage_core::approvals::ApprovalStatus::Approved
-    );
-    (path, request.id)
 }
 
 fn shell_free_commands(value: &Value) -> Vec<Vec<String>> {
@@ -120,68 +107,10 @@ fn uid_below_502_exits_97() {
 }
 
 #[test]
-fn unapproved_remove_account_exits_97() {
-    let root = temp_root("unapproved");
-    let plain = Command::new(binary())
-        .args([
-            "--json",
-            "remove-account",
-            "--account",
-            "smoke",
-            "--uid",
-            "502",
-        ])
-        .output()
-        .expect("run stage-helper");
-    assert_eq!(plain.status.code(), Some(97));
-    let value: Value = serde_json::from_slice(&plain.stdout).expect("json");
-    assert_eq!(value["error_code"], "refused");
-
-    let path = root.join("approvals.json");
-    let now = now_secs();
-    let pending = create_request(
-        &path,
-        "smoke",
-        ApprovalKind::HelperAction,
-        "agent-a",
-        "pending remove",
-        "remove-account",
-        300,
-        now,
-    )
-    .expect("create pending");
-    let with_pending = Command::new(binary())
-        .args([
-            "--json",
-            "--approvals-file",
-            &path.to_string_lossy(),
-            "--approval-id",
-            &pending.id,
-            "remove-account",
-            "--account",
-            "smoke",
-            "--uid",
-            "502",
-        ])
-        .output()
-        .expect("run stage-helper");
-    assert_eq!(with_pending.status.code(), Some(97));
-    let value: Value = serde_json::from_slice(&with_pending.stdout).expect("json");
-    assert_eq!(value["error_code"], "refused");
-    cleanup(&root);
-}
-
-#[test]
-fn approved_remove_account_dry_run_exits_0_with_shell_free_argv() {
-    let root = temp_root("approved-dry-run");
-    let (approval_file, approval_id) = approved_request(&root, "smoke");
+fn dry_run_remove_account_and_tcc_plan_without_caller_approvals_path() {
     let output = Command::new(binary())
         .args([
             "--json",
-            "--approvals-file",
-            &approval_file.to_string_lossy(),
-            "--approval-id",
-            &approval_id,
             "--dry-run",
             "remove-account",
             "--account",
@@ -200,7 +129,7 @@ fn approved_remove_account_dry_run_exits_0_with_shell_free_argv() {
     let value: Value = serde_json::from_slice(&output.stdout).expect("json");
     assert_eq!(value["ok"], true);
     assert_eq!(value["dry_run"], true);
-    assert_eq!(value["approval_id"], approval_id);
+    assert_eq!(value["approval_id"], Value::Null);
     assert_eq!(value["requires_approval"], true);
     assert_eq!(value["op"]["op"], "remove_stage_account");
     let commands = shell_free_commands(&value);
@@ -222,10 +151,6 @@ fn approved_remove_account_dry_run_exits_0_with_shell_free_argv() {
 
     let human = Command::new(binary())
         .args([
-            "--approvals-file",
-            &approval_file.to_string_lossy(),
-            "--approval-id",
-            &approval_id,
             "--dry-run",
             "remove-account",
             "--account",
@@ -239,23 +164,47 @@ fn approved_remove_account_dry_run_exits_0_with_shell_free_argv() {
     let text = String::from_utf8_lossy(&human.stdout);
     assert!(text.contains("dry-run:"), "{text}");
     assert!(text.contains("sysadminctl"), "{text}");
-    cleanup(&root);
+
+    let tcc = Command::new(binary())
+        .args([
+            "--json",
+            "--plan",
+            "seed-tcc",
+            "--account",
+            "smoke",
+            "--uid",
+            "502",
+            "--service",
+            "screen_capture",
+            "--bundle-id",
+            "com.example.app",
+        ])
+        .output()
+        .expect("seed tcc plan");
+    assert_eq!(tcc.status.code(), Some(0));
+    let value: Value = serde_json::from_slice(&tcc.stdout).expect("json");
+    assert_eq!(value["requires_approval"], true);
+    let commands = shell_free_commands(&value);
+    assert_shell_free(&commands);
+    let flat: Vec<&str> = commands
+        .iter()
+        .flat_map(|argv| argv.iter().map(String::as_str))
+        .collect();
+    assert!(!flat.contains(&"tccutil"));
+    assert!(flat
+        .iter()
+        .any(|token| token.starts_with("/Users/") && token.ends_with("TCC.db")));
+    assert_eq!(value["privileges"].as_array().unwrap().len(), 1);
 }
 
 #[test]
-fn execute_on_linux_exits_97() {
+fn execute_on_linux_exits_97_and_caller_approval_flags_are_gone() {
     if cfg!(target_os = "macos") {
         return;
     }
-    let root = temp_root("execute-linux");
-    let (approval_file, approval_id) = approved_request(&root, "smoke");
     let output = Command::new(binary())
         .args([
             "--json",
-            "--approvals-file",
-            &approval_file.to_string_lossy(),
-            "--approval-id",
-            &approval_id,
             "--execute",
             "remove-account",
             "--account",
@@ -270,22 +219,30 @@ fn execute_on_linux_exits_97() {
     assert_eq!(value["ok"], false);
     assert_eq!(value["error_code"], "refused");
     assert!(value["error"].as_str().unwrap_or("").contains("non-macOS"));
-    cleanup(&root);
+
+    for removed in [
+        vec![
+            "--json",
+            "--approvals-file",
+            "/tmp/a.json",
+            "verify-account",
+        ],
+        vec!["--json", "--approval-id", "apr-1", "verify-account"],
+    ] {
+        let output = Command::new(binary()).args(&removed).output().unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "removed flag must be rejected by the parser: {removed:?}"
+        );
+    }
 }
 
 #[test]
-fn refuses_reserved_account_protected_tcc_wrong_stage_and_expired_approvals() {
-    let root = temp_root("policy");
-    let (approval_file, approval_id) = approved_request(&root, "smoke");
-
-    // Reserved account:
+fn refuses_reserved_account_protected_tcc_console_overrides_and_protected_labels() {
     let reserved = Command::new(binary())
         .args([
             "--json",
-            "--approvals-file",
-            &approval_file.to_string_lossy(),
-            "--approval-id",
-            &approval_id,
             "remove-account",
             "--account",
             "root",
@@ -296,14 +253,9 @@ fn refuses_reserved_account_protected_tcc_wrong_stage_and_expired_approvals() {
         .expect("reserved");
     assert_eq!(reserved.status.code(), Some(97));
 
-    // Protected bundle:
     let protected = Command::new(binary())
         .args([
             "--json",
-            "--approvals-file",
-            &approval_file.to_string_lossy(),
-            "--approval-id",
-            &approval_id,
             "seed-tcc",
             "--account",
             "smoke",
@@ -318,82 +270,63 @@ fn refuses_reserved_account_protected_tcc_wrong_stage_and_expired_approvals() {
         .expect("protected bundle");
     assert_eq!(protected.status.code(), Some(97));
 
-    // Wrong-stage approval:
-    let (other_file, other_id) = approved_request(&root, "other-stage");
-    let wrong_stage = Command::new(binary())
+    let protected_label = Command::new(binary())
         .args([
             "--json",
-            "--approvals-file",
-            &other_file.to_string_lossy(),
-            "--approval-id",
-            &other_id,
-            "remove-account",
+            "--plan",
+            "seed-golden-home",
             "--account",
             "smoke",
             "--uid",
             "502",
+            "--profile-hash",
+            "h",
+            "--disable-label",
+            "com.apple.SystemUIServer.agent",
         ])
         .output()
-        .expect("wrong stage");
-    assert_eq!(wrong_stage.status.code(), Some(97));
+        .expect("protected label");
+    assert_eq!(protected_label.status.code(), Some(97));
+    let value: Value = serde_json::from_slice(&protected_label.stdout).expect("json");
+    assert_eq!(value["ok"], false);
+    assert!(value["error"].as_str().unwrap_or("").contains("protected"));
 
-    // Expired approved request:
-    let expired_path = root.join("expired.json");
-    let now = now_secs();
-    let old = now.saturating_sub(1000);
-    let request = create_request(
-        &expired_path,
-        "smoke",
-        ApprovalKind::HelperAction,
-        "agent-a",
-        "old request",
-        "remove-account",
-        10,
-        old,
-    )
-    .expect("create old");
-    decide_request(&expired_path, &request.id, true, "owner", "ok", old).expect("approve old");
-    let expired = Command::new(binary())
+    let console = Command::new(binary())
         .args([
             "--json",
-            "--approvals-file",
-            &expired_path.to_string_lossy(),
-            "--approval-id",
-            &request.id,
-            "remove-account",
-            "--account",
-            "smoke",
-            "--uid",
-            "502",
-        ])
-        .output()
-        .expect("expired");
-    assert_eq!(expired.status.code(), Some(97));
-
-    // A valid approved non-admin create-account dry-run also works.
-    let create = Command::new(binary())
-        .args([
-            "--json",
-            "--dry-run",
+            "--plan",
+            "--console-account",
+            "owner",
             "create-account",
             "--account",
+            "owner",
+            "--uid",
+            "502",
+        ])
+        .output()
+        .expect("console override");
+    assert_eq!(console.status.code(), Some(2));
+    let console_uid = Command::new(binary())
+        .args([
+            "--json",
+            "--plan",
+            "--console-uid",
+            "501",
+            "verify-account",
+            "--account",
             "smoke",
             "--uid",
             "502",
-            "--full-name",
-            "Smoke Stage",
         ])
         .output()
-        .expect("create");
-    assert_eq!(create.status.code(), Some(0));
-    let value: Value = serde_json::from_slice(&create.stdout).expect("json");
-    assert_eq!(value["op"]["op"], "create_stage_account");
-    assert_shell_free(&shell_free_commands(&value));
-    let _ = HelperOp::RemoveStageAccount {
-        account: String::from("smoke"),
-        uid: 502,
-    };
-    cleanup(&root);
+        .expect("console uid override");
+    assert_eq!(console_uid.status.code(), Some(2));
+
+    let source = include_str!("../src/main.rs");
+    assert!(
+        !source.contains("tccutil"),
+        "helper must not use global tccutil"
+    );
 }
 
 #[test]
@@ -453,114 +386,9 @@ fn plan_alias_renders_verify_and_baseline_ops_shell_free_with_details() {
 }
 
 #[test]
-fn protected_labels_console_user_and_sip_are_refused_by_helper() {
-    let protected = Command::new(binary())
-        .args([
-            "--json",
-            "--plan",
-            "seed-golden-home",
-            "--account",
-            "smoke",
-            "--uid",
-            "502",
-            "--profile-hash",
-            "h",
-            "--disable-label",
-            "com.apple.SystemUIServer.agent",
-        ])
-        .output()
-        .expect("protected");
-    assert_eq!(protected.status.code(), Some(97));
-    let value: Value = serde_json::from_slice(&protected.stdout).expect("json");
-    assert_eq!(value["ok"], false);
-    assert!(value["error"].as_str().unwrap_or("").contains("protected"));
-
-    // Caller-supplied console overrides are rejected by the parser (exit 2).
-    let console = Command::new(binary())
-        .args([
-            "--json",
-            "--plan",
-            "--console-account",
-            "owner",
-            "create-account",
-            "--account",
-            "owner",
-            "--uid",
-            "502",
-        ])
-        .output()
-        .expect("console override");
-    assert_eq!(console.status.code(), Some(2));
-    let console_uid = Command::new(binary())
-        .args([
-            "--json",
-            "--plan",
-            "--console-uid",
-            "501",
-            "verify-account",
-            "--account",
-            "smoke",
-            "--uid",
-            "502",
-        ])
-        .output()
-        .expect("console uid override");
-    assert_eq!(console_uid.status.code(), Some(2));
-
-    let source = include_str!("../src/main.rs");
-    assert!(
-        !source.contains("tccutil"),
-        "helper must not use global tccutil"
-    );
-}
-
-#[test]
-fn seed_tcc_plan_targets_only_stage_user_db_without_global_tccutil() {
-    let root = temp_root("tcc-plan");
-    let (approval_file, approval_id) = approved_request(&root, "smoke");
-    let output = Command::new(binary())
-        .args([
-            "--json",
-            "--plan",
-            "--approvals-file",
-            &approval_file.to_string_lossy(),
-            "--approval-id",
-            &approval_id,
-            "seed-tcc",
-            "--account",
-            "smoke",
-            "--uid",
-            "502",
-            "--service",
-            "screen_capture",
-            "--bundle-id",
-            "com.example.app",
-        ])
-        .output()
-        .expect("seed tcc");
-    assert_eq!(output.status.code(), Some(0));
-    let value: Value = serde_json::from_slice(&output.stdout).expect("json");
-    let commands = shell_free_commands(&value);
-    assert_shell_free(&commands);
-    let flat: Vec<&str> = commands
-        .iter()
-        .flat_map(|argv| argv.iter().map(String::as_str))
-        .collect();
-    assert!(!flat.contains(&"tccutil"));
-    assert!(flat
-        .iter()
-        .any(|token| token.starts_with("/Users/") && token.ends_with("TCC.db")));
-    assert_eq!(value["privileges"].as_array().unwrap().len(), 1);
-    cleanup(&root);
-}
-
-#[test]
 fn every_planned_helper_argv_round_trips_through_real_helper_parser() {
-    use stage_core::helper::{helper_op_argv_tail, preview_helper_op, HelperOp};
+    use stage_core::helper::{helper_op_argv_tail, preview_helper_op};
 
-    let root = temp_root("round-trip");
-    let (approval_file, approval_id) = approved_request(&root, "smoke");
-    let _ = (&approval_file, &approval_id);
     let now = now_secs();
     let account = String::from("smoke");
     let ops = vec![
@@ -628,27 +456,10 @@ fn every_planned_helper_argv_round_trips_through_real_helper_parser() {
         },
     ];
     for op in &ops {
-        let approval = if matches!(
-            op,
-            HelperOp::RemoveStageAccount { .. }
-                | HelperOp::SeedTccApproval { .. }
-                | HelperOp::CreateStageAccount { admin: true, .. }
-        ) {
-            approved_request(&root, "smoke")
-        } else {
-            (approval_file.clone(), approval_id.clone())
-        };
         let plan = preview_helper_op(op.clone(), now, None).expect("plan render");
         assert_eq!(&plan.argv[1..], helper_op_argv_tail(op).as_slice());
         let tail = &plan.argv[1..];
-        let mut argv = vec![
-            String::from("--json"),
-            String::from("--plan"),
-            String::from("--approvals-file"),
-            approval.0.to_string_lossy().into_owned(),
-            String::from("--approval-id"),
-            approval.1,
-        ];
+        let mut argv = vec![String::from("--json"), String::from("--plan")];
         argv.extend(tail.iter().cloned());
         let output = Command::new(binary())
             .args(&argv)
@@ -667,5 +478,189 @@ fn every_planned_helper_argv_round_trips_through_real_helper_parser() {
             "op {op:?}"
         );
     }
-    cleanup(&root);
+}
+
+struct ServerGuard {
+    child: Child,
+    root: PathBuf,
+    socket: PathBuf,
+    state_dir: PathBuf,
+}
+
+impl Drop for ServerGuard {
+    fn drop(&mut self) {
+        let _ignored = self.child.kill();
+        let _ignored = self.child.wait();
+        cleanup(&self.root);
+    }
+}
+
+fn start_channel_server(tag: &str, owner_uid: u32) -> ServerGuard {
+    let root = short_root(tag);
+    let socket = root.join("h.sock");
+    let state_dir = root.join("state");
+    assert!(
+        socket.to_string_lossy().len() < 100,
+        "test socket path must stay short: {}",
+        socket.display()
+    );
+    let mut child = Command::new(binary())
+        .args([
+            "--serve",
+            "--socket",
+            &socket.to_string_lossy(),
+            "--owner-uid",
+            &owner_uid.to_string(),
+            "--state-dir",
+            &state_dir.to_string_lossy(),
+        ])
+        .spawn()
+        .expect("spawn helper channel");
+    let mut ready = false;
+    for _ in 0..50_000 {
+        if socket.exists() {
+            ready = true;
+            break;
+        }
+        std::thread::yield_now();
+    }
+    if !ready {
+        let _ignored = child.kill();
+        let _ignored = child.wait();
+        panic!(
+            "helper channel socket did not appear at {}",
+            socket.display()
+        );
+    }
+    ServerGuard {
+        child,
+        root,
+        socket,
+        state_dir,
+    }
+}
+
+fn channel_call(socket: &Path, action: HelperChannelAction) -> HelperChannelResponse {
+    let mut stream = UnixStream::connect(socket).expect("connect helper channel");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let request = HelperChannelRequest {
+        request_id: format!("test-{}", SHORT_COUNTER.fetch_add(1, Ordering::SeqCst)),
+        action,
+    };
+    let text = serde_json::to_string(&request).unwrap();
+    stream.write_all(text.as_bytes()).unwrap();
+    stream.write_all(b"\n").unwrap();
+    stream.flush().unwrap();
+    let mut line = String::new();
+    BufReader::new(stream).read_line(&mut line).unwrap();
+    serde_json::from_str(line.trim()).expect("channel response json")
+}
+
+#[test]
+fn channel_plan_approval_store_binding_and_wrong_peer() {
+    let owner_uid = stage_platform::unix::current_uid().expect("current uid");
+    let server = start_channel_server("chan", owner_uid);
+    let op = HelperOp::RemoveStageAccount {
+        account: String::from("smoke"),
+        uid: 502,
+    };
+    let plan = channel_call(&server.socket, HelperChannelAction::Plan { op: op.clone() });
+    assert!(plan.ok, "{plan:?}");
+    let expected_phrase = approval_confirmation_phrase(&op);
+    assert_eq!(
+        plan.confirmation_phrase.as_deref(),
+        Some(expected_phrase.as_str())
+    );
+    assert!(plan.plan.as_ref().unwrap().requires_approval);
+
+    let wrong = channel_call(
+        &server.socket,
+        HelperChannelAction::Approve {
+            op: op.clone(),
+            ttl_secs: 300,
+            confirmation: String::from("APPROVE wrong"),
+        },
+    );
+    assert!(!wrong.ok);
+    assert_eq!(wrong.code.as_deref(), Some("policy.approval_denied"));
+
+    let approvals_path = server.state_dir.join("helper-approvals.json");
+    assert!(!approvals_path.exists());
+    let approved = channel_call(
+        &server.socket,
+        HelperChannelAction::Approve {
+            op: op.clone(),
+            ttl_secs: 300,
+            confirmation: expected_phrase.clone(),
+        },
+    );
+    assert!(approved.ok, "{approved:?}");
+    let approval_id = approved.approval_id.clone().expect("approval id");
+    assert!(
+        approvals_path.exists(),
+        "approval must persist in root store"
+    );
+    let metadata = std::fs::metadata(&approvals_path).unwrap();
+    assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+    let parent_metadata = std::fs::metadata(&server.state_dir).unwrap();
+    assert_eq!(parent_metadata.permissions().mode() & 0o777, 0o700);
+    let store: HelperApprovalStore =
+        serde_json::from_str(&std::fs::read_to_string(&approvals_path).unwrap()).unwrap();
+    let record = store
+        .records
+        .iter()
+        .find(|record| record.id == approval_id)
+        .expect("approval record");
+    assert_eq!(record.op_digest, helper_op_binding_digest(&op));
+    assert_eq!(record.policy_digest, helper_policy_digest());
+    assert_eq!(record.approved_by_uid, owner_uid);
+    assert_eq!(record.used_at_unix, None);
+    assert!(record.expires_at_unix > record.created_at_unix);
+
+    let other_args = HelperOp::RemoveStageAccount {
+        account: String::from("smoke"),
+        uid: 503,
+    };
+    assert_ne!(
+        approval_confirmation_phrase(&op),
+        approval_confirmation_phrase(&other_args)
+    );
+    let other_plan = channel_call(&server.socket, HelperChannelAction::Plan { op: other_args });
+    assert_ne!(
+        other_plan.confirmation_phrase.as_deref(),
+        Some(expected_phrase.as_str())
+    );
+
+    if !cfg!(target_os = "macos") {
+        let refused = channel_call(
+            &server.socket,
+            HelperChannelAction::Execute {
+                op: op.clone(),
+                approval_id: Some(approval_id),
+            },
+        );
+        assert!(!refused.ok);
+        assert_eq!(refused.code.as_deref(), Some("capability.mode_unavailable"));
+    }
+    drop(server);
+
+    // Wrong peer uid: server configured for another uid refuses before reading the request.
+    let wrong_peer = start_channel_server("peer", owner_uid.saturating_add(1));
+    let stream = UnixStream::connect(&wrong_peer.socket).expect("connect wrong-peer");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let mut line = String::new();
+    BufReader::new(stream).read_line(&mut line).unwrap();
+    let response: HelperChannelResponse =
+        serde_json::from_str(line.trim()).expect("peer refusal json");
+    assert!(!response.ok);
+    assert_eq!(response.code.as_deref(), Some("policy.peer_denied"));
+    assert!(response
+        .error
+        .as_deref()
+        .unwrap_or("")
+        .contains("does not match configured owner uid"));
 }

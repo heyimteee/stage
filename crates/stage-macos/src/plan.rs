@@ -11,7 +11,13 @@ use stage_core::helper::{
 pub struct SetupPlanStep {
     pub id: String,
     pub description: String,
+    /// Executor action: command, write-file, remove-file, verify-socket or verify-absent.
+    #[serde(default = "default_step_action")]
+    pub action: String,
     pub argv: Vec<String>,
+    /// Planned file mode for write-file actions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
     #[serde(default)]
     pub files: Vec<String>,
     #[serde(default)]
@@ -26,12 +32,18 @@ pub struct SetupPlanStep {
     pub file_contents: Option<String>,
 }
 
+fn default_step_action() -> String {
+    String::from("command")
+}
+
 impl SetupPlanStep {
     fn new(id: &str, description: impl Into<String>, argv: Vec<String>) -> Self {
         Self {
             id: id.to_owned(),
             description: description.into(),
+            action: String::from("command"),
             argv,
+            mode: None,
             files: Vec::new(),
             launchd_labels: Vec::new(),
             users: Vec::new(),
@@ -194,15 +206,14 @@ pub fn plan_daemon_setup(inputs: &DaemonPlanInputs) -> Result<SetupPlan, StageEr
             let contents = plist_xml(&inputs.label, &program, &socket, &logs_dir, &inputs.backend);
             let mut write = SetupPlanStep::new(
                 "write-launch-agent",
-                format!("write per-user LaunchAgent {}", plist_path.display()),
-                vec![
-                    String::from("/usr/bin/install"),
-                    String::from("-m"),
-                    String::from("0644"),
-                    String::from("/dev/null"),
-                    plist.clone(),
-                ],
+                format!(
+                    "write per-user LaunchAgent {} (0644 via store primitive)",
+                    plist_path.display()
+                ),
+                Vec::new(),
             );
+            write.action = String::from("write-file");
+            write.mode = Some(String::from("0644"));
             write.files.push(plist.clone());
             write.privileges.push(String::from("current user"));
             write.file_contents = Some(contents.clone());
@@ -257,6 +268,7 @@ pub fn plan_daemon_setup(inputs: &DaemonPlanInputs) -> Result<SetupPlan, StageEr
                     target.clone(),
                 ],
             );
+            verify.action = String::from("verify-socket");
             verify.files.push(socket.clone());
             verify.launchd_labels.push(inputs.label.clone());
             plan.steps.push(verify);
@@ -278,27 +290,38 @@ pub fn plan_daemon_setup(inputs: &DaemonPlanInputs) -> Result<SetupPlan, StageEr
             plan.steps.push(bootout);
             let mut remove_plist = SetupPlanStep::new(
                 "remove-launch-agent",
-                format!("remove LaunchAgent plist {}", plist_path.display()),
-                vec![String::from("/bin/rm"), String::from("-f"), plist.clone()],
+                format!(
+                    "remove LaunchAgent plist {} via store primitive",
+                    plist_path.display()
+                ),
+                Vec::new(),
             );
+            remove_plist.action = String::from("remove-file");
             remove_plist.files.push(plist.clone());
             plan.steps.push(remove_plist);
             let mut remove_socket = SetupPlanStep::new(
                 "remove-socket",
-                format!("remove daemon socket {socket}"),
-                vec![String::from("/bin/rm"), String::from("-f"), socket.clone()],
+                format!("remove daemon socket {socket} via store primitive"),
+                Vec::new(),
             );
+            remove_socket.action = String::from("remove-file");
             remove_socket.files.push(socket.clone());
             plan.steps.push(remove_socket);
             let mut verify = SetupPlanStep::new(
                 "verify-absent",
-                format!("verify LaunchAgent {} is unloaded", inputs.label),
+                format!(
+                    "verify LaunchAgent {} is unloaded and socket/plist are absent",
+                    inputs.label
+                ),
                 vec![
                     String::from("/bin/launchctl"),
                     String::from("print"),
                     target.clone(),
                 ],
             );
+            verify.action = String::from("verify-absent");
+            verify.files.push(plist.clone());
+            verify.files.push(socket.clone());
             verify.launchd_labels.push(inputs.label.clone());
             plan.steps.push(verify);
         }
@@ -316,8 +339,6 @@ pub struct AccountPlanInputs {
     pub prelogin_disable_labels: Vec<String>,
     pub console: Option<ConsoleIdentity>,
     pub helper_binary: PathBuf,
-    pub approvals_file: Option<PathBuf>,
-    pub approval_id: Option<String>,
     pub now_unix: u64,
     pub action: PlanAction,
 }
@@ -402,7 +423,7 @@ pub fn plan_account_setup(inputs: &AccountPlanInputs) -> Result<SetupPlan, Stage
                 true,
             ));
             ops.push((
-                HelperOp::VerifyStageAccount {
+                HelperOp::VerifyStageAccountAbsent {
                     account: inputs.account.clone(),
                     uid: inputs.uid,
                 },
@@ -416,6 +437,13 @@ pub fn plan_account_setup(inputs: &AccountPlanInputs) -> Result<SetupPlan, Stage
                     uid: inputs.uid,
                 },
                 true,
+            ));
+            ops.push((
+                HelperOp::VerifyStageAccountAbsent {
+                    account: inputs.account.clone(),
+                    uid: inputs.uid,
+                },
+                false,
             ));
         }
     }
@@ -482,6 +510,7 @@ impl HelperOpExt for HelperOp {
             HelperOp::SeedGoldenHome { .. } => "seed-golden-home",
             HelperOp::ResetHomeFromGolden { .. } => "reset-home-from-golden",
             HelperOp::VerifyStageAccount { .. } => "verify-account",
+            HelperOp::VerifyStageAccountAbsent { .. } => "verify-account-absent",
             HelperOp::VerifyGoldenHome { .. } => "verify-golden-home",
             HelperOp::SnapshotBaseline { .. } => "snapshot-baseline",
             HelperOp::RestoreBaseline { .. } => "restore-baseline",

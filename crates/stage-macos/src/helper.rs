@@ -1,27 +1,127 @@
-use std::path::PathBuf;
-use std::sync::Arc;
-
-use serde_json::Value;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::FileTypeExt;
+use std::os::unix::net::UnixStream;
+use std::path::Path;
+use std::time::Duration;
 
 use stage_core::error::{ErrorCode, Phase, StageError};
-use stage_core::helper::{plan_helper_op_with_console, ConsoleIdentity, HelperOp};
+use stage_core::helper::{
+    helper_op_binding_digest, HelperChannelAction, HelperChannelRequest, HelperChannelResponse,
+    HelperOp,
+};
 use stage_engine::platform::{
     Clock, HelperClient, HelperOperation, HelperRequest, HelperResult, SystemClock,
 };
 
-use crate::process::ProcessRunner;
+/// Send one typed request to the root-owned helper channel socket and parse its response.
+/// The server authenticates the peer uid; the client requires a real Unix socket (no symlink).
+pub fn send_helper_request(
+    socket: &Path,
+    request: &HelperChannelRequest,
+    timeout_ms: u64,
+) -> Result<HelperChannelResponse, StageError> {
+    let metadata = std::fs::symlink_metadata(socket).map_err(|error| {
+        StageError::new(
+            ErrorCode::HostHelperUnavailable,
+            Phase::Preflight,
+            format!(
+                "helper channel socket {} unavailable: {error}",
+                socket.display()
+            ),
+        )
+    })?;
+    if metadata.file_type().is_symlink() || !metadata.file_type().is_socket() {
+        return Err(StageError::new(
+            ErrorCode::PolicyPeerDenied,
+            Phase::Preflight,
+            format!(
+                "helper channel endpoint {} is not a Unix socket",
+                socket.display()
+            ),
+        ));
+    }
+    let mut stream = UnixStream::connect(socket).map_err(|error| {
+        StageError::new(
+            ErrorCode::HostHelperUnavailable,
+            Phase::Preflight,
+            format!("connect helper channel {}: {error}", socket.display()),
+        )
+    })?;
+    let timeout = Duration::from_millis(timeout_ms.max(1));
+    stream
+        .set_read_timeout(Some(timeout))
+        .map_err(|error| helper_io_error("set helper channel read timeout", error))?;
+    stream
+        .set_write_timeout(Some(timeout))
+        .map_err(|error| helper_io_error("set helper channel write timeout", error))?;
+    let text = serde_json::to_string(request).map_err(|error| {
+        StageError::new(
+            ErrorCode::HarnessInvariantViolation,
+            Phase::Preflight,
+            format!("serialize helper channel request: {error}"),
+        )
+    })?;
+    stream
+        .write_all(text.as_bytes())
+        .and_then(|()| stream.write_all(b"\n"))
+        .and_then(|()| stream.flush())
+        .map_err(|error| helper_timeout_or_io("write helper channel request", error, timeout_ms))?;
+    let read_stream = stream
+        .try_clone()
+        .map_err(|error| helper_io_error("clone helper channel socket", error))?;
+    let mut reader = BufReader::new(read_stream);
+    let mut line = String::new();
+    let read = reader
+        .read_line(&mut line)
+        .map_err(|error| helper_timeout_or_io("read helper channel reply", error, timeout_ms))?;
+    if read == 0 {
+        return Err(StageError::new(
+            ErrorCode::HostHelperUnavailable,
+            Phase::Preflight,
+            "helper channel closed without a reply",
+        ));
+    }
+    serde_json::from_str::<HelperChannelResponse>(line.trim()).map_err(|error| {
+        StageError::new(
+            ErrorCode::HarnessInvariantViolation,
+            Phase::Preflight,
+            format!("helper channel reply is not valid JSON: {error}"),
+        )
+    })
+}
 
-/// Shell-free client for the allowlisted `stage-helper` binary. The helper independently
-/// re-validates the plan, approvals and uid floor; this client only maps engine operations to
-/// allowlisted helper subcommands and applies a bounded timeout.
+fn helper_io_error(context: &str, error: std::io::Error) -> StageError {
+    StageError::new(
+        ErrorCode::HostHelperUnavailable,
+        Phase::Preflight,
+        format!("{context}: {error}"),
+    )
+}
+
+fn helper_timeout_or_io(context: &str, error: std::io::Error, timeout_ms: u64) -> StageError {
+    if matches!(
+        error.kind(),
+        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+    ) {
+        let mut timeout = StageError::new(
+            ErrorCode::TimeoutOperation,
+            Phase::Preflight,
+            format!("helper channel timed out after {timeout_ms} ms"),
+        );
+        timeout.details = serde_json::json!({"timeout_ms": timeout_ms});
+        timeout
+    } else {
+        helper_io_error(context, error)
+    }
+}
+
+/// Shell-free channel client for the allowlisted root `stage-helper` LaunchDaemon. The helper
+/// independently validates the typed operation, console identity and root approval store.
 pub struct MacHelperClient {
-    runner: Arc<dyn ProcessRunner>,
-    binary: PathBuf,
+    socket: std::path::PathBuf,
     account: String,
     uid: u32,
-    console: Option<ConsoleIdentity>,
     timeout_ms: u64,
-    approvals_file: Option<PathBuf>,
     approval_id: Option<String>,
 }
 
@@ -29,7 +129,7 @@ impl std::fmt::Debug for MacHelperClient {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("MacHelperClient")
-            .field("binary", &self.binary)
+            .field("socket", &self.socket)
             .field("account", &self.account)
             .field("uid", &self.uid)
             .finish_non_exhaustive()
@@ -37,28 +137,21 @@ impl std::fmt::Debug for MacHelperClient {
 }
 
 impl MacHelperClient {
-    pub fn new(
-        runner: Arc<dyn ProcessRunner>,
-        binary: PathBuf,
-        account: String,
-        uid: u32,
-        console: Option<ConsoleIdentity>,
-        timeout_ms: u64,
-    ) -> Self {
+    pub fn new(socket: std::path::PathBuf, account: String, uid: u32, timeout_ms: u64) -> Self {
         Self {
-            runner,
-            binary,
+            socket,
             account,
             uid,
-            console,
             timeout_ms,
-            approvals_file: None,
             approval_id: None,
         }
     }
 
-    pub fn with_approval(mut self, approvals_file: PathBuf, approval_id: String) -> Self {
-        self.approvals_file = Some(approvals_file);
+    pub fn socket_path(&self) -> &Path {
+        &self.socket
+    }
+
+    pub fn with_approval(mut self, approval_id: String) -> Self {
         self.approval_id = Some(approval_id);
         self
     }
@@ -85,125 +178,76 @@ impl MacHelperClient {
         operation: &HelperOp,
         phase: Phase,
     ) -> Result<HelperResult, StageError> {
-        let plan = plan_helper_op_with_console(
-            operation.clone(),
-            None,
-            SystemClock.now_unix(),
-            self.console.as_ref(),
-        )
-        .map_err(|error| {
-            let message = error.to_string();
-            let code = if message.contains("console user") {
-                ErrorCode::PolicyConsoleUserTarget
-            } else if message.contains("protected") {
-                ErrorCode::PolicyProtectedLabel
-            } else {
-                ErrorCode::PolicyHelperOpUnapproved
-            };
-            StageError::new(code, phase, message)
+        let request = HelperChannelRequest {
+            request_id: format!(
+                "helper-op-{}-{}",
+                std::process::id(),
+                SystemClock.now_unix()
+            ),
+            action: HelperChannelAction::Execute {
+                op: operation.clone(),
+                approval_id: self.approval_id.clone(),
+            },
+        };
+        let response = send_helper_request(&self.socket, &request, self.timeout_ms)
+            .map_err(|error| remap_phase(error, phase))?;
+        if !response.ok {
+            let code = response
+                .code
+                .as_deref()
+                .and_then(ErrorCode::from_code)
+                .unwrap_or(ErrorCode::PolicyHelperOpUnapproved);
+            let message = response
+                .error
+                .unwrap_or_else(|| String::from("helper channel refused the operation"));
+            let mut error = StageError::new(code, phase, message.clone());
+            error.details = serde_json::json!({
+                "operation": stage_core::helper::helper_op_kind(operation),
+                "helper_message": message,
+            });
+            return Err(error);
+        }
+        let receipt = response.receipt.ok_or_else(|| {
+            StageError::new(
+                ErrorCode::HarnessInvariantViolation,
+                phase,
+                "helper channel success response is missing a platform receipt",
+            )
         })?;
-        let mut argv: Vec<String> = plan.argv.clone();
-        if let Some(first) = argv.first_mut() {
-            *first = self.binary.to_string_lossy().into_owned();
+        let expected_digest = helper_op_binding_digest(operation);
+        if !receipt.executed || !receipt.verified || receipt.op_digest != expected_digest {
+            return Err(StageError::new(
+                ErrorCode::HarnessInvariantViolation,
+                phase,
+                "helper channel receipt does not match the requested typed operation",
+            ));
         }
-        let mut with_flags = vec![argv[0].clone()];
-        if let (Some(file), Some(id)) = (&self.approvals_file, &self.approval_id) {
-            with_flags.push(String::from("--approvals-file"));
-            with_flags.push(file.to_string_lossy().into_owned());
-            with_flags.push(String::from("--approval-id"));
-            with_flags.push(id.clone());
-        }
-        with_flags.push(String::from("--execute"));
-        with_flags.push(String::from("--json"));
-        with_flags.extend(argv.into_iter().skip(1));
-        let output = match self.runner.run(&with_flags, self.timeout_ms) {
-            Ok(output) => output,
-            Err(error) if error.code == ErrorCode::TimeoutOperation => {
-                let mut timeout = StageError::new(
-                    ErrorCode::TimeoutOperation,
-                    phase,
-                    format!("stage-helper timed out after {} ms", self.timeout_ms),
-                );
-                timeout.details = serde_json::json!({
-                    "helper": "stage-helper",
-                    "operation": operation_kind(operation),
-                    "timeout_ms": self.timeout_ms,
-                });
-                return Err(timeout);
-            }
-            Err(error) if error.code == ErrorCode::HostCommandFailed => {
-                return Err(StageError::new(
-                    ErrorCode::HostHelperUnavailable,
-                    phase,
-                    format!("stage-helper unavailable: {}", error.message),
-                ));
-            }
-            Err(error) => return Err(error),
-        };
-        let parsed = serde_json::from_str::<Value>(output.stdout.trim()).ok();
-        if output.success {
-            let detail = parsed
-                .as_ref()
-                .and_then(|value| value.get("summary"))
-                .and_then(Value::as_str)
-                .unwrap_or("helper operation completed")
-                .to_owned();
-            return Ok(HelperResult {
-                operation: operation_for_result(operation),
-                ok: true,
-                detail,
-            });
-        }
-        let message = parsed
-            .as_ref()
-            .and_then(|value| value.get("error"))
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-            .unwrap_or_else(|| {
-                if output.stderr.trim().is_empty() {
-                    format!("stage-helper exited with {:?}", output.exit_code)
-                } else {
-                    output.stderr.trim().to_owned()
-                }
-            });
-        let code = match output.exit_code {
-            Some(97) if message.contains("console user") => ErrorCode::PolicyConsoleUserTarget,
-            Some(97) if message.contains("protected") => ErrorCode::PolicyProtectedLabel,
-            Some(97) => ErrorCode::PolicyHelperOpUnapproved,
-            Some(98) => ErrorCode::TimeoutOperation,
-            _ => ErrorCode::HostCommandFailed,
-        };
-        let mut error = StageError::new(code, phase, message.clone());
-        error.details = serde_json::json!({
-            "operation": operation_kind(operation),
-            "exit_code": output.exit_code,
-            "helper_message": message,
-        });
-        Err(error)
+        Ok(HelperResult {
+            operation: operation_for_result(operation),
+            ok: true,
+            detail: receipt.detail,
+        })
     }
+
+    pub fn provision_account_op(&self) -> HelperOp {
+        HelperOp::CreateStageAccount {
+            account: self.account.clone(),
+            uid: self.uid,
+            full_name: String::from("Stage Test Account"),
+            admin: false,
+        }
+    }
+}
+
+fn remap_phase(mut error: StageError, phase: Phase) -> StageError {
+    error.phase = phase;
+    error
 }
 
 impl HelperClient for MacHelperClient {
     fn invoke(&self, request: &HelperRequest) -> Result<HelperResult, StageError> {
         let operation = self.map_operation(request.operation);
         self.invoke_op(&operation, Phase::Restore)
-    }
-}
-
-fn operation_kind(operation: &HelperOp) -> &'static str {
-    match operation {
-        HelperOp::CreateStageAccount { .. } => "create-account",
-        HelperOp::RemoveStageAccount { .. } => "remove-account",
-        HelperOp::SeedGoldenHome { .. } => "seed-golden-home",
-        HelperOp::ResetHomeFromGolden { .. } => "reset-home-from-golden",
-        HelperOp::VerifyStageAccount { .. } => "verify-account",
-        HelperOp::VerifyGoldenHome { .. } => "verify-golden-home",
-        HelperOp::SnapshotBaseline { .. } => "snapshot-baseline",
-        HelperOp::RestoreBaseline { .. } => "restore-baseline",
-        HelperOp::VerifyBaseline { .. } => "verify-baseline",
-        HelperOp::LogoutStageSession { .. } => "logout-stage-session",
-        HelperOp::ApplyFirewallRules { .. } => "apply-firewall-rules",
-        HelperOp::SeedTccApproval { .. } => "seed-tcc-approval",
     }
 }
 
@@ -215,13 +259,73 @@ fn operation_for_result(operation: &HelperOp) -> HelperOperation {
     }
 }
 
-impl MacHelperClient {
-    pub fn provision_account_op(&self) -> HelperOp {
-        HelperOp::CreateStageAccount {
-            account: self.account.clone(),
-            uid: self.uid,
-            full_name: String::from("Stage Test Account"),
-            admin: false,
-        }
-    }
+/// Send a `Plan` action for an operation to the helper channel (read-only plan preview).
+pub fn helper_channel_plan(
+    socket: &Path,
+    op: &HelperOp,
+    timeout_ms: u64,
+) -> Result<HelperChannelResponse, StageError> {
+    send_helper_request(
+        socket,
+        &HelperChannelRequest {
+            request_id: format!(
+                "helper-plan-{}-{}",
+                std::process::id(),
+                SystemClock.now_unix()
+            ),
+            action: HelperChannelAction::Plan { op: op.clone() },
+        },
+        timeout_ms,
+    )
+}
+
+/// Ask the helper channel to record a single-use approval bound to `op` after the human
+/// confirmed the exact phrase on a TTY.
+pub fn helper_channel_approve(
+    socket: &Path,
+    op: &HelperOp,
+    ttl_secs: u64,
+    confirmation: &str,
+    timeout_ms: u64,
+) -> Result<HelperChannelResponse, StageError> {
+    send_helper_request(
+        socket,
+        &HelperChannelRequest {
+            request_id: format!(
+                "helper-approve-{}-{}",
+                std::process::id(),
+                SystemClock.now_unix()
+            ),
+            action: HelperChannelAction::Approve {
+                op: op.clone(),
+                ttl_secs,
+                confirmation: confirmation.to_owned(),
+            },
+        },
+        timeout_ms,
+    )
+}
+
+/// Execute one typed helper operation through the root channel with an optional approval id.
+pub fn helper_channel_execute(
+    socket: &Path,
+    op: &HelperOp,
+    approval_id: Option<&str>,
+    timeout_ms: u64,
+) -> Result<HelperChannelResponse, StageError> {
+    send_helper_request(
+        socket,
+        &HelperChannelRequest {
+            request_id: format!(
+                "helper-exec-{}-{}",
+                std::process::id(),
+                SystemClock.now_unix()
+            ),
+            action: HelperChannelAction::Execute {
+                op: op.clone(),
+                approval_id: approval_id.map(str::to_owned),
+            },
+        },
+        timeout_ms,
+    )
 }

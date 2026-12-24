@@ -44,11 +44,6 @@ impl FakeRunner {
         self.responses.insert(argv.join(" "), Err(error));
         self
     }
-
-    fn err(mut self, argv: &[&str], error: StageError) -> Self {
-        self.responses.insert(argv.join(" "), Err(error));
-        self
-    }
 }
 
 impl ProcessRunner for FakeRunner {
@@ -96,15 +91,24 @@ struct TempRoot {
     path: PathBuf,
 }
 
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
+
 impl TempRoot {
     fn new(name: &str) -> Self {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let path =
-            std::env::temp_dir().join(format!("stage-macos-{name}-{}-{nanos}", std::process::id()));
+        let before = std::time::Instant::now();
+        // Keep paths short (Unix socket paths must stay < 104 bytes on macOS) and real:
+        // use /tmp directly where available, canonicalized to /private/tmp on macOS.
+        let base = if Path::new("/tmp").is_dir() {
+            std::fs::canonicalize("/tmp").unwrap_or_else(|_| PathBuf::from("/tmp"))
+        } else {
+            std::env::temp_dir()
+        };
+        let counter = TEMP_COUNTER.fetch_add(1, Ordering::SeqCst);
+        let short = &name.chars().take(10).collect::<String>();
+        let path = base.join(format!("stm-{short}-{}-{counter}", std::process::id()));
         std::fs::create_dir_all(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = before;
         Self { path }
     }
 }
@@ -417,8 +421,6 @@ fn daemon_and_account_setup_plans_render_exact_steps_and_refuse_console() {
         prelogin_disable_labels: vec![String::from("com.example.noncritical")],
         console: Some(console.clone()),
         helper_binary: PathBuf::from("/Library/PrivilegedHelperTools/stage-helper"),
-        approvals_file: None,
-        approval_id: None,
         now_unix: 1_000,
         action: PlanAction::Setup,
     };
@@ -481,33 +483,73 @@ fn daemon_and_account_setup_plans_render_exact_steps_and_refuse_console() {
 }
 
 #[test]
-fn helper_client_maps_timeout_refusal_and_console_refusal_codes() {
-    let _root = TempRoot::new("helper");
-    let runner: Arc<dyn ProcessRunner> = Arc::new(FakeRunner::new().err(
-        &[
-            "/fake/helper",
-            "--execute",
-            "--json",
-            "verify-baseline",
-            "--account",
-            "stageaccount",
-            "--uid",
-            "502",
-        ],
-        StageError::new(
-            ErrorCode::TimeoutOperation,
-            stage_core::error::Phase::Execute,
-            "command timed out",
-        ),
-    ));
-    let client = stage_macos::MacHelperClient::new(
-        runner,
-        PathBuf::from("/fake/helper"),
-        String::from("stageaccount"),
-        502,
-        None,
-        100,
-    );
+fn helper_client_uses_root_channel_and_maps_refusal_console_and_receipt_errors() {
+    use stage_core::helper::{
+        helper_op_binding_digest, HelperChannelAction, HelperChannelRequest, HelperChannelResponse,
+        HelperOp, HelperReceipt,
+    };
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+
+    fn serve_once(
+        root: &TempRoot,
+        name: &str,
+        respond: impl FnOnce(&HelperChannelRequest) -> HelperChannelResponse + Send + 'static,
+    ) -> (
+        PathBuf,
+        std::thread::JoinHandle<HelperChannelRequest>,
+        Arc<std::sync::Mutex<Option<HelperChannelResponse>>>,
+    ) {
+        let socket = root.join(format!("h-{name}.sock"));
+        let listener = UnixListener::bind(&socket).unwrap();
+        let holder = Arc::new(std::sync::Mutex::new(None));
+        let holder_thread = holder.clone();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+                .unwrap();
+            let mut line = String::new();
+            BufReader::new(stream.try_clone().unwrap())
+                .read_line(&mut line)
+                .unwrap();
+            let request: HelperChannelRequest = serde_json::from_str(line.trim()).unwrap();
+            let response = respond(&request);
+            *holder_thread.lock().unwrap() = Some(response.clone());
+            if response.ok || response.code.is_some() {
+                stream
+                    .write_all(serde_json::to_string(&response).unwrap().as_bytes())
+                    .unwrap();
+                stream.write_all(b"\n").unwrap();
+                stream.flush().unwrap();
+            }
+            request
+        });
+        (socket, handle, holder)
+    }
+
+    fn expect_execute_request(request: &HelperChannelRequest) {
+        match &request.action {
+            HelperChannelAction::Execute { op, approval_id } => {
+                assert!(matches!(op, HelperOp::VerifyBaseline { .. }));
+                assert_eq!(approval_id.as_deref(), Some("apr-1"));
+            }
+            _ => panic!("expected execute action"),
+        }
+    }
+    let root = TempRoot::new("helper-channel");
+
+    // Policy refusal response.
+    let (socket, join, _holder) = serve_once(&root, "refuse", |req| {
+        expect_execute_request(req);
+        HelperChannelResponse::failure(
+            ErrorCode::PolicyHelperOpUnapproved,
+            "approval is not approved",
+        )
+    });
+    let client =
+        stage_macos::MacHelperClient::new(socket, String::from("stageaccount"), 502, 2_000)
+            .with_approval(String::from("apr-1"));
     let error = client
         .invoke(&HelperRequest {
             op_id: String::from("op-1"),
@@ -515,60 +557,118 @@ fn helper_client_maps_timeout_refusal_and_console_refusal_codes() {
             operation: HelperOperation::VerifyBaseline,
         })
         .unwrap_err();
-    assert_eq!(error.code, ErrorCode::TimeoutOperation);
+    assert_eq!(error.code, ErrorCode::PolicyHelperOpUnapproved);
+    drop(join.join());
 
-    let refusal_runner: Arc<dyn ProcessRunner> = Arc::new(FakeRunner::new().on(
-        &[
-            "/fake/helper",
-            "--execute",
-            "--json",
-            "restore-baseline",
-            "--account",
-            "stageaccount",
-            "--uid",
-            "502",
-        ],
-        CommandOutput::fail(97, r#"{"ok":false,"error":"approval is not approved"}"#),
-    ));
-    let client = stage_macos::MacHelperClient::new(
-        refusal_runner,
-        PathBuf::from("/fake/helper"),
-        String::from("stageaccount"),
-        502,
-        Some(ConsoleIdentity {
-            account: String::from("consoleowner"),
-            uid: 501,
-        }),
-        100,
-    );
+    // Console refusal response.
+    let (socket, join, _holder) = serve_once(&root, "console", |req| {
+        expect_execute_request(req);
+        HelperChannelResponse::failure(
+            ErrorCode::PolicyConsoleUserTarget,
+            "refusing to touch the console user",
+        )
+    });
+    let client =
+        stage_macos::MacHelperClient::new(socket, String::from("stageaccount"), 502, 2_000)
+            .with_approval(String::from("apr-1"));
     let error = client
         .invoke(&HelperRequest {
             op_id: String::from("op-2"),
             run_id: String::from("run-2"),
-            operation: HelperOperation::RestoreBaseline,
+            operation: HelperOperation::VerifyBaseline,
         })
         .unwrap_err();
-    assert_eq!(error.code, ErrorCode::PolicyHelperOpUnapproved);
+    assert_eq!(error.code, ErrorCode::PolicyConsoleUserTarget);
+    drop(join.join());
 
-    let console_client = stage_macos::MacHelperClient::new(
-        Arc::new(FakeRunner::new()),
-        PathBuf::from("/fake/helper"),
-        String::from("consoleowner"),
-        501,
-        Some(ConsoleIdentity {
-            account: String::from("consoleowner"),
-            uid: 501,
-        }),
-        100,
-    );
-    let error = console_client
+    // Successful receipt with matching signed typed operation digest.
+    let op = HelperOp::VerifyBaseline {
+        account: String::from("stageaccount"),
+        uid: 502,
+    };
+    let digest = helper_op_binding_digest(&op);
+    let (socket, join, _holder) = serve_once(&root, "ok", move |req| {
+        expect_execute_request(req);
+        HelperChannelResponse {
+            ok: true,
+            summary: Some(String::from("baseline verified")),
+            receipt: Some(HelperReceipt {
+                op_kind: String::from("verify-baseline"),
+                op_digest: digest.clone(),
+                executed: true,
+                verified: true,
+                detail: String::from("baseline verified"),
+                outputs: vec![],
+                completed_at_unix: 10,
+            }),
+            ..HelperChannelResponse::default()
+        }
+    });
+    let client =
+        stage_macos::MacHelperClient::new(socket, String::from("stageaccount"), 502, 2_000)
+            .with_approval(String::from("apr-1"));
+    let result = client
         .invoke(&HelperRequest {
             op_id: String::from("op-3"),
             run_id: String::from("run-3"),
             operation: HelperOperation::VerifyBaseline,
         })
+        .unwrap();
+    assert!(result.ok);
+    assert_eq!(result.detail, "baseline verified");
+    drop(join.join());
+
+    // Tampered receipt digest fails closed.
+    let (socket, join, _holder) = serve_once(&root, "tamper", |req| {
+        expect_execute_request(req);
+        HelperChannelResponse {
+            ok: true,
+            summary: Some(String::from("baseline verified")),
+            receipt: Some(HelperReceipt {
+                op_kind: String::from("verify-baseline"),
+                op_digest: String::from("bad-digest"),
+                executed: true,
+                verified: true,
+                detail: String::from("baseline verified"),
+                outputs: vec![],
+                completed_at_unix: 10,
+            }),
+            ..HelperChannelResponse::default()
+        }
+    });
+    let client =
+        stage_macos::MacHelperClient::new(socket, String::from("stageaccount"), 502, 2_000)
+            .with_approval(String::from("apr-1"));
+    let error = client
+        .invoke(&HelperRequest {
+            op_id: String::from("op-4"),
+            run_id: String::from("run-4"),
+            operation: HelperOperation::VerifyBaseline,
+        })
         .unwrap_err();
-    assert_eq!(error.code, ErrorCode::PolicyConsoleUserTarget);
+    assert_eq!(error.code, ErrorCode::HarnessInvariantViolation);
+    drop(join.join());
+
+    // Timeout maps to timeout.operation without a wall-clock sleep.
+    let socket = root.join("h-timeout.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    let join = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        assert!(done_rx.recv().is_ok());
+        drop(stream);
+    });
+    let client = stage_macos::MacHelperClient::new(socket, String::from("stageaccount"), 502, 100);
+    let error = client
+        .invoke(&HelperRequest {
+            op_id: String::from("op-5"),
+            run_id: String::from("run-5"),
+            operation: HelperOperation::VerifyBaseline,
+        })
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::TimeoutOperation);
+    assert!(done_tx.send(()).is_ok());
+    drop(join.join());
 }
 
 #[test]
@@ -749,11 +849,12 @@ fn backend_refuses_mutating_account_ops_without_observed_or_distinct_console() {
 struct LogoutRunner {
     inner: FakeRunner,
     logged_out: Arc<std::sync::atomic::AtomicBool>,
-    helper_calls: Arc<std::sync::Mutex<Vec<Vec<String>>>>,
+    calls: Arc<std::sync::Mutex<Vec<Vec<String>>>>,
 }
 
 impl ProcessRunner for LogoutRunner {
     fn run(&self, argv: &[String], timeout_ms: u64) -> Result<CommandOutput, StageError> {
+        self.calls.lock().unwrap().push(argv.to_vec());
         if argv.first().map(String::as_str) == Some("/bin/ps") {
             if self.logged_out.load(std::sync::atomic::Ordering::SeqCst) {
                 return Ok(CommandOutput::succeed(""));
@@ -762,37 +863,81 @@ impl ProcessRunner for LogoutRunner {
                 "502 Mon Dec 23 10:00:00 2026 /System/Library/CoreServices/loginwindow\n",
             ));
         }
-        if argv.first().map(String::as_str) == Some("/fake/helper") {
-            self.helper_calls.lock().unwrap().push(argv.to_vec());
-            self.logged_out
-                .store(true, std::sync::atomic::Ordering::SeqCst);
-            return Ok(CommandOutput::succeed(
-                r#"{"ok":true,"summary":"logged out stage session"}"#,
-            ));
-        }
         self.inner.run(argv, timeout_ms)
     }
 }
 
 #[test]
-fn stage_logout_uses_scoped_helper_and_verifies_stage_absence_and_console_identity() {
+fn stage_logout_uses_scoped_helper_channel_and_never_osascript() {
+    use stage_core::helper::{
+        helper_op_binding_digest, HelperChannelAction, HelperChannelResponse, HelperOp,
+        HelperReceipt,
+    };
     use stage_engine::platform::{OpContext, SessionBinding, SessionProvider};
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
 
     let root = TempRoot::new("logout");
     let clock = Arc::new(TestClock::new(1_000));
     let roots = EngineRoots::under(&root);
     let inner = fixture_runner(PANEL_JSON, "502", "501");
     let logged_out = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let helper_calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
     let runner: Arc<dyn ProcessRunner> = Arc::new(LogoutRunner {
         inner,
         logged_out: logged_out.clone(),
-        helper_calls: helper_calls.clone(),
+        calls: calls.clone(),
     });
     let probe = Arc::new(CommandProbeSource::new(runner.clone(), clock.clone(), true));
+    let socket = root.join("h.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let expected_op = HelperOp::LogoutStageSession {
+        account: String::from("stageaccount"),
+        uid: 502,
+    };
+    let logged_out_channel = logged_out.clone();
+    let channel = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+            .unwrap();
+        let mut line = String::new();
+        BufReader::new(stream.try_clone().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let request: stage_core::helper::HelperChannelRequest =
+            serde_json::from_str(line.trim()).unwrap();
+        let response = match &request.action {
+            HelperChannelAction::Execute { op, .. } => HelperChannelResponse {
+                ok: true,
+                summary: Some(String::from("logged out stage session")),
+                receipt: Some(HelperReceipt {
+                    op_kind: String::from("logout-stage-session"),
+                    op_digest: helper_op_binding_digest(op),
+                    executed: true,
+                    verified: true,
+                    detail: String::from("logged out stage session"),
+                    outputs: vec![],
+                    completed_at_unix: 1001,
+                }),
+                ..HelperChannelResponse::default()
+            },
+            _ => HelperChannelResponse::failure(
+                ErrorCode::PolicyHelperOpUnapproved,
+                "unexpected channel action",
+            ),
+        };
+        stream
+            .write_all(serde_json::to_string(&response).unwrap().as_bytes())
+            .unwrap();
+        stream.write_all(b"\n").unwrap();
+        stream.flush().unwrap();
+        logged_out_channel.store(true, std::sync::atomic::Ordering::SeqCst);
+        request
+    });
     let mut config =
         MacHostConfig::new("stageaccount", 502, root.join("secret"), "127.0.0.1", 5901);
-    config.helper_bin = PathBuf::from("/fake/helper");
+    config.helper_socket = socket;
     let platform = MacPlatform::new(config, roots.clone(), clock, runner, probe).unwrap();
     let ctx = OpContext::new(
         "op-1",
@@ -808,22 +953,28 @@ fn stage_logout_uses_scoped_helper_and_verifies_stage_absence_and_console_identi
     platform
         .session()
         .logout(&ctx, &session)
-        .expect("logout must succeed through the helper");
-    let calls = helper_calls.lock().unwrap().clone();
-    assert_eq!(calls.len(), 1, "expected one scoped helper call");
-    assert_eq!(
-        calls[0][1..4],
-        ["--execute", "--json", "logout-stage-session"]
-    );
-    assert!(calls[0].windows(2).any(|pair| pair == ["--uid", "502"]));
-    assert!(
-        !calls
-            .iter()
-            .flatten()
-            .any(|arg| arg.contains("osascript") || arg.contains("aevtrlgo")),
-        "stage logout must never invoke AppleScript or console loginwindow events"
-    );
+        .expect("logout must succeed through the helper channel");
+    let request = channel.join().unwrap();
+    match request.action {
+        HelperChannelAction::Execute { op, approval_id } => {
+            assert_eq!(op, expected_op);
+            assert_eq!(approval_id, None);
+        }
+        other => panic!("expected logout execute action, got {other:?}"),
+    }
     assert!(logged_out.load(std::sync::atomic::Ordering::SeqCst));
+    for argv in calls.lock().unwrap().iter() {
+        let joined = argv.join(" ");
+        assert!(
+            !joined.contains("osascript"),
+            "no osascript allowed: {joined}"
+        );
+        assert!(
+            !joined.to_ascii_lowercase().contains("loginwindow")
+                || argv.first().map(String::as_str) == Some("/bin/ps"),
+            "no loginwindow control commands allowed: {joined}"
+        );
+    }
 }
 
 #[test]

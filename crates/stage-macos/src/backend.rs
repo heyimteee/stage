@@ -29,6 +29,7 @@ use crate::process::{ProcessRunner, SystemProcessRunner};
 use crate::viewer::{MacViewerDriver, SystemViewerSpawner, ViewerReceipts, ViewerSpawner};
 
 pub const DEFAULT_HELPER_BIN: &str = "/Library/PrivilegedHelperTools/io.stage/stage-helper";
+pub const DEFAULT_HELPER_SOCKET: &str = "/Library/PrivilegedHelperTools/io.stage/helper.sock";
 pub const DEFAULT_VIEWER_GRACE_MS: u64 = 5_000;
 
 #[derive(Debug, Clone)]
@@ -40,6 +41,7 @@ pub struct MacHostConfig {
     pub rfb_port: u16,
     pub panel_probe: Option<Vec<String>>,
     pub helper_bin: PathBuf,
+    pub helper_socket: PathBuf,
     pub viewerd_bin: PathBuf,
     pub golden_home_tag: Option<String>,
     pub profile_hash: Option<String>,
@@ -69,6 +71,7 @@ impl MacHostConfig {
             rfb_port,
             panel_probe: None,
             helper_bin: PathBuf::from(DEFAULT_HELPER_BIN),
+            helper_socket: PathBuf::from(DEFAULT_HELPER_SOCKET),
             viewerd_bin: default_viewerd_bin(),
             golden_home_tag: None,
             profile_hash: None,
@@ -94,6 +97,7 @@ impl MacHostConfig {
         config.panel_probe = cfg.stage.panel_probe.clone();
         if let Some(path) = &cfg.stage.helper_bin {
             config.helper_bin = PathBuf::from(path);
+            config.helper_socket = config.helper_bin.with_file_name("helper.sock");
         }
         if let Some(path) = &cfg.stage.viewerd_bin {
             config.viewerd_bin = PathBuf::from(path);
@@ -159,6 +163,7 @@ impl MacHostConfig {
         }
         for (name, path) in [
             ("stage.helper_bin", &self.helper_bin),
+            ("stage.helper_socket", &self.helper_socket),
             ("stage.viewerd_bin", &self.viewerd_bin),
         ] {
             let text = path.to_string_lossy();
@@ -331,11 +336,9 @@ impl MacPlatform {
         ));
         let console = crate::console::probe_console_identity(runner.as_ref()).ok();
         let helper = Arc::new(MacHelperClient::new(
-            runner.clone(),
-            config.helper_bin.clone(),
+            config.helper_socket.clone(),
             config.account.clone(),
             config.uid,
-            console.clone(),
             config.helper_timeout_ms,
         ));
         let account = Arc::new(MacAccountProvider {
@@ -722,6 +725,55 @@ impl MacSessionProvider {
         Ok(observed)
     }
 
+    fn verify_effective_display(&self) -> Result<(), StageError> {
+        let Some(argv) = &self.config.panel_probe else {
+            return Ok(());
+        };
+        let output = self.runner.run(argv, 5_000)?;
+        if !output.success {
+            return Err(StageError::new(
+                ErrorCode::HostCommandFailed,
+                Phase::SessionStart,
+                "display probe failed while verifying effective stage display",
+            ));
+        }
+        if crate::probe::parse_virtual_display_support(&output.stdout) != Some(true) {
+            return Err(StageError::new(
+                ErrorCode::CapabilityModeUnavailable,
+                Phase::SessionStart,
+                "configured display tool did not confirm virtual_display_ready for the stage session",
+            ));
+        }
+        let panel = crate::probe::parse_panel_probe(&output.stdout).ok_or_else(|| {
+            StageError::new(
+                ErrorCode::HarnessInvariantViolation,
+                Phase::SessionStart,
+                "display probe returned geometry that could not be parsed",
+            )
+        })?;
+        let observed = panel.display.ok_or_else(|| {
+            StageError::new(
+                ErrorCode::HarnessInvariantViolation,
+                Phase::SessionStart,
+                "display probe omitted display geometry",
+            )
+        })?;
+        if observed.width_pt != self.display.width_pt
+            || observed.height_pt != self.display.height_pt
+            || observed.backing_scale != self.display.backing_scale
+            || observed.refresh_hz != self.display.refresh_hz
+            || observed.safe_area_top_pt != self.display.safe_area_top_pt
+            || observed.notch != self.display.notch
+        {
+            return Err(StageError::new(
+                ErrorCode::CapabilityModeUnavailable,
+                Phase::SessionStart,
+                "effective stage display geometry/scale/refresh/safe-area does not match the observed panel and planned virtual display",
+            ));
+        }
+        Ok(())
+    }
+
     fn logout_current(&self, ctx: &OpContext) -> Result<(), StageError> {
         let before_console = self.observed_console().map_err(|error| {
             StageError::new(
@@ -869,6 +921,7 @@ impl SessionProvider for MacSessionProvider {
         _ctx: &OpContext,
         session: &SessionBinding,
     ) -> Result<Readiness, StageError> {
+        self.verify_effective_display()?;
         let probe = self.probe_sessions()?;
         if !probe.present {
             return Ok(Readiness {

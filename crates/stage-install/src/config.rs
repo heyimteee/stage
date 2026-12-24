@@ -36,6 +36,7 @@ pub struct InstallConfig {
     pub helper_dest: PathBuf,
     pub helper_label: String,
     pub helper_plist_path: PathBuf,
+    pub helper_socket_path: PathBuf,
     pub sudoers_path: PathBuf,
     pub trust_anchor_path: PathBuf,
     pub installer_identifier: String,
@@ -233,6 +234,7 @@ impl InstallConfig {
         let helper = validate_absolute_path("helper_dest", &self.helper_dest)?;
         validate_label(&self.helper_label)?;
         validate_absolute_path("helper_plist_path", &self.helper_plist_path)?;
+        validate_absolute_path("helper_socket_path", &self.helper_socket_path)?;
         validate_absolute_path("sudoers_path", &self.sudoers_path)?;
         validate_absolute_path("trust_anchor_path", &self.trust_anchor_path)?;
         validate_identifier("installer_identifier", &self.installer_identifier)?;
@@ -241,6 +243,7 @@ impl InstallConfig {
             ("installer_path", &self.installer_path),
             ("helper_dest", &self.helper_dest),
             ("helper_plist_path", &self.helper_plist_path),
+            ("helper_socket_path", &self.helper_socket_path),
             ("sudoers_path", &self.sudoers_path),
             ("trust_anchor_path", &self.trust_anchor_path),
         ] {
@@ -250,6 +253,7 @@ impl InstallConfig {
             self.installer_path.as_path(),
             self.helper_dest.as_path(),
             self.helper_plist_path.as_path(),
+            self.helper_socket_path.as_path(),
             self.sudoers_path.as_path(),
             self.trust_anchor_path.as_path(),
             &layout_path_for_installer(&self.installer_path),

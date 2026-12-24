@@ -88,6 +88,7 @@ fn fixture_config(root: &Path) -> InstallConfig {
         helper_dest: PathBuf::from("/Library/PrivilegedHelperTools/io.stage/stage-helper"),
         helper_label: String::from("io.stage.helper"),
         helper_plist_path: PathBuf::from("/Library/LaunchDaemons/io.stage.helper.plist"),
+        helper_socket_path: PathBuf::from("/Library/PrivilegedHelperTools/io.stage/helper.sock"),
         sudoers_path: PathBuf::from("/etc/sudoers.d/stage-install"),
         trust_anchor_path: PathBuf::from("/Library/PrivilegedHelperTools/io.stage/trust.json"),
         installer_identifier: String::from("stage-install"),
@@ -150,6 +151,11 @@ fn install_plan_renders_files_modes_owners_labels_sudoers_and_shell_free_steps()
             assert_eq!(spec.mode, "0644");
             let plist = spec.contents.as_ref().unwrap();
             assert!(plist.contains("<string>io.stage.helper</string>"));
+            assert!(plist.contains("<string>--serve</string>"));
+            assert!(plist.contains("<string>--socket</string>"));
+            assert!(plist
+                .contains("<string>/Library/PrivilegedHelperTools/io.stage/helper.sock</string>"));
+            assert!(plist.contains("<string>--owner-uid</string>"));
             assert!(plist
                 .contains("<string>/Library/PrivilegedHelperTools/io.stage/stage-helper</string>"));
         }
@@ -225,7 +231,8 @@ fn uninstall_and_status_plans_render_scoped_removal_and_checks() {
     )
     .unwrap();
     assert_eq!(uninstall.verb, "uninstall-helper");
-    assert_eq!(uninstall.removed_files.len(), 6);
+    assert_eq!(uninstall.removed_files.len(), 7);
+    assert!(uninstall.removed_files.contains(&config.helper_socket_path));
     assert!(uninstall.removed_files.contains(&config.sudoers_path));
     assert!(uninstall.removed_files.contains(&config.helper_dest));
     assert!(uninstall.removed_files.contains(&config.helper_plist_path));

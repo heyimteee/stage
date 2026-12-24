@@ -138,7 +138,9 @@ impl InstallFileSpec {
 
 fn plist_xml(config: &InstallConfig) -> String {
     let program = xml_escape(&config.helper_dest.to_string_lossy());
+    let socket = xml_escape(&config.helper_socket_path.to_string_lossy());
     let label = xml_escape(&config.helper_label);
+    let owner_uid = config.owner_uid;
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -148,9 +150,14 @@ fn plist_xml(config: &InstallConfig) -> String {
   <key>ProgramArguments</key>
   <array>
     <string>{program}</string>
+    <string>--serve</string>
+    <string>--socket</string>
+    <string>{socket}</string>
+    <string>--owner-uid</string>
+    <string>{owner_uid}</string>
   </array>
-  <key>RunAtLoad</key><false/>
-  <key>KeepAlive</key><false/>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
 </dict>
 </plist>
 "#
@@ -383,8 +390,12 @@ pub fn plan_install_with_hashes(
     steps.push(verify_installer);
 
     let mut dirs: BTreeSet<PathBuf> = BTreeSet::new();
-    for spec in &files {
-        if let Some(parent) = spec.path.parent() {
+    for path in files
+        .iter()
+        .map(|spec| spec.path.as_path())
+        .chain(std::iter::once(config.helper_socket_path.as_path()))
+    {
+        if let Some(parent) = path.parent() {
             if parent != Path::new("/") {
                 dirs.insert(parent.to_path_buf());
             }
@@ -639,15 +650,28 @@ pub fn plan_uninstall(config: &InstallConfig, dry_run: bool) -> Result<InstallPl
         remove.in_process = Some(String::from("remove_file"));
         steps.push(remove);
     }
+    let mut remove_socket = step(
+        "remove-helper-socket",
+        "remove-file",
+        format!(
+            "remove helper channel socket {}",
+            config.helper_socket_path.display()
+        ),
+        true,
+    );
+    remove_socket.target_path = Some(config.helper_socket_path.clone());
+    remove_socket.in_process = Some(String::from("remove_file"));
+    steps.push(remove_socket);
     let mut verify_removed = step(
         "verify-removed",
         "verify",
-        "verify installed files, sudoers drop-in and launchd label are absent",
+        "verify installed files, sudoers drop-in, helper socket and launchd label are absent",
         true,
     );
     verify_removed.in_process = Some(String::from("verify_removed"));
     steps.push(verify_removed);
-    let removed_files: Vec<PathBuf> = files.iter().map(|spec| spec.path.clone()).collect();
+    let mut removed_files: Vec<PathBuf> = files.iter().map(|spec| spec.path.clone()).collect();
+    removed_files.push(config.helper_socket_path.clone());
     Ok(InstallPlan {
         schema_version: 1,
         verb: InstallVerb::UninstallHelper.as_str().to_owned(),

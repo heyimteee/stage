@@ -20,12 +20,15 @@ pub mod viewer;
 
 pub use backend::{
     capability_status_map, probe_summary, MacHostConfig, MacPlatform, DEFAULT_HELPER_BIN,
-    DEFAULT_VIEWER_GRACE_MS,
+    DEFAULT_HELPER_SOCKET, DEFAULT_VIEWER_GRACE_MS,
 };
 pub use console::{
     console_uid_probe_argv, observe_stage_account, probe_console_identity, StageAccountObservation,
 };
-pub use helper::MacHelperClient;
+pub use helper::{
+    helper_channel_approve, helper_channel_execute, helper_channel_plan, send_helper_request,
+    MacHelperClient,
+};
 pub use plan::{
     plan_account_setup, plan_daemon_setup, plan_helper_command, AccountPlanInputs,
     DaemonPlanInputs, SetupPlan, SetupPlanStep,

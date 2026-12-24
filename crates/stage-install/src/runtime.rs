@@ -760,6 +760,7 @@ fn verify_removed_check(
         config.installer_path.clone(),
         config.helper_dest.clone(),
         config.helper_plist_path.clone(),
+        config.helper_socket_path.clone(),
         config.trust_anchor_path.clone(),
         layout_path_for_installer(&config.installer_path),
         config.sudoers_path.clone(),

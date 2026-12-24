@@ -838,6 +838,7 @@ dependencies = [
  "stage-core",
  "stage-engine",
  "stage-macos",
+ "stage-platform",
 ]
 
 [[package]]

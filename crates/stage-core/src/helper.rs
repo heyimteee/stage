@@ -78,6 +78,10 @@ pub enum HelperOp {
         account: String,
         uid: u32,
     },
+    VerifyStageAccountAbsent {
+        account: String,
+        uid: u32,
+    },
     VerifyGoldenHome {
         account: String,
         uid: u32,
@@ -129,6 +133,7 @@ fn op_uid(op: &HelperOp) -> u32 {
         | HelperOp::SeedGoldenHome { uid, .. }
         | HelperOp::ResetHomeFromGolden { uid, .. }
         | HelperOp::VerifyStageAccount { uid, .. }
+        | HelperOp::VerifyStageAccountAbsent { uid, .. }
         | HelperOp::VerifyGoldenHome { uid, .. }
         | HelperOp::SnapshotBaseline { uid, .. }
         | HelperOp::RestoreBaseline { uid, .. }
@@ -146,6 +151,7 @@ fn op_account(op: &HelperOp) -> Option<&str> {
         | HelperOp::SeedGoldenHome { account, .. }
         | HelperOp::ResetHomeFromGolden { account, .. }
         | HelperOp::VerifyStageAccount { account, .. }
+        | HelperOp::VerifyStageAccountAbsent { account, .. }
         | HelperOp::VerifyGoldenHome { account, .. }
         | HelperOp::SnapshotBaseline { account, .. }
         | HelperOp::RestoreBaseline { account, .. }
@@ -217,6 +223,262 @@ fn require_approval(
     Ok(request.id.trim().to_owned())
 }
 
+/// Whether the operation requires an explicit approval record (admin create, remove, TCC seed).
+pub fn helper_requires_approval(op: &HelperOp) -> bool {
+    matches!(
+        op,
+        HelperOp::RemoveStageAccount { .. } | HelperOp::SeedTccApproval { .. }
+    ) || matches!(op, HelperOp::CreateStageAccount { admin: true, .. })
+}
+
+/// Whether execution mutates host/session state (requires root on macOS).
+pub fn helper_is_mutating(op: &HelperOp) -> bool {
+    matches!(
+        op,
+        HelperOp::CreateStageAccount { .. }
+            | HelperOp::RemoveStageAccount { .. }
+            | HelperOp::SeedGoldenHome { .. }
+            | HelperOp::ResetHomeFromGolden { .. }
+            | HelperOp::SnapshotBaseline { .. }
+            | HelperOp::RestoreBaseline { .. }
+            | HelperOp::ApplyFirewallRules { .. }
+            | HelperOp::SeedTccApproval { .. }
+            | HelperOp::LogoutStageSession { .. }
+    )
+}
+
+pub fn helper_op_kind(op: &HelperOp) -> &'static str {
+    match op {
+        HelperOp::CreateStageAccount { .. } => "create-account",
+        HelperOp::RemoveStageAccount { .. } => "remove-account",
+        HelperOp::SeedGoldenHome { .. } => "seed-golden-home",
+        HelperOp::ResetHomeFromGolden { .. } => "reset-home-from-golden",
+        HelperOp::VerifyStageAccount { .. } => "verify-account",
+        HelperOp::VerifyStageAccountAbsent { .. } => "verify-account-absent",
+        HelperOp::VerifyGoldenHome { .. } => "verify-golden-home",
+        HelperOp::SnapshotBaseline { .. } => "snapshot-baseline",
+        HelperOp::RestoreBaseline { .. } => "restore-baseline",
+        HelperOp::VerifyBaseline { .. } => "verify-baseline",
+        HelperOp::LogoutStageSession { .. } => "logout-stage-session",
+        HelperOp::ApplyFirewallRules { .. } => "apply-firewall-rules",
+        HelperOp::SeedTccApproval { .. } => "seed-tcc-approval",
+    }
+}
+
+/// Digest of the helper allowlist/policy contract. Approval records pin this so a policy change
+/// invalidates previously issued approvals.
+pub fn helper_policy_digest() -> String {
+    let policy = format!(
+        "stage-helper-policy-v1|uid_min=502|reserved={}|protected={}|tcc_services={}",
+        RESERVED_ACCOUNTS.join(","),
+        PROTECTED_LABELS.join(","),
+        TCC_SERVICES.join(",")
+    );
+    crate::evidence_v2::sha256_hex(policy.as_bytes())
+}
+
+/// Canonical binding digest for one typed operation (normalized args + policy digest).
+pub fn helper_op_binding_digest(op: &HelperOp) -> String {
+    let normalized = serde_json::to_string(op).unwrap_or_default();
+    crate::evidence_v2::sha256_hex(format!("{normalized}\n{}", helper_policy_digest()).as_bytes())
+}
+
+/// Phrase a human must confirm on a TTY before the helper records an approval bound to `op`.
+pub fn approval_confirmation_phrase(op: &HelperOp) -> String {
+    let digest = helper_op_binding_digest(op);
+    format!(
+        "APPROVE {} uid={} digest={}",
+        helper_op_kind(op),
+        op_uid(op),
+        &digest[..16]
+    )
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum HelperChannelAction {
+    Plan {
+        op: HelperOp,
+    },
+    Execute {
+        op: HelperOp,
+        #[serde(default)]
+        approval_id: Option<String>,
+    },
+    Approve {
+        op: HelperOp,
+        ttl_secs: u64,
+        confirmation: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HelperChannelRequest {
+    pub request_id: String,
+    pub action: HelperChannelAction,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HelperReceipt {
+    pub op_kind: String,
+    pub op_digest: String,
+    pub executed: bool,
+    pub verified: bool,
+    pub detail: String,
+    #[serde(default)]
+    pub outputs: Vec<String>,
+    pub completed_at_unix: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct HelperChannelResponse {
+    pub ok: bool,
+    #[serde(default)]
+    pub code: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub summary: Option<String>,
+    #[serde(default)]
+    pub plan: Option<HelperPlan>,
+    #[serde(default)]
+    pub approval_id: Option<String>,
+    #[serde(default)]
+    pub confirmation_phrase: Option<String>,
+    #[serde(default)]
+    pub receipt: Option<HelperReceipt>,
+}
+
+impl HelperChannelResponse {
+    pub fn failure(code: crate::error::ErrorCode, message: impl Into<String>) -> Self {
+        Self {
+            ok: false,
+            code: Some(code.as_str().to_owned()),
+            error: Some(message.into()),
+            ..Self::default()
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HelperApprovalRecord {
+    pub id: String,
+    pub op_digest: String,
+    pub policy_digest: String,
+    pub summary: String,
+    pub approved_by_uid: u32,
+    pub created_at_unix: u64,
+    pub expires_at_unix: u64,
+    #[serde(default)]
+    pub used_at_unix: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HelperApprovalStore {
+    #[serde(default = "helper_store_schema")]
+    pub schema_version: u32,
+    #[serde(default)]
+    pub records: Vec<HelperApprovalRecord>,
+}
+
+fn helper_store_schema() -> u32 {
+    1
+}
+
+impl Default for HelperApprovalStore {
+    fn default() -> Self {
+        Self {
+            schema_version: helper_store_schema(),
+            records: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HelperBaselineRecord {
+    pub schema_version: u32,
+    pub uid: u32,
+    pub disabled_labels: Vec<String>,
+    pub snapshot_at_unix: u64,
+}
+
+/// Compute the launchctl enable/disable commands that transform the current disabled label set
+/// back into the persisted baseline set for `uid`.
+pub fn baseline_restore_commands(
+    uid: u32,
+    baseline_disabled: &[String],
+    current_disabled: &[String],
+) -> Vec<Vec<String>> {
+    let mut commands = Vec::new();
+    let mut expected = baseline_disabled.to_vec();
+    expected.sort();
+    expected.dedup();
+    for label in &expected {
+        if !current_disabled.iter().any(|current| current == label) {
+            commands.push(vec![
+                String::from("/bin/launchctl"),
+                String::from("disable"),
+                format!("gui/{uid}/{label}"),
+            ]);
+        }
+    }
+    let mut current_sorted = current_disabled.to_vec();
+    current_sorted.sort();
+    current_sorted.dedup();
+    for label in &current_sorted {
+        if !expected.iter().any(|baseline| baseline == label) {
+            commands.push(vec![
+                String::from("/bin/launchctl"),
+                String::from("enable"),
+                format!("gui/{uid}/{label}"),
+            ]);
+        }
+    }
+    commands
+}
+
+/// Parse disabled labels from `launchctl print-disabled gui/<uid>` output.
+pub fn parse_launchctl_disabled(output: &str) -> Vec<String> {
+    let mut labels = Vec::new();
+    for line in output.lines() {
+        let trimmed = line.trim();
+        let Some(first_quote) = trimmed.find('"') else {
+            continue;
+        };
+        let rest = &trimmed[first_quote + 1..];
+        let Some(second_quote) = rest.find('"') else {
+            continue;
+        };
+        let label = &rest[..second_quote];
+        if !valid_label(label) {
+            continue;
+        }
+        let tail = rest[second_quote + 1..].trim();
+        if (tail.starts_with("=> true") || tail.starts_with("=> disabled"))
+            && !labels.iter().any(|existing| existing == label)
+        {
+            labels.push(label.to_owned());
+        }
+    }
+    labels.sort();
+    labels
+}
+
+/// Validate that protected labels are enabled (not in the disabled set).
+pub fn ensure_protected_labels_enabled(disabled: &[String]) -> std::result::Result<(), String> {
+    for label in PROTECTED_LABELS {
+        if disabled
+            .iter()
+            .any(|disabled_label| disabled_label == label)
+        {
+            return Err(format!(
+                "protected label {label} is disabled; baseline restore required"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Canonical shell-free argv tail for one typed helper operation. `plan_helper_op` renders from
 /// this and `parse_helper_op_args` parses the exact same tokens, so plan argv always round-trips
 /// through the real helper binary parser.
@@ -276,8 +538,12 @@ pub fn helper_op_argv_tail(op: &HelperOp) -> Vec<String> {
             flag(&mut argv, "--uid", uid.to_string());
             flag(&mut argv, "--golden-home-tag", golden_home_tag.clone());
         }
-        HelperOp::VerifyStageAccount { account, uid } => {
-            argv.push(String::from("verify-account"));
+        HelperOp::VerifyStageAccount { account, uid }
+        | HelperOp::VerifyStageAccountAbsent { account, uid } => {
+            argv.push(match op {
+                HelperOp::VerifyStageAccountAbsent { .. } => String::from("verify-account-absent"),
+                _ => String::from("verify-account"),
+            });
             flag(&mut argv, "--account", account.clone());
             flag(&mut argv, "--uid", uid.to_string());
         }
@@ -380,6 +646,7 @@ pub fn parse_helper_op_args(args: &[String]) -> std::result::Result<HelperOp, St
         "create-account" => &["account", "uid", "full-name", "admin"],
         "remove-account"
         | "verify-account"
+        | "verify-account-absent"
         | "snapshot-baseline"
         | "restore-baseline"
         | "verify-baseline"
@@ -475,6 +742,10 @@ pub fn parse_helper_op_args(args: &[String]) -> std::result::Result<HelperOp, St
             golden_home_tag: required(&["golden-home-tag", "golden-tag"])?,
         },
         "verify-account" => HelperOp::VerifyStageAccount {
+            account: account()?,
+            uid: uid()?,
+        },
+        "verify-account-absent" => HelperOp::VerifyStageAccountAbsent {
             account: account()?,
             uid: uid()?,
         },
@@ -674,6 +945,9 @@ fn build_helper_plan(
         HelperOp::VerifyStageAccount { account, uid } => format!(
             "verify stage account {account} (uid {uid}) is provisioned and non-admin"
         ),
+        HelperOp::VerifyStageAccountAbsent { account, uid } => format!(
+            "verify stage account {account} (uid {uid}) and home are absent"
+        ),
         HelperOp::VerifyGoldenHome { account, uid, golden_home_tag } => format!(
             "verify golden home {golden_home_tag} for {account} (uid {uid})"
         ),
@@ -768,6 +1042,13 @@ pub fn plan_details(op: &HelperOp) -> HelperPlanDetails {
             details
                 .privileges
                 .push(String::from("read-only account probe"));
+        }
+        HelperOp::VerifyStageAccountAbsent { account, .. } => {
+            details.users.push(account.clone());
+            details.files.push(format!("/Users/{account}"));
+            details
+                .privileges
+                .push(String::from("read-only absence probe"));
         }
         HelperOp::VerifyGoldenHome {
             account,
@@ -1227,5 +1508,56 @@ mod tests {
                 assert!(plan.argv.windows(2).any(|w| w == ["--bundle-id", bundle]));
             }
         }
+    }
+
+    #[test]
+    fn baseline_parsing_and_restore_commands_are_observed_and_deterministic() {
+        let output = "disabled services = {\n\t\"com.apple.Finder\" => false\n\t\"com.example.prelogin\" => true\n\t\"com.example.old\" => disabled\n}\n";
+        let disabled = parse_launchctl_disabled(output);
+        assert_eq!(
+            disabled,
+            vec![
+                String::from("com.example.old"),
+                String::from("com.example.prelogin")
+            ]
+        );
+        assert!(ensure_protected_labels_enabled(&disabled).is_ok());
+        assert!(ensure_protected_labels_enabled(&[String::from("com.apple.Finder")]).is_err());
+        let commands = baseline_restore_commands(
+            502,
+            &[String::from("com.example.prelogin")],
+            &[String::from("com.example.old")],
+        );
+        assert_eq!(
+            commands,
+            vec![
+                vec![
+                    String::from("/bin/launchctl"),
+                    String::from("disable"),
+                    String::from("gui/502/com.example.prelogin"),
+                ],
+                vec![
+                    String::from("/bin/launchctl"),
+                    String::from("enable"),
+                    String::from("gui/502/com.example.old"),
+                ],
+            ]
+        );
+    }
+
+    #[test]
+    fn account_absence_operation_round_trips_through_shared_parser() {
+        let op = HelperOp::VerifyStageAccountAbsent {
+            account: String::from("stage-smoke"),
+            uid: 502,
+        };
+        let argv = helper_op_argv_tail(&op);
+        assert_eq!(parse_helper_op_args(&argv).unwrap(), op);
+        let rendered = preview_helper_op(op.clone(), 100, None).unwrap();
+        assert!(rendered.summary.contains("absent"));
+        assert!(rendered
+            .argv
+            .windows(2)
+            .any(|pair| pair == ["--uid", "502"]));
     }
 }

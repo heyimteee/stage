@@ -62,17 +62,20 @@ struct TempRoot {
     path: PathBuf,
 }
 
+static TEMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 impl TempRoot {
     fn new(name: &str) -> Self {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!(
-            "stage-viewerd-{name}-{}-{nanos}",
-            std::process::id()
-        ));
+        let base = if Path::new("/tmp").is_dir() {
+            std::fs::canonicalize("/tmp").unwrap_or_else(|_| PathBuf::from("/tmp"))
+        } else {
+            std::env::temp_dir()
+        };
+        let counter = TEMP_COUNTER.fetch_add(1, Ordering::SeqCst);
+        let short = &name.chars().take(8).collect::<String>();
+        let path = base.join(format!("vwr-{short}-{}-{counter}", std::process::id()));
         std::fs::create_dir_all(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         Self { path }
     }
 }

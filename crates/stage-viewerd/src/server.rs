@@ -483,9 +483,13 @@ fn cleanup_artifacts(socket_path: &Path, metadata_path: &Path) {
 
 fn reject_connection(mut stream: UnixStream, error: StageError) {
     if let Ok(text) = serde_json::to_string(&error_json(&error)) {
-        let _ignored = stream.write_all(text.as_bytes());
-        let _ignored = stream.write_all(b"\n");
-        let _ignored = stream.flush();
+        let write = stream
+            .write_all(text.as_bytes())
+            .and_then(|()| stream.write_all(b"\n"))
+            .and_then(|()| stream.flush());
+        if let Err(write_error) = write {
+            eprintln!("stage-viewerd: write rejection failed: {write_error}");
+        }
     }
 }
 
@@ -574,8 +578,14 @@ fn serve_connection(
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         guard.config.socket_path.clone()
     };
-    let _ignored = stream.set_read_timeout(Some(CONNECTION_IO_TIMEOUT));
-    let _ignored = stream.set_write_timeout(Some(CONNECTION_IO_TIMEOUT));
+    if let Err(error) = stream.set_read_timeout(Some(CONNECTION_IO_TIMEOUT)) {
+        eprintln!("stage-viewerd: set connection read timeout failed: {error}");
+        return;
+    }
+    if let Err(error) = stream.set_write_timeout(Some(CONNECTION_IO_TIMEOUT)) {
+        eprintln!("stage-viewerd: set connection write timeout failed: {error}");
+        return;
+    }
     let Ok(read_stream) = stream.try_clone() else {
         return;
     };
@@ -605,7 +615,11 @@ fn serve_connection(
                 drop(guard);
                 if stopping {
                     shutdown.store(true, Ordering::SeqCst);
-                    let _ignored = UnixStream::connect(&socket_path);
+                    if let Err(error) = UnixStream::connect(&socket_path) {
+                        eprintln!(
+                            "stage-viewerd: shutdown wake connect failed: {error}"
+                        );
+                    }
                 }
                 response
             }
