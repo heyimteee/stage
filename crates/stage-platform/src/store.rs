@@ -202,17 +202,24 @@ fn open_existing_component(
     match nix::fcntl::openat(dir, name, flags, nix::sys::stat::Mode::empty()) {
         Ok(fd) => Ok(Some(File::from(fd))),
         Err(nix::errno::Errno::ENOENT) => Ok(None),
-        Err(error) => Err(open_component_error(input, component, error)),
+        Err(error) => Err(open_component_error(dir, name, input, component, error)),
     }
 }
 
 #[cfg(unix)]
-fn open_component_error(input: &Path, component: &Path, error: nix::errno::Errno) -> StageError {
+fn open_component_error(
+    dir: &File,
+    name: &std::ffi::OsStr,
+    input: &Path,
+    component: &Path,
+    error: nix::errno::Errno,
+) -> StageError {
+    use nix::fcntl::AtFlags;
+    use nix::sys::stat::{fstatat, SFlag};
     let is_symlink = error == nix::errno::Errno::ELOOP
         || (error == nix::errno::Errno::ENOTDIR
-            && fs::symlink_metadata(component)
-                .map(|metadata| metadata.file_type().is_symlink())
-                .unwrap_or(false));
+            && fstatat(dir, name, AtFlags::AT_SYMLINK_NOFOLLOW)
+                .is_ok_and(|stat| stat.st_mode & SFlag::S_IFMT.bits() == SFlag::S_IFLNK.bits()));
     if is_symlink {
         private_dir_violation(
             input,
