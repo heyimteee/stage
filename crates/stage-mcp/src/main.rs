@@ -84,8 +84,26 @@ impl McpServer {
                 ),
             );
         };
-        let _ignored = stream.set_read_timeout(Some(Duration::from_secs(35)));
-        let _ignored = stream.set_write_timeout(Some(Duration::from_secs(10)));
+        if let Err(error) = stream.set_read_timeout(Some(Duration::from_secs(35))) {
+            return daemon_error(
+                op,
+                StageError::new(
+                    ErrorCode::DaemonUnavailable,
+                    Phase::Preflight,
+                    format!("cannot set daemon read timeout: {error}"),
+                ),
+            );
+        }
+        if let Err(error) = stream.set_write_timeout(Some(Duration::from_secs(10))) {
+            return daemon_error(
+                op,
+                StageError::new(
+                    ErrorCode::DaemonUnavailable,
+                    Phase::Preflight,
+                    format!("cannot set daemon write timeout: {error}"),
+                ),
+            );
+        }
         let Ok(read_stream) = stream.try_clone() else {
             return daemon_error(
                 op,
@@ -450,16 +468,19 @@ fn run_stdio(mut server: McpServer) -> Result<(), String> {
         let line = match line {
             Ok(line) => line,
             Err(error) => {
-                let _ignored = writeln!(
-                    stdout,
-                    "{}",
-                    json!({
-                        "jsonrpc": "2.0",
-                        "id": Value::Null,
-                        "error": {"code": -32700, "message": format!("stdin read error: {error}")}
-                    })
+                stage_core::error::best_effort(
+                    writeln!(
+                        stdout,
+                        "{}",
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": Value::Null,
+                            "error": {"code": -32700, "message": format!("stdin read error: {error}")}
+                        })
+                    ),
+                    "mcp.stdio_read_error_write",
                 );
-                let _ignored = stdout.flush();
+                stage_core::error::best_effort(stdout.flush(), "mcp.stdio_read_error_flush");
                 break;
             }
         };
@@ -475,12 +496,15 @@ fn run_stdio(mut server: McpServer) -> Result<(), String> {
                     "id": Value::Null,
                     "error": {"code": -32700, "message": format!("parse error: {error}")}
                 });
-                let _ignored = writeln!(
-                    stdout,
-                    "{}",
-                    serde_json::to_string(&reply).unwrap_or_default()
+                stage_core::error::best_effort(
+                    writeln!(
+                        stdout,
+                        "{}",
+                        serde_json::to_string(&reply).unwrap_or_default()
+                    ),
+                    "mcp.stdio_parse_error_write",
                 );
-                let _ignored = stdout.flush();
+                stage_core::error::best_effort(stdout.flush(), "mcp.stdio_parse_error_flush");
                 continue;
             }
         };
@@ -490,12 +514,15 @@ fn run_stdio(mut server: McpServer) -> Result<(), String> {
                 "id": request.get("id").cloned().unwrap_or(Value::Null),
                 "error": {"code": -32600, "message": "invalid JSON-RPC 2.0 request"}
             });
-            let _ignored = writeln!(
-                stdout,
-                "{}",
-                serde_json::to_string(&reply).unwrap_or_default()
+            stage_core::error::best_effort(
+                writeln!(
+                    stdout,
+                    "{}",
+                    serde_json::to_string(&reply).unwrap_or_default()
+                ),
+                "mcp.stdio_invalid_request_write",
             );
-            let _ignored = stdout.flush();
+            stage_core::error::best_effort(stdout.flush(), "mcp.stdio_invalid_request_flush");
             continue;
         }
         if let Some(reply) = server.handle_request(&request) {

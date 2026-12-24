@@ -280,22 +280,28 @@ impl<'a> OpFinalizer<'a> {
                     Phase::Report,
                     "sealed bundle could not be committed after pending outcome failure",
                 );
-                let _ignored = self.journal.append_synced(&JournalEntry::new(
-                    self.clock.now_unix(),
-                    &self.op_id,
-                    JournalEvent::OutcomeFailed {
-                        error: failure.clone(),
-                        cleanup: cleanup.clone(),
-                    },
-                ));
-                let _ignored = self.journal.append_synced(&JournalEntry::new(
-                    self.clock.now_unix(),
-                    &self.op_id,
-                    JournalEvent::OpCompleted {
-                        status: String::from("failed"),
-                        error_code: Some(failure.code),
-                    },
-                ));
+                stage_core::error::best_effort(
+                    self.journal.append_synced(&JournalEntry::new(
+                        self.clock.now_unix(),
+                        &self.op_id,
+                        JournalEvent::OutcomeFailed {
+                            error: failure.clone(),
+                            cleanup: cleanup.clone(),
+                        },
+                    )),
+                    "finalizer.outcome_failed",
+                );
+                stage_core::error::best_effort(
+                    self.journal.append_synced(&JournalEntry::new(
+                        self.clock.now_unix(),
+                        &self.op_id,
+                        JournalEvent::OpCompleted {
+                            status: String::from("failed"),
+                            error_code: Some(failure.code),
+                        },
+                    )),
+                    "finalizer.op_completed",
+                );
                 Ok(())
             }
             Err(err) => Err(err),
@@ -1371,7 +1377,10 @@ impl Engine {
             }
             TestIdempotencyLookup::Failed { error: failure, .. } => return Err(*failure),
             TestIdempotencyLookup::Committed(outcome) => {
-                let _ignored = ledger.materialize_from_journal(&journal);
+                stage_core::error::best_effort(
+                    ledger.materialize_from_journal(&journal),
+                    "idempotency.materialize_replay",
+                );
                 return Ok(*outcome);
             }
         }
@@ -3324,9 +3333,12 @@ impl Engine {
                             format!("invalid pending cleanup marker path: {}", err.message),
                         ),
                     );
-                    let _ignored = finalizer.commit_failure(
-                        &terminal_error,
-                        CleanupVerdict::from_residual(residual.clone()),
+                    stage_core::error::best_effort(
+                        finalizer.commit_failure(
+                            &terminal_error,
+                            CleanupVerdict::from_residual(residual.clone()),
+                        ),
+                        "run.pending_cleanup_path",
                     );
                     return Err(terminal_error);
                 }
@@ -3580,7 +3592,10 @@ impl Engine {
                     !pending_recorded,
                     CleanupVerdict::from_residual(residual.clone()),
                 )?;
-                let _ignored = ledger.materialize_from_journal(&journal);
+                stage_core::error::best_effort(
+                    ledger.materialize_from_journal(&journal),
+                    "run.materialize_outcome",
+                );
             }
             Err(mut seal_err) => {
                 seal_err.phase = Phase::Report;
@@ -4433,7 +4448,7 @@ impl Engine {
         {
             let runtime_path = self.roots.stage_runtime_path(stage)?;
             let store = RuntimeStore::new(runtime_path);
-            let _runtime = self.load_runtime(&journal, &store, stage, now_unix, true)?;
+            self.load_runtime(&journal, &store, stage, now_unix, true)?;
         }
         idempotency_ledger.materialize_from_journal(&journal)?;
         let recovered_staging = stage_core::evidence_v2::recover_staging(
@@ -5656,14 +5671,14 @@ impl Engine {
         {
             Ok(runtime) => runtime,
             Err(err) => {
-                Self::lifecycle_release(
+                let release = Self::lifecycle_release(
                     &workspace_lock,
                     &stage_lock,
                     &host_lease,
                     &lease_owner,
                     &request.op_id,
-                )?;
-                return Err(err);
+                );
+                return Err(merge_release_error(err, release));
             }
         };
         if runtime.epoch != expected_epoch {
@@ -5675,14 +5690,14 @@ impl Engine {
                     request.stage
                 ),
             );
-            let _ignored = Self::lifecycle_release(
+            let release = Self::lifecycle_release(
                 &workspace_lock,
                 &stage_lock,
                 &host_lease,
                 &lease_owner,
                 &request.op_id,
             );
-            return Err(stale);
+            return Err(merge_release_error(stale, release));
         }
         let run_root = self.roots.run_root(&request.op_id)?;
         let ctx = OpContext::new(
@@ -5708,14 +5723,14 @@ impl Engine {
                 },
             ),
         ) {
-            let _ignored = Self::lifecycle_release(
+            let release = Self::lifecycle_release(
                 &workspace_lock,
                 &stage_lock,
                 &host_lease,
                 &lease_owner,
                 &request.op_id,
             );
-            return Err(err);
+            return Err(merge_release_error(err, release));
         }
         let mut session: Option<SessionBinding> = None;
         let mut viewer: Option<ViewerBinding> = None;
@@ -5801,50 +5816,62 @@ impl Engine {
                 }),
                 ..TransitionPayload::default()
             };
-            let _ignored = self.lifecycle_transition(
-                &journal,
-                &store,
-                &mut runtime,
-                LifecycleEvent::SessionFailed,
-                &request.op_id,
-                now_unix,
-                failure_payload,
+            stage_core::error::best_effort(
+                self.lifecycle_transition(
+                    &journal,
+                    &store,
+                    &mut runtime,
+                    LifecycleEvent::SessionFailed,
+                    &request.op_id,
+                    now_unix,
+                    failure_payload,
+                ),
+                "lifecycle.up.session_failed",
             );
             let cleaned = residual.verified_clean();
             if cleaned {
-                let _ignored = Self::lifecycle_release(
-                    &workspace_lock,
-                    &stage_lock,
-                    &host_lease,
-                    &lease_owner,
-                    &request.op_id,
+                stage_core::error::best_effort(
+                    Self::lifecycle_release(
+                        &workspace_lock,
+                        &stage_lock,
+                        &host_lease,
+                        &lease_owner,
+                        &request.op_id,
+                    ),
+                    "lifecycle.up.release_after_failure",
                 );
             }
             let cleanup_verdict = CleanupVerdict::from_residual(ResidualState {
                 lease_held: Some(host_lease.exists()),
                 ..residual
             });
-            let _ignored = self.append_wal(
-                &journal,
-                &JournalEntry::new(
-                    now_unix,
-                    &request.op_id,
-                    JournalEvent::OutcomeFailed {
-                        error: operation_error.clone(),
-                        cleanup: cleanup_verdict,
-                    },
+            stage_core::error::best_effort(
+                self.append_wal(
+                    &journal,
+                    &JournalEntry::new(
+                        now_unix,
+                        &request.op_id,
+                        JournalEvent::OutcomeFailed {
+                            error: operation_error.clone(),
+                            cleanup: cleanup_verdict,
+                        },
+                    ),
                 ),
+                "lifecycle.up.outcome_failed",
             );
-            let _ignored = self.append_wal(
-                &journal,
-                &JournalEntry::new(
-                    now_unix,
-                    &request.op_id,
-                    JournalEvent::OpCompleted {
-                        status: String::from("failed"),
-                        error_code: Some(operation_error.code),
-                    },
+            stage_core::error::best_effort(
+                self.append_wal(
+                    &journal,
+                    &JournalEntry::new(
+                        now_unix,
+                        &request.op_id,
+                        JournalEvent::OpCompleted {
+                            status: String::from("failed"),
+                            error_code: Some(operation_error.code),
+                        },
+                    ),
                 ),
+                "lifecycle.up.op_completed",
             );
             return Err(operation_error);
         }
@@ -5952,29 +5979,30 @@ impl Engine {
         {
             Ok(runtime) => runtime,
             Err(err) => {
-                let _ignored = Self::lifecycle_release(
+                let release = Self::lifecycle_release(
                     &workspace_lock,
                     &stage_lock,
                     &host_lease,
                     &lease_owner,
                     &request.op_id,
                 );
-                return Err(err);
+                return Err(merge_release_error(err, release));
             }
         };
         if runtime.epoch != expected_epoch {
-            let _ignored = Self::lifecycle_release(
+            let stale = error(
+                ErrorCode::DaemonStateStale,
+                Phase::Preflight,
+                format!("stage '{}' epoch changed before cleanup", request.stage),
+            );
+            let release = Self::lifecycle_release(
                 &workspace_lock,
                 &stage_lock,
                 &host_lease,
                 &lease_owner,
                 &request.op_id,
             );
-            return Err(error(
-                ErrorCode::DaemonStateStale,
-                Phase::Preflight,
-                format!("stage '{}' epoch changed before cleanup", request.stage),
-            ));
+            return Err(merge_release_error(stale, release));
         }
         let run_root = self.roots.run_root(&request.op_id)?;
         let mode = runtime.mode().unwrap_or(request.mode);
@@ -6001,14 +6029,14 @@ impl Engine {
                 },
             ),
         ) {
-            let _ignored = Self::lifecycle_release(
+            let release = Self::lifecycle_release(
                 &workspace_lock,
                 &stage_lock,
                 &host_lease,
                 &lease_owner,
                 &request.op_id,
             );
-            return Err(err);
+            return Err(merge_release_error(err, release));
         }
         self.lifecycle_transition(
             &journal,
@@ -6325,22 +6353,25 @@ impl Engine {
                 "cleanup did not verify clean residual state",
             )
         });
-        let _ignored = self.lifecycle_transition(
-            &journal,
-            &store,
-            &mut runtime,
-            LifecycleEvent::CleanupFailed,
-            &request.op_id,
-            now_unix,
-            TransitionPayload {
-                last_error: Some(RuntimeError {
-                    code: failure.code,
-                    step: String::from("cleanup"),
-                    message: failure.message.clone(),
-                    retryable: false,
-                }),
-                ..TransitionPayload::default()
-            },
+        stage_core::error::best_effort(
+            self.lifecycle_transition(
+                &journal,
+                &store,
+                &mut runtime,
+                LifecycleEvent::CleanupFailed,
+                &request.op_id,
+                now_unix,
+                TransitionPayload {
+                    last_error: Some(RuntimeError {
+                        code: failure.code,
+                        step: String::from("cleanup"),
+                        message: failure.message.clone(),
+                        retryable: false,
+                    }),
+                    ..TransitionPayload::default()
+                },
+            ),
+            "lifecycle.down.cleanup_failed",
         );
         let marker_path = self.roots.pending_cleanup_path(&request.op_id)?;
         let marker = json!({
@@ -6363,27 +6394,33 @@ impl Engine {
         let marker_text =
             serde_json::to_string_pretty(&marker).unwrap_or_else(|_| String::from("{}"));
         stage_platform::store::write_atomic_private(&marker_path, marker_text.as_bytes(), 0o600)?;
-        let _ignored = self.append_wal(
-            &journal,
-            &JournalEntry::new(
-                now_unix,
-                &request.op_id,
-                JournalEvent::OutcomeFailed {
-                    error: failure.clone(),
-                    cleanup: CleanupVerdict::from_residual(residual),
-                },
+        stage_core::error::best_effort(
+            self.append_wal(
+                &journal,
+                &JournalEntry::new(
+                    now_unix,
+                    &request.op_id,
+                    JournalEvent::OutcomeFailed {
+                        error: failure.clone(),
+                        cleanup: CleanupVerdict::from_residual(residual),
+                    },
+                ),
             ),
+            "lifecycle.down.outcome_failed",
         );
-        let _ignored = self.append_wal(
-            &journal,
-            &JournalEntry::new(
-                now_unix,
-                &request.op_id,
-                JournalEvent::OpCompleted {
-                    status: String::from("failed"),
-                    error_code: Some(failure.code),
-                },
+        stage_core::error::best_effort(
+            self.append_wal(
+                &journal,
+                &JournalEntry::new(
+                    now_unix,
+                    &request.op_id,
+                    JournalEvent::OpCompleted {
+                        status: String::from("failed"),
+                        error_code: Some(failure.code),
+                    },
+                ),
             ),
+            "lifecycle.down.op_completed",
         );
         Err(failure)
     }
@@ -6686,8 +6723,10 @@ impl Engine {
         let workspace_lock = match StageLock::workspace(&self.roots.runtime_root, &request.stage) {
             Ok(lock) => lock,
             Err(err) => {
-                let _ignored = stage_lock.release(&lease_owner, &request.op_id);
-                return Err(err);
+                return Err(merge_release_error(
+                    err,
+                    stage_lock.release(&lease_owner, &request.op_id),
+                ));
             }
         };
         if let Err(err) = workspace_lock.acquire(
@@ -6697,34 +6736,49 @@ impl Engine {
             now_unix,
             self.platform.probe.as_ref(),
         ) {
-            let _ignored = stage_lock.release(&lease_owner, &request.op_id);
-            return Err(err);
+            return Err(merge_release_error(
+                err,
+                stage_lock.release(&lease_owner, &request.op_id),
+            ));
         }
-        let release = || {
-            let _ignored = workspace_lock.release(&lease_owner, &request.op_id);
-            let _ignored = stage_lock.release(&lease_owner, &request.op_id);
+        let release = || -> Result<(), StageError> {
+            let mut first: Option<StageError> = None;
+            if let Err(err) = workspace_lock.release(&lease_owner, &request.op_id) {
+                first = Some(err);
+            }
+            if let Err(err) = stage_lock.release(&lease_owner, &request.op_id) {
+                if first.is_none() {
+                    first = Some(err);
+                }
+            }
+            match first {
+                Some(err) => Err(err),
+                None => Ok(()),
+            }
         };
         let journal = self.journal();
-        let runtime_path = self.roots.stage_runtime_path(&request.stage)?;
+        let runtime_path = match self.roots.stage_runtime_path(&request.stage) {
+            Ok(path) => path,
+            Err(err) => return Err(merge_release_error(err, release())),
+        };
         let store = RuntimeStore::new(runtime_path);
         let mut runtime = match self.load_runtime(&journal, &store, &request.stage, now_unix, true)
         {
             Ok(runtime) => runtime,
             Err(err) => {
-                release();
-                return Err(err);
+                return Err(merge_release_error(err, release()));
             }
         };
         if runtime.state != StageState::Ready {
-            release();
-            return Err(error(
+            let busy = error(
                 ErrorCode::DaemonBusy,
                 Phase::Preflight,
                 format!(
                     "stage '{}' state changed to {} before job admission",
                     request.stage, runtime.state
                 ),
-            ));
+            );
+            return Err(merge_release_error(busy, release()));
         }
         if let Err(err) = self.append_wal(
             &journal,
@@ -6742,8 +6796,7 @@ impl Engine {
                 },
             ),
         ) {
-            release();
-            return Err(err);
+            return Err(merge_release_error(err, release()));
         }
         let run_ctx = RunContext::new(&request.run_id, "runs.start")
             .with_mode(Some(mode.to_string()))
@@ -6758,8 +6811,7 @@ impl Engine {
             Ok(metadata) => metadata,
             Err(err) => {
                 self.record_low_level_failure(&journal, &request.op_id, &err, now_unix);
-                release();
-                return Err(err);
+                return Err(merge_release_error(err, release()));
             }
         };
         if let Err(err) = self.lifecycle_transition(
@@ -6772,8 +6824,7 @@ impl Engine {
             TransitionPayload::default(),
         ) {
             self.record_low_level_failure(&journal, &request.op_id, &err, now_unix);
-            release();
-            return Err(err);
+            return Err(merge_release_error(err, release()));
         }
         let run_root = match self.roots.run_root(&request.run_id) {
             Ok(path) => path,
@@ -6786,8 +6837,7 @@ impl Engine {
                     &err,
                     now_unix,
                 );
-                release();
-                return Err(err);
+                return Err(merge_release_error(err, release()));
             }
         };
         let paths = RunPaths::new(run_root.clone());
@@ -6802,8 +6852,7 @@ impl Engine {
                     &err,
                     now_unix,
                 );
-                release();
-                return Err(err);
+                return Err(merge_release_error(err, release()));
             }
         };
         if let Err(err) = prepare_workspace(
@@ -6820,8 +6869,7 @@ impl Engine {
                 &err,
                 now_unix,
             );
-            release();
-            return Err(err);
+            return Err(merge_release_error(err, release()));
         }
         let cancel_closure: Arc<dyn Fn() -> bool + Send + Sync> = match &request.cancel {
             Some(cancel) => cancel.clone(),
@@ -6867,8 +6915,7 @@ impl Engine {
                         &err,
                         now_unix,
                     );
-                    release();
-                    return Err(err);
+                    return Err(merge_release_error(err, release()));
                 }
             }
         };
@@ -6958,8 +7005,7 @@ impl Engine {
                         &err,
                         now_unix,
                     );
-                    release();
-                    return Err(err);
+                    return Err(merge_release_error(err, release()));
                 }
             }
         }
@@ -6984,8 +7030,7 @@ impl Engine {
             TransitionPayload::default(),
         ) {
             self.record_low_level_failure(&journal, &request.op_id, &err, now_unix);
-            release();
-            return Err(err);
+            return Err(merge_release_error(err, release()));
         }
         let outcome = LowLevelRunOutcome {
             schema_version: 1,
@@ -7020,10 +7065,9 @@ impl Engine {
                 },
             ),
         ) {
-            release();
-            return Err(err);
+            return Err(merge_release_error(err, release()));
         }
-        let _ignored = self.append_wal(
+        if let Err(err) = self.append_wal(
             &journal,
             &JournalEntry::new(
                 now,
@@ -7033,33 +7077,41 @@ impl Engine {
                     error_code: None,
                 },
             ),
-        );
-        release();
+        ) {
+            return Err(merge_release_error(err, release()));
+        }
+        release()?;
         Ok(outcome)
     }
 
     fn record_low_level_failure(&self, journal: &Journal, op_id: &str, err: &StageError, now: u64) {
-        let _ignored = self.append_wal(
-            journal,
-            &JournalEntry::new(
-                now,
-                op_id,
-                JournalEvent::OutcomeFailed {
-                    error: err.clone(),
-                    cleanup: CleanupVerdict::not_required(),
-                },
+        stage_core::error::best_effort(
+            self.append_wal(
+                journal,
+                &JournalEntry::new(
+                    now,
+                    op_id,
+                    JournalEvent::OutcomeFailed {
+                        error: err.clone(),
+                        cleanup: CleanupVerdict::not_required(),
+                    },
+                ),
             ),
+            "low_level.outcome_failed",
         );
-        let _ignored = self.append_wal(
-            journal,
-            &JournalEntry::new(
-                now,
-                op_id,
-                JournalEvent::OpCompleted {
-                    status: String::from("failed"),
-                    error_code: Some(err.code),
-                },
+        stage_core::error::best_effort(
+            self.append_wal(
+                journal,
+                &JournalEntry::new(
+                    now,
+                    op_id,
+                    JournalEvent::OpCompleted {
+                        status: String::from("failed"),
+                        error_code: Some(err.code),
+                    },
+                ),
             ),
+            "low_level.op_completed",
         );
     }
 
@@ -7073,14 +7125,17 @@ impl Engine {
         now: u64,
     ) {
         if runtime.state == StageState::Running {
-            let _ignored = self.lifecycle_transition(
-                journal,
-                store,
-                runtime,
-                LifecycleEvent::JobFinished,
-                op_id,
-                now,
-                TransitionPayload::default(),
+            stage_core::error::best_effort(
+                self.lifecycle_transition(
+                    journal,
+                    store,
+                    runtime,
+                    LifecycleEvent::JobFinished,
+                    op_id,
+                    now,
+                    TransitionPayload::default(),
+                ),
+                "low_level.finish_transition",
             );
         }
         self.record_low_level_failure(journal, op_id, err, now);

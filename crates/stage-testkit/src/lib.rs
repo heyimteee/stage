@@ -1151,7 +1151,10 @@ pub fn cleanup_temp_root(root: &std::path::Path) {
                 return;
             }
             let mode = if metadata.is_dir() { 0o700 } else { 0o600 };
-            let _ignored = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
+            stage_core::error::best_effort(
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)),
+                "testkit.cleanup_permissions",
+            );
         }
         #[cfg(not(unix))]
         {
@@ -1166,5 +1169,5 @@ pub fn cleanup_temp_root(root: &std::path::Path) {
         }
     }
     make_writable(root);
-    let _ignored = std::fs::remove_dir_all(root);
+    stage_core::error::best_effort(std::fs::remove_dir_all(root), "testkit.cleanup_remove_root");
 }

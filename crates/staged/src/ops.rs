@@ -2585,7 +2585,7 @@ fn spawn_matrix_run(
                     any_cleanup_failed = true;
                 }
                 let capabilities = extract_bundle_capabilities(&finished.bundle_id, &worker_inner);
-                let _ignored = emit_run_event(
+                if let Err(error) = emit_run_event(
                     &worker_inner,
                     &worker_request,
                     "run.finalized",
@@ -2606,7 +2606,9 @@ fn spawn_matrix_run(
                         "bundle_id": finished.bundle_id,
                     }),
                     finished.envelope.primary_error(),
-                );
+                ) {
+                    errors.push(error);
+                }
                 if !finished.envelope.ok {
                     errors.extend(finished.envelope.errors.clone());
                 }

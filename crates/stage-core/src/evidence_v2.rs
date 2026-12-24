@@ -1255,7 +1255,7 @@ impl BundleWriter {
     }
 
     pub fn write_bytes(&self, relative: &str, bytes: &[u8]) -> Result<(), StageError> {
-        let _ignored = self.write_budgeted(relative, bytes)?;
+        self.write_budgeted(relative, bytes)?;
         Ok(())
     }
 

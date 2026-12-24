@@ -643,7 +643,8 @@ fn capture_stream<R: Read>(
         }
         for byte in chunk {
             if tail.len() == tail_cap {
-                let _evicted = tail.pop_front();
+                let evicted = tail.pop_front();
+                debug_assert!(evicted.is_some() || tail_cap == 0);
             }
             tail.push_back(*byte);
         }

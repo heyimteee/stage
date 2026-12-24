@@ -145,9 +145,14 @@ impl RunningDaemon {
 
     fn shutdown_inner(&mut self) {
         self.inner.shutdown.store(true, Ordering::SeqCst);
-        let _ignored = UnixStream::connect(&self.socket_path);
+        stage_core::error::best_effort(
+            UnixStream::connect(&self.socket_path),
+            "daemon.shutdown_wake",
+        );
         if let Some(handle) = self.join.take() {
-            let _ignored = handle.join();
+            if handle.join().is_err() {
+                eprintln!("staged: daemon accept thread panicked during shutdown");
+            }
         }
     }
 }
@@ -476,7 +481,10 @@ fn accept_loop(
                         None,
                     );
                     let response = inner.finalize_response(request.id.clone(), envelope, false);
-                    let _ignored = write_json_line(&mut stream, response.as_value());
+                    stage_core::error::best_effort(
+                        write_json_line(&mut stream, response.as_value()),
+                        "daemon.error_reply",
+                    );
                     continue;
                 }
                 let client_inner = inner.clone();
@@ -490,11 +498,10 @@ fn accept_loop(
                     inner.connections.fetch_sub(1, Ordering::SeqCst);
                 }
             }
-            Err(error) => {
+            Err(_error) => {
                 if inner.shutdown.load(Ordering::SeqCst) {
                     break;
                 }
-                let _ignored = error;
             }
         }
     }
@@ -503,7 +510,10 @@ fn accept_loop(
         .flatten()
         == Some(identity)
     {
-        let _ignored = stage_platform::store::remove_file_if_exists(&socket_path);
+        stage_core::error::best_effort(
+            stage_platform::store::remove_file_if_exists(&socket_path),
+            "daemon.cleanup_socket",
+        );
     }
 }
 
@@ -545,17 +555,11 @@ fn read_line_capped(
     }
 }
 
-fn write_json_line(stream: &mut UnixStream, value: &Value) -> bool {
-    let Ok(text) = serde_json::to_string(value) else {
-        return false;
-    };
-    if stream.write_all(text.as_bytes()).is_err() {
-        return false;
-    }
-    if stream.write_all(b"\n").is_err() {
-        return false;
-    }
-    stream.flush().is_ok()
+fn write_json_line(stream: &mut UnixStream, value: &Value) -> std::io::Result<()> {
+    let text = serde_json::to_string(value).map_err(std::io::Error::other)?;
+    stream.write_all(text.as_bytes())?;
+    stream.write_all(b"\n")?;
+    stream.flush()
 }
 
 fn request_id_from_raw(value: &Value) -> Option<String> {
@@ -594,7 +598,10 @@ fn serve_connection(inner: Arc<DaemonInner>, stream: UnixStream) {
                 None,
             );
             let response = inner.finalize_response(None, envelope, false);
-            let _ignored = write_json_line(&mut stream, response.as_value());
+            stage_core::error::best_effort(
+                write_json_line(&mut stream, response.as_value()),
+                "daemon.error_reply",
+            );
             return;
         }
     };
@@ -623,7 +630,10 @@ fn serve_connection(inner: Arc<DaemonInner>, stream: UnixStream) {
             None,
         );
         let response = inner.finalize_response(None, envelope, false);
-        let _ignored = write_json_line(&mut stream, response.as_value());
+        stage_core::error::best_effort(
+            write_json_line(&mut stream, response.as_value()),
+            "daemon.error_reply",
+        );
         return;
     }
     let Ok(read_stream) = stream.try_clone() else {
@@ -653,7 +663,10 @@ fn serve_connection(inner: Arc<DaemonInner>, stream: UnixStream) {
                     None,
                 );
                 let response = inner.finalize_response(request.id.clone(), envelope, false);
-                let _ignored = write_json_line(&mut writer, response.as_value());
+                stage_core::error::best_effort(
+                    write_json_line(&mut writer, response.as_value()),
+                    "daemon.error_reply",
+                );
                 break;
             }
             Err(_) => break,
@@ -679,7 +692,10 @@ fn serve_connection(inner: Arc<DaemonInner>, stream: UnixStream) {
                     None,
                 );
                 let response = inner.finalize_response(None, envelope, false);
-                let _ignored = write_json_line(&mut writer, response.as_value());
+                stage_core::error::best_effort(
+                    write_json_line(&mut writer, response.as_value()),
+                    "daemon.error_reply",
+                );
                 break;
             }
         };
@@ -714,7 +730,10 @@ fn serve_connection(inner: Arc<DaemonInner>, stream: UnixStream) {
                     None,
                 );
                 let response = inner.finalize_response(request_id, envelope, false);
-                let _ignored = write_json_line(&mut writer, response.as_value());
+                stage_core::error::best_effort(
+                    write_json_line(&mut writer, response.as_value()),
+                    "daemon.error_reply",
+                );
                 break;
             }
             match api::parse_hello(&value) {
@@ -733,11 +752,14 @@ fn serve_connection(inner: Arc<DaemonInner>, stream: UnixStream) {
                             None,
                         );
                         let response = inner.finalize_response(request_id, envelope, false);
-                        let _ignored = write_json_line(&mut writer, response.as_value());
+                        stage_core::error::best_effort(
+                            write_json_line(&mut writer, response.as_value()),
+                            "daemon.error_reply",
+                        );
                         break;
                     }
                     let response = inner.hello_response(request_id);
-                    if !write_json_line(&mut writer, response.as_value()) {
+                    if write_json_line(&mut writer, response.as_value()).is_err() {
                         break;
                     }
                     authenticated = true;
@@ -754,7 +776,10 @@ fn serve_connection(inner: Arc<DaemonInner>, stream: UnixStream) {
                         None,
                     );
                     let response = inner.finalize_response(request_id, envelope, false);
-                    let _ignored = write_json_line(&mut writer, response.as_value());
+                    stage_core::error::best_effort(
+                        write_json_line(&mut writer, response.as_value()),
+                        "daemon.error_reply",
+                    );
                     break;
                 }
             }
@@ -782,7 +807,10 @@ fn serve_connection(inner: Arc<DaemonInner>, stream: UnixStream) {
                     None,
                 );
                 let response = inner.finalize_response(request_id, envelope, false);
-                let _ignored = write_json_line(&mut writer, response.as_value());
+                stage_core::error::best_effort(
+                    write_json_line(&mut writer, response.as_value()),
+                    "daemon.error_reply",
+                );
                 break;
             }
         };
@@ -799,13 +827,16 @@ fn serve_connection(inner: Arc<DaemonInner>, stream: UnixStream) {
                     None,
                 );
                 let response = inner.finalize_response(request.id.clone(), envelope, false);
-                let _ignored = write_json_line(&mut writer, response.as_value());
+                stage_core::error::best_effort(
+                    write_json_line(&mut writer, response.as_value()),
+                    "daemon.error_reply",
+                );
                 break;
             }
         }
         if request.op == "hello" {
             let response = inner.hello_response(request.id.clone());
-            if !write_json_line(&mut writer, response.as_value()) {
+            if write_json_line(&mut writer, response.as_value()).is_err() {
                 break;
             }
             continue;
@@ -831,7 +862,7 @@ fn serve_connection(inner: Arc<DaemonInner>, stream: UnixStream) {
             let envelope =
                 inner.failure_envelope(&request.op, &request, None, vec![error], None, None, None);
             let response = inner.finalize_response(request.id.clone(), envelope, false);
-            if !write_json_line(&mut writer, response.as_value()) {
+            if write_json_line(&mut writer, response.as_value()).is_err() {
                 break;
             }
             continue;
@@ -846,7 +877,7 @@ fn serve_connection(inner: Arc<DaemonInner>, stream: UnixStream) {
             let _guard = InFlightGuard(&inner.in_flight);
             ops::dispatch(&inner, &request, peer_uid)
         };
-        if !write_json_line(&mut writer, response.as_value()) {
+        if write_json_line(&mut writer, response.as_value()).is_err() {
             break;
         }
     }

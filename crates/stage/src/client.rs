@@ -122,8 +122,12 @@ impl DaemonClient {
                 format!("daemon not reachable at {}", self.socket_path.display()),
             );
         };
-        let _ignored_read = stream.set_read_timeout(Some(Duration::from_secs(35)));
-        let _ignored_write = stream.set_write_timeout(Some(Duration::from_secs(10)));
+        if let Err(error) = stream.set_read_timeout(Some(Duration::from_secs(35))) {
+            return unavailable_envelope(op, format!("cannot set daemon read timeout: {error}"));
+        }
+        if let Err(error) = stream.set_write_timeout(Some(Duration::from_secs(10))) {
+            return unavailable_envelope(op, format!("cannot set daemon write timeout: {error}"));
+        }
         let Ok(read_stream) = stream.try_clone() else {
             return unavailable_envelope(op, String::from("cannot clone daemon socket"));
         };

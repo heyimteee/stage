@@ -164,6 +164,12 @@ pub const RULES: &[Rule] = &[
         matcher: rule_lock_file_removal,
     },
     Rule {
+        id: "ignored-results",
+        description: "underscore-prefixed bindings must not discard must_use or Result values",
+        include_policy_crate: false,
+        matcher: rule_ignored_results,
+    },
+    Rule {
         id: "workspace-lints",
         description: "every workspace crate uses [lints] workspace = true",
         include_policy_crate: true,
@@ -1896,6 +1902,196 @@ fn rule_lock_file_removal(_repo: &Repo, file: &RepoFile) -> Vec<String> {
     finder.findings
 }
 
+fn rule_ignored_results(_repo: &Repo, file: &RepoFile) -> Vec<String> {
+    if !file.path.starts_with("crates/") || !file.path.contains("/src/") {
+        return Vec::new();
+    }
+    let Ok(parsed) = syn::parse_file(&file.text) else {
+        return vec![String::from("parse-error")];
+    };
+    #[derive(Default)]
+    struct Decls {
+        functions: BTreeMap<String, bool>,
+        types: BTreeMap<String, bool>,
+    }
+    fn has_must_use(attrs: &[syn::Attribute]) -> bool {
+        attrs.iter().any(|attr| attr.path().is_ident("must_use"))
+    }
+    fn type_is_must_use(ty: &syn::Type) -> bool {
+        match ty {
+            syn::Type::Reference(reference) => type_is_must_use(&reference.elem),
+            syn::Type::Group(group) => type_is_must_use(&group.elem),
+            syn::Type::Paren(paren) => type_is_must_use(&paren.elem),
+            syn::Type::Path(path) => path
+                .path
+                .segments
+                .last()
+                .map(|segment| matches!(segment.ident.to_string().as_str(), "Result" | "Option"))
+                .unwrap_or(false),
+            syn::Type::ImplTrait(item) => item.bounds.iter().any(|bound| match bound {
+                syn::TypeParamBound::Trait(bound) => bound
+                    .path
+                    .segments
+                    .last()
+                    .map(|segment| segment.ident == "Future")
+                    .unwrap_or(false),
+                _ => false,
+            }),
+            _ => false,
+        }
+    }
+    fn return_is_must_use(sig: &syn::Signature, attrs: &[syn::Attribute]) -> bool {
+        if has_must_use(attrs) {
+            return true;
+        }
+        match &sig.output {
+            syn::ReturnType::Default => false,
+            syn::ReturnType::Type(_, ty) => type_is_must_use(ty),
+        }
+    }
+    impl<'ast> syn::visit::Visit<'ast> for Decls {
+        fn visit_item_fn(&mut self, node: &'ast syn::ItemFn) {
+            let name = node.sig.ident.to_string();
+            let must = return_is_must_use(&node.sig, &node.attrs);
+            *self.functions.entry(name).or_insert(false) |= must;
+            syn::visit::visit_item_fn(self, node);
+        }
+        fn visit_impl_item_fn(&mut self, node: &'ast syn::ImplItemFn) {
+            let name = node.sig.ident.to_string();
+            let must = return_is_must_use(&node.sig, &node.attrs);
+            *self.functions.entry(name).or_insert(false) |= must;
+            syn::visit::visit_impl_item_fn(self, node);
+        }
+        fn visit_item_struct(&mut self, node: &'ast syn::ItemStruct) {
+            self.types
+                .insert(node.ident.to_string(), has_must_use(&node.attrs));
+            syn::visit::visit_item_struct(self, node);
+        }
+        fn visit_item_enum(&mut self, node: &'ast syn::ItemEnum) {
+            self.types
+                .insert(node.ident.to_string(), has_must_use(&node.attrs));
+            syn::visit::visit_item_enum(self, node);
+        }
+        fn visit_item_union(&mut self, node: &'ast syn::ItemUnion) {
+            self.types
+                .insert(node.ident.to_string(), has_must_use(&node.attrs));
+            syn::visit::visit_item_union(self, node);
+        }
+    }
+    fn under_binding(pat: &syn::Pat) -> bool {
+        match pat {
+            syn::Pat::Ident(ident) => {
+                let name = ident.ident.to_string();
+                name.starts_with('_') && name != "_"
+            }
+            syn::Pat::Type(typed) => under_binding(&typed.pat),
+            syn::Pat::Reference(reference) => under_binding(&reference.pat),
+            _ => false,
+        }
+    }
+    fn non_must_use_method(name: &str) -> bool {
+        matches!(
+            name,
+            "unwrap"
+                | "unwrap_or"
+                | "unwrap_or_else"
+                | "unwrap_or_default"
+                | "expect"
+                | "clone"
+                | "to_owned"
+                | "to_string"
+                | "as_str"
+                | "len"
+                | "is_empty"
+                | "iter"
+                | "into_iter"
+                | "collect"
+                | "first"
+                | "last"
+                | "get"
+                | "push"
+                | "push_back"
+                | "insert"
+                | "remove"
+                | "retain"
+                | "sort"
+                | "sort_by"
+                | "sort_by_key"
+        )
+    }
+    fn must_use_expr(expr: &syn::Expr, decls: &Decls) -> Option<String> {
+        match expr {
+            syn::Expr::Reference(reference) => must_use_expr(&reference.expr, decls),
+            syn::Expr::Group(group) => must_use_expr(&group.expr, decls),
+            syn::Expr::Paren(paren) => must_use_expr(&paren.expr, decls),
+            syn::Expr::Call(call) => {
+                let syn::Expr::Path(path) = call.func.as_ref() else {
+                    return Some(String::from("call"));
+                };
+                let name = path
+                    .path
+                    .segments
+                    .last()
+                    .map(|segment| segment.ident.to_string())?;
+                if let Some(must) = decls.types.get(&name) {
+                    return must.then(|| name.clone());
+                }
+                if let Some(must) = decls.functions.get(&name) {
+                    if !must {
+                        return None;
+                    }
+                    return Some(name);
+                }
+                Some(name)
+            }
+            syn::Expr::MethodCall(method) => {
+                let name = method.method.to_string();
+                if non_must_use_method(&name) {
+                    return None;
+                }
+                if let Some(false) = decls.functions.get(&name) {
+                    return None;
+                }
+                Some(name)
+            }
+            syn::Expr::Macro(macro_expr) => {
+                let name = macro_expr
+                    .mac
+                    .path
+                    .segments
+                    .last()
+                    .map(|segment| segment.ident.to_string())?;
+                matches!(name.as_str(), "write" | "writeln").then_some(name)
+            }
+            _ => None,
+        }
+    }
+    let mut decls = Decls::default();
+    syn::visit::Visit::visit_file(&mut decls, &parsed);
+    struct Finder<'a> {
+        decls: &'a Decls,
+        findings: Vec<String>,
+    }
+    impl<'ast> syn::visit::Visit<'ast> for Finder<'_> {
+        fn visit_local(&mut self, node: &'ast syn::Local) {
+            if let Some(init) = &node.init {
+                if under_binding(&node.pat) {
+                    if let Some(pattern) = must_use_expr(&init.expr, self.decls) {
+                        self.findings.push(pattern);
+                    }
+                }
+            }
+            syn::visit::visit_local(self, node);
+        }
+    }
+    let mut finder = Finder {
+        decls: &decls,
+        findings: Vec::new(),
+    };
+    syn::visit::Visit::visit_file(&mut finder, &parsed);
+    finder.findings
+}
+
 fn rule_workspace_lints(_repo: &Repo, file: &RepoFile) -> Vec<String> {
     match_workspace_lints(&file.path, &file.text)
 }
@@ -2370,6 +2566,26 @@ mod durable_policy_tests {
             text: String::from("fn cleanup(path: &Path) { let _ = fs::remove_file(path); }"),
         };
         assert!(rule_lock_file_removal(&repo, &locks).is_empty());
+    }
+
+    #[test]
+    fn ignored_results_fixture_flags_underscore_named_result_bindings() {
+        let repo = Repo {
+            files: Vec::new(),
+            paths: BTreeSet::new(),
+        };
+        let file = RepoFile {
+            path: String::from("crates/stage-engine/src/fixture.rs"),
+            text: String::from(
+                "fn compute() -> Result<(), String> { Ok(()) }\nfn x() { let _ignored = compute(); let _guard = Guard {}; }",
+            ),
+        };
+        let findings = rule_ignored_results(&repo, &file);
+        assert_eq!(
+            findings,
+            vec![String::from("compute")],
+            "underscore-prefixed binding of a Result must be flagged"
+        );
     }
 
     #[test]

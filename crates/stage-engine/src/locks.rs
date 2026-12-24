@@ -468,7 +468,7 @@ impl LockedFile {
 
 impl Drop for LockedFile {
     fn drop(&mut self) {
-        let _ignored = self.file.unlock();
+        stage_core::error::best_effort(self.file.unlock(), "locks.locked_file_drop_unlock");
     }
 }
 
@@ -511,7 +511,7 @@ impl HostClaimGuard {
 
 impl Drop for HostClaimGuard {
     fn drop(&mut self) {
-        let _ignored = self.file.unlock();
+        stage_core::error::best_effort(self.file.unlock(), "locks.host_claim_guard_drop_unlock");
     }
 }
 
@@ -743,7 +743,7 @@ impl Drop for HostLease {
     fn drop(&mut self) {
         if let Ok(mut guard) = self.claim.lock() {
             if let Some(file) = guard.take() {
-                let _ignored = file.unlock();
+                stage_core::error::best_effort(file.unlock(), "locks.host_lease_drop_unlock");
             }
         }
     }
@@ -1005,7 +1005,7 @@ impl Drop for StageLock {
         if let Ok(mut guard) = self.held.lock() {
             if let Some((mut file, _)) = guard.take() {
                 drop(clear_lock_file(file.file_mut()));
-                let _ignored = file.unlock();
+                stage_core::error::best_effort(file.unlock(), "locks.stage_lock_drop_unlock");
             }
         }
     }

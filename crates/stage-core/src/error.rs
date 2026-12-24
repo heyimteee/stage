@@ -4,6 +4,14 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{json, Map, Value};
 use std::fmt;
 
+/// Record a best-effort failure (Drop, cleanup after an already-failing operation)
+/// to the daemon log instead of discarding the result silently.
+pub fn best_effort<T, E: fmt::Debug>(result: Result<T, E>, reason: &str) {
+    if let Err(error) = result {
+        eprintln!("stage: best-effort {reason}: {error:?}");
+    }
+}
+
 pub const ENVELOPE_SCHEMA_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
