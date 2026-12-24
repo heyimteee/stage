@@ -348,6 +348,15 @@ The ten area artifacts were cross-checked and normalized to one contract set:
    `restore-trim` pre-approved safety op; `stage-viewerd` re-attach within grace without taint;
    Bare consent operator-only; retention/deps approved; area plans contain no open cross-area
    blockers.
+8. **Forward note for #13 (signed packaging/self-update):** ticket #5 bootstraps the privileged
+   helper via a root-owned minimal `stage-install` (`install-helper`, `uninstall-helper`,
+   `status`, each `--plan`) and one passworded `sudo` bootstrap that installs a
+   `visudo -cf`-validated `/etc/sudoers.d/<label>` drop-in granting NOPASSWD only for that
+   installer binary and those three verbs. Trust comes from a reusable `SignedArtifactPolicy`
+   pinning the local Stage identity's certificate SHA-256 and designated requirement recorded in
+   a root-owned trust anchor; #5 accepts an existing identity by config. Ticket #13 creates and
+   manages the local self-signed identity, reuses `SignedArtifactPolicy` for packaged helper
+   install/self-update, and removes the scoped sudoers drop-in path as part of that migration.
 
 ## 12. Sub-plan areas
 

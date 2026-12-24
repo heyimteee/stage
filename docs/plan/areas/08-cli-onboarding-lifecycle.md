@@ -234,6 +234,22 @@ self-signed identity (so TCC grants persist across updates), and requires reinst
 helper/guard via signed package (identity pinned in `install.json`, mismatch fails closed).
 Rollback keeps the previous binary until a successful `doctor`.
 
+**Scoped installer bootstrap (ticket #5, replaced by #13):** developer/local installs use the
+root-owned minimal `stage-install` binary (only `install-helper`, `uninstall-helper`, `status`,
+each with `--plan`) with a packaging-supplied install config. The single passworded bootstrap
+command is `sudo <stage-install> --config <install-config.json> install-helper`; it installs the
+installer/helper (`0555 root:wheel`), pin trust anchor/layout (`0444`), LaunchDaemon plist
+(`0644`) and a `visudo -cf`-validated `/etc/sudoers.d/<label>` drop-in (`0440 root:wheel`, atomic
+move) granting the configured owner NOPASSWD only for that installer binary with those three
+verbs. Subsequent `sudo` maintenance uses those verbs without a password; `uninstall-helper`
+removes every installed artifact and verifies absence, and `status`/`doctor` (via
+`STAGE_INSTALL_LAYOUT`) check installer/helper trust and sudoers drift. The installer rejects any
+other verb, non-root/direct invocation, wrong sudo owner, untrusted executable metadata and
+signature-policy failures (`policy.helper_identity_mismatch`, exit 97). Ticket #13 replaces this
+path with signed package/self-update using the same `SignedArtifactPolicy` and removes the
+sudoers drop-in; #5 accepts an existing local self-signed identity by config and does not create
+one.
+
 `stage uninstall`:
 
 1. Build inventory from `install.json` and package receipt; `--dry-run --json` lists files,

@@ -160,6 +160,32 @@ record as authorization, non-Bare low-risk changes follow approval policy), `res
 argv, never `sh -c`, and refuses unsafe program paths/newlines/shell tokens. Installer pins helper
 and guard signature/hash; caller identity is verified via audit token/code-signing requirement.
 
+#### Scoped passwordless sudo bootstrap (ticket #5 decision)
+
+Until signed packaging/self-update lands (#13), privileged helper/installer bootstrap uses one
+minimal root-owned `stage-install` binary (path chosen by packaging config, never hardcoded in
+logic) with exactly three verbs: `install-helper`, `uninstall-helper`, `status`. Every verb
+supports `--plan` dry-run rendering exact files, owners/modes, launchd labels, sudoers drop-in
+content and shell-free absolute-tool argv with a sanitized environment. Execution refuses unless
+run as root via sudo by the configured owner, and refuses symlinked, non-root-owned, group/world
+writable or owner-writable installer binaries (installed mode `0555 root:wheel`; parent chain not
+group/world writable). One passworded `sudo <stage-install> --config <install-config.json>
+install-helper` bootstrap installs the installer, helper, root-owned trust anchor and layout
+(`0444`), LaunchDaemon plist (`0644 root:wheel`), and validates the `/etc/sudoers.d/<label>`
+drop-in (0450/0440 root:wheel) with `visudo -cf` before an atomic move into place. The drop-in
+grants the configured owner NOPASSWD for only the installer binary with exactly those three
+verbs—never helper ops, wildcards or a shell. `uninstall-helper` boots out the label, removes
+helper, installer, trust anchor, layout, LaunchDaemon plist and drop-in, and verifies absence.
+`status` and `doctor` verify installer/helper ownership, modes, signature identity, sudoers drift
+and launchd state.
+
+A reusable `SignedArtifactPolicy` verifies code signatures through a platform seam (macOS
+`codesign`/Security; fake verifier on Linux) against a root-owned trust anchor recording the local
+Stage identity's leaf-certificate SHA-256 and designated requirement pinned at bootstrap. Unsigned,
+tampered/invalid, wrong-identity and requirement-mismatch artifacts fail closed with
+`policy.helper_identity_mismatch`. Ticket #5 accepts an existing local self-signed identity by
+config; creation/management of that identity belongs to #13 and reuses the same policy.
+
 ### 4.3 SIP and Bare disclosure
 
 ```json
