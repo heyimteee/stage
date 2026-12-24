@@ -829,13 +829,13 @@ fn configured_redactor() -> &'static Redactor {
 }
 
 enum InitFailure {
-    Config(StageError),
+    Config(Box<StageError>),
     Stagefile(StagefileError),
 }
 
 fn init_cli_process(cli: &Cli) -> std::result::Result<(), InitFailure> {
     let (cfg, mut redactor) = stage_platform::config::load_with_redactor(cli.config.as_deref())
-        .map_err(InitFailure::Config)?;
+        .map_err(|e| InitFailure::Config(Box::new(e)))?;
     // Commands that consume the Stagefile report its failure in their own result shape; every
     // other command fails here rather than silently running with a weaker redactor.
     let owns_manifest = matches!(
@@ -1145,7 +1145,7 @@ fn real_main(cli: &Cli) -> Result<i32> {
     if let Err(failure) = init_cli_process(cli) {
         let operation = command_operation(&cli.cmd);
         let envelope = match failure {
-            InitFailure::Config(error) => failure_envelope(operation, None, vec![error], None),
+            InitFailure::Config(error) => failure_envelope(operation, None, vec![*error], None),
             InitFailure::Stagefile(error) => stagefile_failure_envelope(operation, None, error),
         };
         return Ok(print_envelope(cli, &envelope, |_| String::new()));
