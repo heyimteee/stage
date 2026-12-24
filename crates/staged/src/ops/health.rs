@@ -574,6 +574,7 @@ fn health_snapshot_with_locks(
             "message": "filesystem free-space probe unavailable",
         })),
     }
+    let status = status_with_checks(status, &checks);
     let recovery = inner
         .recovery_summary
         .lock()
@@ -633,4 +634,33 @@ fn health_snapshot_with_locks(
         "stale_after_ms": cadence_ms.saturating_mul(2),
     });
     Ok(result)
+}
+
+/// A snapshot is never `ok`/`degraded` while any check reports `fail`.
+fn status_with_checks(status: &'static str, checks: &[Value]) -> &'static str {
+    if checks
+        .iter()
+        .any(|check| check.get("status").and_then(Value::as_str) == Some("fail"))
+    {
+        "unhealthy"
+    } else {
+        status
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn any_fail_check_makes_the_snapshot_unhealthy() {
+        let checks = vec![
+            json!({"id": "a", "status": "pass"}),
+            json!({"id": "disk", "status": "fail"}),
+        ];
+        assert_eq!(status_with_checks("ok", &checks), "unhealthy");
+        assert_eq!(status_with_checks("degraded", &checks), "unhealthy");
+        let healthy = vec![json!({"id": "a", "status": "warn"})];
+        assert_eq!(status_with_checks("ok", &healthy), "ok");
+    }
 }

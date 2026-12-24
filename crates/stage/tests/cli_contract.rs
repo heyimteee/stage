@@ -1345,6 +1345,52 @@ fn doctor_treats_health_snapshot_older_than_two_cadences_as_not_checked() {
 }
 
 #[test]
+fn doctor_keeps_a_stale_unhealthy_health_snapshot_as_a_failure() {
+    let root = temp_root("stale-unhealthy");
+    let state_dir = root.join("state/stage");
+    fs::create_dir_all(&state_dir).expect("state dir");
+    let stale_health = state_dir.join("health.json");
+    fs::write(
+        &stale_health,
+        r#"{"schema_version":1,"status":"unhealthy","reason":"lock unreadable","health_cadence_ms":50,"stale_after_ms":100,"refreshed_at_unix_ms":1}"#,
+    )
+    .expect("health");
+    let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1);
+    fs::File::options()
+        .write(true)
+        .open(&stale_health)
+        .and_then(|file| file.set_modified(old))
+        .expect("age health.json");
+    let (code, value, stdout, stderr) = run(
+        &root,
+        &[
+            "--config",
+            &root.join("config/stage.toml").to_string_lossy(),
+            "doctor",
+            "--offline",
+            "--json",
+        ],
+    );
+    assert_ne!(
+        code, 0,
+        "a failed check must fail doctor: stdout={stdout} stderr={stderr}"
+    );
+    let check = value["result"]["checks"]
+        .as_array()
+        .expect("checks")
+        .iter()
+        .find(|check| check["id"] == "daemon.health")
+        .expect("daemon.health check");
+    assert_eq!(check["status"], "fail", "{check}");
+    assert!(
+        check["message"].as_str().unwrap_or("").contains("stale"),
+        "{check}"
+    );
+    assert_eq!(check["details"]["stale"], true, "{check}");
+    cleanup(&root);
+}
+
+#[test]
 fn offline_doctor_inspects_runtime_locks_instead_of_trusting_fresh_ok_health() {
     let root = temp_root("offline-locks");
     let state_dir = root.join("state/stage");

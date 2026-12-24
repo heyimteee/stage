@@ -668,7 +668,27 @@ pub(crate) fn cmd_doctor(
                     (Some(age), Some(limit)) => age <= limit,
                     _ => false,
                 };
-                if !fresh {
+                if !fresh && status == "unhealthy" {
+                    // A stale unhealthy record is still evidence of a failure; staleness only
+                    // stops a stale *ok* from counting.
+                    checks.push(
+                        DoctorCheck::fail_summary(
+                            "daemon.health",
+                            "daemon",
+                            ErrorCode::DaemonRecoveryRequired,
+                            "daemon health snapshot is unhealthy (and stale)",
+                            "Run `stage doctor --json` and inspect the daemon health checks.",
+                        )
+                        .with_details(json!({
+                            "status": status,
+                            "stale": true,
+                            "age_ms": age_ms,
+                            "stale_after_ms": stale_after_ms,
+                            "reason": value.get("reason").cloned().unwrap_or(Value::Null),
+                            "path": health_path.display().to_string(),
+                        })),
+                    );
+                } else if !fresh {
                     checks.push(
                         DoctorCheck::not_checked(
                             "daemon.health",
