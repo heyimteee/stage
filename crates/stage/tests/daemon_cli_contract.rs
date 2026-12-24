@@ -24,8 +24,7 @@ impl Drop for CliHarness {
         if let Some(daemon) = self.daemon.take() {
             daemon.stop();
         }
-        let _ignored = fs::set_permissions(&self.root, fs::Permissions::from_mode(0o700));
-        let _ignored = fs::remove_dir_all(&self.root);
+        stage_testkit::cleanup_temp_root(&self.root);
     }
 }
 
@@ -69,9 +68,15 @@ fn start(name: &str) -> CliHarness {
 }
 
 fn run_cli(root: &Path, args: &[&str]) -> (i32, String, String) {
+    run_cli_in(root, root, args)
+}
+
+fn run_cli_in(root: &Path, cwd: &Path, args: &[&str]) -> (i32, String, String) {
     let output = Command::new(env!("CARGO_BIN_EXE_stage"))
         .args(args)
+        .current_dir(cwd)
         .env("STAGE_HOME", root)
+        .env_remove("STAGE_FILE")
         .output()
         .unwrap();
     let code = output.status.code().unwrap_or(-1);
@@ -394,4 +399,43 @@ fn cli_lifecycle_capture_input_and_approval_commands_route_through_daemon() {
     let down = parse_envelope(&run_cli(&h.root, &["down", "--stage", "demo", "--json"]).1);
     assert_eq!(down["ok"], true, "{down}");
     assert_eq!(down["result"]["state"], "down");
+}
+
+#[test]
+fn cli_down_and_reset_without_stage_attach_client_cwd_manifest() {
+    let h = start("cwd-manifest");
+    let project = h.root.join("project");
+    let (_stagefile, _counter) = write_fixture(&project, 0);
+    let up = parse_envelope(
+        &run_cli(
+            &h.root,
+            &["up", "--mode", "twin", "--stage", "demo", "--json"],
+        )
+        .1,
+    );
+    assert_eq!(up["ok"], true, "{up}");
+    let (code, stdout, stderr) = run_cli_in(&h.root, &project, &["down", "--json"]);
+    assert_eq!(code, 0, "stdout={stdout} stderr={stderr}");
+    let down = parse_envelope(&stdout);
+    assert_eq!(down["ok"], true, "{down}");
+    assert_eq!(down["operation"], "stages.down");
+    assert_eq!(down["result"]["state"], "down");
+
+    let up = parse_envelope(
+        &run_cli(
+            &h.root,
+            &["up", "--mode", "twin", "--stage", "demo", "--json"],
+        )
+        .1,
+    );
+    assert_eq!(up["ok"], true, "{up}");
+    let (code, stdout, stderr) = run_cli_in(&h.root, &project, &["reset", "--json"]);
+    assert_eq!(code, 0, "stdout={stdout} stderr={stderr}");
+    let reset = parse_envelope(&stdout);
+    assert_eq!(reset["ok"], true, "{reset}");
+    assert_eq!(reset["operation"], "stages.reset");
+
+    let direct = parse_envelope(&run_cli(&h.root, &["down", "--json"]).1);
+    assert_eq!(direct["ok"], false, "{direct}");
+    assert_eq!(direct["errors"][0]["code"], "config.manifest_not_found");
 }

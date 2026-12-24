@@ -1,6 +1,5 @@
 #![allow(clippy::result_large_err)]
 
-use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{BufRead, BufReader, Write};
@@ -22,7 +21,6 @@ use stage_core::evidence_v2::{
     BackendIdentity, EventCategoryV2 as EventCategoryV2Alias, RunResult,
 };
 use stage_core::mode::ModeId;
-use stage_core::observe::ObservationSource;
 use stage_engine::engine::{Engine, RunOutcome};
 use stage_engine::platform::{Clock, PlatformBundle};
 use stage_engine::roots::EngineRoots;
@@ -30,6 +28,8 @@ use stage_platform::events_v2::{EventLog, EventLogConfig, EventV2};
 
 use crate::ops;
 use crate::runs::{RunHandle, RunMeta};
+use stage_platform::approvals::load_approvals;
+pub use stage_platform::approvals::ApprovalRecord;
 
 pub type PlatformFactory = Arc<dyn Fn(ModeId) -> Result<PlatformBundle, StageError> + Send + Sync>;
 
@@ -50,50 +50,6 @@ impl Default for DaemonConfig {
             lease_ttl_secs: 3600,
         }
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ApprovalRecord {
-    pub id: String,
-    pub kind: String,
-    pub summary: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub stage: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mode: Option<String>,
-    pub requester: String,
-    pub status: String,
-    pub created_at_unix: u64,
-}
-
-const APPROVAL_STORE_SCHEMA_VERSION: u32 = 1;
-const APPROVAL_WAL_SCHEMA_VERSION: u32 = 1;
-
-#[derive(Debug, Default, Serialize, Deserialize)]
-struct ApprovalStoreFile {
-    schema_version: u32,
-    records: Vec<ApprovalRecord>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-struct ApprovalWalEntry {
-    schema_version: u32,
-    record: ApprovalRecord,
-}
-
-fn validate_approval_record(record: &ApprovalRecord) -> Result<(), StageError> {
-    if record.id.trim().is_empty()
-        || record.kind.trim().is_empty()
-        || record.summary.trim().is_empty()
-        || record.requester.trim().is_empty()
-        || record.status.trim().is_empty()
-    {
-        return Err(daemon_error(
-            ErrorCode::HostIoError,
-            "approval store contains an invalid record",
-        ));
-    }
-    Ok(())
 }
 
 pub struct DaemonInner {
@@ -183,100 +139,6 @@ fn generate_instance_id(clock: &dyn Clock) -> String {
     format!("daemon-{}-{}", clock.now_unix(), nanos)
 }
 
-pub(crate) fn approvals_path(roots: &EngineRoots) -> PathBuf {
-    roots.state_root.join("approvals-daemon.json")
-}
-
-pub(crate) fn approvals_wal_path(roots: &EngineRoots) -> PathBuf {
-    roots.state_root.join("approvals-daemon.wal")
-}
-
-fn apply_approval_record(records: &mut Vec<ApprovalRecord>, record: ApprovalRecord) {
-    if let Some(existing) = records.iter_mut().find(|item| item.id == record.id) {
-        *existing = record;
-    } else {
-        records.push(record);
-    }
-}
-
-fn load_approvals(roots: &EngineRoots) -> Result<Vec<ApprovalRecord>, StageError> {
-    let path = approvals_path(roots);
-    let mut records = Vec::new();
-    match std::fs::read_to_string(&path) {
-        Ok(text) => {
-            let file: ApprovalStoreFile = serde_json::from_str(&text).map_err(|error| {
-                daemon_error(
-                    ErrorCode::HostIoError,
-                    format!("parse approval store {}: {error}", path.display()),
-                )
-            })?;
-            if file.schema_version != APPROVAL_STORE_SCHEMA_VERSION {
-                return Err(daemon_error(
-                    ErrorCode::HostIoError,
-                    format!(
-                        "approval store {} has unsupported schema_version {}",
-                        path.display(),
-                        file.schema_version
-                    ),
-                ));
-            }
-            for record in file.records {
-                validate_approval_record(&record)?;
-                apply_approval_record(&mut records, record);
-            }
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => {
-            return Err(daemon_error(
-                ErrorCode::HostIoError,
-                format!("read approval store {}: {error}", path.display()),
-            ))
-        }
-    }
-    let wal_path = approvals_wal_path(roots);
-    match std::fs::read_to_string(&wal_path) {
-        Ok(text) => {
-            for (index, line) in text.lines().enumerate() {
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                let entry: ApprovalWalEntry = serde_json::from_str(trimmed).map_err(|error| {
-                    daemon_error(
-                        ErrorCode::HostIoError,
-                        format!(
-                            "parse approval WAL {} line {}: {error}",
-                            wal_path.display(),
-                            index + 1
-                        ),
-                    )
-                })?;
-                if entry.schema_version != APPROVAL_WAL_SCHEMA_VERSION {
-                    return Err(daemon_error(
-                        ErrorCode::HostIoError,
-                        format!(
-                            "approval WAL {} line {} has unsupported schema_version {}",
-                            wal_path.display(),
-                            index + 1,
-                            entry.schema_version
-                        ),
-                    ));
-                }
-                validate_approval_record(&entry.record)?;
-                apply_approval_record(&mut records, entry.record);
-            }
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => {
-            return Err(daemon_error(
-                ErrorCode::HostIoError,
-                format!("read approval WAL {}: {error}", wal_path.display()),
-            ))
-        }
-    }
-    Ok(records)
-}
-
 fn probe_backend_identity(factory: &PlatformFactory) -> Result<BackendIdentity, StageError> {
     let mut last_error: Option<StageError> = None;
     for mode in [ModeId::Twin, ModeId::Shadow, ModeId::Bare] {
@@ -339,7 +201,7 @@ impl Daemon {
         let events = EventLog::with_config(roots.evidence_root.clone(), config.event_log);
         let tail_marker = events.recover_tail(started_at_unix)?;
         let backend = probe_backend_identity(&factory)?;
-        let approvals = Mutex::new(load_approvals(&roots)?);
+        let approvals = Mutex::new(load_approvals(&roots.state_root)?);
         let inner = Arc::new(DaemonInner {
             roots,
             factory,
@@ -514,13 +376,12 @@ fn bind_private_socket(
             }
         }
     }
-    let listener =
-        stage_platform::unix::with_private_umask(|| UnixListener::bind(path)).map_err(|error| {
-            daemon_error(
-                ErrorCode::HostIoError,
-                format!("bind control socket {}: {error}", path.display()),
-            )
-        })?;
+    let listener = UnixListener::bind(path).map_err(|error| {
+        daemon_error(
+            ErrorCode::HostIoError,
+            format!("bind control socket {}: {error}", path.display()),
+        )
+    })?;
     let identity = stage_platform::unix::socket_identity(path)?.ok_or_else(|| {
         daemon_error(
             ErrorCode::HostIoError,
@@ -1191,6 +1052,3 @@ pub fn run_meta_for(
         idempotency_key,
     }
 }
-
-#[allow(dead_code)]
-fn _assert_observation_source_used(_: ObservationSource) {}

@@ -34,8 +34,7 @@ impl Drop for Harness {
         if let Some(running) = self.running.take() {
             running.stop();
         }
-        let _ignored = fs::set_permissions(&self.root, fs::Permissions::from_mode(0o700));
-        let _ignored = fs::remove_dir_all(&self.root);
+        stage_testkit::cleanup_temp_root(&self.root);
     }
 }
 
@@ -470,8 +469,24 @@ fn managed_tests_run_supports_detach_wait_cancel_timeout_and_matrix() {
         }),
     );
     assert_eq!(matrix["ok"], true, "{matrix}");
+    let parent_run_id = matrix["run_id"].as_str().unwrap().to_owned();
     let runs = matrix["result"]["runs"].as_array().unwrap();
     assert_eq!(runs.len(), 3);
+    for child in runs {
+        let child_id = child["run_id"].as_str().unwrap();
+        let child_shown = call(
+            &h.socket,
+            json!({"op": "runs.show", "id": "child-show", "params": {"run_id": child_id}}),
+        );
+        assert_eq!(child_shown["ok"], true, "{child_shown}");
+        assert_eq!(child_shown["result"]["run_id"], child_id, "{child_shown}");
+        assert_eq!(
+            child_shown["result"]["parent_run_id"], parent_run_id,
+            "{child_shown}"
+        );
+        assert_eq!(child_shown["result"]["owner"], "agent-a", "{child_shown}");
+        assert_eq!(child_shown["result"]["result"], "pass", "{child_shown}");
+    }
     let mut modes = Vec::new();
     let mut capability_keys: Vec<Vec<String>> = Vec::new();
     let mut available: Vec<Vec<String>> = Vec::new();
@@ -852,15 +867,28 @@ fn rate_limits_bound_subscriptions_and_input_ops() {
 
 #[test]
 fn slow_subscriber_is_disconnected_with_cursor_expired_and_expired_subscribe_fails_closed() {
-    use stage_core::evidence_v2::EventCategoryV2;
-    use stage_platform::events_v2::EventV2;
-
     let h = start_harness_with("slow", &[ModeId::Twin], |config| {
         config.limits.max_subscriptions = 2;
         config.limits.max_wait_ms = 5000;
         config.limits.subscriber_queue_frames = 1;
         config.event_log.subscriber_queue_frames = 1;
     });
+    let up = call(
+        &h.socket,
+        json!({
+            "op": "stages.up",
+            "id": "up",
+            "owner": "agent-a",
+            "params": {"stage": "demo", "mode": "twin"},
+        }),
+    );
+    assert_eq!(up["ok"], true, "{up}");
+    let listed = call(
+        &h.socket,
+        json!({"op": "events.list", "id": "cursor", "params": {"limit": 200}}),
+    );
+    assert_eq!(listed["ok"], true, "{listed}");
+    let cursor = listed["result"]["next_seq"].as_u64().unwrap();
     let (mut stream, mut reader) = connect(&h.socket);
     assert_eq!(hello(&mut stream, &mut reader, 2)["ok"], true);
     send(
@@ -868,41 +896,25 @@ fn slow_subscriber_is_disconnected_with_cursor_expired_and_expired_subscribe_fai
         &json!({
             "op": "events.subscribe",
             "id": "slow",
-            "params": {"since_seq": 0, "wait_ms": 3000, "heartbeat_ms": 3000},
+            "params": {"since_seq": cursor, "wait_ms": 3000, "heartbeat_ms": 3000},
         }),
     );
     assert_eq!(read_line(&mut reader)["type"], "ack");
-    let padding = "x".repeat(512 * 1024);
-    let first = EventV2::new(
-        h.inner().now(),
-        0,
-        "run.started",
-        EventCategoryV2::Run,
-        "large frame one",
-    )
-    .with_data(json!({"padding": padding}));
-    let second = EventV2::new(
-        h.inner().now(),
-        0,
-        "run.finalized",
-        EventCategoryV2::Run,
-        "large frame two",
-    )
-    .with_data(json!({"padding": padding}));
-    let third = EventV2::new(
-        h.inner().now(),
-        0,
-        "run.finalized",
-        EventCategoryV2::Run,
-        "large frame three",
-    )
-    .with_data(json!({"padding": padding}));
-    // The subscriber is not reading yet; bounded queue must overflow without blocking producers.
-    h.inner().events.append(first, h.inner().now()).unwrap();
-    h.inner().events.append(second, h.inner().now()).unwrap();
-    h.inner().events.append(third, h.inner().now()).unwrap();
+    let text = "x".repeat(300 * 1024);
+    for attempt in 0..2 {
+        let typed = call(
+            &h.socket,
+            json!({
+                "op": "input.type",
+                "id": format!("type-{attempt}"),
+                "owner": "agent-a",
+                "params": {"stage": "demo", "text": text},
+            }),
+        );
+        assert_eq!(typed["ok"], true, "{typed}");
+    }
     let mut saw_error = false;
-    for _ in 0..10 {
+    for _ in 0..20 {
         let frame = read_line(&mut reader);
         if frame["type"] == "error" {
             assert_eq!(frame["errors"][0]["code"], "events.cursor_expired");
@@ -1141,6 +1153,8 @@ fn manifest_requests_require_client_cwd_or_resolved_file() {
     );
     assert_eq!(no_location["ok"], false, "{no_location}");
     assert_eq!(no_location["errors"][0]["code"], "request.invalid");
+    assert_eq!(no_location["backend"]["kind"], "fake", "{no_location}");
+    assert_eq!(no_location["backend_kind"], "fake", "{no_location}");
 
     let relative_file = call(
         &h.socket,
@@ -1177,6 +1191,8 @@ fn manifest_requests_require_client_cwd_or_resolved_file() {
     );
     assert_eq!(resolved["ok"], true, "{resolved}");
     assert_eq!(resolved["result"]["name"], "demo");
+    assert_eq!(resolved["backend"]["kind"], "fake", "{resolved}");
+    assert_eq!(resolved["backend_kind"], "fake", "{resolved}");
 
     let from_file = call(
         &h.socket,
@@ -1228,6 +1244,14 @@ fn approvals_persist_with_wal_paginate_honestly_and_fail_closed_on_corruption() 
         );
         assert_eq!(response["ok"], true, "{response}");
     }
+    let wal_path = roots.state_root.join("approvals-daemon.wal");
+    assert_eq!(
+        fs::metadata(&wal_path).unwrap().len(),
+        0,
+        "approval writes must compact the WAL after publishing the snapshot"
+    );
+    let snapshot_path = roots.state_root.join("approvals-daemon.json");
+    assert!(snapshot_path.exists(), "approval snapshot must exist");
     let first_page = call(
         &socket,
         json!({"op": "approvals.list", "id": "page-1", "params": {"limit": 2}}),
@@ -1298,10 +1322,50 @@ fn approvals_persist_with_wal_paginate_honestly_and_fail_closed_on_corruption() 
         "{\"schema_version\":1,\"record\":{\"id\":\"x\"}}\n{\"schema_version\":1",
     )
     .unwrap();
-    let failed = Daemon::new(roots.clone(), factory, clock, DaemonConfig::default());
+    let failed = Daemon::new(
+        roots.clone(),
+        factory.clone(),
+        clock.clone(),
+        DaemonConfig::default(),
+    );
     assert!(failed.is_err(), "truncated approval WAL must fail closed");
-    let _ignored = fs::set_permissions(&root, fs::Permissions::from_mode(0o700));
-    let _ignored = fs::remove_dir_all(&root);
+    let record = json!({
+        "id": "bounded-wal",
+        "kind": "helper_action",
+        "summary": "bounded replay",
+        "stage": null,
+        "mode": null,
+        "requester": "agent-a",
+        "status": "pending",
+        "created_at_unix": 1,
+    });
+    let line = format!(
+        "{{\"schema_version\":1,\"record\":{}}}\n",
+        serde_json::to_string(&record).unwrap()
+    );
+    let mut many = String::new();
+    for _ in 0..(1024 + 1) {
+        many.push_str(&line);
+    }
+    assert!(many.len() < 1024 * 1024);
+    fs::write(&wal, many).unwrap();
+    let failed = Daemon::new(
+        roots.clone(),
+        factory.clone(),
+        clock.clone(),
+        DaemonConfig::default(),
+    );
+    assert!(
+        failed.is_err(),
+        "approval WAL replay must be bounded by line count"
+    );
+    fs::write(&wal, vec![b' '; 1024 * 1024 + 1]).unwrap();
+    let failed = Daemon::new(roots.clone(), factory, clock, DaemonConfig::default());
+    assert!(
+        failed.is_err(),
+        "approval WAL replay must be bounded by bytes"
+    );
+    stage_testkit::cleanup_temp_root(&root);
 }
 
 #[test]
@@ -1416,17 +1480,14 @@ fn limit_schemas_reject_zero_and_socket_binding_is_ownership_safe() {
     assert_eq!(err.code, stage_core::error::ErrorCode::DaemonBusy);
     assert!(UnixStream::connect(&live_path).is_ok());
     drop(live_listener);
-    let _ignored = fs::set_permissions(&root, fs::Permissions::from_mode(0o700));
-    let _ignored = fs::remove_dir_all(&root);
-    let _ignored = fs::set_permissions(&non_socket_root, fs::Permissions::from_mode(0o700));
-    let _ignored = fs::remove_dir_all(&non_socket_root);
-    let _ignored = fs::set_permissions(&live_root, fs::Permissions::from_mode(0o700));
-    let _ignored = fs::remove_dir_all(&live_root);
+    stage_testkit::cleanup_temp_root(&root);
+    stage_testkit::cleanup_temp_root(&non_socket_root);
+    stage_testkit::cleanup_temp_root(&live_root);
 }
 
 #[test]
 fn interrupted_mutation_intent_is_resolved_to_terminal_failure_on_startup() {
-    use stage_engine::journal::{Journal, JournalEntry, JournalEvent};
+    use stage_engine::journal::{IdempotencyScope, Journal, JournalEntry, JournalEvent};
     let root = temp_root("pending-mutation");
     let roots = EngineRoots::under(&root);
     let project = root.join("project");
@@ -1440,19 +1501,13 @@ fn interrupted_mutation_intent_is_resolved_to_terminal_failure_on_startup() {
     let counter = root.join("counter.txt");
     let file = write_stagefile(&project, &counter, false);
     let peer_uid = stage_platform::unix::current_uid().unwrap();
-    let scope = format!("mutation:v1:{peer_uid}:tests.run:pending-key");
+    let scope = IdempotencyScope::new(peer_uid, "tests.run", "pending-key");
     let params = json!({
         "file": file.to_string_lossy(),
-        "mode": "twin",
+        "modes": ["twin", "shadow"],
         "wait": true,
     });
-    let mut canonical = params.clone();
-    if let Some(object) = canonical.as_object_mut() {
-        object.remove("wait");
-        object.remove("timeout_ms");
-    }
-    let params_hash =
-        stage_core::evidence_v2::sha256_hex(serde_json::to_string(&canonical).unwrap().as_bytes());
+    let params_hash = stage_core::api::idempotency_params_hash(&params);
     let journal = Journal::new(roots.journal_path());
     journal
         .append_synced(&JournalEntry::new(
@@ -1460,9 +1515,6 @@ fn interrupted_mutation_intent_is_resolved_to_terminal_failure_on_startup() {
             "mut-pending",
             JournalEvent::MutationIntent {
                 scope: scope.clone(),
-                key: String::from("pending-key"),
-                op: String::from("tests.run"),
-                peer_uid,
                 params_hash,
                 run_id: None,
                 stage: None,
@@ -1507,6 +1559,233 @@ fn interrupted_mutation_intent_is_resolved_to_terminal_failure_on_startup() {
         "interrupted mutation must not re-execute"
     );
     running.stop();
-    let _ignored = fs::set_permissions(&root, fs::Permissions::from_mode(0o700));
-    let _ignored = fs::remove_dir_all(&root);
+    stage_testkit::cleanup_temp_root(&root);
+}
+
+#[test]
+fn input_type_delivers_exact_text_and_unsupported_backend_returns_capability_error() {
+    let h = start_harness("input-text");
+    let up = call(
+        &h.socket,
+        json!({"op":"stages.up","id":"up","owner":"agent-a","params":{"stage":"demo","mode":"twin"}}),
+    );
+    assert_eq!(up["ok"], true, "{up}");
+    let text = "hello, 世界";
+    let typed = call(
+        &h.socket,
+        json!({
+            "op": "input.type",
+            "id": "type",
+            "owner": "agent-a",
+            "params": {"stage": "demo", "text": text},
+        }),
+    );
+    assert_eq!(typed["ok"], true, "{typed}");
+    assert_eq!(typed["result"]["action"]["text"], text, "{typed}");
+    assert_eq!(typed["result"]["delivered_events"], 1, "{typed}");
+    let events: Vec<_> = h
+        .platforms
+        .iter()
+        .flat_map(|platform| platform.snapshot().input_events)
+        .collect();
+    assert_eq!(events.len(), 1, "fake must observe input.type");
+    assert_eq!(events[0].operation, "input.type");
+    assert_eq!(events[0].action["text"], text);
+    let down = call(
+        &h.socket,
+        json!({"op":"stages.down","id":"down","owner":"agent-a","params":{"stage":"demo"}}),
+    );
+    assert_eq!(down["ok"], true, "{down}");
+
+    let h2 = start_harness("input-unsupported");
+    for platform in &h2.platforms {
+        let mut faults = platform.faults();
+        faults.unsupported_input = true;
+        platform.set_faults(faults);
+    }
+    let up = call(
+        &h2.socket,
+        json!({"op":"stages.up","id":"up","owner":"agent-a","params":{"stage":"demo","mode":"twin"}}),
+    );
+    assert_eq!(up["ok"], true, "{up}");
+    let unsupported = call(
+        &h2.socket,
+        json!({
+            "op": "input.click",
+            "id": "click",
+            "owner": "agent-a",
+            "params": {"stage": "demo", "x": 1, "y": 2},
+        }),
+    );
+    assert_eq!(unsupported["ok"], false, "{unsupported}");
+    assert_eq!(
+        unsupported["errors"][0]["code"],
+        "capability.mode_unavailable"
+    );
+    assert_eq!(
+        unsupported["errors"][0]["details"]["capability"],
+        "pointer-input"
+    );
+}
+
+#[test]
+fn same_idempotency_key_across_tests_run_and_stages_up_is_independent() {
+    let h = start_harness("cross-op-key");
+    let project = h.root.join("project");
+    write_fixture(
+        &project,
+        &[(
+            "tests/smoke.sh",
+            "#!/bin/sh\nset -eu\necho run >> \"$COUNTER_FILE\"\nexit 0\n",
+        )],
+    );
+    let counter = h.root.join("counter.txt");
+    let file = write_stagefile(&project, &counter, false);
+    let key = "shared-across-ops";
+    let test_params = json!({
+        "file": file.to_string_lossy(),
+        "mode": "twin",
+        "wait": true,
+    });
+    let test = call(
+        &h.socket,
+        json!({
+            "op": "tests.run",
+            "id": "test",
+            "owner": "agent-a",
+            "idempotency_key": key,
+            "params": test_params,
+        }),
+    );
+    assert_eq!(test["ok"], true, "{test}");
+    assert_eq!(test["operation"], "tests.run", "{test}");
+    assert!(test.get("replayed").is_none(), "{test}");
+    assert_eq!(test["result"]["result"], "pass", "{test}");
+    assert_eq!(fs::read_to_string(&counter).unwrap().lines().count(), 1);
+    let up = call(
+        &h.socket,
+        json!({
+            "op": "stages.up",
+            "id": "up",
+            "owner": "agent-a",
+            "idempotency_key": key,
+            "params": {"stage": "demo", "mode": "twin"},
+        }),
+    );
+    assert_eq!(up["ok"], true, "{up}");
+    assert_eq!(up["operation"], "stages.up", "{up}");
+    assert!(up.get("replayed").is_none(), "{up}");
+
+    let up_replay = call(
+        &h.socket,
+        json!({
+            "op": "stages.up",
+            "id": "up-replay",
+            "owner": "agent-a",
+            "idempotency_key": key,
+            "params": {"stage": "demo", "mode": "twin"},
+        }),
+    );
+    assert_eq!(up_replay["ok"], true, "{up_replay}");
+    assert_eq!(up_replay["operation"], "stages.up", "{up_replay}");
+    assert_eq!(up_replay["replayed"], true, "{up_replay}");
+
+    let test_replay = call(
+        &h.socket,
+        json!({
+            "op": "tests.run",
+            "id": "test-replay",
+            "owner": "agent-a",
+            "idempotency_key": key,
+            "params": test_params,
+        }),
+    );
+    assert_eq!(test_replay["ok"], true, "{test_replay}");
+    assert_eq!(test_replay["operation"], "tests.run", "{test_replay}");
+    assert_eq!(test_replay["replayed"], true, "{test_replay}");
+    assert_eq!(test_replay["run_id"], test["run_id"], "{test_replay}");
+    assert_eq!(fs::read_to_string(&counter).unwrap().lines().count(), 1);
+}
+
+#[test]
+fn each_interrupted_pending_operation_recovers_its_own_envelope() {
+    use stage_engine::journal::{IdempotencyScope, Journal, JournalEntry, JournalEvent};
+    let root = temp_root("multi-pending");
+    let roots = EngineRoots::under(&root);
+    let peer_uid = stage_platform::unix::current_uid().unwrap();
+    let journal = Journal::new(roots.journal_path());
+    let entries = [
+        (
+            "pending-a",
+            100,
+            IdempotencyScope::new(peer_uid, "tests.run", "pending-a"),
+            json!({"modes": ["twin", "shadow"], "wait": true}),
+        ),
+        (
+            "pending-b",
+            101,
+            IdempotencyScope::new(peer_uid, "stages.reset", "pending-b"),
+            json!({"stage": "demo", "force": false}),
+        ),
+    ];
+    for (op_id, ts, scope, params) in &entries {
+        journal
+            .append_synced(&JournalEntry::new(
+                *ts,
+                *op_id,
+                JournalEvent::MutationIntent {
+                    scope: scope.clone(),
+                    params_hash: stage_core::api::idempotency_params_hash(params),
+                    run_id: None,
+                    stage: None,
+                    mode: None,
+                },
+            ))
+            .unwrap();
+    }
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let (factory, _platforms) = factory_for_modes(&[ModeId::Shadow, ModeId::Twin, ModeId::Bare]);
+    let daemon = Daemon::new(roots.clone(), factory, clock, DaemonConfig::default()).unwrap();
+    let running = daemon.start(None).unwrap();
+    let socket = running.socket_path().to_path_buf();
+    assert!(Journal::new(roots.journal_path())
+        .pending_mutations()
+        .unwrap()
+        .is_empty());
+    for (op_id, _, _, params) in &entries {
+        let key = match op_id {
+            &"pending-a" => "pending-a",
+            _ => "pending-b",
+        };
+        let operation = if key == "pending-a" {
+            "tests.run"
+        } else {
+            "stages.reset"
+        };
+        let replay = call(
+            &socket,
+            json!({
+                "op": operation,
+                "id": format!("replay-{key}"),
+                "owner": "agent-a",
+                "idempotency_key": key,
+                "params": params,
+            }),
+        );
+        assert_eq!(replay["ok"], false, "{replay}");
+        assert_eq!(replay["replayed"], true, "{replay}");
+        assert_eq!(replay["operation"], operation, "{replay}");
+        assert_eq!(
+            replay["errors"][0]["code"], "daemon.state_stale",
+            "{replay}"
+        );
+        assert_eq!(
+            replay["errors"][0]["details"]["operation"], operation,
+            "{replay}"
+        );
+        assert_eq!(replay["errors"][0]["details"]["key"], key, "{replay}");
+        assert_eq!(replay["errors"][0]["details"]["op_id"], *op_id, "{replay}");
+    }
+    running.stop();
+    stage_testkit::cleanup_temp_root(&root);
 }

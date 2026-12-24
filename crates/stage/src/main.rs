@@ -1090,7 +1090,7 @@ fn cmd_profile(cli: &Cli, action: &ProfileCmd, config_path: Option<&Path>) -> Re
                 let now_unix = now().max(0) as u64;
                 let approval_request = match approval {
                     Some(id) => {
-                        let cfg = Config::load(config_path)?;
+                        let cfg = stage_platform::config::load(config_path)?;
                         Some(load_approval_by_id(&approvals_path(&cfg), id, now_unix)?)
                     }
                     None => None,
@@ -2028,13 +2028,21 @@ fn cmd_test(cli: &Cli, args: TestArgs<'_>) -> Result<i32> {
         stage_engine::roots::EngineRoots::from_env(),
         platform_bundle,
     );
+    let idempotency_scope = match args.idempotency_key {
+        Some(key) => Some(stage_core::api::IdempotencyScope::new(
+            stage_platform::unix::current_uid().map_err(|error| anyhow!("read uid: {error:?}"))?,
+            "tests.run",
+            key,
+        )),
+        None => None,
+    };
     let request = stage_engine::engine::TestRunRequest {
         run_id: run_id.clone(),
         stage: loaded.manifest.name.clone(),
         mode,
         owner: format!("cli:{}", std::process::id()),
         correlation_id: None,
-        idempotency_key: args.idempotency_key.map(str::to_owned),
+        idempotency_scope,
         loaded: loaded.clone(),
         plan: plan.clone(),
         profile: plan.requested.profile.clone(),
@@ -2097,10 +2105,10 @@ fn cmd_doctor(
 
     let config_file = config_path
         .map(Path::to_path_buf)
-        .unwrap_or_else(Config::default_path);
+        .unwrap_or_else(stage_platform::config::default_path);
     let mut loaded_config: Option<Config> = None;
     if config_file.is_file() {
-        match Config::load(Some(&config_file)) {
+        match stage_platform::config::load(Some(&config_file)) {
             Ok(config) => {
                 checks.push(DoctorCheck::pass(
                     "config",
@@ -2538,7 +2546,7 @@ fn cmd_doctor(
                 );
             }
 
-            let socket_present = config.socket_path().exists();
+            let socket_present = stage_platform::config::socket_path(config).exists();
             if socket_present {
                 checks.push(
                     DoctorCheck::pass("daemon.socket", "daemon", "daemon socket present")
@@ -2667,7 +2675,7 @@ fn out(cli: &Cli, v: &Value, human: impl FnOnce() -> String) {
 }
 
 pub fn request(cfg: &Config, req: &Value, timeout: Duration) -> Result<Value> {
-    let path = cfg.socket_path();
+    let path = stage_platform::config::socket_path(cfg);
     let mut s = UnixStream::connect(&path).with_context(|| {
         format!(
             "daemon not reachable at {} (is `stage daemon` running?)",
@@ -3362,6 +3370,23 @@ fn split_csv(text: &str) -> Vec<Value> {
         .collect()
 }
 
+fn attach_client_manifest_location(params: &mut serde_json::Map<String, Value>) {
+    if let Ok(cwd) = std::env::current_dir() {
+        params.insert(
+            String::from("cwd"),
+            json!(cwd.to_string_lossy().into_owned()),
+        );
+    }
+    if let Some(file) = std::env::var_os("STAGE_FILE") {
+        if !file.is_empty() {
+            params.insert(
+                String::from("file"),
+                json!(PathBuf::from(file).to_string_lossy().into_owned()),
+            );
+        }
+    }
+}
+
 fn try_daemon_command(cli: &Cli) -> Result<Option<i32>> {
     let Some(client) = client::DaemonClient::connect(cli.socket.as_deref(), cli.owner.as_deref())
     else {
@@ -3659,6 +3684,8 @@ fn try_daemon_command(cli: &Cli) -> Result<Option<i32>> {
             let mut params = serde_json::Map::new();
             if let Some(stage) = stage {
                 params.insert(String::from("stage"), json!(stage));
+            } else {
+                attach_client_manifest_location(&mut params);
             }
             params.insert(String::from("force"), json!(force));
             let value = client.call("stages.down", Value::Object(params));
@@ -3670,6 +3697,8 @@ fn try_daemon_command(cli: &Cli) -> Result<Option<i32>> {
             let mut params = serde_json::Map::new();
             if let Some(stage) = stage {
                 params.insert(String::from("stage"), json!(stage));
+            } else {
+                attach_client_manifest_location(&mut params);
             }
             params.insert(String::from("force"), json!(force));
             let value = client.call("stages.reset", Value::Object(params));
@@ -4033,7 +4062,7 @@ fn real_main(cli: &Cli) -> Result<i32> {
             },
         );
     }
-    let cfg = Config::load(cli.config.as_deref())?;
+    let cfg = stage_platform::config::load(cli.config.as_deref())?;
     match &cli.cmd {
         Cmd::Profile { .. } => bail!("profile command must be handled before loading config"),
         Cmd::Doctor { .. } => bail!("doctor command must be handled before loading config"),
@@ -5196,7 +5225,7 @@ mod include_tests {
         std::fs::create_dir_all(&root).unwrap();
         let blocker = root.join("not-a-directory");
         std::fs::write(&blocker, "x").unwrap();
-        let mut cfg = stage_core::Config::load(Some(
+        let mut cfg = stage_platform::config::load(Some(
             &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../stage.example.toml"),
         ))
         .expect("load example config");

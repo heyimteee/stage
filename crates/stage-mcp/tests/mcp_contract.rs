@@ -29,8 +29,7 @@ impl Drop for McpHarness {
         if let Some(daemon) = self.daemon.take() {
             daemon.stop();
         }
-        let _ignored = fs::set_permissions(&self.root, fs::Permissions::from_mode(0o700));
-        let _ignored = fs::remove_dir_all(&self.root);
+        stage_testkit::cleanup_temp_root(&self.root);
     }
 }
 

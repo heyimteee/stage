@@ -26,14 +26,12 @@ use stage_engine::engine::{
     LifecycleRequest, LowLevelExec, LowLevelRunOutcome, LowLevelRunRequest, RecoveryReport,
     TestRunRequest,
 };
-use stage_engine::journal::Journal;
+use stage_engine::journal::{IdempotencyScope, Journal, JournalIdempotencyRecord, MutationBegin};
 use stage_engine::locks::HostLease;
 use stage_platform::events_v2::{EventFilter, EventV2, SubscriptionNext};
 use stage_platform::store;
 
-use crate::daemon::{
-    approvals_path, approvals_wal_path, run_meta_for, ApprovalRecord, DaemonInner,
-};
+use crate::daemon::{run_meta_for, ApprovalRecord, DaemonInner};
 use crate::runs::{finished_from_error, finished_from_outcome, FinishedRun, RunHandle};
 
 fn request_error(code: ErrorCode, message: impl Into<String>) -> StageError {
@@ -255,13 +253,7 @@ fn build_plan_for(
 }
 
 fn canonical_params_hash(params: &Value) -> String {
-    let mut canonical = params.clone();
-    if let Some(object) = canonical.as_object_mut() {
-        object.remove("wait");
-        object.remove("timeout_ms");
-    }
-    let text = serde_json::to_string(&canonical).unwrap_or_default();
-    stage_core::evidence_v2::sha256_hex(text.as_bytes())
+    api::idempotency_params_hash(params)
 }
 
 pub fn recover_on_startup(inner: &Arc<DaemonInner>) -> Result<RecoveryReport, StageError> {
@@ -356,8 +348,8 @@ fn recorded_failure_envelope(
     operation: &str,
     request: &RpcRequest,
     run_id: Option<String>,
-    record: Option<&stage_engine::journal::JournalIdempotencyRecord>,
-    raw_key: &str,
+    record: Option<&JournalIdempotencyRecord>,
+    key: &str,
 ) -> ErrorEnvelope {
     let run_id = run_id
         .or_else(|| record.map(|item| item.run_id.clone()))
@@ -366,7 +358,8 @@ fn recorded_failure_envelope(
         if let Some(failed) = record.failed.clone() {
             if let Ok(mut failure) = serde_json::from_value::<StageError>(failed) {
                 failure.details = json!({
-                    "key": raw_key,
+                    "key": key,
+                    "operation": operation,
                     "op_id": record.op_id,
                     "status": "failed",
                     "recoverable": false,
@@ -390,6 +383,14 @@ fn recorded_failure_envelope(
                     }
                 }
             }
+            if committed.get("ok").is_some()
+                && committed.get("operation").is_some()
+                && committed.get("schema_version").is_some()
+            {
+                if let Ok(envelope) = serde_json::from_value::<ErrorEnvelope>(committed) {
+                    return envelope;
+                }
+            }
         }
     }
     let mut error = StageError::new(
@@ -397,13 +398,17 @@ fn recorded_failure_envelope(
         Phase::Report,
         format!("operation '{operation}' was interrupted before a terminal outcome was recorded"),
     );
-    error.details = json!({
-        "key": raw_key,
+    let mut details = json!({
+        "key": key,
         "operation": operation,
         "status": "failed",
         "recoverable": false,
         "interrupted": true,
     });
+    if let (Some(record), Some(object)) = (record, details.as_object_mut()) {
+        object.insert(String::from("op_id"), json!(record.op_id));
+    }
+    error.details = details;
     inner.failure_envelope(operation, request, run_id, vec![error], None, None, None)
 }
 
@@ -412,50 +417,54 @@ fn resolve_interrupted_mutation_envelope(
     journal: &Journal,
     pending: &stage_engine::journal::PendingMutation,
 ) -> Result<Value, StageError> {
-    let request = synthetic_request(&pending.op);
-    let engine_record = journal.idempotency_record(&pending.key)?;
-    if let Some(record) = engine_record {
-        if record.kind == "stage.test"
-            || record.kind == "runs.start"
-            || record.kind == "stages.up"
-            || record.kind == "stages.down"
-            || record.kind == "stages.reset"
-        {
-            if let Some(committed) = record.committed.clone() {
-                if let Some(envelope) = committed.get("envelope").cloned() {
-                    if envelope.is_object() {
-                        return Ok(envelope);
-                    }
+    let operation = &pending.scope.op;
+    let request = synthetic_request(operation);
+    let record = journal.idempotency_record(&pending.scope)?;
+    if let Some(record) = record {
+        if let Some(committed) = record.committed.clone() {
+            if let Some(envelope) = committed.get("envelope").cloned() {
+                if envelope.is_object() {
+                    return Ok(envelope);
                 }
-                if record.kind == "runs.start" {
-                    if let Ok(outcome) = serde_json::from_value::<
-                        stage_engine::engine::LowLevelRunOutcome,
-                    >(committed.clone())
-                    {
-                        if let Ok(finished) = low_level_finished(&record.run_id, &outcome) {
-                            return Ok(api::envelope_json(&finished.envelope));
-                        }
+            }
+            if committed.get("ok").is_some()
+                && committed.get("operation").is_some()
+                && committed.get("schema_version").is_some()
+            {
+                return Ok(committed);
+            }
+            if operation == "runs.start" {
+                if let Ok(outcome) =
+                    serde_json::from_value::<stage_engine::engine::LowLevelRunOutcome>(committed)
+                {
+                    let run_id = if record.run_id.is_empty() {
+                        pending.run_id.clone().unwrap_or_default()
+                    } else {
+                        record.run_id.clone()
+                    };
+                    if let Ok(finished) = low_level_finished(&run_id, &outcome) {
+                        return Ok(api::envelope_json(&finished.envelope));
                     }
                 }
             }
         }
         let envelope = recorded_failure_envelope(
             inner,
-            &pending.op,
+            operation,
             &request,
             pending.run_id.clone(),
             Some(&record),
-            &pending.key,
+            &pending.scope.key,
         );
         return Ok(api::envelope_json(&envelope));
     }
     let envelope = recorded_failure_envelope(
         inner,
-        &pending.op,
+        operation,
         &request,
         pending.run_id.clone(),
         None,
-        &pending.key,
+        &pending.scope.key,
     );
     Ok(api::envelope_json(&envelope))
 }
@@ -766,7 +775,7 @@ pub fn dispatch(inner: &Arc<DaemonInner>, request: &RpcRequest, peer_uid: u32) -
             None,
             None,
         );
-        return api::envelope_json(&envelope);
+        return finish_response(inner, request, envelope);
     };
     if descriptor.policy.human_only() {
         let code = match descriptor.name {
@@ -799,7 +808,7 @@ pub fn dispatch(inner: &Arc<DaemonInner>, request: &RpcRequest, peer_uid: u32) -
             None,
             None,
         );
-        return api::envelope_json(&envelope);
+        return finish_response(inner, request, envelope);
     }
     if let Err(reason) = api::validate_params(descriptor, &request.params) {
         let mut error = request_error(ErrorCode::RequestInvalid, reason.clone());
@@ -813,7 +822,7 @@ pub fn dispatch(inner: &Arc<DaemonInner>, request: &RpcRequest, peer_uid: u32) -
             None,
             None,
         );
-        return api::envelope_json(&envelope);
+        return finish_response(inner, request, envelope);
     }
     if descriptor.policy.requires_owner() && request.owner.is_none() {
         let mut error = request_error(
@@ -833,36 +842,29 @@ pub fn dispatch(inner: &Arc<DaemonInner>, request: &RpcRequest, peer_uid: u32) -
             None,
             None,
         );
-        return api::envelope_json(&envelope);
-    }
-    let is_mutation = descriptor.policy.requires_owner();
-    if !is_mutation {
-        return match execute_op(inner, descriptor, request, peer_uid) {
-            Ok(envelope) => {
-                api::envelope_json(&envelope.with_protocol(PROTOCOL_VERSION, request.id.clone()))
-            }
-            Err(error) => api::envelope_json(&inner.failure_envelope(
-                descriptor.name,
-                request,
-                None,
-                vec![error],
-                None,
-                None,
-                None,
-            )),
-        };
+        return finish_response(inner, request, envelope);
     }
     let params_hash = canonical_params_hash(&request.params);
-    let key = request
+    let is_mutation = descriptor.policy.requires_owner();
+    if !is_mutation {
+        let envelope = envelope_from_result(
+            inner,
+            descriptor,
+            request,
+            execute_op(inner, descriptor, request, None, &params_hash),
+        );
+        return finish_response(inner, request, envelope);
+    }
+    let scope = request
         .idempotency_key
         .as_deref()
-        .filter(|item| !item.trim().is_empty());
-    if let Some(key) = key {
-        let scope = format!("mutation:v1:{peer_uid}:{}:{key}", descriptor.name);
-        let _guard = match acquire_inflight(inner, &scope) {
+        .filter(|item| !item.trim().is_empty())
+        .map(|key| IdempotencyScope::new(peer_uid, descriptor.name, key));
+    if let Some(scope) = &scope {
+        let _guard = match acquire_inflight(inner, scope) {
             Ok(guard) => guard,
             Err(error) => {
-                return api::envelope_json(&inner.failure_envelope(
+                let envelope = inner.failure_envelope(
                     descriptor.name,
                     request,
                     None,
@@ -870,52 +872,73 @@ pub fn dispatch(inner: &Arc<DaemonInner>, request: &RpcRequest, peer_uid: u32) -
                     None,
                     None,
                     None,
-                ));
+                );
+                return finish_response(inner, request, envelope);
             }
         };
+        if engine_ledger_operation(descriptor.name, request) {
+            if descriptor.name != "tests.run" {
+                let journal = Journal::new(inner.roots.journal_path());
+                match journal.idempotency_record(scope) {
+                    Ok(Some(record)) => {
+                        if record.params_hash != params_hash {
+                            let envelope = idempotency_conflict_envelope(
+                                inner,
+                                request,
+                                scope,
+                                &params_hash,
+                                &record,
+                            );
+                            return finish_response(inner, request, envelope);
+                        }
+                        return replay_journal_record(inner, scope, &record, request);
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        let envelope = inner.failure_envelope(
+                            descriptor.name,
+                            request,
+                            None,
+                            vec![error],
+                            None,
+                            None,
+                            None,
+                        );
+                        return finish_response(inner, request, envelope);
+                    }
+                }
+            }
+            let envelope = envelope_from_result(
+                inner,
+                descriptor,
+                request,
+                execute_op(inner, descriptor, request, Some(scope), &params_hash),
+            );
+            return finish_response(inner, request, envelope);
+        }
+        // Non-engine mutations use the same typed journal ledger with write-ahead intent.
         let journal = Journal::new(inner.roots.journal_path());
-        let begin = match journal.mutation_begin(
-            &scope,
-            key,
-            descriptor.name,
-            peer_uid,
-            &params_hash,
-            inner.now(),
-        ) {
-            Ok(begin) => begin,
-            Err(error) => {
-                return api::envelope_json(&inner.failure_envelope(
-                    descriptor.name,
-                    request,
-                    None,
-                    vec![error],
-                    None,
-                    None,
-                    None,
-                ));
-            }
-        };
-        match begin {
-            stage_engine::journal::MutationBegin::Replay(stored) => {
+        match journal.mutation_begin(scope, &params_hash, inner.now()) {
+            Ok(MutationBegin::Replay(stored)) => {
                 return replay_stored_response(inner, stored, request);
             }
-            stage_engine::journal::MutationBegin::Pending { .. } => {
+            Ok(MutationBegin::Pending { .. }) => {
                 let mut error = StageError::new(
                     ErrorCode::DaemonStateStale,
                     Phase::Preflight,
                     format!(
-                        "operation '{}' with idempotency key '{key}' is incomplete; recovery is required before retry",
-                        descriptor.name
+                        "operation '{}' with idempotency key '{}' is incomplete; recovery is required before retry",
+                        descriptor.name, scope.key
                     ),
                 );
                 error.details = json!({
-                    "key": key,
+                    "key": scope.key,
                     "operation": descriptor.name,
                     "status": "failed",
                     "recoverable": false,
                     "incomplete": true,
                 });
-                return api::envelope_json(&inner.failure_envelope(
+                let envelope = inner.failure_envelope(
                     descriptor.name,
                     request,
                     None,
@@ -923,36 +946,36 @@ pub fn dispatch(inner: &Arc<DaemonInner>, request: &RpcRequest, peer_uid: u32) -
                     None,
                     None,
                     None,
-                ));
+                );
+                return finish_response(inner, request, envelope);
             }
-            stage_engine::journal::MutationBegin::Execute {
-                scope: _op_scope, ..
-            } => {}
+            Ok(MutationBegin::Execute { .. }) => {}
+            Err(error) => {
+                let envelope = inner.failure_envelope(
+                    descriptor.name,
+                    request,
+                    None,
+                    vec![error],
+                    None,
+                    None,
+                    None,
+                );
+                return finish_response(inner, request, envelope);
+            }
         }
-        let result = execute_op(inner, descriptor, request, peer_uid);
-        let mut envelope = match result {
-            Ok(envelope) => envelope,
-            Err(error) => inner.failure_envelope(
-                descriptor.name,
-                request,
-                None,
-                vec![error],
-                None,
-                None,
-                None,
-            ),
-        };
-        normalize_idempotency_details(&mut envelope, &scope, key);
+        let result = execute_op(inner, descriptor, request, Some(scope), &params_hash);
+        let envelope = envelope_from_result(inner, descriptor, request, result);
         let envelope = attach_daemon_backend(inner, envelope);
         let envelope = envelope.with_protocol(PROTOCOL_VERSION, request.id.clone());
-        let mut value = api::envelope_json(&envelope);
+        let value = api::envelope_json(&envelope);
+        let mut value = value;
         if let Some(object) = value.as_object_mut() {
             object.insert(String::from("protocol_version"), json!(PROTOCOL_VERSION));
             if let Some(id) = &request.id {
                 object.insert(String::from("id"), json!(id));
             }
         }
-        if let Err(error) = journal.mutation_complete(&scope, value.clone(), inner.now()) {
+        if let Err(error) = journal.mutation_complete(scope, value.clone(), inner.now()) {
             let failure = inner.failure_envelope(
                 descriptor.name,
                 request,
@@ -962,23 +985,24 @@ pub fn dispatch(inner: &Arc<DaemonInner>, request: &RpcRequest, peer_uid: u32) -
                 None,
                 None,
             );
-            return api::envelope_json(&failure);
+            return finish_response(inner, request, failure);
         }
         return value;
     }
-    let result = execute_op(inner, descriptor, request, peer_uid);
-    let envelope = match result {
-        Ok(envelope) => envelope,
-        Err(error) => inner.failure_envelope(
-            descriptor.name,
-            request,
-            None,
-            vec![error],
-            None,
-            None,
-            None,
-        ),
-    };
+    let envelope = envelope_from_result(
+        inner,
+        descriptor,
+        request,
+        execute_op(inner, descriptor, request, None, &params_hash),
+    );
+    finish_response(inner, request, envelope)
+}
+
+fn finish_response(
+    inner: &Arc<DaemonInner>,
+    request: &RpcRequest,
+    envelope: ErrorEnvelope,
+) -> Value {
     let envelope = attach_daemon_backend(inner, envelope);
     let envelope = envelope.with_protocol(PROTOCOL_VERSION, request.id.clone());
     let mut value = api::envelope_json(&envelope);
@@ -989,6 +1013,205 @@ pub fn dispatch(inner: &Arc<DaemonInner>, request: &RpcRequest, peer_uid: u32) -
         }
     }
     value
+}
+
+fn envelope_from_result(
+    inner: &Arc<DaemonInner>,
+    descriptor: &OperationDescriptor,
+    request: &RpcRequest,
+    result: Result<ErrorEnvelope, StageError>,
+) -> ErrorEnvelope {
+    match result {
+        Ok(envelope) => envelope,
+        Err(error) => inner.failure_envelope(
+            descriptor.name,
+            request,
+            None,
+            vec![error],
+            None,
+            None,
+            None,
+        ),
+    }
+}
+
+fn engine_ledger_operation(operation: &str, request: &RpcRequest) -> bool {
+    match operation {
+        "tests.run" => !is_matrix_tests_run(request),
+        "runs.start" | "stages.up" | "stages.down" => true,
+        _ => false,
+    }
+}
+
+fn is_matrix_tests_run(request: &RpcRequest) -> bool {
+    request
+        .params
+        .get("modes")
+        .and_then(Value::as_array)
+        .map(|modes| modes.len() > 1)
+        .unwrap_or(false)
+}
+
+fn idempotency_conflict_envelope(
+    inner: &Arc<DaemonInner>,
+    request: &RpcRequest,
+    scope: &IdempotencyScope,
+    params_hash: &str,
+    record: &JournalIdempotencyRecord,
+) -> ErrorEnvelope {
+    let mut error = StageError::new(
+        ErrorCode::DaemonIdempotencyConflict,
+        Phase::Preflight,
+        format!(
+            "idempotency key '{}' for operation '{}' was already used with different parameters",
+            scope.key, scope.op
+        ),
+    );
+    error.details = json!({
+        "key": scope.key,
+        "operation": scope.op,
+        "existing_op_id": record.op_id,
+        "params_hash": params_hash,
+        "existing_params_hash": record.params_hash,
+    });
+    let run_id = (!record.run_id.is_empty()).then(|| record.run_id.clone());
+    inner.failure_envelope(
+        scope.op.as_str(),
+        request,
+        run_id,
+        vec![error],
+        None,
+        None,
+        None,
+    )
+}
+
+fn finish_replayed_envelope(
+    inner: &Arc<DaemonInner>,
+    request: &RpcRequest,
+    envelope: ErrorEnvelope,
+) -> Value {
+    let envelope = attach_daemon_backend(inner, envelope);
+    let mut value = api::envelope_json(&envelope);
+    stamp_replayed_response(inner, &mut value, request);
+    value
+}
+
+fn replay_journal_record(
+    inner: &Arc<DaemonInner>,
+    scope: &IdempotencyScope,
+    record: &JournalIdempotencyRecord,
+    request: &RpcRequest,
+) -> Value {
+    if let Some(committed) = record.committed.clone() {
+        if let Some(envelope) = committed
+            .get("envelope")
+            .filter(|value| value.is_object())
+            .cloned()
+        {
+            let mut value = envelope;
+            stamp_replayed_response(inner, &mut value, request);
+            return value;
+        }
+        if committed.get("ok").is_some()
+            && committed.get("operation").is_some()
+            && committed.get("schema_version").is_some()
+        {
+            let mut value = committed;
+            stamp_replayed_response(inner, &mut value, request);
+            return value;
+        }
+        if scope.op == "runs.start" {
+            if let Ok(outcome) = serde_json::from_value::<stage_engine::engine::LowLevelRunOutcome>(
+                committed.clone(),
+            ) {
+                let run_id = if record.run_id.is_empty() {
+                    outcome.run_id.clone()
+                } else {
+                    record.run_id.clone()
+                };
+                if let Ok(finished) = low_level_finished(&run_id, &outcome) {
+                    return finish_replayed_envelope(inner, request, finished.envelope);
+                }
+            }
+        }
+        let envelope = inner.success_envelope(scope.op.as_str(), request, None, committed);
+        return finish_replayed_envelope(inner, request, envelope);
+    }
+    if let Some(failed) = record.failed.clone() {
+        let mut error =
+            serde_json::from_value::<StageError>(failed).unwrap_or_else(|parse_error| {
+                let mut error = StageError::new(
+                    ErrorCode::DaemonStateStale,
+                    Phase::Report,
+                    format!("recorded failure outcome is unreadable: {parse_error}"),
+                );
+                error.details = json!({"status": "failed", "recoverable": false});
+                error
+            });
+        error.details = json!({
+            "key": scope.key,
+            "operation": scope.op,
+            "op_id": record.op_id,
+            "status": "failed",
+            "recoverable": false,
+        });
+        let run_id = (!record.run_id.is_empty()).then(|| record.run_id.clone());
+        let envelope = inner.failure_envelope(
+            scope.op.as_str(),
+            request,
+            run_id,
+            vec![error],
+            None,
+            None,
+            None,
+        );
+        return finish_replayed_envelope(inner, request, envelope);
+    }
+    if matches!(scope.op.as_str(), "tests.run" | "runs.start") && !record.run_id.is_empty() {
+        if let Some(handle) = find_handle(inner, &record.run_id) {
+            if let Some(finished) = handle.snapshot() {
+                return finish_replayed_envelope(inner, request, finished.envelope);
+            }
+            let envelope = inner.success_envelope(
+                scope.op.as_str(),
+                request,
+                Some(record.run_id.clone()),
+                json!({
+                    "run_id": record.run_id,
+                    "state": "running",
+                    "event_seq": handle.event_seq.load(Ordering::SeqCst),
+                    "operation": scope.op,
+                }),
+            );
+            return finish_replayed_envelope(inner, request, envelope);
+        }
+    }
+    let mut error = StageError::new(
+        ErrorCode::DaemonStateStale,
+        Phase::Preflight,
+        format!(
+            "operation '{}' with idempotency key '{}' is incomplete; recovery is required before retry",
+            scope.op, scope.key
+        ),
+    );
+    error.details = json!({
+        "key": scope.key,
+        "operation": scope.op,
+        "status": "failed",
+        "recoverable": false,
+        "incomplete": true,
+    });
+    let envelope = inner.failure_envelope(
+        scope.op.as_str(),
+        request,
+        None,
+        vec![error],
+        None,
+        None,
+        None,
+    );
+    finish_replayed_envelope(inner, request, envelope)
 }
 
 fn attach_daemon_backend(inner: &Arc<DaemonInner>, envelope: ErrorEnvelope) -> ErrorEnvelope {
@@ -1018,8 +1241,10 @@ impl Drop for InflightGuard<'_> {
 
 fn acquire_inflight<'a>(
     inner: &'a Arc<DaemonInner>,
-    scope: &str,
+    scope: &IdempotencyScope,
 ) -> Result<InflightGuard<'a>, StageError> {
+    let scope = scope.ledger_key();
+    let scope = scope.as_str();
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut inflight = inner
         .inflight_mutations
@@ -1052,21 +1277,13 @@ fn acquire_inflight<'a>(
     }
 }
 
-fn normalize_idempotency_details(envelope: &mut ErrorEnvelope, scope: &str, key: &str) {
-    for error in &mut envelope.errors {
-        if error.details.get("key").and_then(Value::as_str) == Some(scope) {
-            error.details["key"] = json!(key);
-        }
-    }
-}
-
 fn execute_op(
     inner: &Arc<DaemonInner>,
     descriptor: &OperationDescriptor,
     request: &RpcRequest,
-    peer_uid: u32,
+    scope: Option<&IdempotencyScope>,
+    params_hash: &str,
 ) -> Result<ErrorEnvelope, StageError> {
-    let _ = peer_uid;
     match descriptor.name {
         "modes.list" => handle_modes_list(inner, request),
         "plan.resolve" => handle_plan_resolve(inner, request),
@@ -1077,11 +1294,11 @@ fn execute_op(
         "stages.list" => handle_stages_list(inner, request),
         "stages.show" => handle_stages_show(inner, request),
         "leases.status" => handle_leases_status(inner, request),
-        "stages.up" => handle_stages_up(inner, request),
-        "stages.down" => handle_stages_down(inner, request, false),
-        "stages.reset" => handle_stages_down(inner, request, true),
-        "tests.run" => handle_tests_run(inner, request),
-        "runs.start" => handle_runs_start(inner, request),
+        "stages.up" => handle_stages_up(inner, request, scope, params_hash),
+        "stages.down" => handle_stages_down(inner, request, false, scope, params_hash),
+        "stages.reset" => handle_stages_down(inner, request, true, scope, params_hash),
+        "tests.run" => handle_tests_run(inner, request, scope),
+        "runs.start" => handle_runs_start(inner, request, scope, params_hash),
         "runs.wait" => handle_runs_wait(inner, request),
         "runs.cancel" => handle_runs_cancel(inner, request),
         "runs.list" => handle_runs_list(inner, request),
@@ -1557,6 +1774,8 @@ fn handle_leases_status(
 fn handle_stages_up(
     inner: &Arc<DaemonInner>,
     request: &RpcRequest,
+    scope: Option<&IdempotencyScope>,
+    params_hash: &str,
 ) -> Result<ErrorEnvelope, StageError> {
     let stage = match request.params.get("stage").and_then(Value::as_str) {
         Some(stage) => stage.to_owned(),
@@ -1570,7 +1789,7 @@ fn handle_stages_up(
     let mode = parse_mode(mode_text)?;
     let owner = request.owner.clone().unwrap_or_default();
     let op_id = next_op_id(inner, "up");
-    let params_hash = canonical_params_hash(&request.params);
+    let params_hash = params_hash.to_owned();
     emit_stage_event(
         inner,
         request,
@@ -1588,7 +1807,7 @@ fn handle_stages_up(
         stage: stage.clone(),
         mode,
         owner,
-        idempotency_key: request.idempotency_key.clone(),
+        idempotency_scope: scope.cloned(),
         params_hash,
         lease_ttl_secs: inner.config.lease_ttl_secs,
     }) {
@@ -1633,6 +1852,8 @@ fn handle_stages_down(
     inner: &Arc<DaemonInner>,
     request: &RpcRequest,
     reset: bool,
+    scope: Option<&IdempotencyScope>,
+    params_hash: &str,
 ) -> Result<ErrorEnvelope, StageError> {
     if request
         .params
@@ -1664,7 +1885,8 @@ fn handle_stages_down(
     let (mode, engine) = engine_for_runtime(inner, &stage)?;
     let owner = request.owner.clone().unwrap_or_default();
     let op_id = next_op_id(inner, if reset { "reset" } else { "down" });
-    let params_hash = canonical_params_hash(&request.params);
+    let params_hash = params_hash.to_owned();
+    let engine_scope = if reset { None } else { scope.cloned() };
     let operation = if reset { "stages.reset" } else { "stages.down" };
     emit_stage_event(
         inner,
@@ -1682,7 +1904,7 @@ fn handle_stages_down(
         stage: stage.clone(),
         mode,
         owner: owner.clone(),
-        idempotency_key: request.idempotency_key.clone(),
+        idempotency_scope: engine_scope,
         params_hash: params_hash.clone(),
         lease_ttl_secs: inner.config.lease_ttl_secs,
     });
@@ -1729,7 +1951,7 @@ fn handle_stages_down(
         stage: stage.clone(),
         mode,
         owner,
-        idempotency_key: request.idempotency_key.clone(),
+        idempotency_scope: None,
         params_hash,
         lease_ttl_secs: inner.config.lease_ttl_secs,
     }) {
@@ -2015,6 +2237,7 @@ fn finish_run(
 fn handle_tests_run(
     inner: &Arc<DaemonInner>,
     request: &RpcRequest,
+    scope: Option<&IdempotencyScope>,
 ) -> Result<ErrorEnvelope, StageError> {
     let loaded = load_manifest(inner, &request.params)?;
     let requested_modes = requested_modes_from_params(&request.params)?;
@@ -2077,10 +2300,105 @@ fn handle_tests_run(
             .correlation_id
             .clone()
             .or_else(|| request.request_id.clone());
-        let worker_idempotency = request.idempotency_key.clone();
+        let worker_scope = scope.cloned();
         let worker_stage = stage.clone();
         let worker_owner = owner.clone();
         let worker_inner = inner.clone();
+        if let Some(scope) = scope {
+            let probe = TestRunRequest {
+                run_id: String::new(),
+                stage: stage.clone(),
+                mode,
+                owner: owner.clone(),
+                correlation_id: worker_correlation.clone(),
+                idempotency_scope: Some(scope.clone()),
+                loaded: loaded.clone(),
+                plan: plan.clone(),
+                profile: profile.clone(),
+                selection: selection.clone(),
+                lockfile_sha256: plan.lock.sha256.clone(),
+                lease_ttl_secs: inner.config.lease_ttl_secs,
+                cancel: None,
+            };
+            match engine.lookup_test_idempotency(&probe)? {
+                stage_engine::engine::TestIdempotencyLookup::NotRecorded => {}
+                stage_engine::engine::TestIdempotencyLookup::Committed(outcome) => {
+                    let outcome = *outcome;
+                    let mut envelope = outcome.envelope;
+                    envelope.operation = String::from("tests.run");
+                    envelope.run_id = outcome.run_id;
+                    envelope.replayed = Some(true);
+                    return Ok(envelope);
+                }
+                stage_engine::engine::TestIdempotencyLookup::Failed { run_id, error } => {
+                    let run_id = (!run_id.is_empty()).then_some(run_id);
+                    let mut envelope = inner.failure_envelope(
+                        "tests.run",
+                        request,
+                        run_id,
+                        vec![*error],
+                        None,
+                        None,
+                        None,
+                    );
+                    envelope.replayed = Some(true);
+                    return Ok(envelope);
+                }
+                stage_engine::engine::TestIdempotencyLookup::Pending { run_id, op_id } => {
+                    if let Some(handle) = find_handle(inner, &run_id) {
+                        if let Some(finished) = handle.snapshot() {
+                            let mut envelope = finished.envelope;
+                            envelope.operation = String::from("tests.run");
+                            envelope.run_id = run_id;
+                            envelope.replayed = Some(true);
+                            return Ok(envelope);
+                        }
+                        let mut envelope = inner.success_envelope(
+                            "tests.run",
+                            request,
+                            Some(run_id.clone()),
+                            json!({
+                                "run_id": run_id,
+                                "state": "running",
+                                "event_seq": handle.event_seq.load(Ordering::SeqCst),
+                                "operation": "tests.run",
+                                "mode": mode,
+                                "stage": stage,
+                            }),
+                        );
+                        envelope.replayed = Some(true);
+                        return Ok(envelope);
+                    }
+                    let mut error = StageError::new(
+                        ErrorCode::DaemonStateStale,
+                        Phase::Preflight,
+                        format!(
+                            "operation '{op_id}' is incomplete and recoverable; run recovery before replaying idempotency key '{}'",
+                            scope.key
+                        ),
+                    );
+                    error.details = json!({
+                        "key": scope.key,
+                        "operation": "tests.run",
+                        "op_id": op_id,
+                        "status": "failed",
+                        "recoverable": false,
+                        "incomplete": true,
+                    });
+                    let mut envelope = inner.failure_envelope(
+                        "tests.run",
+                        request,
+                        (!run_id.is_empty()).then_some(run_id),
+                        vec![error],
+                        None,
+                        None,
+                        None,
+                    );
+                    envelope.replayed = Some(true);
+                    return Ok(envelope);
+                }
+            }
+        }
         return spawn_single_run(
             inner,
             request,
@@ -2099,7 +2417,7 @@ fn handle_tests_run(
                     mode,
                     owner: worker_owner.clone(),
                     correlation_id: worker_correlation.clone(),
-                    idempotency_key: worker_idempotency.clone(),
+                    idempotency_scope: worker_scope.clone(),
                     loaded: worker_loaded.clone(),
                     plan: worker_plan.clone(),
                     profile: profile.clone(),
@@ -2282,7 +2600,7 @@ fn spawn_matrix_run(
                     mode: *mode,
                     owner: worker_owner.clone(),
                     correlation_id: worker_correlation.clone(),
-                    idempotency_key: None,
+                    idempotency_scope: None,
                     loaded: loaded.clone(),
                     plan: plan.clone(),
                     profile: worker_profile.clone(),
@@ -2522,6 +2840,8 @@ fn matrix_summary(
 fn handle_runs_start(
     inner: &Arc<DaemonInner>,
     request: &RpcRequest,
+    scope: Option<&IdempotencyScope>,
+    params_hash: &str,
 ) -> Result<ErrorEnvelope, StageError> {
     let loaded = load_manifest(inner, &request.params)?;
     let outcome = build_plan_for(&loaded, &request.params, None)?;
@@ -2598,8 +2918,8 @@ fn handle_runs_start(
         .correlation_id
         .clone()
         .or_else(|| request.request_id.clone());
-    let idempotency_key = request.idempotency_key.clone();
-    let params_hash = canonical_params_hash(&request.params);
+    let worker_scope = scope.cloned();
+    let params_hash = params_hash.to_owned();
     let worker_max_timeout = inner.config.limits.max_run_timeout_ms;
     spawn_single_run(
         inner,
@@ -2621,7 +2941,7 @@ fn handle_runs_start(
                 mode,
                 owner: worker_owner,
                 correlation_id: correlation,
-                idempotency_key,
+                idempotency_scope: worker_scope,
                 params_hash,
                 loaded: worker_loaded,
                 plan: worker_plan,
@@ -2875,6 +3195,22 @@ fn handle_runs_cancel(
     let owner = request.owner.clone().unwrap_or_default();
     let Some(handle) = find_handle(inner, run_id) else {
         if let Some(view) = persisted_run_view(inner, run_id) {
+            let persisted_owner = view
+                .get("owner")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if persisted_owner != owner {
+                let mut error = request_error(
+                    ErrorCode::PolicyLeaseOwnerMismatch,
+                    format!("run '{run_id}' is owned by '{persisted_owner}', not '{owner}'"),
+                );
+                error.details = json!({
+                    "run_id": run_id,
+                    "holder": {"owner": persisted_owner},
+                    "requested_owner": owner,
+                });
+                return Err(error);
+            }
             let failed = view
                 .get("envelope")
                 .and_then(|item| item.get("ok"))
@@ -3060,7 +3396,11 @@ fn handle_runs_show(
         .and_then(Value::as_str)
         .ok_or_else(|| request_error(ErrorCode::RequestInvalid, "run_id is required"))?;
     if let Some(handle) = find_handle(inner, run_id) {
-        let view = run_view_from_handle(&handle);
+        let view = if handle.meta.run_id == run_id {
+            run_view_from_handle(&handle)
+        } else {
+            alias_child_view(&handle, run_id)
+        };
         return Ok(inner.success_envelope("runs.show", request, Some(run_id.to_owned()), view));
     }
     if let Some(view) = persisted_run_view(inner, run_id) {
@@ -3070,6 +3410,57 @@ fn handle_runs_show(
         ErrorCode::ConfigRunNotFound,
         format!("run '{run_id}' was not found"),
     ))
+}
+
+fn alias_child_view(handle: &Arc<RunHandle>, child_id: &str) -> Value {
+    if let Some(finished) = handle.snapshot() {
+        if let Some(summary) = finished
+            .matrix
+            .as_ref()
+            .and_then(|matrix| matrix.get("runs"))
+            .and_then(Value::as_array)
+            .and_then(|runs| {
+                runs.iter()
+                    .find(|item| item.get("run_id").and_then(Value::as_str) == Some(child_id))
+            })
+        {
+            return json!({
+                "run_id": child_id,
+                "operation": "tests.run",
+                "stage": handle.meta.stage,
+                "mode": summary.get("mode").cloned().unwrap_or(Value::Null),
+                "modes": summary.get("mode").cloned().map(|mode| json!([mode])).unwrap_or_else(|| json!([])),
+                "owner": handle.meta.owner,
+                "parent_run_id": handle.meta.run_id,
+                "started_at_unix": handle.meta.started_at_unix,
+                "state": summary.get("state").cloned().unwrap_or(json!("failed")),
+                "result": summary.get("result").cloned().unwrap_or(Value::Null),
+                "rc": summary.get("rc").cloned().unwrap_or(Value::Null),
+                "cleanup": json!({
+                    "status": summary.get("cleanup").cloned().unwrap_or(Value::Null),
+                    "verified": summary.get("cleanup_verified").cloned().unwrap_or(Value::Null),
+                }),
+                "evidence": {
+                    "bundle_id": summary.get("bundle_id").cloned().unwrap_or(Value::Null),
+                    "redacted": true,
+                },
+                "capability_results": summary.get("capability_results").cloned().unwrap_or(Value::Null),
+                "capabilities": summary.get("capabilities").cloned().unwrap_or(Value::Null),
+                "envelope": summary.get("envelope").cloned().unwrap_or(Value::Null),
+            });
+        }
+    }
+    json!({
+        "run_id": child_id,
+        "operation": "tests.run",
+        "stage": handle.meta.stage,
+        "mode": Value::Null,
+        "modes": handle.meta.modes,
+        "owner": handle.meta.owner,
+        "parent_run_id": handle.meta.run_id,
+        "started_at_unix": handle.meta.started_at_unix,
+        "state": "running",
+    })
 }
 
 fn run_view_from_handle(handle: &Arc<RunHandle>) -> Value {
@@ -3130,7 +3521,7 @@ fn run_view_from_journal(record: &stage_engine::journal::JournalRunRecord) -> Va
     if envelope_value.is_null() {
         if let Some(mut failure) = record.failure.clone() {
             failure.details = json!({
-                "key": record.idempotency_key,
+                "key": record.idempotency_scope.as_ref().map(|scope| scope.key.clone()),
                 "op_id": record.op_id,
                 "status": "failed",
                 "recoverable": false,
@@ -3186,7 +3577,7 @@ fn run_view_from_journal(record: &stage_engine::journal::JournalRunRecord) -> Va
         "operation": operation,
         "stage": record.stage,
         "mode": record.mode,
-        "owner": Value::Null,
+        "owner": record.owner,
         "started_at_unix": record.created_at_unix,
         "updated_at_unix": record.updated_at_unix,
         "state": state,
@@ -3398,7 +3789,10 @@ fn input_action_value(
                     "input.type requires 'text'",
                 )
             })?;
-            Ok(json!({"text_length": text.chars().count()}))
+            Ok(json!({
+                "text": text,
+                "text_length": text.chars().count(),
+            }))
         }
         "input.key" => {
             let key = params
@@ -3517,12 +3911,7 @@ fn handle_input(
             ),
         ));
     }
-    let capability = match descriptor.name {
-        "input.click" | "input.move" | "input.drag" => stage_core::mode::CapabilityId::PointerInput,
-        "input.type" => stage_core::mode::CapabilityId::InputUnicode,
-        "input.key" | "input.combo" => stage_core::mode::CapabilityId::KeyboardInput,
-        _ => stage_core::mode::CapabilityId::PointerInput,
-    };
+    let capability = stage_engine::platform::input_capability_for_operation(descriptor.name);
     let observation = engine.platform().mode.observation();
     let capability_result = observation
         .capability(capability)
@@ -4070,45 +4459,6 @@ fn handle_evidence_export(
     ))
 }
 
-fn approvals_file(inner: &DaemonInner) -> PathBuf {
-    approvals_path(&inner.roots)
-}
-
-fn append_approval_wal(inner: &DaemonInner, record: &ApprovalRecord) -> Result<(), StageError> {
-    let entry = json!({
-        "schema_version": 1,
-        "record": record,
-    });
-    let mut line = serde_json::to_string(&entry).map_err(|error| {
-        StageError::new(
-            ErrorCode::HostIoError,
-            Phase::Report,
-            format!("serialize approval WAL entry: {error}"),
-        )
-    })?;
-    line.push('\n');
-    let path = approvals_wal_path(&inner.roots);
-    store::append_bytes_private(&path, line.as_bytes(), 0o600)?;
-    store::sync_file(&path)?;
-    Ok(())
-}
-
-fn persist_approvals(inner: &DaemonInner, records: &[ApprovalRecord]) -> Result<(), StageError> {
-    let value = json!({
-        "schema_version": 1,
-        "records": records,
-    });
-    let mut text = serde_json::to_string_pretty(&value).map_err(|error| {
-        StageError::new(
-            ErrorCode::HostIoError,
-            Phase::Report,
-            format!("serialize approval store: {error}"),
-        )
-    })?;
-    text.push('\n');
-    store::write_atomic_private(&approvals_file(inner), text.as_bytes(), 0o600)
-}
-
 fn handle_approvals_list(
     inner: &Arc<DaemonInner>,
     request: &RpcRequest,
@@ -4225,10 +4575,11 @@ fn handle_approvals_request(
         .approvals
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    append_approval_wal(inner, &record)?;
+    stage_platform::approvals::append_wal(&inner.roots.state_root, &record)?;
     let mut candidate = records.clone();
     candidate.push(record.clone());
-    persist_approvals(inner, &candidate)?;
+    stage_platform::approvals::publish_snapshot(&inner.roots.state_root, &candidate)?;
+    stage_platform::approvals::compact_wal(&inner.roots.state_root)?;
     records.push(record.clone());
     let value = serde_json::to_value(&record).unwrap_or(Value::Null);
     Ok(inner.success_envelope("approvals.request", request, None, value))

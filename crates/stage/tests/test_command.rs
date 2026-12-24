@@ -285,7 +285,7 @@ fn stage_test_mode_twin_json_runs_managed_lifecycle_seals_evidence_and_redacts()
         .map(|entry| entry.file_name().to_string_lossy().into_owned())
         .collect();
     assert_eq!(listed_after.len(), 3);
-    let _ignored = fs::remove_dir_all(&env.root);
+    stage_testkit::cleanup_temp_root(&env.root);
 }
 
 #[test]
@@ -311,7 +311,7 @@ fn stage_test_product_failure_timeout_capability_refusal_and_cancel_map_to_contr
         .join("runs/twin")
         .join(value["run_id"].as_str().unwrap());
     assert_eq!(verify_bundle(&bundle_path).unwrap().result, RunResult::Fail);
-    let _ignored = fs::remove_dir_all(&env.root);
+    stage_testkit::cleanup_temp_root(&env.root);
 
     let env = Env::new("timeout");
     env.write_stagefile(
@@ -345,7 +345,7 @@ tests:
         .join("runs/twin")
         .join(value["run_id"].as_str().unwrap());
     assert_eq!(verify_bundle(&bundle_path).unwrap().result, RunResult::Fail);
-    let _ignored = fs::remove_dir_all(&env.root);
+    stage_testkit::cleanup_temp_root(&env.root);
 
     let env = Env::new("capability");
     env.write_stagefile(
@@ -379,7 +379,7 @@ tests:
     assert!(!env.evidence_root().join("host.lease.json").exists());
     assert!(!env.evidence_root().join("staging").exists());
     assert!(!env.xdg.join("runtime/stage/locks").exists());
-    let _ignored = fs::remove_dir_all(&env.root);
+    stage_testkit::cleanup_temp_root(&env.root);
 
     let env = Env::new("cancel");
     let pid_file = env.root.join("child.pid");
@@ -474,7 +474,7 @@ tests:
         }
     }
     assert!(!env.evidence_root().join("host.lease.json").exists());
-    let _ignored = fs::remove_dir_all(&env.root);
+    stage_testkit::cleanup_temp_root(&env.root);
 }
 
 #[test]
@@ -503,5 +503,5 @@ tests:
     assert!(!env.evidence_root().join("runs").exists());
     assert!(!env.evidence_root().join("host.lease.json").exists());
     assert!(!env.evidence_root().join("staging").exists());
-    let _ignored = fs::remove_dir_all(&env.root);
+    stage_testkit::cleanup_temp_root(&env.root);
 }

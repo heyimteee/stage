@@ -194,7 +194,36 @@ tests:
         json!({"op": "runs.show", "id": "show", "params": {"run_id": run_id}}),
     );
     assert_eq!(shown["ok"], true, "{shown}");
+    assert_eq!(shown["result"]["owner"], "agent-a", "{shown}");
     assert_ne!(shown["result"]["result"].as_str(), Some("pass"), "{shown}");
+    let cancel_wrong_owner = call(
+        &socket,
+        json!({
+            "op": "runs.cancel",
+            "id": "cancel-wrong-owner",
+            "owner": "agent-b",
+            "params": {"run_id": run_id},
+        }),
+    );
+    assert_eq!(cancel_wrong_owner["ok"], false, "{cancel_wrong_owner}");
+    assert_eq!(
+        cancel_wrong_owner["errors"][0]["code"], "policy.lease_owner_mismatch",
+        "{cancel_wrong_owner}"
+    );
+    let cancel_owner = call(
+        &socket,
+        json!({
+            "op": "runs.cancel",
+            "id": "cancel-owner",
+            "owner": "agent-a",
+            "params": {"run_id": run_id},
+        }),
+    );
+    assert_eq!(cancel_owner["ok"], false, "{cancel_owner}");
+    assert_eq!(
+        cancel_owner["errors"][0]["code"], "daemon.state_stale",
+        "{cancel_owner}"
+    );
     assert!(
         matches!(
             shown["result"]["state"].as_str(),
@@ -240,5 +269,5 @@ tests:
     let _ignored = child2.kill();
     let _ignored = child2.wait();
     let _ignored = fs::set_permissions(&root, fs::Permissions::from_mode(0o700));
-    let _ignored = fs::remove_dir_all(&root);
+    stage_testkit::cleanup_temp_root(&root);
 }
