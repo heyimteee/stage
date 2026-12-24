@@ -1398,3 +1398,15 @@ fn offline_doctor_inspects_runtime_locks_instead_of_trusting_fresh_ok_health() {
     );
     cleanup(&root);
 }
+
+#[test]
+fn broken_stagefile_fails_commands_that_do_not_own_the_manifest() {
+    let root = temp_root("init-broken-manifest");
+    fs::write(root.join("Stagefile.yaml"), "version: [unterminated\n").expect("manifest");
+    let (code, value, stdout, _) = run(&root, &["status", "--json"]);
+    assert_ne!(code, 0, "{stdout}");
+    assert_eq!(value["ok"], false, "{stdout}");
+    let code_text = value["errors"][0]["code"].as_str().unwrap_or("");
+    assert!(code_text.starts_with("config."), "{stdout}");
+    cleanup(&root);
+}

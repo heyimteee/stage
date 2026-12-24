@@ -50,7 +50,11 @@ pub fn socket_path(cfg: &Config) -> PathBuf {
 }
 
 /// Build the one configured boundary redactor from the loaded Stage config.
-pub fn redactor_for_config(cfg: &Config) -> Redactor {
+///
+/// A secret file that does not exist yet (stage not provisioned) contributes no secret; a
+/// configured secret file that exists but cannot be read is an error, never a silently
+/// weaker redactor.
+pub fn redactor_for_config(cfg: &Config) -> std::result::Result<Redactor, StageError> {
     let homes = vec![
         format!("/Users/{}", cfg.mac.console_user),
         format!("/Users/{}", cfg.stage.account),
@@ -60,15 +64,25 @@ pub fn redactor_for_config(cfg: &Config) -> Redactor {
     ];
     let users = vec![cfg.mac.console_user.clone(), cfg.stage.account.clone()];
     let mut secrets = Vec::new();
-    if let Ok(secret) = password(cfg) {
-        let trimmed = secret.trim();
-        if !trimmed.is_empty() {
-            secrets.push(trimmed.to_owned());
+    let secret_path = expand(&cfg.stage.secret_file);
+    match std::fs::read_to_string(&secret_path) {
+        Ok(secret) => {
+            let trimmed = secret.trim();
+            if !trimmed.is_empty() {
+                secrets.push(trimmed.to_owned());
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(from_legacy_error(&Error::Config(format!(
+                "configured secret file {} is unreadable: {error}",
+                secret_path.display()
+            ))));
         }
     }
-    Redactor::new(homes, users)
+    Ok(Redactor::new(homes, users)
         .with_hostnames(vec![cfg.mac.ssh_host.clone(), cfg.mac.vnc_host.clone()])
-        .with_known_secrets(&secrets)
+        .with_known_secrets(&secrets))
 }
 
 /// Generic redaction rules with no configured identities. Used only where no config exists
@@ -82,7 +96,7 @@ pub fn neutral_redactor() -> Redactor {
 /// never a weaker fallback redactor.
 pub fn load_redactor(path: Option<&Path>) -> std::result::Result<Redactor, StageError> {
     let cfg = load(path).map_err(|error| from_legacy_error(&error))?;
-    Ok(redactor_for_config(&cfg))
+    redactor_for_config(&cfg)
 }
 
 /// Load config and its one configured redactor together at process start.
@@ -90,7 +104,7 @@ pub fn load_with_redactor(
     path: Option<&Path>,
 ) -> std::result::Result<(Config, Redactor), StageError> {
     let cfg = load(path).map_err(|error| from_legacy_error(&error))?;
-    let redactor = redactor_for_config(&cfg);
+    let redactor = redactor_for_config(&cfg)?;
     Ok((cfg, redactor))
 }
 

@@ -48,7 +48,7 @@ fn config_redactor_loads_configured_identities_and_secret_contents() {
         },
         shadow: ShadowConfig::default(),
     };
-    let redactor = redactor_for_config(&cfg);
+    let redactor = redactor_for_config(&cfg).unwrap();
     let console_home = format!("/{}/{}", "Users", "console-fixture");
     let stage_home = format!("/{}/{}", "Users", "stage-fixture");
     let input = format!(
@@ -71,4 +71,53 @@ fn config_redactor_loads_configured_identities_and_secret_contents() {
     assert!(scrubbed.contains("<HOME>"), "{scrubbed}");
     assert!(scrubbed.contains("<USER>"), "{scrubbed}");
     assert!(scrubbed.contains("<REDACTED>"), "{scrubbed}");
+}
+
+fn plain_config(secret_file: String, evidence: String) -> Config {
+    Config {
+        mac: Mac {
+            ssh_host: String::from("lab-host"),
+            vnc_host: String::from("192.0.2.10"),
+            vnc_port: 5900,
+            console_user: String::from("console-fixture"),
+            lab_dir: String::from("dev/stage-lab"),
+        },
+        stage: Stage {
+            name: String::from("demo"),
+            account: String::from("stage-fixture"),
+            uid: 502,
+            secret_file,
+            shared: format!("/{}/Shared/{}", "Users", "demo-lab"),
+            evidence,
+            idle_down_minutes: None,
+        },
+        shadow: ShadowConfig::default(),
+    }
+}
+
+#[test]
+fn unreadable_configured_secret_file_is_an_error_but_a_missing_one_is_not() {
+    let root = std::env::temp_dir().join(format!(
+        "stage-config-secret-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&root).unwrap();
+    let root = TempRoot(root);
+    let evidence = root.0.join("evidence").display().to_string();
+    // Exists but cannot be read as a file: a directory stands in for any read failure.
+    let unreadable = root.0.join("secret-dir");
+    fs::create_dir_all(&unreadable).unwrap();
+    let error = redactor_for_config(&plain_config(
+        unreadable.display().to_string(),
+        evidence.clone(),
+    ))
+    .unwrap_err();
+    assert!(error.message.contains("unreadable"), "{}", error.message);
+    // Not provisioned yet: no secret to redact, not a failure.
+    let missing = root.0.join("not-created");
+    redactor_for_config(&plain_config(missing.display().to_string(), evidence)).unwrap();
 }

@@ -828,16 +828,45 @@ fn configured_redactor() -> &'static Redactor {
     EMERGENCY_REDACTOR.get_or_init(stage_platform::config::neutral_redactor)
 }
 
-fn init_cli_process(cli: &Cli) -> std::result::Result<(), StageError> {
-    let (cfg, mut redactor) = stage_platform::config::load_with_redactor(cli.config.as_deref())?;
-    if let Ok(discovered) = discover_manifest(None) {
-        if let Ok(loaded) = stage_project::load_discovered(discovered) {
-            redactor = stage_platform::config::redactor_with_manifest(
-                redactor,
-                &loaded.manifest,
-                &loaded.root,
-            );
-        }
+enum InitFailure {
+    Config(StageError),
+    Stagefile(StagefileError),
+}
+
+fn init_cli_process(cli: &Cli) -> std::result::Result<(), InitFailure> {
+    let (cfg, mut redactor) = stage_platform::config::load_with_redactor(cli.config.as_deref())
+        .map_err(InitFailure::Config)?;
+    // Commands that consume the Stagefile report its failure in their own result shape; every
+    // other command fails here rather than silently running with a weaker redactor.
+    let owns_manifest = matches!(
+        cli.cmd,
+        Cmd::Modes { .. }
+            | Cmd::Plan { .. }
+            | Cmd::Validate { .. }
+            | Cmd::Lock { .. }
+            | Cmd::Test { .. }
+            | Cmd::Doctor { .. }
+    );
+    match discover_manifest(None) {
+        // No Stagefile in scope: nothing to layer onto the redactor.
+        Err(error)
+            if error
+                .errors
+                .iter()
+                .all(|e| e.code == ErrorCode::ConfigManifestNotFound) => {}
+        Err(_) if owns_manifest => {}
+        Err(error) => return Err(InitFailure::Stagefile(error)),
+        Ok(discovered) => match stage_project::load_discovered(discovered) {
+            Ok(loaded) => {
+                redactor = stage_platform::config::redactor_with_manifest(
+                    redactor,
+                    &loaded.manifest,
+                    &loaded.root,
+                );
+            }
+            Err(_) if owns_manifest => {}
+            Err(error) => return Err(InitFailure::Stagefile(error)),
+        },
     }
     CLI_CONFIG.get_or_init(|| cfg);
     CLI_REDACTOR.get_or_init(|| redactor);
@@ -1113,8 +1142,12 @@ fn main() {
 }
 
 fn real_main(cli: &Cli) -> Result<i32> {
-    if let Err(error) = init_cli_process(cli) {
-        let envelope = failure_envelope(command_operation(&cli.cmd), None, vec![error], None);
+    if let Err(failure) = init_cli_process(cli) {
+        let operation = command_operation(&cli.cmd);
+        let envelope = match failure {
+            InitFailure::Config(error) => failure_envelope(operation, None, vec![error], None),
+            InitFailure::Stagefile(error) => stagefile_failure_envelope(operation, None, error),
+        };
         return Ok(print_envelope(cli, &envelope, |_| String::new()));
     }
     if matches!(cli.cmd, Cmd::Daemon { .. }) {
