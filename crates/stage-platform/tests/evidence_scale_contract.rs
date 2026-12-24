@@ -10,6 +10,7 @@ use stage_core::mode::{
     BuiltinModeContract, EnvironmentMetadata, HostFacts, ModeContract, ModeFacts, ModeId,
     ModeMetadata, SipPosture,
 };
+use stage_core::redact::Redactor;
 use stage_platform::evidence_ops::{list_evidence, EvidenceQuery};
 use std::cell::Cell;
 use std::fs;
@@ -94,7 +95,8 @@ fn template_bundle(root: &Path) -> (Value, Value) {
         1_790_000_000,
         Selection::default(),
     );
-    let writer = BundleWriter::create(root, run_id, ModeId::Twin, &run).unwrap();
+    let writer =
+        BundleWriter::create(root, run_id, ModeId::Twin, &run, &Redactor::from_env()).unwrap();
     let provenance = Provenance::new(run_id, "0.1.0", "sha256:manifest", None, None);
     let fingerprint = EvidenceFingerprint::new(
         metadata(run_id),

@@ -1367,6 +1367,7 @@ pub struct BundleWriter {
     used_count: Cell<usize>,
     budget_overflows: RefCell<Vec<ArtifactBudgetOverflow>>,
     measurements: RefCell<Option<MeasurementsDocument>>,
+    redactor: crate::redact::Redactor,
 }
 
 impl BundleWriter {
@@ -1375,6 +1376,7 @@ impl BundleWriter {
         run_id: &str,
         mode: ModeId,
         run: &RunRecord,
+        redactor: &crate::redact::Redactor,
     ) -> Result<Self, StageError> {
         if run_id.is_empty() || !safe_relative(run_id) || run_id.contains('/') {
             return Err(write_error("invalid run_id for staging directory"));
@@ -1400,6 +1402,7 @@ impl BundleWriter {
             used_count: Cell::new(0),
             budget_overflows: RefCell::new(Vec::new()),
             measurements: RefCell::new(None),
+            redactor: redactor.clone(),
         };
         write_atomic(
             &writer.staging_dir.join(".mode"),
@@ -1422,6 +1425,33 @@ impl BundleWriter {
         self.mode
     }
 
+    fn redacted_run(&self, run: &RunRecord) -> RunRecord {
+        let mut redacted = run.clone();
+        redacted.correlation_id = redacted
+            .correlation_id
+            .as_deref()
+            .map(|value| self.redactor.scrub_str(value));
+        redacted.request_id = redacted
+            .request_id
+            .as_deref()
+            .map(|value| self.redactor.scrub_str(value));
+        redacted.parent_run_id = redacted
+            .parent_run_id
+            .as_deref()
+            .map(|value| self.redactor.scrub_str(value));
+        redacted
+    }
+
+    fn redacted_provenance(&self, value: &Provenance) -> Provenance {
+        let mut redacted = value.clone();
+        redacted.invocation.correlation_id = redacted
+            .invocation
+            .correlation_id
+            .as_deref()
+            .map(|correlation| self.redactor.scrub_str(correlation));
+        redacted
+    }
+
     pub fn write_run(&self, run: &RunRecord) -> Result<(), StageError> {
         if run.run_id != self.run_id || run.mode != self.mode {
             return Err(evidence_error(
@@ -1429,7 +1459,8 @@ impl BundleWriter {
                 "run record identity does not match evidence writer",
             ));
         }
-        write_json_atomic(&self.staging_dir.join("run.json"), run)
+        let redacted = self.redacted_run(run);
+        write_json_atomic(&self.staging_dir.join("run.json"), &redacted)
     }
 
     pub fn write_provenance(&self, value: &Provenance) -> Result<(), StageError> {
@@ -1439,7 +1470,8 @@ impl BundleWriter {
                 "provenance run_id does not match evidence writer",
             ));
         }
-        write_json_atomic(&self.staging_dir.join("provenance.json"), value)
+        let redacted = self.redacted_provenance(value);
+        write_json_atomic(&self.staging_dir.join("provenance.json"), &redacted)
     }
 
     pub fn write_fingerprint(&self, value: &EvidenceFingerprint) -> Result<(), StageError> {
@@ -1453,7 +1485,8 @@ impl BundleWriter {
     }
 
     pub fn write_text(&self, relative: &str, text: &str) -> Result<(), StageError> {
-        self.write_bytes(relative, text.as_bytes())
+        let scrubbed = self.redactor.scrub_str(text);
+        self.write_bytes(relative, scrubbed.as_bytes())
     }
 
     pub fn write_bytes(&self, relative: &str, bytes: &[u8]) -> Result<(), StageError> {
@@ -1573,7 +1606,7 @@ impl BundleWriter {
         event.run_seq = next;
         event.ts = format_timestamp(event.ts_unix);
         event.event_id = format!("evt-{}-{next}", self.run_id);
-        let redactor = crate::redact::Redactor::shared_default();
+        let redactor = &self.redactor;
         event.ts = redactor.scrub_str(&event.ts);
         event.event_id = redactor.scrub_str(&event.event_id);
         event.event_type = redactor.scrub_str(&event.event_type);
@@ -1810,7 +1843,11 @@ impl BundleWriter {
         }
         write_json_atomic(&self.staging_dir.join("cleanup.json"), cleanup)?;
         write_json_atomic(&self.staging_dir.join("verdict.json"), verdict)?;
-        write_json_atomic(&self.staging_dir.join("provenance.json"), provenance)?;
+        let redacted_provenance = self.redacted_provenance(provenance);
+        write_json_atomic(
+            &self.staging_dir.join("provenance.json"),
+            &redacted_provenance,
+        )?;
         write_json_atomic(&self.staging_dir.join("fingerprint.json"), fingerprint)?;
         let mut final_run = run.clone();
         if matches!(
@@ -1827,7 +1864,8 @@ impl BundleWriter {
         if measurements.is_some() {
             final_run.files.measurements = Some(String::from("measurements.json"));
         }
-        write_json_atomic(&self.staging_dir.join("run.json"), &final_run)?;
+        let redacted_run = self.redacted_run(&final_run);
+        write_json_atomic(&self.staging_dir.join("run.json"), &redacted_run)?;
         self.flush_events()?;
         let mode_marker = self.staging_dir.join(".mode");
         if mode_marker.exists() {

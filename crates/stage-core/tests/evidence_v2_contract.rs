@@ -17,6 +17,7 @@ use stage_core::mode::{
     SipPosture,
 };
 use stage_core::observe::{Observation, ObservationSource};
+use stage_core::redact::Redactor;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -190,7 +191,8 @@ fn verdict_pass(run: &RunRecord) -> Verdict {
 
 fn seal_basic(root: &Path, run_id: &str, created_unix: u64) -> PathBuf {
     let run = run_record(run_id, created_unix);
-    let writer = BundleWriter::create(root, run_id, ModeId::Twin, &run).unwrap();
+    let writer =
+        BundleWriter::create(root, run_id, ModeId::Twin, &run, &Redactor::from_env()).unwrap();
     let mut event = RunEvent::new(
         run_id,
         "demo",
@@ -218,6 +220,73 @@ fn run_cleanup() -> CleanupReport {
 }
 
 #[test]
+fn configured_redactor_scrubs_event_provenance_and_run_correlation_at_writer_boundary() {
+    let root = temp_root("configured-redactor");
+    let run_id = "run-20261220T153010Z-a1b2c3d4";
+    let secret = String::from("zebra-quartz-7788");
+    let raw_correlation = String::from("corr-fixture-account-zebra-quartz-7788");
+    let redactor = Redactor::for_single_user("local-user", "/tmp/local-home")
+        .with_accounts(
+            vec![String::from("/Users/fixture-account")],
+            vec![String::from("fixture-account")],
+        )
+        .with_known_secrets(std::slice::from_ref(&secret));
+    let mut run = run_record(run_id, 1_790_000_010);
+    run.correlation_id = Some(raw_correlation.clone());
+    let writer = BundleWriter::create(&root, run_id, ModeId::Twin, &run, &redactor).unwrap();
+    let mut event = RunEvent::new(
+        run_id,
+        "demo",
+        ModeId::Twin,
+        1_790_000_010,
+        "run.started",
+        EventCategoryV2::Run,
+        "run started",
+    );
+    event.correlation_id = Some(raw_correlation.clone());
+    writer.append_event(&mut event).unwrap();
+    writer
+        .write_text(
+            "logs/tests/smoke.stdout.log",
+            &format!("corr={raw_correlation} token={secret}\n"),
+        )
+        .unwrap();
+    let mut provenance = provenance(run_id);
+    provenance.invocation.correlation_id = Some(raw_correlation.clone());
+    writer.write_provenance(&provenance).unwrap();
+    let sealed = writer
+        .seal(
+            &run,
+            &verdict_pass(&run),
+            &provenance,
+            &fingerprint(run_id),
+            &CleanupRecord::new(run_id, run_cleanup()),
+        )
+        .unwrap();
+    let expected = "corr-<USER>-<REDACTED>";
+    let events = fs::read_to_string(sealed.path.join("events.ndjson")).unwrap();
+    for line in events.lines() {
+        let value: Value = serde_json::from_str(line).unwrap();
+        assert_eq!(value["correlation_id"], expected);
+        assert!(!line.contains("fixture-account"));
+        assert!(!line.contains(&secret));
+    }
+    let provenance_json: Value =
+        serde_json::from_str(&fs::read_to_string(sealed.path.join("provenance.json")).unwrap())
+            .unwrap();
+    assert_eq!(provenance_json["invocation"]["correlation_id"], expected);
+    let run_json: Value =
+        serde_json::from_str(&fs::read_to_string(sealed.path.join("run.json")).unwrap()).unwrap();
+    assert_eq!(run_json["correlation_id"], expected);
+    let log = fs::read_to_string(sealed.path.join("logs/tests/smoke.stdout.log")).unwrap();
+    assert!(!log.contains("fixture-account"));
+    assert!(!log.contains(&secret));
+    assert!(log.contains(expected));
+    assert_eq!(verify_bundle(&sealed.path).unwrap().result, RunResult::Pass);
+    cleanup(&root);
+}
+
+#[test]
 fn run_ids_and_timestamps_follow_contract_format() {
     assert_eq!(format_timestamp(0), "1970-01-01T00:00:00Z");
     let run_id = format_run_id(1_797_780_600, "a1b2c3d4");
@@ -236,7 +305,8 @@ fn sealing_writes_complete_atomic_immutable_integrity_verified_bundle() {
     let root = temp_root("seal");
     let run_id = "run-20261220T153000Z-a1b2c3d4";
     let run = run_record(run_id, 1_790_000_000);
-    let writer = BundleWriter::create(&root, run_id, ModeId::Twin, &run).unwrap();
+    let writer =
+        BundleWriter::create(&root, run_id, ModeId::Twin, &run, &Redactor::from_env()).unwrap();
     assert!(root.join("staging").join(run_id).is_dir());
     writer
         .write_text("logs/tests/smoke.stdout.log", "hello\n")
@@ -451,7 +521,8 @@ fn tamper_missing_extra_symlink_and_schema_corruption_are_rejected() {
     let root = temp_root("schema");
     let run_id = "run-20261220T153002Z-c1b2c3d4";
     let run = run_record(run_id, 1_790_000_002);
-    let writer = BundleWriter::create(&root, run_id, ModeId::Twin, &run).unwrap();
+    let writer =
+        BundleWriter::create(&root, run_id, ModeId::Twin, &run, &Redactor::from_env()).unwrap();
     let mut verdict = verdict_pass(&run);
     verdict.schema_version = 3;
     let sealed = writer
@@ -476,7 +547,8 @@ fn staging_is_never_listed_and_stale_or_corrupt_staging_recovers_as_incomplete()
     let root = temp_root("staging");
     let run_id = "run-20261220T153003Z-d1b2c3d4";
     let run = run_record(run_id, 1_790_000_003);
-    let writer = BundleWriter::create(&root, run_id, ModeId::Twin, &run).unwrap();
+    let writer =
+        BundleWriter::create(&root, run_id, ModeId::Twin, &run, &Redactor::from_env()).unwrap();
     writer
         .write_text("logs/partial.log", "partial output\n")
         .unwrap();
@@ -635,7 +707,8 @@ fn sealed_bundle_tree_is_private_read_only_and_verify_flags_added_files() {
     let root = temp_root("immutable");
     let run_id = "run-20261220T153006Z-a1b2c3d4";
     let run = run_record(run_id, 1_790_000_006);
-    let writer = BundleWriter::create(&root, run_id, ModeId::Twin, &run).unwrap();
+    let writer =
+        BundleWriter::create(&root, run_id, ModeId::Twin, &run, &Redactor::from_env()).unwrap();
     writer
         .write_text("logs/tests/smoke.stdout.log", "bounded log\n")
         .unwrap();
@@ -731,7 +804,8 @@ fn stale_staging_without_fingerprint_recovers_with_unknown_facts_and_never_guess
     let root = temp_root("recovery-facts");
     let run_id = "run-20261220T153007Z-a1b2c3d4";
     let run = run_record(run_id, 1_790_000_007);
-    let writer = BundleWriter::create(&root, run_id, ModeId::Twin, &run).unwrap();
+    let writer =
+        BundleWriter::create(&root, run_id, ModeId::Twin, &run, &Redactor::from_env()).unwrap();
     drop(writer);
     let recovered = recover_staging(&root, 1_790_000_007 + 601, 600).unwrap();
     assert_eq!(recovered.len(), 1);
@@ -772,7 +846,8 @@ fn bundle_writer_enforces_single_bundle_count_limits_for_all_artifact_kinds() {
     let root = temp_root("budgets");
     let run_id = "run-20261220T153010Z-a1b2c3d4";
     let run = run_record(run_id, 1_790_000_010);
-    let writer = BundleWriter::create(&root, run_id, ModeId::Twin, &run).unwrap();
+    let writer =
+        BundleWriter::create(&root, run_id, ModeId::Twin, &run, &Redactor::from_env()).unwrap();
     writer.set_artifact_limits(ArtifactLimits {
         single_bytes: 8,
         bundle_bytes: 14,

@@ -110,7 +110,8 @@ fn export_and_import_stream_large_archives_with_bounded_peak_buffer() {
         1_790_000_000,
         Selection::default(),
     );
-    let writer = BundleWriter::create(&root.0, run_id, ModeId::Twin, &run).unwrap();
+    let writer =
+        BundleWriter::create(&root.0, run_id, ModeId::Twin, &run, &Redactor::from_env()).unwrap();
     let meta = metadata(run_id);
     let provenance = Provenance::new(run_id, "0.1.0", "sha256:manifest", None, None);
     let fingerprint = EvidenceFingerprint::new(

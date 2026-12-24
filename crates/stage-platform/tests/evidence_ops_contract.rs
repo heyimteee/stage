@@ -170,7 +170,8 @@ fn build_bundle_with_options(
         profile: Some(String::from("default")),
     };
     let run = RunRecord::new(run_id, "demo", "smoke", ModeId::Twin, created, selection);
-    let writer = BundleWriter::create(root, run_id, ModeId::Twin, &run).unwrap();
+    let writer =
+        BundleWriter::create(root, run_id, ModeId::Twin, &run, &Redactor::from_env()).unwrap();
     let metadata = mode_metadata(run_id);
     let provenance = Provenance::new(
         run_id,
@@ -649,7 +650,8 @@ fn measurements_validation_rejects_inconsistent_quality() {
         1_790_000_000,
         selection,
     );
-    let writer = BundleWriter::create(&root, run_id, ModeId::Twin, &run).unwrap();
+    let writer =
+        BundleWriter::create(&root, run_id, ModeId::Twin, &run, &Redactor::from_env()).unwrap();
     let bad = MeasurementRecord {
         measurement_id: String::from("m-001"),
         name: String::from("bad"),

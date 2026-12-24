@@ -4,6 +4,7 @@
 use serde_json::Value;
 use stage_core::evidence_v2::{verify_bundle, RunResult, TestStatus};
 use stage_core::mode::ModeId;
+use stage_core::redact::Redactor;
 use stage_core::stagefile::{LoadedStagefile, PlanOptions};
 use stage_engine::engine::{cleanup_step_names, Engine, TestRunRequest};
 use stage_engine::journal::Journal;
@@ -3976,7 +3977,14 @@ fn seed_matrix_bundle(roots: &EngineRoots, now: u64) -> String {
     };
     let run = RunRecord::new(&run_id, "demo", "smoke", ModeId::Twin, now, selection)
         .with_state(RunState::Running);
-    let writer = BundleWriter::create(&roots.evidence_root, &run_id, ModeId::Twin, &run).unwrap();
+    let writer = BundleWriter::create(
+        &roots.evidence_root,
+        &run_id,
+        ModeId::Twin,
+        &run,
+        &Redactor::from_env(),
+    )
+    .unwrap();
     let provenance = Provenance::new(
         &run_id,
         "0.1.0",
@@ -6632,4 +6640,115 @@ fn real_write_failures_without_seam_follow_class_contract() {
         );
         stage_testkit::cleanup_temp_root(&root);
     }
+}
+
+#[test]
+fn configured_account_and_secret_in_correlation_id_never_leak_into_bundle_or_export() {
+    let root = temp_root("corr-redaction");
+    let project = root.join("project");
+    fs::create_dir_all(&project).unwrap();
+    copy_fixtures(&project);
+    let secret_env = format!("STAGE_CORR_SECRET_{}", std::process::id());
+    let secret_value = String::from("zebra-quartz-7788");
+    std::env::set_var(&secret_env, &secret_value);
+    let yaml = r#"
+version: 1
+name: demo
+modes:
+  allowed: [twin]
+  default: twin
+profiles:
+  default:
+    env:
+      HOME: /Users/fixture-account/home
+environment:
+  fixture_home: ./fixtures/profile
+secrets:
+  API_TOKEN:
+    from: host-env
+    name: __SECRET_ENV__
+tests:
+  - name: smoke
+    run: ./tests/smoke.sh
+    timeout: 30s
+"#
+    .replace("__SECRET_ENV__", &secret_env);
+    let loaded = load_project(&project, yaml.as_ref());
+    write_script(
+        &project,
+        "tests/smoke.sh",
+        "#!/bin/sh\nset -eu\necho \"corr=$STAGE_CORRELATION_ID\"\nexit 0\n",
+    );
+    let plan = plan_for(&loaded, ModeId::Twin);
+    let platform = FakePlatform::new(1_790_004_000);
+    let roots = EngineRoots::under(&root);
+    let engine = Engine::new(roots.clone(), platform.bundle());
+    let run_id = "run-20261220T160000Z-a1b2c3d4";
+    let raw_correlation = format!("corr-fixture-account-{secret_value}");
+    let mut run_request = request(run_id, &loaded, plan, ModeId::Twin);
+    run_request.correlation_id = Some(raw_correlation.clone());
+    let outcome = engine.run_test(&run_request).unwrap();
+    std::env::remove_var(&secret_env);
+    assert!(outcome.envelope.ok, "{:?}", outcome.envelope.errors);
+    let bundle_path = outcome.bundle_path.unwrap();
+    let expected = "corr-<USER>-<REDACTED>";
+    let bundle_text = all_text_under(&bundle_path);
+    for forbidden in [
+        "fixture-account",
+        secret_value.as_str(),
+        raw_correlation.as_str(),
+    ] {
+        assert!(
+            !bundle_text.contains(forbidden),
+            "bundle leaked {forbidden}"
+        );
+    }
+    let events = fs::read_to_string(bundle_path.join("events.ndjson")).unwrap();
+    let mut saw_event = false;
+    for line in events.lines() {
+        let value: Value = serde_json::from_str(line).unwrap();
+        assert_eq!(value["correlation_id"], expected);
+        saw_event = true;
+    }
+    assert!(saw_event);
+    let provenance: Value =
+        serde_json::from_str(&fs::read_to_string(bundle_path.join("provenance.json")).unwrap())
+            .unwrap();
+    assert_eq!(provenance["invocation"]["correlation_id"], expected);
+    let export_path = root.join("corr-export.tar.gz");
+    let export_redactor = Redactor::for_single_user("local-user", "/tmp/local-home")
+        .with_accounts(
+            vec![String::from("/Users/fixture-account")],
+            vec![String::from("fixture-account")],
+        )
+        .with_known_secrets(std::slice::from_ref(&secret_value));
+    let options = stage_platform::evidence_archive::ExportOptions {
+        include_logs: true,
+        ..stage_platform::evidence_archive::ExportOptions::default()
+    };
+    stage_platform::evidence_archive::write_export_file(
+        &roots.evidence_root,
+        run_id,
+        &export_path,
+        &options,
+        &export_redactor,
+        1_790_004_100,
+    )
+    .unwrap();
+    let entries = stage_platform::evidence_archive::read_tar_gz(&export_path).unwrap();
+    let export_text: String = entries
+        .iter()
+        .map(|(name, bytes)| format!("{name}\n{}\n", String::from_utf8_lossy(bytes)))
+        .collect();
+    for forbidden in [
+        "fixture-account",
+        secret_value.as_str(),
+        raw_correlation.as_str(),
+    ] {
+        assert!(
+            !export_text.contains(forbidden),
+            "export leaked {forbidden}"
+        );
+    }
+    stage_testkit::cleanup_temp_root(&root);
 }

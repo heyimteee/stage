@@ -660,7 +660,10 @@ impl EvidenceSink<'_> {
             event.code = Some(code.as_str().to_owned());
             event.error_class = Some(code.class().as_str().to_owned());
         }
-        event.correlation_id = self.correlation_id.clone();
+        event.correlation_id = self
+            .correlation_id
+            .as_deref()
+            .map(|correlation| self.redactor.scrub_str(correlation));
         if !ok {
             event.severity = String::from("error");
         }
@@ -1866,47 +1869,52 @@ impl Engine {
             .with_state(RunState::Running)
             .with_times(Some(started_unix), None);
 
-        let writer =
-            match BundleWriter::create(&self.roots.evidence_root, &run_id, mode, &run_record) {
-                Ok(writer) => writer,
-                Err(mut err) => {
-                    if abort_on_durable_write(&err) {
-                        return Err(err);
-                    }
-                    let release_error = release_all_locks(
-                        &workspace_lock,
-                        &stage_lock,
-                        &host_lease,
-                        &lease_owner,
-                        &op_id,
-                    );
-                    if release_error.as_ref().is_some_and(abort_on_durable_write) {
-                        return Err(merge_release_errors(
-                            durable_write_error("writer_create", err),
-                            release_error,
-                        ));
-                    }
-                    if let Err(journal_err) =
-                        finalizer.commit_failure(&err, CleanupVerdict::not_required())
-                    {
-                        err = merge_release_errors(
-                            err,
-                            Some(durable_write_error("journal", journal_err)),
-                        );
-                    }
-                    return Err(merge_release_errors(err, release_error));
-                }
-            };
-        writer.set_artifact_limits(ArtifactLimits {
-            single_bytes: self.artifact_budget.single_bytes,
-            bundle_bytes: self.artifact_budget.bundle_bytes,
-            max_artifacts: self.max_artifacts,
-        });
         let redactor = build_redactor(
             &request.loaded,
             &RunPaths::new(run_root.clone()),
             &secret_values,
         );
+        let writer = match BundleWriter::create(
+            &self.roots.evidence_root,
+            &run_id,
+            mode,
+            &run_record,
+            &redactor,
+        ) {
+            Ok(writer) => writer,
+            Err(mut err) => {
+                if abort_on_durable_write(&err) {
+                    return Err(err);
+                }
+                let release_error = release_all_locks(
+                    &workspace_lock,
+                    &stage_lock,
+                    &host_lease,
+                    &lease_owner,
+                    &op_id,
+                );
+                if release_error.as_ref().is_some_and(abort_on_durable_write) {
+                    return Err(merge_release_errors(
+                        durable_write_error("writer_create", err),
+                        release_error,
+                    ));
+                }
+                if let Err(journal_err) =
+                    finalizer.commit_failure(&err, CleanupVerdict::not_required())
+                {
+                    err = merge_release_errors(
+                        err,
+                        Some(durable_write_error("journal", journal_err)),
+                    );
+                }
+                return Err(merge_release_errors(err, release_error));
+            }
+        };
+        writer.set_artifact_limits(ArtifactLimits {
+            single_bytes: self.artifact_budget.single_bytes,
+            bundle_bytes: self.artifact_budget.bundle_bytes,
+            max_artifacts: self.max_artifacts,
+        });
         let sink = EvidenceSink {
             writer: &writer,
             redactor: &redactor,
@@ -1939,6 +1947,7 @@ impl Engine {
             request,
             &selected_plan_tests,
             &secret_values,
+            &redactor,
             self.platform.info.backend(),
             host_facts.sip_posture.clone(),
         );
@@ -5476,6 +5485,7 @@ fn build_provenance(
     request: &TestRunRequest,
     selected_tests: &[PlanTest],
     secrets: &BTreeMap<String, String>,
+    redactor: &Redactor,
     backend: BackendIdentity,
     sip: stage_core::observe::Observation<stage_core::mode::SipPosture>,
 ) -> Provenance {
@@ -5509,7 +5519,10 @@ fn build_provenance(
     let mut env_names: Vec<String> = secrets.keys().cloned().collect();
     env_names.sort();
     provenance.invocation.env_names = env_names;
-    provenance.invocation.correlation_id = request.correlation_id.clone();
+    provenance.invocation.correlation_id = request
+        .correlation_id
+        .as_deref()
+        .map(|correlation| redactor.scrub_str(correlation));
     provenance.daemon_version = Some(env!("CARGO_PKG_VERSION").to_owned());
     provenance
 }
