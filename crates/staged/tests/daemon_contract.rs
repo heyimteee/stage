@@ -2428,3 +2428,84 @@ fn health_doctor_responses_and_persisted_health_are_redacted_at_api_boundary() {
     assert!(doctor_text.contains("<USER>"), "{doctor_text}");
     assert!(doctor_text.contains("<REDACTED>"), "{doctor_text}");
 }
+
+#[test]
+fn health_cadence_is_change_driven_and_does_not_rescan_large_evidence_trees() {
+    use std::time::{Duration, Instant};
+    let root = temp_root("hscale");
+    let roots = EngineRoots::under(&root);
+    let scratch = roots.evidence_root.join("scratch");
+    fs::create_dir_all(&scratch).unwrap();
+    for index in 0..1000u32 {
+        fs::write(scratch.join(format!("item-{index:04}")), b"x").unwrap();
+    }
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let (factory, platforms) = factory_for_modes(&[ModeId::Twin]);
+    let mut config = DaemonConfig::default();
+    config.health_refresh_ms = 40;
+    let daemon = Daemon::new(roots.clone(), factory, clock, config).unwrap();
+    let running = daemon.start(None).unwrap();
+    let socket = running.socket_path().to_path_buf();
+    let h = Harness {
+        root,
+        roots: roots.clone(),
+        running: Some(running),
+        socket,
+        platforms,
+    };
+    // Refresh once after startup so the cadence baseline includes the bound socket.
+    let baseline = h.inner().refresh_health_snapshot().unwrap();
+    assert_eq!(baseline["status"], "ok", "{baseline}");
+    let health_path = roots.state_root.join("health.json");
+    let before = fs::read_to_string(&health_path).unwrap();
+    let before_meta = fs::metadata(&health_path).unwrap();
+    let before_modified = before_meta.modified().unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "wait for several short health cadence intervals"
+    )]
+    std::thread::sleep(Duration::from_millis(300));
+    let after = fs::read_to_string(&health_path).unwrap();
+    let after_meta = fs::metadata(&health_path).unwrap();
+    assert_eq!(before, after, "idle health cadence rewrote health.json");
+    assert_eq!(
+        before_modified,
+        after_meta.modified().unwrap(),
+        "idle health cadence touched health.json"
+    );
+    let seq_before = h.inner().events.last_seq();
+    let recorded = h
+        .inner()
+        .emit_event(stage_platform::events_v2::EventV2::new(
+            h.inner().now(),
+            0,
+            "health.scale.change",
+            stage_core::evidence_v2::EventCategoryV2::System,
+            "scale change",
+        ))
+        .unwrap();
+    assert!(recorded.seq > seq_before);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut refreshed = String::new();
+    while Instant::now() < deadline {
+        let text = fs::read_to_string(&health_path).unwrap();
+        if text != before {
+            refreshed = text;
+            break;
+        }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "poll for the change-driven health cadence refresh"
+        )]
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        !refreshed.is_empty(),
+        "health cadence did not refresh after a change"
+    );
+    let value: Value = serde_json::from_str(&refreshed).unwrap();
+    assert!(
+        value["last_event_seq"].as_u64().unwrap_or(0) >= recorded.seq,
+        "{value}"
+    );
+}

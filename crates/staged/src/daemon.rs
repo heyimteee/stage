@@ -45,6 +45,8 @@ pub struct DaemonConfig {
     pub lease_ttl_secs: u64,
     pub log_max_bytes: u64,
     pub log_max_files: usize,
+    /// Background health snapshot cadence in milliseconds (default 5000).
+    pub health_refresh_ms: u64,
     /// Optional injected boundary redactor for tests/embedding. Defaults to the configured
     /// boundary redactor when omitted.
     pub redactor: Option<stage_core::redact::Redactor>,
@@ -59,6 +61,7 @@ impl Default for DaemonConfig {
             lease_ttl_secs: 3600,
             log_max_bytes: stage_platform::daemon_log::DEFAULT_LOG_MAX_BYTES,
             log_max_files: stage_platform::daemon_log::DEFAULT_LOG_MAX_FILES,
+            health_refresh_ms: 5_000,
             redactor: None,
         }
     }
@@ -99,6 +102,18 @@ pub(crate) fn stamp_envelope_backend(backend: &BackendIdentity, envelope: &mut E
     envelope.backend_kind = Some(backend.kind.clone());
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HealthFileSignature {
+    pub len: u64,
+    pub modified_ns: u128,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HealthCadenceState {
+    pub state_token: u64,
+    pub file_signature: Option<HealthFileSignature>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PendingRecovery {
     pub op_id: String,
@@ -134,6 +149,7 @@ pub struct DaemonInner {
     pub shutdown: AtomicBool,
     pub health_refresh_lock: Mutex<()>,
     pub health_refresh_cond: Condvar,
+    pub health_cadence: Mutex<Option<HealthCadenceState>>,
     pub recovery_summary: Mutex<Value>,
     pub pending_recovery: Mutex<BTreeMap<String, PendingRecovery>>,
     pub recovery_gate: Mutex<()>,
@@ -351,6 +367,7 @@ impl Daemon {
             shutdown: AtomicBool::new(false),
             health_refresh_lock: Mutex::new(()),
             health_refresh_cond: Condvar::new(),
+            health_cadence: Mutex::new(None),
             recovery_summary: Mutex::new(Value::Null),
             pending_recovery: Mutex::new(BTreeMap::new()),
             recovery_gate: Mutex::new(()),
@@ -493,14 +510,19 @@ fn health_refresh_loop(inner: Arc<DaemonInner>) {
         if inner.shutdown.load(Ordering::SeqCst) {
             break;
         }
+        let cadence =
+            std::time::Duration::from_millis(inner.config.health_refresh_ms.clamp(1, 60_000));
         let (guard, _) = inner
             .health_refresh_cond
-            .wait_timeout(guard, std::time::Duration::from_secs(5))
+            .wait_timeout(guard, cadence)
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if inner.shutdown.load(Ordering::SeqCst) {
             break;
         }
         drop(guard);
+        if !ops::health_refresh_needed(&inner) {
+            continue;
+        }
         if let Err(error) = inner.refresh_health_snapshot() {
             if let Err(log_error) = inner.daemon_log.record(
                 inner.now(),

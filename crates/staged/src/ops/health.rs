@@ -1,4 +1,5 @@
 use super::*;
+use crate::daemon::{HealthCadenceState, HealthFileSignature};
 
 pub(crate) fn handle_health(
     inner: &Arc<DaemonInner>,
@@ -12,10 +13,130 @@ pub(crate) fn handle_health(
 /// `state_root/health.json` (no duplicate runtime copy) and is called at startup, on a 5s
 /// cadence, and by `daemon.health`.
 pub fn refresh_health_snapshot(inner: &Arc<DaemonInner>) -> Result<Value, StageError> {
+    let state_token = health_state_token(inner);
     let snapshot = health_snapshot(inner)?;
     let persisted = stage_core::redact::redact_response_value(&inner.redactor, &snapshot);
     inner.persist_health_snapshot(&persisted)?;
+    record_health_refresh(inner, state_token);
     Ok(snapshot)
+}
+
+fn health_file_path(inner: &DaemonInner) -> PathBuf {
+    inner.roots.state_root.join("health.json")
+}
+
+fn health_file_signature(inner: &DaemonInner) -> Option<HealthFileSignature> {
+    let meta = fs::metadata(health_file_path(inner)).ok()?;
+    let modified_ns = meta
+        .modified()
+        .ok()
+        .and_then(|modified| {
+            modified
+                .duration_since(std::time::SystemTime::UNIX_EPOCH)
+                .ok()
+        })
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    Some(HealthFileSignature {
+        len: meta.len(),
+        modified_ns,
+    })
+}
+
+fn record_health_refresh(inner: &DaemonInner, state_token: u64) {
+    let state = HealthCadenceState {
+        state_token,
+        file_signature: health_file_signature(inner),
+    };
+    *inner
+        .health_cadence
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(state);
+}
+
+fn hash_path_state(hasher: &mut std::collections::hash_map::DefaultHasher, path: &Path) {
+    use std::hash::Hash;
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            true.hash(hasher);
+            meta.len().hash(hasher);
+            if let Ok(modified) = meta.modified() {
+                if let Ok(duration) = modified.duration_since(std::time::SystemTime::UNIX_EPOCH) {
+                    duration.as_nanos().hash(hasher);
+                }
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                meta.permissions().mode().hash(hasher);
+            }
+        }
+        Err(error) => {
+            false.hash(hasher);
+            error.raw_os_error().hash(hasher);
+        }
+    }
+}
+
+/// Cheap O(1) change token for the background cadence. It tracks event/log sequence and fixed
+/// directory file metadata rather than scanning evidence bundles.
+fn health_state_token(inner: &DaemonInner) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    inner.events.last_seq().hash(&mut hasher);
+    inner
+        .event_append_errors
+        .load(Ordering::SeqCst)
+        .hash(&mut hasher);
+    inner
+        .reconnects_total
+        .load(Ordering::SeqCst)
+        .hash(&mut hasher);
+    let active_runs = inner
+        .runs
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .values()
+        .filter(|handle| !handle.is_finished())
+        .count();
+    active_runs.hash(&mut hasher);
+    let root = &inner.roots;
+    let tracked = [
+        root.evidence_root.clone(),
+        root.evidence_root.join("runs"),
+        root.evidence_root.join("runs/twin"),
+        root.evidence_root.join("runs/shadow"),
+        root.evidence_root.join("runs/bare"),
+        root.evidence_root.join("composites"),
+        root.evidence_root.join("staging"),
+        root.evidence_root.join("pending-cleanup"),
+        root.evidence_root.join("events.jsonl"),
+        root.evidence_root.join("events-state.json"),
+        root.host_lease_path(),
+        root.state_root.join("stages"),
+        root.journal_path(),
+        root.state_root.join("journal.snapshot.json"),
+        root.idempotency_path(),
+        root.runtime_root.join("locks"),
+    ];
+    for path in &tracked {
+        hash_path_state(&mut hasher, path);
+    }
+    hasher.finish()
+}
+
+pub(crate) fn health_refresh_needed(inner: &DaemonInner) -> bool {
+    let state_token = health_state_token(inner);
+    let file_signature = health_file_signature(inner);
+    let current = HealthCadenceState {
+        state_token,
+        file_signature,
+    };
+    let previous = *inner
+        .health_cadence
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    previous != Some(current)
 }
 
 fn validate_stage_runtime_views(state_root: &Path) -> Result<(), StageError> {
