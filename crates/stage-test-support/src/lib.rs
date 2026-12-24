@@ -243,7 +243,15 @@ mod tests {
         let path = root.path().to_path_buf();
         assert!(path.as_os_str().as_bytes().len() < 40, "{}", path.display());
         #[cfg(target_os = "macos")]
-        assert!(path.starts_with("/private/tmp/stg-"), "{}", path.display());
+        assert!(
+            path.parent() == Some(Path::new("/private/tmp"))
+                && path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("stg-")),
+            "{}",
+            path.display()
+        );
         assert_eq!(fs::canonicalize(&path).expect("canonical"), path);
         let mode = fs::metadata(&path).expect("metadata").permissions().mode() & 0o777;
         assert_eq!(mode, 0o700);
