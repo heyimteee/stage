@@ -468,7 +468,9 @@ fn cli_evidence_doctor_logs_metrics_surface_through_daemon() {
         .as_array()
         .unwrap()
         .iter()
-        .any(|item| item["run_id"] == run_id.as_str() && item["verified"] == true));
+        .any(|item| item["run_id"] == run_id.as_str()
+            && item["verified"] == false
+            && item["integrity"] == "not_checked"));
     let shown = parse_envelope(
         &run_cli(
             &h.root,
@@ -555,6 +557,24 @@ fn cli_evidence_doctor_logs_metrics_surface_through_daemon() {
     assert_eq!(exported["ok"], true, "{exported}");
     assert_eq!(exported["result"]["format"], "bundle");
     assert!(export_path.is_file());
+    let relative_out = "relative-export.stage-export.tar.gz";
+    let exported_relative = parse_envelope(
+        &run_cli_in(
+            &h.root,
+            &project,
+            &[
+                "evidence",
+                "export",
+                &run_id,
+                "--out",
+                relative_out,
+                "--json",
+            ],
+        )
+        .1,
+    );
+    assert_eq!(exported_relative["ok"], true, "{exported_relative}");
+    assert!(project.join(relative_out).is_file());
     let imported = parse_envelope(
         &run_cli(
             &h.root,
@@ -586,6 +606,14 @@ fn cli_evidence_doctor_logs_metrics_surface_through_daemon() {
     let doctor = parse_envelope(&run_cli(&h.root, &["doctor", "--offline", "--json"]).1);
     assert_eq!(doctor["ok"], true, "{doctor}");
     assert!(doctor["result"]["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|check| check["id"] == "evidence.integrity" && check["status"] == "not_checked"));
+    let deep_doctor =
+        parse_envelope(&run_cli(&h.root, &["doctor", "--offline", "--deep", "--json"]).1);
+    assert_eq!(deep_doctor["ok"], true, "{deep_doctor}");
+    assert!(deep_doctor["result"]["checks"]
         .as_array()
         .unwrap()
         .iter()
@@ -633,6 +661,16 @@ fn cli_evidence_doctor_logs_metrics_surface_through_daemon() {
     assert_eq!(logs["ok"], true, "{logs}");
     assert_eq!(logs["result"]["component"], "daemon");
     assert!(!logs["result"]["lines"].as_array().unwrap().is_empty());
+    let default_logs = parse_envelope(&run_cli(&h.root, &["logs", "--json"]).1);
+    assert_eq!(default_logs["ok"], true, "{default_logs}");
+    assert_eq!(default_logs["result"]["component"], "daemon");
+    assert!(!default_logs["result"]["lines"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    let follow = parse_envelope(&run_cli(&h.root, &["logs", "--follow", "--json"]).1);
+    assert_eq!(follow["ok"], false, "{follow}");
+    assert_eq!(follow["errors"][0]["code"], "request.invalid");
     let ndjson = run_cli(
         &h.root,
         &["logs", "--component", "daemon", "--format", "ndjson"],

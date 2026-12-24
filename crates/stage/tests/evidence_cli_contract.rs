@@ -306,7 +306,16 @@ fn cli_evidence_query_prune_pin_export_import_doctor_and_redaction() {
         "--json",
     ]);
     assert_eq!(code, 0, "{pinned}");
-    let (code, dry, _, _) = env.run(&["evidence", "prune", "--keep", "0", "--dry-run", "--json"]);
+    let (code, dry, _, _) = env.run(&[
+        "evidence",
+        "prune",
+        "--kind",
+        "run",
+        "--keep",
+        "0",
+        "--dry-run",
+        "--json",
+    ]);
     assert_eq!(code, 0, "{dry}");
     assert_eq!(dry["result"]["dry_run"], true);
     assert!(dry["result"]["entries"]
@@ -320,7 +329,9 @@ fn cli_evidence_query_prune_pin_export_import_doctor_and_redaction() {
         .iter()
         .any(|item| item["id"] == run1 && item["reason"] == "pinned"));
     assert!(env.evidence_root().join("runs/twin").join(&run2).is_dir());
-    let (code, applied, _, _) = env.run(&["evidence", "prune", "--keep", "0", "--json"]);
+    let (code, applied, _, _) = env.run(&[
+        "evidence", "prune", "--kind", "run", "--keep", "0", "--json",
+    ]);
     assert_eq!(code, 0, "{applied}");
     assert_eq!(applied["result"]["entries"], dry["result"]["entries"]);
     assert_eq!(applied["result"]["skipped"], dry["result"]["skipped"]);
@@ -454,6 +465,18 @@ fn cli_evidence_query_prune_pin_export_import_doctor_and_redaction() {
         .unwrap()
         .iter()
         .any(|check| check["id"] == "sip.posture" && check["status"] == "not_checked"));
+    assert!(doctor["result"]["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|check| check["id"] == "evidence.integrity" && check["status"] == "not_checked"));
+    let (code, deep_doctor, stdout, _) = env.run(&["doctor", "--offline", "--deep", "--json"]);
+    assert_eq!(code, 0, "{stdout}");
+    assert!(deep_doctor["result"]["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|check| check["id"] == "evidence.integrity" && check["status"] == "pass"));
     let bundle1 = env.root.join("doctor1.stage-diag.tar.gz");
     let bundle2 = env.root.join("doctor2.stage-diag.tar.gz");
     let (code, doc_bundle, stdout, _) = env.run(&[
@@ -511,6 +534,24 @@ fn cli_evidence_query_prune_pin_export_import_doctor_and_redaction() {
     let (code, logs, _, _) = env.run(&["logs", "--component", "daemon", "--json"]);
     assert_eq!(code, 0, "{logs}");
     assert_eq!(logs["result"]["component"], "daemon");
+    let logs_dir = env.xdg.join("state/stage/logs");
+    fs::create_dir_all(&logs_dir).unwrap();
+    fs::write(
+        logs_dir.join("daemon.ndjson"),
+        "{\"level\":\"info\",\"component\":\"daemon\",\"event\":\"matrix.log\",\"message\":\"shared default\"}\n",
+    )
+    .unwrap();
+    let (code, default_logs, stdout, _) = env.run(&["logs", "--json"]);
+    assert_eq!(code, 0, "{stdout}");
+    assert_eq!(
+        default_logs["result"]["component"],
+        stage_core::api::DEFAULT_LOG_COMPONENT
+    );
+    assert_eq!(default_logs["result"]["count"], 1);
+    let (code, follow, _, _) = env.run(&["logs", "--follow", "--json"]);
+    assert_ne!(code, 0);
+    assert_eq!(follow["ok"], false, "{follow}");
+    assert_eq!(follow["errors"][0]["code"], "request.invalid");
 
     drop(env);
     assert_eq!(LIVE_ENVS.load(Ordering::SeqCst), 0, "leaked CLI test env");
