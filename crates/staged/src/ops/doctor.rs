@@ -21,18 +21,21 @@ pub(crate) fn write_doctor_bundle(
     let (entries, redacted_fields) =
         evidence_ops::doctor_bundle_entries(report, &inner.redactor, stable_timestamp, log_tail)?;
     let path = doctor_bundle_target(out);
-    let bytes = evidence_archive::write_diagnostic_archive(&path, entries)?;
+    let written = evidence_archive::write_diagnostic_archive(&path, entries);
     let pruned = evidence_ops::prune_doctor_bundles(
         &inner.roots.evidence_root,
         evidence_ops::RETENTION_DOCTOR_BUNDLES,
     );
+    // Writing a diagnostic archive and pruning older ones changes an arbitrary set of files;
+    // rescan on the next cadence whatever the outcome.
+    inner.note_evidence_mutated();
+    let bytes = written?;
     if let Err(error) = pruned {
         return Err(request_error(
             ErrorCode::HostIoError,
             format!("prune doctor bundles: {}", error.message),
         ));
     }
-    inner.note_evidence_mutated();
     Ok(json!({
         "path": path.to_string_lossy(),
         "bytes": bytes,

@@ -2646,3 +2646,112 @@ fn invalid_health_intervals_are_rejected() {
         .expect("rescan interval below cadence must be rejected");
     assert_eq!(error.code, stage_core::error::ErrorCode::ConfigUsageInvalid);
 }
+
+fn inventory_of(h: &Harness) -> staged::daemon::EvidenceInventory {
+    serde_json::from_str(
+        &fs::read_to_string(h.roots.state_root.join("evidence-inventory.json")).unwrap(),
+    )
+    .unwrap()
+}
+
+fn restart(h: &mut Harness, clock: Arc<dyn Clock>) {
+    h.running.take().unwrap().stop();
+    let config = DaemonConfig {
+        health_refresh_ms: 60_000,
+        evidence_rescan_ms: 120_000,
+        ..test_daemon_config()
+    };
+    let (factory, platforms) = factory_for_modes(&[ModeId::Twin]);
+    let daemon = Daemon::new(h.roots.clone(), factory, clock, config).unwrap();
+    let running = daemon.start(None).unwrap();
+    h.socket = running.socket_path().to_path_buf();
+    h.running = Some(running);
+    h.platforms = platforms;
+}
+
+#[test]
+fn inventory_deltas_do_not_rescan_and_cost_is_independent_of_bundle_count() {
+    let (h, _fake) = start_manual_cadence_harness_with("inv-delta", |roots| {
+        for index in 0..10_000u32 {
+            let dir = roots
+                .evidence_root
+                .join(format!("runs/twin/bulk-{index:05}"));
+            fs::create_dir_all(&dir).unwrap();
+        }
+    });
+    let inner = h.inner();
+    let before = inventory_of(&h);
+    assert_eq!(before.bundles, 10_000, "{before:?}");
+    let scans = inner.evidence_scan_count.load(Ordering::SeqCst);
+    // One new bundle, one pin-file write and one export-sized file: three tracked deltas.
+    let bundle = h.roots.evidence_root.join("runs/twin/bulk-new");
+    fs::create_dir_all(&bundle).unwrap();
+    fs::write(bundle.join("run.json"), b"{}").unwrap();
+    inner.note_bundle_dir(&bundle);
+    let pins = h.roots.evidence_root.join("pins.json");
+    let pins_before = staged::daemon::DaemonInner::evidence_file_len(&pins);
+    fs::write(&pins, b"{\"pins\":[]}").unwrap();
+    inner.note_file_changed(&pins, pins_before);
+    let after = inventory_of(&h);
+    assert_eq!(after.bundles, 10_001);
+    assert_eq!(after.twin, 10_001);
+    assert!(after.bytes >= before.bytes + 11, "{after:?} vs {before:?}");
+    assert!(after.generation >= before.generation + 2);
+    assert_eq!(
+        inner.evidence_scan_count.load(Ordering::SeqCst),
+        scans,
+        "tracked mutations must not scan the evidence tree"
+    );
+    for _ in 0..5 {
+        inner.health_cadence_tick().unwrap();
+    }
+    assert_eq!(inner.evidence_scan_count.load(Ordering::SeqCst), scans);
+}
+
+#[test]
+fn untracked_mutation_marks_dirty_and_exactly_one_serialized_rescan_clears_it() {
+    let (h, _fake) = start_manual_cadence_harness("inv-dirty");
+    let inner = h.inner();
+    let scans = inner.evidence_scan_count.load(Ordering::SeqCst);
+    inner.note_evidence_mutated();
+    assert!(inventory_of(&h).dirty);
+    inner.health_cadence_tick().unwrap();
+    assert_eq!(inner.evidence_scan_count.load(Ordering::SeqCst), scans + 1);
+    assert!(!inventory_of(&h).dirty);
+    inner.health_cadence_tick().unwrap();
+    assert_eq!(inner.evidence_scan_count.load(Ordering::SeqCst), scans + 1);
+}
+
+#[test]
+fn persisted_inventory_is_loaded_on_restart_only_when_it_still_matches() {
+    let (mut h, fake) = start_manual_cadence_harness_with("inv-restart", |roots| {
+        fs::create_dir_all(roots.evidence_root.join("runs/twin/placeholder")).unwrap();
+    });
+    let first = inventory_of(&h);
+    assert_eq!(first.bundles, 1);
+    let clock: Arc<dyn Clock> = fake.clone();
+    restart(&mut h, clock.clone());
+    assert_eq!(
+        h.inner().evidence_scan_count.load(Ordering::SeqCst),
+        0,
+        "a valid persisted inventory must be loaded, not rescanned"
+    );
+    assert_eq!(inventory_of(&h).bundles, 1);
+    // The tree changed behind the daemon's back: the counts disagree, so rescan.
+    h.running.take().unwrap().stop();
+    fs::create_dir_all(h.roots.evidence_root.join("runs/twin/sneaked-in")).unwrap();
+    // restart() stops `running`, so put a stopped daemon's slot back first.
+    let config = DaemonConfig {
+        health_refresh_ms: 60_000,
+        evidence_rescan_ms: 120_000,
+        ..test_daemon_config()
+    };
+    let (factory, platforms) = factory_for_modes(&[ModeId::Twin]);
+    let daemon = Daemon::new(h.roots.clone(), factory, clock, config).unwrap();
+    let running = daemon.start(None).unwrap();
+    h.socket = running.socket_path().to_path_buf();
+    h.running = Some(running);
+    h.platforms = platforms;
+    assert_eq!(h.inner().evidence_scan_count.load(Ordering::SeqCst), 1);
+    assert_eq!(inventory_of(&h).bundles, 2);
+}

@@ -349,6 +349,9 @@ const ENVELOPE_SCHEMA: &str = r#"{
 
 const EMPTY_SCHEMA: &str = r#"{"type": "object", "additionalProperties": false, "properties": {}}"#;
 
+/// `daemon.health` / `daemon.metrics`: `deep` forces a full evidence rescan before answering.
+const DEEP_OPTIONAL_SCHEMA: &str = r#"{"type": "object", "additionalProperties": false, "properties": {"deep": {"type": "boolean"}}}"#;
+
 const MODES_LIST_SCHEMA: &str = r#"{
   "type": "object",
   "additionalProperties": false,
@@ -900,7 +903,7 @@ pub const OPERATIONS: &[OperationDescriptor] = &[
             name: "stage_status",
             annotations: ToolAnnotations::read(),
         }),
-        input_schema: EMPTY_SCHEMA,
+        input_schema: DEEP_OPTIONAL_SCHEMA,
         output_schema: ENVELOPE_SCHEMA,
     },
     OperationDescriptor {
@@ -915,7 +918,7 @@ pub const OPERATIONS: &[OperationDescriptor] = &[
             name: "stage_metrics",
             annotations: ToolAnnotations::read(),
         }),
-        input_schema: EMPTY_SCHEMA,
+        input_schema: DEEP_OPTIONAL_SCHEMA,
         output_schema: ENVELOPE_SCHEMA,
     },
     OperationDescriptor {

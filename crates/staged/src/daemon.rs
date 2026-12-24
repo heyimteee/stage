@@ -117,13 +117,28 @@ pub struct EvidenceInventory {
     pub bare: usize,
     pub composite: usize,
     pub bytes: u64,
+    /// First entries only (bounded); the `*_total` fields carry the real counts.
     pub invalid: Vec<String>,
     pub unreadable: Vec<String>,
     pub symlinks: Vec<String>,
+    #[serde(default)]
+    pub invalid_total: usize,
+    #[serde(default)]
+    pub unreadable_total: usize,
+    #[serde(default)]
+    pub symlinks_total: usize,
     pub scanned_at_unix: u64,
     pub deep: bool,
     #[serde(default)]
     pub error: Option<String>,
+    /// Bumped by every delta and committed scan; a scan only commits if unchanged.
+    #[serde(default)]
+    pub generation: u64,
+    /// Set when a mutation's effect is not tracked as a delta; the next cadence rescans.
+    #[serde(default)]
+    pub dirty: bool,
+    #[serde(default)]
+    pub root: String,
 }
 
 impl Default for EvidenceInventory {
@@ -139,9 +154,15 @@ impl Default for EvidenceInventory {
             invalid: Vec::new(),
             unreadable: Vec::new(),
             symlinks: Vec::new(),
+            invalid_total: 0,
+            unreadable_total: 0,
+            symlinks_total: 0,
             scanned_at_unix: 0,
             deep: false,
             error: None,
+            generation: 0,
+            dirty: false,
+            root: String::new(),
         }
     }
 }
@@ -183,6 +204,7 @@ pub struct DaemonInner {
     pub health_refresh_cond: Condvar,
     pub evidence_inventory: Mutex<EvidenceInventory>,
     pub evidence_scan_count: AtomicU64,
+    pub evidence_scan_lock: Mutex<()>,
     pub evidence_full_scan_attempt_ms: AtomicU64,
     pub recovery_summary: Mutex<Value>,
     pub pending_recovery: Mutex<BTreeMap<String, PendingRecovery>>,
@@ -415,6 +437,7 @@ impl Daemon {
             health_refresh_cond: Condvar::new(),
             evidence_inventory: Mutex::new(EvidenceInventory::default()),
             evidence_scan_count: AtomicU64::new(0),
+            evidence_scan_lock: Mutex::new(()),
             evidence_full_scan_attempt_ms: AtomicU64::new(0),
             recovery_summary: Mutex::new(Value::Null),
             pending_recovery: Mutex::new(BTreeMap::new()),
@@ -462,7 +485,7 @@ impl Daemon {
             })),
         )?;
         inner.persist_metrics_state();
-        inner.rescan_evidence_inventory_logged(false);
+        ops::load_or_rescan_inventory(&inner);
         if let Err(error) = inner.refresh_health_snapshot() {
             let logged = inner.daemon_log.record(
                 inner.now(),
@@ -1358,18 +1381,21 @@ impl DaemonInner {
             .values()
             .filter(|handle| !handle.is_finished())
             .count() as u64;
-        let inventory = self
-            .evidence_inventory
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone();
+        let inventory = ops::inventory_snapshot(self);
         if let Some(error) = &inventory.error {
             return Err(daemon_error(
                 ErrorCode::HarnessEvidenceIntegrityFailed,
                 format!("evidence inventory scan failed: {error}"),
             ));
         }
-        if let Some(first) = inventory.invalid.first().or(inventory.unreadable.first()) {
+        let top_level =
+            stage_platform::evidence_ops::evidence_top_level_problems(&self.roots.evidence_root);
+        if let Some(first) = inventory
+            .invalid
+            .first()
+            .or(inventory.unreadable.first())
+            .or(top_level.first())
+        {
             return Err(daemon_error(
                 ErrorCode::HarnessEvidenceIntegrityFailed,
                 format!("evidence bundle metadata is unreadable or invalid: {first}"),
@@ -1431,10 +1457,38 @@ impl DaemonInner {
         ops::rescan_evidence_inventory(self, deep)
     }
 
-    /// Called by every daemon path that writes, prunes, imports or pins evidence. The daemon
-    /// is the sole writer, so the inventory is re-derived here instead of on each cadence.
+    /// A mutation whose effect on the inventory is not tracked as a delta (prune, doctor
+    /// fixes, failed operations): the next cadence performs the serialized rescan.
     pub fn note_evidence_mutated(&self) {
-        self.rescan_evidence_inventory_logged(false);
+        ops::inventory_mark_dirty(self);
+    }
+
+    /// A bundle `runs/<mode>/<run_id>` was published: apply its own audit as a delta.
+    pub fn note_bundle_published(&self, mode: ModeId, run_id: &str) {
+        ops::inventory_note_bundle(
+            self,
+            &self
+                .roots
+                .evidence_root
+                .join("runs")
+                .join(mode.as_str())
+                .join(run_id),
+        );
+    }
+
+    /// Apply the delta for a bundle directory published at `bundle_dir`.
+    pub fn note_bundle_dir(&self, bundle_dir: &Path) {
+        ops::inventory_note_bundle(self, bundle_dir);
+    }
+
+    /// Byte length of `path` for a later [`Self::note_file_changed`]; `None` is unknown.
+    pub fn evidence_file_len(path: &Path) -> Option<u64> {
+        ops::inventory_observed_len(path)
+    }
+
+    /// A single evidence file changed from `before` bytes (see [`Self::evidence_file_len`]).
+    pub fn note_file_changed(&self, path: &Path, before: Option<u64>) {
+        ops::inventory_note_file(self, path, before);
     }
 
     /// Rescan and log a failure. The failure is also recorded on the inventory, which makes

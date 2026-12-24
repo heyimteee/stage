@@ -1,5 +1,4 @@
 use super::*;
-use crate::daemon::EvidenceInventory;
 
 pub(crate) fn handle_health(
     inner: &Arc<DaemonInner>,
@@ -10,9 +9,15 @@ pub(crate) fn handle_health(
         .get("deep")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    // An explicit `daemon.health` request observes evidence fresh (O(evidence) by choice of
-    // the caller); only the background cadence reads the daemon-maintained inventory.
-    let result = refresh_health_snapshot_with_rescan(inner, true, deep)?;
+    // Only `deep` pays for a full evidence rescan; otherwise the daemon-maintained inventory
+    // plus the uncached structural and lock checks answer.
+    let result = if deep {
+        // `deep` requests a full metadata rescan, not byte verification (that is
+        // `doctor --deep`).
+        refresh_health_snapshot_with_rescan(inner, true, false)?
+    } else {
+        refresh_health_snapshot(inner)?
+    };
     Ok(inner.success_envelope("daemon.health", request, None, result))
 }
 
@@ -80,81 +85,8 @@ fn health_full_rescan_due(inner: &DaemonInner) -> bool {
 /// One cadence step: always writes a fresh snapshot; rescans evidence only when the slower
 /// validated interval is due.
 pub(crate) fn health_cadence_tick(inner: &Arc<DaemonInner>) -> Result<(), StageError> {
-    let rescan = health_full_rescan_due(inner);
+    let rescan = health_full_rescan_due(inner) || inventory_is_dirty(inner);
     refresh_health_snapshot_with_rescan(inner, rescan, false).map(|_| ())
-}
-
-/// Full metadata scan of the evidence tree. Called by daemon write/prune/import/pin paths,
-/// startup derivation, the slower validated cadence and `--deep`.
-pub(crate) fn rescan_evidence_inventory(
-    inner: &DaemonInner,
-    deep: bool,
-) -> Result<EvidenceInventory, StageError> {
-    let now_unix = inner.now();
-    let now_ms = inner.clock.now_unix_ms();
-    inner
-        .evidence_full_scan_attempt_ms
-        .store(now_ms, Ordering::SeqCst);
-    let audit = stage_platform::evidence_ops::audit_evidence_tree(&inner.roots.evidence_root, deep);
-    let (inventory, failure) = match audit {
-        Ok(audit) => (
-            EvidenceInventory {
-                schema_version: 1,
-                bundles: audit.bundles,
-                twin: audit.twin,
-                shadow: audit.shadow,
-                bare: audit.bare,
-                composite: audit.composite,
-                bytes: audit.bytes,
-                invalid: audit.invalid,
-                unreadable: audit.unreadable,
-                symlinks: audit.symlinks,
-                scanned_at_unix: now_unix,
-                deep,
-                error: None,
-            },
-            None,
-        ),
-        Err(error) => {
-            let mut inventory = inner
-                .evidence_inventory
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .clone();
-            inventory.schema_version = 1;
-            inventory.scanned_at_unix = now_unix;
-            inventory.deep = deep;
-            inventory.error = Some(error.message.clone());
-            (inventory, Some(error))
-        }
-    };
-    {
-        *inner
-            .evidence_inventory
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = inventory.clone();
-    }
-    inner.evidence_scan_count.fetch_add(1, Ordering::SeqCst);
-    let persist = (|| -> Result<(), StageError> {
-        let mut text = serde_json::to_string_pretty(&inventory).map_err(|error| {
-            StageError::new(
-                ErrorCode::HarnessInternalError,
-                Phase::Report,
-                format!("evidence inventory json: {error}"),
-            )
-        })?;
-        text.push('\n');
-        stage_platform::store::write_derived_view(
-            &inner.roots.state_root.join("evidence-inventory.json"),
-            text.as_bytes(),
-            0o600,
-        )
-    })();
-    stage_core::durable::handle_derived_view_failure("daemon.evidence_inventory_persist", persist);
-    match failure {
-        Some(error) => Err(error),
-        None => Ok(inventory),
-    }
 }
 
 fn health_failure_snapshot(inner: &DaemonInner, error: &StageError) -> Value {
@@ -335,14 +267,20 @@ fn health_snapshot_with_locks(
             (false, Some(error))
         }
     };
-    let inventory = inner
-        .evidence_inventory
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .clone();
+    let inventory = inventory_snapshot(inner);
     let mut invalid_bundles = inventory.invalid.clone();
     invalid_bundles.extend(inventory.unreadable.iter().cloned());
     invalid_bundles.extend(inventory.symlinks.iter().cloned());
+    // Uncached structural check: a handful of stats, independent of the bundle count.
+    let top_level =
+        stage_platform::evidence_ops::evidence_top_level_problems(&inner.roots.evidence_root);
+    let top_level_problems = top_level.len();
+    invalid_bundles.extend(top_level);
+    let invalid_total = inventory.invalid_total
+        + inventory.unreadable_total
+        + inventory.symlinks_total
+        + top_level_problems;
+    let invalid_total = invalid_total + usize::from(inventory.error.is_some());
     if let Some(error) = &inventory.error {
         invalid_bundles.push(format!("evidence scan failed: {error}"));
     }
@@ -384,7 +322,7 @@ fn health_snapshot_with_locks(
         })
         .next();
 
-    let status = if !event_ok || !invalid_bundles.is_empty() || !lock_ok {
+    let status = if !event_ok || invalid_total > 0 || !lock_ok {
         "unhealthy"
     } else if lease_held
         || !lease_ok
@@ -486,7 +424,7 @@ fn health_snapshot_with_locks(
             "Restore write access and retry; staged reconciles in-process.",
         )
     }));
-    checks.push(doctor_check_json(&if invalid_bundles.is_empty() {
+    checks.push(doctor_check_json(&if invalid_total == 0 {
         DoctorCheck::pass(
             "evidence",
             "evidence",
@@ -512,7 +450,7 @@ fn health_snapshot_with_locks(
             ErrorCode::HarnessEvidenceIntegrityFailed,
             format!(
                 "{} evidence bundle metadata record(s) unreadable or invalid: {}",
-                invalid_bundles.len(),
+                invalid_total,
                 invalid_bundles.join("; ")
             ),
             "inspect evidence root permissions and recover the affected bundle",
@@ -610,7 +548,9 @@ fn health_snapshot_with_locks(
             "scanned_at_unix": inventory.scanned_at_unix,
             "deep": inventory.deep,
             "full_rescan_interval_ms": health_full_rescan_interval_ms(inner),
-            "invalid_count": invalid_bundles.len(),
+            "invalid_count": invalid_total,
+            "generation": inventory.generation,
+            "dirty": inventory.dirty,
         },
         "host_lease_held": lease_held,
         "lease_status": if lease_ok && !lease_stale { "ok" } else { "error" },

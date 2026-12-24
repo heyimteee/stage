@@ -342,7 +342,11 @@ fn run_op(env: &Env, inner: &Arc<staged::daemon::DaemonInner>, run_id: &str, op:
                 "daemon.metrics"
             };
             let uid = stage_platform::unix::current_uid().unwrap_or(0);
-            let response = staged::ops::dispatch(inner, &op_request(rpc), uid);
+            // Out-of-band tamper deep inside the evidence tree is what the slower rescan and
+            // `deep` requests exist to find; plain requests answer from the inventory.
+            let mut request = op_request(rpc);
+            request.params = serde_json::json!({"deep": true});
+            let response = staged::ops::dispatch(inner, &request, uid);
             response.as_value().clone()
         }
         other => panic!("unknown matrix op {other}"),

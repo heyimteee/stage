@@ -188,8 +188,10 @@ pub(crate) fn handle_evidence_pin(
     let reason = required_param_str(request, "reason")?;
     let until = request.params.get("until").and_then(Value::as_str);
     let now = inner.now();
-    let value = evidence_ops::pin_evidence(&inner.roots.evidence_root, id, reason, until, now)?;
-    inner.note_evidence_mutated();
+    let pins = evidence_ops::pins_path(&inner.roots.evidence_root);
+    let value = track_evidence_file(inner, &pins, || {
+        evidence_ops::pin_evidence(&inner.roots.evidence_root, id, reason, until, now)
+    })?;
     emit_evidence_event(
         inner,
         request,
@@ -205,8 +207,10 @@ pub(crate) fn handle_evidence_unpin(
     request: &RpcRequest,
 ) -> Result<ErrorEnvelope, StageError> {
     let id = required_param_str(request, "id")?;
-    let value = evidence_ops::unpin_evidence(&inner.roots.evidence_root, id)?;
-    inner.note_evidence_mutated();
+    let pins = evidence_ops::pins_path(&inner.roots.evidence_root);
+    let value = track_evidence_file(inner, &pins, || {
+        evidence_ops::unpin_evidence(&inner.roots.evidence_root, id)
+    })?;
     emit_evidence_event(
         inner,
         request,
@@ -298,7 +302,7 @@ pub(crate) fn handle_evidence_prune(
     };
     let now = inner.now();
     let events = inner.events.clone();
-    let value = evidence_ops::prune_evidence_shared(
+    let pruned = evidence_ops::prune_evidence_shared(
         &inner.roots.evidence_root,
         &options,
         now,
@@ -309,9 +313,13 @@ pub(crate) fn handle_evidence_prune(
             event.request_id = request.request_id.clone();
             inner.emit_event(event)
         },
-    )?;
+    );
     if !dry_run {
+        // Pruning deletes an arbitrary set of bundles and files; rescan on the next cadence.
         inner.note_evidence_mutated();
+    }
+    let value = pruned?;
+    if !dry_run {
         let entries = value
             .get("entries")
             .and_then(Value::as_array)
@@ -412,7 +420,13 @@ pub(crate) fn handle_evidence_export(
         text.push('\n');
         let byte_len = u64::try_from(text.len()).unwrap_or(u64::MAX);
         if let Some(path) = &out_path {
-            stage_platform::store::write_atomic_user(path, text.as_bytes())?;
+            if inside_evidence_root(inner, path) {
+                track_evidence_file(inner, path, || {
+                    stage_platform::store::write_atomic_user(path, text.as_bytes())
+                })?;
+            } else {
+                stage_platform::store::write_atomic_user(path, text.as_bytes())?;
+            }
         }
         (json_value, byte_len)
     } else if format == "bundle" {
@@ -425,14 +439,21 @@ pub(crate) fn handle_evidence_export(
             ..evidence_archive::ExportOptions::default()
         };
         if let Some(path) = &out_path {
-            evidence_archive::write_export_file_counted(
-                &inner.roots.evidence_root,
-                id,
-                path,
-                &options,
-                redactor,
-                now,
-            )?
+            let write = || {
+                evidence_archive::write_export_file_counted(
+                    &inner.roots.evidence_root,
+                    id,
+                    path,
+                    &options,
+                    redactor,
+                    now,
+                )
+            };
+            if inside_evidence_root(inner, path) {
+                track_evidence_file(inner, path, write)?
+            } else {
+                write()?
+            }
         } else {
             evidence_archive::export_archive_stream_count(
                 &inner.roots.evidence_root,
@@ -517,10 +538,25 @@ pub(crate) fn handle_evidence_import(
     };
     let now = inner.now();
     let redactor = &inner.redactor;
-    let value = evidence_archive::import_evidence_archive(&target_root, &file_path, redactor, now)?;
-    if target_root == inner.roots.evidence_root {
-        inner.note_evidence_mutated();
+    let into_evidence_root = matches!(
+        (
+            std::fs::canonicalize(&target_root),
+            std::fs::canonicalize(&inner.roots.evidence_root),
+        ),
+        (Ok(target), Ok(own)) if target == own
+    );
+    let imported =
+        evidence_archive::import_evidence_archive(&target_root, &file_path, redactor, now);
+    if into_evidence_root {
+        match &imported {
+            Ok(value) => match value.get("bundle_dir").and_then(Value::as_str) {
+                Some(relative) => inner.note_bundle_dir(&target_root.join(relative)),
+                None => inner.note_evidence_mutated(),
+            },
+            Err(_) => inner.note_evidence_mutated(),
+        }
     }
+    let value = imported?;
     {
         let mut metrics = inner
             .metrics
@@ -546,4 +582,43 @@ pub(crate) fn handle_evidence_import(
         .and_then(Value::as_str)
         .map(str::to_owned);
     Ok(inner.success_envelope("evidence.import", request, run_id, value))
+}
+
+/// True when `path` (which may not exist yet) lies inside the daemon's evidence root.
+fn inside_evidence_root(inner: &DaemonInner, path: &Path) -> bool {
+    let Ok(root) = std::fs::canonicalize(&inner.roots.evidence_root) else {
+        return false;
+    };
+    let resolved = match std::fs::canonicalize(path) {
+        Ok(resolved) => resolved,
+        Err(_) => match path
+            .parent()
+            .map(std::fs::canonicalize)
+            .zip(path.file_name())
+        {
+            Some((Ok(parent), name)) => parent.join(name),
+            _ => return false,
+        },
+    };
+    resolved.starts_with(&root)
+}
+
+/// Run a single-file evidence write and apply its byte delta; a failure leaves the effect
+/// unknown, so the inventory is marked dirty.
+fn track_evidence_file<T>(
+    inner: &DaemonInner,
+    path: &Path,
+    op: impl FnOnce() -> Result<T, StageError>,
+) -> Result<T, StageError> {
+    let before = DaemonInner::evidence_file_len(path);
+    match op() {
+        Ok(value) => {
+            inner.note_file_changed(path, before);
+            Ok(value)
+        }
+        Err(error) => {
+            inner.note_evidence_mutated();
+            Err(error)
+        }
+    }
 }

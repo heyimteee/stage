@@ -2658,6 +2658,37 @@ pub fn list_bundles(evidence_root: &Path) -> Result<Vec<BundleSummary>, StageErr
     Ok(summaries)
 }
 
+/// Summarize one bundle directory `runs/<mode>/<id>` without listing its siblings.
+pub fn bundle_summary_at(bundle_dir: &Path) -> Result<BundleSummary, StageError> {
+    let dir_name = bundle_dir
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .ok_or_else(|| {
+            integrity_error(format!("bundle path {} has no name", bundle_dir.display()))
+        })?;
+    let mode_name = bundle_dir
+        .parent()
+        .and_then(Path::file_name)
+        .map(|name| name.to_string_lossy().into_owned())
+        .ok_or_else(|| {
+            integrity_error(format!("bundle path {} has no mode", bundle_dir.display()))
+        })?;
+    let mode = ModeId::ALL
+        .iter()
+        .find(|mode| mode.as_str() == mode_name)
+        .copied()
+        .ok_or_else(|| {
+            integrity_error(format!(
+                "bundle path {} is not under runs/<mode>",
+                bundle_dir.display()
+            ))
+        })?;
+    Ok(match light_bundle_summary(bundle_dir, mode, &dir_name) {
+        Ok(summary) => summary,
+        Err(error) => invalid_summary(mode, dir_name, bundle_dir.to_path_buf(), error),
+    })
+}
+
 fn recovery_metadata(run_id: &str, mode: ModeId) -> ModeMetadata {
     let contract = BuiltinModeContract::new(mode);
     let facts = HostFacts::unprobed();

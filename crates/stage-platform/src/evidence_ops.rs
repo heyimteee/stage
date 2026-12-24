@@ -2673,7 +2673,13 @@ pub struct EvidenceAudit {
     pub symlinks: Vec<String>,
 }
 
-fn audit_walk(root: &Path, path: &Path, bundle_roots: &[PathBuf], audit: &mut EvidenceAudit) {
+fn audit_walk(
+    root: &Path,
+    path: &Path,
+    bundle_roots: &BTreeSet<PathBuf>,
+    in_bundle: bool,
+    audit: &mut EvidenceAudit,
+) {
     let meta = match fs::symlink_metadata(path) {
         Ok(meta) => meta,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
@@ -2688,7 +2694,8 @@ fn audit_walk(root: &Path, path: &Path, bundle_roots: &[PathBuf], audit: &mut Ev
         audit.symlinks.push(path.display().to_string());
         return;
     }
-    let in_sealed_bundle = bundle_roots.iter().any(|base| path.starts_with(base));
+    // Membership is carried down the walk: O(1) per path, not a scan of every bundle root.
+    let in_sealed_bundle = in_bundle || bundle_roots.contains(path);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -2718,7 +2725,9 @@ fn audit_walk(root: &Path, path: &Path, bundle_roots: &[PathBuf], audit: &mut Ev
             Ok(entries) => {
                 for entry in entries {
                     match entry {
-                        Ok(entry) => audit_walk(root, &entry.path(), bundle_roots, audit),
+                        Ok(entry) => {
+                            audit_walk(root, &entry.path(), bundle_roots, in_sealed_bundle, audit)
+                        }
                         Err(error) => audit
                             .unreadable
                             .push(format!("{}: {error}", path.display())),
@@ -2748,6 +2757,89 @@ fn audit_lax_push(path: &Path, mode: u32, audit: &mut EvidenceAudit) {
 #[cfg(not(unix))]
 fn audit_lax_push(_path: &Path, _mode: u32, _audit: &mut EvidenceAudit) {}
 
+/// Audit one published bundle directory (cost proportional to that bundle only). Used by the
+/// daemon to maintain its evidence inventory incrementally.
+pub fn audit_bundle_dir(bundle_dir: &Path) -> Result<EvidenceAudit, StageError> {
+    let summary = evidence_v2::bundle_summary_at(bundle_dir)?;
+    let mut audit = EvidenceAudit {
+        bundles: 1,
+        ..EvidenceAudit::default()
+    };
+    match summary.mode {
+        stage_core::mode::ModeId::Twin => audit.twin = 1,
+        stage_core::mode::ModeId::Shadow => audit.shadow = 1,
+        stage_core::mode::ModeId::Bare => audit.bare = 1,
+    }
+    if let Some(error) = &summary.error {
+        audit
+            .invalid
+            .push(format!("{}: {error}", bundle_dir.display()));
+    }
+    let roots: BTreeSet<PathBuf> = BTreeSet::from([bundle_dir.to_path_buf()]);
+    audit_walk(bundle_dir, bundle_dir, &roots, false, &mut audit);
+    Ok(audit)
+}
+
+/// Cheap uncached check of the evidence tree's top-level structure (a handful of stats, never
+/// proportional to the number of bundles). Returns the problems found.
+pub fn evidence_top_level_problems(root: &Path) -> Vec<String> {
+    let mut problems = Vec::new();
+    let mut candidates = vec![
+        root.to_path_buf(),
+        root.join("runs"),
+        root.join("composites"),
+        root.join("shadow"),
+        root.join("staging"),
+        root.join(".trash"),
+    ];
+    for mode in stage_core::mode::ModeId::ALL {
+        candidates.push(root.join("runs").join(mode.as_str()));
+    }
+    for path in candidates {
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_dir() => {
+                if let Err(error) = fs::read_dir(&path) {
+                    problems.push(format!("{}: {error}", path.display()));
+                }
+            }
+            Ok(_) => problems.push(format!("{}: not a directory", path.display())),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => problems.push(format!("{}: {error}", path.display())),
+        }
+    }
+    problems
+}
+
+/// Number of immediate directory entries under each `runs/<mode>` (twin, shadow, bare); a
+/// readdir per mode with no per-bundle stat.
+pub fn count_bundle_dirs(root: &Path) -> Result<(usize, usize, usize), StageError> {
+    let mut counts = [0usize; 3];
+    for (slot, mode) in counts.iter_mut().zip([
+        stage_core::mode::ModeId::Twin,
+        stage_core::mode::ModeId::Shadow,
+        stage_core::mode::ModeId::Bare,
+    ]) {
+        let dir = root.join("runs").join(mode.as_str());
+        match fs::read_dir(&dir) {
+            Ok(entries) => {
+                for entry in entries {
+                    let entry = entry
+                        .map_err(|error| io_error(format!("read {}: {error}", dir.display())))?;
+                    let file_type = entry.file_type().map_err(|error| {
+                        io_error(format!("stat {}: {error}", entry.path().display()))
+                    })?;
+                    if file_type.is_dir() {
+                        *slot += 1;
+                    }
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(io_error(format!("read {}: {error}", dir.display()))),
+        }
+    }
+    Ok((counts[0], counts[1], counts[2]))
+}
+
 /// Read-only evidence audit used by doctor/health: scans metadata and permission readability
 /// (never artifact bytes unless `deep`), reports unreadable/invalid paths explicitly, and
 /// optionally performs full byte verification.
@@ -2768,8 +2860,9 @@ pub fn audit_evidence_tree(root: &Path, deep: bool) -> Result<EvidenceAudit, Sta
         }
     }
     if root.exists() {
-        let bundle_roots: Vec<PathBuf> = bundles.iter().map(|bundle| bundle.path.clone()).collect();
-        audit_walk(root, root, &bundle_roots, &mut audit);
+        let bundle_roots: BTreeSet<PathBuf> =
+            bundles.iter().map(|bundle| bundle.path.clone()).collect();
+        audit_walk(root, root, &bundle_roots, false, &mut audit);
     }
     if deep {
         for bundle in &bundles {
