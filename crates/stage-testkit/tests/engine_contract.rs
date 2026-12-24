@@ -4573,6 +4573,7 @@ fn matrix_scrub_volatile(value: &mut Value) {
             }
             if map.contains_key("path") && map.contains_key("bytes") && map.contains_key("sha256") {
                 map.insert(String::from("sha256"), serde_json::json!("<scrubbed>"));
+                map.insert(String::from("bytes"), serde_json::json!(0));
             }
             for item in map.values_mut() {
                 matrix_scrub_volatile(item);
