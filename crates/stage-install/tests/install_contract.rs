@@ -647,6 +647,26 @@ fn identifiers_must_be_non_empty_safe_signing_names() {
 }
 
 #[test]
+fn target_distinctness_is_case_folded_for_default_apfs_hosts() {
+    let root = TempRoot::new("case-distinct");
+    let config = fixture_config(&root);
+    let mut path_collision = config.clone();
+    path_collision.helper_dest =
+        PathBuf::from(config.installer_path.to_string_lossy().to_uppercase());
+    let error = path_collision.validate().unwrap_err();
+    assert_eq!(error.code, ErrorCode::ConfigUsageInvalid);
+    assert!(
+        error.message.contains("install paths must be distinct"),
+        "{error:?}"
+    );
+    let mut owner_collision = config.clone();
+    owner_collision.owner = String::from("STAGEACCOUNT");
+    let error = owner_collision.validate().unwrap_err();
+    assert_eq!(error.code, ErrorCode::ConfigUsageInvalid);
+    assert!(error.message.contains("console owner"), "{error:?}");
+}
+
+#[test]
 fn sudoers_drop_in_stays_scoped_to_three_verbs_and_never_lists_approve() {
     let root = TempRoot::new("sudoers-scope");
     let config = fixture_config(&root);

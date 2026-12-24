@@ -264,7 +264,8 @@ impl InstallConfig {
                 self.stage_uid
             )));
         }
-        if self.stage_uid == self.owner_uid || self.stage_account == self.owner {
+        if self.stage_uid == self.owner_uid || self.stage_account.eq_ignore_ascii_case(&self.owner)
+        {
             return Err(config_error(
                 "stage_account/stage_uid must differ from the console owner",
             ));
@@ -298,7 +299,12 @@ impl InstallConfig {
         ];
         for (index, left) in targets.iter().enumerate() {
             for right in targets.iter().skip(index + 1) {
-                if left == right {
+                // Default macOS APFS is case-insensitive: compare folded targets so configs that
+                // only differ by case cannot overwrite each other.
+                if left == right
+                    || left.to_string_lossy().to_lowercase()
+                        == right.to_string_lossy().to_lowercase()
+                {
                     return Err(config_error(format!(
                         "install paths must be distinct: collision at '{}'",
                         left.display()
