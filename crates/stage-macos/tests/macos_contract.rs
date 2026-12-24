@@ -820,3 +820,81 @@ fn stage_logout_uses_scoped_helper_and_verifies_stage_absence_and_console_identi
     );
     assert!(logged_out.load(std::sync::atomic::Ordering::SeqCst));
 }
+
+#[test]
+fn legacy_config_maps_lifecycle_fields_without_environment_selection() {
+    let config = stage_core::Config {
+        mac: stage_core::config::Mac {
+            ssh_host: String::from("labhost"),
+            vnc_host: String::from("127.0.0.1"),
+            vnc_port: 5900,
+            console_user: String::from("consoleuser"),
+            lab_dir: String::from("dev/stage-lab"),
+        },
+        stage: stage_core::config::Stage {
+            name: String::from("demo"),
+            account: String::from("stageaccount"),
+            uid: 502,
+            secret_file: String::from("~/.secret"),
+            shared: String::from("/Users/Shared/stage"),
+            evidence: String::from("~/.stage/evidence"),
+            idle_down_minutes: None,
+            helper_bin: Some(String::from(
+                "/Library/PrivilegedHelperTools/io.stage/stage-helper",
+            )),
+            viewerd_bin: Some(String::from("/opt/stage/stage-viewerd")),
+            panel_probe: Some(vec![
+                String::from("/opt/stage/panel-probe"),
+                String::from("--json"),
+            ]),
+            golden_home_tag: Some(String::from("golden-1")),
+            profile_hash: Some(String::from("profile-1")),
+            prelogin_disable_labels: vec![String::from("com.example.prelogin")],
+            viewer_grace_ms: Some(1234),
+            install_layout: Some(String::from(
+                "/Library/PrivilegedHelperTools/io.stage/stage-install.layout.json",
+            )),
+        },
+        shadow: stage_core::config::ShadowConfig::default(),
+    };
+    let host = MacHostConfig::from_legacy_config(&config);
+    assert_eq!(
+        host.helper_bin,
+        PathBuf::from("/Library/PrivilegedHelperTools/io.stage/stage-helper")
+    );
+    assert_eq!(host.viewerd_bin, PathBuf::from("/opt/stage/stage-viewerd"));
+    assert_eq!(
+        host.panel_probe,
+        Some(vec![
+            String::from("/opt/stage/panel-probe"),
+            String::from("--json")
+        ])
+    );
+    assert_eq!(host.golden_home_tag.as_deref(), Some("golden-1"));
+    assert_eq!(host.profile_hash.as_deref(), Some("profile-1"));
+    assert_eq!(
+        host.prelogin_disable_labels,
+        vec![String::from("com.example.prelogin")]
+    );
+    assert_eq!(host.viewer_grace_ms, 1234);
+    host.validate().expect("configured host config validates");
+
+    let mut unsafe_path = host.clone();
+    unsafe_path.helper_bin = PathBuf::from("relative/helper");
+    assert_eq!(
+        unsafe_path.validate().unwrap_err().code,
+        ErrorCode::ConfigUsageInvalid
+    );
+    let mut bad_label = host.clone();
+    bad_label.prelogin_disable_labels = vec![String::from("bad label")];
+    assert_eq!(
+        bad_label.validate().unwrap_err().code,
+        ErrorCode::ConfigUsageInvalid
+    );
+    let mut zero_grace = host;
+    zero_grace.viewer_grace_ms = 0;
+    assert_eq!(
+        zero_grace.validate().unwrap_err().code,
+        ErrorCode::ConfigUsageInvalid
+    );
+}

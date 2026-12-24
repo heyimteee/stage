@@ -42,6 +42,9 @@ struct Cli {
     /// Override input ops/sec rate limit
     #[arg(long)]
     max_input_ops_per_sec: Option<u32>,
+    /// Root-owned install layout JSON for doctor installer-trust checks
+    #[arg(long)]
+    install_layout: Option<PathBuf>,
 }
 
 fn startup_error(code: ErrorCode, message: impl Into<String>) -> StageError {
@@ -125,6 +128,7 @@ fn build_config(cli: &Cli) -> DaemonConfig {
         subscriber_queue_frames: config.limits.subscriber_queue_frames,
         ..EventLogConfig::default()
     };
+    config.install_layout = cli.install_layout.clone();
     config
 }
 

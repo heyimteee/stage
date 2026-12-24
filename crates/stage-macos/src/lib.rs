@@ -18,7 +18,10 @@ pub mod process;
 pub mod signing;
 pub mod viewer;
 
-pub use backend::{capability_status_map, probe_summary, MacHostConfig, MacPlatform};
+pub use backend::{
+    capability_status_map, probe_summary, MacHostConfig, MacPlatform, DEFAULT_HELPER_BIN,
+    DEFAULT_VIEWER_GRACE_MS,
+};
 pub use console::{
     console_uid_probe_argv, observe_stage_account, probe_console_identity, StageAccountObservation,
 };

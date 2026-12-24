@@ -30,6 +30,15 @@ pub fn load(path: Option<&Path>) -> Result<Config> {
     cfg.stage.secret_file = expand(&cfg.stage.secret_file)
         .to_string_lossy()
         .into_owned();
+    if let Some(path) = cfg.stage.helper_bin.as_deref() {
+        cfg.stage.helper_bin = Some(expand(path).to_string_lossy().into_owned());
+    }
+    if let Some(path) = cfg.stage.viewerd_bin.as_deref() {
+        cfg.stage.viewerd_bin = Some(expand(path).to_string_lossy().into_owned());
+    }
+    if let Some(path) = cfg.stage.install_layout.as_deref() {
+        cfg.stage.install_layout = Some(expand(path).to_string_lossy().into_owned());
+    }
     cfg.validate()?;
     Ok(cfg)
 }

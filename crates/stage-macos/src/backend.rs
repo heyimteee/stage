@@ -28,7 +28,8 @@ use crate::probe::{parse_ps_sessions, CommandProbeSource, ProbeConfig, SessionPr
 use crate::process::{ProcessRunner, SystemProcessRunner};
 use crate::viewer::{MacViewerDriver, SystemViewerSpawner, ViewerSpawner};
 
-const DEFAULT_HELPER_BIN: &str = "/Library/PrivilegedHelperTools/stage-helper";
+pub const DEFAULT_HELPER_BIN: &str = "/Library/PrivilegedHelperTools/io.stage/stage-helper";
+pub const DEFAULT_VIEWER_GRACE_MS: u64 = 5_000;
 
 #[derive(Debug, Clone)]
 pub struct MacHostConfig {
@@ -72,7 +73,7 @@ impl MacHostConfig {
             golden_home_tag: None,
             profile_hash: None,
             prelogin_disable_labels: Vec::new(),
-            viewer_grace_ms: 5_000,
+            viewer_grace_ms: DEFAULT_VIEWER_GRACE_MS,
             viewer_start_timeout_ms: 15_000,
             viewer_timeout_ms: 30_000,
             viewer_capture_timeout_ms: 15_000,
@@ -90,35 +91,21 @@ impl MacHostConfig {
             cfg.mac.vnc_host.clone(),
             cfg.mac.vnc_port,
         );
-        config.panel_probe = std::env::var_os("STAGE_PANEL_PROBE_BIN")
-            .filter(|value| !value.is_empty())
-            .map(|value| vec![PathBuf::from(value).to_string_lossy().into_owned()]);
-        if let Some(path) = std::env::var_os("STAGE_HELPER_BIN").filter(|value| !value.is_empty()) {
+        config.panel_probe = cfg.stage.panel_probe.clone();
+        if let Some(path) = &cfg.stage.helper_bin {
             config.helper_bin = PathBuf::from(path);
         }
-        if let Some(path) = std::env::var_os("STAGE_VIEWERD_BIN").filter(|value| !value.is_empty())
-        {
+        if let Some(path) = &cfg.stage.viewerd_bin {
             config.viewerd_bin = PathBuf::from(path);
         }
-        config.golden_home_tag = std::env::var("STAGE_GOLDEN_HOME_TAG")
-            .ok()
-            .filter(|value| !value.is_empty());
-        config.profile_hash = std::env::var("STAGE_PROFILE_HASH")
-            .ok()
-            .filter(|value| !value.is_empty());
-        if let Ok(labels) = std::env::var("STAGE_PRELOGIN_DISABLE_LABELS") {
-            config.prelogin_disable_labels = labels
-                .split(',')
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(str::to_owned)
-                .collect();
-        }
-        if let Ok(value) = std::env::var("STAGE_VIEWER_GRACE_MS") {
-            if let Ok(ms) = value.parse::<u64>() {
-                config.viewer_grace_ms = ms.max(1);
-            }
-        }
+        config.golden_home_tag = cfg.stage.golden_home_tag.clone();
+        config.profile_hash = cfg.stage.profile_hash.clone();
+        config.prelogin_disable_labels = cfg.stage.prelogin_disable_labels.clone();
+        config.viewer_grace_ms = cfg
+            .stage
+            .viewer_grace_ms
+            .unwrap_or(DEFAULT_VIEWER_GRACE_MS)
+            .max(1);
         config
     }
 
@@ -170,18 +157,99 @@ impl MacHostConfig {
                 "stage credential file must come from host config",
             ));
         }
+        for (name, path) in [
+            ("stage.helper_bin", &self.helper_bin),
+            ("stage.viewerd_bin", &self.viewerd_bin),
+        ] {
+            let text = path.to_string_lossy();
+            if !path.is_absolute()
+                || text.contains('\n')
+                || text.contains('\r')
+                || text.contains('\0')
+                || text.split('/').any(|part| part == "..")
+            {
+                return Err(StageError::new(
+                    ErrorCode::ConfigUsageInvalid,
+                    Phase::Preflight,
+                    format!("{name} must be an absolute safe path"),
+                ));
+            }
+        }
+        if let Some(argv) = &self.panel_probe {
+            let Some(program) = argv.first() else {
+                return Err(StageError::new(
+                    ErrorCode::ConfigUsageInvalid,
+                    Phase::Preflight,
+                    "stage.panel_probe must name the probe executable",
+                ));
+            };
+            if !Path::new(program).is_absolute() {
+                return Err(StageError::new(
+                    ErrorCode::ConfigUsageInvalid,
+                    Phase::Preflight,
+                    "stage.panel_probe executable must be an absolute path",
+                ));
+            }
+            if argv
+                .iter()
+                .any(|arg| arg.contains('\n') || arg.contains('\r') || arg.contains('\0'))
+            {
+                return Err(StageError::new(
+                    ErrorCode::ConfigUsageInvalid,
+                    Phase::Preflight,
+                    "stage.panel_probe arguments must not contain control characters",
+                ));
+            }
+        }
+        for (name, value) in [
+            ("stage.golden_home_tag", self.golden_home_tag.as_deref()),
+            ("stage.profile_hash", self.profile_hash.as_deref()),
+        ] {
+            if let Some(value) = value {
+                if value.is_empty()
+                    || value.len() > 128
+                    || value.starts_with('.')
+                    || !value
+                        .chars()
+                        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_'))
+                {
+                    return Err(StageError::new(
+                        ErrorCode::ConfigUsageInvalid,
+                        Phase::Preflight,
+                        format!("{name} must be a safe non-empty token"),
+                    ));
+                }
+            }
+        }
+        if self.prelogin_disable_labels.iter().any(|label| {
+            label.is_empty()
+                || label.starts_with('.')
+                || !label
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_'))
+        }) {
+            return Err(StageError::new(
+                ErrorCode::ConfigUsageInvalid,
+                Phase::Preflight,
+                "stage.prelogin_disable_labels entries must be safe labels",
+            ));
+        }
+        if self.viewer_grace_ms == 0 {
+            return Err(StageError::new(
+                ErrorCode::ConfigUsageInvalid,
+                Phase::Preflight,
+                "stage.viewer_grace_ms must be at least 1",
+            ));
+        }
         Ok(())
     }
 }
 
 fn default_viewerd_bin() -> PathBuf {
-    if let Some(path) = std::env::var_os("STAGE_VIEWERD_BIN").filter(|value| !value.is_empty()) {
-        return PathBuf::from(path);
-    }
     std::env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(|dir| dir.join("stage-viewerd")))
-        .unwrap_or_else(|| PathBuf::from("stage-viewerd"))
+        .unwrap_or_else(|| PathBuf::from("/Library/PrivilegedHelperTools/io.stage/stage-viewerd"))
 }
 
 pub struct MacPlatform {

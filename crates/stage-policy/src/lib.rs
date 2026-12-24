@@ -193,6 +193,12 @@ pub const RULES: &[Rule] = &[
         include_policy_crate: false,
         matcher: rule_console_session_invocation,
     },
+    Rule {
+        id: "stage-env-selection",
+        description: "product source must not select behavior or paths from STAGE_* environment variables outside the documented allowlist",
+        include_policy_crate: false,
+        matcher: rule_stage_env_selection,
+    },
 ];
 
 pub fn scan_rule(rule: &Rule, repo: &Repo) -> Findings {
@@ -877,6 +883,58 @@ static RE_CONSOLE_SESSION: OnceLock<Option<Regex>> = OnceLock::new();
 
 fn rule_console_session_invocation(_repo: &Repo, file: &RepoFile) -> Vec<String> {
     match_console_session_invocation(&file.path, &file.text)
+}
+
+/// Documented environment selectors retained for CLI compatibility; executable paths, helper
+/// binaries, credentials, lifecycle flags and installer layout come from validated config/CLI.
+pub const STAGE_ENV_ALLOWLIST: &[&str] = &[
+    "STAGE_CONFIG",
+    "STAGE_FILE",
+    "STAGE_MODE",
+    "STAGE_MODES",
+    "STAGE_PROFILE",
+    "STAGE_HOME",
+    "STAGE_SOCKET",
+    "STAGE_INPUT_HOST",
+    "STAGE_INPUT_SCALE",
+    "STAGE_INPUT_POINTS_WIDE",
+    "STAGE_INPUT_DEBUG",
+];
+
+static RE_STAGE_ENV_DIRECT: OnceLock<Option<Regex>> = OnceLock::new();
+static RE_STAGE_ENV_WRAPPER: OnceLock<Option<Regex>> = OnceLock::new();
+
+pub fn match_stage_env_selection(path: &str, text: &str) -> Vec<String> {
+    if !is_product_source(path) {
+        return Vec::new();
+    }
+    let mut findings = Vec::new();
+    let Some(direct) = static_regex(
+        &RE_STAGE_ENV_DIRECT,
+        r#"(?:(?:std::)?env::var(?:_os)?)\s*\(\s*"((?:STAGE_)[A-Z0-9_]+)""#,
+    ) else {
+        return invalid_regex();
+    };
+    let Some(wrapper) = static_regex(
+        &RE_STAGE_ENV_WRAPPER,
+        r#"(?:non_empty_env|env_path)\s*\(\s*"(STAGE_[A-Z0-9_]+)""#,
+    ) else {
+        return invalid_regex();
+    };
+    for regex in [direct, wrapper] {
+        for caps in regex.captures_iter(text) {
+            let Some(name) = caps.get(1) else { continue };
+            let name = name.as_str();
+            if !STAGE_ENV_ALLOWLIST.contains(&name) {
+                findings.push(name.to_owned());
+            }
+        }
+    }
+    findings
+}
+
+fn rule_stage_env_selection(_repo: &Repo, file: &RepoFile) -> Vec<String> {
+    match_stage_env_selection(&file.path, &file.text)
 }
 
 fn is_product_source(path: &str) -> bool {
@@ -3178,5 +3236,53 @@ mod console_session_rule_tests {
         assert!(
             match_console_session_invocation("docs/notes.md", "osascript is forbidden").is_empty()
         );
+    }
+}
+
+#[cfg(test)]
+mod stage_env_rule_tests {
+    use super::*;
+
+    fn file(path: &str, text: &str) -> RepoFile {
+        RepoFile {
+            path: path.to_owned(),
+            text: text.to_owned(),
+        }
+    }
+
+    #[test]
+    fn stage_env_rule_flags_selection_env_reads_and_allows_documented_selectors() {
+        let product = file(
+            "crates/stage/src/main.rs",
+            r#"
+                let a = std::env::var("STAGE_HELPER_BIN");
+                let b = std::env::var_os("STAGE_INSTALL_LAYOUT");
+                let c = env_path("STAGE_VIEWERD_BIN");
+                let d = non_empty_env("STAGE_PROFILE_HASH");
+                let ok = std::env::var("STAGE_CONFIG");
+                let other = std::env::var("HOME");
+                let set = format!("STAGE_MODE={}", 1);
+            "#,
+        );
+        let findings = match_stage_env_selection(&product.path, &product.text);
+        assert_eq!(
+            findings,
+            vec![
+                String::from("STAGE_HELPER_BIN"),
+                String::from("STAGE_INSTALL_LAYOUT"),
+                String::from("STAGE_VIEWERD_BIN"),
+                String::from("STAGE_PROFILE_HASH"),
+            ]
+        );
+        let allowed_only = file(
+            "crates/stage-input/src/main.rs",
+            r#"let _ = std::env::var("STAGE_CONFIG"); let _ = std::env::var("STAGE_INPUT_SCALE");"#,
+        );
+        assert!(match_stage_env_selection(&allowed_only.path, &allowed_only.text).is_empty());
+        let test_file = file(
+            "crates/stage/tests/cli_contract.rs",
+            r#"let _ = std::env::var("STAGE_HELPER_BIN");"#,
+        );
+        assert!(match_stage_env_selection(&test_file.path, &test_file.text).is_empty());
     }
 }

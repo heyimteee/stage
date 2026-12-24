@@ -72,6 +72,59 @@ pub struct Stage {
     /// running. Unset (the default) means never: the gate flow owns up/down.
     #[serde(default)]
     pub idle_down_minutes: Option<u64>,
+    /// Absolute path to the root-owned helper installed for this host (default io.stage layout).
+    #[serde(default)]
+    pub helper_bin: Option<String>,
+    /// Absolute path to the `stage-viewerd` binary (default sibling of the current executable).
+    #[serde(default)]
+    pub viewerd_bin: Option<String>,
+    /// Absolute argv prefix for the shipped read-only panel probe (no environment lookup).
+    #[serde(default)]
+    pub panel_probe: Option<Vec<String>>,
+    /// Safe token identifying the golden-home snapshot tag.
+    #[serde(default)]
+    pub golden_home_tag: Option<String>,
+    /// Safe token identifying the golden-home profile hash.
+    #[serde(default)]
+    pub profile_hash: Option<String>,
+    /// Non-protected login labels to disable in the golden home.
+    #[serde(default)]
+    pub prelogin_disable_labels: Vec<String>,
+    /// Grace window before a viewer disconnect is declared dropped.
+    #[serde(default)]
+    pub viewer_grace_ms: Option<u64>,
+    /// Absolute path to the root-owned install layout JSON used by installer trust checks.
+    #[serde(default)]
+    pub install_layout: Option<String>,
+}
+
+fn validate_safe_token(name: &str, value: &str) -> Result<()> {
+    if value.is_empty()
+        || value.len() > 128
+        || value.starts_with('.')
+        || !value
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_'))
+    {
+        return Err(Error::Config(format!(
+            "{name} must be a safe non-empty token ([A-Za-z0-9._-]+)"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_absolute_path(name: &str, value: &str) -> Result<()> {
+    if !value.starts_with('/')
+        || value.contains('\n')
+        || value.contains('\r')
+        || value.contains('\0')
+        || value.split('/').any(|part| part == "..")
+    {
+        return Err(Error::Config(format!(
+            "{name} must be an absolute safe path"
+        )));
+    }
+    Ok(())
 }
 
 fn default_vnc_port() -> u16 {
@@ -96,6 +149,44 @@ impl Config {
         if !self.stage.shared.starts_with("/Users/Shared/") {
             return Err(Error::Config(
                 "stage.shared must live under /Users/Shared/".into(),
+            ));
+        }
+        if let Some(path) = &self.stage.helper_bin {
+            validate_absolute_path("stage.helper_bin", path)?;
+        }
+        if let Some(path) = &self.stage.viewerd_bin {
+            validate_absolute_path("stage.viewerd_bin", path)?;
+        }
+        if let Some(path) = &self.stage.install_layout {
+            validate_absolute_path("stage.install_layout", path)?;
+        }
+        if let Some(argv) = &self.stage.panel_probe {
+            let Some(program) = argv.first() else {
+                return Err(Error::Config(
+                    "stage.panel_probe must contain at least the probe executable".into(),
+                ));
+            };
+            validate_absolute_path("stage.panel_probe[0]", program)?;
+            for arg in argv {
+                if arg.contains('\n') || arg.contains('\r') || arg.contains('\0') {
+                    return Err(Error::Config(
+                        "stage.panel_probe arguments must not contain control characters".into(),
+                    ));
+                }
+            }
+        }
+        if let Some(tag) = &self.stage.golden_home_tag {
+            validate_safe_token("stage.golden_home_tag", tag)?;
+        }
+        if let Some(hash) = &self.stage.profile_hash {
+            validate_safe_token("stage.profile_hash", hash)?;
+        }
+        for label in &self.stage.prelogin_disable_labels {
+            validate_safe_token("stage.prelogin_disable_labels", label)?;
+        }
+        if self.stage.viewer_grace_ms == Some(0) {
+            return Err(Error::Config(
+                "stage.viewer_grace_ms must be at least 1".into(),
             ));
         }
         Ok(())
@@ -153,5 +244,44 @@ evidence = "~/.stage/evidence"
         assert_eq!(cfg.shadow.protected_apps, vec!["Discord"]);
         assert_eq!(cfg.shadow.compose_max_age_hours, 6);
         assert_eq!(cfg.shadow.heartbeat_timeout_secs, 5);
+    }
+
+    #[test]
+    fn lifecycle_paths_and_tokens_are_config_driven_and_validated() {
+        let valid = format!(
+            "{OLD}
+helper_bin = \"/Library/PrivilegedHelperTools/io.stage/stage-helper\"
+viewerd_bin = \"/opt/stage/stage-viewerd\"
+panel_probe = [\"/opt/stage/panel-probe\", \"--json\"]
+golden_home_tag = \"golden-1\"
+profile_hash = \"stage-default-502\"
+prelogin_disable_labels = [\"com.example.prelogin\"]
+viewer_grace_ms = 2500
+install_layout = \"/Library/PrivilegedHelperTools/io.stage/stage-install.layout.json\"
+"
+        );
+        // Options are appended inside the existing [stage] table.
+        let cfg: Config = toml::from_str(&valid).expect("valid config");
+        cfg.validate().expect("validated config");
+        assert_eq!(
+            cfg.stage.helper_bin.as_deref(),
+            Some("/Library/PrivilegedHelperTools/io.stage/stage-helper")
+        );
+        assert_eq!(cfg.stage.viewer_grace_ms, Some(2500));
+        for invalid in [
+            "helper_bin = \"relative/stage-helper\"",
+            "viewerd_bin = \"/opt/../stage-viewerd\"",
+            "panel_probe = [\"relative-probe\"]",
+            "golden_home_tag = \"../escape\"",
+            "prelogin_disable_labels = [\"bad label\"]",
+            "viewer_grace_ms = 0",
+        ] {
+            let text = format!("{OLD}\n{invalid}\n");
+            let cfg: Config = toml::from_str(&text).expect("parse invalid case");
+            assert!(
+                cfg.validate().is_err(),
+                "case must fail validation: {invalid}"
+            );
+        }
     }
 }

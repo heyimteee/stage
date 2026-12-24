@@ -41,6 +41,7 @@ pub struct DaemonConfig {
     pub stale_staging_secs: u64,
     pub lease_ttl_secs: u64,
     pub viewer_reattach_grace_ms: u64,
+    pub install_layout: Option<PathBuf>,
 }
 
 impl Default for DaemonConfig {
@@ -51,6 +52,7 @@ impl Default for DaemonConfig {
             stale_staging_secs: 600,
             lease_ttl_secs: 3600,
             viewer_reattach_grace_ms: 5_000,
+            install_layout: None,
         }
     }
 }

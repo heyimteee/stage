@@ -323,6 +323,9 @@ enum Cmd {
         offline: bool,
         #[arg(long)]
         mode: Option<String>,
+        /// Root-owned install layout JSON to verify for installer trust
+        #[arg(long)]
+        install_layout: Option<PathBuf>,
     },
     /// Report closed capability catalog, modes metadata and availability
     Modes {
@@ -2172,6 +2175,7 @@ fn cmd_doctor(
     config_path: Option<&Path>,
     offline: bool,
     mode_arg: Option<&str>,
+    install_layout_arg: Option<&Path>,
 ) -> Result<i32> {
     let parsed_mode = match mode_arg {
         Some(text) => match parse_mode_arg(text, "/mode") {
@@ -2717,28 +2721,31 @@ fn cmd_doctor(
         }
     }
 
-    match std::env::var_os("STAGE_INSTALL_LAYOUT") {
-        Some(path) => {
-            let layout_path = PathBuf::from(path);
-            match stage_install::check_layout_trust(&layout_path) {
-                Ok(()) => checks.push(DoctorCheck::pass(
-                    "installer.trust",
-                    "security",
-                    "root-owned stage-install binary and layout are trusted (0555 root)",
-                )),
-                Err(error) => checks.push(DoctorCheck::fail_summary(
-                    "installer.trust",
-                    "security",
-                    error.code,
-                    error.message,
-                    "Re-run the passworded bootstrap command with the signed installer and packaged layout.",
-                )),
-            }
-        }
+    let install_layout = install_layout_arg.map(Path::to_path_buf).or_else(|| {
+        loaded_config
+            .as_ref()
+            .and_then(|cfg| cfg.stage.install_layout.as_deref())
+            .map(PathBuf::from)
+    });
+    match install_layout {
+        Some(layout_path) => match stage_install::check_layout_trust(&layout_path) {
+            Ok(()) => checks.push(DoctorCheck::pass(
+                "installer.trust",
+                "security",
+                "root-owned stage-install binary and layout are trusted (0555 root)",
+            )),
+            Err(error) => checks.push(DoctorCheck::fail_summary(
+                "installer.trust",
+                "security",
+                error.code,
+                error.message,
+                "Re-run the passworded bootstrap command with the signed installer and packaged layout.",
+            )),
+        },
         None => checks.push(DoctorCheck::not_checked(
             "installer.trust",
             "security",
-            "installer trust not checked without STAGE_INSTALL_LAYOUT; run stage-install status on the host",
+            "installer trust not checked; pass --install-layout or set [stage].install_layout, or run stage-install status",
         )),
     }
 
@@ -3584,7 +3591,7 @@ fn try_daemon_command(cli: &Cli) -> Result<Option<i32>> {
                 )
             })))
         }
-        Cmd::Doctor { offline, mode } => {
+        Cmd::Doctor { offline, mode, .. } => {
             let mut params = serde_json::Map::new();
             params.insert(String::from("offline"), json!(offline));
             if let Some(mode) = mode {
@@ -4204,28 +4211,23 @@ fn setup_account_inputs(
     let profile = profile_hash
         .clone()
         .or_else(|| {
-            std::env::var("STAGE_PROFILE_HASH")
-                .ok()
-                .filter(|value| !value.is_empty())
+            config
+                .as_ref()
+                .and_then(|cfg| cfg.stage.profile_hash.clone())
         })
         .unwrap_or_else(|| format!("stage-default-{account_uid}"));
     let golden = golden_tag
         .clone()
         .or_else(|| {
-            std::env::var("STAGE_GOLDEN_HOME_TAG")
-                .ok()
-                .filter(|value| !value.is_empty())
+            config
+                .as_ref()
+                .and_then(|cfg| cfg.stage.golden_home_tag.clone())
         })
         .unwrap_or_else(|| format!("golden-{profile}"));
     let labels = if disable_label.is_empty() {
-        std::env::var("STAGE_PRELOGIN_DISABLE_LABELS")
-            .map(|text| {
-                text.split(',')
-                    .map(str::trim)
-                    .filter(|value| !value.is_empty())
-                    .map(str::to_owned)
-                    .collect::<Vec<_>>()
-            })
+        config
+            .as_ref()
+            .map(|cfg| cfg.stage.prelogin_disable_labels.clone())
             .unwrap_or_default()
     } else {
         disable_label.clone()
@@ -4243,10 +4245,11 @@ fn setup_account_inputs(
         })?;
         Some(observed)
     };
-    let helper_binary = std::env::var_os("STAGE_HELPER_BIN")
-        .filter(|value| !value.is_empty())
+    let helper_binary = config
+        .as_ref()
+        .and_then(|cfg| cfg.stage.helper_bin.as_deref())
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/Library/PrivilegedHelperTools/stage-helper"));
+        .unwrap_or_else(|| PathBuf::from(stage_macos::DEFAULT_HELPER_BIN));
     let plan_action = if *uninstall {
         stage_macos::plan::PlanAction::Uninstall
     } else if *rollback {
@@ -4376,11 +4379,6 @@ fn run_setup_action(cli: &Cli, action: &SetupCmd) -> std::result::Result<Value, 
             let inputs = stage_macos::DaemonPlanInputs {
                 label: label
                     .clone()
-                    .or_else(|| {
-                        std::env::var("STAGE_LAUNCHD_LABEL")
-                            .ok()
-                            .filter(|value| !value.is_empty())
-                    })
                     .unwrap_or_else(|| String::from("io.stage.staged")),
                 backend: backend.clone().unwrap_or_else(|| String::from("macos")),
                 program: program_path,
@@ -4646,12 +4644,7 @@ fn selftest_record_step(partial: &mut Value, step: Value) {
 }
 
 fn run_selftest(cli: &Cli, enable: bool, stage_arg: Option<&str>, mode_text: &str) -> i32 {
-    let enabled = enable
-        || matches!(
-            std::env::var("STAGE_SELFTEST_ENABLED").as_deref(),
-            Ok("1") | Ok("true")
-        );
-    if !enabled {
+    if !enable {
         let mut error = StageError::new(
             ErrorCode::PolicyApprovalRequired,
             Phase::Preflight,
@@ -5002,8 +4995,19 @@ fn real_main(cli: &Cli) -> Result<i32> {
     if let Cmd::Profile { action } = &cli.cmd {
         return cmd_profile(cli, action, cli.config.as_deref());
     }
-    if let Cmd::Doctor { offline, mode } = &cli.cmd {
-        return cmd_doctor(cli, cli.config.as_deref(), *offline, mode.as_deref());
+    if let Cmd::Doctor {
+        offline,
+        mode,
+        install_layout,
+    } = &cli.cmd
+    {
+        return cmd_doctor(
+            cli,
+            cli.config.as_deref(),
+            *offline,
+            mode.as_deref(),
+            install_layout.as_deref(),
+        );
     }
     if let Cmd::Modes { mode } = &cli.cmd {
         return cmd_modes(cli, mode.as_deref());
