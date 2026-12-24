@@ -9,10 +9,10 @@ use clap::Parser;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use stage_core::helper::{parse_helper_op_args, preview_helper_op};
+use stage_core::helper::{parse_helper_op_args, preview_helper_op_with_baseline, HelperOp};
 use stage_helper::{
-    ensure_shell_free_pub as ensure_shell_free, failure, print_dry_run_plan, serve_channel,
-    HelperConfig, HelperFailure, HelperHost, SystemHost,
+    ensure_shell_free_pub as ensure_shell_free, failure, print_dry_run_plan,
+    read_baseline_snapshot, serve_channel, HelperConfig, HelperFailure, HelperHost, SystemHost,
 };
 
 #[derive(Parser, Debug)]
@@ -73,10 +73,22 @@ fn run_one_shot(cli: Cli) -> Result<i32> {
         ));
     }
     let op = parse_helper_op_args(&cli.operation).map_err(refusal)?;
+    let baseline = match &op {
+        HelperOp::RestoreBaseline { uid, .. } => {
+            let state_dir = cli.state_dir.as_ref().ok_or_else(|| {
+                refusal(
+                    "--state-dir is required to plan restore-baseline from the persisted snapshot",
+                )
+            })?;
+            Some(read_baseline_snapshot(state_dir, *uid)?)
+        }
+        _ => None,
+    };
     let host = SystemHost::new();
     let console = host.console()?;
     let plan =
-        preview_helper_op(op, host.now_unix(), Some(&console)).map_err(anyhow::Error::new)?;
+        preview_helper_op_with_baseline(op, host.now_unix(), Some(&console), baseline.as_ref())
+            .map_err(anyhow::Error::new)?;
     let commands = &plan.details.commands;
     ensure_shell_free(commands)?;
     print_dry_run_plan(cli.json, &plan, commands)?;

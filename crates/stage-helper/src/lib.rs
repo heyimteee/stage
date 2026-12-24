@@ -16,9 +16,9 @@ use stage_core::error::{ErrorCode, StageError};
 use stage_core::helper::{
     ensure_protected_labels_enabled, helper_is_mutating, helper_op_account,
     helper_op_binding_digest, helper_op_kind, helper_op_uid, helper_policy_digest,
-    helper_requires_approval, preview_helper_op, ConsoleIdentity, HelperApprovalRequest,
-    HelperApprovalStore, HelperBaselineRecord, HelperChannelAction, HelperChannelRequest,
-    HelperChannelResponse, HelperOp, HelperPlan, HelperReceipt,
+    helper_requires_approval, preview_helper_op_with_baseline, ConsoleIdentity,
+    HelperApprovalRequest, HelperApprovalStore, HelperBaselineRecord, HelperChannelAction,
+    HelperChannelRequest, HelperChannelResponse, HelperOp, HelperPlan, HelperReceipt,
 };
 use stage_macos::process::{CommandOutput, ProcessRunner};
 
@@ -652,6 +652,10 @@ pub fn write_approval_store(path: &Path, store: &HelperApprovalStore) -> Result<
     Ok(())
 }
 
+pub fn read_baseline_snapshot(state_dir: &Path, uid: u32) -> Result<HelperBaselineRecord> {
+    read_baseline(&baseline_path(state_dir, uid))
+}
+
 fn read_baseline(path: &Path) -> Result<HelperBaselineRecord> {
     let text = std::fs::read_to_string(path)
         .map_err(|error| anyhow!("read baseline {}: {error}", path.display()))?;
@@ -744,36 +748,19 @@ fn execute_baseline_op(
         HelperOp::RestoreBaseline { uid, .. } => {
             let path = baseline_path(state_dir, *uid);
             let baseline = read_baseline(&path)?;
-            let final_print = commands.get(1).ok_or_else(|| {
-                refusal("restore-baseline helper plan missing its verification command")
-            })?;
-            ensure_shell_free(std::slice::from_ref(initial))?;
-            let first = execute_commands(host, std::slice::from_ref(initial))?;
-            let current =
-                parse_launchctl_disabled_text(first.first().map(String::as_str).unwrap_or(""))?;
-            let restore = stage_core::helper::baseline_restore_commands(
-                *uid,
-                &baseline.disabled_labels,
-                &current,
-            );
-            ensure_shell_free(&restore)?;
-            let mut outputs = first;
-            if !restore.is_empty() {
-                outputs.extend(execute_commands(host, &restore)?);
-            }
-            let after_outputs = execute_commands(host, std::slice::from_ref(final_print))?;
-            let observed = parse_launchctl_disabled_text(
-                after_outputs.first().map(String::as_str).unwrap_or(""),
-            )?;
+            ensure_shell_free(commands)?;
+            let outputs = execute_commands(host, commands)?;
+            let observed =
+                parse_launchctl_disabled_text(outputs.last().map(String::as_str).unwrap_or(""))?;
             ensure_protected_labels_enabled(&observed).map_err(|message| anyhow!(message))?;
             let mut expected = baseline.disabled_labels.clone();
             expected.sort();
+            expected.dedup();
             if observed != expected {
                 return Err(anyhow!(
                     "baseline restore verification failed for uid {uid}: observed disabled labels {observed:?}, expected {expected:?}"
                 ));
             }
-            outputs.extend(after_outputs);
             Ok((
                 outputs,
                 format!(
@@ -811,7 +798,9 @@ fn execute_baseline_op(
 
 /// Compatibility alias for the single canonical action builder in stage-core.
 pub fn underlying_commands(op: &HelperOp) -> Vec<Vec<String>> {
-    stage_core::helper::helper_actions(op).commands
+    stage_core::helper::helper_actions(op, None)
+        .map(|details| details.commands)
+        .unwrap_or_default()
 }
 
 pub fn ensure_shell_free_pub(commands: &[Vec<String>]) -> Result<()> {
@@ -1007,8 +996,15 @@ fn preview_for_channel(
     now_unix: u64,
 ) -> std::result::Result<(HelperPlan, ConsoleIdentity), HelperChannelResponse> {
     let console = host.console().map_err(failure_from_error)?;
+    let baseline = match op {
+        HelperOp::RestoreBaseline { uid, .. } => {
+            Some(read_baseline_snapshot(state_dir_for(config), *uid).map_err(failure_from_error)?)
+        }
+        _ => None,
+    };
     let plan =
-        preview_helper_op(op.clone(), now_unix, Some(&console)).map_err(core_error_response)?;
+        preview_helper_op_with_baseline(op.clone(), now_unix, Some(&console), baseline.as_ref())
+            .map_err(core_error_response)?;
     preflight_stage_target(op, config, host, &console).map_err(failure_from_error)?;
     Ok((plan, console))
 }

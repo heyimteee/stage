@@ -1050,7 +1050,17 @@ pub fn plan_helper_op_with_console(
     now_unix: u64,
     console: Option<&ConsoleIdentity>,
 ) -> Result<HelperPlan> {
-    build_helper_plan(op, approval, now_unix, console, true)
+    build_helper_plan(op, approval, now_unix, console, true, None)
+}
+
+pub fn plan_helper_op_with_console_and_baseline(
+    op: HelperOp,
+    approval: Option<&ApprovalRequest>,
+    now_unix: u64,
+    console: Option<&ConsoleIdentity>,
+    baseline: Option<&HelperBaselineRecord>,
+) -> Result<HelperPlan> {
+    build_helper_plan(op, approval, now_unix, console, true, baseline)
 }
 
 /// Render an allowlisted helper plan without requiring an approval to exist yet; the
@@ -1060,7 +1070,18 @@ pub fn preview_helper_op(
     now_unix: u64,
     console: Option<&ConsoleIdentity>,
 ) -> Result<HelperPlan> {
-    build_helper_plan(op, None, now_unix, console, false)
+    build_helper_plan(op, None, now_unix, console, false, None)
+}
+
+/// Render an allowlisted helper plan with the persisted baseline snapshot when the operation
+/// requires one (RestoreBaseline).
+pub fn preview_helper_op_with_baseline(
+    op: HelperOp,
+    now_unix: u64,
+    console: Option<&ConsoleIdentity>,
+    baseline: Option<&HelperBaselineRecord>,
+) -> Result<HelperPlan> {
+    build_helper_plan(op, None, now_unix, console, false, baseline)
 }
 
 fn build_helper_plan(
@@ -1069,6 +1090,7 @@ fn build_helper_plan(
     now_unix: u64,
     console: Option<&ConsoleIdentity>,
     enforce_approval: bool,
+    baseline: Option<&HelperBaselineRecord>,
 ) -> Result<HelperPlan> {
     let uid = helper_op_uid(&op);
     if let Some(console) = console {
@@ -1225,7 +1247,7 @@ fn build_helper_plan(
         ),
     };
 
-    let details = helper_actions(&op);
+    let details = helper_actions(&op, baseline)?;
     Ok(HelperPlan {
         op,
         approval_id,
@@ -1239,7 +1261,10 @@ fn build_helper_plan(
 /// ONE canonical concrete action builder for a validated helper operation: every command argv,
 /// file path and launchctl target is produced here together. The helper executes
 /// `details.commands`, and plan/dry-run/approval rendering consume the same `HelperPlanDetails`.
-pub fn helper_actions(op: &HelperOp) -> HelperPlanDetails {
+pub fn helper_actions(
+    op: &HelperOp,
+    baseline: Option<&HelperBaselineRecord>,
+) -> Result<HelperPlanDetails> {
     let mut details = HelperPlanDetails::default();
     match op {
         HelperOp::CreateStageAccount {
@@ -1470,14 +1495,52 @@ pub fn helper_actions(op: &HelperOp) -> HelperPlanDetails {
                 .push(String::from("root helper (baseline)"));
         }
         HelperOp::RestoreBaseline { uid, .. } => {
-            let print = vec![
+            let Some(baseline) = baseline else {
+                return Err(Error::Refused(vec![String::from(
+                    "restore-baseline requires the persisted baseline snapshot",
+                )]));
+            };
+            if baseline.schema_version != 1 {
+                return Err(Error::Refused(vec![format!(
+                    "unsupported baseline snapshot schema {}",
+                    baseline.schema_version
+                )]));
+            }
+            if baseline.uid != *uid {
+                return Err(Error::Refused(vec![format!(
+                    "baseline snapshot uid {} does not match restore uid {uid}",
+                    baseline.uid
+                )]));
+            }
+            let mut labels = baseline.disabled_labels.clone();
+            labels.sort();
+            labels.dedup();
+            for label in &labels {
+                if !valid_label(label) {
+                    return Err(Error::Refused(vec![format!(
+                        "invalid label '{label}' in persisted baseline snapshot"
+                    )]));
+                }
+                if is_protected_label(label) {
+                    return Err(Error::Refused(vec![format!(
+                        "protected label '{label}' cannot appear in a restored baseline disabled set"
+                    )]));
+                }
+                let target = format!("gui/{uid}/{label}");
+                details.commands.push(vec![
+                    String::from("/bin/launchctl"),
+                    String::from("disable"),
+                    target.clone(),
+                ]);
+                details.launchd_labels.push(target);
+            }
+            let verify_target = format!("gui/{uid}");
+            details.commands.push(vec![
                 String::from("/bin/launchctl"),
                 String::from("print-disabled"),
-                format!("gui/{uid}"),
-            ];
-            details.commands.push(print.clone());
-            details.commands.push(print);
-            details.launchd_labels.push(format!("gui/{uid}"));
+                verify_target.clone(),
+            ]);
+            details.launchd_labels.push(verify_target);
             details
                 .privileges
                 .push(String::from("root helper (baseline)"));
@@ -1558,12 +1621,15 @@ pub fn helper_actions(op: &HelperOp) -> HelperPlanDetails {
             ));
         }
     }
-    details
+    Ok(details)
 }
 
 /// Backwards-compatible wrapper around [`helper_actions`] (same canonical action list).
-pub fn plan_details(op: &HelperOp) -> HelperPlanDetails {
-    helper_actions(op)
+pub fn plan_details(
+    op: &HelperOp,
+    baseline: Option<&HelperBaselineRecord>,
+) -> Result<HelperPlanDetails> {
+    helper_actions(op, baseline)
 }
 
 #[cfg(test)]

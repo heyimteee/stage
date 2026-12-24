@@ -335,6 +335,24 @@ fn refuses_reserved_account_protected_tcc_console_overrides_and_protected_labels
 
 #[test]
 fn plan_alias_renders_verify_and_baseline_ops_shell_free_with_details() {
+    let root = short_root("plan-alias");
+    let state_dir = root.join("state");
+    stage_platform::store::create_private_dir_checked(
+        &state_dir,
+        stage_platform::unix::current_uid().unwrap(),
+    )
+    .unwrap();
+    let baseline = stage_core::helper::HelperBaselineRecord {
+        schema_version: 1,
+        uid: 502,
+        disabled_labels: Vec::new(),
+        snapshot_at_unix: 1_000,
+    };
+    std::fs::write(
+        state_dir.join("baseline-502.json"),
+        serde_json::to_string_pretty(&baseline).unwrap(),
+    )
+    .unwrap();
     for (op, args, expected_op) in [
         (
             "verify-account",
@@ -369,8 +387,13 @@ fn plan_alias_renders_verify_and_baseline_ops_shell_free_with_details() {
             "verify_baseline",
         ),
     ] {
-        let mut argv = vec!["--json", "--plan", op];
-        argv.extend(args);
+        let mut argv: Vec<String> = vec![String::from("--json"), String::from("--plan")];
+        if op == "restore-baseline" {
+            argv.push(String::from("--state-dir"));
+            argv.push(state_dir.to_string_lossy().into_owned());
+        }
+        argv.push(String::from(op));
+        argv.extend(args.into_iter().map(String::from));
         let output = Command::new(binary())
             .args(&argv)
             .output()
@@ -387,13 +410,34 @@ fn plan_alias_renders_verify_and_baseline_ops_shell_free_with_details() {
         assert!(value["privileges"].is_array(), "{op}");
         assert!(!value["privileges"].as_array().unwrap().is_empty(), "{op}");
     }
+    cleanup(&root);
 }
 
 #[test]
 fn every_planned_helper_argv_round_trips_through_real_helper_parser() {
-    use stage_core::helper::{helper_op_argv_tail, preview_helper_op};
+    use stage_core::helper::{
+        helper_op_argv_tail, preview_helper_op_with_baseline, HelperBaselineRecord,
+    };
 
     let now = now_secs();
+    let restore_root = short_root("roundtrip-baseline");
+    let restore_state = restore_root.join("state");
+    stage_platform::store::create_private_dir_checked(
+        &restore_state,
+        stage_platform::unix::current_uid().unwrap(),
+    )
+    .unwrap();
+    let baseline = HelperBaselineRecord {
+        schema_version: 1,
+        uid: 502,
+        disabled_labels: Vec::new(),
+        snapshot_at_unix: 1_000,
+    };
+    std::fs::write(
+        restore_state.join("baseline-502.json"),
+        serde_json::to_string_pretty(&baseline).unwrap(),
+    )
+    .unwrap();
     let account = String::from("smoke");
     let ops = vec![
         HelperOp::CreateStageAccount {
@@ -464,10 +508,17 @@ fn every_planned_helper_argv_round_trips_through_real_helper_parser() {
         },
     ];
     for op in &ops {
-        let plan = preview_helper_op(op.clone(), now, None).expect("plan render");
+        let operation_baseline =
+            matches!(op, HelperOp::RestoreBaseline { .. }).then_some(&baseline);
+        let plan = preview_helper_op_with_baseline(op.clone(), now, None, operation_baseline)
+            .expect("plan render");
         assert_eq!(&plan.argv[1..], helper_op_argv_tail(op).as_slice());
         let tail = &plan.argv[1..];
         let mut argv = vec![String::from("--json"), String::from("--plan")];
+        if operation_baseline.is_some() {
+            argv.push(String::from("--state-dir"));
+            argv.push(restore_state.to_string_lossy().into_owned());
+        }
         argv.extend(tail.iter().cloned());
         let output = Command::new(binary())
             .args(&argv)
@@ -486,6 +537,7 @@ fn every_planned_helper_argv_round_trips_through_real_helper_parser() {
             "op {op:?}"
         );
     }
+    cleanup(&restore_root);
 }
 
 fn test_config(root: &Path) -> HelperConfig {
@@ -1388,7 +1440,8 @@ fn bounded_channel_reads_reject_oversize_and_socket_is_owner_only() {
 #[test]
 fn every_op_rendered_actions_equal_executor_commands_and_approval_render() {
     use stage_core::helper::{
-        helper_actions, preview_helper_op, HelperApprovalRequest, HelperBaselineRecord,
+        helper_actions, preview_helper_op_with_baseline, HelperApprovalRequest,
+        HelperBaselineRecord,
     };
 
     let account = String::from("stageaccount");
@@ -1468,8 +1521,16 @@ fn every_op_rendered_actions_equal_executor_commands_and_approval_render() {
     ];
     let root = short_root("actions-match");
     for (index, op) in ops.into_iter().enumerate() {
-        let plan = preview_helper_op(op.clone(), now, None).expect("preview");
-        let actions = helper_actions(&op);
+        let baseline_record =
+            matches!(op, HelperOp::RestoreBaseline { .. }).then(|| HelperBaselineRecord {
+                schema_version: 1,
+                uid,
+                disabled_labels: Vec::new(),
+                snapshot_at_unix: now,
+            });
+        let plan = preview_helper_op_with_baseline(op.clone(), now, None, baseline_record.as_ref())
+            .expect("preview");
+        let actions = helper_actions(&op, baseline_record.as_ref()).expect("actions");
         assert_eq!(
             plan.details, actions,
             "details must be the shared action list: {op:?}"
@@ -1553,6 +1614,129 @@ fn every_op_rendered_actions_equal_executor_commands_and_approval_render() {
                 "approval render missing label {label} for {op:?}: {rendered}"
             );
         }
+    }
+    cleanup(&root);
+}
+
+#[test]
+fn restore_baseline_actions_are_concrete_from_snapshot_and_executor_uses_only_them() {
+    use stage_core::helper::{
+        helper_actions, preview_helper_op_with_baseline, HelperBaselineRecord,
+    };
+
+    let root = short_root("restore-concrete");
+    let config = test_config(&root);
+    let uid = 502u32;
+    let now = 1_000u64;
+    let baseline = HelperBaselineRecord {
+        schema_version: 1,
+        uid,
+        disabled_labels: vec![
+            String::from("com.example.two"),
+            String::from("com.example.one"),
+        ],
+        snapshot_at_unix: now,
+    };
+    let state_dir = config.state_dir.clone();
+    stage_platform::store::create_private_dir_checked(
+        &state_dir,
+        stage_platform::unix::current_uid().unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        state_dir.join(format!("baseline-{uid}.json")),
+        serde_json::to_string_pretty(&baseline).unwrap(),
+    )
+    .unwrap();
+    let op = HelperOp::RestoreBaseline {
+        account: String::from("stageaccount"),
+        uid,
+    };
+    let actions = helper_actions(&op, Some(&baseline)).expect("actions");
+    let expected_commands = vec![
+        vec![
+            String::from("/bin/launchctl"),
+            String::from("disable"),
+            format!("gui/{uid}/com.example.one"),
+        ],
+        vec![
+            String::from("/bin/launchctl"),
+            String::from("disable"),
+            format!("gui/{uid}/com.example.two"),
+        ],
+        vec![
+            String::from("/bin/launchctl"),
+            String::from("print-disabled"),
+            format!("gui/{uid}"),
+        ],
+    ];
+    assert_eq!(actions.commands, expected_commands);
+    assert_eq!(
+        actions.launchd_labels,
+        vec![
+            format!("gui/{uid}/com.example.one"),
+            format!("gui/{uid}/com.example.two"),
+            format!("gui/{uid}"),
+        ]
+    );
+
+    let host = FakeHost::new(true, 0);
+    host.add_account("stageaccount", uid, false);
+    host.add_account("consoleowner", 501, false);
+    let plan_response = handle_channel_request(
+        request(HelperChannelAction::Plan { op: op.clone() }),
+        &config,
+        &host,
+        1000,
+    );
+    assert!(plan_response.ok, "{plan_response:?}");
+    let plan = plan_response.plan.expect("plan");
+    assert_eq!(plan.details.commands, expected_commands);
+    let rendered = plan_response
+        .approval_request
+        .as_ref()
+        .map(|request| request.render_summary())
+        .unwrap_or_else(|| plan.details.launchd_labels.join(","));
+    assert!(
+        rendered.contains(&format!("gui/{uid}/com.example.one")),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains(&format!("gui/{uid}/com.example.two")),
+        "{rendered}"
+    );
+
+    host.commands.lock().unwrap().clear();
+    host.override_command(
+        "/bin/launchctl",
+        "print-disabled",
+        CommandOutput::succeed(
+            "disabled services = {\n\t\"com.example.one\" => true\n\t\"com.example.two\" => true\n}\n",
+        ),
+    );
+    stage_helper::execute_channel_op(&host, &op, &plan, &state_dir, now).expect("execute restore");
+    assert_eq!(
+        host.commands(),
+        expected_commands,
+        "executor must run only the rendered concrete action list"
+    );
+
+    // Invalid and protected baseline labels are refused while building actions/plans.
+    for labels in [
+        vec![String::from("bad label")],
+        vec![String::from("com.apple.Finder")],
+    ] {
+        let bad = HelperBaselineRecord {
+            schema_version: 1,
+            uid,
+            disabled_labels: labels,
+            snapshot_at_unix: now,
+        };
+        assert!(
+            helper_actions(&op, Some(&bad)).is_err(),
+            "invalid baseline labels must be refused"
+        );
+        assert!(preview_helper_op_with_baseline(op.clone(), now, None, Some(&bad)).is_err());
     }
     cleanup(&root);
 }
