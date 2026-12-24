@@ -28,6 +28,12 @@ fn temp_root(name: &str) -> PathBuf {
         std::process::id()
     ));
     fs::create_dir_all(&root).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    for sub in ["state", "runtime", "evidence", "runs"] {
+        let dir = root.join(sub);
+        fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    }
     root
 }
 

@@ -50,8 +50,10 @@ fn one_write<T>(expected: &str, body: impl FnOnce() -> T) -> T {
 #[test]
 fn every_public_durable_primitive_observes_once_per_successful_write() {
     let root = temp_root("store");
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
     let parent = root.join("existing");
     fs::create_dir_all(&parent).unwrap();
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
 
     let new_dir = root.join("new-private");
     let (_, observed) = boundaries(|| store::ensure_private_dir(&new_dir).unwrap());
@@ -105,6 +107,7 @@ fn every_public_durable_primitive_observes_once_per_successful_write() {
 
     let lock_path = parent.join("store.lock");
     fs::write(&lock_path, b"").unwrap();
+    fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600)).unwrap();
     one_write("store.lock_exclusive", || {
         let guard = store::lock_exclusive(&lock_path).unwrap();
         drop(guard);
@@ -138,6 +141,7 @@ fn every_public_durable_primitive_observes_once_per_successful_write() {
 fn journal_append_synced_emits_each_boundary_once() {
     use stage_engine::journal::{Journal, JournalEntry, JournalEvent};
     let root = temp_root("journal");
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
     let path = root.join("journal.jsonl");
     let journal = Journal::new(&path);
     let entry = JournalEntry::new(

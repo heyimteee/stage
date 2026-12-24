@@ -26,6 +26,16 @@ impl TempRoot {
             std::process::id()
         ));
         std::fs::create_dir_all(&path).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+            for sub in ["state", "runtime", "evidence", "runs"] {
+                let dir = path.join(sub);
+                std::fs::create_dir_all(&dir).unwrap();
+                std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            }
+        }
         Self { path }
     }
 }

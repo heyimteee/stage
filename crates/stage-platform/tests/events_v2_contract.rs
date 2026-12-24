@@ -7,6 +7,7 @@ use stage_platform::events_v2::{
     EventFilter, EventLog, EventLogConfig, EventV2, SubscriptionNext, EVENT_SCHEMA_VERSION,
 };
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -20,6 +21,7 @@ fn temp_root(name: &str) -> PathBuf {
         std::process::id()
     ));
     fs::create_dir_all(&root).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
     root
 }
 

@@ -101,3 +101,49 @@ fn checked_private_dir_enforces_owner_mode_and_no_symlink() {
     assert!(store::create_private_dir_checked(&link, uid).is_err());
     cleanup(&root);
 }
+
+#[test]
+fn lock_exclusive_requires_checked_private_parent_and_regular_owner_only_file() {
+    use std::os::unix::fs::symlink;
+    let root = temp_root("lock-hardening");
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    let uid = stage_platform::unix::current_uid().unwrap();
+
+    let loose_parent = root.join("loose-parent");
+    fs::create_dir(&loose_parent).unwrap();
+    fs::set_permissions(&loose_parent, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(
+        store::lock_exclusive(&loose_parent.join("store.lock")).is_err(),
+        "lock parent must be a checked 0700 private directory"
+    );
+
+    let private = root.join("private");
+    store::create_private_dir_checked(&private, uid).unwrap();
+    let target = private.join("target");
+    fs::write(&target, b"target").unwrap();
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+    let link = private.join("symlink.lock");
+    symlink(&target, &link).unwrap();
+    assert!(
+        store::lock_exclusive(&link).is_err(),
+        "symlink lock file must be refused via O_NOFOLLOW"
+    );
+    assert_eq!(fs::read(&target).unwrap(), b"target");
+
+    let loose = private.join("loose.lock");
+    fs::write(&loose, b"").unwrap();
+    fs::set_permissions(&loose, fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(
+        store::lock_exclusive(&loose).is_err(),
+        "existing lock file with non-0600 mode must be refused"
+    );
+
+    let good = private.join("good.lock");
+    let guard = store::lock_exclusive(&good).unwrap();
+    drop(guard);
+    assert_eq!(
+        fs::metadata(&good).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    cleanup(&root);
+}

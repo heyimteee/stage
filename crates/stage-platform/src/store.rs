@@ -651,21 +651,71 @@ fn open_lock_file(path: &Path) -> Result<File, StageError> {
     )
 }
 
+fn ensure_checked_private_dir_tree(path: &Path, expected_uid: u32) -> Result<(), StageError> {
+    let mut missing: Vec<PathBuf> = Vec::new();
+    let mut current = path.to_path_buf();
+    loop {
+        match std::fs::symlink_metadata(&current) {
+            Ok(_) => break,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                missing.push(current.clone());
+                match current.parent() {
+                    Some(parent) if !parent.as_os_str().is_empty() => {
+                        current = parent.to_path_buf();
+                    }
+                    _ => break,
+                }
+            }
+            Err(error) => return Err(io_error("stat private directory", error)),
+        }
+    }
+    for dir in missing.into_iter().rev() {
+        create_private_dir_checked(&dir, expected_uid)?;
+    }
+    create_private_dir_checked(path, expected_uid)
+}
+
 fn open_lock_file_inner(path: &Path) -> Result<File, StageError> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    ensure_private_dir(parent)?;
-    let existed = path.exists();
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let expected_uid = crate::unix::current_uid()?;
+    ensure_checked_private_dir_tree(parent, expected_uid)?;
+    let existed = std::fs::symlink_metadata(path).is_ok();
     let mut options = OpenOptions::new();
     options.read(true).write(true).create(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
+        options.custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits());
     }
     crate::test_io::record_open();
     let file = options
         .open(path)
         .map_err(|error| io_error("open lock file", error))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let metadata = file
+            .metadata()
+            .map_err(|error| io_error("fstat lock file", error))?;
+        let mode = metadata.permissions().mode() & 0o777;
+        if !metadata.file_type().is_file() || metadata.uid() != expected_uid || mode != 0o600 {
+            return Err(io_error(
+                "verify lock file ownership/mode",
+                std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!(
+                        "lock file '{}' must be a regular 0600 file owned by uid {expected_uid} (found mode {mode:04o} uid {})",
+                        path.display(),
+                        metadata.uid()
+                    ),
+                ),
+            ));
+        }
+    }
     if !existed {
         durable::observe("store.open_lock_file", DurableWriteClass::Authoritative)
             .map_err(|error| io_error("open lock file", error))?;
