@@ -236,19 +236,48 @@ Rollback keeps the previous binary until a successful `doctor`.
 
 **Scoped installer bootstrap (ticket #5, replaced by #13):** developer/local installs use the
 root-owned minimal `stage-install` binary (only `install-helper`, `uninstall-helper`, `status`,
-each with `--plan`) with a packaging-supplied install config. The single passworded bootstrap
-command is `sudo <stage-install> --config <install-config.json> install-helper`; it installs the
-installer/helper (`0555 root:wheel`), pin trust anchor/layout (`0444`), LaunchDaemon plist
-(`0644`) and a `visudo -cf`-validated `/etc/sudoers.d/<label>` drop-in (`0440 root:wheel`, atomic
-move) granting the configured owner NOPASSWD only for that installer binary with those three
-verbs. Subsequent `sudo` maintenance uses those verbs without a password; `uninstall-helper`
-removes every installed artifact and verifies absence, and `status`/`doctor` (via
-`STAGE_INSTALL_LAYOUT`) check installer/helper trust and sudoers drift. The installer rejects any
-other verb, non-root/direct invocation, wrong sudo owner, untrusted executable metadata and
-signature-policy failures (`policy.helper_identity_mismatch`, exit 97). Ticket #13 replaces this
-path with signed package/self-update using the same `SignedArtifactPolicy` and removes the
-sudoers drop-in; #5 accepts an existing local self-signed identity by config and does not create
-one.
+each with `--plan`) with a packaging-supplied install config. Artifacts live under a root-only
+system tree such as `/Library/PrivilegedHelperTools/<label>/` (never `/usr/local`, homes or temp
+dirs); every existing ancestor is lstat-validated (real directories only, root-owned, no
+group/other write) before planning, execution, status or doctor checks. The single passworded
+bootstrap command is `sudo <stage-install> --config <install-config.json> install-helper`; it
+reads each source once into a root-only 0700 staging directory, verifies signatures on the staged
+copy (`codesign --verify --strict -R=<pinned requirement>`, identifier, leaf-certificate SHA-256
+and observed CDHash), writes the same bytes and re-verifies installed artifacts. It installs the
+installer/helper (`0555 root:wheel`), pins trust anchor/layout (`0444`, layout digest pinned in
+the trust anchor), LaunchDaemon plist (`0644`) and a `visudo -cf`-validated
+`/etc/sudoers.d/<label>` drop-in (`0440 root:wheel`, atomic move) granting the configured owner
+NOPASSWD only for that installer binary with those three verbs. The LaunchDaemon starts the
+helper channel with `--serve --socket <root-owned helper.sock> --owner-uid <owner_uid>`; clients
+use that typed channel (peer uid must equal the configured owner) instead of running the helper
+binary or passing approval files. Subsequent `sudo` maintenance uses those verbs without a
+password; `uninstall-helper` boots out the label, removes helper/installer/trust anchor/layout
+/plist/drop-in/socket and verifies absence, and `status`/`doctor` (via `--install-layout`,
+`[stage].install_layout`, or `--config`) check installer/helper signatures, ownership, modes and
+sudoers drift. The installer rejects any other verb, non-root/direct invocation, wrong sudo
+owner, untrusted executable metadata and signature-policy failures
+(`policy.helper_identity_mismatch`, exit 97). Ticket #13 replaces this path with signed
+package/self-update using the same `SignedArtifactPolicy` and removes the sudoers drop-in; #5
+accepts an existing local self-signed identity by config and does not create one.
+
+**Helper channel, approvals, baseline and local setup (ticket #5):** the helper accepts only
+typed allowlisted operations over its root-owned Unix socket; `Plan` is read-only, `Approve`
+records a single-use approval in a root-private store bound to the operation's normalized
+arguments and the helper policy digest after a human confirms the exact phrase on a local TTY,
+and `Execute` consumes the approval before side effects and returns a verified platform receipt.
+Caller-supplied approvals files/ids are removed. `snapshot-baseline` persists the observed
+disabled-label set under the root-private helper state dir; `restore-baseline` enables/disables
+only the delta and verifies the exact observed set before returning; `verify-baseline` confirms
+protected labels are enabled and observed overrides equal the snapshot. Account uninstall and
+rollback verify the account/home are absent. `stage setup daemon/account` execute the planned
+write/remove/command/verify steps through store primitives and planned modes (no `/bin/rm`),
+observe the daemon socket ownership/absence and label state, return receipts, and roll back setup
+on failure. `stage selftest --enable-selftest` requires a clean healthy preflight (down stage, no
+taint/lease/viewer/recovery/stale locks/failed checks), verifies real provisioned account/golden
+home and console session/uid are unchanged via host probes, and persists evidence on failure as
+well as success. Host config `[stage]` carries helper/viewer paths, panel probe argv, golden/
+profile tokens, prelogin labels, viewer grace and install layout; `STAGE_*` behavior/path env
+reads are policy-banned outside the documented selector allowlist.
 
 `stage uninstall`:
 

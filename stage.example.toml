@@ -13,6 +13,17 @@ secret_file = "~/.local/share/glance-lab/stage-account.secret"
 shared = "/Users/Shared/glance-lab"
 evidence = "~/.local/share/stage/evidence"
 
+# Optional lifecycle paths/settings (validated config fields; no STAGE_* environment selection):
+# helper_bin = "/Library/PrivilegedHelperTools/io.stage/stage-helper"
+# helper socket defaults to helper.sock beside helper_bin
+# viewerd_bin = "/Library/PrivilegedHelperTools/io.stage/stage-viewerd"
+# panel_probe = ["/Library/PrivilegedHelperTools/io.stage/panelprobe", "--json"]
+# golden_home_tag = "golden-stage-default-502"
+# profile_hash = "stage-default-502"
+# prelogin_disable_labels = ["com.example.prelogin"]
+# viewer_grace_ms = 5000
+# install_layout = "/Library/PrivilegedHelperTools/io.stage/stage-install.layout.json"
+
 # Shadow stage (Phase 1 spec in docs/SHADOW-SPEC.md). Off by default; a per-run consent of at
 # least four non-whitespace characters is required on top of enabled = true.
 # [shadow]

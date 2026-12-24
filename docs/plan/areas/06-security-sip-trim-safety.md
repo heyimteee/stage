@@ -181,10 +181,26 @@ and launchd state.
 
 A reusable `SignedArtifactPolicy` verifies code signatures through a platform seam (macOS
 `codesign`/Security; fake verifier on Linux) against a root-owned trust anchor recording the local
-Stage identity's leaf-certificate SHA-256 and designated requirement pinned at bootstrap. Unsigned,
-tampered/invalid, wrong-identity and requirement-mismatch artifacts fail closed with
-`policy.helper_identity_mismatch`. Ticket #5 accepts an existing local self-signed identity by
-config; creation/management of that identity belongs to #13 and reuses the same policy.
+Stage identity's leaf-certificate SHA-256, designated requirement, explicit signing identifiers
+and install-layout digest pinned at bootstrap. Verification uses
+`codesign --verify --strict -R=<pinned requirement>`, identifier equality, leaf-certificate SHA-256
+and the observed CDHash; installation reads sources once into a root-private staging copy,
+verifies/installs that copy and re-verifies installed files. Unsigned, tampered/invalid,
+wrong-identity, identifier, CDHash, requirement-mismatch and layout-digest-mismatch artifacts fail
+closed with `policy.helper_identity_mismatch`. Ticket #5 accepts an existing local self-signed
+identity by config; creation/management of that identity belongs to #13 and reuses the same
+policy.
+
+The helper execution boundary is a root-owned Unix socket in a root-only tree launched by the
+helper LaunchDaemon. Every connection is authorized by peer uid equal to the configured owner;
+requests are typed allowlisted operations, responses carry verified receipts, and the helper
+re-validates console identity and policy in-process. High-risk operations consume single-use
+approvals from the root-private helper store bound to normalized operation arguments and the
+helper policy digest, recorded only after local human TTY confirmation. Baseline snapshot/restore
+and verification persist/observe launchd label state under the root-private state dir. The
+viewer control socket likewise verifies peer credentials on both ends and cleans/observes its
+socket, metadata and process on stop/failure; capture/input capabilities are only available from
+authenticated viewer receipts recorded for the active generation.
 
 ### 4.3 SIP and Bare disclosure
 
