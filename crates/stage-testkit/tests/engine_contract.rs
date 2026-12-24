@@ -2376,6 +2376,81 @@ fn paused_tests_run_after_lease_acquire_blocks_challenger_with_lease_conflict() 
 }
 
 #[test]
+fn challenger_first_tests_run_after_lease_acquire_blocks_holder_with_lease_conflict() {
+    use std::sync::{Arc, Condvar, Mutex as StdMutex};
+    let (root, _project, loaded) = project_with(
+        "challenger-first-race",
+        &simple_yaml(""),
+        &[("tests/smoke.sh", SMOKE_PASS)],
+    );
+    let plan = plan_for(&loaded, ModeId::Twin);
+    let roots = EngineRoots::under(&root);
+    let now = 1_790_003_970;
+    let entered = Arc::new((StdMutex::new(false), Condvar::new()));
+    let release = Arc::new((StdMutex::new(false), Condvar::new()));
+    let challenger_platform = FakePlatform::new(now);
+    let entered_hook = entered.clone();
+    let release_hook = release.clone();
+    challenger_platform.set_metadata_hook(Some(Arc::new(move || {
+        {
+            let (entered_lock, entered_cond) = &*entered_hook;
+            let mut entered_guard = entered_lock.lock().unwrap();
+            *entered_guard = true;
+            entered_cond.notify_all();
+        }
+        let (release_lock, release_cond) = &*release_hook;
+        let mut released_guard = release_lock.lock().unwrap();
+        while !*released_guard {
+            released_guard = release_cond.wait(released_guard).unwrap();
+        }
+    })));
+    let challenger_bundle = challenger_platform.bundle();
+    let challenger_roots = roots.clone();
+    let challenger_loaded = loaded.clone();
+    let challenger_plan = plan.clone();
+    let challenger = std::thread::spawn(move || {
+        let engine = Engine::new(challenger_roots, challenger_bundle);
+        engine.run_test(&request(
+            "run-20261220T160551Z-a1b2c3d4",
+            &challenger_loaded,
+            challenger_plan,
+            ModeId::Twin,
+        ))
+    });
+    {
+        let (entered_lock, entered_cond) = &*entered;
+        let mut entered_guard = entered_lock.lock().unwrap();
+        while !*entered_guard {
+            entered_guard = entered_cond.wait(entered_guard).unwrap();
+        }
+    }
+    let holder_platform = FakePlatform::new(now);
+    let holder_engine = Engine::new(roots.clone(), holder_platform.bundle());
+    let holder = holder_engine.run_test(&request(
+        "run-20261220T160550Z-a1b2c3d4",
+        &loaded,
+        plan,
+        ModeId::Twin,
+    ));
+    {
+        let (release_lock, release_cond) = &*release;
+        let mut released_guard = release_lock.lock().unwrap();
+        *released_guard = true;
+        release_cond.notify_all();
+    }
+    let challenger_result = challenger.join().unwrap();
+    let error = holder.expect_err("holder arriving second must fail with lease conflict");
+    assert_eq!(
+        error.code,
+        stage_core::error::ErrorCode::PolicyLeaseConflict,
+        "{error:?}"
+    );
+    let outcome = challenger_result.expect("challenger run must finish after release");
+    assert!(outcome.envelope.ok, "{:?}", outcome.envelope.errors);
+    stage_testkit::cleanup_temp_root(&root);
+}
+
+#[test]
 fn retry_reset_home_reseeds_run_home_from_fixture_template() {
     let root = temp_root("retry-reset-home");
     let project = root.join("project");
