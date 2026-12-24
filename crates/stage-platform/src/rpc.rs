@@ -9,15 +9,15 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use crate::apply::ApplyPlan;
-use crate::approvals::{ApprovalKind, ApprovalRequest, ApprovalStatus};
-use crate::events::{EventCategory, StageEvent};
-use crate::evidence::{EvidenceKind, EvidenceSummary};
-use crate::helper::HelperPlan;
-use crate::lease::{Lease, LeaseState};
-use crate::profile::{CatalogEntry, ProfileValidation, StageProfile};
-use crate::registry::{StageLifecycleState, StageRecord};
-use crate::{Error, Result};
+use stage_core::apply::ApplyPlan;
+use stage_core::approvals::{ApprovalKind, ApprovalRequest, ApprovalStatus};
+use stage_core::events::{EventCategory, StageEvent};
+use stage_core::evidence::{EvidenceKind, EvidenceSummary};
+use stage_core::helper::HelperPlan;
+use stage_core::lease::{Lease, LeaseState};
+use stage_core::profile::{CatalogEntry, ProfileValidation, StageProfile};
+use stage_core::registry::{StageLifecycleState, StageRecord};
+use stage_core::{Error, Result};
 
 pub const PROTOCOL_VERSION: u64 = 1;
 
@@ -474,7 +474,7 @@ impl DaemonClient {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::profile::builtin_catalog;
+    use stage_core::profile::builtin_catalog;
     use std::os::unix::net::UnixListener;
     use std::sync::{Arc, Mutex};
     use std::thread;
@@ -626,7 +626,10 @@ mod tests {
             .expect("approvals");
         assert_eq!(approvals.len(), 1);
         assert_eq!(approvals[0].id, "apr-1");
-        assert_eq!(approvals[0].kind, crate::approvals::ApprovalKind::TccGrant);
+        assert_eq!(
+            approvals[0].kind,
+            stage_core::approvals::ApprovalKind::TccGrant
+        );
 
         let evidence = client
             .evidence_list(Some(EvidenceKind::Twin), Some(5))

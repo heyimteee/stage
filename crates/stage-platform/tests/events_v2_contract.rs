@@ -1,6 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use serde_json::json;
+use serde_json::{json, Value};
 use stage_core::error::ErrorCode;
 use stage_core::evidence_v2::EventCategoryV2;
 use stage_platform::events_v2::{
@@ -340,5 +340,134 @@ fn archives_prune_on_age_and_archive_budget_without_losing_floor() {
         .read_after(None, &EventFilter::default(), None, 200)
         .unwrap();
     assert!(page.retained_from_seq > 1);
+    cleanup(&root);
+}
+
+#[test]
+fn strict_v2_parsing_rejects_every_malformed_line_shape() {
+    let base = serde_json::to_value(event("run.started", EventCategoryV2::Run, 2)).unwrap();
+    let mut cases: Vec<(&str, serde_json::Value)> = Vec::new();
+    cases.push(("non-object", json!([1, 2, 3])));
+    cases.push(("malformed-json", Value::Null));
+    let mut v1 = base.clone();
+    v1["schema_version"] = json!(1);
+    cases.push(("v1-schema", v1));
+    let mut missing_schema = base.clone();
+    missing_schema
+        .as_object_mut()
+        .unwrap()
+        .remove("schema_version");
+    cases.push(("missing-schema", missing_schema));
+    for (name, mutation) in [
+        ("seq-zero", json!({"seq": 0})),
+        ("seq-string", json!({"seq": "2"})),
+        ("ts-string", json!({"ts_unix": "100"})),
+        ("event-id-empty", json!({"event_id": ""})),
+        ("type-number", json!({"type": 5})),
+        ("category-unknown", json!({"category": "not-a-category"})),
+        ("ok-string", json!({"ok": "true"})),
+        ("message-empty", json!({"message": ""})),
+        ("severity-number", json!({"severity": 3})),
+        ("stage-number", json!({"stage": 7})),
+        ("run-seq-string", json!({"run_seq": "4"})),
+        ("duration-string", json!({"duration_ms": "10"})),
+        ("backend-array", json!({"backend": []})),
+        ("code-number", json!({"code": 9})),
+        ("error-class-number", json!({"error_class": 9})),
+    ] {
+        let mut value = base.clone();
+        let object = value.as_object_mut().unwrap();
+        for (key, replacement) in mutation.as_object().unwrap() {
+            object.insert(key.clone(), replacement.clone());
+        }
+        cases.push((name, value));
+    }
+    let mut missing_data = base.clone();
+    missing_data.as_object_mut().unwrap().remove("data");
+    cases.push(("missing-data", missing_data));
+    let mut extra = base.clone();
+    extra
+        .as_object_mut()
+        .unwrap()
+        .insert(String::from("unexpected_field"), json!(true));
+    cases.push(("extra-field", extra));
+    let mut missing_message = base;
+    missing_message.as_object_mut().unwrap().remove("message");
+    cases.push(("missing-message", missing_message));
+
+    for (name, value) in cases {
+        let root = temp_root(&format!("malformed-{name}"));
+        let log = EventLog::new(&root);
+        log.append(event("run.started", EventCategoryV2::Run, 0), 1000)
+            .unwrap();
+        let path = root.join("events.jsonl");
+        let mut text = fs::read_to_string(&path).unwrap();
+        if name == "malformed-json" {
+            text.push_str("{not-json\n");
+        } else {
+            text.push_str(&serde_json::to_string(&value).unwrap());
+            text.push('\n');
+        }
+        fs::write(&path, text).unwrap();
+        let reopened = EventLog::new(&root);
+        let read_error = reopened
+            .read_after(None, &EventFilter::default(), None, 200)
+            .expect_err(name);
+        assert_eq!(
+            read_error.code,
+            ErrorCode::DaemonEventLogUnavailable,
+            "read must fail for {name}: {read_error:?}"
+        );
+        let append_error = reopened
+            .append(event("run.finalized", EventCategoryV2::Run, 0), 1001)
+            .expect_err(name);
+        assert_eq!(
+            append_error.code,
+            ErrorCode::DaemonEventLogUnavailable,
+            "append must fail for {name}: {append_error:?}"
+        );
+        cleanup(&root);
+    }
+}
+
+#[test]
+fn active_tail_recovers_next_seq_without_state_file_and_appends_do_not_rewrite_state() {
+    let root = temp_root("tail-seq");
+    let config = EventLogConfig {
+        max_active_bytes: 50 * 1024 * 1024,
+        max_archives: 8,
+        ..EventLogConfig::default()
+    };
+    let log = EventLog::with_config(&root, config);
+    for index in 0..5 {
+        log.append(event("run.started", EventCategoryV2::Run, 0), 1000 + index)
+            .unwrap();
+    }
+    let state_path = root.join("events-state.json");
+    let state_before = fs::read(&state_path).ok();
+    for index in 5..10 {
+        log.append(event("run.started", EventCategoryV2::Run, 0), 1000 + index)
+            .unwrap();
+    }
+    assert_eq!(
+        fs::read(&state_path).ok(),
+        state_before,
+        "ordinary appends must not rewrite event state"
+    );
+    if state_path.exists() {
+        fs::remove_file(&state_path).unwrap();
+    }
+    let reopened = EventLog::with_config(&root, config);
+    let next = reopened
+        .append(event("run.finalized", EventCategoryV2::Run, 0), 2000)
+        .unwrap();
+    assert_eq!(next.seq, 11, "seq must be recovered from the active tail");
+    let page = reopened
+        .read_after(Some(9), &EventFilter::default(), None, 200)
+        .unwrap();
+    assert_eq!(
+        page.events.iter().map(|item| item.seq).collect::<Vec<_>>(),
+        vec![10, 11]
+    );
     cleanup(&root);
 }

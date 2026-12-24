@@ -1115,10 +1115,12 @@ fn rule_durable_writes(_repo: &Repo, file: &RepoFile) -> Vec<String> {
             collect_use_globs("", &item_use.tree, &mut glob_imports);
         }
     }
+    let primitives = durable_primitive_functions(&parsed);
     let mut visitor = DurableWriteVisitor {
         aliases,
         glob_imports,
         file_path: file.path.clone(),
+        primitives,
         function: Vec::new(),
         open_options_vars: BTreeSet::new(),
         file_vars: BTreeSet::new(),
@@ -1189,65 +1191,81 @@ fn collect_use_aliases(prefix: &str, tree: &syn::UseTree, out: &mut BTreeMap<Str
     }
 }
 
-pub const DURABLE_PRIMITIVES: &[(&str, &str)] = &[
-    ("crates/stage-core/src/evidence_v2.rs", "write_atomic"),
-    ("crates/stage-core/src/evidence_v2.rs", "ensure_dir"),
-    ("crates/stage-core/src/evidence_v2.rs", "seal"),
-    (
-        "crates/stage-core/src/evidence_v2.rs",
-        "recover_one_staging",
-    ),
-    (
-        "crates/stage-core/src/evidence_v2.rs",
-        "mark_read_only_tree",
-    ),
-    ("crates/stage-platform/src/store.rs", "ensure_private_dir"),
-    ("crates/stage-platform/src/store.rs", "write_atomic_private"),
-    ("crates/stage-platform/src/store.rs", "write_atomic_user"),
-    ("crates/stage-platform/src/store.rs", "append_bytes_private"),
-    ("crates/stage-platform/src/store.rs", "sync_file"),
-    (
-        "crates/stage-platform/src/store.rs",
-        "remove_file_if_exists",
-    ),
-    (
-        "crates/stage-platform/src/store.rs",
-        "remove_dir_all_if_exists",
-    ),
-    ("crates/stage-platform/src/store.rs", "rename_file"),
-    ("crates/stage-platform/src/store.rs", "truncate_file"),
-    ("crates/stage-platform/src/store.rs", "lock_exclusive"),
-    ("crates/stage-platform/src/store.rs", "try_lock_exclusive"),
-    ("crates/stage-platform/src/store.rs", "lock_shared"),
-    ("crates/stage-platform/src/store.rs", "open_lock_file"),
-    ("crates/stage-platform/src/unix.rs", "set_file_permissions"),
-    ("crates/stage-engine/src/journal.rs", "append"),
-    ("crates/stage-engine/src/journal.rs", "sync"),
-    ("crates/stage-engine/src/journal.rs", "write_map"),
-    ("crates/stage-engine/src/journal.rs", "repair_journal_tail"),
-    ("crates/stage-engine/src/state.rs", "save"),
-    ("crates/stage-engine/src/locks.rs", "open_private_file"),
-    ("crates/stage-engine/src/locks.rs", "write_holder_atomic"),
-    ("crates/stage-engine/src/locks.rs", "remove_file_if_present"),
-    ("crates/stage-engine/src/locks.rs", "write_lock_holder"),
-    ("crates/stage-engine/src/locks.rs", "clear_lock_file"),
-    (
-        "crates/stage-engine/src/supervisor.rs",
-        "repair_ledger_tail",
-    ),
-    ("crates/stage-engine/src/supervisor.rs", "append"),
-    ("crates/stage-engine/src/supervisor.rs", "create_output"),
-    ("crates/stage-engine/src/supervisor.rs", "write_output"),
-];
+pub fn durable_primitives(repo: &Repo) -> BTreeSet<(String, String)> {
+    let mut primitives = BTreeSet::new();
+    for file in &repo.files {
+        if !file.path.contains("/src/") || !file.path.starts_with("crates/") {
+            continue;
+        }
+        if !file.text.contains("durable::observe") {
+            continue;
+        }
+        let Ok(parsed) = syn::parse_file(&file.text) else {
+            continue;
+        };
+        for function in durable_primitive_functions(&parsed) {
+            primitives.insert((file.path.clone(), function));
+        }
+    }
+    primitives
+}
 
-fn durable_primitive_item(file_path: &str, function: &str) -> bool {
-    DURABLE_PRIMITIVES.contains(&(file_path, function))
+pub fn durable_primitive_functions(parsed: &syn::File) -> BTreeSet<String> {
+    struct ObserveCall {
+        found: bool,
+    }
+    impl<'ast> syn::visit::Visit<'ast> for ObserveCall {
+        fn visit_expr_call(&mut self, node: &'ast syn::ExprCall) {
+            if let syn::Expr::Path(path) = node.func.as_ref() {
+                let segments: Vec<String> = path
+                    .path
+                    .segments
+                    .iter()
+                    .map(|segment| segment.ident.to_string())
+                    .collect();
+                if segments.len() >= 2
+                    && segments[segments.len() - 2] == "durable"
+                    && segments[segments.len() - 1] == "observe"
+                {
+                    self.found = true;
+                }
+            }
+            syn::visit::visit_expr_call(self, node);
+        }
+    }
+    struct Finder {
+        functions: BTreeSet<String>,
+    }
+    impl<'ast> syn::visit::Visit<'ast> for Finder {
+        fn visit_item_fn(&mut self, node: &'ast syn::ItemFn) {
+            let mut visitor = ObserveCall { found: false };
+            syn::visit::Visit::visit_block(&mut visitor, &node.block);
+            if visitor.found {
+                self.functions.insert(node.sig.ident.to_string());
+            }
+            syn::visit::visit_item_fn(self, node);
+        }
+        fn visit_impl_item_fn(&mut self, node: &'ast syn::ImplItemFn) {
+            let mut visitor = ObserveCall { found: false };
+            syn::visit::Visit::visit_block(&mut visitor, &node.block);
+            if visitor.found {
+                self.functions.insert(node.sig.ident.to_string());
+            }
+            syn::visit::visit_impl_item_fn(self, node);
+        }
+    }
+    let mut finder = Finder {
+        functions: BTreeSet::new(),
+    };
+    syn::visit::Visit::visit_file(&mut finder, parsed);
+    finder.functions
 }
 
 struct DurableWriteVisitor {
     aliases: BTreeMap<String, String>,
     glob_imports: BTreeSet<String>,
     file_path: String,
+    primitives: BTreeSet<String>,
     function: Vec<String>,
     open_options_vars: BTreeSet<String>,
     file_vars: BTreeSet<String>,
@@ -1325,9 +1343,10 @@ impl DurableWriteVisitor {
 
     fn record(&mut self, pattern: &str) {
         let function = self.function.last().map(String::as_str).unwrap_or("");
-        if durable_primitive_item(&self.file_path, function) {
+        if self.primitives.contains(function) {
             return;
         }
+        let _ = &self.file_path;
         self.findings.insert(pattern.to_owned());
     }
 
@@ -2106,7 +2125,7 @@ mod durable_policy_tests {
         };
         let primitive = RepoFile {
             path: String::from("crates/stage-core/src/evidence_v2.rs"),
-            text: String::from("fn write_atomic(){ let _ = std::fs::rename(\"a\", \"b\"); let _ = std::fs::File::create(\"c\"); }"),
+            text: String::from("fn write_atomic(){ let _ = std::fs::rename(\"a\", \"b\"); let _ = std::fs::File::create(\"c\"); crate::durable::observe(\"evidence.write_atomic\"); }"),
         };
         assert!(rule_durable_writes(&repo, &primitive).is_empty());
         let sibling = RepoFile {

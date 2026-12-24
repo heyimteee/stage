@@ -45,6 +45,19 @@ fn set_file_mode(_file: &File, _mode: u32) -> Result<(), StageError> {
     Ok(())
 }
 
+#[cfg(unix)]
+fn create_private_dir(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    let mut builder = fs::DirBuilder::new();
+    builder.mode(0o700);
+    builder.create(path)
+}
+
+#[cfg(not(unix))]
+fn create_private_dir(path: &Path) -> std::io::Result<()> {
+    fs::DirBuilder::new().create(path)
+}
+
 /// Create a stage-owned private directory tree with 0700 on newly created components only.
 /// Existing directories (including user ancestors) are never chmodded.
 pub fn ensure_private_dir(path: &Path) -> Result<(), StageError> {
@@ -72,15 +85,8 @@ pub fn ensure_private_dir(path: &Path) -> Result<(), StageError> {
         }
     }
     for dir in missing.into_iter().rev() {
-        match fs::create_dir(&dir) {
-            Ok(()) => {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
-                        .map_err(|error| io_error("set private directory permissions", error))?;
-                }
-            }
+        match create_private_dir(&dir) {
+            Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(error) => return Err(io_error("create private directory", error)),
         }

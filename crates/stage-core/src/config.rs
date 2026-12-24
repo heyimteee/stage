@@ -1,5 +1,5 @@
 use serde::Deserialize;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use crate::{Error, Result};
 
@@ -81,36 +81,8 @@ fn default_lab_dir() -> String {
     "dev/stage-lab".into()
 }
 
-pub fn expand(p: &str) -> PathBuf {
-    if let Some(rest) = p.strip_prefix("~/") {
-        if let Some(home) = std::env::var_os("HOME") {
-            return Path::new(&home).join(rest);
-        }
-    }
-    PathBuf::from(p)
-}
-
 impl Config {
-    pub fn default_path() -> PathBuf {
-        if let Some(x) = std::env::var_os("STAGE_CONFIG") {
-            return PathBuf::from(x);
-        }
-        expand("~/.config/stage/stage.toml")
-    }
-
-    pub fn load(path: Option<&Path>) -> Result<Config> {
-        let path = path
-            .map(Path::to_path_buf)
-            .unwrap_or_else(Self::default_path);
-        let text = std::fs::read_to_string(&path)
-            .map_err(|e| Error::Config(format!("{}: {e}", path.display())))?;
-        let cfg: Config =
-            toml::from_str(&text).map_err(|e| Error::Config(format!("{}: {e}", path.display())))?;
-        cfg.validate()?;
-        Ok(cfg)
-    }
-
-    fn validate(&self) -> Result<()> {
+    pub fn validate(&self) -> Result<()> {
         if self.stage.account == self.mac.console_user {
             return Err(Error::Config(
                 "stage.account must differ from mac.console_user".into(),
@@ -139,18 +111,7 @@ impl Config {
         format!("{}/apps", self.stage.shared)
     }
     pub fn evidence_root(&self) -> PathBuf {
-        expand(&self.stage.evidence)
-    }
-    pub fn password(&self) -> Result<String> {
-        let p = expand(&self.stage.secret_file);
-        std::fs::read_to_string(&p)
-            .map_err(|e| Error::Config(format!("secret {}: {e}", p.display())))
-    }
-    pub fn socket_path(&self) -> PathBuf {
-        let base = std::env::var_os("XDG_RUNTIME_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir);
-        base.join("stage").join(format!("{}.sock", self.stage.name))
+        PathBuf::from(&self.stage.evidence)
     }
 }
 

@@ -131,11 +131,3 @@ pub fn socket_identity(path: &std::path::Path) -> Result<Option<SocketIdentity>,
         uid: metadata.uid(),
     }))
 }
-
-/// Run `body` with umask 077 so newly created sockets/files are private from creation.
-pub fn with_private_umask<T>(body: impl FnOnce() -> T) -> T {
-    let previous = nix::sys::stat::umask(nix::sys::stat::Mode::from_bits_truncate(0o077));
-    let result = body();
-    nix::sys::stat::umask(previous);
-    result
-}

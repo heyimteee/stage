@@ -1056,15 +1056,24 @@ fn safe_relative(path: &str) -> bool {
 }
 
 fn ensure_dir(path: &Path) -> Result<(), StageError> {
-    fs::create_dir_all(path).map_err(|error| write_error(format!("create directory: {error}")))?;
+    if path.is_dir() {
+        return Ok(());
+    }
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700))
-            .map_err(|error| write_error(format!("directory permissions: {error}")))?;
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
     }
-    crate::durable::observe("evidence.ensure_dir");
-    Ok(())
+    match builder.create(path) {
+        Ok(()) => {
+            crate::durable::observe("evidence.ensure_dir");
+            Ok(())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && path.is_dir() => Ok(()),
+        Err(error) => Err(write_error(format!("create directory: {error}"))),
+    }
 }
 
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), StageError> {

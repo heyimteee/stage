@@ -1,5 +1,4 @@
-//! Durable v2 NDJSON event stream with monotonic cursors, replay, retention floor,
-//! rotation and bounded subscriptions.
+//! Durable v2 NDJSON event stream with monotonic cursors, replay, retention and bounded subscriptions.
 #![allow(clippy::result_large_err)]
 
 use serde::{Deserialize, Serialize};
@@ -14,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use crate::store;
 use stage_core::error::{ErrorCode, Phase, StageError};
-use stage_core::evidence_v2::EventCategoryV2;
+use stage_core::evidence_v2::{BackendIdentity, EventCategoryV2};
 
 pub const EVENT_SCHEMA_VERSION: u32 = 2;
 pub const EVENT_STATE_SCHEMA_VERSION: u32 = 1;
@@ -22,7 +21,7 @@ pub const DEFAULT_MAX_ACTIVE_BYTES: u64 = 50 * 1024 * 1024;
 pub const DEFAULT_MAX_ARCHIVE_BYTES: u64 = 100 * 1024 * 1024;
 pub const DEFAULT_MAX_ARCHIVES: usize = 5;
 pub const DEFAULT_ARCHIVE_RETENTION_SECS: u64 = 90 * 24 * 60 * 60;
-const TAIL_SCAN_WINDOW: usize = 4 * 1024 * 1024;
+const SPARSE_OFFSET_STRIDE: u64 = 32;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EventV2 {
@@ -65,7 +64,7 @@ pub struct EventV2 {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub backend: Option<stage_core::evidence_v2::BackendIdentity>,
+    pub backend: Option<BackendIdentity>,
 }
 
 impl EventV2 {
@@ -234,30 +233,63 @@ pub struct EventPage {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SegmentMeta {
+    pub name: String,
+    pub first_seq: u64,
+    pub last_seq: u64,
+    pub last_ts: u64,
+    pub size: u64,
+    #[serde(default)]
+    pub offsets: Vec<(u64, u64)>,
+    #[serde(default)]
+    pub indexed: bool,
+}
+
+impl SegmentMeta {
+    fn empty(name: impl Into<String>, next_seq: u64) -> Self {
+        Self {
+            name: name.into(),
+            first_seq: next_seq,
+            last_seq: 0,
+            last_ts: 0,
+            size: 0,
+            offsets: Vec::new(),
+            indexed: false,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.size == 0 || self.last_seq < self.first_seq
+    }
+
+    fn range_end(&self) -> u64 {
+        if self.is_empty() {
+            self.first_seq.saturating_sub(1)
+        } else {
+            self.last_seq
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct EventState {
     schema_version: u32,
     next_seq: u64,
     retained_from_seq: u64,
     #[serde(default)]
     active_from_seq: u64,
+    #[serde(default)]
+    archives: Vec<SegmentMeta>,
 }
 
-impl Default for EventState {
-    fn default() -> Self {
-        Self {
-            schema_version: EVENT_STATE_SCHEMA_VERSION,
-            next_seq: 1,
-            retained_from_seq: 1,
-            active_from_seq: 0,
-        }
-    }
-}
+type ArchivePathEntry = (String, PathBuf, u64, u64, u64);
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ArchiveRange {
-    path: PathBuf,
-    from_seq: u64,
-    to_seq: u64,
+#[derive(Clone)]
+struct LoadedLog {
+    next_seq: u64,
+    retained_from_seq: u64,
+    archives: Vec<SegmentMeta>,
+    active: SegmentMeta,
 }
 
 struct SubscriberQueue {
@@ -275,13 +307,12 @@ struct SubscriberSlot {
 struct EventLogInner {
     subscribers: Mutex<Vec<SubscriberSlot>>,
     next_subscriber_id: AtomicU64,
+    last_prune_unix: AtomicU64,
 }
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct LogCache {
-    state: Option<EventState>,
-    state_sig: Option<(u64, u128)>,
-    active_sig: Option<(u64, u128)>,
+    loaded: Option<LoadedLog>,
 }
 
 #[derive(Clone)]
@@ -290,6 +321,7 @@ pub struct EventLog {
     config: EventLogConfig,
     inner: Arc<EventLogInner>,
     cache: Arc<Mutex<LogCache>>,
+    operation: Arc<Mutex<()>>,
 }
 
 fn event_log_error(context: &str, message: impl Into<String>) -> StageError {
@@ -302,18 +334,6 @@ fn event_log_error(context: &str, message: impl Into<String>) -> StageError {
 
 fn map_store_error(context: &str, error: StageError) -> StageError {
     event_log_error(context, error.message)
-}
-
-fn file_sig(path: &Path) -> Option<(u64, u128)> {
-    fs::metadata(path).ok().map(|meta| {
-        let mtime = meta
-            .modified()
-            .ok()
-            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|duration| duration.as_nanos())
-            .unwrap_or(0);
-        (meta.len(), mtime)
-    })
 }
 
 pub struct Subscription {
@@ -402,6 +422,228 @@ impl Drop for Subscription {
     }
 }
 
+fn utf8_tail_line(file: &mut File, len: u64) -> Result<Option<String>, StageError> {
+    if len == 0 {
+        return Ok(None);
+    }
+    let window = len.min(4 * 1024 * 1024);
+    let start = len - window;
+    file.seek(SeekFrom::Start(start))
+        .map_err(|error| event_log_error("seek event tail", error.to_string()))?;
+    let mut buffer = vec![0u8; window as usize];
+    file.read_exact(&mut buffer)
+        .map_err(|error| event_log_error("read event tail", error.to_string()))?;
+    let mut end = buffer.len();
+    while end > 0 && matches!(buffer[end - 1], b'\n' | b'\r') {
+        end -= 1;
+    }
+    if end == 0 {
+        return Ok(None);
+    }
+    let line_start = if let Some(index) = buffer[..end].iter().rposition(|byte| *byte == b'\n') {
+        index + 1
+    } else if start == 0 {
+        0
+    } else {
+        return Err(event_log_error(
+            "read event tail",
+            "event line exceeds tail scan window",
+        ));
+    };
+    String::from_utf8(buffer[line_start..end].to_vec())
+        .map(Some)
+        .map_err(|error| event_log_error("event tail is not utf8", error.to_string()))
+}
+
+fn read_first_line_strict(path: &Path) -> Result<Option<String>, StageError> {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(event_log_error("open event head", error.to_string())),
+    };
+    let mut reader = BufReader::new(file);
+    loop {
+        let mut line = String::new();
+        let read = reader
+            .read_line(&mut line)
+            .map_err(|error| event_log_error("read event head", error.to_string()))?;
+        if read == 0 {
+            return Ok(None);
+        }
+        let trimmed = line.trim();
+        if !trimmed.is_empty() {
+            return Ok(Some(trimmed.to_owned()));
+        }
+    }
+}
+
+fn read_last_line_strict(path: &Path) -> Result<Option<String>, StageError> {
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(event_log_error("open event tail", error.to_string())),
+    };
+    let len = file
+        .metadata()
+        .map_err(|error| event_log_error("stat event tail", error.to_string()))?
+        .len();
+    utf8_tail_line(&mut file, len)
+}
+
+fn validate_event_value(value: &Value) -> Result<(), StageError> {
+    let Some(object) = value.as_object() else {
+        return Err(event_log_error(
+            "parse event line",
+            "event must be a JSON object",
+        ));
+    };
+    const FIELDS: &[&str] = &[
+        "schema_version",
+        "seq",
+        "ts_unix",
+        "event_id",
+        "type",
+        "category",
+        "stage",
+        "mode",
+        "run_id",
+        "run_seq",
+        "test",
+        "action",
+        "actor",
+        "ok",
+        "severity",
+        "code",
+        "error_class",
+        "correlation_id",
+        "request_id",
+        "message",
+        "duration_ms",
+        "data",
+        "detail",
+        "backend",
+    ];
+    for key in object.keys() {
+        if !FIELDS.contains(&key.as_str()) {
+            return Err(event_log_error(
+                "parse event line",
+                format!("unknown event field '{key}'"),
+            ));
+        }
+    }
+    if object.get("schema_version").and_then(Value::as_u64) != Some(EVENT_SCHEMA_VERSION as u64) {
+        return Err(event_log_error(
+            "parse event line",
+            "missing or unsupported event schema_version",
+        ));
+    }
+    let seq = object
+        .get("seq")
+        .and_then(Value::as_u64)
+        .filter(|seq| *seq > 0);
+    if seq.is_none() {
+        return Err(event_log_error(
+            "parse event line",
+            "seq must be a positive integer",
+        ));
+    }
+    if object.get("ts_unix").and_then(Value::as_u64).is_none() {
+        return Err(event_log_error(
+            "parse event line",
+            "ts_unix must be an integer",
+        ));
+    }
+    for key in ["event_id", "type", "severity", "message"] {
+        match object.get(key).and_then(Value::as_str) {
+            Some(text) if !text.is_empty() => {}
+            _ => {
+                return Err(event_log_error(
+                    "parse event line",
+                    format!("{key} must be a non-empty string"),
+                ))
+            }
+        }
+    }
+    let Some(category) = object.get("category").and_then(Value::as_str) else {
+        return Err(event_log_error(
+            "parse event line",
+            "category must be a string",
+        ));
+    };
+    if EventCategoryV2::from_name(category).is_none() {
+        return Err(event_log_error(
+            "parse event line",
+            format!("unknown event category '{category}'"),
+        ));
+    }
+    if !object.get("ok").map(Value::is_boolean).unwrap_or(false) {
+        return Err(event_log_error("parse event line", "ok must be a boolean"));
+    }
+    if !object.contains_key("data") {
+        return Err(event_log_error(
+            "parse event line",
+            "data field is required",
+        ));
+    }
+    for key in [
+        "stage",
+        "mode",
+        "run_id",
+        "test",
+        "action",
+        "actor",
+        "correlation_id",
+        "request_id",
+    ] {
+        if let Some(value) = object.get(key) {
+            if !value.is_string() && !value.is_null() {
+                return Err(event_log_error(
+                    "parse event line",
+                    format!("{key} must be a string"),
+                ));
+            }
+        }
+    }
+    if let Some(value) = object.get("run_seq") {
+        if !value.is_u64() && !value.is_null() {
+            return Err(event_log_error(
+                "parse event line",
+                "run_seq must be an integer",
+            ));
+        }
+    }
+    if let Some(value) = object.get("duration_ms") {
+        if !value.is_u64() && !value.is_null() {
+            return Err(event_log_error(
+                "parse event line",
+                "duration_ms must be an integer",
+            ));
+        }
+    }
+    if let Some(code) = object.get("code") {
+        if !code.is_null() && !code.is_string() {
+            return Err(event_log_error("parse event line", "code must be a string"));
+        }
+    }
+    if let Some(backend) = object.get("backend") {
+        if !backend.is_object() && !backend.is_null() {
+            return Err(event_log_error(
+                "parse event line",
+                "backend must be an object",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn parse_event_line(line: &str) -> Result<EventV2, StageError> {
+    let value: Value = serde_json::from_str(line)
+        .map_err(|error| event_log_error("parse event line", error.to_string()))?;
+    validate_event_value(&value)?;
+    serde_json::from_value(value)
+        .map_err(|error| event_log_error("parse event line shape", error.to_string()))
+}
+
 impl EventLog {
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self::with_config(root, EventLogConfig::default())
@@ -414,8 +656,10 @@ impl EventLog {
             inner: Arc::new(EventLogInner {
                 subscribers: Mutex::new(Vec::new()),
                 next_subscriber_id: AtomicU64::new(1),
+                last_prune_unix: AtomicU64::new(0),
             }),
             cache: Arc::new(Mutex::new(LogCache::default())),
+            operation: Arc::new(Mutex::new(())),
         }
     }
 
@@ -428,8 +672,16 @@ impl EventLog {
     }
 
     pub fn last_seq(&self) -> u64 {
-        self.ensure_state()
-            .map(|state| state.next_seq.saturating_sub(1))
+        let mut cache = self.cache();
+        if cache.loaded.is_none() {
+            if let Ok(loaded) = self.load_from_disk() {
+                cache.loaded = Some(loaded);
+            }
+        }
+        cache
+            .loaded
+            .as_ref()
+            .map(|loaded| loaded.next_seq.saturating_sub(1))
             .unwrap_or(0)
     }
 
@@ -447,7 +699,7 @@ impl EventLog {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn list_archives(&self) -> Result<Vec<ArchiveRange>, StageError> {
+    fn list_archive_paths(&self) -> Result<Vec<ArchivePathEntry>, StageError> {
         let entries = match fs::read_dir(&self.root) {
             Ok(entries) => entries,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -468,13 +720,12 @@ impl EventLog {
             let (Ok(from_seq), Ok(to_seq)) = (from.parse::<u64>(), to.parse::<u64>()) else {
                 continue;
             };
-            archives.push(ArchiveRange {
-                path: entry.path(),
-                from_seq,
-                to_seq,
-            });
+            let size = fs::metadata(entry.path())
+                .map(|meta| meta.len())
+                .unwrap_or(0);
+            archives.push((name, entry.path(), from_seq, to_seq, size));
         }
-        archives.sort_by_key(|item| item.from_seq);
+        archives.sort_by_key(|item| item.2);
         Ok(archives)
     }
 
@@ -501,208 +752,153 @@ impl EventLog {
         Ok(Some(state))
     }
 
-    fn write_state(&self, state: &EventState) -> Result<(), StageError> {
-        let mut text = serde_json::to_string_pretty(state)
+    fn write_state(&self, loaded: &LoadedLog) -> Result<(), StageError> {
+        let state = EventState {
+            schema_version: EVENT_STATE_SCHEMA_VERSION,
+            next_seq: loaded.next_seq,
+            retained_from_seq: loaded.retained_from_seq,
+            active_from_seq: if loaded.active.is_empty() {
+                0
+            } else {
+                loaded.active.first_seq
+            },
+            archives: loaded.archives.clone(),
+        };
+        let mut text = serde_json::to_string_pretty(&state)
             .map_err(|error| event_log_error("serialize event state", error.to_string()))?;
         text.push('\n');
         store::write_atomic_private(&self.state_path(), text.as_bytes(), 0o600)
             .map_err(|error| map_store_error("write event state", error))
     }
 
-    fn read_last_line(path: &Path) -> Result<Option<String>, StageError> {
-        let mut file = match File::open(path) {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(event_log_error("open event file tail", error.to_string())),
-        };
-        let len = file
-            .metadata()
-            .map_err(|error| event_log_error("stat event file tail", error.to_string()))?
-            .len();
-        if len == 0 {
-            return Ok(None);
-        }
-        let window_len = len.min(TAIL_SCAN_WINDOW as u64);
-        let start = len - window_len;
-        file.seek(SeekFrom::Start(start))
-            .map_err(|error| event_log_error("seek event file tail", error.to_string()))?;
-        let mut buffer = vec![0u8; window_len as usize];
-        file.read_exact(&mut buffer)
-            .map_err(|error| event_log_error("read event file tail", error.to_string()))?;
-        let mut end = buffer.len();
-        while end > 0 && matches!(buffer[end - 1], b'\n' | b'\r') {
-            end -= 1;
-        }
-        if end == 0 {
-            return Ok(None);
-        }
-        let line_start = if let Some(index) = buffer[..end].iter().rposition(|byte| *byte == b'\n')
-        {
-            index + 1
-        } else if start == 0 {
-            0
-        } else {
+    fn segment_meta_from_disk(
+        &self,
+        name: &str,
+        path: &Path,
+        first_seq: u64,
+        last_seq: u64,
+        size: u64,
+    ) -> Result<SegmentMeta, StageError> {
+        let first_line = read_first_line_strict(path)?
+            .ok_or_else(|| event_log_error("index archive", format!("archive {name} is empty")))?;
+        let first_event = parse_event_line(&first_line)?;
+        if first_event.seq != first_seq {
             return Err(event_log_error(
-                "read event file tail",
-                "event line exceeds tail scan window",
+                "index archive",
+                format!(
+                    "archive {name} first seq {} does not match filename {first_seq}",
+                    first_event.seq
+                ),
             ));
-        };
-        String::from_utf8(buffer[line_start..end].to_vec())
-            .map(Some)
-            .map_err(|error| event_log_error("event tail is not utf8", error.to_string()))
-    }
-
-    fn read_first_line(path: &Path) -> Result<Option<String>, StageError> {
-        let file = match File::open(path) {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(event_log_error("open event file head", error.to_string())),
-        };
-        let mut reader = BufReader::new(file);
-        loop {
-            let mut line = String::new();
-            let read = reader
-                .read_line(&mut line)
-                .map_err(|error| event_log_error("read event file head", error.to_string()))?;
-            if read == 0 {
-                return Ok(None);
-            }
-            let trimmed = line.trim();
-            if !trimmed.is_empty() {
-                return Ok(Some(trimmed.to_owned()));
-            }
         }
-    }
-
-    fn seq_from_line(line: &str) -> Result<u64, StageError> {
-        let value: Value = serde_json::from_str(line)
-            .map_err(|error| event_log_error("parse event line for state", error.to_string()))?;
-        value
-            .get("seq")
-            .and_then(Value::as_u64)
-            .ok_or_else(|| event_log_error("event line", "missing integer seq"))
-    }
-
-    fn ts_from_line(line: &str) -> Result<Option<u64>, StageError> {
-        let value: Value = serde_json::from_str(line).map_err(|error| {
-            event_log_error("parse event line for retention", error.to_string())
+        let last_line = read_last_line_strict(path)?.ok_or_else(|| {
+            event_log_error("index archive", format!("archive {name} has no tail"))
         })?;
-        Ok(value.get("ts_unix").and_then(Value::as_u64))
+        let last_event = parse_event_line(&last_line)?;
+        if last_event.seq != last_seq {
+            return Err(event_log_error(
+                "index archive",
+                format!(
+                    "archive {name} last seq {} does not match filename {last_seq}",
+                    last_event.seq
+                ),
+            ));
+        }
+        Ok(SegmentMeta {
+            name: name.to_owned(),
+            first_seq,
+            last_seq,
+            last_ts: last_event.ts_unix,
+            size,
+            offsets: vec![(first_seq, 0)],
+            indexed: false,
+        })
     }
 
-    fn load_state_from_disk(&self) -> Result<EventState, StageError> {
-        let archives = self.list_archives()?;
+    fn load_from_disk(&self) -> Result<LoadedLog, StageError> {
+        let state = self.read_state_file()?;
+        let mut persisted: BTreeMap<String, SegmentMeta> = state
+            .as_ref()
+            .map(|state| {
+                state
+                    .archives
+                    .iter()
+                    .map(|meta| (meta.name.clone(), meta.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut archives = Vec::new();
+        for (name, path, from_seq, to_seq, size) in self.list_archive_paths()? {
+            let meta = if let Some(existing) = persisted.remove(&name) {
+                if existing.first_seq == from_seq
+                    && existing.last_seq == to_seq
+                    && existing.size == size
+                {
+                    existing
+                } else {
+                    self.segment_meta_from_disk(&name, &path, from_seq, to_seq, size)?
+                }
+            } else {
+                self.segment_meta_from_disk(&name, &path, from_seq, to_seq, size)?
+            };
+            archives.push(meta);
+        }
+        archives.sort_by_key(|meta| meta.first_seq);
         let active_path = self.active_path();
-        let active_meta = fs::metadata(&active_path).ok();
-        let active_nonempty = active_meta.map(|meta| meta.len() > 0).unwrap_or(false);
-        let active_last = if active_nonempty {
-            Self::read_last_line(&active_path)?
-                .map(|line| Self::seq_from_line(&line))
-                .transpose()?
-        } else {
-            None
-        };
-        let active_first = if active_nonempty {
-            Self::read_first_line(&active_path)?
-                .map(|line| Self::seq_from_line(&line))
-                .transpose()?
-        } else {
-            None
-        };
-        let archive_last = archives.iter().map(|item| item.to_seq).max();
-        let archive_first = archives.first().map(|item| item.from_seq);
-        let stored = self.read_state_file()?;
-        let mut state = stored.unwrap_or_default();
-        state.schema_version = EVENT_STATE_SCHEMA_VERSION;
-        state.next_seq = state
-            .next_seq
-            .max(1)
-            .max(active_last.map(|seq| seq.saturating_add(1)).unwrap_or(1))
-            .max(archive_last.map(|seq| seq.saturating_add(1)).unwrap_or(1));
-        if let Some(first) = active_first {
-            if state.active_from_seq == 0 || state.active_from_seq > first {
-                state.active_from_seq = first;
-            }
-        } else {
-            state.active_from_seq = 0;
-        }
-        if state.active_from_seq == 0 && active_last.is_some() {
-            if let Some(first) = active_first {
-                state.active_from_seq = first;
-            }
-        }
-        state.retained_from_seq = match (archive_first, active_first) {
-            (Some(archive), Some(active)) => archive.min(active),
-            (Some(archive), None) => archive,
-            (None, Some(active)) => active,
-            (None, None) => state.next_seq,
-        };
-        Ok(state)
-    }
-
-    fn cache_matches_disk(&self, cache: &LogCache) -> bool {
-        if cache.state.is_none() {
-            return false;
-        }
-        if cache.state_sig != file_sig(&self.state_path()) {
-            return false;
-        }
-        cache.active_sig == file_sig(&self.active_path())
-    }
-
-    fn ensure_state(&self) -> Result<EventState, StageError> {
-        {
-            let cache = self.cache();
-            if self.cache_matches_disk(&cache) {
-                if let Some(state) = &cache.state {
-                    return Ok(state.clone());
-                }
-            }
-        }
-        let _guard = store::lock_shared(&self.lock_path())
-            .map_err(|error| map_store_error("lock event log", error))?;
-        let mut cache = self.cache();
-        if self.cache_matches_disk(&cache) {
-            if let Some(state) = &cache.state {
-                return Ok(state.clone());
-            }
-        }
-        let state = self.load_state_from_disk()?;
-        cache.state = Some(state.clone());
-        cache.state_sig = file_sig(&self.state_path());
-        cache.active_sig = file_sig(&self.active_path());
-        Ok(state)
-    }
-
-    fn state_for_write_locked(&self) -> Result<EventState, StageError> {
-        {
-            let cache = self.cache();
-            if self.cache_matches_disk(&cache) {
-                if let Some(state) = &cache.state {
-                    return Ok(state.clone());
-                }
-            }
-        }
-        let state = self.load_state_from_disk()?;
-        let mut cache = self.cache();
-        cache.state = Some(state.clone());
-        cache.state_sig = file_sig(&self.state_path());
-        cache.active_sig = file_sig(&self.active_path());
-        Ok(state)
-    }
-
-    fn update_cache(&self, state: &EventState) {
-        let mut cache = self.cache();
-        cache.state = Some(state.clone());
-        cache.state_sig = file_sig(&self.state_path());
-        cache.active_sig = file_sig(&self.active_path());
-    }
-
-    fn cursor_expired_error(&self, since_seq: u64, retained_from_seq: u64) -> StageError {
-        let next_seq = self
-            .ensure_state()
-            .map(|state| state.next_seq.saturating_sub(1))
+        let active_len = fs::metadata(&active_path)
+            .map(|meta| meta.len())
             .unwrap_or(0);
+        let mut active_opt = None;
+        let mut archive_last = archives.iter().map(|meta| meta.last_seq).max().unwrap_or(0);
+        let stored_next = state.as_ref().map(|state| state.next_seq).unwrap_or(1);
+        let archive_next = archive_last.saturating_add(1);
+        let mut next_seq = stored_next.max(archive_next).max(1);
+        if active_len > 0 {
+            let first_line = read_first_line_strict(&active_path)?
+                .ok_or_else(|| event_log_error("index active", "active event log is empty"))?;
+            let first_event = parse_event_line(&first_line)?;
+            let last_line = read_last_line_strict(&active_path)?
+                .ok_or_else(|| event_log_error("index active", "active event log has no tail"))?;
+            let last_event = parse_event_line(&last_line)?;
+            if first_event.seq > last_event.seq {
+                return Err(event_log_error(
+                    "index active",
+                    "active segment seq range is invalid",
+                ));
+            }
+            active_opt = Some(SegmentMeta {
+                name: String::from("events.jsonl"),
+                first_seq: first_event.seq,
+                last_seq: last_event.seq,
+                last_ts: last_event.ts_unix,
+                size: active_len,
+                offsets: vec![(first_event.seq, 0)],
+                indexed: false,
+            });
+            next_seq = next_seq.max(last_event.seq.saturating_add(1));
+        }
+        archive_last = archives.iter().map(|meta| meta.last_seq).max().unwrap_or(0);
+        next_seq = next_seq.max(archive_last.saturating_add(1)).max(1);
+        let active = active_opt.unwrap_or_else(|| SegmentMeta::empty("events.jsonl", next_seq));
+        let retained_from_seq = archives
+            .first()
+            .map(|meta| meta.first_seq)
+            .or_else(|| (!active.is_empty()).then_some(active.first_seq))
+            .unwrap_or(next_seq);
+        Ok(LoadedLog {
+            next_seq,
+            retained_from_seq,
+            archives,
+            active,
+        })
+    }
+
+    fn cursor_expired_error_with(
+        &self,
+        next_seq: u64,
+        since_seq: u64,
+        retained_from_seq: u64,
+    ) -> StageError {
         let mut error = StageError::new(
             ErrorCode::EventsCursorExpired,
             Phase::Preflight,
@@ -718,6 +914,11 @@ impl EventLog {
             "retry_after_ms": 0,
         });
         error
+    }
+
+    fn cursor_expired_error(&self, since_seq: u64, retained_from_seq: u64) -> StageError {
+        let last_seq = self.last_seq();
+        self.cursor_expired_error_with(last_seq.saturating_add(1), since_seq, retained_from_seq)
     }
 
     fn repair_torn_tail_locked(&self, ts_unix: u64) -> Result<Option<EventV2>, StageError> {
@@ -784,40 +985,51 @@ impl EventLog {
         Ok(Some(marker))
     }
 
-    fn archive_last_ts(&self, archive: &ArchiveRange) -> Result<Option<u64>, StageError> {
-        match ArchiveRange::last_line(&archive.path)? {
-            Some(line) => Self::ts_from_line(&line),
-            None => Ok(None),
+    fn rotate_if_needed_locked(
+        &self,
+        loaded: &mut LoadedLog,
+        incoming_len: usize,
+        next_seq: u64,
+    ) -> Result<bool, StageError> {
+        let active = self.active_path();
+        let size = loaded.active.size;
+        if size == 0 || size + incoming_len as u64 <= self.config.max_active_bytes {
+            return Ok(false);
         }
+        let from_seq = loaded.active.first_seq;
+        let to_seq = loaded.active.last_seq;
+        if to_seq < from_seq {
+            return Ok(false);
+        }
+        let archive_name = format!("events.{from_seq}-{to_seq}.jsonl");
+        let archive_path = self.root.join(&archive_name);
+        store::rename_file(&active, &archive_path)
+            .map_err(|error| map_store_error("rotate active event log", error))?;
+        let mut archive_meta = loaded.active.clone();
+        archive_meta.name = archive_name;
+        loaded.archives.push(archive_meta);
+        loaded.archives.sort_by_key(|meta| meta.first_seq);
+        loaded.active = SegmentMeta::empty("events.jsonl", next_seq);
+        Ok(true)
     }
 
     fn prune_archives_locked(
         &self,
-        state: &mut EventState,
+        loaded: &mut LoadedLog,
         now_unix: u64,
-    ) -> Result<Vec<ArchiveRange>, StageError> {
-        let archives = self.list_archives()?;
-        let mut kept: Vec<(ArchiveRange, u64)> = Vec::new();
-        for archive in archives {
-            let expired = if self.config.archive_retention_secs > 0 {
-                match self.archive_last_ts(&archive)? {
-                    Some(ts) => {
-                        now_unix > ts
-                            && now_unix.saturating_sub(ts) > self.config.archive_retention_secs
-                    }
-                    None => false,
-                }
-            } else {
-                false
-            };
+    ) -> Result<(), StageError> {
+        let mut kept: Vec<(SegmentMeta, u64)> = Vec::new();
+        for archive in loaded.archives.drain(..) {
+            let expired = self.config.archive_retention_secs > 0
+                && now_unix > archive.last_ts
+                && now_unix.saturating_sub(archive.last_ts) > self.config.archive_retention_secs;
             if expired {
-                store::remove_file_if_exists(&archive.path)
+                let path = self.root.join(&archive.name);
+                store::remove_file_if_exists(&path)
                     .map_err(|error| map_store_error("prune expired event archive", error))?;
                 continue;
             }
-            let size = fs::metadata(&archive.path)
-                .map(|meta| meta.len())
-                .unwrap_or(0);
+            let size = archive.size;
             kept.push((archive, size));
         }
         let mut total_bytes: u64 = kept.iter().map(|(_, size)| *size).sum();
@@ -826,81 +1038,165 @@ impl EventLog {
                 break;
             }
             let (oldest, size) = kept.remove(0);
-            store::remove_file_if_exists(&oldest.path)
-                .map_err(|error| map_store_error("prune src event archive", error))?;
+            let path = self.root.join(&oldest.name);
+            store::remove_file_if_exists(&path)
+                .map_err(|error| map_store_error("prune event archive", error))?;
             total_bytes = total_bytes.saturating_sub(size);
         }
-        state.retained_from_seq = kept
+        loaded.archives = kept.into_iter().map(|(archive, _)| archive).collect();
+        loaded.retained_from_seq = loaded
+            .archives
             .first()
-            .map(|(archive, _)| archive.from_seq)
-            .or((state.active_from_seq > 0).then_some(state.active_from_seq))
-            .unwrap_or(state.next_seq);
-        Ok(kept.into_iter().map(|(archive, _)| archive).collect())
-    }
-
-    fn rotate_if_needed_locked(
-        &self,
-        state: &mut EventState,
-        next_seq: u64,
-        incoming_len: usize,
-    ) -> Result<(), StageError> {
-        let active = self.active_path();
-        let size = fs::metadata(&active).map(|meta| meta.len()).unwrap_or(0);
-        if size == 0 || size + incoming_len as u64 <= self.config.max_active_bytes {
-            return Ok(());
-        }
-        let from_seq = if state.active_from_seq > 0 {
-            state.active_from_seq
-        } else {
-            state.next_seq.max(1)
-        };
-        let to_seq = next_seq.saturating_sub(1);
-        if to_seq < from_seq {
-            return Ok(());
-        }
-        let archive_name = format!("events.{from_seq}-{to_seq}.jsonl");
-        let archive_path = self.root.join(&archive_name);
-        store::rename_file(&active, &archive_path)
-            .map_err(|error| map_store_error("rotate active event log", error))?;
-        state.active_from_seq = 0;
-        state.next_seq = state.next_seq.max(to_seq.saturating_add(1));
+            .map(|meta| meta.first_seq)
+            .or_else(|| (!loaded.active.is_empty()).then_some(loaded.active.first_seq))
+            .unwrap_or(loaded.next_seq);
         Ok(())
     }
 
-    /// Recover a torn trailing active line before serving requests or appending.
+    fn ensure_sparse_offsets(&self, meta: &mut SegmentMeta) -> Result<(), StageError> {
+        if meta.indexed || meta.is_empty() {
+            return Ok(());
+        }
+        let path = self.root.join(&meta.name);
+        let file = File::open(&path)
+            .map_err(|error| event_log_error("open event segment for index", error.to_string()))?;
+        let mut reader = BufReader::new(file);
+        let mut offsets = Vec::new();
+        let mut offset = 0u64;
+        let mut first_seq = 0u64;
+        loop {
+            let mut line = String::new();
+            let read = reader
+                .read_line(&mut line)
+                .map_err(|error| event_log_error("index event segment", error.to_string()))?;
+            if read == 0 {
+                break;
+            }
+            if line.trim().is_empty() {
+                offset += read as u64;
+                continue;
+            }
+            let event = parse_event_line(line.trim())?;
+            if first_seq == 0 {
+                first_seq = event.seq;
+                meta.first_seq = event.seq;
+                offsets.push((event.seq, offset));
+            } else if (event.seq - first_seq).is_multiple_of(SPARSE_OFFSET_STRIDE) {
+                offsets.push((event.seq, offset));
+            }
+            meta.last_seq = event.seq;
+            meta.last_ts = event.ts_unix;
+            meta.size = offset + read as u64;
+            offset += read as u64;
+        }
+        meta.offsets = offsets;
+        meta.indexed = true;
+        Ok(())
+    }
+
     pub fn recover_tail(&self, ts_unix: u64) -> Result<Option<EventV2>, StageError> {
+        let _operation = self
+            .operation
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let _guard = store::lock_exclusive(&self.lock_path())
             .map_err(|error| map_store_error("lock event log", error))?;
         let repaired = self.repair_torn_tail_locked(ts_unix)?;
-        let mut state = self.state_for_write_locked()?;
-        let Some(marker) = repaired else {
-            self.update_cache(&state);
-            return Ok(None);
-        };
-        self.append_locked(&mut state, marker, ts_unix).map(Some)
+        let mut marker_event = None;
+        {
+            let mut cache = self.cache();
+            cache.loaded = None;
+            let loaded_disk = self.load_from_disk()?;
+            cache.loaded = Some(loaded_disk);
+            let Some(loaded) = cache.loaded.as_mut() else {
+                return Err(event_log_error(
+                    "load event log",
+                    "event log cache unavailable",
+                ));
+            };
+            if let Some(marker) = repaired {
+                marker_event = Some(self.append_locked(loaded, marker, ts_unix)?);
+            } else {
+                self.prune_archives_locked(loaded, ts_unix)?;
+            }
+        }
+        if let Some(marker) = &marker_event {
+            self.broadcast(marker);
+        }
+        Ok(marker_event)
     }
 
     pub fn append(&self, mut event: EventV2, now_unix: u64) -> Result<EventV2, StageError> {
+        let _operation = self
+            .operation
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let _guard = store::lock_exclusive(&self.lock_path())
             .map_err(|error| map_store_error("lock event log", error))?;
-        let repaired = self.repair_torn_tail_locked(now_unix)?;
-        let mut state = self.state_for_write_locked()?;
-        if let Some(marker) = repaired {
-            self.append_locked(&mut state, marker, now_unix)?;
+        let active_path = self.active_path();
+        let disk_len = fs::metadata(&active_path)
+            .map(|meta| meta.len())
+            .unwrap_or(0);
+        let cached_len = self
+            .cache()
+            .loaded
+            .as_ref()
+            .map(|loaded| loaded.active.size);
+        let needs_repair = cached_len != Some(disk_len);
+        let repaired = if needs_repair {
+            self.repair_torn_tail_locked(now_unix)?
+        } else {
+            None
+        };
+        if needs_repair {
+            self.cache().loaded = None;
         }
-        if event.ts_unix == 0 {
-            event.ts_unix = now_unix;
+        let mut marker_event = None;
+        let result = {
+            let mut cache = self.cache();
+            if cache.loaded.is_none() {
+                let loaded = self.load_from_disk()?;
+                cache.loaded = Some(loaded);
+            }
+            let Some(loaded) = cache.loaded.as_mut() else {
+                return Err(event_log_error(
+                    "load event log",
+                    "event log cache unavailable",
+                ));
+            };
+            if let Some(marker) = repaired {
+                marker_event = Some(self.append_locked(loaded, marker, now_unix)?);
+            }
+            if event.ts_unix == 0 {
+                event.ts_unix = now_unix;
+            }
+            let should_prune = {
+                let last = self.inner.last_prune_unix.load(Ordering::Relaxed);
+                now_unix >= last.saturating_add(300)
+            };
+            let event = self.append_locked(loaded, event, now_unix)?;
+            if should_prune {
+                self.inner
+                    .last_prune_unix
+                    .store(now_unix, Ordering::Relaxed);
+                self.prune_archives_locked(loaded, now_unix)?;
+            }
+            event
+        };
+        if let Some(marker) = &marker_event {
+            self.broadcast(marker);
         }
-        self.append_locked(&mut state, event, now_unix)
+        self.broadcast(&result);
+        Ok(result)
     }
 
     fn append_locked(
         &self,
-        state: &mut EventState,
+        loaded: &mut LoadedLog,
         mut event: EventV2,
         now_unix: u64,
     ) -> Result<EventV2, StageError> {
-        let seq = state.next_seq.max(1);
+        let seq = loaded.next_seq.max(1);
         event.schema_version = EVENT_SCHEMA_VERSION;
         event.seq = seq;
         event.event_id = format!("evt-{seq}");
@@ -913,19 +1209,31 @@ impl EventLog {
         let mut line = serde_json::to_string(&event)
             .map_err(|error| event_log_error("serialize event", error.to_string()))?;
         line.push('\n');
-        self.rotate_if_needed_locked(state, seq, line.len())?;
-        if state.active_from_seq == 0 {
-            state.active_from_seq = seq;
+        let rotated = self.rotate_if_needed_locked(loaded, line.len(), seq)?;
+        if rotated {
+            self.prune_archives_locked(loaded, now_unix)?;
         }
-        state.next_seq = seq.saturating_add(1);
-        self.prune_archives_locked(state, now_unix)?;
+        let offset = loaded.active.size;
+        if loaded.active.is_empty() {
+            loaded.active.first_seq = seq;
+            loaded.active.offsets = vec![(seq, offset)];
+            loaded.active.indexed = true;
+        } else if loaded.active.indexed
+            && (seq - loaded.active.first_seq).is_multiple_of(SPARSE_OFFSET_STRIDE)
+        {
+            loaded.active.offsets.push((seq, offset));
+        }
         store::append_bytes_private(&self.active_path(), line.as_bytes(), 0o600)
             .map_err(|error| map_store_error("append event", error))?;
         store::sync_file(&self.active_path())
             .map_err(|error| map_store_error("sync event log", error))?;
-        self.write_state(state)?;
-        self.update_cache(state);
-        self.broadcast(&event);
+        loaded.active.last_seq = seq;
+        loaded.active.last_ts = event.ts_unix;
+        loaded.active.size = offset + line.len() as u64;
+        loaded.next_seq = seq.saturating_add(1);
+        if rotated {
+            self.write_state(loaded)?;
+        }
         Ok(event)
     }
 
@@ -974,16 +1282,38 @@ impl EventLog {
         since_seq: Option<u64>,
         filter: EventFilter,
     ) -> Result<Subscription, StageError> {
-        let state = self.ensure_state()?;
-        let since = match since_seq {
-            Some(since) => {
-                if since.saturating_add(1) < state.retained_from_seq {
-                    return Err(self.cursor_expired_error(since, state.retained_from_seq));
-                }
-                since
+        let _operation = self
+            .operation
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (since, retained_from_seq, next_seq) = {
+            let mut cache = self.cache();
+            if cache.loaded.is_none() {
+                let loaded = self.load_from_disk()?;
+                cache.loaded = Some(loaded);
             }
-            None => state.retained_from_seq.saturating_sub(1),
+            let Some(loaded) = cache.loaded.as_ref() else {
+                return Err(event_log_error(
+                    "load event log",
+                    "event log cache unavailable",
+                ));
+            };
+            let since = match since_seq {
+                Some(since) => {
+                    if since.saturating_add(1) < loaded.retained_from_seq {
+                        return Err(self.cursor_expired_error_with(
+                            loaded.next_seq,
+                            since,
+                            loaded.retained_from_seq,
+                        ));
+                    }
+                    since
+                }
+                None => loaded.retained_from_seq.saturating_sub(1),
+            };
+            (since, loaded.retained_from_seq, loaded.next_seq)
         };
+        let _ = next_seq;
         let id = self.inner.next_subscriber_id.fetch_add(1, Ordering::SeqCst);
         let queue = Arc::new((
             Mutex::new(SubscriberQueue {
@@ -1011,8 +1341,66 @@ impl EventLog {
             queue,
             filter,
             last_seq: since,
-            retained_from_seq: state.retained_from_seq,
+            retained_from_seq,
         })
+    }
+
+    fn read_segment_lines(
+        &self,
+        meta: &mut SegmentMeta,
+        effective_since: u64,
+        filter: &EventFilter,
+        page_limit: usize,
+        events: &mut Vec<EventV2>,
+        has_more: &mut bool,
+    ) -> Result<(), StageError> {
+        if meta.range_end() <= effective_since {
+            return Ok(());
+        }
+        self.ensure_sparse_offsets(meta)?;
+        let start_offset = if effective_since < meta.first_seq {
+            0
+        } else {
+            meta.offsets
+                .iter()
+                .rev()
+                .find(|(seq, _)| *seq <= effective_since)
+                .map(|(_, offset)| *offset)
+                .unwrap_or(0)
+        };
+        let path = self.root.join(&meta.name);
+        let mut file = match File::open(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => {
+                return Err(event_log_error(
+                    "read event file",
+                    format!("{}: {error}", path.display()),
+                ))
+            }
+        };
+        file.seek(SeekFrom::Start(start_offset))
+            .map_err(|error| event_log_error("seek event file", error.to_string()))?;
+        let reader = BufReader::new(file);
+        for line in reader.lines() {
+            let line = line.map_err(|error| {
+                event_log_error("read event line", format!("{}: {error}", path.display()))
+            })?;
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let event = parse_event_line(trimmed)?;
+            if event.seq <= effective_since || !filter.matches(&event) {
+                continue;
+            }
+            if events.len() >= page_limit {
+                *has_more = true;
+                return Ok(());
+            }
+            events.push(event);
+        }
+        Ok(())
     }
 
     pub fn read_after(
@@ -1022,63 +1410,61 @@ impl EventLog {
         limit: Option<usize>,
         max_page: usize,
     ) -> Result<EventPage, StageError> {
-        let state = self.ensure_state()?;
-        let _guard = store::lock_shared(&self.lock_path())
-            .map_err(|error| map_store_error("lock event log", error))?;
+        let _operation = self
+            .operation
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut cache = self.cache();
+        if cache.loaded.is_none() {
+            let loaded = self.load_from_disk()?;
+            cache.loaded = Some(loaded);
+        }
+        let Some(loaded) = cache.loaded.as_mut() else {
+            return Err(event_log_error(
+                "load event log",
+                "event log cache unavailable",
+            ));
+        };
         let effective_since = match since_seq {
             Some(since) => {
-                if since.saturating_add(1) < state.retained_from_seq {
-                    return Err(self.cursor_expired_error(since, state.retained_from_seq));
+                if since.saturating_add(1) < loaded.retained_from_seq {
+                    return Err(self.cursor_expired_error_with(
+                        loaded.next_seq,
+                        since,
+                        loaded.retained_from_seq,
+                    ));
                 }
                 since
             }
-            None => state.retained_from_seq.saturating_sub(1),
+            None => loaded.retained_from_seq.saturating_sub(1),
         };
         let page_limit = limit.unwrap_or(max_page).clamp(1, max_page.max(1));
-        let archives = self.list_archives()?;
-        let mut paths: Vec<(PathBuf, Option<(u64, u64)>)> = archives
-            .iter()
-            .map(|item| (item.path.clone(), Some((item.from_seq, item.to_seq))))
-            .collect();
-        paths.push((self.active_path(), None));
         let mut events = Vec::new();
         let mut has_more = false;
-        'outer: for (path, range) in paths {
-            if let Some((_, to_seq)) = range {
-                if to_seq <= effective_since {
-                    continue;
-                }
-            }
-            let file = match File::open(&path) {
-                Ok(file) => file,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(error) => {
-                    return Err(event_log_error(
-                        "read event file",
-                        format!("{}: {error}", path.display()),
-                    ))
-                }
-            };
-            let reader = BufReader::new(file);
-            for line in reader.lines() {
-                let line = line.map_err(|error| {
-                    event_log_error("read event line", format!("{}: {error}", path.display()))
-                })?;
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                let event = parse_event_line(trimmed)?;
-                if event.seq <= effective_since || !filter.matches(&event) {
-                    continue;
-                }
-                if events.len() >= page_limit {
-                    has_more = true;
-                    break 'outer;
-                }
-                events.push(event);
+        for meta in loaded.archives.iter_mut() {
+            self.read_segment_lines(
+                meta,
+                effective_since,
+                filter,
+                page_limit,
+                &mut events,
+                &mut has_more,
+            )?;
+            if has_more {
+                break;
             }
         }
+        if !has_more {
+            self.read_segment_lines(
+                &mut loaded.active,
+                effective_since,
+                filter,
+                page_limit,
+                &mut events,
+                &mut has_more,
+            )?;
+        }
+        let retained_from_seq = loaded.retained_from_seq;
         let next_seq = events
             .last()
             .map(|event| event.seq)
@@ -1087,11 +1473,10 @@ impl EventLog {
             events,
             next_seq,
             has_more,
-            retained_from_seq: state.retained_from_seq,
+            retained_from_seq,
         })
     }
 
-    /// All retained events in chronological order (bounded by retention + rotation).
     pub fn read_all_retained(
         &self,
         filter: &EventFilter,
@@ -1114,57 +1499,6 @@ impl EventLog {
         collected.truncate(max_events);
         Ok(collected)
     }
-}
-
-impl ArchiveRange {
-    fn last_line(path: &Path) -> Result<Option<String>, StageError> {
-        EventLog::read_last_line(path)
-    }
-}
-
-fn parse_event_line(line: &str) -> Result<EventV2, StageError> {
-    let value: Value = serde_json::from_str(line)
-        .map_err(|error| event_log_error("parse event line", error.to_string()))?;
-    if value.get("schema_version").and_then(Value::as_u64) == Some(EVENT_SCHEMA_VERSION as u64) {
-        return serde_json::from_value(value)
-            .map_err(|error| event_log_error("event schema", error.to_string()));
-    }
-    let seq = value.get("seq").and_then(Value::as_u64).unwrap_or(0);
-    let ts_unix = value.get("ts_unix").and_then(Value::as_u64).unwrap_or(0);
-    let category_name = value
-        .get("category")
-        .and_then(Value::as_str)
-        .unwrap_or("system");
-    let category = EventCategoryV2::from_name(category_name).unwrap_or(EventCategoryV2::System);
-    let action = value
-        .get("action")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-    let message = action.clone().unwrap_or_else(|| String::from("event"));
-    let ok = value.get("ok").and_then(Value::as_bool).unwrap_or(true);
-    let mut event = EventV2::new(
-        ts_unix,
-        seq,
-        action.clone().unwrap_or_else(|| message.clone()),
-        category,
-        message,
-    );
-    event.stage = value
-        .get("stage")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-    event.actor = value
-        .get("actor")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-    event.action = action;
-    event.ok = ok;
-    event.data = value.get("detail").cloned().unwrap_or(Value::Null);
-    event.detail = None;
-    if let Some(backend) = value.get("backend").cloned() {
-        event.backend = serde_json::from_value(backend).ok();
-    }
-    Ok(event)
 }
 
 /// Render a filter from optional list arguments.

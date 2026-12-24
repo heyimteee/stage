@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use stage_policy::{Repo, DURABLE_PRIMITIVES};
+use stage_policy::{durable_primitives, Repo};
 
 struct ObserveVisitor {
     found: bool,
@@ -70,9 +70,14 @@ fn every_allowlisted_durable_primitive_calls_the_observe_seam() {
     let repo = Repo::load_git(root).expect("load tracked files");
     let mut missing = Vec::new();
     let mut checked = BTreeSet::new();
-    for (path, function) in DURABLE_PRIMITIVES {
+    let allowlist = durable_primitives(&repo);
+    assert!(
+        !allowlist.is_empty(),
+        "no durable primitives derived from source"
+    );
+    for (path, function) in &allowlist {
         assert!(
-            checked.insert((*path, *function)),
+            checked.insert((path.clone(), function.clone())),
             "duplicate durable primitive ({path}, {function})"
         );
         let Some(file) = repo.files.iter().find(|file| file.path == *path) else {

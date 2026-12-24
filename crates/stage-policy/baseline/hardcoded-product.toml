@@ -69,7 +69,7 @@ pattern = "glance"
 count = 3
 
 [[finding]]
-path = "crates/stage-core/src/rpc.rs"
+path = "crates/stage-platform/src/rpc.rs"
 pattern = "glance"
 count = 8
 
