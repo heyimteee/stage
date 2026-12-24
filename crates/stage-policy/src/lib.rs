@@ -754,6 +754,18 @@ fn parse_string_literal(text: &str, mut index: usize) -> Option<String> {
     None
 }
 
+/// A leading command word only counts as shell when it is used like a command: the literal is
+/// a bare command, spans lines or chains commands, or its next token is a flag, placeholder,
+/// path, variable or quote. Prose such as "set permissions on {path}" is not a script.
+fn has_shell_operand(trimmed: &str, first: &str) -> bool {
+    let rest = &trimmed[first.len()..];
+    if rest.is_empty() || rest.starts_with([';', '|', '&']) || trimmed.contains(['\n', ';']) {
+        return true;
+    }
+    let operand = rest.trim_start();
+    operand.is_empty() || operand.starts_with(['-', '{', '/', '$', '"', '\'', '~', '.'])
+}
+
 fn is_remote_script_literal(literal: &str) -> bool {
     const STRONG: &[&str] = &[
         "$HOME",
@@ -805,7 +817,7 @@ fn is_remote_script_literal(literal: &str) -> bool {
         "python",
         "python3",
     ];
-    COMMANDS.contains(&first)
+    (COMMANDS.contains(&first) && has_shell_operand(trimmed, first))
         || (first == "export" && literal.contains('='))
         || first.starts_with("STAGE_UID=")
         || (first.starts_with("P=") || first.starts_with("g=") || first.starts_with("t="))
@@ -3492,6 +3504,30 @@ mod tests {
             vec!["format!-remote-script"]
         );
         assert!(match_shell_construction("a.rs", "format!(\"hello {name}\")").is_empty());
+        for prose in [
+            "format!(\"set permissions on short test root {}: {error}\", p)",
+            "format!(\"cat names must be unique: {name}\")",
+            "format!(\"date of last run was {ts}\")",
+        ] {
+            assert!(
+                match_shell_construction("a.rs", prose).is_empty(),
+                "{prose}"
+            );
+        }
+        for script in [
+            "format!(\"mkdir -p {dir}\")",
+            "format!(\"chmod {mode} {path}\")",
+            "format!(\"cat /etc/{name}\")",
+            "format!(\"rm\")",
+            "format!(\"echo $X\")",
+            "format!(\"launchctl print-disabled user/{uid}\\n\")",
+        ] {
+            assert_eq!(
+                match_shell_construction("a.rs", script),
+                vec!["format!-remote-script"],
+                "{script}"
+            );
+        }
         assert!(match_shell_construction("a.rs", "format!(\"{}/jobs\", root)").is_empty());
         assert!(match_shell_construction("a.rs", "format!(\"{}/{}/{}\", a, b, c)").is_empty());
         assert_eq!(
