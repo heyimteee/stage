@@ -37,14 +37,20 @@ impl Env {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let root = std::env::temp_dir().join(format!(
-            "stage-cli-test-{name}-{}-{nanos}-{seq}",
-            std::process::id()
-        ));
+        let root = std::fs::canonicalize(std::env::temp_dir())
+            .unwrap_or_else(|_| std::env::temp_dir())
+            .join(format!(
+                "stage-cli-test-{name}-{}-{nanos}-{seq}",
+                std::process::id()
+            ));
         let project = root.join("project");
         let xdg = root.join("xdg");
         fs::create_dir_all(&project).unwrap();
         fs::create_dir_all(xdg.join("home")).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&xdg, fs::Permissions::from_mode(0o700)).unwrap();
+        }
         fs::create_dir_all(project.join("tests")).unwrap();
         fs::create_dir_all(project.join("fixtures/profile")).unwrap();
         fs::write(project.join("fixtures/profile/prefs.txt"), "seed\n").unwrap();

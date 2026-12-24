@@ -44,17 +44,47 @@ fn set_file_mode(_file: &File, _mode: u32) -> Result<(), StageError> {
     Ok(())
 }
 
-#[cfg(unix)]
-fn create_private_dir(path: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::DirBuilderExt;
-    let mut builder = fs::DirBuilder::new();
-    builder.mode(0o700);
-    builder.create(path)
-}
-
 #[cfg(not(unix))]
 fn create_private_dir(path: &Path) -> std::io::Result<()> {
     fs::DirBuilder::new().create(path)
+}
+
+fn private_dir_violation(
+    path: &Path,
+    component: &Path,
+    violation: impl Into<String>,
+) -> StageError {
+    let violation = violation.into();
+    let message = if path == component {
+        format!(
+            "private directory '{}' rejected: {violation}",
+            path.display()
+        )
+    } else {
+        format!(
+            "private directory '{}' rejected at '{}': {violation}",
+            path.display(),
+            component.display()
+        )
+    };
+    StageError::new(ErrorCode::HostIoError, Phase::Preflight, message)
+}
+
+fn private_dir_io(
+    path: &Path,
+    component: &Path,
+    action: &str,
+    error: std::io::Error,
+) -> StageError {
+    StageError::new(
+        ErrorCode::HostIoError,
+        Phase::Report,
+        format!(
+            "private directory '{}' at '{}': {action}: {error}",
+            path.display(),
+            component.display()
+        ),
+    )
 }
 
 /// Create a stage-owned private directory tree with 0700 on newly created components only.
@@ -71,15 +101,288 @@ fn ensure_private_dir_class(path: &Path, class: DurableWriteClass) -> Result<(),
     )
 }
 
+#[cfg(unix)]
+fn validate_private_dir(
+    input: &Path,
+    component: &Path,
+    metadata: &fs::Metadata,
+    euid: u32,
+) -> Result<(), StageError> {
+    use std::os::unix::fs::MetadataExt;
+    if metadata.file_type().is_symlink() {
+        return Err(private_dir_violation(
+            input,
+            component,
+            "is a symlink (symlinks are never followed)",
+        ));
+    }
+    if !metadata.file_type().is_dir() {
+        return Err(private_dir_violation(
+            input,
+            component,
+            "is not a directory",
+        ));
+    }
+    let mode = metadata.mode() & 0o7777;
+    if metadata.uid() != euid {
+        return Err(private_dir_violation(
+            input,
+            component,
+            format!(
+                "is owned by uid {} but expected euid {euid}",
+                metadata.uid()
+            ),
+        ));
+    }
+    if mode & 0o077 != 0 {
+        return Err(private_dir_violation(
+            input,
+            component,
+            format!("has group/other permission bits (mode {mode:04o}); expected 0700"),
+        ));
+    }
+    Ok(())
+}
+
+/// Existing parents may be normal user directories (owned by euid and not other-writable,
+/// or root-owned and not group/other writable) or shared sticky directories such as `/tmp`.
+/// They are never chmodded; a foreign-owned or attacker-writable directory is not trusted.
+#[cfg(unix)]
+fn validate_private_ancestor(
+    input: &Path,
+    component: &Path,
+    metadata: &fs::Metadata,
+    euid: u32,
+) -> Result<(), StageError> {
+    use std::os::unix::fs::MetadataExt;
+    if metadata.file_type().is_symlink() {
+        return Err(private_dir_violation(
+            input,
+            component,
+            "is a symlink (symlinks are never followed)",
+        ));
+    }
+    if !metadata.file_type().is_dir() {
+        return Err(private_dir_violation(
+            input,
+            component,
+            "is not a directory",
+        ));
+    }
+    let owner = metadata.uid();
+    let mode = metadata.mode() & 0o7777;
+    let sticky = mode & 0o1000 != 0;
+    if owner == euid {
+        if mode & 0o002 == 0 || sticky {
+            return Ok(());
+        }
+        return Err(private_dir_violation(
+            input,
+            component,
+            format!("has world-write permission bits without sticky protection (mode {mode:04o})"),
+        ));
+    }
+    if owner == 0 {
+        if mode & 0o022 == 0 || sticky {
+            return Ok(());
+        }
+        return Err(private_dir_violation(
+            input,
+            component,
+            format!(
+                "has group/other write permission bits without sticky protection (mode {mode:04o})"
+            ),
+        ));
+    }
+    Err(private_dir_violation(
+        input,
+        component,
+        format!("is owned by uid {owner}, not euid {euid} or root"),
+    ))
+}
+
+#[cfg(unix)]
+fn open_existing_component(
+    dir: &File,
+    name: &std::ffi::OsStr,
+    input: &Path,
+    component: &Path,
+) -> Result<Option<File>, StageError> {
+    use nix::fcntl::OFlag;
+    let flags = OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+    match nix::fcntl::openat(dir, name, flags, nix::sys::stat::Mode::empty()) {
+        Ok(fd) => Ok(Some(File::from(fd))),
+        Err(nix::errno::Errno::ENOENT) => Ok(None),
+        Err(error) => Err(open_component_error(input, component, error)),
+    }
+}
+
+#[cfg(unix)]
+fn open_component_error(input: &Path, component: &Path, error: nix::errno::Errno) -> StageError {
+    let is_symlink = error == nix::errno::Errno::ELOOP
+        || (error == nix::errno::Errno::ENOTDIR
+            && fs::symlink_metadata(component)
+                .map(|metadata| metadata.file_type().is_symlink())
+                .unwrap_or(false));
+    if is_symlink {
+        private_dir_violation(
+            input,
+            component,
+            "is a symlink (symlinks are never followed)",
+        )
+    } else if error == nix::errno::Errno::ENOTDIR {
+        private_dir_violation(input, component, "is not a directory")
+    } else {
+        private_dir_io(
+            input,
+            component,
+            "open directory",
+            std::io::Error::from(error),
+        )
+    }
+}
+
+#[cfg(unix)]
+fn ensure_private_dir_inner(path: &Path, class: DurableWriteClass) -> Result<(), StageError> {
+    use nix::fcntl::OFlag;
+    use nix::sys::stat::{mkdirat, Mode};
+    use std::ffi::OsString;
+    use std::path::Component;
+
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|error| private_dir_io(path, path, "resolve current directory", error))?
+            .join(path)
+    };
+    let mut names: Vec<OsString> = Vec::new();
+    let mut prefixes: Vec<PathBuf> = Vec::new();
+    let mut current = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            Component::RootDir => current.push(Path::new("/")),
+            Component::Normal(name) => {
+                current.push(name);
+                names.push(name.to_os_string());
+                prefixes.push(current.clone());
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                return Err(private_dir_violation(path, path, "contains '..' component"))
+            }
+            _ => {
+                return Err(private_dir_violation(
+                    path,
+                    path,
+                    "contains an unsupported path prefix",
+                ))
+            }
+        }
+    }
+    if names.is_empty() {
+        return Err(private_dir_violation(
+            path,
+            path,
+            "filesystem root is not a private directory",
+        ));
+    }
+    let euid = nix::unistd::geteuid().as_raw();
+    let root_path = Path::new("/");
+    let root_fd = nix::fcntl::open(
+        root_path,
+        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|error| {
+        private_dir_io(
+            path,
+            root_path,
+            "open filesystem root",
+            std::io::Error::from(error),
+        )
+    })?;
+    let mut dir = File::from(root_fd);
+    let root_meta = dir
+        .metadata()
+        .map_err(|error| private_dir_io(path, root_path, "stat filesystem root", error))?;
+    validate_private_ancestor(path, root_path, &root_meta, euid)?;
+
+    let mut created_any = false;
+    for (index, name) in names.iter().enumerate() {
+        let component = &prefixes[index];
+        let is_final = index + 1 == names.len();
+        let (child, created) =
+            match open_existing_component(&dir, name.as_os_str(), path, component)? {
+                Some(child) => (child, false),
+                None => {
+                    let created =
+                        match mkdirat(&dir, name.as_os_str(), Mode::from_bits_truncate(0o700)) {
+                            Ok(()) => true,
+                            Err(nix::errno::Errno::EEXIST) => false,
+                            Err(mkdir_error) => {
+                                return Err(private_dir_io(
+                                    path,
+                                    component,
+                                    "create directory",
+                                    std::io::Error::from(mkdir_error),
+                                ))
+                            }
+                        };
+                    let Some(child) =
+                        open_existing_component(&dir, name.as_os_str(), path, component)?
+                    else {
+                        return Err(private_dir_io(
+                            path,
+                            component,
+                            "open created directory",
+                            std::io::Error::from_raw_os_error(nix::libc::ENOENT),
+                        ));
+                    };
+                    (child, created)
+                }
+            };
+        if created {
+            nix::sys::stat::fchmod(&child, Mode::from_bits_truncate(0o700)).map_err(|error| {
+                private_dir_io(
+                    path,
+                    component,
+                    "set private directory mode",
+                    std::io::Error::from(error),
+                )
+            })?;
+            created_any = true;
+        }
+        let metadata = child
+            .metadata()
+            .map_err(|error| private_dir_io(path, component, "stat directory", error))?;
+        if created || is_final {
+            validate_private_dir(path, component, &metadata, euid)?;
+        } else {
+            validate_private_ancestor(path, component, &metadata, euid)?;
+        }
+        dir = child;
+    }
+    if created_any {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                dir_sync(parent)?;
+            }
+        }
+        durable::observe("store.ensure_private_dir", class)
+            .map_err(|error| io_error("ensure private directory", error))?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
 fn ensure_private_dir_inner(path: &Path, class: DurableWriteClass) -> Result<(), StageError> {
     if path.exists() {
         if !path.is_dir() {
-            return Err(io_error(
-                "ensure private directory",
-                std::io::Error::new(
-                    std::io::ErrorKind::AlreadyExists,
-                    format!("'{}' exists and is not a directory", path.display()),
-                ),
+            return Err(private_dir_violation(
+                path,
+                path,
+                "exists and is not a directory",
             ));
         }
         return Ok(());
@@ -89,9 +392,7 @@ fn ensure_private_dir_inner(path: &Path, class: DurableWriteClass) -> Result<(),
     while !current.exists() {
         missing.push(current.clone());
         match current.parent() {
-            Some(parent) if !parent.as_os_str().is_empty() => {
-                current = parent.to_path_buf();
-            }
+            Some(parent) if !parent.as_os_str().is_empty() => current = parent.to_path_buf(),
             _ => break,
         }
     }
@@ -99,7 +400,7 @@ fn ensure_private_dir_inner(path: &Path, class: DurableWriteClass) -> Result<(),
         match create_private_dir(&dir) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(io_error("create private directory", error)),
+            Err(error) => return Err(private_dir_io(path, &dir, "create directory", error)),
         }
     }
     if let Some(parent) = path.parent() {

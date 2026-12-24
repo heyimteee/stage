@@ -31,11 +31,17 @@ static COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn temp_root(name: &str) -> PathBuf {
     let seq = COUNTER.fetch_add(1, Ordering::SeqCst);
-    let root = std::env::temp_dir().join(format!(
-        "stage-evidence-v2-{name}-{}-{seq}",
-        std::process::id()
-    ));
+    let root = std::fs::canonicalize(std::env::temp_dir())
+        .unwrap_or_else(|_| std::env::temp_dir())
+        .join(format!(
+            "stage-evidence-v2-{name}-{}-{seq}",
+            std::process::id()
+        ));
     fs::create_dir_all(&root).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    }
     root
 }
 

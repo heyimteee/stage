@@ -19,11 +19,17 @@ fn temp_root(name: &str) -> PathBuf {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let root = std::env::temp_dir().join(format!(
-        "stage-observe-seam-{name}-{}-{nanos}",
-        std::process::id()
-    ));
+    let root = std::fs::canonicalize(std::env::temp_dir())
+        .unwrap_or_else(|_| std::env::temp_dir())
+        .join(format!(
+            "stage-observe-seam-{name}-{}-{nanos}",
+            std::process::id()
+        ));
     fs::create_dir_all(&root).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    }
     root
 }
 
@@ -57,6 +63,10 @@ fn every_public_durable_primitive_observes_once_per_successful_write() {
     let root = temp_root("store");
     let parent = root.join("existing");
     fs::create_dir_all(&parent).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+    }
 
     let new_dir = root.join("new-private");
     let (_, observed) = boundaries(|| store::ensure_private_dir(&new_dir).unwrap());

@@ -29,11 +29,17 @@ fn temp_root(name: &str) -> PathBuf {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let root = std::env::temp_dir().join(format!(
-        "stage-engine-{name}-{}-{nanos}-{seq}",
-        std::process::id()
-    ));
+    let root = std::fs::canonicalize(std::env::temp_dir())
+        .unwrap_or_else(|_| std::env::temp_dir())
+        .join(format!(
+            "stage-engine-{name}-{}-{nanos}-{seq}",
+            std::process::id()
+        ));
     fs::create_dir_all(&root).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    }
     root
 }
 
@@ -6111,6 +6117,7 @@ fn real_write_failures_without_seam_follow_class_contract() {
     let roots = EngineRoots::under(&root);
     let stages_dir = roots.state_root.join("stages");
     fs::create_dir_all(&stages_dir).unwrap();
+    fs::set_permissions(&roots.state_root, fs::Permissions::from_mode(0o700)).unwrap();
     fs::set_permissions(&stages_dir, fs::Permissions::from_mode(0o500)).unwrap();
     let probe = stages_dir.join(".permission-probe");
     if fs::write(&probe, b"x").is_ok() {

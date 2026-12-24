@@ -10,6 +10,20 @@ fn state_error(message: impl Into<String>) -> StageError {
     StageError::new(ErrorCode::HostIoError, Phase::Preflight, message)
 }
 
+fn create_private_parent(parent: &Path) -> Result<(), StageError> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder
+        .create(parent)
+        .map_err(|error| state_error(format!("create state directory: {error}")))?;
+    Ok(())
+}
+
 fn fsync_parent_dir(parent: &Path) -> Result<(), StageError> {
     #[cfg(unix)]
     {
@@ -88,8 +102,7 @@ impl RuntimeStore {
 
     fn save_inner(&self, runtime: &StageRuntime) -> Result<(), StageError> {
         let parent = self.path.parent().unwrap_or_else(|| Path::new("."));
-        fs::create_dir_all(parent)
-            .map_err(|error| state_error(format!("create state directory: {error}")))?;
+        create_private_parent(parent)?;
         if let Some(grandparent) = parent.parent() {
             if grandparent.exists() {
                 fsync_parent_dir(grandparent)?;

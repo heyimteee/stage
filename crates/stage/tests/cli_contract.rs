@@ -26,10 +26,12 @@ fn temp_root(name: &str) -> PathBuf {
         .map(|duration| duration.as_nanos())
         .unwrap_or(0);
     let seq = COUNTER.fetch_add(1, Ordering::SeqCst);
-    let root = std::env::temp_dir().join(format!(
-        "stage-cli-{name}-{}-{nanos}-{seq}",
-        std::process::id()
-    ));
+    let root = std::fs::canonicalize(std::env::temp_dir())
+        .unwrap_or_else(|_| std::env::temp_dir())
+        .join(format!(
+            "stage-cli-{name}-{}-{nanos}-{seq}",
+            std::process::id()
+        ));
     fs::create_dir_all(&root).expect("temp root");
     root
 }

@@ -57,14 +57,22 @@ fn start(name: &str) -> CliHarness {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let base = std::env::temp_dir();
+    let base = std::fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir());
     let base = if base.as_os_str().as_encoded_bytes().len() > 16 {
-        PathBuf::from("/tmp")
+        if cfg!(target_os = "macos") {
+            PathBuf::from("/private/tmp")
+        } else {
+            PathBuf::from("/tmp")
+        }
     } else {
         base
     };
     let root = base.join(format!("sc-{name}-{}-{nanos}", std::process::id()));
     fs::create_dir_all(&root).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    }
     let roots = EngineRoots::under(&root);
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let daemon = Daemon::new(roots, factory(), clock, DaemonConfig::default()).unwrap();

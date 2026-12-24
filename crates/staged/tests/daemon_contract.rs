@@ -46,19 +46,32 @@ impl Drop for Harness {
     }
 }
 
+fn create_private_dir(path: &Path) {
+    fs::create_dir_all(path).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
 fn temp_root(name: &str) -> PathBuf {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let base = std::env::temp_dir();
+    let base = std::fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir());
     let base = if base.as_os_str().as_encoded_bytes().len() > 16 {
-        PathBuf::from("/tmp")
+        if cfg!(target_os = "macos") {
+            PathBuf::from("/private/tmp")
+        } else {
+            PathBuf::from("/tmp")
+        }
     } else {
         base
     };
     let root = base.join(format!("sd-{name}-{}-{nanos}", std::process::id()));
     fs::create_dir_all(&root).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    }
     root
 }
 
@@ -1508,7 +1521,7 @@ fn limit_schemas_reject_zero_and_socket_binding_is_ownership_safe() {
     let non_socket_root = temp_root("socket-file");
     let non_socket_roots = EngineRoots::under(&non_socket_root);
     let non_socket_path = non_socket_roots.runtime_root.join("control.sock");
-    fs::create_dir_all(non_socket_path.parent().unwrap()).unwrap();
+    create_private_dir(non_socket_path.parent().unwrap());
     fs::write(&non_socket_path, "not a socket").unwrap();
     let daemon = Daemon::new(
         non_socket_roots,
@@ -1525,7 +1538,7 @@ fn limit_schemas_reject_zero_and_socket_binding_is_ownership_safe() {
     );
 
     let socket_path = roots.runtime_root.join("control.sock");
-    fs::create_dir_all(socket_path.parent().unwrap()).unwrap();
+    create_private_dir(socket_path.parent().unwrap());
     let stale = std::os::unix::net::UnixListener::bind(&socket_path).unwrap();
     drop(stale);
     assert!(socket_path.exists());
@@ -1547,7 +1560,7 @@ fn limit_schemas_reject_zero_and_socket_binding_is_ownership_safe() {
     let live_root = temp_root("socket-live");
     let live_roots = EngineRoots::under(&live_root);
     let live_path = live_roots.runtime_root.join("control.sock");
-    fs::create_dir_all(live_path.parent().unwrap()).unwrap();
+    create_private_dir(live_path.parent().unwrap());
     let live_listener = std::os::unix::net::UnixListener::bind(&live_path).unwrap();
     let daemon = Daemon::new(live_roots, factory, clock, DaemonConfig::default()).unwrap();
     let err = daemon.start(Some(live_path.clone())).err().unwrap();

@@ -18,10 +18,12 @@ fn temp_root(name: &str) -> PathBuf {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let root = std::env::temp_dir().join(format!(
-        "stage-backend-{name}-{}-{nanos}",
-        std::process::id()
-    ));
+    let root = std::fs::canonicalize(std::env::temp_dir())
+        .unwrap_or_else(|_| std::env::temp_dir())
+        .join(format!(
+            "stage-backend-{name}-{}-{nanos}",
+            std::process::id()
+        ));
     fs::create_dir_all(root.join("project/tests")).unwrap();
     fs::create_dir_all(root.join("xdg/home")).unwrap();
     fs::write(
