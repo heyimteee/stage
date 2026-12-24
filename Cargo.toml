@@ -39,3 +39,9 @@ let_underscore_must_use = "deny"
 let_underscore_future = "deny"
 allow_attributes_without_reason = "deny"
 allow_attributes = "deny"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
