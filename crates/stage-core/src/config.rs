@@ -1,4 +1,5 @@
 use serde::Deserialize;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::PathBuf;
 
 use crate::{Error, Result};
@@ -198,9 +199,22 @@ fn default_lab_dir() -> String {
     "dev/stage-lab".into()
 }
 
-fn valid_loopback_host(host: &str) -> bool {
-    let normalized = host.trim().trim_start_matches('[').trim_end_matches(']');
-    matches!(normalized, "localhost" | "127.0.0.1" | "::1")
+/// Strictly parse an RFB host as a loopback endpoint: accepts `localhost`, any loopback IP
+/// literal, or a bracketed IPv6 literal only when the brackets wrap the entire address.
+pub fn parse_loopback_host(host: &str) -> Option<IpAddr> {
+    if host == "localhost" {
+        return Some(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    }
+    let parsed = if host.starts_with('[') || host.ends_with(']') {
+        let inner = host.strip_prefix('[')?.strip_suffix(']')?;
+        if inner.contains('[') || inner.contains(']') {
+            return None;
+        }
+        IpAddr::V6(inner.parse::<Ipv6Addr>().ok()?)
+    } else {
+        host.parse::<IpAddr>().ok()?
+    };
+    parsed.is_loopback().then_some(parsed)
 }
 
 impl Config {
@@ -214,7 +228,7 @@ impl Config {
 
     pub fn validate(&self) -> Result<()> {
         if self.local.rfb_host != self.local.rfb_host.trim()
-            || !valid_loopback_host(&self.local.rfb_host)
+            || parse_loopback_host(&self.local.rfb_host).is_none()
         {
             return Err(Error::Config(
                 "local.rfb_host must be a loopback address (127.0.0.1, ::1 or localhost)".into(),
@@ -463,10 +477,20 @@ evidence = "~/.stage/evidence"
         assert_eq!(overridden.local.rfb_port, 5901);
         overridden.validate().expect("loopback override validates");
 
+        let bracketed: Config =
+            toml::from_str(&format!("{local_text}\n[local]\nrfb_host = \"[::1]\"\n"))
+                .expect("bracketed loopback config");
+        bracketed.validate().expect("whole bracketed v6 is valid");
+
         for (name, override_text) in [
             ("non-loopback", "rfb_host = \"192.0.2.10\"\n"),
             ("empty-host", "rfb_host = \"\"\n"),
             ("padded-host", "rfb_host = \" 127.0.0.1 \"\n"),
+            ("unclosed-v6", "rfb_host = \"[::1\"\n"),
+            ("double-bracket-v6", "rfb_host = \"[[::1]]\"\n"),
+            ("bracketed-v4", "rfb_host = \"[127.0.0.1]\"\n"),
+            ("trailing-bracket", "rfb_host = \"::1]\"\n"),
+            ("host-port", "rfb_host = \"[::1]:5900\"\n"),
             ("zero-port", "rfb_port = 0\n"),
         ] {
             let cfg: Config = toml::from_str(&format!("{local_text}\n[local]\n{override_text}"))
@@ -475,6 +499,21 @@ evidence = "~/.stage/evidence"
                 cfg.validate().is_err(),
                 "local {name} override must be refused"
             );
+        }
+        for valid in ["localhost", "127.0.0.1", "::1", "[::1]"] {
+            assert!(parse_loopback_host(valid).is_some(), "{valid}");
+        }
+        for invalid in [
+            "[::1",
+            "[[::1]]",
+            "[127.0.0.1]",
+            "::1]",
+            "[]",
+            "[::1]:5900",
+            " 127.0.0.1 ",
+            "localhost:5900",
+        ] {
+            assert!(parse_loopback_host(invalid).is_none(), "{invalid}");
         }
     }
 }

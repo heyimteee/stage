@@ -256,12 +256,31 @@ fn dropped_connection_taints_viewer_and_blocks_capture_and_input() {
 
 #[test]
 fn rfb_transport_refuses_non_loopback_endpoints() {
-    for host in ["192.0.2.1", "example.com", "192.0.2.1"] {
+    for host in [
+        "192.0.2.1",
+        "example.com",
+        "[::1",
+        "[[::1]]",
+        "[127.0.0.1]",
+        "::1]",
+        "[::1]:5900",
+        " 127.0.0.1 ",
+        "localhost:5900",
+    ] {
         let error = RfbTransport::connect(host, 5900, "user", "secret", 100, 1)
             .err()
             .expect("non-loopback refused");
-        assert_eq!(error.kind, ViewerTransportErrorKind::Protocol);
-        assert!(error.message.contains("loopback"));
+        assert_eq!(error.kind, ViewerTransportErrorKind::Protocol, "{host}");
+        assert!(
+            error.message.contains("loopback"),
+            "{host}: {}",
+            error.message
+        );
+    }
+    for host in ["localhost", "127.0.0.1", "::1", "[::1]"] {
+        stage_viewerd::rfb::require_loopback(host).unwrap_or_else(|error| {
+            panic!("loopback {host:?} must be accepted: {}", error.message)
+        });
     }
 }
 

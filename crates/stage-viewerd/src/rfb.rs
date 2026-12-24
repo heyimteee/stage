@@ -22,13 +22,15 @@ impl RfbTransport {
         timeout_ms: u64,
         backing_scale: u32,
     ) -> Result<Self, ViewerTransportError> {
-        require_loopback(host)?;
+        let parsed = loopback_address(host)?;
+        let normalized_host = parsed.to_string();
         let creds = Credentials {
             user: user.to_owned(),
             password: password.to_owned(),
         };
         let timeout = Duration::from_millis(timeout_ms.max(1));
-        let viewer = Viewer::connect(host, port, &creds, timeout).map_err(map_rfb_error)?;
+        let viewer =
+            Viewer::connect(&normalized_host, port, &creds, timeout).map_err(map_rfb_error)?;
         Ok(Self {
             viewer,
             backing_scale: backing_scale.max(1),
@@ -62,14 +64,16 @@ impl RfbTransport {
     }
 }
 
+fn loopback_address(host: &str) -> Result<std::net::IpAddr, ViewerTransportError> {
+    stage_core::config::parse_loopback_host(host).ok_or_else(|| {
+        ViewerTransportError::protocol(format!(
+            "refusing non-loopback RFB endpoint '{host}'; the v1 viewer only connects to a local Screen Sharing endpoint"
+        ))
+    })
+}
+
 pub fn require_loopback(host: &str) -> Result<(), ViewerTransportError> {
-    let normalized = host.trim().trim_start_matches('[').trim_end_matches(']');
-    if normalized == "localhost" || normalized == "127.0.0.1" || normalized == "::1" {
-        return Ok(());
-    }
-    Err(ViewerTransportError::protocol(format!(
-        "refusing non-loopback RFB endpoint '{host}'; the v1 viewer only connects to a local Screen Sharing endpoint"
-    )))
+    loopback_address(host).map(|_| ())
 }
 
 fn map_rfb_error(error: stage_rfb::Error) -> ViewerTransportError {
