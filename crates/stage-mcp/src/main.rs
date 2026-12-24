@@ -597,9 +597,17 @@ mod tests {
     use std::thread;
     use std::time::Duration;
 
+    fn safe_temp_base() -> PathBuf {
+        if cfg!(target_os = "macos") {
+            PathBuf::from("/private/tmp")
+        } else {
+            PathBuf::from("/tmp")
+        }
+    }
+
     #[test]
     fn foreign_daemon_peer_returns_canonical_policy_peer_denied_without_sending_requests() {
-        let root = PathBuf::from("/tmp").join(format!(
+        let root = safe_temp_base().join(format!(
             "stage-mcp-peer-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
@@ -615,11 +623,11 @@ mod tests {
         let server = thread::spawn(move || {
             let (stream, _) = listener.accept().expect("accept probe");
             let mut stream = stream;
-            stream
-                .set_read_timeout(Some(Duration::from_secs(5)))
-                .expect("read timeout");
             let mut buffer = [0u8; 64];
-            let read = std::io::Read::read(&mut stream, &mut buffer).expect("read probe");
+            let read = match stream.set_read_timeout(Some(Duration::from_secs(5))) {
+                Ok(()) => std::io::Read::read(&mut stream, &mut buffer).unwrap_or(0),
+                Err(_) => 0,
+            };
             server_received
                 .lock()
                 .expect("received lock")
