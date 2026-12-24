@@ -121,7 +121,14 @@ pub(crate) fn cmd_evidence(
                 dry_run: *dry_run,
                 force: *force,
             };
-            stage_platform::evidence_ops::prune_evidence(&evidence_root, &options, now_unix)
+            let event_log = stage_platform::events_v2::EventLog::new(evidence_root.clone());
+            stage_platform::evidence_ops::prune_evidence_shared(
+                &evidence_root,
+                &options,
+                now_unix,
+                &event_log,
+                |event| event_log.append(event, now_unix),
+            )
         })(),
         EvidenceCmd::Export {
             id_or_path,
@@ -231,7 +238,15 @@ pub(crate) fn cmd_evidence(
                 &redactor,
                 now_unix,
             )?;
-            let bytes = std::fs::metadata(out).map(|meta| meta.len()).unwrap_or(0);
+            let bytes = std::fs::metadata(out)
+                .map_err(|error| {
+                    StageError::new(
+                        ErrorCode::HostIoError,
+                        Phase::Report,
+                        format!("stat exported archive {}: {error}", out.display()),
+                    )
+                })?
+                .len();
             Ok(json!({
                 "schema_version": 2,
                 "format": "bundle",

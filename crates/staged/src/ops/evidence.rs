@@ -295,47 +295,25 @@ pub(crate) fn handle_evidence_prune(
         force,
     };
     let now = inner.now();
-    let mut value = evidence_ops::prune_evidence(&inner.roots.evidence_root, &options, now)?;
+    let events = inner.events.clone();
+    let value = evidence_ops::prune_evidence_shared(
+        &inner.roots.evidence_root,
+        &options,
+        now,
+        &events,
+        |mut event| {
+            event.actor = request.owner.clone();
+            event.correlation_id = request.correlation_id.clone();
+            event.request_id = request.request_id.clone();
+            inner.emit_event(event)
+        },
+    )?;
     if !dry_run {
-        let removed_events = inner.events.prune_expired(now)?;
-        if let Some(object) = value.as_object_mut() {
-            object.insert(
-                String::from("events_pruned_archives"),
-                json!(removed_events),
-            );
-            object.insert(
-                String::from("retained_from_seq"),
-                json!(inner
-                    .events
-                    .read_after(None, &EventFilter::default(), Some(1), 1)
-                    .map(|page| page.retained_from_seq)
-                    .unwrap_or(inner.events.last_seq().saturating_add(1))),
-            );
-        }
         let entries = value
             .get("entries")
             .and_then(Value::as_array)
             .map(Vec::len)
             .unwrap_or(0) as u64;
-        let pruned_entries: Vec<Value> = value
-            .get("entries")
-            .and_then(Value::as_array)
-            .map(|items| {
-                items
-                    .iter()
-                    .map(|item| {
-                        json!({
-                            "id": item.get("id"),
-                            "kind": item.get("kind"),
-                            "mode": item.get("mode"),
-                            "result": item.get("result"),
-                            "size": item.get("bytes"),
-                            "reason": item.get("reason"),
-                        })
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
         {
             let mut metrics = inner
                 .metrics
@@ -344,19 +322,6 @@ pub(crate) fn handle_evidence_prune(
             metrics.record_prune(entries);
         }
         inner.persist_metrics_state();
-        emit_evidence_event(
-            inner,
-            request,
-            "evidence.pruned",
-            format!("pruned {entries} evidence item(s)"),
-            json!({
-                "count": entries,
-                "bytes_reclaimed": value.get("bytes_reclaimed"),
-                "dry_run": false,
-                "entries": pruned_entries,
-                "ts": stage_core::evidence_v2::format_timestamp(now),
-            }),
-        )?;
     }
     Ok(inner.success_envelope("evidence.prune", request, None, value))
 }
