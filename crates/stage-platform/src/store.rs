@@ -108,6 +108,48 @@ pub fn verify_private_dir(path: &Path) -> Result<(), StageError> {
 }
 
 #[cfg(unix)]
+fn private_dir_decision(owner_uid: u32, mode: u32, euid: u32) -> Result<(), String> {
+    let mode = mode & 0o7777;
+    if owner_uid != euid {
+        return Err(format!(
+            "is owned by uid {owner_uid} but expected euid {euid}"
+        ));
+    }
+    if mode & 0o077 != 0 {
+        return Err(format!(
+            "has group/other permission bits (mode {mode:04o}); expected 0700"
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn ancestor_decision(owner_uid: u32, mode: u32, euid: u32) -> Result<(), String> {
+    let mode = mode & 0o7777;
+    if owner_uid != euid && owner_uid != 0 {
+        return Err(format!(
+            "is owned by uid {owner_uid}, not euid {euid} or root"
+        ));
+    }
+    if mode & 0o022 != 0 && mode & 0o1000 == 0 {
+        return Err(format!(
+            "has group/other write permission bits without sticky protection (mode {mode:04o})"
+        ));
+    }
+    Ok(())
+}
+
+/// Pure decision for a private root: owned by euid and no group/other permission bits.
+pub fn private_dir_allowed(owner_uid: u32, mode: u32, euid: u32) -> bool {
+    private_dir_decision(owner_uid, mode, euid).is_ok()
+}
+
+/// Pure decision for an ancestor: owned by root or euid, and group/other-writable only when sticky.
+pub fn private_ancestor_allowed(owner_uid: u32, mode: u32, euid: u32) -> bool {
+    ancestor_decision(owner_uid, mode, euid).is_ok()
+}
+
+#[cfg(unix)]
 fn validate_private_dir(
     input: &Path,
     component: &Path,
@@ -129,25 +171,8 @@ fn validate_private_dir(
             "is not a directory",
         ));
     }
-    let mode = metadata.mode() & 0o7777;
-    if metadata.uid() != euid {
-        return Err(private_dir_violation(
-            input,
-            component,
-            format!(
-                "is owned by uid {} but expected euid {euid}",
-                metadata.uid()
-            ),
-        ));
-    }
-    if mode & 0o077 != 0 {
-        return Err(private_dir_violation(
-            input,
-            component,
-            format!("has group/other permission bits (mode {mode:04o}); expected 0700"),
-        ));
-    }
-    Ok(())
+    private_dir_decision(metadata.uid(), metadata.mode(), euid)
+        .map_err(|violation| private_dir_violation(input, component, violation))
 }
 
 /// The ancestor invariant: every ancestor of a private root must be owned by root or euid and
@@ -175,25 +200,8 @@ fn validate_private_ancestor(
             "is not a directory",
         ));
     }
-    let owner = metadata.uid();
-    let mode = metadata.mode() & 0o7777;
-    if owner != euid && owner != 0 {
-        return Err(private_dir_violation(
-            input,
-            component,
-            format!("is owned by uid {owner}, not euid {euid} or root"),
-        ));
-    }
-    if mode & 0o022 != 0 && mode & 0o1000 == 0 {
-        return Err(private_dir_violation(
-            input,
-            component,
-            format!(
-                "has group/other write permission bits without sticky protection (mode {mode:04o})"
-            ),
-        ));
-    }
-    Ok(())
+    ancestor_decision(metadata.uid(), metadata.mode(), euid)
+        .map_err(|violation| private_dir_violation(input, component, violation))
 }
 
 #[cfg(unix)]

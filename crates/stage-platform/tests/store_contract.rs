@@ -303,3 +303,67 @@ fn accepted_private_root_has_only_trusted_non_writable_ancestors() {
     }
     cleanup(&root);
 }
+
+#[test]
+fn real_layout_decisions_accept_xdg_home_and_sticky_tmp() {
+    use std::os::unix::fs::MetadataExt;
+
+    fn create_with_mode(path: &Path, mode: u32) {
+        fs::create_dir(path).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+    fn mode_of(path: &Path) -> u32 {
+        fs::metadata(path).unwrap().mode() & 0o7777
+    }
+
+    let root = temp_root("real-layouts");
+    let euid = stage_platform::unix::current_uid().unwrap();
+
+    // Linux XDG_RUNTIME_DIR-style /run/user/<uid> 0700 under root-owned 0755 ancestors.
+    let run = root.join("run");
+    let run_user = run.join("user");
+    let run_uid = run_user.join("501");
+    create_with_mode(&run, 0o755);
+    create_with_mode(&run_user, 0o755);
+    create_with_mode(&run_uid, 0o700);
+    assert!(store::private_ancestor_allowed(0, mode_of(&run), euid));
+    assert!(store::private_ancestor_allowed(0, mode_of(&run_user), euid));
+    assert!(store::private_dir_allowed(euid, mode_of(&run_uid), euid));
+    store::verify_private_dir(&run_uid).unwrap();
+
+    // Home directory 0755 owned by euid under a root-owned parent directory.
+    let home_parent = root.join("home");
+    let home = home_parent.join("alice");
+    let local = home.join(".local");
+    let state = local.join("state");
+    let stage_dir = state.join("stage");
+    create_with_mode(&home_parent, 0o755);
+    create_with_mode(&home, 0o755);
+    create_with_mode(&local, 0o755);
+    create_with_mode(&state, 0o755);
+    create_with_mode(&stage_dir, 0o700);
+    assert!(store::private_ancestor_allowed(
+        0,
+        mode_of(&home_parent),
+        euid
+    ));
+    assert!(store::private_ancestor_allowed(euid, mode_of(&home), euid));
+    assert!(store::private_ancestor_allowed(euid, mode_of(&local), euid));
+    assert!(store::private_ancestor_allowed(euid, mode_of(&state), euid));
+    assert!(store::private_dir_allowed(euid, mode_of(&stage_dir), euid));
+    store::verify_private_dir(&stage_dir).unwrap();
+
+    // macOS-style sticky /private/tmp/stage-<uid> with a root-owned sticky shared parent.
+    let tmp = root.join("private-tmp");
+    let stage_uid = tmp.join("stage-501");
+    create_with_mode(&tmp, 0o1777);
+    create_with_mode(&stage_uid, 0o700);
+    assert!(store::private_ancestor_allowed(0, mode_of(&tmp), euid));
+    assert!(store::private_dir_allowed(euid, mode_of(&stage_uid), euid));
+    store::verify_private_dir(&stage_uid).unwrap();
+
+    assert!(!store::private_ancestor_allowed(euid, 0o775, euid));
+    assert!(!store::private_ancestor_allowed(1, 0o1777, euid));
+    assert!(!store::private_dir_allowed(euid, 0o755, euid));
+    cleanup(&root);
+}
