@@ -26,7 +26,7 @@ use stage_core::error::{
     Remediation, RemediationStep, RunContext, StageError,
 };
 use stage_core::events::{append_event, events_path, read_events, EventCategory};
-use stage_core::evidence::{list_evidence, Bundle, EvidenceKind};
+use stage_core::evidence::Bundle;
 use stage_core::export::{build_export_bundle, write_export_bundle};
 use stage_core::guard::Mode;
 use stage_core::helper::{plan_helper_op, HelperOp};
@@ -1141,16 +1141,33 @@ fn real_main(cli: &Cli) -> Result<i32> {
         stage,
         test,
         format,
-        follow: _,
+        follow,
         limit,
     } = &cli.cmd
     {
-        let component = component.as_deref().unwrap_or("daemon");
+        if *follow {
+            let error = StageError::new(
+                ErrorCode::RequestInvalid,
+                Phase::Parse,
+                "logs --follow is not implemented; use `stage events --follow` for live events",
+            );
+            let envelope = failure_envelope("stage.logs", None, vec![error], None);
+            return Ok(print_envelope(cli, &envelope, |_| String::new()));
+        }
+        let component = component
+            .as_deref()
+            .unwrap_or(stage_core::api::DEFAULT_LOG_COMPONENT);
         if component == "daemon" {
             let state_root = stage_engine::roots::EngineRoots::from_env().state_root;
             let path = state_root.join("logs").join("daemon.ndjson");
-            let lines = stage_platform::evidence_ops::read_ndjson_tail(&path, limit.unwrap_or(50))
-                .unwrap_or_default();
+            let lines =
+                match stage_platform::evidence_ops::read_ndjson_tail(&path, limit.unwrap_or(50)) {
+                    Ok(lines) => lines,
+                    Err(error) => {
+                        let envelope = failure_envelope("stage.logs", None, vec![error], None);
+                        return Ok(print_envelope(cli, &envelope, |_| String::new()));
+                    }
+                };
             let ctx = deterministic_ctx("stage.logs", None);
             let value = json!({
                 "schema_version": 1,

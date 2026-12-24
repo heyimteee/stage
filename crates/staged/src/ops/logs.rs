@@ -4,7 +4,7 @@ pub(crate) fn handle_metrics(
     inner: &Arc<DaemonInner>,
     request: &RpcRequest,
 ) -> Result<ErrorEnvelope, StageError> {
-    let snapshot = inner.metrics_snapshot();
+    let snapshot = inner.metrics_snapshot()?;
     Ok(inner.success_envelope("daemon.metrics", request, None, snapshot))
 }
 
@@ -12,11 +12,22 @@ pub(crate) fn handle_logs_tail(
     inner: &Arc<DaemonInner>,
     request: &RpcRequest,
 ) -> Result<ErrorEnvelope, StageError> {
+    if request
+        .params
+        .get("follow")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return Err(request_error(
+            ErrorCode::RequestInvalid,
+            "logs --follow is not implemented; use `stage events --follow` for live events",
+        ));
+    }
     let component = request
         .params
         .get("component")
         .and_then(Value::as_str)
-        .unwrap_or("run");
+        .unwrap_or(api::DEFAULT_LOG_COMPONENT);
     let limit = request
         .params
         .get("limit")

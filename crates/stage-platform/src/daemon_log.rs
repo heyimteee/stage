@@ -44,27 +44,62 @@ impl DaemonLog {
         "daemon."
     }
 
-    fn archives(&self) -> Vec<PathBuf> {
-        let Ok(entries) = fs::read_dir(&self.root) else {
-            return Vec::new();
+    fn archives(&self) -> Result<Vec<PathBuf>, StageError> {
+        let entries = match fs::read_dir(&self.root) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => {
+                return Err(log_error(format!(
+                    "read daemon log directory {}: {error}",
+                    self.root.display()
+                )))
+            }
         };
-        let mut files: Vec<PathBuf> = entries
-            .flatten()
-            .map(|entry| entry.path())
-            .filter(|path| {
-                path.is_file()
-                    && path != &self.path()
-                    && path
-                        .file_name()
-                        .map(|name| {
-                            let name = name.to_string_lossy();
-                            name.starts_with("daemon.") && name.ends_with(".ndjson")
-                        })
-                        .unwrap_or(false)
-            })
-            .collect();
+        let mut files: Vec<PathBuf> = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|error| {
+                log_error(format!(
+                    "read daemon log directory {}: {error}",
+                    self.root.display()
+                ))
+            })?;
+            let path = entry.path();
+            if path == self.path() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !(name.starts_with("daemon.") && name.ends_with(".ndjson")) {
+                continue;
+            }
+            let meta = fs::symlink_metadata(&path).map_err(|error| {
+                log_error(format!("stat daemon log {}: {error}", path.display()))
+            })?;
+            if meta.file_type().is_symlink() {
+                return Err(log_error(format!(
+                    "daemon log archive {} is a symlink",
+                    path.display()
+                )));
+            }
+            if meta.is_file() {
+                files.push(path);
+            }
+        }
         files.sort();
-        files
+        Ok(files)
+    }
+
+    fn next_archive_sequence(&self, archives: &[PathBuf]) -> u32 {
+        archives
+            .iter()
+            .filter_map(|path| {
+                let name = path.file_name()?.to_string_lossy();
+                let rest = name.strip_prefix("daemon.")?.strip_suffix(".ndjson")?;
+                let (_, sequence) = rest.rsplit_once('-')?;
+                sequence.parse::<u32>().ok()
+            })
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -95,7 +130,16 @@ impl DaemonLog {
             .map_err(|error| log_error(format!("serialize daemon log: {error}")))?;
         line.push('\n');
         let active = self.path();
-        let current_size = fs::metadata(&active).map(|meta| meta.len()).unwrap_or(0);
+        let current_size = match fs::metadata(&active) {
+            Ok(meta) => meta.len(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
+            Err(error) => {
+                return Err(log_error(format!(
+                    "stat daemon log {}: {error}",
+                    active.display()
+                )))
+            }
+        };
         if current_size > 0 && current_size.saturating_add(line.len() as u64) > self.max_bytes {
             self.rotate(now_unix)?;
         }
@@ -107,15 +151,44 @@ impl DaemonLog {
 
     fn rotate(&self, now_unix: u64) -> Result<(), StageError> {
         let active = self.path();
-        if !active.is_file() {
+        let active_meta = match fs::symlink_metadata(&active) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => {
+                return Err(log_error(format!(
+                    "stat daemon log {}: {error}",
+                    active.display()
+                )))
+            }
+        };
+        if !active_meta.is_file() || active_meta.file_type().is_symlink() {
             return Ok(());
         }
-        let archives = self.archives();
-        let sequence = archives.len() + 1;
-        let name = format!("daemon.{now_unix}-{sequence:04}.ndjson");
-        let target = self.root.join(name);
+        let archives = self.archives()?;
+        let mut sequence = self.next_archive_sequence(&archives);
+        let target = loop {
+            let name = format!("daemon.{now_unix}-{sequence:04}.ndjson");
+            let candidate = self.root.join(name);
+            match fs::symlink_metadata(&candidate) {
+                Ok(_) => {
+                    sequence = sequence.checked_add(1).ok_or_else(|| {
+                        log_error(format!(
+                            "daemon log archive sequence exhausted in {}",
+                            self.root.display()
+                        ))
+                    })?;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => break candidate,
+                Err(error) => {
+                    return Err(log_error(format!(
+                        "stat daemon log archive {}: {error}",
+                        candidate.display()
+                    )))
+                }
+            }
+        };
         store::rename_file(&active, &target)?;
-        let mut all = self.archives();
+        let mut all = self.archives()?;
         all.sort();
         while all.len() > self.max_files {
             let oldest = all.remove(0);
@@ -127,7 +200,7 @@ impl DaemonLog {
     /// Read a bounded tail across the active log and newest archives (redacted again at read).
     pub fn tail(&self, max_lines: usize) -> Result<Vec<Value>, StageError> {
         let max_lines = max_lines.clamp(1, 1000);
-        let mut paths = self.archives();
+        let mut paths = self.archives()?;
         paths.push(self.path());
         let mut lines: Vec<String> = Vec::new();
         for path in paths {

@@ -1,11 +1,13 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use stage_platform::daemon_log::DaemonLog;
+use std::cell::Cell;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
-static LIVE_ROOTS: AtomicU64 = AtomicU64::new(0);
+thread_local! {
+    static LIVE_ROOTS: Cell<u64> = const { Cell::new(0) };
+}
 
 struct TempRoot {
     path: PathBuf,
@@ -23,7 +25,7 @@ impl Drop for TempRoot {
         if self.path.exists() {
             cleanup(&self.path);
         }
-        LIVE_ROOTS.fetch_sub(1, Ordering::SeqCst);
+        LIVE_ROOTS.with(|count| count.set(count.get().saturating_sub(1)));
     }
 }
 
@@ -37,7 +39,7 @@ fn temp_root(name: &str) -> TempRoot {
         std::process::id()
     ));
     fs::create_dir_all(&root).unwrap();
-    LIVE_ROOTS.fetch_add(1, Ordering::SeqCst);
+    LIVE_ROOTS.with(|count| count.set(count.get() + 1));
     TempRoot { path: root }
 }
 
@@ -126,5 +128,64 @@ fn structured_ndjson_logs_rotate_boundedly_and_redact_at_write_and_read() {
         assert!(!text.contains(&user_path));
     }
     drop(root);
-    assert_eq!(LIVE_ROOTS.load(Ordering::SeqCst), 0, "leaked log test root");
+    assert_eq!(LIVE_ROOTS.with(Cell::get), 0, "leaked log test root");
+}
+
+#[test]
+fn rotation_never_overwrites_colliding_archive_names() {
+    let root = temp_root("collision");
+    let logs = root.join("logs");
+    fs::create_dir_all(&logs).unwrap();
+    let colliding = logs.join("daemon.100-0001.ndjson");
+    fs::write(&colliding, "{\"sentinel\":true}\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&colliding, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let log = DaemonLog::new(&root, 1024, 8);
+    for index in 0..6 {
+        log.record(
+            100,
+            "info",
+            "daemon",
+            "matrix.collision",
+            None,
+            None,
+            None,
+            &format!("collision line {index} {}", "x".repeat(420)),
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        fs::read_to_string(&colliding).unwrap(),
+        "{\"sentinel\":true}\n",
+        "colliding archive was overwritten"
+    );
+    let files = log_files(&root);
+    let names: Vec<String> = files
+        .iter()
+        .filter_map(|path| path.file_name())
+        .map(|name| name.to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        names.iter().any(|name| name == "daemon.ndjson"),
+        "{names:?}"
+    );
+    assert!(
+        names
+            .iter()
+            .any(|name| name != "daemon.ndjson" && name.starts_with("daemon.100-")),
+        "{names:?}"
+    );
+    let unique: std::collections::BTreeSet<&String> = names.iter().collect();
+    assert_eq!(
+        unique.len(),
+        names.len(),
+        "duplicate archive names: {names:?}"
+    );
+    let tail = log.tail(20).unwrap();
+    assert!(tail.len() >= 6, "rotation lost lines: {}", tail.len());
+    drop(root);
+    assert_eq!(LIVE_ROOTS.with(Cell::get), 0, "leaked log test root");
 }

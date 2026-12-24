@@ -803,6 +803,8 @@ const LEASE_ACQUIRE_SCHEMA: &str = r#"{
   }
 }"#;
 
+pub const DEFAULT_LOG_COMPONENT: &str = "daemon";
+
 pub const OPERATIONS: &[OperationDescriptor] = &[
     OperationDescriptor {
         name: "modes.list",
