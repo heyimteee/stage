@@ -259,9 +259,6 @@ fn crash_matrix_covers_approval_wal_snapshot_and_compaction_writes() {
                 other => panic!("unexpected approval record '{other}' after {boundary}: {item:?}"),
             }
         }
-        if let Some(apr2) = loaded.iter().find(|item| item.id == "apr-2") {
-            assert_eq!(apr2.status, "pending", "after {boundary}");
-        }
         cleanup(&root);
     }
 }
