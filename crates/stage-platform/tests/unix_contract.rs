@@ -21,7 +21,7 @@ fn peer_auth_accepts_only_same_uid_and_reads_real_socket_credentials() {
 
 #[test]
 fn private_secret_requires_nofollow_owner_and_no_group_other_bits() {
-    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::os::unix::fs::{symlink, PermissionsExt};
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
 

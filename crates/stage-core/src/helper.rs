@@ -381,8 +381,9 @@ pub fn valid_approval_digest(digest: &str) -> bool {
 
 /// Canonical binding digest for one typed operation (normalized args + policy digest).
 pub fn helper_op_binding_digest(op: &HelperOp) -> Result<String> {
-    let normalized = serde_json::to_string(op)
-        .map_err(|error| Error::Command(format!("serialize helper op for binding digest: {error}")))?;
+    let normalized = serde_json::to_string(op).map_err(|error| {
+        Error::Command(format!("serialize helper op for binding digest: {error}"))
+    })?;
     Ok(crate::evidence_v2::sha256_hex(
         format!("{normalized}\n{}", helper_policy_digest()).as_bytes(),
     ))
@@ -1388,8 +1389,7 @@ fn build_helper_plan(
         ),
     };
 
-    let details =
-        helper_actions_with_context(&op, baseline, state_dir, observed_disabled)?;
+    let details = helper_actions_with_context(&op, baseline, state_dir, observed_disabled)?;
     Ok(HelperPlan {
         op,
         approval_id,
@@ -1571,10 +1571,9 @@ pub fn helper_actions_with_context(
                 .push(internal_action("verify-session-logged-out", &session_args));
             let mut quarantine_root_args = flag_pair("--path", quarantine_root_text.clone());
             quarantine_root_args.extend(flag_pair("--owner-uid", "0"));
-            details.commands.push(internal_action(
-                "ensure-private-dir",
-                &quarantine_root_args,
-            ));
+            details
+                .commands
+                .push(internal_action("ensure-private-dir", &quarantine_root_args));
             let mut quarantine_dir_args = flag_pair("--path", quarantine_dir_text.clone());
             quarantine_dir_args.extend(flag_pair("--owner-uid", "0"));
             details.commands.push(internal_action(
@@ -1593,9 +1592,10 @@ pub fn helper_actions_with_context(
                 .push(internal_action("ensure-private-dir", &staging_root_args));
             let mut staging_dir_args = flag_pair("--path", staging_dir_text.clone());
             staging_dir_args.extend(flag_pair("--owner-uid", "0"));
-            details
-                .commands
-                .push(internal_action("create-fresh-private-dir", &staging_dir_args));
+            details.commands.push(internal_action(
+                "create-fresh-private-dir",
+                &staging_dir_args,
+            ));
             details.commands.push(internal_action(
                 "verify-root-trusted-dir",
                 &flag_pair("--path", golden.clone()),
@@ -2146,7 +2146,9 @@ mod tests {
             .details
             .commands
             .iter()
-            .position(|argv| argv.iter().any(|arg| arg == &home) && argv.iter().any(|arg| arg.ends_with("/home")))
+            .position(|argv| {
+                argv.iter().any(|arg| arg == &home) && argv.iter().any(|arg| arg.ends_with("/home"))
+            })
             .expect("home rename into quarantine");
         let copy = plan
             .details
@@ -2291,18 +2293,30 @@ mod tests {
             String::from("/bin/launchctl"),
             String::from("disable"),
         ]);
-        assert_ne!(base, helper_approval_digest(&op, &changed_commands).expect("digest"));
+        assert_ne!(
+            base,
+            helper_approval_digest(&op, &changed_commands).expect("digest")
+        );
         let mut changed_files = plan.details.clone();
         changed_files
             .files
             .push(String::from("/Library/Application Support/Stage/changed"));
-        assert_ne!(base, helper_approval_digest(&op, &changed_files).expect("digest"));
+        assert_ne!(
+            base,
+            helper_approval_digest(&op, &changed_files).expect("digest")
+        );
         let mut changed_targets = plan.details.clone();
         changed_targets
             .launchd_labels
             .push(String::from("gui/502/changed"));
-        assert_ne!(base, helper_approval_digest(&op, &changed_targets).expect("digest"));
-        assert_eq!(base, helper_approval_digest(&op, &plan.details).expect("digest"));
+        assert_ne!(
+            base,
+            helper_approval_digest(&op, &changed_targets).expect("digest")
+        );
+        assert_eq!(
+            base,
+            helper_approval_digest(&op, &plan.details).expect("digest")
+        );
     }
 
     #[test]
@@ -2395,7 +2409,9 @@ mod tests {
             "{action:?}"
         );
         assert!(
-            action.windows(2).any(|pair| pair[0] == "--" && pair[1] == "/usr/bin/sqlite3"),
+            action
+                .windows(2)
+                .any(|pair| pair[0] == "--" && pair[1] == "/usr/bin/sqlite3"),
             "{action:?}"
         );
         assert!(action

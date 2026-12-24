@@ -813,7 +813,8 @@ fn approve_digest_store_is_bound_single_use_and_plan_describes_password_gate() {
         uid: 503,
     };
     let preview = stage_core::helper::preview_helper_op(remove.clone(), 1_000, None).unwrap();
-    let pending = stage_core::helper::HelperApprovalRequest::from_plan(&remove, &preview, 1_000).expect("pending");
+    let pending = stage_core::helper::HelperApprovalRequest::from_plan(&remove, &preview, 1_000)
+        .expect("pending");
     let digest = pending.digest.clone();
     let store_path = state_dir.join("helper-approvals.json");
     use std::os::unix::fs::PermissionsExt as _;
@@ -874,7 +875,8 @@ fn approve_loads_pending_plan_requires_tty_digest_and_consumes_pending() {
         admin: true,
     };
     let preview = stage_core::helper::preview_helper_op(op.clone(), 1_000, None).unwrap();
-    let pending = stage_core::helper::HelperApprovalRequest::from_plan(&op, &preview, 1_000).expect("pending");
+    let pending = stage_core::helper::HelperApprovalRequest::from_plan(&op, &preview, 1_000)
+        .expect("pending");
     let digest = pending.digest.clone();
     let store_path = state_dir.join("helper-approvals.json");
     let store = stage_core::helper::HelperApprovalStore {
@@ -977,7 +979,8 @@ fn approve_refuses_tampered_stored_summary_effects_argv_or_expiry() {
         admin: true,
     };
     let preview = stage_core::helper::preview_helper_op(op.clone(), 1_000, None).unwrap();
-    let pending = stage_core::helper::HelperApprovalRequest::from_plan(&op, &preview, 1_000).expect("pending");
+    let pending = stage_core::helper::HelperApprovalRequest::from_plan(&op, &preview, 1_000)
+        .expect("pending");
     let digest = pending.digest.clone();
     let store_path = state_dir.join("helper-approvals.json");
     for (name, mutate) in [
@@ -1049,7 +1052,8 @@ fn approve_flocks_store_across_root_read_modify_write_and_never_unlinks_lock() {
         uid: 503,
     };
     let plan = stage_core::helper::preview_helper_op(op.clone(), 1_000, None).unwrap();
-    let pending = stage_core::helper::HelperApprovalRequest::from_plan(&op, &plan, 1_000).expect("pending");
+    let pending =
+        stage_core::helper::HelperApprovalRequest::from_plan(&op, &plan, 1_000).expect("pending");
     let digest = pending.digest.clone();
     let store_path = state_dir.join("helper-approvals.json");
     let store = stage_core::helper::HelperApprovalStore {

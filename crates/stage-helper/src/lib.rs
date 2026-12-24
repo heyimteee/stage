@@ -15,11 +15,11 @@ use serde_json::json;
 use stage_core::error::{ErrorCode, StageError};
 use stage_core::helper::{
     ensure_protected_labels_enabled, helper_actions_with_context, helper_approval_digest,
-    helper_is_mutating, helper_op_account, helper_op_binding_digest, helper_op_kind,
-    helper_op_uid, helper_policy_digest, helper_requires_approval,
-    preview_helper_op_with_context, ConsoleIdentity, HelperApprovalRequest, HelperApprovalStore,
-    HelperBaselineRecord, HelperChannelAction, HelperChannelRequest, HelperChannelResponse,
-    HelperOp, HelperPlan, HelperReceipt, HELPER_INTERNAL_PROGRAM,
+    helper_is_mutating, helper_op_account, helper_op_binding_digest, helper_op_kind, helper_op_uid,
+    helper_policy_digest, helper_requires_approval, preview_helper_op_with_context,
+    ConsoleIdentity, HelperApprovalRequest, HelperApprovalStore, HelperBaselineRecord,
+    HelperChannelAction, HelperChannelRequest, HelperChannelResponse, HelperOp, HelperPlan,
+    HelperReceipt, HELPER_INTERNAL_PROGRAM,
 };
 use stage_macos::process::{CommandOutput, ProcessRunner};
 
@@ -1112,9 +1112,9 @@ fn execute_home_reset(
             match verb {
                 "verify-session-logged-out" => {
                     let flags = internal_flags(argv, &["--uid", "--account"])?;
-                    let uid = flags[0].parse::<u32>().map_err(|_| {
-                        refusal(format!("invalid uid in helper action: {argv:?}"))
-                    })?;
+                    let uid = flags[0]
+                        .parse::<u32>()
+                        .map_err(|_| refusal(format!("invalid uid in helper action: {argv:?}")))?;
                     verify_session_logged_out(host, uid, &flags[1])?;
                     outputs.push(format!("verified session logged out for uid {uid}"));
                 }
@@ -1146,9 +1146,9 @@ fn execute_home_reset(
                 }
                 "chown-tree-no-follow" => {
                     let flags = internal_flags(argv, &["--path", "--uid", "--group"])?;
-                    let uid = flags[1].parse::<u32>().map_err(|_| {
-                        refusal(format!("invalid uid in helper action: {argv:?}"))
-                    })?;
+                    let uid = flags[1]
+                        .parse::<u32>()
+                        .map_err(|_| refusal(format!("invalid uid in helper action: {argv:?}")))?;
                     let gid = stage_platform::unix::group_gid(&flags[2]).map_err(stage_failure)?;
                     fs.chown_tree_no_follow(Path::new(&flags[0]), uid, gid)?;
                     outputs.push(format!(
@@ -1227,14 +1227,7 @@ pub fn execute_channel_op(
     state_dir: &Path,
     now_unix: u64,
 ) -> Result<(Vec<String>, String)> {
-    execute_channel_op_inner(
-        host,
-        op,
-        plan,
-        state_dir,
-        now_unix,
-        &SystemHomeResetFs,
-    )
+    execute_channel_op_inner(host, op, plan, state_dir, now_unix, &SystemHomeResetFs)
 }
 
 /// Test-only executor entry point that injects a fake filesystem seam; the same action loop,

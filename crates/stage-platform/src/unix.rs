@@ -184,9 +184,8 @@ pub fn read_private_secret_file(
     use std::io::Read;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
-    let flags = nix::fcntl::OFlag::O_RDONLY
-        | nix::fcntl::OFlag::O_CLOEXEC
-        | nix::fcntl::OFlag::O_NOFOLLOW;
+    let flags =
+        nix::fcntl::OFlag::O_RDONLY | nix::fcntl::OFlag::O_CLOEXEC | nix::fcntl::OFlag::O_NOFOLLOW;
     let fd = nix::fcntl::open(path, flags, nix::sys::stat::Mode::empty()).map_err(|error| {
         StageError::new(
             ErrorCode::ConfigSecretMissing,
@@ -250,4 +249,3 @@ pub fn read_private_secret_file(
         )
     })
 }
-

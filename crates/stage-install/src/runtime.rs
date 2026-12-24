@@ -541,16 +541,14 @@ fn load_pending_approval_request_locked(
         )
         .with_details(serde_json::json!({"reason": "pending_approval_expired"})));
     }
-    let expected_digest =
-        stage_core::helper::helper_approval_digest(&request.op, &request.effects).map_err(
-            |error| {
-                StageError::new(
-                    ErrorCode::HarnessInternalError,
-                    Phase::Preflight,
-                    format!("compute pending approval digest: {error}"),
-                )
-            },
-        )?;
+    let expected_digest = stage_core::helper::helper_approval_digest(&request.op, &request.effects)
+        .map_err(|error| {
+            StageError::new(
+                ErrorCode::HarnessInternalError,
+                Phase::Preflight,
+                format!("compute pending approval digest: {error}"),
+            )
+        })?;
     if request.digest != expected_digest {
         return Err(StageError::new(
             ErrorCode::PolicyApprovalRequired,

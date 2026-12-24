@@ -42,14 +42,18 @@ fn private_dirs_reject_existing_fresh_paths_and_symlinked_components() {
 
     let fresh = quarantine.join("case-1");
     secure_fs::create_fresh_private_dir(&fresh, uid).expect("create fresh");
-    let error = secure_fs::create_fresh_private_dir(&fresh, uid).expect_err("fresh refuses existing");
+    let error =
+        secure_fs::create_fresh_private_dir(&fresh, uid).expect_err("fresh refuses existing");
     assert!(error.message.contains("File exists"), "{error:?}");
 
     let link = root.join("linked-state");
     symlink(&state, &link).expect("symlink dir");
     let error = secure_fs::open_dir_path_nofollow(&link.join("quarantine"))
         .expect_err("symlink component must be refused");
-    assert!(error.message.contains("symlink") || error.message.contains("Not a directory"), "{error:?}");
+    assert!(
+        error.message.contains("symlink") || error.message.contains("Not a directory"),
+        "{error:?}"
+    );
     cleanup(&root);
 }
 
@@ -59,7 +63,8 @@ fn chown_tree_no_follow_never_follows_symlinks_and_refuses_hardlinks() {
     let uid = stage_platform::unix::current_uid().unwrap();
     let target = root.join("outside-target");
     std::fs::write(&target, b"root target").expect("write target");
-    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o4755)).expect("chmod target");
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o4755))
+        .expect("chmod target");
     let gid = std::fs::metadata(&target).expect("metadata target").gid();
 
     let tree = root.join("staging");
@@ -71,14 +76,29 @@ fn chown_tree_no_follow_never_follows_symlinks_and_refuses_hardlinks() {
     secure_fs::chown_tree_no_follow(&tree, uid, gid).expect("chown tree");
     let (owner, _, _) = secure_fs::lstat_identity(&tree).expect("lstat tree");
     assert_eq!(owner, uid);
-    let target_mode = std::fs::metadata(&target).expect("target metadata").permissions().mode() & 0o7777;
-    assert_eq!(target_mode, 0o4755, "chown walk must not follow the symlink to its target");
+    let target_mode = std::fs::metadata(&target)
+        .expect("target metadata")
+        .permissions()
+        .mode()
+        & 0o7777;
+    assert_eq!(
+        target_mode, 0o4755,
+        "chown walk must not follow the symlink to its target"
+    );
     let link_meta = std::fs::symlink_metadata(tree.join("link")).expect("lstat link");
     assert!(link_meta.file_type().is_symlink());
-    assert_eq!(link_meta.uid(), uid, "symlink itself may be lchowned without following");
+    assert_eq!(
+        link_meta.uid(),
+        uid,
+        "symlink itself may be lchowned without following"
+    );
 
     secure_fs::chmod_dir_no_follow(&tree, 0o750).expect("chmod top dir");
-    let tree_mode = std::fs::metadata(&tree).expect("tree metadata").permissions().mode() & 0o777;
+    let tree_mode = std::fs::metadata(&tree)
+        .expect("tree metadata")
+        .permissions()
+        .mode()
+        & 0o777;
     assert_eq!(tree_mode, 0o750);
     let nested_mode = std::fs::metadata(tree.join("nested"))
         .expect("nested metadata")

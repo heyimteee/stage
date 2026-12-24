@@ -190,27 +190,39 @@ pub struct TestConfig {
 "#;
     let findings = match_production_test_seams(path, text);
     assert!(
-        findings.iter().any(|finding| finding.contains("with_server_uid")),
+        findings
+            .iter()
+            .any(|finding| finding.contains("with_server_uid")),
         "cfg(not(test)) still carries test token in its cfg and must not exempt: {findings:?}"
     );
     assert!(
-        findings.iter().any(|finding| finding.contains("with_server_uid_any")),
+        findings
+            .iter()
+            .any(|finding| finding.contains("with_server_uid_any")),
         "cfg(any(test, unix)) is true on unix production builds and must not exempt: {findings:?}"
     );
     assert!(
-        !findings.iter().any(|finding| finding.contains("with_server_uid_all")),
+        !findings
+            .iter()
+            .any(|finding| finding.contains("with_server_uid_all")),
         "all(test, unix) is test-only: {findings:?}"
     );
     assert!(
-        !findings.iter().any(|finding| finding.contains("with_server_uid_feature")),
+        !findings
+            .iter()
+            .any(|finding| finding.contains("with_server_uid_feature")),
         "feature test-seams is test-only: {findings:?}"
     );
     assert!(
-        !findings.iter().any(|finding| finding.contains("with_expected_server_uid_for_tests")),
+        !findings
+            .iter()
+            .any(|finding| finding.contains("with_expected_server_uid_for_tests")),
         "cfg(test) is test-only: {findings:?}"
     );
     assert!(
-        !findings.iter().any(|finding| finding.contains("trusted_root")),
+        !findings
+            .iter()
+            .any(|finding| finding.contains("trusted_root")),
         "test-seams-gated fields are test-only: {findings:?}"
     );
 
@@ -224,11 +236,11 @@ pub struct TestConfig {
         "pub fn add_seam() {}",
         "pub struct Settings { pub uid: u32 }",
     ] {
-        let findings = match_production_test_seams(
-            "crates/stage-helper/src/lib.rs",
-            name,
+        let findings = match_production_test_seams("crates/stage-helper/src/lib.rs", name);
+        assert!(
+            !findings.is_empty(),
+            "security crate item must be flagged: {name}"
         );
-        assert!(!findings.is_empty(), "security crate item must be flagged: {name}");
     }
     assert!(
         match_production_test_seams("crates/demo/src/lib.rs", "pub fn with_server_uid() {}")

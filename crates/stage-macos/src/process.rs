@@ -164,7 +164,6 @@ fn read_pipe(pipe: Option<impl Read>) -> std::io::Result<String> {
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::SystemProcessRunner;

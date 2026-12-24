@@ -852,7 +852,9 @@ impl HelperHost for FakeHost {
             }
         }
         if program == "/bin/ps" {
-            return Ok(CommandOutput::succeed("0 /sbin/init\n501 /System/Library/CoreServices/loginwindow\n"));
+            return Ok(CommandOutput::succeed(
+                "0 /sbin/init\n501 /System/Library/CoreServices/loginwindow\n",
+            ));
         }
         if program == "/usr/bin/dscl" {
             if argv.iter().any(|arg| arg == "-list") {
@@ -908,10 +910,10 @@ impl HelperHost for FakeHost {
     ) -> anyhow::Result<CommandOutput> {
         self.commands.lock().unwrap().push(argv.to_vec());
         if let Some(events) = &self.events {
-            events.lock().unwrap().push(format!(
-                "run-as-uid:{uid}:{gid}:{}",
-                argv.join(" ")
-            ));
+            events
+                .lock()
+                .unwrap()
+                .push(format!("run-as-uid:{uid}:{gid}:{}", argv.join(" ")));
         }
         Ok(CommandOutput::succeed(""))
     }
@@ -1184,7 +1186,8 @@ fn channel_never_approves_and_executes_only_with_bound_single_use_approval() {
     };
     let other_preview =
         stage_core::helper::preview_helper_op(other_op.clone(), 1_000, None).unwrap();
-    store.records[0].op_digest = helper_approval_digest(&other_op, &other_preview.details).expect("digest");
+    store.records[0].op_digest =
+        helper_approval_digest(&other_op, &other_preview.details).expect("digest");
     std::fs::write(&store_path, serde_json::to_string_pretty(&store).unwrap()).unwrap();
     let mismatch = handle_channel_request(
         request(HelperChannelAction::Execute {
@@ -1251,7 +1254,8 @@ fn channel_create_admin_grant_requires_approval_root_and_verifies_admin() {
         schema_version: 1,
         records: vec![HelperApprovalRecord {
             id: String::from("apr-admin"),
-            op_digest: helper_approval_digest(&create_admin, &create_admin_preview.details).expect("digest"),
+            op_digest: helper_approval_digest(&create_admin, &create_admin_preview.details)
+                .expect("digest"),
             policy_digest: helper_policy_digest(),
             summary: String::from("approved admin grant"),
             approved_by_uid: 1000,
@@ -1585,9 +1589,7 @@ fn bounded_channel_reads_reject_oversize_and_socket_is_owner_only() {
 
 #[test]
 fn every_op_rendered_actions_equal_executor_commands_and_approval_render() {
-    use stage_core::helper::{
-        HelperApprovalRequest, HelperBaselineRecord,
-    };
+    use stage_core::helper::{HelperApprovalRequest, HelperBaselineRecord};
 
     let account = String::from("stageaccount");
     let uid = 502u32;
@@ -1754,15 +1756,8 @@ fn every_op_rendered_actions_equal_executor_commands_and_approval_render() {
             .unwrap();
         }
         let fake_fs = FakeHomeResetFs::default();
-        stage_helper::execute_channel_op_with_fs(
-            &host,
-            &op,
-            &plan,
-            &state_dir,
-            now,
-            &fake_fs,
-        )
-        .unwrap_or_else(|error| panic!("execute {op:?}: {error:#}"));
+        stage_helper::execute_channel_op_with_fs(&host, &op, &plan, &state_dir, now, &fake_fs)
+            .unwrap_or_else(|error| panic!("execute {op:?}: {error:#}"));
         let executed = host.commands();
         if matches!(op, HelperOp::ResetHomeFromGolden { .. }) {
             let fs_events = fake_fs.events.lock().unwrap().clone();
@@ -1771,7 +1766,9 @@ fn every_op_rendered_actions_equal_executor_commands_and_approval_render() {
                 "{fs_events:?}"
             );
             assert!(
-                executed.iter().any(|argv| argv.first().map(String::as_str) == Some("/usr/bin/ditto")),
+                executed
+                    .iter()
+                    .any(|argv| argv.first().map(String::as_str) == Some("/usr/bin/ditto")),
                 "{executed:?}"
             );
             assert!(
@@ -1949,7 +1946,8 @@ fn changed_action_builder_output_refuses_existing_approval() {
         admin: true,
     };
     let plan = stage_core::helper::preview_helper_op(op.clone(), 1_000, None).unwrap();
-    let request = stage_core::helper::HelperApprovalRequest::from_plan(&op, &plan, 1_000).expect("pending");
+    let request =
+        stage_core::helper::HelperApprovalRequest::from_plan(&op, &plan, 1_000).expect("pending");
     let mut store = HelperApprovalStore {
         schema_version: 1,
         records: vec![HelperApprovalRecord {
@@ -2002,12 +2000,9 @@ fn helper_plan_and_execute_work_over_inprocess_channel_without_spawning_server()
     cleanup(&root);
 }
 
-
 #[test]
 fn home_reset_executor_runs_exact_canonical_order_and_never_touches_planted_old_home_entries() {
-    use stage_core::helper::{
-        preview_helper_op_with_context, HelperOp, HELPER_INTERNAL_PROGRAM,
-    };
+    use stage_core::helper::{preview_helper_op_with_context, HelperOp, HELPER_INTERNAL_PROGRAM};
 
     let root = short_root("reset-order");
     let state_dir = root.join("state");
@@ -2021,15 +2016,8 @@ fn home_reset_executor_runs_exact_canonical_order_and_never_touches_planted_old_
         uid: 502,
         golden_home_tag: String::from("golden-1"),
     };
-    let plan = preview_helper_op_with_context(
-        op.clone(),
-        1_000,
-        None,
-        None,
-        &state_dir,
-        None,
-    )
-    .expect("plan");
+    let plan = preview_helper_op_with_context(op.clone(), 1_000, None, None, &state_dir, None)
+        .expect("plan");
     let events = std::sync::Arc::new(Mutex::new(Vec::new()));
     let host = FakeHost::new(true, 0).with_events(events.clone());
     host.add_account("stageaccount", 502, false);
@@ -2103,13 +2091,13 @@ fn home_reset_executor_runs_exact_canonical_order_and_never_touches_planted_old_
     assert!(chown < install, "{actual:?}");
     assert!(install < delete, "{actual:?}");
     assert!(
-        !actual.iter().any(|event| event.starts_with("fs:chmod")
-            && event.contains(&old_home)),
+        !actual
+            .iter()
+            .any(|event| event.starts_with("fs:chmod") && event.contains(&old_home)),
         "{actual:?}"
     );
     cleanup(&root);
 }
-
 
 #[test]
 fn seed_tcc_executor_drops_to_stage_uid_and_rejects_root_inner_program() {
@@ -2162,16 +2150,18 @@ fn seed_tcc_executor_drops_to_stage_uid_and_rejects_root_inner_program() {
         )
         .unwrap();
         let mut store = stage_core::helper::HelperApprovalStore::default();
-        store.records.push(stage_core::helper::HelperApprovalRecord {
-            id: String::from("apr-tcc"),
-            op_digest: approval_request.digest.clone(),
-            policy_digest: stage_core::helper::helper_policy_digest(),
-            summary: approval_request.summary.clone(),
-            approved_by_uid: 1000,
-            created_at_unix: 900,
-            expires_at_unix: 2_000,
-            used_at_unix: None,
-        });
+        store
+            .records
+            .push(stage_core::helper::HelperApprovalRecord {
+                id: String::from("apr-tcc"),
+                op_digest: approval_request.digest.clone(),
+                policy_digest: stage_core::helper::helper_policy_digest(),
+                summary: approval_request.summary.clone(),
+                approved_by_uid: 1000,
+                created_at_unix: 900,
+                expires_at_unix: 2_000,
+                used_at_unix: None,
+            });
         std::fs::write(
             config.state_dir.join("helper-approvals.json"),
             serde_json::to_string_pretty(&store).unwrap(),
@@ -2195,9 +2185,7 @@ fn seed_tcc_executor_drops_to_stage_uid_and_rejects_root_inner_program() {
     // A tampered action list naming a different executable is refused before spawn.
     let mut tampered = plan.clone();
     for argv in &mut tampered.details.commands {
-        if argv.first().map(String::as_str)
-            == Some(stage_core::helper::HELPER_INTERNAL_PROGRAM)
-        {
+        if argv.first().map(String::as_str) == Some(stage_core::helper::HELPER_INTERNAL_PROGRAM) {
             let program_index = argv
                 .iter()
                 .position(|arg| arg == "/usr/bin/sqlite3")

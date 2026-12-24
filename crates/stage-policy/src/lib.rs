@@ -1154,7 +1154,10 @@ impl<'a> ProductionTestSeamScanner<'a> {
             };
             let name = ident.to_string();
             if security_expectation_override_name(self.path, &name, true) {
-                self.push("public-security-expectation-override", &field_item(container, &name));
+                self.push(
+                    "public-security-expectation-override",
+                    &field_item(container, &name),
+                );
             }
         }
     }
