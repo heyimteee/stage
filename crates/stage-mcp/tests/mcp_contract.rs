@@ -177,6 +177,7 @@ tests:
 
 #[test]
 fn mcp_stdio_initialize_tools_pagination_schemas_annotations_and_exclusions() {
+    let _watchdog = stage_test_support::test_watchdog!();
     let mut h = start_mcp("conformance");
     let init = h.request(
         1,
@@ -306,6 +307,7 @@ fn mcp_stdio_initialize_tools_pagination_schemas_annotations_and_exclusions() {
 
 #[test]
 fn mcp_tools_call_shared_envelopes_managed_run_and_structured_errors() {
+    let _watchdog = stage_test_support::test_watchdog!();
     let mut h = start_mcp("tools");
     h.request(
         1,

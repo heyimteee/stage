@@ -674,20 +674,13 @@ fn server_close_marks_viewer_dead() {
     .expect("connect");
     assert_eq!(viewer.size(), (u32::from(W), u32::from(H)));
 
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while viewer.is_alive() {
-        assert!(
-            Instant::now() < deadline,
-            "viewer still alive after server close"
-        );
-        thread::yield_now();
-    }
-
-    match viewer.capture(Duration::from_millis(500)) {
+    // capture blocks on the viewer condvar and wakes when the reader thread marks it dead.
+    match viewer.capture(Duration::from_secs(30)) {
         Err(Error::Closed) => {}
         Err(other) => panic!("expected Closed, got {other:?}"),
         Ok(_) => panic!("expected Closed from capture, got a frame"),
     }
+    assert!(!viewer.is_alive(), "viewer must be dead after server close");
     match viewer.keepalive() {
         Err(Error::Closed) => {}
         other => panic!("expected Closed from keepalive, got {other:?}"),

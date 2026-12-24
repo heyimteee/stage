@@ -241,6 +241,7 @@ tests:
 
 #[test]
 fn modes_json_reports_closed_catalog_metadata_availability_and_reasons() {
+    let _watchdog = stage_test_support::test_watchdog!();
     let root = temp_root("modes");
     let (code, value, stdout, _) = run(&root, &["modes", "--json"]);
     assert_eq!(code, 0);
@@ -477,6 +478,7 @@ fn modes_json_reports_closed_catalog_metadata_availability_and_reasons() {
 
 #[test]
 fn modes_json_sources_app_cooperation_from_manifest_and_probes_read_only() {
+    let _watchdog = stage_test_support::test_watchdog!();
     let root = temp_root("modes-coop");
     fs::create_dir_all(root.join("App.app")).expect("bundle");
     fs::create_dir_all(root.join("tests")).expect("tests");
@@ -558,6 +560,7 @@ tests:
 
 #[test]
 fn validate_and_plan_invalid_manifest_report_all_diagnostics_sorted_in_envelope_exit_2() {
+    let _watchdog = stage_test_support::test_watchdog!();
     let root = temp_root("invalid");
     fs::write(
         root.join("Stagefile.yaml"),
@@ -648,6 +651,7 @@ tests:
 
 #[test]
 fn validate_is_deterministic_and_contains_no_host_paths() {
+    let _watchdog = stage_test_support::test_watchdog!();
     let root = temp_root("validate-ok");
     write_fixture(&root);
     fs::write(root.join("Stagefile.yaml"), valid_yaml()).expect("manifest");
@@ -674,6 +678,7 @@ fn validate_is_deterministic_and_contains_no_host_paths() {
 
 #[test]
 fn plan_lock_frozen_probe_and_hashing_are_deterministic() {
+    let _watchdog = stage_test_support::test_watchdog!();
     let root = temp_root("plan");
     write_fixture(&root);
     fs::write(root.join("Stagefile.yaml"), valid_yaml()).expect("manifest");
@@ -775,6 +780,7 @@ fn plan_lock_frozen_probe_and_hashing_are_deterministic() {
 
 #[test]
 fn plan_refuses_missing_capabilities_exit_7_and_incompatible_options_exit_2() {
+    let _watchdog = stage_test_support::test_watchdog!();
     let root = temp_root("refusals");
     write_fixture(&root);
     fs::write(
@@ -932,6 +938,7 @@ tests:
 
 #[test]
 fn doctor_json_is_deterministic_read_only_and_redacted() {
+    let _watchdog = stage_test_support::test_watchdog!();
     let root = temp_root("doctor");
     let before: Vec<_> = fs::read_dir(&root)
         .unwrap()
@@ -1052,6 +1059,7 @@ fn doctor_json_is_deterministic_read_only_and_redacted() {
 
 #[test]
 fn validate_envelope_redacts_host_paths_from_manifest_diagnostics() {
+    let _watchdog = stage_test_support::test_watchdog!();
     let root = temp_root("redact");
     let absolute_script = root.join("secret-script.sh");
     fs::write(&absolute_script, "#!/bin/sh\n").expect("script");
@@ -1074,6 +1082,7 @@ fn validate_envelope_redacts_host_paths_from_manifest_diagnostics() {
 
 #[test]
 fn validate_and_plan_accept_explicit_file_path() {
+    let _watchdog = stage_test_support::test_watchdog!();
     let root = temp_root("explicit");
     write_fixture(&root);
     let manifest = root.join("CustomStagefile.yaml");
@@ -1104,6 +1113,7 @@ fn validate_and_plan_accept_explicit_file_path() {
 
 #[test]
 fn lock_then_frozen_plan_agrees_for_every_override_kind() {
+    let _watchdog = stage_test_support::test_watchdog!();
     let yaml = r#"
 version: 1
 name: demo
@@ -1192,6 +1202,7 @@ tests:
 
 #[test]
 fn json_parse_error_redacts_foreign_path_argument() {
+    let _watchdog = stage_test_support::test_watchdog!();
     let root = temp_root("parse-redact");
     let foreign = format!("/{}/{}/secret.yaml", "Users", "foreign-reviewer");
     let output = Command::new(binary())
@@ -1221,6 +1232,7 @@ fn json_parse_error_redacts_foreign_path_argument() {
 
 #[test]
 fn validate_diagnostics_do_not_echo_foreign_absolute_path() {
+    let _watchdog = stage_test_support::test_watchdog!();
     let root = temp_root("diag-redact");
     let foreign = format!("/{}/{}/secret.sh", "Users", "foreign-reviewer");
     fs::write(
@@ -1242,6 +1254,7 @@ fn validate_diagnostics_do_not_echo_foreign_absolute_path() {
 
 #[test]
 fn usage_errors_with_json_use_canonical_envelope_and_exit_2() {
+    let _watchdog = stage_test_support::test_watchdog!();
     let root = temp_root("usage");
     let output = Command::new(binary())
         .args(["--json", "plan", "--not-a-flag"])
@@ -1262,6 +1275,7 @@ fn usage_errors_with_json_use_canonical_envelope_and_exit_2() {
 
 #[test]
 fn plan_mode_metadata_uses_non_default_manifest_environment() {
+    let _watchdog = stage_test_support::test_watchdog!();
     let root = temp_root("meta-env");
     write_fixture(&root);
     fs::write(
@@ -1291,6 +1305,7 @@ tests:
 
 #[test]
 fn doctor_pins_all_v0_check_ids() {
+    let _watchdog = stage_test_support::test_watchdog!();
     let root = temp_root("doctor-v0-ids");
     let config_path = root.join("stage.toml");
     fs::write(
@@ -1349,6 +1364,7 @@ enabled = false
 
 #[test]
 fn doctor_folds_v0_readonly_checks_with_details() {
+    let _watchdog = stage_test_support::test_watchdog!();
     let root = temp_root("doctor-v0");
     let config_path = root.join("stage.toml");
     let evidence_root = root.join("evidence");
@@ -1428,6 +1444,7 @@ enabled = false
 
 #[test]
 fn existing_v0_profile_commands_still_work() {
+    let _watchdog = stage_test_support::test_watchdog!();
     let root = temp_root("v0");
     let output = Command::new(binary())
         .args(["--json", "profile", "catalog"])

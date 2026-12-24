@@ -4454,7 +4454,11 @@ pub fn serve_subscription(inner: &Arc<DaemonInner>, stream: &mut UnixStream, req
     struct SubscriptionGuard<'a>(&'a Arc<DaemonInner>);
     impl Drop for SubscriptionGuard<'_> {
         fn drop(&mut self) {
+            let (lock, cond) = &self.0.subscriptions_changed;
+            let guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             self.0.subscriptions.fetch_sub(1, Ordering::SeqCst);
+            drop(guard);
+            cond.notify_all();
         }
     }
     let _guard = SubscriptionGuard(inner);

@@ -276,3 +276,124 @@ mod tests {
         assert!(!path.exists(), "guard must remove root when a test panics");
     }
 }
+
+/// Fails a stuck test loudly instead of hanging the binary.
+///
+/// Arm one at the top of any test that spawns children or blocks on IPC. If it is not dropped
+/// within `limit_secs`, the watchdog kills every tracked child, prints which test hung and
+/// exits the whole test binary with status 101.
+pub struct Watchdog {
+    state: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    children: Arc<std::sync::Mutex<Vec<u32>>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+/// Default bound for a single contract test; generous so loaded CI hosts never trip it.
+pub const DEFAULT_TEST_WATCHDOG_SECS: u64 = 300;
+
+#[macro_export]
+macro_rules! test_watchdog {
+    () => {
+        $crate::watchdog(
+            concat!(module_path!(), " (", file!(), ":", line!(), ")"),
+            $crate::DEFAULT_TEST_WATCHDOG_SECS,
+        )
+    };
+}
+
+pub fn watchdog(label: &str, limit_secs: u64) -> Watchdog {
+    watchdog_with(label, limit_secs, |label, limit_secs| {
+        eprintln!(
+            "WATCHDOG: test {label} exceeded {limit_secs}s; killing tracked children and aborting"
+        );
+        std::process::exit(101);
+    })
+}
+
+/// Same as [`watchdog`] with an injectable expiry action (used to test the watchdog itself).
+pub fn watchdog_with(
+    label: &str,
+    limit_secs: u64,
+    on_expiry: impl FnOnce(&str, u64) + Send + 'static,
+) -> Watchdog {
+    let state = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    let children: Arc<std::sync::Mutex<Vec<u32>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let thread_state = Arc::clone(&state);
+    let thread_children = Arc::clone(&children);
+    let label = label.to_owned();
+    let thread = std::thread::Builder::new()
+        .name(String::from("test-watchdog"))
+        .spawn(move || {
+            let (lock, cvar) = &*thread_state;
+            let guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+            let (done, _timeout) = cvar
+                .wait_timeout_while(guard, std::time::Duration::from_secs(limit_secs), |done| {
+                    !*done
+                })
+                .unwrap_or_else(|p| p.into_inner());
+            if *done {
+                return;
+            }
+            drop(done);
+            let pids = thread_children
+                .lock()
+                .map(|pids| pids.clone())
+                .unwrap_or_default();
+            for pid in pids {
+                drop(
+                    std::process::Command::new("kill")
+                        .args(["-KILL", &pid.to_string()])
+                        .status(),
+                );
+            }
+            on_expiry(&label, limit_secs);
+        })
+        .ok();
+    Watchdog {
+        state,
+        children,
+        thread,
+    }
+}
+
+impl Watchdog {
+    /// Registers a spawned child to be killed if the watchdog fires.
+    pub fn track_child(&self, pid: u32) {
+        self.children
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(pid);
+    }
+}
+
+impl Drop for Watchdog {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.state;
+        *lock.lock().unwrap_or_else(|p| p.into_inner()) = true;
+        cvar.notify_all();
+        if let Some(thread) = self.thread.take() {
+            drop(thread.join());
+        }
+    }
+}
+
+#[cfg(test)]
+mod watchdog_tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    #[test]
+    fn watchdog_fires_with_label_when_not_dropped_and_stays_quiet_when_dropped() {
+        let (tx, rx) = mpsc::channel();
+        let held = watchdog_with("stuck-test", 0, move |label, secs| {
+            tx.send((label.to_owned(), secs)).unwrap();
+        });
+        let (label, secs) = rx.recv().unwrap();
+        assert_eq!((label.as_str(), secs), ("stuck-test", 0));
+        drop(held);
+        let (tx2, rx2) = mpsc::channel::<()>();
+        let quiet = watchdog_with("fine-test", 600, move |_, _| tx2.send(()).unwrap());
+        drop(quiet);
+        assert!(rx2.recv().is_err(), "dropped watchdog must never fire");
+    }
+}

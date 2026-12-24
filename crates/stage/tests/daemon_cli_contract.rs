@@ -138,6 +138,7 @@ tests:
 
 #[test]
 fn cli_json_and_ndjson_share_daemon_envelopes_and_canonical_exit_codes() {
+    let _watchdog = stage_test_support::test_watchdog!();
     let h = start("envelopes");
     let modes = parse_envelope(&run_cli(&h.root, &["modes", "--json"]).1);
     assert_eq!(modes["ok"], true, "{modes}");
@@ -333,6 +334,7 @@ tests:
 
 #[test]
 fn cli_lifecycle_capture_input_and_approval_commands_route_through_daemon() {
+    let _watchdog = stage_test_support::test_watchdog!();
     let h = start("ops");
     let up = parse_envelope(
         &run_cli(
@@ -402,6 +404,7 @@ fn cli_lifecycle_capture_input_and_approval_commands_route_through_daemon() {
 
 #[test]
 fn cli_down_and_reset_without_stage_attach_client_cwd_manifest() {
+    let _watchdog = stage_test_support::test_watchdog!();
     let h = start("cwd-manifest");
     let project = h.root.join("project");
     let (_stagefile, _counter) = write_fixture(&project, 0);

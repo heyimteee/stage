@@ -114,6 +114,7 @@ pub struct DaemonInner {
     pub connections: AtomicUsize,
     pub in_flight: AtomicUsize,
     pub subscriptions: AtomicUsize,
+    pub subscriptions_changed: (Mutex<()>, Condvar),
     pub inflight_mutations: Mutex<BTreeSet<String>>,
     pub inflight_cond: Condvar,
     pub input_times: Mutex<VecDeque<u64>>,
@@ -275,6 +276,7 @@ impl Daemon {
             connections: AtomicUsize::new(0),
             in_flight: AtomicUsize::new(0),
             subscriptions: AtomicUsize::new(0),
+            subscriptions_changed: (Mutex::new(()), Condvar::new()),
             inflight_mutations: Mutex::new(BTreeSet::new()),
             inflight_cond: Condvar::new(),
             input_times: Mutex::new(VecDeque::new()),
@@ -939,6 +941,18 @@ fn blank_request(op: &str) -> RpcRequest {
 }
 
 impl DaemonInner {
+    /// Blocks until no subscription is active. Wakes on every subscription release; callers
+    /// bound the wait externally (test watchdog) rather than polling.
+    pub fn wait_subscriptions_idle(&self) {
+        let (lock, cond) = &self.subscriptions_changed;
+        let mut guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        while self.subscriptions.load(Ordering::SeqCst) != 0 {
+            guard = cond
+                .wait(guard)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+    }
+
     pub fn now(&self) -> u64 {
         self.clock.now_unix()
     }

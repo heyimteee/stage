@@ -6,4 +6,6 @@ disallowed-methods = [
     { path = "std::thread::sleep", reason = "do not use wall-clock sleeps; synchronize on observable events. Genuine production backoff/polling or process-liveness tests need a narrow #[expect(clippy::disallowed_methods, reason = \"...\")]." },
     { path = "std::sync::mpsc::Receiver::recv_timeout", reason = "do not wait on timeout channels as sleeps; synchronize on observable events or use a protocol event." },
     { path = "std::sync::mpsc::Receiver::recv_deadline", reason = "do not wait on timeout channels as sleeps; synchronize on observable events or use a protocol event." },
+    { path = "std::thread::yield_now", reason = "do not busy-spin; block on a pipe/condvar/protocol event." },
+    { path = "std::hint::spin_loop", reason = "do not busy-spin; block on a pipe/condvar/protocol event." },
 ]

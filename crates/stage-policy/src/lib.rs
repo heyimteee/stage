@@ -195,7 +195,7 @@ pub const RULES: &[Rule] = &[
     },
     Rule {
         id: "test-sleep-sync",
-        description: "tests must not use recv_timeout/recv_deadline waits as disguised sleeps",
+        description: "tests must not use recv_timeout/recv_deadline waits or yield_now/spin_loop busy-spins as disguised sleeps",
         include_policy_crate: false,
         matcher: rule_test_sleep_sync,
     },
@@ -3111,7 +3111,11 @@ fn rule_test_socket_timeouts(_repo: &Repo, file: &RepoFile) -> Vec<String> {
 }
 
 fn rule_test_sleep_sync(_repo: &Repo, file: &RepoFile) -> Vec<String> {
-    find_test_method_calls(file, &["recv_timeout", "recv_deadline"], no_test_helper)
+    find_test_method_calls(
+        file,
+        &["recv_timeout", "recv_deadline", "yield_now", "spin_loop"],
+        no_test_helper,
+    )
 }
 
 fn runtime_helper_output(expr: &syn::Expr) -> bool {
@@ -4351,6 +4355,17 @@ mod test_hygiene_policy_tests {
             rule_test_sleep_sync(&repo, &late),
             vec![String::from("recv_timeout")],
             "recv_timeout on a test channel must be flagged as a disguised sleep"
+        );
+        let spin = RepoFile {
+            path: String::from("crates/foo/tests/contract.rs"),
+            text: String::from(
+                "fn wait(path: &Path) { while !path.exists() { std::thread::yield_now(); std::hint::spin_loop(); } }",
+            ),
+        };
+        assert_eq!(
+            rule_test_sleep_sync(&repo, &spin),
+            vec![String::from("spin_loop"), String::from("yield_now")],
+            "yield_now/spin_loop busy-spin polling in tests must be flagged"
         );
         let module = RepoFile {
             path: String::from("crates/foo/src/lib.rs"),

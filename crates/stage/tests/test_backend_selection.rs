@@ -54,6 +54,7 @@ fn run(root: &stage_test_support::ShortTempRoot, args: &[&str]) -> (i32, Value, 
 #[cfg(not(feature = "fake-backend"))]
 #[test]
 fn stage_test_fails_closed_without_an_explicit_compiled_backend() {
+    let _watchdog = stage_test_support::test_watchdog!();
     let root = temp_root("fail-closed");
     for args in [
         vec!["test", "--mode", "twin", "--json"],

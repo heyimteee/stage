@@ -11,6 +11,7 @@
 use serde_json::Value;
 use stage_core::evidence_v2::{verify_bundle, RunResult};
 use std::fs;
+use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -160,6 +161,7 @@ fn write_success_scripts(env: &Env) {
 
 #[test]
 fn stage_test_mode_twin_json_runs_managed_lifecycle_seals_evidence_and_redacts() {
+    let _watchdog = stage_test_support::test_watchdog!();
     let env = Env::new("success");
     env.write_stagefile(success_yaml());
     write_success_scripts(&env);
@@ -294,6 +296,7 @@ fn stage_test_mode_twin_json_runs_managed_lifecycle_seals_evidence_and_redacts()
 
 #[test]
 fn stage_test_product_failure_timeout_capability_refusal_and_cancel_map_to_contract_exits() {
+    let _watchdog = stage_test_support::test_watchdog!();
     let env = Env::new("failures");
     env.write_stagefile(success_yaml());
     env.write_script(
@@ -381,7 +384,10 @@ tests:
     assert!(!env.root.runtime_dir().join("stage/locks").exists());
 
     let env = Env::new("cancel");
-    let pid_file = env.root.join("child.pid");
+    // Every process of the run inherits fd 3; EOF on this FIFO means all of them are gone.
+    let alive_fifo = env.root.join("alive.pipe");
+    let mkfifo = Command::new("mkfifo").arg(&alive_fifo).status().unwrap();
+    assert!(mkfifo.success(), "mkfifo failed");
     env.write_stagefile(&format!(
         r#"
 version: 1
@@ -391,7 +397,7 @@ modes:
   default: twin
 environment:
   env:
-    PID_FILE: {}
+    ALIVE_FILE: {}
 hooks:
   teardown:
     - name: after-cancel
@@ -402,11 +408,11 @@ tests:
     run: ./tests/long.sh
     timeout: 30s
 "#,
-        pid_file.to_string_lossy()
+        alive_fifo.to_string_lossy()
     ));
     env.write_script(
         "tests/long.sh",
-        "#!/bin/sh\nset -eu\nsleep 30 &\necho $! > \"$PID_FILE\"\nprintf 'ready\\n' > \"$PID_FILE.ready\"\nwait\n",
+        "#!/bin/sh\nset -eu\nexec 3> \"$ALIVE_FILE\"\nsleep 30 &\nwait\n",
     );
     env.write_script(
         "scripts/teardown.sh",
@@ -418,17 +424,8 @@ tests:
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let ready = pid_file.with_extension("pid.ready");
-    {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        while !ready.exists() {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "test process did not signal ready"
-            );
-            std::thread::yield_now();
-        }
-    }
+    // Opening for read rendezvouses with the script opening fd 3, i.e. the run is live.
+    let mut alive = fs::File::open(&alive_fifo).unwrap();
     let status = Command::new("kill")
         .arg("-INT")
         .arg(child.id().to_string())
@@ -459,24 +456,18 @@ tests:
     assert_eq!(verified.result, RunResult::Cancelled);
     let logs = all_text_under(&bundle_path.join("logs"));
     assert!(logs.contains("teardown-ran"));
-    if let Ok(text) = fs::read_to_string(&pid_file) {
-        if let Ok(pid) = text.trim().parse::<u32>() {
-            use stage_engine::platform::{ProcessProbe, SystemProcessProbe};
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-            while SystemProcessProbe.alive(pid) {
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "cancelled child process survived"
-                );
-                std::thread::yield_now();
-            }
-        }
-    }
+    let mut rest = Vec::new();
+    alive.read_to_end(&mut rest).unwrap();
+    assert!(
+        rest.is_empty(),
+        "cancelled run processes must all be gone (EOF)"
+    );
     assert!(!env.evidence_root().join("host.lease.json").exists());
 }
 
 #[test]
 fn stage_test_fake_backend_rejects_non_twin_mode_explicitly() {
+    let _watchdog = stage_test_support::test_watchdog!();
     let env = Env::new("fake-shadow");
     env.write_stagefile(
         r#"
