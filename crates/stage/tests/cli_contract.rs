@@ -9,37 +9,15 @@
 
 use serde_json::Value;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
-
-static COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn binary() -> &'static str {
     env!("CARGO_BIN_EXE_stage")
 }
 
-fn safe_temp_base() -> PathBuf {
-    if cfg!(target_os = "macos") {
-        PathBuf::from("/private/tmp")
-    } else {
-        PathBuf::from("/tmp")
-    }
-}
-
-fn temp_root(name: &str) -> PathBuf {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_nanos())
-        .unwrap_or(0);
-    let seq = COUNTER.fetch_add(1, Ordering::SeqCst);
-    let root = safe_temp_base().join(format!(
-        "stage-cli-{name}-{}-{nanos}-{seq}",
-        std::process::id()
-    ));
-    fs::create_dir_all(&root).expect("temp root");
-    root
+fn temp_root(_name: &str) -> stage_test_support::ShortTempRoot {
+    stage_test_support::short_temp_root().expect("short temp root")
 }
 
 fn cleanup(root: &Path) {
@@ -50,7 +28,11 @@ fn cleanup(root: &Path) {
     let _ = fs::remove_dir_all(root);
 }
 
-fn run_with_env(root: &Path, args: &[&str], envs: &[(&str, &str)]) -> (i32, Value, String, String) {
+fn run_with_env(
+    root: &stage_test_support::ShortTempRoot,
+    args: &[&str],
+    envs: &[(&str, &str)],
+) -> (i32, Value, String, String) {
     let config_missing = root.join("no-config.toml");
     let mut command = Command::new(binary());
     command
@@ -58,7 +40,7 @@ fn run_with_env(root: &Path, args: &[&str], envs: &[(&str, &str)]) -> (i32, Valu
         .current_dir(root)
         .env("HOME", root)
         .env("XDG_CONFIG_HOME", root.join("config"))
-        .env("XDG_RUNTIME_DIR", root.join("run"))
+        .env("XDG_RUNTIME_DIR", root.runtime_dir())
         .env("XDG_STATE_HOME", root.join("state"))
         .env("XDG_CACHE_HOME", root.join("cache"))
         .env("STAGE_CONFIG", &config_missing)
@@ -77,7 +59,7 @@ fn run_with_env(root: &Path, args: &[&str], envs: &[(&str, &str)]) -> (i32, Valu
     (output.status.code().unwrap_or(-1), json, stdout, stderr)
 }
 
-fn run(root: &Path, args: &[&str]) -> (i32, Value, String, String) {
+fn run(root: &stage_test_support::ShortTempRoot, args: &[&str]) -> (i32, Value, String, String) {
     run_with_env(root, args, &[])
 }
 

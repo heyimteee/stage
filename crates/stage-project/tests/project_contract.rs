@@ -17,25 +17,10 @@ use stage_project::{
     read_lockfile, write_lockfile,
 };
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::path::Path;
 
-static COUNTER: AtomicU64 = AtomicU64::new(0);
-
-fn temp_root(name: &str) -> PathBuf {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_nanos())
-        .unwrap_or(0);
-    let seq = COUNTER.fetch_add(1, Ordering::SeqCst);
-    let root = std::env::temp_dir().join(format!(
-        "stage-project-{name}-{}-{nanos}-{seq}",
-        std::process::id()
-    ));
-    fs::create_dir_all(&root).expect("temp root");
-    // Discovery reports canonical paths; on macOS the temp dir lives behind the /var symlink.
-    fs::canonicalize(&root).expect("canonical temp root")
+fn temp_root(_name: &str) -> stage_test_support::ShortTempRoot {
+    stage_test_support::short_temp_root().expect("short temp root")
 }
 
 fn cleanup(root: &Path) {

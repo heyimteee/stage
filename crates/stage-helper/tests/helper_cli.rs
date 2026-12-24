@@ -25,30 +25,8 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-fn safe_temp_base() -> PathBuf {
-    if cfg!(target_os = "macos") {
-        PathBuf::from("/private/tmp")
-    } else {
-        PathBuf::from("/tmp")
-    }
-}
-
-fn temp_root(name: &str) -> PathBuf {
-    let root = safe_temp_base().join(format!(
-        "stage-helper-test-{name}-{}-{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|duration| duration.as_nanos())
-            .unwrap_or(0)
-    ));
-    std::fs::create_dir_all(&root).expect("temp dir");
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))
-            .expect("private temp root");
-    }
-    root
+fn temp_root(_name: &str) -> stage_test_support::ShortTempRoot {
+    stage_test_support::short_temp_root().expect("short temp root")
 }
 
 fn cleanup(root: &Path) {

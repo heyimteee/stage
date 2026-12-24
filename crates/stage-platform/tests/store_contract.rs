@@ -9,25 +9,10 @@
 use stage_platform::store;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-fn safe_temp_base() -> PathBuf {
-    if cfg!(target_os = "macos") {
-        PathBuf::from("/private/tmp")
-    } else {
-        PathBuf::from("/tmp")
-    }
-}
-
-fn temp_root(name: &str) -> PathBuf {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let root = safe_temp_base().join(format!("stage-store-{name}-{}-{nanos}", std::process::id()));
-    fs::create_dir_all(&root).unwrap();
-    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
-    root
+fn temp_root(_name: &str) -> stage_test_support::ShortTempRoot {
+    stage_test_support::short_temp_root().unwrap()
 }
 
 fn cleanup(root: &Path) {

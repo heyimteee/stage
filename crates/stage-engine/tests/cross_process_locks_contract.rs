@@ -11,7 +11,6 @@ use stage_engine::locks::{HostLease, StageLock};
 use stage_engine::platform::ProcessProbe;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 struct Probe;
 
@@ -21,31 +20,8 @@ impl ProcessProbe for Probe {
     }
 }
 
-fn safe_temp_base() -> PathBuf {
-    if cfg!(target_os = "macos") {
-        PathBuf::from("/private/tmp")
-    } else {
-        PathBuf::from("/tmp")
-    }
-}
-
-fn temp_root(name: &str) -> PathBuf {
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let seq = COUNTER.fetch_add(1, Ordering::SeqCst);
-    let root = safe_temp_base().join(format!(
-        "stage-locks-{name}-{}-{nanos}-{seq}",
-        std::process::id()
-    ));
-    fs::create_dir_all(&root).unwrap();
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
-    }
-    root
+fn temp_root(_name: &str) -> stage_test_support::ShortTempRoot {
+    stage_test_support::short_temp_root().unwrap()
 }
 
 #[test]

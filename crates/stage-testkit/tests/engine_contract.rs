@@ -21,16 +21,6 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-static COUNTER: AtomicU64 = AtomicU64::new(0);
-
-fn safe_temp_base() -> PathBuf {
-    if cfg!(target_os = "macos") {
-        PathBuf::from("/private/tmp")
-    } else {
-        PathBuf::from("/tmp")
-    }
-}
-
 fn create_private_dir_all(path: impl AsRef<Path>) {
     let path = path.as_ref();
     let mut missing = Vec::new();
@@ -48,22 +38,8 @@ fn create_private_dir_all(path: impl AsRef<Path>) {
     }
 }
 
-fn temp_root(name: &str) -> PathBuf {
-    let seq = COUNTER.fetch_add(1, Ordering::SeqCst);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let root = safe_temp_base().join(format!(
-        "stage-engine-{name}-{}-{nanos}-{seq}",
-        std::process::id()
-    ));
-    create_private_dir_all(&root);
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
-    }
-    root
+fn temp_root(_name: &str) -> stage_test_support::ShortTempRoot {
+    stage_test_support::short_temp_root().unwrap()
 }
 
 fn write_script(root: &Path, relative: &str, body: &str) {
@@ -390,7 +366,7 @@ fn project_with(
     name: &str,
     yaml: &str,
     scripts: &[(&str, &str)],
-) -> (PathBuf, PathBuf, LoadedStagefile) {
+) -> (stage_test_support::ShortTempRoot, PathBuf, LoadedStagefile) {
     let root = temp_root(name);
     let project = root.join("project");
     create_private_dir_all(&project);
@@ -2981,7 +2957,7 @@ fn crash_fixture(
     name: &str,
     now: u64,
 ) -> (
-    PathBuf,
+    stage_test_support::ShortTempRoot,
     EngineRoots,
     LoadedStagefile,
     stage_core::stagefile::Plan,
@@ -3916,7 +3892,7 @@ struct MatrixFixture {
     plan: stage_core::stagefile::Plan,
     platform: FakePlatform,
     run_id: String,
-    _root_guard: stage_testkit::TempRootGuard,
+    _root_guard: stage_test_support::ShortTempRoot,
 }
 
 fn matrix_fixture(scenario: MatrixScenario, now: u64, label: &str) -> MatrixFixture {
@@ -3926,15 +3902,15 @@ fn matrix_fixture(scenario: MatrixScenario, now: u64, label: &str) -> MatrixFixt
 fn matrix_fixture_tracked(
     scenario: MatrixScenario,
     now: u64,
-    label: &str,
+    _label: &str,
     tracker: Option<&Arc<std::sync::atomic::AtomicUsize>>,
 ) -> MatrixFixture {
     use stage_testkit::FakeFaults;
-    let root = temp_root(&format!("matrix-{}-{label}", scenario.name()));
     let root_guard = match tracker {
-        Some(tracker) => stage_testkit::TempRootGuard::tracked(root.clone(), Arc::clone(tracker)),
-        None => stage_testkit::TempRootGuard::new(root.clone()),
+        Some(tracker) => stage_test_support::short_temp_root_tracked(Arc::clone(tracker)).unwrap(),
+        None => stage_test_support::short_temp_root().unwrap(),
     };
+    let root = root_guard.path().to_path_buf();
     let project = root.join("project");
     create_private_dir_all(&project);
     copy_fixtures(&project);
@@ -5744,7 +5720,7 @@ fn generated_crash_matrix_covers_compaction_boundaries() {
         idempotency_ttl_secs: 86_400,
     };
     let build = |label: &str| -> (
-        PathBuf,
+        stage_test_support::ShortTempRoot,
         EngineRoots,
         LoadedStagefile,
         stage_core::stagefile::Plan,

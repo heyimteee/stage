@@ -373,15 +373,8 @@ mod tests {
         }
     }
 
-    fn temp_root(name: &str) -> std::path::PathBuf {
-        std::env::temp_dir().join(format!(
-            "stage-evidence-{name}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|value| value.as_nanos())
-                .unwrap_or(0)
-        ))
+    fn temp_root(_name: &str) -> stage_test_support::ShortTempRoot {
+        stage_test_support::short_temp_root().expect("short temp root")
     }
 
     fn write_file(path: &Path, value: &Value) {

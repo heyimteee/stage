@@ -21,6 +21,7 @@ use std::sync::Arc;
 
 struct McpHarness {
     root: PathBuf,
+    _root_guard: stage_test_support::ShortTempRoot,
     child: Child,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
@@ -34,7 +35,6 @@ impl Drop for McpHarness {
         if let Some(daemon) = self.daemon.take() {
             daemon.stop();
         }
-        stage_testkit::cleanup_temp_root(&self.root);
     }
 }
 
@@ -57,22 +57,9 @@ fn factory() -> staged::daemon::PlatformFactory {
     })
 }
 
-fn start_mcp(name: &str) -> McpHarness {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let base = if cfg!(target_os = "macos") {
-        PathBuf::from("/private/tmp")
-    } else {
-        PathBuf::from("/tmp")
-    };
-    let root = base.join(format!("sm-{name}-{}-{nanos}", std::process::id()));
-    fs::create_dir_all(&root).unwrap();
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
-    }
+fn start_mcp(_name: &str) -> McpHarness {
+    let root_guard = stage_test_support::short_temp_root().unwrap();
+    let root = root_guard.path().to_path_buf();
     let roots = EngineRoots::under(&root);
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let daemon = Daemon::new(roots, factory(), clock, DaemonConfig::default()).unwrap();
@@ -90,6 +77,7 @@ fn start_mcp(name: &str) -> McpHarness {
     let stdout = BufReader::new(child.stdout.take().unwrap());
     McpHarness {
         root,
+        _root_guard: root_guard,
         child,
         stdin,
         stdout,

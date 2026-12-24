@@ -483,20 +483,8 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::thread;
 
-    fn short_temp_root(prefix: &str) -> std::path::PathBuf {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|duration| duration.as_nanos())
-            .unwrap_or(0);
-        let base = std::env::temp_dir();
-        let base = if base.as_os_str().as_encoded_bytes().len() > 16 {
-            std::path::PathBuf::from("/tmp")
-        } else {
-            base
-        };
-        let root = base.join(format!("{prefix}-{}-{nanos}", std::process::id()));
-        std::fs::create_dir_all(&root).expect("temp dir");
-        root
+    fn short_temp_root(_prefix: &str) -> stage_test_support::ShortTempRoot {
+        stage_test_support::short_temp_root().expect("short temp root")
     }
 
     #[test]

@@ -10,26 +10,10 @@
 
 use serde_json::Value;
 use std::fs;
-use std::path::{Path, PathBuf};
 use std::process::Command;
 
-fn safe_temp_base() -> PathBuf {
-    if cfg!(target_os = "macos") {
-        PathBuf::from("/private/tmp")
-    } else {
-        PathBuf::from("/tmp")
-    }
-}
-
-fn temp_root(name: &str) -> PathBuf {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let root = safe_temp_base().join(format!(
-        "stage-backend-{name}-{}-{nanos}",
-        std::process::id()
-    ));
+fn temp_root(_name: &str) -> stage_test_support::ShortTempRoot {
+    let root = stage_test_support::short_temp_root().unwrap();
     fs::create_dir_all(root.join("project/tests")).unwrap();
     fs::create_dir_all(root.join("xdg/home")).unwrap();
     fs::write(
@@ -44,7 +28,7 @@ fn temp_root(name: &str) -> PathBuf {
     root
 }
 
-fn run(root: &Path, args: &[&str]) -> (i32, Value, String, String) {
+fn run(root: &stage_test_support::ShortTempRoot, args: &[&str]) -> (i32, Value, String, String) {
     let output = Command::new(env!("CARGO_BIN_EXE_stage"))
         .args(args)
         .current_dir(root.join("project"))
@@ -53,7 +37,7 @@ fn run(root: &Path, args: &[&str]) -> (i32, Value, String, String) {
         .env("XDG_STATE_HOME", root.join("xdg/state"))
         .env("XDG_DATA_HOME", root.join("xdg/data"))
         .env("XDG_CACHE_HOME", root.join("xdg/cache"))
-        .env("XDG_RUNTIME_DIR", root.join("xdg/runtime"))
+        .env("XDG_RUNTIME_DIR", root.runtime_dir())
         .env("STAGE_CONFIG", root.join("no-config.toml"))
         .env_remove("STAGE_FILE")
         .env_remove("STAGE_MODE")
@@ -89,7 +73,7 @@ fn stage_test_fails_closed_without_an_explicit_compiled_backend() {
         assert!(!evidence.join("staging").exists(), "args={args:?}");
         assert!(!evidence.join("host.lease.json").exists(), "args={args:?}");
         assert!(
-            !root.join("xdg/runtime/stage/locks").exists(),
+            !root.runtime_dir().join("stage/locks").exists(),
             "args={args:?}"
         );
         assert!(

@@ -11,7 +11,7 @@ use stage_core::error::{ErrorClass, ErrorCode};
 use stage_engine::locks::{HostLease, LockHolder, StageLock};
 use stage_engine::platform::ProcessProbe;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Mutex;
 
 #[derive(Default)]
@@ -31,26 +31,8 @@ impl ProcessProbe for Probe {
     }
 }
 
-fn safe_temp_base() -> PathBuf {
-    if cfg!(target_os = "macos") {
-        PathBuf::from("/private/tmp")
-    } else {
-        PathBuf::from("/tmp")
-    }
-}
-
-fn temp_root(name: &str) -> PathBuf {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let root = safe_temp_base().join(format!("stage-locks-{name}-{}-{nanos}", std::process::id()));
-    fs::create_dir_all(&root).unwrap();
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
-    }
-    root
+fn temp_root(_name: &str) -> stage_test_support::ShortTempRoot {
+    stage_test_support::short_temp_root().unwrap()
 }
 
 fn create_private_dir(path: &Path) {
@@ -340,7 +322,7 @@ fn concurrent_host_lease_and_stage_lock_acquire_have_single_winner() {
     assert_eq!(conflicts, contenders - 1, "{results:?}");
     assert!(!host_path.exists());
 
-    let stage_root = root.clone();
+    let stage_root = root.to_path_buf();
     let barrier = Arc::new(Barrier::new(contenders));
     let release = Arc::new(Barrier::new(2));
     let (sender, receiver) = std::sync::mpsc::channel();

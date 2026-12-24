@@ -200,6 +200,12 @@ pub const RULES: &[Rule] = &[
         matcher: rule_test_sleep_sync,
     },
     Rule {
+        id: "test-runtime-dir",
+        description: "test code sets XDG_RUNTIME_DIR only from the shared short runtime-root helper output",
+        include_policy_crate: false,
+        matcher: rule_test_runtime_dir,
+    },
+    Rule {
         id: "workspace-lints",
         description: "every workspace crate uses [lints] workspace = true",
         include_policy_crate: true,
@@ -1154,6 +1160,7 @@ fn rule_durable_writes(_repo: &Repo, file: &RepoFile) -> Vec<String> {
     if !file.path.starts_with("crates/")
         || !file.path.contains("/src/")
         || file.path.starts_with("crates/stage-testkit/")
+        || file.path.starts_with("crates/stage-test-support/")
     {
         return Vec::new();
     }
@@ -1913,6 +1920,7 @@ fn rule_private_dir_creation(_repo: &Repo, file: &RepoFile) -> Vec<String> {
     if !file.path.starts_with("crates/")
         || !file.path.contains("/src/")
         || file.path == "crates/stage-platform/src/store.rs"
+        || file.path.starts_with("crates/stage-test-support/")
     {
         return Vec::new();
     }
@@ -3087,6 +3095,131 @@ fn rule_test_sleep_sync(_repo: &Repo, file: &RepoFile) -> Vec<String> {
     find_test_method_calls(file, &["recv_timeout", "recv_deadline"], no_test_helper)
 }
 
+fn runtime_helper_output(expr: &syn::Expr) -> bool {
+    match expr {
+        syn::Expr::MethodCall(call) => call.method == "runtime_dir",
+        syn::Expr::Call(call) => {
+            let syn::Expr::Path(path) = call.func.as_ref() else {
+                return false;
+            };
+            path.path
+                .segments
+                .last()
+                .is_some_and(|segment| matches!(segment.ident.to_string().as_str(), "runtime_dir"))
+        }
+        syn::Expr::Reference(reference) => runtime_helper_output(&reference.expr),
+        syn::Expr::Group(group) => runtime_helper_output(&group.expr),
+        syn::Expr::Paren(paren) => runtime_helper_output(&paren.expr),
+        syn::Expr::Try(try_expr) => runtime_helper_output(&try_expr.expr),
+        _ => false,
+    }
+}
+
+fn runtime_dir_literal(expr: &syn::Expr) -> bool {
+    match expr {
+        syn::Expr::Lit(syn::ExprLit {
+            lit: syn::Lit::Str(text),
+            ..
+        }) => text.value() == "XDG_RUNTIME_DIR",
+        syn::Expr::Reference(reference) => runtime_dir_literal(&reference.expr),
+        syn::Expr::Group(group) => runtime_dir_literal(&group.expr),
+        syn::Expr::Paren(paren) => runtime_dir_literal(&paren.expr),
+        _ => false,
+    }
+}
+
+fn rule_test_runtime_dir(_repo: &Repo, file: &RepoFile) -> Vec<String> {
+    let Some(integration) = test_file_scope(&file.path) else {
+        return Vec::new();
+    };
+    if !file.text.contains("XDG_RUNTIME_DIR") {
+        return Vec::new();
+    }
+    let Ok(parsed) = syn::parse_file(&file.text) else {
+        return vec![String::from("parse-error")];
+    };
+    struct Finder<'a> {
+        findings: &'a mut BTreeSet<String>,
+    }
+    impl<'ast> syn::visit::Visit<'ast> for Finder<'_> {
+        fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
+            if node.method == "env"
+                && node.args.len() >= 2
+                && runtime_dir_literal(&node.args[0])
+                && !runtime_helper_output(&node.args[1])
+            {
+                self.findings.insert(String::from("env:XDG_RUNTIME_DIR"));
+            }
+            syn::visit::visit_expr_method_call(self, node);
+        }
+        fn visit_expr_call(&mut self, node: &'ast syn::ExprCall) {
+            if let syn::Expr::Path(path) = node.func.as_ref() {
+                if path
+                    .path
+                    .segments
+                    .last()
+                    .is_some_and(|segment| segment.ident == "set_var")
+                    && node.args.len() >= 2
+                    && runtime_dir_literal(&node.args[0])
+                {
+                    self.findings
+                        .insert(String::from("set_var:XDG_RUNTIME_DIR"));
+                }
+            }
+            syn::visit::visit_expr_call(self, node);
+        }
+    }
+    fn inspect_items(items: &[syn::Item], test_scope: bool, findings: &mut BTreeSet<String>) {
+        for item in items {
+            match item {
+                syn::Item::Mod(module) => {
+                    let child_test = test_scope || attrs_mark_test(&module.attrs);
+                    if let Some((_, items)) = &module.content {
+                        inspect_items(items, child_test, findings);
+                    }
+                }
+                syn::Item::Fn(function) => {
+                    let in_test = test_scope || attrs_mark_test(&function.attrs);
+                    if in_test {
+                        let mut finder = Finder { findings };
+                        syn::visit::Visit::visit_block(&mut finder, &function.block);
+                    }
+                }
+                syn::Item::Impl(item_impl) => {
+                    let impl_test = test_scope || attrs_mark_test(&item_impl.attrs);
+                    for impl_item in &item_impl.items {
+                        if let syn::ImplItem::Fn(method) = impl_item {
+                            let in_test = impl_test || attrs_mark_test(&method.attrs);
+                            if in_test {
+                                let mut finder = Finder { findings };
+                                syn::visit::Visit::visit_block(&mut finder, &method.block);
+                            }
+                        }
+                    }
+                }
+                syn::Item::Trait(item_trait) => {
+                    let trait_test = test_scope || attrs_mark_test(&item_trait.attrs);
+                    for trait_item in &item_trait.items {
+                        if let syn::TraitItem::Fn(method) = trait_item {
+                            let in_test = trait_test || attrs_mark_test(&method.attrs);
+                            if in_test {
+                                if let Some(block) = &method.default {
+                                    let mut finder = Finder { findings };
+                                    syn::visit::Visit::visit_block(&mut finder, block);
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut findings = BTreeSet::new();
+    inspect_items(&parsed.items, integration, &mut findings);
+    findings.into_iter().collect()
+}
+
 fn rule_workspace_lints(_repo: &Repo, file: &RepoFile) -> Vec<String> {
     match_workspace_lints(&file.path, &file.text)
 }
@@ -4068,6 +4201,76 @@ mod test_hygiene_policy_tests {
         };
         assert!(
             rule_test_sleep_sync(&repo, &production).is_empty(),
+            "production code is outside the test policy"
+        );
+    }
+}
+
+#[cfg(test)]
+mod test_runtime_dir_policy_tests {
+    use super::*;
+
+    fn repo() -> Repo {
+        Repo {
+            files: Vec::new(),
+            paths: BTreeSet::new(),
+        }
+    }
+
+    #[test]
+    fn test_runtime_dir_rule_rejects_derived_or_literal_paths_and_allows_helper_output() {
+        let repo = repo();
+        let derived = RepoFile {
+            path: String::from("crates/foo/tests/cli.rs"),
+            text: String::from(
+                "fn run(root: &Path) { Command::new(\"stage\").env(\"XDG_RUNTIME_DIR\", root.join(\"run\")); }",
+            ),
+        };
+        assert_eq!(
+            rule_test_runtime_dir(&repo, &derived),
+            vec![String::from("env:XDG_RUNTIME_DIR")],
+            "derived XDG_RUNTIME_DIR must be rejected"
+        );
+        let literal = RepoFile {
+            path: String::from("crates/foo/src/main.rs"),
+            text: String::from(
+                "#[cfg(test)] mod tests { fn run() { Command::new(\"stage\").env(\"XDG_RUNTIME_DIR\", \"/tmp/x\"); } }",
+            ),
+        };
+        assert_eq!(
+            rule_test_runtime_dir(&repo, &literal),
+            vec![String::from("env:XDG_RUNTIME_DIR")],
+            "literal XDG_RUNTIME_DIR in a test module must be rejected"
+        );
+        let set_var = RepoFile {
+            path: String::from("crates/foo/tests/cli.rs"),
+            text: String::from(
+                "fn run(root: &Path) { std::env::set_var(\"XDG_RUNTIME_DIR\", root); }",
+            ),
+        };
+        assert_eq!(
+            rule_test_runtime_dir(&repo, &set_var),
+            vec![String::from("set_var:XDG_RUNTIME_DIR")],
+            "set_var XDG_RUNTIME_DIR must be rejected"
+        );
+        let helper = RepoFile {
+            path: String::from("crates/foo/tests/cli.rs"),
+            text: String::from(
+                "fn run(root: &ShortTempRoot) { Command::new(\"stage\").env(\"XDG_RUNTIME_DIR\", root.runtime_dir()); }",
+            ),
+        };
+        assert!(
+            rule_test_runtime_dir(&repo, &helper).is_empty(),
+            "helper runtime_dir output is the allowed source"
+        );
+        let production = RepoFile {
+            path: String::from("crates/foo/src/main.rs"),
+            text: String::from(
+                "fn run(root: &Path) { Command::new(\"stage\").env(\"XDG_RUNTIME_DIR\", root.join(\"run\")); }",
+            ),
+        };
+        assert!(
+            rule_test_runtime_dir(&repo, &production).is_empty(),
             "production code is outside the test policy"
         );
     }

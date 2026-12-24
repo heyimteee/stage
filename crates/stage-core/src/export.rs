@@ -153,17 +153,8 @@ mod tests {
         }
     }
 
-    fn temp_root(name: &str) -> PathBuf {
-        let root = std::env::temp_dir().join(format!(
-            "stage-export-{name}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|duration| duration.as_nanos())
-                .unwrap_or(0)
-        ));
-        std::fs::create_dir_all(&root).expect("temp dir");
-        root
+    fn temp_root(_name: &str) -> stage_test_support::ShortTempRoot {
+        stage_test_support::short_temp_root().expect("short temp root")
     }
 
     #[test]

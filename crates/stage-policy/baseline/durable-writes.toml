@@ -200,11 +200,6 @@ count = 1
 
 [[finding]]
 path = "crates/stage-platform/src/rpc.rs"
-pattern = "std::fs::create_dir_all"
-count = 1
-
-[[finding]]
-path = "crates/stage-platform/src/rpc.rs"
 pattern = "std::fs::remove_dir_all"
 count = 1
 

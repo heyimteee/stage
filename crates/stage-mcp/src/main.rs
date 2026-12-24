@@ -592,18 +592,9 @@ fn main() -> ExitCode {
 mod tests {
     use super::*;
     use std::os::unix::net::UnixListener;
-    use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
     use std::thread;
     use std::time::Duration;
-
-    fn safe_temp_base() -> PathBuf {
-        if cfg!(target_os = "macos") {
-            PathBuf::from("/private/tmp")
-        } else {
-            PathBuf::from("/tmp")
-        }
-    }
 
     fn accept_with_timeouts(listener: &UnixListener) -> Option<UnixStream> {
         let (stream, _) = listener.accept().ok()?;
@@ -617,15 +608,7 @@ mod tests {
 
     #[test]
     fn foreign_daemon_peer_returns_canonical_policy_peer_denied_without_sending_requests() {
-        let root = safe_temp_base().join(format!(
-            "stage-mcp-peer-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|duration| duration.as_nanos())
-                .unwrap_or(0)
-        ));
-        stage_platform::store::ensure_private_dir(&root).expect("private temp dir");
+        let root = stage_test_support::short_temp_root().expect("short temp root");
         let socket = root.join("control.sock");
         let listener = UnixListener::bind(&socket).expect("bind listener");
         let received = Arc::new(Mutex::new(Vec::new()));
@@ -667,6 +650,6 @@ mod tests {
             received.lock().expect("received lock").is_empty(),
             "foreign daemon must receive no hello or request bytes"
         );
-        stage_platform::store::remove_dir_all_if_exists(&root).expect("cleanup temp dir");
+        drop(root);
     }
 }

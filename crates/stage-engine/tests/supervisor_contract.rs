@@ -15,32 +15,8 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-fn safe_temp_base() -> PathBuf {
-    if cfg!(target_os = "macos") {
-        PathBuf::from("/private/tmp")
-    } else {
-        PathBuf::from("/tmp")
-    }
-}
-
-fn temp_root(name: &str) -> PathBuf {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let seq = COUNTER.fetch_add(1, Ordering::SeqCst);
-    let root = safe_temp_base().join(format!(
-        "stage-supervisor-{name}-{}-{nanos}-{seq}",
-        std::process::id()
-    ));
-    fs::create_dir_all(&root).unwrap();
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
-    }
-    root
+fn temp_root(_name: &str) -> stage_test_support::ShortTempRoot {
+    stage_test_support::short_temp_root().unwrap()
 }
 
 fn write_script(root: &Path, name: &str, body: &str) -> PathBuf {
@@ -74,7 +50,7 @@ fn local_supervisor_runs_argv_exactly_captures_exit_and_bounds_timeout() {
             script.to_string_lossy().into_owned(),
             pid_file.to_string_lossy().into_owned(),
         ],
-        cwd: Some(root.clone()),
+        cwd: Some(root.to_path_buf()),
         env: BTreeMap::new(),
         timeout_ms: 250,
         kill_grace_ms: 100,
@@ -109,7 +85,7 @@ fn local_supervisor_runs_argv_exactly_captures_exit_and_bounds_timeout() {
     );
     let spec = ProcessSpec {
         argv: vec![exit_script.to_string_lossy().into_owned()],
-        cwd: Some(root.clone()),
+        cwd: Some(root.to_path_buf()),
         env: BTreeMap::new(),
         timeout_ms: 5000,
         kill_grace_ms: 100,
@@ -145,7 +121,7 @@ fn local_supervisor_cancel_kills_process_group_and_sets_cancelled() {
             script.to_string_lossy().into_owned(),
             ready.to_string_lossy().into_owned(),
         ],
-        cwd: Some(root.clone()),
+        cwd: Some(root.to_path_buf()),
         env: BTreeMap::new(),
         timeout_ms: 10_000,
         kill_grace_ms: 100,
@@ -177,7 +153,7 @@ fn local_supervisor_drains_background_survivors_on_normal_exit() {
             script.to_string_lossy().into_owned(),
             pid_file.to_string_lossy().into_owned(),
         ],
-        cwd: Some(root.clone()),
+        cwd: Some(root.to_path_buf()),
         env: BTreeMap::new(),
         timeout_ms: 5000,
         kill_grace_ms: 100,
@@ -213,7 +189,7 @@ fn local_supervisor_bounds_head_and_tail_log_capture_with_truncation_marker() {
     let stderr_path = root.join("loud.stderr");
     let spec = ProcessSpec {
         argv: vec![script.to_string_lossy().into_owned()],
-        cwd: Some(root.clone()),
+        cwd: Some(root.to_path_buf()),
         env: BTreeMap::new(),
         timeout_ms: 10_000,
         kill_grace_ms: 100,
@@ -255,7 +231,7 @@ fn supervisor_records_prespawn_intent_then_confirms_started_identity() {
     let script = write_script(&root, "ok.sh", "#!/bin/sh\nexit 0\n");
     let spec = ProcessSpec {
         argv: vec![script.to_string_lossy().into_owned()],
-        cwd: Some(root.clone()),
+        cwd: Some(root.to_path_buf()),
         env: BTreeMap::new(),
         timeout_ms: 5000,
         kill_grace_ms: 100,
@@ -303,7 +279,7 @@ fn supervisor_refuses_to_run_ledgered_process_without_start_identity() {
     let script = write_script(&root, "sleep.sh", &script_body);
     let spec = ProcessSpec {
         argv: vec![script.to_string_lossy().into_owned()],
-        cwd: Some(root.clone()),
+        cwd: Some(root.to_path_buf()),
         env: BTreeMap::new(),
         timeout_ms: 5000,
         kill_grace_ms: 100,

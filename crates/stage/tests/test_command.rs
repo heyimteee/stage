@@ -18,20 +18,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
-fn safe_temp_base() -> PathBuf {
-    if cfg!(target_os = "macos") {
-        PathBuf::from("/private/tmp")
-    } else {
-        PathBuf::from("/tmp")
-    }
-}
-
 fn binary() -> &'static str {
     env!("CARGO_BIN_EXE_stage")
 }
 
 struct Env {
-    root: PathBuf,
+    root: stage_test_support::ShortTempRoot,
     project: PathBuf,
     xdg: PathBuf,
     secret_env: String,
@@ -39,23 +31,16 @@ struct Env {
 }
 
 impl Env {
-    fn new(name: &str) -> Self {
+    fn new(_name: &str) -> Self {
         let seq = COUNTER.fetch_add(1, Ordering::SeqCst);
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let root = safe_temp_base().join(format!(
-            "stage-cli-test-{name}-{}-{nanos}-{seq}",
-            std::process::id()
-        ));
+        let root = stage_test_support::short_temp_root().unwrap();
         let project = root.join("project");
         let xdg = root.join("xdg");
         fs::create_dir_all(&project).unwrap();
         fs::create_dir_all(xdg.join("home")).unwrap();
         {
             use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+            fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
             fs::set_permissions(&xdg, fs::Permissions::from_mode(0o700)).unwrap();
         }
         fs::create_dir_all(project.join("tests")).unwrap();
@@ -97,7 +82,7 @@ impl Env {
             .env("XDG_STATE_HOME", self.xdg.join("state"))
             .env("XDG_DATA_HOME", self.xdg.join("data"))
             .env("XDG_CACHE_HOME", self.xdg.join("cache"))
-            .env("XDG_RUNTIME_DIR", self.xdg.join("runtime"))
+            .env("XDG_RUNTIME_DIR", self.root.runtime_dir())
             .env("STAGE_CONFIG", self.root.join("no-config.toml"))
             .env(&self.secret_env, &self.secret_value)
             .env_remove("STAGE_FILE")
@@ -305,7 +290,6 @@ fn stage_test_mode_twin_json_runs_managed_lifecycle_seals_evidence_and_redacts()
         .map(|entry| entry.file_name().to_string_lossy().into_owned())
         .collect();
     assert_eq!(listed_after.len(), 3);
-    stage_testkit::cleanup_temp_root(&env.root);
 }
 
 #[test]
@@ -331,7 +315,6 @@ fn stage_test_product_failure_timeout_capability_refusal_and_cancel_map_to_contr
         .join("runs/twin")
         .join(value["run_id"].as_str().unwrap());
     assert_eq!(verify_bundle(&bundle_path).unwrap().result, RunResult::Fail);
-    stage_testkit::cleanup_temp_root(&env.root);
 
     let env = Env::new("timeout");
     env.write_stagefile(
@@ -365,7 +348,6 @@ tests:
         .join("runs/twin")
         .join(value["run_id"].as_str().unwrap());
     assert_eq!(verify_bundle(&bundle_path).unwrap().result, RunResult::Fail);
-    stage_testkit::cleanup_temp_root(&env.root);
 
     let env = Env::new("capability");
     env.write_stagefile(
@@ -398,8 +380,7 @@ tests:
     assert!(!env.evidence_root().join("runs").exists());
     assert!(!env.evidence_root().join("host.lease.json").exists());
     assert!(!env.evidence_root().join("staging").exists());
-    assert!(!env.xdg.join("runtime/stage/locks").exists());
-    stage_testkit::cleanup_temp_root(&env.root);
+    assert!(!env.root.runtime_dir().join("stage/locks").exists());
 
     let env = Env::new("cancel");
     let pid_file = env.root.join("child.pid");
@@ -494,7 +475,6 @@ tests:
         }
     }
     assert!(!env.evidence_root().join("host.lease.json").exists());
-    stage_testkit::cleanup_temp_root(&env.root);
 }
 
 #[test]
@@ -523,5 +503,4 @@ tests:
     assert!(!env.evidence_root().join("runs").exists());
     assert!(!env.evidence_root().join("host.lease.json").exists());
     assert!(!env.evidence_root().join("staging").exists());
-    stage_testkit::cleanup_temp_root(&env.root);
 }

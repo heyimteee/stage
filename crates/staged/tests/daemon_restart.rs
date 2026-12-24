@@ -13,27 +13,12 @@ use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
-fn temp_root(name: &str) -> PathBuf {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let base = if cfg!(target_os = "macos") {
-        PathBuf::from("/private/tmp")
-    } else {
-        PathBuf::from("/tmp")
-    };
-    let root = base.join(format!("sr-{name}-{}-{nanos}", std::process::id()));
-    fs::create_dir_all(&root).unwrap();
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
-    }
-    root
+fn temp_root(_name: &str) -> stage_test_support::ShortTempRoot {
+    stage_test_support::short_temp_root().unwrap()
 }
 
 fn spawn_staged(root: &Path, socket: &Path) -> Child {
@@ -291,6 +276,5 @@ tests:
     );
     let _ignored = child2.kill();
     let _ignored = child2.wait();
-    let _ignored = fs::set_permissions(&root, fs::Permissions::from_mode(0o700));
-    stage_testkit::cleanup_temp_root(&root);
+    let _ignored = fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700));
 }

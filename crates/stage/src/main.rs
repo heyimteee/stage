@@ -5335,15 +5335,7 @@ mod peer_tests {
 
     #[test]
     fn foreign_daemon_peer_is_canonical_policy_peer_denied_without_local_fallback() {
-        let root = PathBuf::from("/tmp").join(format!(
-            "stage-cli-peer-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|duration| duration.as_nanos())
-                .unwrap_or(0)
-        ));
-        std::fs::create_dir_all(&root).unwrap();
+        let root = stage_test_support::short_temp_root().unwrap();
         let socket = root.join("control.sock");
         let listener = UnixListener::bind(&socket).unwrap();
         let received: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
@@ -5383,6 +5375,6 @@ mod peer_tests {
             received.lock().unwrap().is_empty(),
             "foreign daemon must receive no hello or request bytes"
         );
-        std::fs::remove_dir_all(&root).unwrap();
+        drop(root);
     }
 }

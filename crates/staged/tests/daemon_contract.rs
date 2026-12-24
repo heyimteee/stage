@@ -29,7 +29,7 @@ struct Harness {
     running: Option<staged::daemon::RunningDaemon>,
     socket: PathBuf,
     platforms: Vec<stage_testkit::FakePlatform>,
-    _root_guard: stage_testkit::TempRootGuard,
+    _root_guard: stage_test_support::ShortTempRoot,
 }
 
 impl Harness {
@@ -51,23 +51,8 @@ fn create_private_dir(path: &Path) {
     fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
 }
 
-fn temp_root(name: &str) -> PathBuf {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let base = if cfg!(target_os = "macos") {
-        PathBuf::from("/private/tmp")
-    } else {
-        PathBuf::from("/tmp")
-    };
-    let root = base.join(format!("sd-{name}-{}-{nanos}", std::process::id()));
-    fs::create_dir_all(&root).unwrap();
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
-    }
-    root
+fn temp_root(_name: &str) -> stage_test_support::ShortTempRoot {
+    stage_test_support::short_temp_root().unwrap()
 }
 
 fn factory_for_modes_with_clock(
@@ -151,24 +136,24 @@ fn start_harness_tracked(name: &str, tracker: &Arc<AtomicUsize>) -> Harness {
 }
 
 fn start_harness_with(
-    name: &str,
+    _name: &str,
     modes: &[ModeId],
     configure: impl FnOnce(&mut DaemonConfig),
 ) -> Harness {
-    start_harness_config(name, modes, configure, None)
+    start_harness_config(_name, modes, configure, None)
 }
 
 fn start_harness_config(
-    name: &str,
+    _name: &str,
     modes: &[ModeId],
     configure: impl FnOnce(&mut DaemonConfig),
     tracker: Option<Arc<AtomicUsize>>,
 ) -> Harness {
-    let root = temp_root(name);
     let root_guard = match tracker {
-        Some(tracker) => stage_testkit::TempRootGuard::tracked(root.clone(), tracker),
-        None => stage_testkit::TempRootGuard::new(root.clone()),
+        Some(tracker) => stage_test_support::short_temp_root_tracked(tracker).unwrap(),
+        None => stage_test_support::short_temp_root().unwrap(),
     };
+    let root = root_guard.path().to_path_buf();
     let roots = EngineRoots::under(&root);
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let mut config = DaemonConfig::default();
@@ -188,12 +173,12 @@ fn start_harness_config(
 }
 
 fn start_harness_with_manual_clock(
-    name: &str,
+    _name: &str,
     modes: &[ModeId],
     configure: impl FnOnce(&mut DaemonConfig),
 ) -> (Harness, Arc<ManualClock>) {
-    let root = temp_root(name);
-    let root_guard = stage_testkit::TempRootGuard::new(root.clone());
+    let root_guard = stage_test_support::short_temp_root().unwrap();
+    let root = root_guard.path().to_path_buf();
     let roots = EngineRoots::under(&root);
     let manual = Arc::new(ManualClock::new(1_700_000_000));
     let clock: Arc<dyn Clock> = manual.clone();
@@ -316,8 +301,7 @@ fn write_stagefile(project: &Path, counter: &Path, extra_test: bool) -> PathBuf 
 #[test]
 fn daemon_start_rejects_overlong_socket_path_up_front() {
     let root = temp_root("socket-too-long");
-    let guard = stage_testkit::TempRootGuard::new(root.clone());
-    let roots = EngineRoots::under(&root);
+    let roots = EngineRoots::under(root.path());
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let (factory, _platforms) = factory_for_modes(&[ModeId::Twin]);
     let daemon = Daemon::new(roots, factory, clock, DaemonConfig::default()).unwrap();
@@ -346,7 +330,7 @@ fn daemon_start_rejects_overlong_socket_path_up_front() {
         !long_parent.exists(),
         "length validation must run before creating socket parents"
     );
-    drop(guard);
+    drop(root);
 }
 
 #[test]
