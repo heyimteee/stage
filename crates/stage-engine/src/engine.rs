@@ -1450,7 +1450,7 @@ impl Engine {
             now,
             self.platform.probe.as_ref(),
         )?;
-        let stage_lock = match StageLock::new(&self.roots.runtime_root, &request.stage) {
+        let stage_lock = match self.acquire_stage_lock(&request.stage, &lease_owner, &op_id, now) {
             Ok(lock) => lock,
             Err(err) => {
                 return Err(merge_release_error(
@@ -1459,30 +1459,69 @@ impl Engine {
                 ));
             }
         };
-        if let Err(err) = stage_lock.acquire(
-            &lease_owner,
-            &op_id,
+        let precheck =
+            match self.precheck_locked(request, &journal, runtime_store, now, &op_id, &lease_owner)
+            {
+                Ok(precheck) => precheck,
+                Err(err) => {
+                    return Err(merge_release_errors(
+                        err,
+                        release_host_stage(&host_lease, &stage_lock, &lease_owner, &op_id),
+                    ));
+                }
+            };
+
+        self.execute_accepted(AcceptedRun {
+            request,
+            selected,
+            params_hash,
+            observation,
+            mode_metadata: precheck.mode_metadata,
+            secret_values: precheck.secret_values,
+            runtime: precheck.runtime,
+            runtime_store: precheck.runtime_store,
+            op_id,
+            lease_owner,
+            host_lease,
+            stage_lock,
+            workspace_lock: precheck.workspace_lock,
+            ledger,
+            run_ctx: precheck.run_ctx,
+            run_root: precheck.run_root,
+            op_now: now,
+        })
+    }
+
+    fn acquire_stage_lock(
+        &self,
+        stage: &str,
+        lease_owner: &str,
+        op_id: &str,
+        now: u64,
+    ) -> Result<StageLock, StageError> {
+        let stage_lock = StageLock::new(&self.roots.runtime_root, stage)?;
+        stage_lock.acquire(
+            lease_owner,
+            op_id,
             std::process::id(),
             now,
             self.platform.probe.as_ref(),
-        ) {
-            return Err(merge_release_error(
-                err,
-                host_lease.release(&lease_owner, &op_id),
-            ));
-        }
-        let release_precheck = |err: StageError| -> StageError {
-            merge_release_errors(
-                err,
-                release_host_stage(&host_lease, &stage_lock, &lease_owner, &op_id),
-            )
-        };
+        )?;
+        Ok(stage_lock)
+    }
 
+    #[allow(clippy::too_many_arguments)]
+    fn precheck_locked(
+        &self,
+        request: &TestRunRequest,
+        journal: &Journal,
+        runtime_store: RuntimeStore,
+        now: u64,
+        op_id: &str,
+        lease_owner: &str,
+    ) -> Result<Precheck, StageError> {
         let precheck_runtime =
-            match self.load_runtime(&journal, &runtime_store, &request.stage, now, false) {
-                Ok(runtime) => runtime,
-                Err(err) => return Err(release_precheck(err)),
-            };
+            self.load_runtime(journal, &runtime_store, &request.stage, now, false)?;
         if let Some(active) = precheck_runtime.active_op.as_deref() {
             let mut busy = error(
                 ErrorCode::DaemonBusy,
@@ -1493,31 +1532,21 @@ impl Engine {
                 ),
             );
             busy.details = json!({"active_op": active, "stage": request.stage});
-            return Err(release_precheck(busy));
+            return Err(busy);
         }
-        if let Err(err) = lifecycle::transition(precheck_runtime.state, LifecycleEvent::Up) {
-            return Err(release_precheck(err));
-        }
+        lifecycle::transition(precheck_runtime.state, LifecycleEvent::Up)?;
         let expected_epoch = precheck_runtime.epoch;
 
-        let secret_values = match resolve_secrets(&self.platform, &request.loaded) {
-            Ok(values) => values,
-            Err(err) => return Err(release_precheck(err)),
-        };
-        let run_root = match self.roots.run_root(&request.run_id) {
-            Ok(path) => path,
-            Err(err) => return Err(release_precheck(err)),
-        };
+        let secret_values = resolve_secrets(&self.platform, &request.loaded)?;
+        let run_root = self.roots.run_root(&request.run_id)?;
         let pre_ctx = OpContext::new(
-            &op_id,
+            op_id,
             &request.run_id,
             &request.stage,
             request.mode,
             run_root.clone(),
         );
-        if let Err(err) = self.platform.account.verify_account(&pre_ctx) {
-            return Err(release_precheck(err));
-        }
+        self.platform.account.verify_account(&pre_ctx)?;
         let run_ctx = RunContext::new(&request.run_id, OP_KIND)
             .with_mode(Some(request.mode.to_string()))
             .with_correlation(request.correlation_id.clone());
@@ -1527,14 +1556,11 @@ impl Engine {
             &request.plan.environment.timezone,
             &request.plan.environment.keyboard_layout,
         );
-        let mode_metadata = match self.platform.mode.metadata(&run_ctx, &environment_metadata) {
-            Ok(metadata) => metadata,
-            Err(err) => return Err(release_precheck(err)),
-        };
-        let runtime = match self.load_runtime(&journal, &runtime_store, &request.stage, now, true) {
-            Ok(runtime) => runtime,
-            Err(err) => return Err(release_precheck(err)),
-        };
+        let mode_metadata = self
+            .platform
+            .mode
+            .metadata(&run_ctx, &environment_metadata)?;
+        let runtime = self.load_runtime(journal, &runtime_store, &request.stage, now, true)?;
         if runtime.epoch != expected_epoch {
             let mut stale = error(
                 ErrorCode::DaemonStateStale,
@@ -1549,7 +1575,7 @@ impl Engine {
                 "expected_epoch": expected_epoch,
                 "current_epoch": runtime.epoch,
             });
-            return Err(release_precheck(stale));
+            return Err(stale);
         }
         if let Some(active) = runtime.active_op.as_deref() {
             let mut busy = error(
@@ -1561,44 +1587,25 @@ impl Engine {
                 ),
             );
             busy.details = json!({"active_op": active, "stage": request.stage});
-            return Err(release_precheck(busy));
+            return Err(busy);
         }
-        if let Err(err) = lifecycle::transition(runtime.state, LifecycleEvent::Up) {
-            return Err(release_precheck(err));
-        }
-
-        let workspace_lock = match StageLock::workspace(&self.roots.runtime_root, &request.stage) {
-            Ok(lock) => lock,
-            Err(err) => return Err(release_precheck(err)),
-        };
-        if let Err(err) = workspace_lock.acquire(
-            &lease_owner,
-            &op_id,
+        lifecycle::transition(runtime.state, LifecycleEvent::Up)?;
+        let workspace_lock = StageLock::workspace(&self.roots.runtime_root, &request.stage)?;
+        workspace_lock.acquire(
+            lease_owner,
+            op_id,
             std::process::id(),
             now,
             self.platform.probe.as_ref(),
-        ) {
-            return Err(release_precheck(err));
-        }
-
-        self.execute_accepted(AcceptedRun {
-            request,
-            selected,
-            params_hash,
-            observation,
-            mode_metadata,
+        )?;
+        Ok(Precheck {
             secret_values,
             runtime,
             runtime_store,
-            op_id,
-            lease_owner,
-            host_lease,
-            stage_lock,
-            workspace_lock,
-            ledger,
+            mode_metadata,
             run_ctx,
             run_root,
-            op_now: now,
+            workspace_lock,
         })
     }
 
@@ -5091,6 +5098,16 @@ impl Engine {
             ))
         }
     }
+}
+
+struct Precheck {
+    secret_values: BTreeMap<String, String>,
+    runtime: StageRuntime,
+    runtime_store: RuntimeStore,
+    mode_metadata: ModeMetadata,
+    run_ctx: RunContext,
+    run_root: PathBuf,
+    workspace_lock: StageLock,
 }
 
 struct AcceptedRun<'a> {
