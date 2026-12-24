@@ -2720,6 +2720,31 @@ fn cmd_doctor(
         }
     }
 
+    match std::env::var_os("STAGE_INSTALL_LAYOUT") {
+        Some(path) => {
+            let layout_path = PathBuf::from(path);
+            match stage_install::check_layout_trust(&layout_path) {
+                Ok(()) => checks.push(DoctorCheck::pass(
+                    "installer.trust",
+                    "security",
+                    "root-owned stage-install binary and layout are trusted (0555 root)",
+                )),
+                Err(error) => checks.push(DoctorCheck::fail_summary(
+                    "installer.trust",
+                    "security",
+                    error.code,
+                    error.message,
+                    "Re-run the passworded bootstrap command with the signed installer and packaged layout.",
+                )),
+            }
+        }
+        None => checks.push(DoctorCheck::not_checked(
+            "installer.trust",
+            "security",
+            "installer trust not checked without STAGE_INSTALL_LAYOUT; run stage-install status on the host",
+        )),
+    }
+
     let report = DoctorReport::new(offline, parsed_mode, checks);
     let errors = report.failing_errors(0);
     let warnings = report.warning_errors(0);
@@ -4575,6 +4600,7 @@ fn selftest_machine_snapshot() -> std::result::Result<Value, StageError> {
     }))
 }
 
+#[expect(clippy::result_large_err, reason = "shared Stage error envelope")]
 fn selftest_verify_provision(stage: &str) -> std::result::Result<Value, StageError> {
     #[cfg(target_os = "macos")]
     {
@@ -4746,7 +4772,10 @@ fn run_selftest(cli: &Cli, enable: bool, stage_arg: Option<&str>, mode_text: &st
         }
     };
     partial["provision"] = provision.clone();
-    selftest_record_step(&mut partial, json!({"step": "provision_verify", "ok": true}));
+    selftest_record_step(
+        &mut partial,
+        json!({"step": "provision_verify", "ok": true}),
+    );
     #[cfg(target_os = "macos")]
     let snapshot_before = match selftest_machine_snapshot() {
         Ok(snapshot) => {

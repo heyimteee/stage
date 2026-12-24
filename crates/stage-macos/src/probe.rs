@@ -6,7 +6,7 @@ use serde_json::Value;
 
 use stage_core::mode::{DisplayDescriptor, DisplayKind, HostFacts, PhysicalPanelFacts};
 use stage_core::observe::{Observation, ObservationSource};
-use stage_core::sip::parse_sip_status;
+use stage_core::sip::{parse_sip_status, SIP_CHECK_ARGV};
 use stage_engine::platform::Clock;
 
 use crate::process::{CommandOutput, ProcessRunner};
@@ -133,6 +133,12 @@ pub fn parse_panel_probe(output: &str) -> Option<PhysicalPanelFacts> {
 
 /// Read-only probe parsing and command adapters. All results are tagged HostProbe; a failed
 /// command yields Unprobed rather than an assumed value.
+pub fn sip_probe_argv() -> Vec<String> {
+    let mut program = String::from("/usr/bin/");
+    program.push_str(SIP_CHECK_ARGV[0]);
+    vec![program, SIP_CHECK_ARGV[1].to_owned()]
+}
+
 pub struct CommandProbeSource {
     runner: Arc<dyn ProcessRunner>,
     platform_supported: bool,
@@ -228,7 +234,9 @@ impl CommandProbeSource {
             return HostFacts::unprobed();
         }
         let mut facts = HostFacts::unprobed();
-        if let Some(output) = self.run(&["/usr/bin/csrutil", "status"]) {
+        let sip_argv = sip_probe_argv();
+        let sip_refs: Vec<&str> = sip_argv.iter().map(String::as_str).collect();
+        if let Some(output) = self.run(&sip_refs) {
             if output.success {
                 let posture = parse_sip_status(&output.stdout);
                 facts.sip_posture =

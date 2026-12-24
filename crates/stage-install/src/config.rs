@@ -1,0 +1,338 @@
+use std::path::{Component, Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use stage_core::error::{ErrorCode, Phase, StageError};
+use stage_macos::signing::{TrustAnchor, TRUST_ANCHOR_SCHEMA_VERSION};
+
+pub const INSTALL_CONFIG_SCHEMA_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdentityConfig {
+    pub name: String,
+    pub certificate_sha256: String,
+    pub designated_requirement: String,
+}
+
+impl IdentityConfig {
+    pub fn trust_anchor(&self) -> Result<TrustAnchor, StageError> {
+        TrustAnchor::new(
+            self.name.clone(),
+            self.certificate_sha256.clone(),
+            self.designated_requirement.clone(),
+        )
+    }
+}
+
+/// Packaging-supplied install layout and identity pin. No privileged path is hardcoded in the
+/// installer logic; all files, modes, owner and launchd label come from this config.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstallConfig {
+    pub schema_version: u32,
+    pub owner: String,
+    pub owner_uid: u32,
+    pub installer_path: PathBuf,
+    pub helper_source: PathBuf,
+    pub helper_dest: PathBuf,
+    pub helper_label: String,
+    pub helper_plist_path: PathBuf,
+    pub sudoers_path: PathBuf,
+    pub trust_anchor_path: PathBuf,
+    pub identity: IdentityConfig,
+}
+
+fn config_error(message: impl Into<String>) -> StageError {
+    StageError::new(ErrorCode::ConfigUsageInvalid, Phase::Parse, message)
+}
+
+fn validate_absolute_path(name: &str, path: &Path) -> Result<String, StageError> {
+    let text = path.to_string_lossy().into_owned();
+    if !path.is_absolute() {
+        return Err(config_error(format!(
+            "{name} must be an absolute path, got '{text}'"
+        )));
+    }
+    if text.contains('\n') || text.contains('\r') || text.contains('\0') {
+        return Err(config_error(format!(
+            "{name} must not contain control characters"
+        )));
+    }
+    for component in path.components() {
+        if matches!(component, Component::ParentDir | Component::CurDir) {
+            return Err(config_error(format!(
+                "{name} must be normalized without '.' or '..'"
+            )));
+        }
+    }
+    if path == Path::new("/") {
+        return Err(config_error(format!(
+            "{name} must name a file or directory, not '/'"
+        )));
+    }
+    Ok(text)
+}
+
+fn validate_owner(owner: &str) -> Result<(), StageError> {
+    if owner.is_empty()
+        || !owner
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.'))
+        || owner.starts_with('-')
+    {
+        return Err(config_error(format!(
+            "owner must be a simple local account name, got '{owner}'"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_label(label: &str) -> Result<(), StageError> {
+    if label.is_empty()
+        || !label
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_'))
+        || label.starts_with('.')
+    {
+        return Err(config_error(format!(
+            "helper launchd label '{label}' is invalid"
+        )));
+    }
+    Ok(())
+}
+
+fn sudoers_safe_path(path: &str) -> bool {
+    !path.is_empty()
+        && path
+            .chars()
+            .all(|ch| ch.is_ascii_graphic() && !matches!(ch, ',' | ':' | '=' | '\\' | '#' | '"'))
+}
+
+impl InstallConfig {
+    pub fn validate(&self) -> Result<(), StageError> {
+        if self.schema_version != INSTALL_CONFIG_SCHEMA_VERSION {
+            return Err(config_error(format!(
+                "install config schema version {} is not supported",
+                self.schema_version
+            )));
+        }
+        validate_owner(&self.owner)?;
+        if self.owner_uid == 0 {
+            return Err(config_error("configured owner_uid must not be root"));
+        }
+        let installer = validate_absolute_path("installer_path", &self.installer_path)?;
+        if !sudoers_safe_path(&installer) {
+            return Err(config_error(
+                "installer_path must not contain whitespace or sudoers metacharacters",
+            ));
+        }
+        validate_absolute_path("helper_source", &self.helper_source)?;
+        let helper = validate_absolute_path("helper_dest", &self.helper_dest)?;
+        validate_label(&self.helper_label)?;
+        validate_absolute_path("helper_plist_path", &self.helper_plist_path)?;
+        validate_absolute_path("sudoers_path", &self.sudoers_path)?;
+        validate_absolute_path("trust_anchor_path", &self.trust_anchor_path)?;
+        let targets = [
+            self.installer_path.as_path(),
+            self.helper_dest.as_path(),
+            self.helper_plist_path.as_path(),
+            self.sudoers_path.as_path(),
+            self.trust_anchor_path.as_path(),
+            &layout_path_for_installer(&self.installer_path),
+        ];
+        for (index, left) in targets.iter().enumerate() {
+            for right in targets.iter().skip(index + 1) {
+                if left == right {
+                    return Err(config_error(format!(
+                        "install paths must be distinct: collision at '{}'",
+                        left.display()
+                    )));
+                }
+            }
+        }
+        if self.helper_label.trim().is_empty() {
+            return Err(config_error("helper_label must not be empty"));
+        }
+        if helper.is_empty() {
+            return Err(config_error("helper_dest must not be empty"));
+        }
+        self.identity.trust_anchor()?;
+        Ok(())
+    }
+
+    pub fn trust_anchor(&self) -> Result<TrustAnchor, StageError> {
+        self.identity.trust_anchor()
+    }
+
+    pub fn layout_path(&self) -> PathBuf {
+        layout_path_for_installer(&self.installer_path)
+    }
+
+    pub fn sudoers_content(&self) -> Result<String, StageError> {
+        self.validate()?;
+        let installer = self.installer_path.to_string_lossy();
+        Ok(format!(
+            "# Managed by stage-install; scoped passwordless sudo for Stage helper maintenance.\n\
+             {owner} ALL=(root) NOPASSWD: {installer} install-helper, {installer} uninstall-helper, {installer} status\n",
+            owner = self.owner
+        ))
+    }
+
+    pub fn sudoers_temp_path(&self) -> Result<PathBuf, StageError> {
+        self.validate()?;
+        let name = self
+            .sudoers_path
+            .file_name()
+            .map(|value| value.to_string_lossy().into_owned())
+            .ok_or_else(|| config_error("sudoers_path must name a file"))?;
+        let parent = self
+            .sudoers_path
+            .parent()
+            .ok_or_else(|| config_error("sudoers_path must have a parent directory"))?;
+        Ok(parent.join(format!(".{name}.stage-install.tmp")))
+    }
+
+    pub fn layout_json(&self) -> Result<String, StageError> {
+        self.validate()?;
+        let mut text = serde_json::to_string_pretty(self)
+            .map_err(|error| config_error(format!("serialize install layout: {error}")))?;
+        text.push('\n');
+        Ok(text)
+    }
+
+    pub fn load(path: &Path) -> Result<Self, StageError> {
+        let text = std::fs::read_to_string(path).map_err(|error| {
+            StageError::new(
+                ErrorCode::ConfigManifestNotFound,
+                Phase::Parse,
+                format!("read install config {}: {error}", path.display()),
+            )
+        })?;
+        let config: Self = serde_json::from_str(&text).map_err(|error| {
+            config_error(format!("parse install config {}: {error}", path.display()))
+        })?;
+        config.validate()?;
+        Ok(config)
+    }
+}
+
+pub fn layout_path_for_installer(installer_path: &Path) -> PathBuf {
+    let file_name = installer_path
+        .file_name()
+        .map(|value| value.to_string_lossy().into_owned())
+        .unwrap_or_else(|| String::from("stage-install"));
+    installer_path.with_file_name(format!("{file_name}.layout.json"))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RootFileMetadata {
+    pub uid: u32,
+    pub gid: u32,
+    pub mode: u32,
+    pub is_regular_file: bool,
+    pub is_symlink: bool,
+}
+
+pub fn read_root_file_metadata(path: &Path) -> Result<RootFileMetadata, StageError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = std::fs::symlink_metadata(path).map_err(|error| {
+            StageError::new(
+                ErrorCode::HostIoError,
+                Phase::Preflight,
+                format!("stat {}: {error}", path.display()),
+            )
+        })?;
+        Ok(RootFileMetadata {
+            uid: metadata.uid(),
+            gid: metadata.gid(),
+            mode: metadata.mode() & 0o7777,
+            is_regular_file: metadata.file_type().is_file(),
+            is_symlink: metadata.file_type().is_symlink(),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Err(StageError::new(
+            ErrorCode::HostIoError,
+            Phase::Preflight,
+            "root file metadata checks require a Unix host",
+        ))
+    }
+}
+
+/// Pure trust check for a root-owned binary with no write bits (mode 0555 in plans).
+/// Returns `policy.helper_identity_mismatch` so a tampered installer fails closed before sudo
+/// passwordless execution can become root.
+pub fn check_root_owned_file(
+    path: &Path,
+    metadata: &RootFileMetadata,
+    expected_mode: Option<u32>,
+) -> Result<(), StageError> {
+    let reason = if metadata.is_symlink {
+        Some("symlink_not_allowed")
+    } else if !metadata.is_regular_file {
+        Some("not_regular_file")
+    } else if metadata.uid != 0 {
+        Some("not_root_owned")
+    } else if metadata.mode & 0o022 != 0 {
+        Some("group_or_world_writable")
+    } else if expected_mode.is_some_and(|mode| metadata.mode & 0o777 != mode) {
+        Some("mode_mismatch")
+    } else if expected_mode.is_none() && metadata.mode & 0o222 != 0 {
+        Some("owner_or_group_writable")
+    } else {
+        None
+    };
+    if let Some(reason) = reason {
+        let mut error = StageError::new(
+            ErrorCode::PolicyHelperIdentityMismatch,
+            Phase::Preflight,
+            format!(
+                "untrusted privileged binary '{}': {reason} (uid {}, mode {:04o})",
+                path.display(),
+                metadata.uid,
+                metadata.mode
+            ),
+        );
+        error.details = serde_json::json!({
+            "reason": reason,
+            "path": path.display().to_string(),
+            "uid": metadata.uid,
+            "mode": metadata.mode,
+        });
+        return Err(error);
+    }
+    Ok(())
+}
+
+pub fn check_root_owned_path(path: &Path, expected_mode: Option<u32>) -> Result<(), StageError> {
+    let metadata = read_root_file_metadata(path)?;
+    check_root_owned_file(path, &metadata, expected_mode)
+}
+
+pub fn layout_file_metadata_trust(layout_path: &Path) -> Result<(), StageError> {
+    let metadata = read_root_file_metadata(layout_path)?;
+    if metadata.is_symlink
+        || !metadata.is_regular_file
+        || metadata.uid != 0
+        || metadata.mode & 0o222 != 0
+    {
+        let mut error = StageError::new(
+            ErrorCode::PolicyHelperIdentityMismatch,
+            Phase::Preflight,
+            format!(
+                "install layout '{}' must be a root-owned read-only regular file",
+                layout_path.display()
+            ),
+        );
+        error.details = serde_json::json!({"reason": "untrusted_install_layout"});
+        return Err(error);
+    }
+    Ok(())
+}
+
+pub fn schema_version() -> u32 {
+    TRUST_ANCHOR_SCHEMA_VERSION
+}

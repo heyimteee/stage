@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "owner": "operator",
+  "owner_uid": 501,
+  "installer_path": "/usr/local/libexec/stage-install",
+  "helper_source": "./target/release/stage-helper",
+  "helper_dest": "/Library/PrivilegedHelperTools/stage-helper",
+  "helper_label": "io.stage.helper",
+  "helper_plist_path": "/Library/LaunchDaemons/io.stage.helper.plist",
+  "sudoers_path": "/etc/sudoers.d/stage-install",
+  "trust_anchor_path": "/Library/Application Support/Stage/trust.json",
+  "identity": {
+    "name": "Stage Local Signing",
+    "certificate_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+    "designated_requirement": "identifier \"stage-helper\" and certificate leaf = H\"stage-local\""
+  }
+}

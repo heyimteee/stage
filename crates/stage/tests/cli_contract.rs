@@ -1096,6 +1096,7 @@ enabled = false
             "events",
             "evidence",
             "evidence.cleanup",
+            "installer.trust",
             "lease",
             "modes.contract",
             "platform",

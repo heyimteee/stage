@@ -538,7 +538,9 @@ pub fn validate_execution(op: &HelperOp, outputs: &[String]) -> Result<()> {
                 ));
             }
         }
-        HelperOp::VerifyGoldenHome { golden_home_tag, .. } => {
+        HelperOp::VerifyGoldenHome {
+            golden_home_tag, ..
+        } => {
             if outputs.is_empty() {
                 return Err(anyhow!(
                     "golden-home verification returned no observed paths for {golden_home_tag}"

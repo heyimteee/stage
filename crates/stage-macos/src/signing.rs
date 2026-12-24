@@ -1,0 +1,444 @@
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+
+use stage_core::error::{ErrorCode, Phase, StageError};
+use stage_core::evidence_v2::sha256_hex;
+use stage_engine::platform::Clock;
+
+use crate::process::{CommandOutput, ProcessRunner, SystemProcessRunner};
+
+pub const TRUST_ANCHOR_SCHEMA_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignatureRecord {
+    pub signed: bool,
+    pub valid: bool,
+    #[serde(default)]
+    pub identifier: Option<String>,
+    #[serde(default)]
+    pub identity_name: Option<String>,
+    #[serde(default)]
+    pub designated_requirement: Option<String>,
+    #[serde(default)]
+    pub certificate_sha256: Vec<String>,
+    #[serde(default)]
+    pub failure: Option<String>,
+}
+
+impl SignatureRecord {
+    pub fn unsigned() -> Self {
+        Self {
+            signed: false,
+            valid: false,
+            identifier: None,
+            identity_name: None,
+            designated_requirement: None,
+            certificate_sha256: Vec::new(),
+            failure: Some(String::from("artifact is not signed")),
+        }
+    }
+
+    pub fn signed(
+        identifier: impl Into<String>,
+        identity_name: impl Into<String>,
+        designated_requirement: impl Into<String>,
+        certificate_sha256: impl Into<String>,
+    ) -> Self {
+        Self {
+            signed: true,
+            valid: true,
+            identifier: Some(identifier.into()),
+            identity_name: Some(identity_name.into()),
+            designated_requirement: Some(designated_requirement.into()),
+            certificate_sha256: vec![certificate_sha256.into()],
+            failure: None,
+        }
+    }
+}
+
+/// Root-owned trust anchor pinned at bootstrap from the existing local Stage identity configured
+/// by packaging. `certificate_sha256` is the leaf certificate SHA-256 (64 lowercase hex chars).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrustAnchor {
+    pub schema_version: u32,
+    pub identity_name: String,
+    pub certificate_sha256: String,
+    pub designated_requirement: String,
+}
+
+impl TrustAnchor {
+    pub fn new(
+        identity_name: impl Into<String>,
+        certificate_sha256: impl Into<String>,
+        designated_requirement: impl Into<String>,
+    ) -> Result<Self, StageError> {
+        let anchor = Self {
+            schema_version: TRUST_ANCHOR_SCHEMA_VERSION,
+            identity_name: identity_name.into(),
+            certificate_sha256: normalize_certificate_sha256(&certificate_sha256.into())?,
+            designated_requirement: designated_requirement.into(),
+        };
+        anchor.validate()?;
+        Ok(anchor)
+    }
+
+    pub fn validate(&self) -> Result<(), StageError> {
+        if self.schema_version != TRUST_ANCHOR_SCHEMA_VERSION {
+            return Err(signature_error(
+                "unsupported_anchor_schema",
+                format!(
+                    "trust anchor schema version {} is not supported",
+                    self.schema_version
+                ),
+            ));
+        }
+        if self.identity_name.trim().is_empty() {
+            return Err(signature_error(
+                "missing_identity_name",
+                "trust anchor identity name must not be empty",
+            ));
+        }
+        normalize_certificate_sha256(&self.certificate_sha256)?;
+        if self.designated_requirement.trim().is_empty() {
+            return Err(signature_error(
+                "missing_designated_requirement",
+                "trust anchor designated requirement must not be empty",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn normalized(&self) -> Result<Self, StageError> {
+        Self::new(
+            self.identity_name.trim(),
+            self.certificate_sha256.as_str(),
+            self.designated_requirement.trim(),
+        )
+    }
+}
+
+pub fn normalize_certificate_sha256(raw: &str) -> Result<String, StageError> {
+    let cleaned: String = raw
+        .chars()
+        .filter(|ch| !matches!(ch, ':' | ' ' | '\t'))
+        .collect::<String>()
+        .to_ascii_lowercase();
+    if cleaned.len() != 64 || !cleaned.chars().all(|ch| ch.is_ascii_hexdigit()) {
+        return Err(signature_error(
+            "invalid_certificate_sha256",
+            "identity certificate SHA-256 must be 64 hexadecimal characters",
+        ));
+    }
+    Ok(cleaned)
+}
+
+pub fn signature_error(reason: &str, message: impl Into<String>) -> StageError {
+    let mut error = StageError::new(
+        ErrorCode::PolicyHelperIdentityMismatch,
+        Phase::Preflight,
+        message,
+    );
+    error.details = serde_json::json!({
+        "reason": reason,
+        "identity": "stage-local-code-signing",
+    });
+    error
+}
+
+/// Platform seam for inspecting and validating an artifact code signature.
+pub trait SignatureVerifier: Send + Sync {
+    fn verify_artifact(&self, path: &Path) -> Result<SignatureRecord, StageError>;
+}
+
+fn describe_path(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| String::from("artifact"))
+}
+
+/// Reusable signed-artifact policy for the helper, installer, self-update and future guard.
+pub struct SignedArtifactPolicy {
+    anchor: TrustAnchor,
+}
+
+impl SignedArtifactPolicy {
+    pub fn new(anchor: TrustAnchor) -> Result<Self, StageError> {
+        let anchor = anchor.normalized()?;
+        Ok(Self { anchor })
+    }
+
+    pub fn anchor(&self) -> &TrustAnchor {
+        &self.anchor
+    }
+
+    /// Verify that `path` is a valid code signature satisfying the pinned designated requirement
+    /// and leaf certificate SHA-256. Missing, unsigned, tampered, invalid or wrong-identity
+    /// artifacts fail closed with `policy.helper_identity_mismatch`.
+    pub fn verify(
+        &self,
+        verifier: &dyn SignatureVerifier,
+        path: &Path,
+    ) -> Result<SignatureRecord, StageError> {
+        let display = describe_path(path);
+        let record = verifier.verify_artifact(path)?;
+        if !record.signed {
+            return Err(signature_error(
+                "unsigned",
+                format!("{display}: artifact is not code signed"),
+            ));
+        }
+        if !record.valid {
+            return Err(signature_error(
+                "invalid_or_tampered_signature",
+                format!(
+                    "{display}: code signature failed verification ({})",
+                    record
+                        .failure
+                        .as_deref()
+                        .unwrap_or("signed artifact is not valid")
+                ),
+            ));
+        }
+        let expected = normalize_certificate_sha256(&self.anchor.certificate_sha256)?;
+        let cert_match = record
+            .certificate_sha256
+            .iter()
+            .filter_map(|value| normalize_certificate_sha256(value).ok())
+            .any(|value| value == expected);
+        if !cert_match {
+            return Err(signature_error(
+                "wrong_identity",
+                format!("{display}: code signature leaf certificate does not match the pinned Stage identity"),
+            ));
+        }
+        if let Some(recorded_name) = record
+            .identity_name
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+        {
+            if recorded_name.trim() != self.anchor.identity_name.trim() {
+                return Err(signature_error(
+                    "wrong_identity",
+                    format!(
+                        "{display}: signed by identity '{recorded_name}', not pinned '{}'",
+                        self.anchor.identity_name
+                    ),
+                ));
+            }
+        }
+        match record.designated_requirement.as_deref() {
+            Some(requirement)
+                if requirement.trim() == self.anchor.designated_requirement.trim() => {}
+            Some(requirement) => {
+                return Err(signature_error(
+                    "designated_requirement_mismatch",
+                    format!(
+                        "{display}: designated requirement '{requirement}' does not match pinned requirement"
+                    ),
+                ));
+            }
+            None => {
+                return Err(signature_error(
+                    "designated_requirement_missing",
+                    format!("{display}: signed artifact has no designated requirement"),
+                ));
+            }
+        }
+        Ok(record)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CodeSignMetadata {
+    pub identifier: Option<String>,
+    pub identity_name: Option<String>,
+    pub authorities: Vec<String>,
+}
+
+pub fn parse_codesign_metadata(text: &str) -> CodeSignMetadata {
+    let mut metadata = CodeSignMetadata::default();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(value) = trimmed.strip_prefix("Identifier=") {
+            let value = value.trim();
+            if !value.is_empty() {
+                metadata.identifier = Some(value.to_owned());
+            }
+        } else if let Some(value) = trimmed.strip_prefix("Authority=") {
+            let value = value.trim();
+            if !value.is_empty() {
+                metadata.authorities.push(value.to_owned());
+            }
+        } else if let Some(value) = trimmed.strip_prefix("Signature=") {
+            if value.trim().eq_ignore_ascii_case("unsigned") {
+                metadata.identity_name = None;
+            }
+        }
+    }
+    metadata.identity_name = metadata.authorities.first().cloned();
+    metadata
+}
+
+pub fn parse_designated_requirement(text: &str) -> Option<String> {
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(value) = trimmed.strip_prefix("designated =>") {
+            let value = value.trim();
+            if !value.is_empty() {
+                return Some(value.to_owned());
+            }
+        }
+    }
+    None
+}
+
+static SIGNING_TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+/// macOS `codesign`/Security verification adapter. Pure parsing lives in
+/// `parse_codesign_metadata`/`parse_designated_requirement` and is fixture-tested on Linux.
+pub struct MacSignatureVerifier {
+    runner: Arc<dyn ProcessRunner>,
+    temp_dir: PathBuf,
+}
+
+impl MacSignatureVerifier {
+    pub fn new(runner: Arc<dyn ProcessRunner>, temp_dir: PathBuf) -> Self {
+        Self { runner, temp_dir }
+    }
+
+    pub fn system() -> Self {
+        let clock: Arc<dyn Clock> = Arc::new(stage_engine::platform::SystemClock);
+        Self::new(
+            Arc::new(SystemProcessRunner::new(clock)),
+            std::env::temp_dir(),
+        )
+    }
+
+    fn run(&self, argv: &[String]) -> Result<CommandOutput, StageError> {
+        self.runner.run(argv, 15_000)
+    }
+
+    fn combined(output: &CommandOutput) -> String {
+        if output.stderr.trim().is_empty() {
+            output.stdout.clone()
+        } else if output.stdout.trim().is_empty() {
+            output.stderr.clone()
+        } else {
+            format!("{}\n{}", output.stdout, output.stderr)
+        }
+    }
+}
+
+impl SignatureVerifier for MacSignatureVerifier {
+    fn verify_artifact(&self, path: &Path) -> Result<SignatureRecord, StageError> {
+        if !cfg!(target_os = "macos") {
+            return Err(signature_error(
+                "platform_unsupported",
+                "code signature verification requires macOS Security/codesign",
+            ));
+        }
+        let path_text = path.to_string_lossy().into_owned();
+        let metadata_output = self.run(&[
+            String::from("/usr/bin/codesign"),
+            String::from("-dvvv"),
+            path_text.clone(),
+        ])?;
+        let metadata_text = Self::combined(&metadata_output);
+        if !metadata_output.success
+            && (metadata_text.contains("not signed")
+                || metadata_text.contains("code object is not signed"))
+        {
+            return Ok(SignatureRecord::unsigned());
+        }
+        let metadata = parse_codesign_metadata(&metadata_text);
+        let signed = metadata_output.success
+            || metadata.identifier.is_some()
+            || !metadata.authorities.is_empty();
+        if !signed {
+            return Ok(SignatureRecord {
+                signed: false,
+                valid: false,
+                failure: Some(String::from("codesign did not report a signature")),
+                ..SignatureRecord::unsigned()
+            });
+        }
+        let verify_output = self.run(&[
+            String::from("/usr/bin/codesign"),
+            String::from("--verify"),
+            String::from("--deep"),
+            String::from("--strict"),
+            path_text.clone(),
+        ])?;
+        let valid = verify_output.success;
+        let failure = if valid {
+            None
+        } else {
+            Some(Self::combined(&verify_output))
+        };
+        let requirement_output = self.run(&[
+            String::from("/usr/bin/codesign"),
+            String::from("-d"),
+            String::from("-r-"),
+            path_text.clone(),
+        ])?;
+        let designated_requirement =
+            parse_designated_requirement(&Self::combined(&requirement_output));
+        let certificate_sha256 = self.extract_certificate_hashes(&path_text)?;
+        Ok(SignatureRecord {
+            signed: true,
+            valid,
+            identifier: metadata.identifier,
+            identity_name: metadata.identity_name,
+            designated_requirement,
+            certificate_sha256,
+            failure,
+        })
+    }
+}
+
+impl MacSignatureVerifier {
+    fn extract_certificate_hashes(&self, path: &str) -> Result<Vec<String>, StageError> {
+        let seq = SIGNING_TEMP_COUNTER.fetch_add(1, Ordering::SeqCst);
+        let prefix = self
+            .temp_dir
+            .join(format!("stage-signing-{}-{seq}", std::process::id()));
+        let prefix_text = prefix.to_string_lossy().into_owned();
+        let output = self.run(&[
+            String::from("/usr/bin/codesign"),
+            String::from("-d"),
+            format!("--extract-certificates={prefix_text}"),
+            path.to_owned(),
+        ])?;
+        if !output.success {
+            return Ok(Vec::new());
+        }
+        let mut hashes = Vec::new();
+        for index in 0..8u32 {
+            let cert_path = PathBuf::from(format!("{prefix_text}{index}"));
+            match std::fs::read(&cert_path) {
+                Ok(bytes) => {
+                    hashes.push(sha256_hex(&bytes));
+                    if let Err(cleanup_error) =
+                        stage_platform::store::remove_file_if_exists(&cert_path)
+                    {
+                        eprintln!(
+                            "stage-signing: cleanup extracted certificate failed: {}",
+                            cleanup_error.message
+                        );
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(signature_error(
+                        "certificate_extract_failed",
+                        format!("read extracted certificate: {error}"),
+                    ));
+                }
+            }
+        }
+        Ok(hashes)
+    }
+}

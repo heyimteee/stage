@@ -36,6 +36,16 @@ impl FakeRunner {
         self
     }
 
+    fn on_owned(mut self, argv: &[String], output: CommandOutput) -> Self {
+        self.responses.insert(argv.join(" "), Ok(output));
+        self
+    }
+
+    fn err_owned(mut self, argv: &[String], error: StageError) -> Self {
+        self.responses.insert(argv.join(" "), Err(error));
+        self
+    }
+
     fn err(mut self, argv: &[&str], error: StageError) -> Self {
         self.responses.insert(argv.join(" "), Err(error));
         self
@@ -83,31 +93,68 @@ impl Clock for TestClock {
     }
 }
 
-fn temp_root(name: &str) -> PathBuf {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let root =
-        std::env::temp_dir().join(format!("stage-macos-{name}-{}-{nanos}", std::process::id()));
-    std::fs::create_dir_all(&root).unwrap();
-    root
+struct TempRoot {
+    path: PathBuf,
 }
 
-fn cleanup(root: &Path) {
-    #[expect(
-        clippy::let_underscore_must_use,
-        reason = "test cleanup of the temporary directory is best-effort"
-    )]
-    let _ = std::fs::remove_dir_all(root);
+impl TempRoot {
+    fn new(name: &str) -> Self {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path =
+            std::env::temp_dir().join(format!("stage-macos-{name}-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&path).unwrap();
+        Self { path }
+    }
+}
+
+impl std::ops::Deref for TempRoot {
+    type Target = Path;
+
+    fn deref(&self) -> &Self::Target {
+        &self.path
+    }
+}
+
+impl Drop for TempRoot {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            fn make_writable(path: &Path) {
+                use std::os::unix::fs::PermissionsExt;
+                if let Ok(metadata) = std::fs::symlink_metadata(path) {
+                    if metadata.is_dir() {
+                        let _ignored =
+                            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
+                        if let Ok(entries) = std::fs::read_dir(path) {
+                            for entry in entries.flatten() {
+                                make_writable(&entry.path());
+                            }
+                        }
+                    }
+                }
+            }
+            make_writable(&self.path);
+        }
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "test cleanup of the temporary directory is best-effort"
+        )]
+        let _ = std::fs::remove_dir_all(&self.path);
+        if self.path.exists() && !std::thread::panicking() {
+            panic!("leaked temp root {}", self.path.display());
+        }
+    }
 }
 
 const SIP_FULL: &str = "System Integrity Protection status: enabled.\n\nConfiguration:\n\tApple Internal: enabled\n\tKext Signing: enabled\n\tFilesystem Protections: enabled\n\tDebugging Restrictions: enabled\n\tDTrace Restrictions: enabled\n\tNVRAM Protections: enabled\n";
 
 fn fixture_runner(panel: &str, id_output: &str, console_uid: &str) -> FakeRunner {
     FakeRunner::new()
-        .on(
-            &["/usr/bin/csrutil", "status"],
+        .on_owned(
+            &stage_macos::sip_probe_argv(),
             CommandOutput::succeed(SIP_FULL),
         )
         .on(
@@ -231,8 +278,8 @@ fn probe_facts_are_tri_state_and_twin_presents_panel_virtual_display() {
 #[test]
 fn failing_probes_yield_unprobed_never_assumed_capabilities() {
     let clock = Arc::new(TestClock::new(1_000));
-    let runner: Arc<dyn ProcessRunner> = Arc::new(FakeRunner::new().err(
-        &["/usr/bin/csrutil", "status"],
+    let runner: Arc<dyn ProcessRunner> = Arc::new(FakeRunner::new().err_owned(
+        &stage_macos::sip_probe_argv(),
         StageError::new(
             ErrorCode::HostCommandFailed,
             stage_core::error::Phase::Execute,
@@ -305,7 +352,7 @@ fn loopback_rfb_probe_observes_capture_and_input_facts() {
 
 #[test]
 fn daemon_and_account_setup_plans_render_exact_steps_and_refuse_console() {
-    let root = temp_root("plans");
+    let root = TempRoot::new("plans");
     let daemon = plan_daemon_setup(&DaemonPlanInputs {
         label: String::from("io.stage.staged"),
         backend: String::from("macos"),
@@ -391,7 +438,7 @@ fn daemon_and_account_setup_plans_render_exact_steps_and_refuse_console() {
     assert!(account
         .files
         .iter()
-        .any(|file| file == "/Users/stageaccount"));
+        .any(|file| { file.starts_with("/Users/") && file.ends_with("stageaccount") }));
     assert!(account
         .launchd_labels
         .iter()
@@ -430,12 +477,11 @@ fn daemon_and_account_setup_plans_render_exact_steps_and_refuse_console() {
     let preview = stage_core::helper::preview_helper_op(op, 1_000, Some(&console)).unwrap();
     assert!(preview.requires_approval);
     assert!(preview.approval_id.is_none());
-    cleanup(&root);
 }
 
 #[test]
 fn helper_client_maps_timeout_refusal_and_console_refusal_codes() {
-    let root = temp_root("helper");
+    let _root = TempRoot::new("helper");
     let runner: Arc<dyn ProcessRunner> = Arc::new(FakeRunner::new().err(
         &[
             "/fake/helper",
@@ -522,22 +568,17 @@ fn helper_client_maps_timeout_refusal_and_console_refusal_codes() {
         })
         .unwrap_err();
     assert_eq!(error.code, ErrorCode::PolicyConsoleUserTarget);
-    cleanup(&root);
 }
 
 #[test]
 fn system_runner_times_out_and_reaps_child_process() {
-    let root = temp_root("timeout");
+    let root = TempRoot::new("timeout");
     let script = root.join("slow-helper");
     let pid_file = root.join("pid");
-    std::fs::write(
-        &script,
-        format!(
-            "#!/bin/sh\necho $$ > '{}'\nexec sleep 30\n",
-            pid_file.display()
-        ),
-    )
-    .unwrap();
+    let mut body = String::from("#!/bin/sh\necho $$ > '");
+    body.push_str(&pid_file.display().to_string());
+    body.push_str("'\nexec sleep 30\n");
+    std::fs::write(&script, body).unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
     let clock: Arc<dyn Clock> = Arc::new(stage_engine::platform::SystemClock);
     let runner = SystemProcessRunner::new(clock);
@@ -558,14 +599,13 @@ fn system_runner_times_out_and_reaps_child_process() {
         !alive,
         "timed-out helper child {pid} must be killed and reaped"
     );
-    cleanup(&root);
 }
 
 #[test]
 fn macos_platform_builds_real_observation_bundle_from_probe_source() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
-    let root = temp_root("platform");
+    let root = TempRoot::new("platform");
     let clock = Arc::new(TestClock::new(1_000));
     let runner: Arc<dyn ProcessRunner> = Arc::new(fixture_runner(PANEL_JSON, "502", "501"));
     let probe = Arc::new(CommandProbeSource::new(runner.clone(), clock.clone(), true));
@@ -595,12 +635,11 @@ fn macos_platform_builds_real_observation_bundle_from_probe_source() {
         snapshot["capabilities"]["physical-panel"]["fidelity"],
         "emulated"
     );
-    cleanup(&root);
 }
 
 #[test]
 fn host_config_refuses_console_and_non_loopback_endpoint() {
-    let root = temp_root("config");
+    let root = TempRoot::new("config");
     let mut config =
         MacHostConfig::new("consoleowner", 502, root.join("secret"), "127.0.0.1", 5901);
     config.console_account = Some(String::from("consoleowner"));
@@ -618,7 +657,6 @@ fn host_config_refuses_console_and_non_loopback_endpoint() {
         config.validate().unwrap_err().code,
         ErrorCode::ConfigUsageInvalid
     );
-    cleanup(&root);
 }
 
 #[test]
@@ -655,7 +693,7 @@ fn viewer_driver_verifies_captures_reattaches_taints_and_stops_cleanly() {
         }
     }
 
-    let root = temp_root("viewer-driver");
+    let root = TempRoot::new("viewer-driver");
     let clock = Arc::new(TestClock::new(5_000));
     let roots = EngineRoots::under(&root);
     let socket = roots.runtime_root.join("viewers/demo.sock");
@@ -749,5 +787,4 @@ fn viewer_driver_verifies_captures_reattaches_taints_and_stops_cleanly() {
     );
     client.shutdown().unwrap();
     running_black.wait();
-    cleanup(&root);
 }

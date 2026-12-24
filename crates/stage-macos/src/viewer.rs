@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 
@@ -326,26 +326,22 @@ impl MacViewerDriver {
             }
             Err(error) => {
                 child.kill();
-                self.remove_socket_best_effort(&socket);
-                if let Some(last) = last_error {
-                    let mut combined = error;
-                    combined.details = serde_json::json!({
-                        "last_probe_error": last.code.as_str(),
-                        "last_probe_message": last.message,
+                let cleanup = stage_platform::store::remove_file_if_exists(&socket);
+                let mut combined = error;
+                let mut details = serde_json::json!({
+                    "last_probe_error": last_error.as_ref().map(|item| item.code.as_str()),
+                    "last_probe_message": last_error.as_ref().map(|item| item.message.clone()),
+                });
+                if let Err(cleanup_error) = cleanup {
+                    details["cleanup_error"] = serde_json::json!({
+                        "code": cleanup_error.code.as_str(),
+                        "message": cleanup_error.message,
                     });
-                    Err(combined)
-                } else {
-                    Err(error)
                 }
+                combined.details = details;
+                Err(combined)
             }
         }
-    }
-
-    fn remove_socket_best_effort(&self, socket: &Path) {
-        stage_core::error::best_effort(
-            stage_platform::store::remove_file_if_exists(socket),
-            "viewer.remove_stale_socket",
-        );
     }
 
     fn reap_children(&self) {

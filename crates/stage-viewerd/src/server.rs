@@ -419,10 +419,13 @@ impl ViewerServer {
             stopping: false,
         };
         if let Err(error) = inner.persist() {
-            stage_core::error::best_effort(
-                stage_platform::store::remove_file_if_exists(&socket_path),
-                "viewerd.start_cleanup_socket",
-            );
+            if let Err(cleanup_error) = stage_platform::store::remove_file_if_exists(&socket_path) {
+                eprintln!(
+                    "stage-viewerd: cleanup start socket {} failed: {}",
+                    socket_path.display(),
+                    cleanup_error.message
+                );
+            }
             return Err(error);
         }
         let shared = Arc::new(Mutex::new(inner));
@@ -454,10 +457,13 @@ impl ViewerServer {
 }
 
 fn cleanup_socket(path: &Path) {
-    stage_core::error::best_effort(
-        stage_platform::store::remove_file_if_exists(path),
-        "viewerd.cleanup_socket",
-    );
+    if let Err(error) = stage_platform::store::remove_file_if_exists(path) {
+        eprintln!(
+            "stage-viewerd: cleanup socket {} failed: {}",
+            path.display(),
+            error.message
+        );
+    }
 }
 
 fn accept_loop(listener: UnixListener, state: Arc<Mutex<ViewerInner>>, shutdown: Arc<AtomicBool>) {

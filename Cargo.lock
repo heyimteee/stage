@@ -792,6 +792,7 @@ dependencies = [
  "signal-hook",
  "stage-core",
  "stage-engine",
+ "stage-install",
  "stage-macos",
  "stage-platform",
  "stage-project",
@@ -842,6 +843,19 @@ name = "stage-input"
 version = "0.1.0"
 dependencies = [
  "stage-rfb",
+]
+
+[[package]]
+name = "stage-install"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "serde",
+ "serde_json",
+ "stage-core",
+ "stage-engine",
+ "stage-macos",
+ "stage-platform",
 ]
 
 [[package]]
@@ -947,6 +961,7 @@ dependencies = [
  "serde_json",
  "stage-core",
  "stage-engine",
+ "stage-install",
  "stage-macos",
  "stage-platform",
  "stage-project",

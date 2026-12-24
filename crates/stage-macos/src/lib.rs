@@ -14,6 +14,7 @@ pub mod helper;
 pub mod plan;
 pub mod probe;
 pub mod process;
+pub mod signing;
 pub mod viewer;
 
 pub use backend::{capability_status_map, probe_summary, MacHostConfig, MacPlatform};
@@ -22,6 +23,12 @@ pub use plan::{
     plan_account_setup, plan_daemon_setup, plan_helper_command, AccountPlanInputs,
     DaemonPlanInputs, SetupPlan, SetupPlanStep,
 };
-pub use probe::{parse_panel_probe, parse_ps_sessions, probe_host_facts, SessionProbe};
+pub use probe::{
+    parse_panel_probe, parse_ps_sessions, probe_host_facts, sip_probe_argv, SessionProbe,
+};
 pub use process::{CommandOutput, ProcessRunner, SystemProcessRunner};
+pub use signing::{
+    normalize_certificate_sha256, parse_codesign_metadata, parse_designated_requirement,
+    MacSignatureVerifier, SignatureRecord, SignatureVerifier, SignedArtifactPolicy, TrustAnchor,
+};
 pub use viewer::{MacViewerDriver, SystemViewerSpawner, ViewerSpawner};

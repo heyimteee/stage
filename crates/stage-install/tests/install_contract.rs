@@ -1,0 +1,431 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#![allow(clippy::result_large_err)]
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use serde_json::Value;
+use stage_core::error::ErrorCode;
+use stage_install::{
+    check_privileged_invocation, check_root_owned_file, plan_for_verb, IdentityConfig,
+    InstallConfig, InstallVerb, RootFileMetadata,
+};
+use stage_macos::signing::TrustAnchor;
+
+const CERT: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+const REQUIREMENT: &str = "identifier \"stage-helper\" and certificate leaf = H\"cccc\"";
+
+struct TempRoot {
+    path: PathBuf,
+}
+
+impl TempRoot {
+    fn new(name: &str) -> Self {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "stage-install-test-{name}-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&path).unwrap();
+        Self { path }
+    }
+}
+
+impl std::ops::Deref for TempRoot {
+    type Target = Path;
+
+    fn deref(&self) -> &Self::Target {
+        &self.path
+    }
+}
+
+impl Drop for TempRoot {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            fn make_writable(path: &Path) {
+                use std::os::unix::fs::PermissionsExt;
+                if let Ok(metadata) = std::fs::symlink_metadata(path) {
+                    if metadata.is_dir() {
+                        let _ignored =
+                            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
+                        if let Ok(entries) = std::fs::read_dir(path) {
+                            for entry in entries.flatten() {
+                                make_writable(&entry.path());
+                            }
+                        }
+                    }
+                }
+            }
+            make_writable(&self.path);
+        }
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "test cleanup of the temporary directory is best-effort"
+        )]
+        let _ = std::fs::remove_dir_all(&self.path);
+        if self.path.exists() && !std::thread::panicking() {
+            panic!("leaked temp root {}", self.path.display());
+        }
+    }
+}
+
+fn fixture_config(root: &Path) -> InstallConfig {
+    let config = InstallConfig {
+        schema_version: 1,
+        owner: String::from("operator"),
+        owner_uid: 502,
+        installer_path: PathBuf::from("/usr/local/libexec/stage-install"),
+        helper_source: root.join("built/stage-helper"),
+        helper_dest: PathBuf::from("/Library/PrivilegedHelperTools/stage-helper"),
+        helper_label: String::from("io.stage.helper"),
+        helper_plist_path: PathBuf::from("/Library/LaunchDaemons/io.stage.helper.plist"),
+        sudoers_path: PathBuf::from("/etc/sudoers.d/stage-install"),
+        trust_anchor_path: PathBuf::from("/Library/Application Support/Stage/trust.json"),
+        identity: IdentityConfig {
+            name: String::from("Stage Local Signing"),
+            certificate_sha256: CERT.to_owned(),
+            designated_requirement: REQUIREMENT.to_owned(),
+        },
+    };
+    assert!(config.validate().is_ok(), "{:?}", config.validate());
+    config
+}
+
+fn run_bin(args: &[&str]) -> (i32, String, String) {
+    let output = Command::new(env!("CARGO_BIN_EXE_stage-install"))
+        .args(args)
+        .output()
+        .expect("run stage-install");
+    (
+        output.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+fn write_config(root: &TempRoot, config: &InstallConfig) -> PathBuf {
+    let path = root.join("install-config.json");
+    std::fs::write(&path, serde_json::to_string_pretty(config).unwrap()).unwrap();
+    path
+}
+
+#[test]
+fn install_plan_renders_files_modes_owners_labels_sudoers_and_shell_free_steps() {
+    let root = TempRoot::new("plan-install");
+    let config = fixture_config(&root);
+    let plan = plan_for_verb(
+        &config,
+        Path::new("/tmp/build/stage-install"),
+        InstallVerb::InstallHelper,
+        true,
+    )
+    .unwrap();
+    assert_eq!(plan.verb, "install-helper");
+    assert_eq!(plan.owner, "operator");
+    assert_eq!(plan.owner_uid, 502);
+    assert_eq!(plan.launchd_labels, vec![String::from("io.stage.helper")]);
+    assert_eq!(plan.files.len(), 6);
+    let sudoers = plan.sudoers_drop_in.as_ref().unwrap();
+    assert!(sudoers.contains(
+        "operator ALL=(root) NOPASSWD: /usr/local/libexec/stage-install install-helper, /usr/local/libexec/stage-install uninstall-helper, /usr/local/libexec/stage-install status"
+    ));
+    assert!(!sudoers.contains("ALL=(root) ALL"));
+    assert!(!sudoers.contains("NOPASSWD: ALL"));
+    for spec in &plan.files {
+        assert!(spec.owner == "root");
+        assert!(spec.group == "wheel");
+        assert!(spec.mode.starts_with('0'));
+        if spec.path == config.sudoers_path {
+            assert_eq!(spec.mode, "0440");
+            assert_eq!(spec.contents.as_deref(), Some(sudoers.as_str()));
+        }
+        if spec.path == config.helper_plist_path {
+            assert_eq!(spec.mode, "0644");
+            let plist = spec.contents.as_ref().unwrap();
+            assert!(plist.contains("<string>io.stage.helper</string>"));
+            assert!(plist.contains("<string>/Library/PrivilegedHelperTools/stage-helper</string>"));
+        }
+        if spec.path == config.helper_dest || spec.path == config.installer_path {
+            assert_eq!(spec.mode, "0555");
+        }
+    }
+    let step_ids: Vec<&str> = plan.steps.iter().map(|step| step.id.as_str()).collect();
+    for required in [
+        "verify-helper-signature",
+        "verify-installer-signature",
+        "write-trust-anchor",
+        "write-installer",
+        "write-helper",
+        "write-sudoers-temp",
+        "validate-sudoers",
+        "install-sudoers",
+        "bootstrap-launch-daemon",
+        "verify-installed",
+    ] {
+        assert!(
+            step_ids.contains(&required),
+            "missing step {required}: {step_ids:?}"
+        );
+    }
+    for step in &plan.steps {
+        for arg in &step.argv {
+            assert!(
+                !matches!(arg.as_str(), "sh" | "bash" | "zsh" | "-c"),
+                "shell token in {}: {:?}",
+                step.id,
+                step.argv
+            );
+            assert!(!arg.contains('\n'));
+        }
+        if !step.argv.is_empty() {
+            assert!(
+                step.argv[0].starts_with('/'),
+                "relative tool path in {}",
+                step.id
+            );
+        }
+    }
+    let visudo = plan
+        .steps
+        .iter()
+        .find(|step| step.id == "validate-sudoers")
+        .unwrap();
+    assert_eq!(visudo.argv[0], "/usr/sbin/visudo");
+    assert_eq!(visudo.argv[1], "-cf");
+    assert!(visudo.argv[2].contains("sudoers.d") && visudo.argv[2].contains(".tmp"));
+    let bootstrap = plan
+        .steps
+        .iter()
+        .find(|step| step.id == "bootstrap-launch-daemon")
+        .unwrap();
+    assert_eq!(bootstrap.argv[0], "/bin/launchctl");
+    assert_eq!(bootstrap.argv[1], "bootstrap");
+    assert_eq!(bootstrap.launchd_label.as_deref(), Some("io.stage.helper"));
+}
+
+#[test]
+fn uninstall_and_status_plans_render_scoped_removal_and_checks() {
+    let root = TempRoot::new("plan-other");
+    let config = fixture_config(&root);
+    let uninstall = plan_for_verb(
+        &config,
+        Path::new("/tmp/build/stage-install"),
+        InstallVerb::UninstallHelper,
+        true,
+    )
+    .unwrap();
+    assert_eq!(uninstall.verb, "uninstall-helper");
+    assert_eq!(uninstall.removed_files.len(), 6);
+    assert!(uninstall.removed_files.contains(&config.sudoers_path));
+    assert!(uninstall.removed_files.contains(&config.helper_dest));
+    assert!(uninstall.removed_files.contains(&config.helper_plist_path));
+    assert!(uninstall.removed_files.contains(&config.installer_path));
+    let bootout = uninstall
+        .steps
+        .iter()
+        .find(|step| step.id == "bootout-launch-daemon")
+        .unwrap();
+    assert_eq!(
+        bootout.argv,
+        vec![
+            "/bin/launchctl".to_owned(),
+            "bootout".to_owned(),
+            "system/io.stage.helper".to_owned()
+        ]
+    );
+    assert!(uninstall
+        .steps
+        .iter()
+        .any(|step| step.id == "verify-removed" && step.kind == "verify"));
+
+    let status = plan_for_verb(
+        &config,
+        Path::new("/tmp/build/stage-install"),
+        InstallVerb::Status,
+        true,
+    )
+    .unwrap();
+    assert_eq!(status.verb, "status");
+    assert!(status
+        .steps
+        .iter()
+        .any(|step| step.id == "check-installer-binary"));
+    assert!(status
+        .steps
+        .iter()
+        .any(|step| step.id == "check-sudoers-drop-in"));
+    assert!(status
+        .steps
+        .iter()
+        .any(|step| step.id == "check-helper-signature"));
+    assert!(status
+        .steps
+        .iter()
+        .any(|step| step.id == "check-launchd-label"));
+    assert!(status
+        .files
+        .iter()
+        .any(|spec| { spec.path == config.sudoers_path && spec.mode == "0440" }));
+}
+
+#[test]
+fn installer_cli_plan_works_unprivileged_and_execute_refuses_non_root() {
+    let root = TempRoot::new("cli");
+    let config = fixture_config(&root);
+    let config_path = write_config(&root, &config);
+    let (code, stdout, stderr) = run_bin(&[
+        "--json",
+        "--config",
+        &config_path.to_string_lossy(),
+        "--plan",
+        "install-helper",
+    ]);
+    assert_eq!(code, 0, "stdout={stdout} stderr={stderr}");
+    let envelope: Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert_eq!(envelope["ok"], true, "{envelope}");
+    assert_eq!(envelope["operation"], "stage.install");
+    assert_eq!(envelope["result"]["verb"], "install-helper");
+    assert_eq!(envelope["result"]["dry_run"], true);
+    assert_eq!(envelope["result"]["files"].as_array().unwrap().len(), 6);
+    assert_eq!(envelope["result"]["launchd_labels"][0], "io.stage.helper");
+    assert!(envelope["result"]["sudoers_drop_in"]
+        .as_str()
+        .unwrap()
+        .contains("NOPASSWD: /usr/local/libexec/stage-install install-helper"));
+    assert!(envelope["result"]["bootstrap_command"]
+        .as_str()
+        .unwrap()
+        .contains("sudo "));
+
+    let (code, stdout, stderr) = run_bin(&[
+        "--json",
+        "--config",
+        &config_path.to_string_lossy(),
+        "install-helper",
+    ]);
+    assert_eq!(code, 97, "stdout={stdout} stderr={stderr}");
+    let refused: Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert_eq!(refused["ok"], false);
+    assert_eq!(refused["errors"][0]["code"], "policy.approval_required");
+    assert!(refused["errors"][0]["message"]
+        .as_str()
+        .unwrap()
+        .contains("root via sudo"));
+
+    let (code, _stdout, _stderr) =
+        run_bin(&["--config", &config_path.to_string_lossy(), "run-shell"]);
+    assert_eq!(code, 2, "unknown verb must be refused by clap");
+
+    let (code, stdout, _stderr) = run_bin(&[
+        "--json",
+        "--config",
+        &config_path.to_string_lossy(),
+        "status",
+    ]);
+    assert_eq!(code, 97, "{stdout}");
+    let refused: Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert_eq!(refused["errors"][0]["code"], "policy.approval_required");
+}
+
+#[test]
+fn config_validation_identity_and_root_owned_binary_checks_fail_closed() {
+    let root = TempRoot::new("validation");
+    let config = fixture_config(&root);
+    let mut bad_owner = config.clone();
+    bad_owner.owner = String::from("bad owner");
+    assert_eq!(
+        bad_owner.validate().unwrap_err().code,
+        ErrorCode::ConfigUsageInvalid
+    );
+    let mut root_owner = config.clone();
+    root_owner.owner_uid = 0;
+    assert_eq!(
+        root_owner.validate().unwrap_err().code,
+        ErrorCode::ConfigUsageInvalid
+    );
+    let mut credential_in_path = config.clone();
+    credential_in_path.installer_path = PathBuf::from("/usr/local/bin/stage install");
+    assert_eq!(
+        credential_in_path.validate().unwrap_err().code,
+        ErrorCode::ConfigUsageInvalid
+    );
+    let mut duplicate = config.clone();
+    duplicate.helper_dest = duplicate.installer_path.clone();
+    assert_eq!(
+        duplicate.validate().unwrap_err().code,
+        ErrorCode::ConfigUsageInvalid
+    );
+    let mut bad_cert = config.clone();
+    bad_cert.identity.certificate_sha256 = String::from("deadbeef");
+    assert_eq!(
+        bad_cert.validate().unwrap_err().code,
+        ErrorCode::PolicyHelperIdentityMismatch
+    );
+    assert!(TrustAnchor::new("Stage Local Signing", CERT, REQUIREMENT).is_ok());
+
+    assert_eq!(
+        check_privileged_invocation(&config, 502, Some(502), Some("operator"))
+            .unwrap_err()
+            .code,
+        ErrorCode::PolicyApprovalRequired
+    );
+    assert_eq!(
+        check_privileged_invocation(&config, 0, Some(999), Some("other"))
+            .unwrap_err()
+            .code,
+        ErrorCode::PolicyPeerDenied
+    );
+    assert!(check_privileged_invocation(&config, 0, Some(502), Some("operator")).is_ok());
+
+    let good = RootFileMetadata {
+        uid: 0,
+        gid: 0,
+        mode: 0o555,
+        is_regular_file: true,
+        is_symlink: false,
+    };
+    let path = Path::new("/usr/local/libexec/stage-install");
+    assert!(check_root_owned_file(path, &good, Some(0o555)).is_ok());
+    let not_root = RootFileMetadata {
+        uid: 502,
+        ..good.clone()
+    };
+    assert_eq!(
+        check_root_owned_file(path, &not_root, Some(0o555))
+            .unwrap_err()
+            .code,
+        ErrorCode::PolicyHelperIdentityMismatch
+    );
+    let writable = RootFileMetadata {
+        mode: 0o575,
+        ..good.clone()
+    };
+    assert!(check_root_owned_file(path, &writable, Some(0o555)).is_err());
+    let symlink = RootFileMetadata {
+        is_symlink: true,
+        ..good.clone()
+    };
+    assert!(check_root_owned_file(path, &symlink, Some(0o555)).is_err());
+    let owner_writable = RootFileMetadata {
+        mode: 0o755,
+        ..good
+    };
+    assert!(check_root_owned_file(path, &owner_writable, Some(0o555)).is_err());
+    let plist = RootFileMetadata {
+        uid: 0,
+        gid: 0,
+        mode: 0o644,
+        is_regular_file: true,
+        is_symlink: false,
+    };
+    assert!(check_root_owned_file(
+        Path::new("/Library/LaunchDaemons/io.stage.helper.plist"),
+        &plist,
+        Some(0o644)
+    )
+    .is_ok());
+}

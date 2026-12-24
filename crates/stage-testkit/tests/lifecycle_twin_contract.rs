@@ -1,7 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 #![allow(clippy::result_large_err)]
 
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use stage_core::error::ErrorCode;
@@ -12,21 +11,62 @@ use stage_engine::locks::HostLease;
 use stage_engine::roots::EngineRoots;
 use stage_testkit::{FakeClock, FakeFaults, FakePlatform};
 
-fn temp_root(name: &str) -> PathBuf {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let root = std::env::temp_dir().join(format!(
-        "stage-lifecycle-{name}-{}-{nanos}",
-        std::process::id()
-    ));
-    fs::create_dir_all(&root).unwrap();
-    root
+struct TempRoot {
+    path: PathBuf,
 }
 
-fn cleanup(root: &Path) {
-    stage_testkit::cleanup_temp_root(root);
+impl TempRoot {
+    fn new(name: &str) -> Self {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "stage-lifecycle-{name}-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&path).unwrap();
+        Self { path }
+    }
+}
+
+impl std::ops::Deref for TempRoot {
+    type Target = Path;
+
+    fn deref(&self) -> &Self::Target {
+        &self.path
+    }
+}
+
+impl Drop for TempRoot {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            fn make_writable(path: &Path) {
+                use std::os::unix::fs::PermissionsExt;
+                if let Ok(metadata) = std::fs::symlink_metadata(path) {
+                    if metadata.is_dir() {
+                        let _ignored =
+                            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
+                        if let Ok(entries) = std::fs::read_dir(path) {
+                            for entry in entries.flatten() {
+                                make_writable(&entry.path());
+                            }
+                        }
+                    }
+                }
+            }
+            make_writable(&self.path);
+        }
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "test cleanup of the temporary directory is best-effort"
+        )]
+        let _ = std::fs::remove_dir_all(&self.path);
+        if self.path.exists() && !std::thread::panicking() {
+            panic!("leaked temp root {}", self.path.display());
+        }
+    }
 }
 
 fn request(op_id: &str, stage: &str) -> LifecycleRequest {
@@ -43,7 +83,7 @@ fn request(op_id: &str, stage: &str) -> LifecycleRequest {
 
 #[test]
 fn lifecycle_up_down_shot_input_and_repeat_are_clean() {
-    let root = temp_root("cycle");
+    let root = TempRoot::new("cycle");
     let platform = FakePlatform::new(1_790_000_000);
     let engine = Engine::new(EngineRoots::under(&root), platform.bundle());
     let up = engine.lifecycle_up(&request("up-1", "demo")).unwrap();
@@ -73,7 +113,7 @@ fn lifecycle_up_down_shot_input_and_repeat_are_clean() {
 
 #[test]
 fn black_frame_taints_session_requires_reset_and_clears_after_clean_down() {
-    let root = temp_root("taint");
+    let root = TempRoot::new("taint");
     let platform = FakePlatform::new(1_790_000_000);
     let engine = Engine::new(EngineRoots::under(&root), platform.bundle());
     engine.lifecycle_up(&request("up-1", "demo")).unwrap();
@@ -107,7 +147,7 @@ fn black_frame_taints_session_requires_reset_and_clears_after_clean_down() {
 
 #[test]
 fn recovery_reattaches_live_viewer_and_taints_lost_viewer_deterministically() {
-    let root = temp_root("reattach");
+    let root = TempRoot::new("reattach");
     let platform = FakePlatform::new(1_790_000_000);
     let engine = Engine::new(EngineRoots::under(&root), platform.bundle());
     engine.lifecycle_up(&request("up-1", "demo")).unwrap();
@@ -171,7 +211,7 @@ fn failure_paths_leave_no_lease_session_viewer_or_pending_operation() {
             ErrorCode::ViewerCaptureBroken,
         ),
     ] {
-        let root = temp_root(name);
+        let root = TempRoot::new(name);
         let platform = FakePlatform::new(1_790_000_000);
         platform.set_faults(faults);
         let engine = Engine::new(EngineRoots::under(&root), platform.bundle());
@@ -214,13 +254,12 @@ fn failure_paths_leave_no_lease_session_viewer_or_pending_operation() {
             stage_core::error::CleanupStatus::Clean,
             "{name}"
         );
-        cleanup(&root);
     }
 }
 
 #[test]
 fn lease_conflict_refuses_lifecycle_up_before_side_effects() {
-    let root = temp_root("lease");
+    let root = TempRoot::new("lease");
     let clock: std::sync::Arc<dyn stage_engine::platform::Clock> =
         std::sync::Arc::new(FakeClock::new(1_790_000_000));
     let platform = FakePlatform::with_clock(clock);
@@ -243,12 +282,11 @@ fn lease_conflict_refuses_lifecycle_up_before_side_effects() {
     assert_eq!(platform.snapshot().viewer_start_count, 0);
     assert!(!platform.snapshot().account_verified);
     lease.release("other-owner", "other-op").unwrap();
-    cleanup(&root);
 }
 
 #[test]
 fn cleanup_step_failure_returns_cleanup_code_and_retains_host_lease() {
-    let root = temp_root("cleanup-step");
+    let root = TempRoot::new("cleanup-step");
     let platform = FakePlatform::new(1_790_000_000);
     let engine = Engine::new(EngineRoots::under(&root), platform.bundle());
     engine.lifecycle_up(&request("up", "demo")).unwrap();
@@ -271,5 +309,4 @@ fn cleanup_step_failure_returns_cleanup_code_and_retains_host_lease() {
         .pending_cleanup_dir()
         .join("down.json")
         .exists());
-    cleanup(&root);
 }

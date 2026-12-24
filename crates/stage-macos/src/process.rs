@@ -64,6 +64,8 @@ impl ProcessRunner for SystemProcessRunner {
         let mut command = Command::new(program);
         command
             .args(&argv[1..])
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());

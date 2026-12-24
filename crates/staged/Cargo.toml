@@ -22,6 +22,7 @@ stage-core = { path = "../stage-core" }
 stage-platform = { path = "../stage-platform" }
 stage-engine = { path = "../stage-engine" }
 stage-macos = { path = "../stage-macos" }
+stage-install = { path = "../stage-install" }
 stage-project = { path = "../stage-project" }
 stage-testkit = { path = "../stage-testkit", optional = true }
 serde = { version = "1", features = ["derive"] }

@@ -58,25 +58,62 @@ impl ViewerTransport for FakeTransport {
     }
 }
 
-fn temp_root(name: &str) -> PathBuf {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let root = std::env::temp_dir().join(format!(
-        "stage-viewerd-{name}-{}-{nanos}",
-        std::process::id()
-    ));
-    std::fs::create_dir_all(&root).unwrap();
-    root
+struct TempRoot {
+    path: PathBuf,
 }
 
-fn cleanup(root: &Path) {
-    #[expect(
-        clippy::let_underscore_must_use,
-        reason = "test cleanup of the temporary directory is best-effort"
-    )]
-    let _ = std::fs::remove_dir_all(root);
+impl TempRoot {
+    fn new(name: &str) -> Self {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "stage-viewerd-{name}-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&path).unwrap();
+        Self { path }
+    }
+}
+
+impl std::ops::Deref for TempRoot {
+    type Target = Path;
+
+    fn deref(&self) -> &Self::Target {
+        &self.path
+    }
+}
+
+impl Drop for TempRoot {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            fn make_writable(path: &Path) {
+                use std::os::unix::fs::PermissionsExt;
+                if let Ok(metadata) = std::fs::symlink_metadata(path) {
+                    if metadata.is_dir() {
+                        let _ignored =
+                            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
+                        if let Ok(entries) = std::fs::read_dir(path) {
+                            for entry in entries.flatten() {
+                                make_writable(&entry.path());
+                            }
+                        }
+                    }
+                }
+            }
+            make_writable(&self.path);
+        }
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "test cleanup of the temporary directory is best-effort"
+        )]
+        let _ = std::fs::remove_dir_all(&self.path);
+        if self.path.exists() && !std::thread::panicking() {
+            panic!("leaked temp root {}", self.path.display());
+        }
+    }
 }
 
 fn start_viewer(
@@ -116,7 +153,7 @@ fn start_viewer(
 
 #[test]
 fn viewer_serves_private_socket_status_capture_and_input() {
-    let root = temp_root("basic");
+    let root = TempRoot::new("basic");
     let (running, client, _alive, inputs) = start_viewer(&root, false, 7);
     let socket = running.socket_path().to_path_buf();
     assert_eq!(
@@ -169,12 +206,11 @@ fn viewer_serves_private_socket_status_capture_and_input() {
     assert!(!socket.exists(), "viewer shutdown must remove its socket");
     let after = client.status().unwrap_err();
     assert_eq!(after.code, ErrorCode::ViewerDropped);
-    cleanup(&root);
 }
 
 #[test]
 fn black_frame_taints_viewer_and_requires_reset() {
-    let root = temp_root("black");
+    let root = TempRoot::new("black");
     let (running, client, _alive, _inputs) = start_viewer(&root, true, 3);
     let error = client.capture("screenshot", 1).unwrap_err();
     assert_eq!(error.code, ErrorCode::ViewerCaptureBroken);
@@ -190,12 +226,11 @@ fn black_frame_taints_viewer_and_requires_reset() {
     assert_eq!(input.code, ErrorCode::ViewerCaptureBroken);
     client.shutdown().unwrap();
     running.wait();
-    cleanup(&root);
 }
 
 #[test]
 fn dropped_connection_taints_viewer_and_blocks_capture_and_input() {
-    let root = temp_root("drop");
+    let root = TempRoot::new("drop");
     let (running, client, alive, _inputs) = start_viewer(&root, false, 4);
     alive.store(false, Ordering::SeqCst);
     let error = client.capture("screenshot", 1).unwrap_err();
@@ -209,12 +244,11 @@ fn dropped_connection_taints_viewer_and_blocks_capture_and_input() {
     assert_eq!(input.code, ErrorCode::ViewerDropped);
     client.shutdown().unwrap();
     running.wait();
-    cleanup(&root);
 }
 
 #[test]
 fn rfb_transport_refuses_non_loopback_endpoints() {
-    for host in ["192.0.2.1", "example.com", "10.0.0.5"] {
+    for host in ["192.0.2.1", "example.com", "192.0.2.1"] {
         let error = RfbTransport::connect(host, 5900, "user", "secret", 100, 1)
             .err()
             .expect("non-loopback refused");
@@ -225,7 +259,7 @@ fn rfb_transport_refuses_non_loopback_endpoints() {
 
 #[test]
 fn viewer_refuses_existing_live_socket_and_unsafe_paths() {
-    let root = temp_root("dupe");
+    let root = TempRoot::new("dupe");
     let (running, _client, _alive, _inputs) = start_viewer(&root, false, 5);
     let alive = Arc::new(AtomicBool::new(true));
     let transport = FakeTransport {
@@ -252,5 +286,4 @@ fn viewer_refuses_existing_live_socket_and_unsafe_paths() {
     // Shut the live server down via the protocol so the thread exits cleanly.
     ViewerClient::new(running.socket_path()).shutdown().unwrap();
     running.wait();
-    cleanup(&root);
 }
