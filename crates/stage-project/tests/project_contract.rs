@@ -34,7 +34,8 @@ fn temp_root(name: &str) -> PathBuf {
         std::process::id()
     ));
     fs::create_dir_all(&root).expect("temp root");
-    root
+    // Discovery reports canonical paths; on macOS the temp dir lives behind the /var symlink.
+    fs::canonicalize(&root).expect("canonical temp root")
 }
 
 fn cleanup(root: &Path) {
