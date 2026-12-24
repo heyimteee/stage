@@ -4892,7 +4892,7 @@ mod tests {
     }
     #[test]
     fn simulated_capabilities_use_null_fidelity_and_reject_native_claims() {
-        let simulated_source = ObservationSource::Simulated;
+        let simulated_source = SIMULATED_OBSERVATION_SOURCES[0];
         let facts = HostFacts {
             gui_session: Observation::observed(true, simulated_source, 1_700_000_000),
             ..HostFacts::default()

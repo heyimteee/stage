@@ -1753,17 +1753,84 @@ fn rule_simulated_backend_claims(_repo: &Repo, file: &RepoFile) -> Vec<String> {
     if !file.path.starts_with("crates/stage-testkit/") && !lower.contains("fake") {
         return Vec::new();
     }
-    let mut findings = Vec::new();
-    for token in [
+    let Ok(parsed) = syn::parse_file(&file.text) else {
+        return vec![String::from("parse-error")];
+    };
+    const PROHIBITED: &[&str] = &[
         "ObservationSource::HostProbe",
         "ObservationSource::HostConfig",
         "ObservationSource::Operator",
-    ] {
-        if file.text.contains(token) {
-            findings.push(token.to_owned());
+        "ObservationPolicy::Real",
+        "REAL_OBSERVATION_SOURCES",
+    ];
+    fn matched(joined: &str) -> Option<&'static str> {
+        PROHIBITED
+            .iter()
+            .find(|needle| joined.ends_with(**needle))
+            .copied()
+    }
+    let mut aliases = BTreeMap::new();
+    let mut globs = BTreeSet::new();
+    let mut findings = BTreeSet::new();
+    for item in &parsed.items {
+        if let syn::Item::Use(item_use) = item {
+            let mut item_aliases = BTreeMap::new();
+            collect_use_aliases("", &item_use.tree, &mut item_aliases);
+            for full in item_aliases.values() {
+                if let Some(token) = matched(full) {
+                    findings.insert(token.to_owned());
+                }
+            }
+            aliases.extend(item_aliases);
+            collect_use_globs("", &item_use.tree, &mut globs);
         }
     }
-    findings
+    struct Finder<'a> {
+        aliases: &'a BTreeMap<String, String>,
+        globs: &'a BTreeSet<String>,
+        findings: &'a mut BTreeSet<String>,
+    }
+    impl<'ast> syn::visit::Visit<'ast> for Finder<'_> {
+        fn visit_path(&mut self, node: &'ast syn::Path) {
+            let segments: Vec<String> = node
+                .segments
+                .iter()
+                .map(|segment| segment.ident.to_string())
+                .collect();
+            if !segments.is_empty() {
+                let mut candidates = Vec::new();
+                let joined = segments.join("::");
+                if let Some(full) = self.aliases.get(&segments[0]) {
+                    let rest = segments[1..].join("::");
+                    if rest.is_empty() {
+                        candidates.push(full.clone());
+                    } else {
+                        candidates.push(format!("{full}::{rest}"));
+                    }
+                } else {
+                    candidates.push(joined.clone());
+                }
+                if segments.len() == 1 {
+                    for glob in self.globs {
+                        candidates.push(format!("{glob}::{}", segments[0]));
+                    }
+                }
+                for candidate in candidates {
+                    if let Some(token) = matched(&candidate) {
+                        self.findings.insert(token.to_owned());
+                    }
+                }
+            }
+            syn::visit::visit_path(self, node);
+        }
+    }
+    let mut finder = Finder {
+        aliases: &aliases,
+        globs: &globs,
+        findings: &mut findings,
+    };
+    syn::visit::Visit::visit_file(&mut finder, &parsed);
+    findings.into_iter().collect()
 }
 
 fn rule_simulated_production(_repo: &Repo, file: &RepoFile) -> Vec<String> {
@@ -2541,6 +2608,30 @@ mod durable_policy_tests {
             text: String::from("fn other(){ let _ = std::fs::write(\"a\", b\"x\"); }"),
         };
         assert!(!rule_durable_writes(&repo, &sibling).is_empty());
+    }
+
+    #[test]
+    fn simulated_backend_fixture_resolves_use_aliases_and_source_consts() {
+        let repo = Repo {
+            files: Vec::new(),
+            paths: BTreeSet::new(),
+        };
+        let fake = RepoFile {
+            path: String::from("crates/stage-testkit/src/fake_fixture.rs"),
+            text: String::from(
+                "use ObservationSource::{HostProbe as Probe};\nuse stage_core::observe::REAL_OBSERVATION_SOURCES as REAL;\nfn fake() { let _ = Probe; let _ = REAL; let _ = ObservationPolicy::Real; }",
+            ),
+        };
+        let findings = rule_simulated_backend_claims(&repo, &fake);
+        assert_eq!(
+            findings,
+            vec![
+                String::from("ObservationPolicy::Real"),
+                String::from("ObservationSource::HostProbe"),
+                String::from("REAL_OBSERVATION_SOURCES"),
+            ],
+            "fake backend alias/const claims must be flagged"
+        );
     }
 
     #[test]
