@@ -4940,6 +4940,37 @@ fn matrix_assert_derived_views_rebuilt(fixture: &MatrixFixture, now: u64) {
     }
 }
 
+fn matrix_assert_reads_return_journal_state_without_rewriting_view(
+    engine: &Engine,
+    fixture: &MatrixFixture,
+    now: u64,
+) {
+    let journal = Journal::new(fixture.roots.journal_path());
+    let runtime_path = fixture.roots.stage_runtime_path("demo").unwrap();
+    let before = fs::read(&runtime_path).ok();
+    let status = engine.lifecycle_status("demo").unwrap();
+    let stages = engine.lifecycle_stages().unwrap();
+    let after = fs::read(&runtime_path).ok();
+    assert_eq!(
+        before, after,
+        "read-only lifecycle queries must not rewrite a deferred runtime.json"
+    );
+    if let Some(replayed) = journal.replay_stage("demo", now + 1000).unwrap() {
+        assert_eq!(
+            status, replayed,
+            "lifecycle_status must return the journal-correct runtime"
+        );
+        let listed = stages
+            .iter()
+            .find(|runtime| runtime.stage == "demo")
+            .unwrap();
+        assert_eq!(
+            *listed, replayed,
+            "lifecycle_stages must return the journal-correct runtime"
+        );
+    }
+}
+
 #[test]
 fn generated_write_failure_matrix_covers_every_observed_boundary() {
     use stage_core::durable::DurableWriteClass;
@@ -5154,9 +5185,19 @@ fn generated_write_failure_matrix_covers_every_observed_boundary() {
                             write_fixture.roots.clone(),
                             write_fixture.platform.bundle(),
                         );
+                        if *class == DurableWriteClass::DerivedView {
+                            matrix_assert_reads_return_journal_state_without_rewriting_view(
+                                &write_engine,
+                                &write_fixture,
+                                now,
+                            );
+                        }
                         let write_report = write_engine
                             .recover(now + 1000, 600)
                             .unwrap_or_else(|error| panic!("recovery failed: {error:?}"));
+                        if *class == DurableWriteClass::DerivedView {
+                            matrix_assert_derived_views_rebuilt(&write_fixture, now);
+                        }
                         let crash_engine = Engine::new(
                             crash_fixture.roots.clone(),
                             crash_fixture.platform.bundle(),
@@ -5207,9 +5248,6 @@ fn generated_write_failure_matrix_covers_every_observed_boundary() {
                             "crash reference repeated recovery not idempotent"
                         );
                         let _ = (write_report, crash_report);
-                        if *class == DurableWriteClass::DerivedView {
-                            matrix_assert_derived_views_rebuilt(&write_fixture, now);
-                        }
                     }
                     MatrixFamily::MutationLedger => {
                         matrix_mutation_recover(&write_fixture, now + 1000)
