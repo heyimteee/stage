@@ -287,6 +287,7 @@ or `declared` (manifest opt-in required).
 | `daemon.unavailable` / `daemon.busy` / `daemon.restarted` / `daemon.state_stale` | environment_failure | 6 | conditional | Socket absent, lock busy, or reset/mid-op state drift (reconcile before retry) |
 | `daemon.timeout` | timeout | 98 | conditional | RPC deadline; reconcile state before retry |
 | `daemon.protocol_unsupported` / `daemon.event_log_unavailable` | environment_failure | 6 | never | Protocol version mismatch (no downgrade) / event log unavailable (fail closed) |
+| `daemon.recovery_required` | environment_failure | 6 | conditional | A failed operation left durable state pending and in-process recovery failed (for example storage remains unwritable); details name the pending op and failing boundary; restore write access then retry |
 | `daemon.idempotency_conflict` | user_error | 2 | never | Same idempotency key with different payload or ambiguous mutation |
 | `daemon.rate_limited` / `events.cursor_expired` | environment_failure | 6 | conditional | Caller must honor `retry_after_ms` / resync with fresh cursor; never blind retry |
 | `request.invalid` / `request.unknown_op` | user_error | 2 | never | Malformed RPC/NDJSON request or unsupported operation |

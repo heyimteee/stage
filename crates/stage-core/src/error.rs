@@ -375,6 +375,7 @@ define_error_codes!(
     DaemonBusy => ("daemon.busy", EnvironmentFailure, 6, Conditional),
     DaemonRestarted => ("daemon.restarted", EnvironmentFailure, 6, Conditional),
     DaemonStateStale => ("daemon.state_stale", EnvironmentFailure, 6, Conditional),
+    DaemonRecoveryRequired => ("daemon.recovery_required", EnvironmentFailure, 6, Conditional),
     DaemonTimeout => ("daemon.timeout", Timeout, 98, Conditional),
     DaemonProtocolUnsupported => ("daemon.protocol_unsupported", EnvironmentFailure, 6, Never),
     DaemonEventLogUnavailable => ("daemon.event_log_unavailable", EnvironmentFailure, 6, Never),
@@ -1872,6 +1873,7 @@ mod tests {
             ErrorCode::PolicyProtectedLabel,
             ErrorCode::PolicyShadowDisabled,
             ErrorCode::PolicyLeaseConflict,
+            ErrorCode::DaemonRecoveryRequired,
             ErrorCode::CapabilityMissing,
             ErrorCode::CapabilitySipPostureMismatch,
             ErrorCode::TestAssertionFailed,
@@ -1887,6 +1889,11 @@ mod tests {
         assert_eq!(ErrorCode::ViewerCaptureBroken.exit(), 4);
         assert_eq!(lookup_code("timeout.cleanup").unwrap().exit, 70);
         assert_eq!(ErrorCode::PolicyLeaseConflict.exit(), 97);
+        let recovery = lookup_code("daemon.recovery_required").unwrap();
+        assert_eq!(recovery.id, ErrorCode::DaemonRecoveryRequired);
+        assert_eq!(recovery.class, ErrorClass::EnvironmentFailure);
+        assert_eq!(recovery.exit, 6);
+        assert_eq!(recovery.retry, RetryPolicyKind::Conditional);
         assert_eq!(lookup_code("capability.missing").unwrap().exit, 7);
         assert_eq!(lookup_code("timeout.test").unwrap().exit, 98);
     }

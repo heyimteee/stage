@@ -168,6 +168,7 @@ Relevant RPC/MCP mappings:
 | `request.invalid`, `request.unknown_op`, `config.mode_ambiguous`, `config.mode_not_allowed`, `config.run_not_found`, `config.usage_invalid` | 2 | no | malformed/unsupported request or explicit mode/selector missing |
 | `daemon.unavailable`, `daemon.restarted`, `daemon.state_stale`, `daemon.busy` | 6 | conditional | socket absent/restarting/state drift; reconcile/recovers per retry eligibility |
 | `daemon.protocol_unsupported`, `daemon.event_log_unavailable` | 6 | no | version mismatch / fail-closed event append |
+| `daemon.recovery_required` | 6 | conditional | pending failed op needs in-process recovery; details name op and failing boundary; restore write access then retry |
 | `daemon.idempotency_conflict` | 2 | no | same key, different payload |
 | `policy.peer_denied`, `policy.mode_conflict`, `policy.lease_conflict`, `policy.approval_required`/`denied`/`expired`, `policy.self_approval`, `policy.guard_refused`, `lifecycle.invalid_transition` | 97 | no | ownership/policy/approval/lease/precondition gate; lease conflict carries holder/expiry + wait remediation |
 | `capability.missing`, `capability.mode_unavailable`, `capability.sip_posture_mismatch` | 7 | no | capability/mode/SIP prerequisite absent before side effects |
