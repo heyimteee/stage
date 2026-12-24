@@ -978,7 +978,7 @@ fn slow_subscriber_is_disconnected_with_cursor_expired_and_expired_subscribe_fai
         &json!({
             "op": "events.subscribe",
             "id": "slow",
-            "params": {"since_seq": cursor, "wait_ms": 3000, "heartbeat_ms": 3000},
+            "params": {"since_seq": cursor, "wait_ms": 150, "heartbeat_ms": 3000},
         }),
     );
     assert_eq!(read_line(&mut reader)["type"], "ack");
@@ -998,7 +998,12 @@ fn slow_subscriber_is_disconnected_with_cursor_expired_and_expired_subscribe_fai
     let mut saw_error = false;
     for _ in 0..20 {
         let frame = read_line(&mut reader);
-        if frame["type"] == "error" {
+        let kind = frame["type"].as_str().unwrap_or("");
+        assert!(
+            kind == "event" || kind == "error",
+            "unexpected frame while draining slow subscriber: {frame}"
+        );
+        if kind == "error" {
             assert_eq!(frame["errors"][0]["code"], "events.cursor_expired");
             assert!(frame["retry_after_ms"].as_u64().is_some());
             saw_error = true;
@@ -1008,6 +1013,12 @@ fn slow_subscriber_is_disconnected_with_cursor_expired_and_expired_subscribe_fai
     assert!(
         saw_error,
         "slow subscriber was not disconnected with cursor_expired"
+    );
+    let mut trailing = String::new();
+    assert_eq!(
+        reader.read_line(&mut trailing).unwrap(),
+        0,
+        "cursor_expired error frame must terminate the subscription"
     );
     drop(stream);
 
@@ -1052,6 +1063,197 @@ fn slow_subscriber_is_disconnected_with_cursor_expired_and_expired_subscribe_fai
         frame["errors"][0]["details"]["fresh_cursor"],
         floor.saturating_sub(1)
     );
+}
+
+#[test]
+fn subscription_deadline_expires_after_blocked_large_frame_then_sends_end() {
+    let h = start_harness_with("deadline-frame", &[ModeId::Twin], |config| {
+        config.limits.max_wait_ms = 5000;
+        config.limits.subscriber_write_stall_ms = 5000;
+    });
+    let up = call(
+        &h.socket,
+        json!({
+            "op": "stages.up",
+            "id": "up",
+            "owner": "agent-a",
+            "params": {"stage": "demo", "mode": "twin"},
+        }),
+    );
+    assert_eq!(up["ok"], true, "{up}");
+    let listed = call(
+        &h.socket,
+        json!({"op": "events.list", "id": "cursor", "params": {"limit": 200}}),
+    );
+    let cursor = listed["result"]["next_seq"].as_u64().unwrap();
+    let text = "y".repeat(900 * 1024);
+    let typed = call(
+        &h.socket,
+        json!({
+            "op": "input.type",
+            "id": "large-event",
+            "owner": "agent-a",
+            "params": {"stage": "demo", "text": text},
+        }),
+    );
+    assert_eq!(typed["ok"], true, "{typed}");
+
+    let (mut stream, mut reader) = connect(&h.socket);
+    assert_eq!(hello(&mut stream, &mut reader, 2)["ok"], true);
+    send(
+        &mut stream,
+        &json!({
+            "op": "events.subscribe",
+            "id": "deadline-frame",
+            "params": {"since_seq": cursor, "wait_ms": 300, "heartbeat_ms": 3000},
+        }),
+    );
+    assert_eq!(read_line(&mut reader)["type"], "ack");
+    let (sender, receiver) = std::sync::mpsc::channel::<()>();
+    assert!(matches!(
+        receiver.recv_timeout(std::time::Duration::from_millis(500)),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+    ));
+    drop(sender);
+
+    let mut events = 0usize;
+    let mut saw_end = false;
+    for _ in 0..4 {
+        let frame = read_line(&mut reader);
+        match frame["type"].as_str().unwrap_or("") {
+            "event" => {
+                assert!(frame["event"].is_object(), "{frame}");
+                assert!(frame["seq"].as_u64().is_some(), "{frame}");
+                events += 1;
+            }
+            "end" => {
+                assert!(frame["next_seq"].as_u64().is_some(), "{frame}");
+                saw_end = true;
+                break;
+            }
+            other => panic!("unexpected frame before end: {other}: {frame}"),
+        }
+    }
+    assert!(events > 0, "blocked large frame must complete before end");
+    assert!(saw_end, "deadline end frame must follow the complete frame");
+    let mut trailing = String::new();
+    assert_eq!(reader.read_line(&mut trailing).unwrap(), 0);
+}
+
+#[test]
+fn stalled_subscriber_is_closed_after_write_stall_and_records_event() {
+    let h = start_harness_with("stall-close", &[ModeId::Twin], |config| {
+        config.limits.max_wait_ms = 5000;
+        config.limits.subscriber_write_stall_ms = 100;
+        config.limits.max_subscriptions = 2;
+    });
+    let up = call(
+        &h.socket,
+        json!({
+            "op": "stages.up",
+            "id": "up",
+            "owner": "agent-a",
+            "params": {"stage": "demo", "mode": "twin"},
+        }),
+    );
+    assert_eq!(up["ok"], true, "{up}");
+    let listed = call(
+        &h.socket,
+        json!({"op": "events.list", "id": "cursor", "params": {"limit": 200}}),
+    );
+    let cursor = listed["result"]["next_seq"].as_u64().unwrap();
+    let text = "z".repeat(900 * 1024);
+    let typed = call(
+        &h.socket,
+        json!({
+            "op": "input.type",
+            "id": "stall-event",
+            "owner": "agent-a",
+            "params": {"stage": "demo", "text": text},
+        }),
+    );
+    assert_eq!(typed["ok"], true, "{typed}");
+
+    let (mut stream, mut reader) = connect(&h.socket);
+    assert_eq!(hello(&mut stream, &mut reader, 2)["ok"], true);
+    send(
+        &mut stream,
+        &json!({
+            "op": "events.subscribe",
+            "id": "stall-close",
+            "params": {"since_seq": cursor, "wait_ms": 5000, "heartbeat_ms": 3000},
+        }),
+    );
+    assert_eq!(read_line(&mut reader)["type"], "ack");
+
+    // The consumer stops reading. The daemon must close the connection after the stall bound.
+    let (sender, receiver) = std::sync::mpsc::channel::<()>();
+    assert!(matches!(
+        receiver.recv_timeout(std::time::Duration::from_millis(400)),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+    ));
+    drop(sender);
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .unwrap();
+    use std::io::Read as _;
+    let mut received = 0usize;
+    let mut buffer = [0u8; 16 * 1024];
+    loop {
+        match stream.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(count) => received += count,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => panic!("daemon did not close stalled subscriber: {error}"),
+        }
+    }
+    assert!(
+        received > 0,
+        "a partial frame is expected when the stall closes the connection"
+    );
+    assert_eq!(h.inner().subscriptions.load(Ordering::SeqCst), 0);
+
+    let listed = call(
+        &h.socket,
+        json!({"op": "events.list", "id": "stall-list", "params": {"limit": 200}}),
+    );
+    assert_eq!(listed["ok"], true, "{listed}");
+    let events = listed["result"]["events"].as_array().unwrap();
+    let stalled = events
+        .iter()
+        .find(|event| event["type"] == "daemon.subscriber_write_stalled")
+        .unwrap_or_else(|| panic!("missing stall event in {events:?}"));
+    assert_eq!(stalled["ok"], false, "{stalled}");
+    assert_eq!(stalled["data"]["stall_ms"], 100, "{stalled}");
+    assert_eq!(
+        stalled["data"]["operation"], "events.subscribe",
+        "{stalled}"
+    );
+}
+
+#[test]
+fn subscriber_write_stall_limit_is_validated() {
+    let root = temp_root("bad-stall");
+    let roots = EngineRoots::under(&root);
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let (factory, _platforms) = factory_for_modes(&[ModeId::Twin]);
+    for stall_ms in [0, stage_core::api::MAX_SUBSCRIBER_WRITE_STALL_MS + 1] {
+        let mut config = DaemonConfig::default();
+        config.limits.subscriber_write_stall_ms = stall_ms;
+        let error = Daemon::new(roots.clone(), factory.clone(), clock.clone(), config)
+            .err()
+            .unwrap_or_else(|| panic!("stall limit {stall_ms} must be rejected"));
+        assert_eq!(
+            error.code,
+            stage_core::error::ErrorCode::ConfigUsageInvalid,
+            "{error:?}"
+        );
+        assert!(
+            error.message.contains("subscriber_write_stall_ms"),
+            "{error:?}"
+        );
+    }
+    stage_testkit::cleanup_temp_root(&root);
 }
 
 #[test]
