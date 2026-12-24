@@ -220,10 +220,10 @@ pub fn check_path_ancestors_with(
 }
 
 fn observe_real_ancestor(dir: &Path) -> std::io::Result<PathAncestorMetadata> {
-    let metadata = std::fs::symlink_metadata(dir)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let metadata = std::fs::symlink_metadata(dir)?;
         Ok(PathAncestorMetadata {
             uid: metadata.uid(),
             mode: metadata.permissions().mode(),
@@ -233,12 +233,11 @@ fn observe_real_ancestor(dir: &Path) -> std::io::Result<PathAncestorMetadata> {
     }
     #[cfg(not(unix))]
     {
-        Ok(PathAncestorMetadata {
-            uid: 0,
-            mode: 0o755,
-            is_dir: metadata.is_dir(),
-            is_symlink: metadata.file_type().is_symlink(),
-        })
+        let _ = dir;
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "ancestor metadata checks require a Unix host",
+        ))
     }
 }
 
@@ -456,9 +455,9 @@ pub fn read_root_file_metadata(path: &Path) -> Result<RootFileMetadata, StageErr
     {
         let _ = path;
         Err(StageError::new(
-            ErrorCode::HostIoError,
+            ErrorCode::CapabilityModeUnavailable,
             Phase::Preflight,
-            "root file metadata checks require a Unix host",
+            "root file metadata checks are unsupported on this platform",
         ))
     }
 }
