@@ -475,7 +475,10 @@ fn active_tail_recovers_next_seq_without_state_file_and_appends_do_not_rewrite_s
 fn corrupt_middle_line(path: &Path) {
     let text = fs::read_to_string(path).unwrap();
     let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
-    assert!(lines.len() >= 3, "need a middle line in {path:?}: {lines:?}");
+    assert!(
+        lines.len() >= 3,
+        "need a middle line in {path:?}: {lines:?}"
+    );
     lines[1] = String::from("{\"schema_version\":2,\"corrupt\":true}");
     let mut replacement = lines.join("\n");
     replacement.push('\n');
@@ -487,8 +490,11 @@ fn middle_line_corruption_is_detected_on_load_read_append_and_validate() {
     let root = temp_root("middle-active");
     let log = EventLog::new(&root);
     for index in 0..4 {
-        log.append(event("run.started", EventCategoryV2::Run, index), 1000 + index)
-            .unwrap();
+        log.append(
+            event("run.started", EventCategoryV2::Run, index),
+            1000 + index,
+        )
+        .unwrap();
     }
     let active = root.join("events.jsonl");
     corrupt_middle_line(&active);

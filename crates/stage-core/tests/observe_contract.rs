@@ -17,8 +17,16 @@ fn simulated_observations_are_distinct_and_never_accepted_as_host_probe() {
         sip_posture: simulated,
         ..HostFacts::default()
     };
-    assert!(!facts.probed());
-    assert_eq!(observe(ModeId::Twin, &facts).status, ProbeState::Unprobed);
+    assert!(!facts.probed(stage_core::mode::REAL_OBSERVATION_SOURCES));
+    assert_eq!(
+        observe(
+            ModeId::Twin,
+            &facts,
+            stage_core::mode::REAL_OBSERVATION_SOURCES
+        )
+        .status,
+        ProbeState::Unprobed
+    );
     assert_eq!(
         serde_json::to_value(&facts).unwrap()["sip_posture"]["source"],
         "simulated"

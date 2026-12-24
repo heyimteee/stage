@@ -396,7 +396,7 @@ fn explicit_lifecycle_ops_and_capture_input_work_over_socket() {
     assert_eq!(click["ok"], true, "{click}");
     assert_eq!(click["result"]["capability"], "pointer-input");
     assert_eq!(click["result"]["mechanism"], "fake-viewer-delivery");
-    assert_eq!(click["result"]["observation_source"], "fake");
+    assert_eq!(click["result"]["observation_source"], "simulated");
     assert_eq!(click["result"]["delivered_events"], 1);
     let delivered: Vec<_> = h
         .platforms
@@ -506,10 +506,14 @@ fn managed_tests_run_supports_detach_wait_cancel_timeout_and_matrix() {
             );
             match result["status"].as_str() {
                 Some("available") => {
-                    let fidelity = result["fidelity"].as_str().unwrap_or("");
+                    assert_eq!(
+                        result["observation_source"], "simulated",
+                        "fake capability {capability} in mode {} must be simulated: {result}",
+                        run["mode"]
+                    );
                     assert!(
-                        fidelity == "native" || fidelity == "emulated",
-                        "capability {capability} in mode {} lacks recorded fidelity: {result}",
+                        result["fidelity"].is_null(),
+                        "simulated capability {capability} in mode {} must use null fidelity: {result}",
                         run["mode"]
                     );
                     assert!(
@@ -519,6 +523,11 @@ fn managed_tests_run_supports_detach_wait_cancel_timeout_and_matrix() {
                     available_caps.push(capability.clone());
                 }
                 Some("unavailable") => {
+                    assert_eq!(
+                        result["observation_source"], "simulated",
+                        "fake unavailable capability {capability} in mode {} must be simulated: {result}",
+                        run["mode"]
+                    );
                     assert!(
                         result["reason"].as_str().is_some(),
                         "unavailable capability {capability} lacks reason: {result}"
@@ -529,13 +538,8 @@ fn managed_tests_run_supports_detach_wait_cancel_timeout_and_matrix() {
         }
         for required in ["gui", "clipboard"] {
             assert_eq!(caps[required]["status"], "available", "{run}");
-            assert!(
-                matches!(
-                    caps[required]["fidelity"].as_str(),
-                    Some("native" | "emulated")
-                ),
-                "{run}"
-            );
+            assert_eq!(caps[required]["observation_source"], "simulated", "{run}");
+            assert!(caps[required]["fidelity"].is_null(), "{run}");
         }
         available_caps.sort();
         assert_eq!(run["capability_results"], run["capabilities"]);
@@ -1583,6 +1587,11 @@ fn input_type_delivers_exact_text_and_unsupported_backend_returns_capability_err
     assert_eq!(typed["ok"], true, "{typed}");
     assert_eq!(typed["result"]["action"]["text"], text, "{typed}");
     assert_eq!(typed["result"]["delivered_events"], 1, "{typed}");
+    assert_eq!(
+        typed["result"]["observation_source"], "simulated",
+        "{typed}"
+    );
+    assert!(typed["result"]["fidelity"].is_null(), "{typed}");
     let events: Vec<_> = h
         .platforms
         .iter()
@@ -1633,18 +1642,15 @@ fn input_type_delivers_exact_text_and_unsupported_backend_returns_capability_err
         );
         assert_eq!(unsupported["ok"], false, "{op}: {unsupported}");
         assert_eq!(
-            unsupported["errors"][0]["code"],
-            "capability.mode_unavailable",
+            unsupported["errors"][0]["code"], "capability.mode_unavailable",
             "{op}: {unsupported}"
         );
         assert_eq!(
-            unsupported["errors"][0]["details"]["capability"],
-            capability,
+            unsupported["errors"][0]["details"]["capability"], capability,
             "{op}: {unsupported}"
         );
         assert_eq!(
-            unsupported["errors"][0]["details"]["operation"],
-            op,
+            unsupported["errors"][0]["details"]["operation"], op,
             "{op}: {unsupported}"
         );
     }
@@ -1810,4 +1816,125 @@ fn each_interrupted_pending_operation_recovers_its_own_envelope() {
     }
     running.stop();
     stage_testkit::cleanup_temp_root(&root);
+}
+
+#[test]
+fn doctor_reports_middle_event_log_corruption_and_unknown_ops_are_stamped() {
+    let h = start_harness("doctor-events-corrupt");
+    let up = call(
+        &h.socket,
+        json!({
+            "op": "stages.up",
+            "id": "up",
+            "owner": "agent-a",
+            "params": {"stage": "demo", "mode": "twin"},
+        }),
+    );
+    assert_eq!(up["ok"], true, "{up}");
+    let unknown = call(
+        &h.socket,
+        json!({"op": "does.not.exist", "id": "unknown", "params": {}}),
+    );
+    assert_eq!(unknown["ok"], false, "{unknown}");
+    assert_eq!(unknown["backend"]["kind"], "fake", "{unknown}");
+    assert_eq!(unknown["backend_kind"], "fake", "{unknown}");
+    let path = h.roots.evidence_root.join("events.jsonl");
+    let text = fs::read_to_string(&path).unwrap();
+    let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+    assert!(lines.len() >= 3, "{lines:?}");
+    lines[1] = String::from("{\"schema_version\":2,\"corrupt\":true}");
+    let mut corrupted = lines.join("\n");
+    corrupted.push('\n');
+    fs::write(&path, corrupted).unwrap();
+    let doctor = call(
+        &h.socket,
+        json!({"op": "doctor", "id": "doctor", "params": {"offline": true}}),
+    );
+    assert_eq!(doctor["ok"], false, "{doctor}");
+    let checks = doctor["result"]["checks"].as_array().unwrap();
+    let events_check = checks
+        .iter()
+        .find(|check| check["id"] == "events.parse")
+        .unwrap_or_else(|| panic!("missing events.parse in {doctor}"));
+    assert_eq!(events_check["status"], "fail", "{events_check}");
+    assert_eq!(
+        events_check["code"], "daemon.event_log_unavailable",
+        "{events_check}"
+    );
+}
+
+#[test]
+fn fake_backend_refuses_native_fidelity_requirements() {
+    let h = start_harness("fake-native-requirement");
+    let project = h.root.join("project");
+    write_fixture(
+        &project,
+        &[(
+            "tests/smoke.sh",
+            "#!/bin/sh\nset -eu\necho run >> \"$COUNTER_FILE\"\nexit 0\n",
+        )],
+    );
+    let counter = h.root.join("counter.txt");
+    let file = project.join("Stagefile.yaml");
+    fs::write(
+        &file,
+        format!(
+            r#"
+version: 1
+name: demo
+modes:
+  allowed: [twin]
+  default: twin
+environment:
+  locale: en_US.UTF-8
+  timezone: UTC
+  keyboard_layout: US
+  fixture_home: ./fixtures/profile
+  env:
+    COUNTER_FILE: {}
+tests:
+  - name: smoke
+    run: ./tests/smoke.sh
+    timeout: 10s
+    requires:
+      - capability: gui
+        fidelity: native
+"#,
+            counter.to_string_lossy()
+        ),
+    )
+    .unwrap();
+    let response = call(
+        &h.socket,
+        json!({
+            "op": "tests.run",
+            "id": "native",
+            "owner": "agent-a",
+            "params": {
+                "file": file.to_string_lossy(),
+                "mode": "twin",
+                "wait": true,
+            },
+        }),
+    );
+    assert_eq!(response["ok"], false, "{response}");
+    assert_eq!(
+        response["errors"][0]["code"], "capability.missing",
+        "{response}"
+    );
+    let missing = &response["errors"][0]["details"]["missing"][0];
+    assert_eq!(missing["required_fidelity"], "native", "{response}");
+    assert!(missing["observed_fidelity"].is_null(), "{response}");
+    assert_eq!(missing["observation_source"], "simulated", "{response}");
+    assert!(
+        missing["reason"]
+            .as_str()
+            .unwrap_or("")
+            .contains("simulated"),
+        "{response}"
+    );
+    assert!(
+        !counter.exists(),
+        "native refusal must happen before execution"
+    );
 }

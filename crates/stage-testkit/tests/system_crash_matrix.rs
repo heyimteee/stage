@@ -427,13 +427,7 @@ fn event_append_io_is_independent_of_existing_archives() {
                 subscriber_queue_frames: 4,
             },
         );
-        let warmup = EventV2::new(
-            5000,
-            0,
-            "run.finished",
-            EventCategoryV2::Run,
-            "warmup",
-        );
+        let warmup = EventV2::new(5000, 0, "run.finished", EventCategoryV2::Run, "warmup");
         steady.append(warmup, 5000).unwrap();
         let boundaries = Arc::new(Mutex::new(Vec::new()));
         let rec = boundaries.clone();

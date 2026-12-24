@@ -763,10 +763,7 @@ impl EventLog {
         loop {
             let mut line = String::new();
             let read = probe_read_line(&mut reader, &mut line).map_err(|error| {
-                event_log_error(
-                    "read event segment",
-                    format!("{}: {error}", path.display()),
-                )
+                event_log_error("read event segment", format!("{}: {error}", path.display()))
             })?;
             if read == 0 {
                 break;
@@ -826,11 +823,9 @@ impl EventLog {
         expected_first: u64,
         expected_last: u64,
     ) -> Result<SegmentMeta, StageError> {
-        let meta = self
-            .scan_segment_from_disk(name, path)?
-            .ok_or_else(|| {
-                event_log_error("validate event segment", format!("archive {name} is empty"))
-            })?;
+        let meta = self.scan_segment_from_disk(name, path)?.ok_or_else(|| {
+            event_log_error("validate event segment", format!("archive {name} is empty"))
+        })?;
         if meta.first_seq != expected_first || meta.last_seq != expected_last {
             return Err(event_log_error(
                 "validate event segment",
@@ -864,16 +859,13 @@ impl EventLog {
         let active_meta = self.scan_segment_from_disk("events.jsonl", &active_path)?;
         let mut archive_last = archives.iter().map(|meta| meta.last_seq).max().unwrap_or(0);
         let stored_next = state.as_ref().map(|state| state.next_seq).unwrap_or(1);
-        let mut next_seq = stored_next
-            .max(archive_last.saturating_add(1))
-            .max(1);
+        let mut next_seq = stored_next.max(archive_last.saturating_add(1)).max(1);
         if let Some(meta) = &active_meta {
             next_seq = next_seq.max(meta.last_seq.saturating_add(1));
         }
         archive_last = archives.iter().map(|meta| meta.last_seq).max().unwrap_or(0);
         next_seq = next_seq.max(archive_last.saturating_add(1)).max(1);
-        let active = active_meta
-            .unwrap_or_else(|| SegmentMeta::empty("events.jsonl", next_seq));
+        let active = active_meta.unwrap_or_else(|| SegmentMeta::empty("events.jsonl", next_seq));
         let retained_from_seq = archives
             .first()
             .map(|meta| meta.first_seq)
@@ -1332,10 +1324,9 @@ impl EventLog {
         let mut reader = BufReader::new(file);
         loop {
             let mut line = String::new();
-            let read = probe_read_line(&mut reader, &mut line)
-                .map_err(|error| {
-                    event_log_error("read event line", format!("{}: {error}", path.display()))
-                })?;
+            let read = probe_read_line(&mut reader, &mut line).map_err(|error| {
+                event_log_error("read event line", format!("{}: {error}", path.display()))
+            })?;
             if read == 0 {
                 break;
             }

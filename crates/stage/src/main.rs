@@ -1444,7 +1444,11 @@ fn discovered_app_cooperation() -> mode_contract::AppCooperation {
 
 fn cmd_modes(cli: &Cli, mode: Option<&str>) -> Result<i32> {
     let probe_facts = sip::probe_host_facts();
-    let report = mode_contract::modes_report_with(&probe_facts, discovered_app_cooperation());
+    let report = mode_contract::modes_report_with(
+        &probe_facts,
+        discovered_app_cooperation(),
+        mode_contract::REAL_OBSERVATION_SOURCES,
+    );
     let report_value = serde_json::to_value(&report).unwrap_or(Value::Null);
     if let Some(mode_text) = mode {
         let mode_id = match parse_mode_arg(mode_text, "/mode") {
@@ -2195,7 +2199,11 @@ fn cmd_doctor(
     }
 
     let probe_facts = sip::probe_host_facts();
-    let modes_report = mode_contract::modes_report_with(&probe_facts, discovered_app_cooperation());
+    let modes_report = mode_contract::modes_report_with(
+        &probe_facts,
+        discovered_app_cooperation(),
+        mode_contract::REAL_OBSERVATION_SOURCES,
+    );
     if let Some(mode) = parsed_mode {
         if let Some(entry) = modes_report.modes.iter().find(|entry| entry.id == mode) {
             match entry.status {

@@ -756,11 +756,7 @@ fn replay_stored_response(
     inner.finalize_response(request.id.clone(), envelope, true)
 }
 
-pub fn dispatch(
-    inner: &Arc<DaemonInner>,
-    request: &RpcRequest,
-    peer_uid: u32,
-) -> DaemonResponse {
+pub fn dispatch(inner: &Arc<DaemonInner>, request: &RpcRequest, peer_uid: u32) -> DaemonResponse {
     let Some(descriptor) = api::operation(&request.op) else {
         let envelope = inner.failure_envelope(
             &request.op,
@@ -962,11 +958,9 @@ pub fn dispatch(
         let result = execute_op(inner, descriptor, request, Some(scope), &params_hash);
         let envelope = envelope_from_result(inner, descriptor, request, result);
         let response = inner.finalize_response(request.id.clone(), envelope, false);
-        if let Err(error) = journal.mutation_complete(
-            scope,
-            response.as_value().clone(),
-            inner.now(),
-        ) {
+        if let Err(error) =
+            journal.mutation_complete(scope, response.as_value().clone(), inner.now())
+        {
             let failure = inner.failure_envelope(
                 descriptor.name,
                 request,
@@ -1087,9 +1081,9 @@ fn replay_journal_record(
             return inner.finalize_response(request.id.clone(), envelope, true);
         }
         if scope.op == "runs.start" {
-            if let Ok(outcome) =
-                serde_json::from_value::<stage_engine::engine::LowLevelRunOutcome>(committed.clone())
-            {
+            if let Ok(outcome) = serde_json::from_value::<stage_engine::engine::LowLevelRunOutcome>(
+                committed.clone(),
+            ) {
                 let run_id = if record.run_id.is_empty() {
                     outcome.run_id.clone()
                 } else {
@@ -1415,11 +1409,11 @@ fn handle_doctor(
             "inspect lease files and recover the daemon",
         )),
     }
-    match inner
-        .events
-        .validate_all()
-        .and_then(|()| inner.events.read_after(None, &EventFilter::default(), Some(1), 200))
-    {
+    match inner.events.validate_all().and_then(|()| {
+        inner
+            .events
+            .read_after(None, &EventFilter::default(), Some(1), 200)
+    }) {
         Ok(page) => checks.push(DoctorCheck::pass(
             "events.parse",
             "events",

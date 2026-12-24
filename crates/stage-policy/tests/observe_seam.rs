@@ -103,8 +103,8 @@ fn every_allowlisted_durable_primitive_calls_the_observe_seam() {
         if !file.text.contains("durable::observe") {
             continue;
         }
-        let parsed =
-            syn::parse_file(&file.text).unwrap_or_else(|error| panic!("parse {}: {error}", file.path));
+        let parsed = syn::parse_file(&file.text)
+            .unwrap_or_else(|error| panic!("parse {}: {error}", file.path));
         for function in durable_primitive_functions(&parsed) {
             if !checked.contains(&(file.path.clone(), function.clone())) {
                 undeclared.push(format!("{}::{function}", file.path));

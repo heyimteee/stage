@@ -448,6 +448,8 @@ pub trait PlatformInfo: Send + Sync {
     fn os_facts(&self) -> Observation<OsFingerprint>;
     fn host_key(&self) -> Observation<String>;
     fn host_facts(&self) -> HostFacts;
+    /// Observation sources this backend is allowed to resolve capability facts from.
+    fn accepted_observation_sources(&self) -> &'static [stage_core::observe::ObservationSource];
 }
 
 pub trait SecretsProvider: Send + Sync {
@@ -471,6 +473,12 @@ pub struct PlatformBundle {
 impl PlatformBundle {
     pub fn mode_id(&self) -> ModeId {
         self.mode.mode()
+    }
+
+    pub fn accepted_observation_sources(
+        &self,
+    ) -> &'static [stage_core::observe::ObservationSource] {
+        self.info.accepted_observation_sources()
     }
 }
 

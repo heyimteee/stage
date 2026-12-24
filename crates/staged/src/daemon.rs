@@ -887,11 +887,7 @@ impl DaemonInner {
         if replayed {
             envelope.replayed = Some(true);
             for error in &mut envelope.errors {
-                let mut details = error
-                    .details
-                    .as_object()
-                    .cloned()
-                    .unwrap_or_default();
+                let mut details = error.details.as_object().cloned().unwrap_or_default();
                 details.insert(String::from("status"), json!("failed"));
                 details.insert(String::from("recoverable"), json!(false));
                 error.details = Value::Object(details);

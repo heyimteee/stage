@@ -22,6 +22,10 @@ impl ObservationSource {
         ObservationSource::Simulated,
     ];
 
+    pub const fn is_simulated(self) -> bool {
+        matches!(self, ObservationSource::Simulated)
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             ObservationSource::HostProbe => "host_probe",
@@ -39,6 +43,15 @@ impl fmt::Display for ObservationSource {
         f.write_str(self.as_str())
     }
 }
+
+/// Observation sources accepted from a real host-backed platform.
+pub const REAL_OBSERVATION_SOURCES: &[ObservationSource] = &[
+    ObservationSource::HostProbe,
+    ObservationSource::HostConfig,
+    ObservationSource::Operator,
+];
+/// Observation sources accepted from a simulated/fake platform.
+pub const SIMULATED_OBSERVATION_SOURCES: &[ObservationSource] = &[ObservationSource::Simulated];
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]

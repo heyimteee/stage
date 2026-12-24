@@ -152,6 +152,12 @@ pub const RULES: &[Rule] = &[
         matcher: rule_simulated_production,
     },
     Rule {
+        id: "simulated-backend-claims",
+        description: "simulated or fake backends must not construct host/configured/operator observations",
+        include_policy_crate: false,
+        matcher: rule_simulated_backend_claims,
+    },
+    Rule {
         id: "workspace-lints",
         description: "every workspace crate uses [lints] workspace = true",
         include_policy_crate: true,
@@ -1727,6 +1733,27 @@ impl<'ast> syn::visit::Visit<'ast> for DurableWriteVisitor {
     }
 }
 
+fn rule_simulated_backend_claims(_repo: &Repo, file: &RepoFile) -> Vec<String> {
+    if !file.path.starts_with("crates/") || !file.path.contains("/src/") {
+        return Vec::new();
+    }
+    let lower = file.path.to_ascii_lowercase();
+    if !file.path.starts_with("crates/stage-testkit/") && !lower.contains("fake") {
+        return Vec::new();
+    }
+    let mut findings = Vec::new();
+    for token in [
+        "ObservationSource::HostProbe",
+        "ObservationSource::HostConfig",
+        "ObservationSource::Operator",
+    ] {
+        if file.text.contains(token) {
+            findings.push(token.to_owned());
+        }
+    }
+    findings
+}
+
 fn rule_simulated_production(_repo: &Repo, file: &RepoFile) -> Vec<String> {
     if !file.path.starts_with("crates/") || !file.path.contains("/src/") {
         return Vec::new();
@@ -2195,6 +2222,34 @@ mod durable_policy_tests {
             text: String::from("fn other(){ let _ = std::fs::write(\"a\", b\"x\"); }"),
         };
         assert!(!rule_durable_writes(&repo, &sibling).is_empty());
+    }
+
+    #[test]
+    fn simulated_backend_fixture_cannot_claim_host_observations() {
+        let repo = Repo {
+            files: Vec::new(),
+            paths: BTreeSet::new(),
+        };
+        let fake = RepoFile {
+            path: String::from("crates/stage-testkit/src/lib.rs"),
+            text: String::from("fn fake(){ let _ = ObservationSource::HostProbe; }"),
+        };
+        let findings = rule_simulated_backend_claims(&repo, &fake);
+        assert_eq!(
+            findings,
+            vec![String::from("ObservationSource::HostProbe")],
+            "fake backend claiming host-probe observation must be flagged"
+        );
+        let honest = RepoFile {
+            path: String::from("crates/stage-testkit/src/lib.rs"),
+            text: String::from("fn fake(){ let _ = ObservationSource::Simulated; }"),
+        };
+        assert!(rule_simulated_backend_claims(&repo, &honest).is_empty());
+        let real = RepoFile {
+            path: String::from("crates/stage-engine/src/platform.rs"),
+            text: String::from("fn real(){ let _ = ObservationSource::HostProbe; }"),
+        };
+        assert!(rule_simulated_backend_claims(&repo, &real).is_empty());
     }
 }
 

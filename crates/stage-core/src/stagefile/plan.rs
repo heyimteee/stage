@@ -390,12 +390,7 @@ fn observation_for(
     facts: &HostFacts,
     app_cooperation: mode::AppCooperation,
 ) -> mode::ModeObservation {
-    mode::observe_with_app_cooperation(
-        mode,
-        facts,
-        &[crate::observe::ObservationSource::HostProbe],
-        app_cooperation,
-    )
+    mode::observe_with_app_cooperation(mode, facts, mode::REAL_OBSERVATION_SOURCES, app_cooperation)
 }
 
 fn mode_metadata_for(
@@ -1051,7 +1046,10 @@ pub fn build_plan(
         plan.mode_metadata = updated_metadata;
         plan.warnings.sort();
         plan.warnings.dedup();
-        plan.probe = Some(mode::probe_json(probe_facts));
+        plan.probe = Some(mode::probe_json(
+            probe_facts,
+            mode::REAL_OBSERVATION_SOURCES,
+        ));
     } else {
         plan.warnings.extend(
             observations

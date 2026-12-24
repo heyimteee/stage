@@ -7,15 +7,7 @@ use std::fmt;
 use crate::error::{ErrorCode, Phase, Remediation, RemediationStep, RunContext, StageError};
 use crate::observe::{Observation, ObservationSource};
 
-const HOST_PROBE_OBSERVATIONS: &[ObservationSource] = &[ObservationSource::HostProbe];
-const MODE_CONFIG_OBSERVATIONS: &[ObservationSource] =
-    &[ObservationSource::HostConfig, ObservationSource::Operator];
-const MODE_VALIDATION_OBSERVATIONS: &[ObservationSource] = &[ObservationSource::HostProbe];
-const CAPABILITY_ACCEPTED_SOURCES: &[ObservationSource] = &[
-    ObservationSource::HostProbe,
-    ObservationSource::HostConfig,
-    ObservationSource::Operator,
-];
+pub use crate::observe::{REAL_OBSERVATION_SOURCES, SIMULATED_OBSERVATION_SOURCES};
 
 pub use crate::sip::{parse_sip_status, SIP_CHECK_ARGV, SIP_REQUIREMENT_CUSTOM_WITHOUT_FS};
 
@@ -666,8 +658,8 @@ impl HostFacts {
         Self::default()
     }
 
-    pub fn probed(&self) -> bool {
-        self.any_host_observation(HOST_PROBE_OBSERVATIONS)
+    pub fn probed(&self, accepted_sources: &[ObservationSource]) -> bool {
+        self.any_host_observation(accepted_sources)
     }
 
     fn is_observed_from<T>(fact: &Observation<T>, sources: &[ObservationSource]) -> bool {
@@ -777,19 +769,15 @@ pub fn isolation_facts_for(
 ) -> IsolationFacts {
     let spec = mode.spec();
     let mode_facts = facts.mode_facts(mode);
-    let login_safe_validated = match mode_facts.login_safe_validated.value_from(probe_sources) {
-        Some(value) => Observation::observed(
-            *value,
-            mode_facts
-                .login_safe_validated
-                .source()
-                .unwrap_or(ObservationSource::HostProbe),
-            mode_facts
-                .login_safe_validated
-                .observed_at_unix()
-                .unwrap_or(0),
-        ),
-        None => Observation::unprobed(),
+    let login_safe_validated = match &mode_facts.login_safe_validated {
+        Observation::Observed {
+            value,
+            source,
+            observed_at_unix,
+        } if probe_sources.contains(source) => {
+            Observation::observed(*value, *source, *observed_at_unix)
+        }
+        _ => Observation::unprobed(),
     };
     IsolationFacts {
         dedicated_session: spec.isolation == IsolationLevel::DedicatedAccount,
@@ -887,7 +875,7 @@ pub struct CapabilityResult {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum CapabilityState {
     Available {
-        fidelity: CapabilityFidelity,
+        fidelity: Option<CapabilityFidelity>,
         mechanism: String,
         observation: ObservationSource,
     },
@@ -926,6 +914,11 @@ impl CapabilityResult {
         fidelity: CapabilityFidelity,
         mechanism: impl Into<String>,
     ) -> Self {
+        let fidelity = if fact.source.is_simulated() {
+            None
+        } else {
+            Some(fidelity)
+        };
         Self {
             state: CapabilityState::Available {
                 fidelity,
@@ -965,7 +958,7 @@ impl CapabilityResult {
 
     pub fn fidelity(&self) -> Option<CapabilityFidelity> {
         match &self.state {
-            CapabilityState::Available { fidelity, .. } => Some(*fidelity),
+            CapabilityState::Available { fidelity, .. } => *fidelity,
             _ => None,
         }
     }
@@ -1030,7 +1023,7 @@ impl Serialize for CapabilityResult {
                 observation,
             } => CapabilityResultWire {
                 status: CapabilityStatus::Available,
-                fidelity: Some(*fidelity),
+                fidelity: *fidelity,
                 expected_fidelity: None,
                 mechanism: Some(mechanism.clone()),
                 observation_source: Some(*observation),
@@ -1065,29 +1058,22 @@ impl<'de> Deserialize<'de> for CapabilityResult {
         let wire = CapabilityResultWire::deserialize(deserializer)?;
         let accepted_observation =
             |source: ObservationSource| -> Result<ObservationSource, D::Error> {
-                if CAPABILITY_ACCEPTED_SOURCES.contains(&source) {
+                if matches!(
+                    source,
+                    ObservationSource::HostProbe
+                        | ObservationSource::HostConfig
+                        | ObservationSource::Operator
+                ) || source.is_simulated()
+                {
                     Ok(source)
                 } else {
                     Err(D::Error::custom(format!(
-                    "capability result observation_source '{source}' is not an accepted observation source"
-                )))
+                        "capability result observation_source '{source}' is not an accepted observation source"
+                    )))
                 }
             };
         let state = match wire.status {
             CapabilityStatus::Available => {
-                let Some(fidelity) = wire.fidelity else {
-                    return Err(D::Error::custom(
-                        "available capability result requires fidelity",
-                    ));
-                };
-                if !matches!(
-                    fidelity,
-                    CapabilityFidelity::Native | CapabilityFidelity::Emulated
-                ) {
-                    return Err(D::Error::custom(
-                        "available capability result requires native or emulated fidelity",
-                    ));
-                }
                 if wire.expected_fidelity.is_some() {
                     return Err(D::Error::custom(
                         "available capability result must not set expected_fidelity",
@@ -1109,10 +1095,34 @@ impl<'de> Deserialize<'de> for CapabilityResult {
                         "available capability result requires observation_source",
                     ));
                 };
+                let observation = accepted_observation(observation)?;
+                let fidelity = if observation.is_simulated() {
+                    if wire.fidelity.is_some() {
+                        return Err(D::Error::custom(
+                            "simulated capability result must use fidelity null, never native or emulated",
+                        ));
+                    }
+                    None
+                } else {
+                    let Some(fidelity) = wire.fidelity else {
+                        return Err(D::Error::custom(
+                            "available capability result requires fidelity",
+                        ));
+                    };
+                    if !matches!(
+                        fidelity,
+                        CapabilityFidelity::Native | CapabilityFidelity::Emulated
+                    ) {
+                        return Err(D::Error::custom(
+                            "available capability result requires native or emulated fidelity",
+                        ));
+                    }
+                    Some(fidelity)
+                };
                 CapabilityState::Available {
                     fidelity,
                     mechanism,
-                    observation: accepted_observation(observation)?,
+                    observation,
                 }
             }
             CapabilityStatus::Unavailable => {
@@ -2119,8 +2129,12 @@ fn resolve_capability_with_sources(
     }
 }
 
-pub fn resolve_capability(id: CapabilityId, inputs: &CapabilityInputs) -> CapabilityResult {
-    resolve_capability_with_sources(id, inputs, CAPABILITY_ACCEPTED_SOURCES)
+pub fn resolve_capability(
+    id: CapabilityId,
+    inputs: &CapabilityInputs,
+    accepted_sources: &[ObservationSource],
+) -> CapabilityResult {
+    resolve_capability_with_sources(id, inputs, accepted_sources)
 }
 
 fn resolve_capabilities_from(
@@ -2138,8 +2152,11 @@ fn resolve_capabilities_from(
         .collect()
 }
 
-pub fn resolve_capabilities(inputs: &CapabilityInputs) -> BTreeMap<String, CapabilityResult> {
-    resolve_capabilities_from(inputs, CAPABILITY_ACCEPTED_SOURCES)
+pub fn resolve_capabilities(
+    inputs: &CapabilityInputs,
+    accepted_sources: &[ObservationSource],
+) -> BTreeMap<String, CapabilityResult> {
+    resolve_capabilities_from(inputs, accepted_sources)
 }
 
 define_capabilities!(
@@ -2485,7 +2502,7 @@ fn mode_availability(
     mode: ModeId,
     spec: &ModeSpec,
     facts: &HostFacts,
-    probe_sources: &[ObservationSource],
+    accepted_sources: &[ObservationSource],
 ) -> (
     ProbeState,
     Option<ErrorCode>,
@@ -2493,7 +2510,31 @@ fn mode_availability(
     Option<Remediation>,
 ) {
     let mode_facts = facts.mode_facts(mode);
-    let live_sip = facts.sip_posture.value_from(probe_sources).copied();
+    let simulated_policy = accepted_sources.len() == 1 && accepted_sources[0].is_simulated();
+    let config_sources: Vec<ObservationSource> = if simulated_policy {
+        vec![SIMULATED_OBSERVATION_SOURCES[0]]
+    } else {
+        accepted_sources
+            .iter()
+            .copied()
+            .filter(|source| {
+                matches!(
+                    source,
+                    ObservationSource::HostConfig | ObservationSource::Operator
+                )
+            })
+            .collect()
+    };
+    let validation_sources: Vec<ObservationSource> = if simulated_policy {
+        vec![SIMULATED_OBSERVATION_SOURCES[0]]
+    } else {
+        accepted_sources
+            .iter()
+            .copied()
+            .filter(|source| matches!(source, ObservationSource::HostProbe))
+            .collect()
+    };
+    let live_sip = facts.sip_posture.value_from(accepted_sources).copied();
     if let Some(required) = spec.required_sip {
         if matches!(live_sip, Some(posture) if posture != SipPosture::Unknown && posture != required)
         {
@@ -2526,19 +2567,16 @@ fn mode_availability(
     }
     match spec.opt_in {
         OptInPolicy::None => {
-            if facts_probed(facts, probe_sources) {
+            if facts_probed(facts, accepted_sources) {
                 (ProbeState::Available, None, None, None)
             } else {
                 mode_unprobed(mode)
             }
         }
-        OptInPolicy::ShadowConfigAndConsent => match mode_facts
-            .enabled
-            .value_from(MODE_CONFIG_OBSERVATIONS)
-            .copied()
-        {
-            Some(false) => {
-                let remediation = Remediation::for_code(
+        OptInPolicy::ShadowConfigAndConsent => {
+            match mode_facts.enabled.value_from(&config_sources).copied() {
+                Some(false) => {
+                    let remediation = Remediation::for_code(
                     ErrorCode::PolicyShadowDisabled,
                     format!("Enable mode {mode} in user-scope host config with explicit per-run consent."),
                 )
@@ -2547,29 +2585,29 @@ fn mode_availability(
                     &format!("Enable mode {mode} in the user host config, or select another allowed mode."),
                 ))
                 .do_not("enable modes silently from a project Stagefile");
-                mode_unavailable(
-                    ErrorCode::PolicyShadowDisabled,
-                    format!("mode {mode} is disabled by default and requires explicit host opt-in"),
-                    remediation,
-                )
+                    mode_unavailable(
+                        ErrorCode::PolicyShadowDisabled,
+                        format!(
+                            "mode {mode} is disabled by default and requires explicit host opt-in"
+                        ),
+                        remediation,
+                    )
+                }
+                Some(true) if facts_probed(facts, accepted_sources) => {
+                    (ProbeState::Available, None, None, None)
+                }
+                _ => mode_unprobed(mode),
             }
-            Some(true) if facts_probed(facts, probe_sources) => {
-                (ProbeState::Available, None, None, None)
-            }
-            _ => mode_unprobed(mode),
-        },
+        }
         OptInPolicy::BareOperatorConsent => {
-            let enabled = mode_facts
-                .enabled
-                .value_from(MODE_CONFIG_OBSERVATIONS)
-                .copied();
+            let enabled = mode_facts.enabled.value_from(accepted_sources).copied();
             let consent_valid = mode_facts
                 .consent_valid
-                .value_from(MODE_CONFIG_OBSERVATIONS)
+                .value_from(&config_sources)
                 .copied();
             let login_safe_validated = mode_facts
                 .login_safe_validated
-                .value_from(MODE_VALIDATION_OBSERVATIONS)
+                .value_from(&validation_sources)
                 .copied();
             if enabled == Some(false) || consent_valid == Some(false) {
                 let remediation = Remediation::for_code(
@@ -2610,7 +2648,7 @@ fn mode_availability(
             } else if enabled == Some(true)
                 && consent_valid == Some(true)
                 && login_safe_validated == Some(true)
-                && facts_probed(facts, probe_sources)
+                && facts_probed(facts, accepted_sources)
             {
                 (ProbeState::Available, None, None, None)
             } else {
@@ -2620,13 +2658,12 @@ fn mode_availability(
     }
 }
 
-pub fn observe(mode: ModeId, facts: &HostFacts) -> ModeObservation {
-    observe_with_app_cooperation(
-        mode,
-        facts,
-        HOST_PROBE_OBSERVATIONS,
-        AppCooperation::Unknown,
-    )
+pub fn observe(
+    mode: ModeId,
+    facts: &HostFacts,
+    accepted_sources: &[ObservationSource],
+) -> ModeObservation {
+    observe_with_app_cooperation(mode, facts, accepted_sources, AppCooperation::Unknown)
 }
 
 pub fn observe_with_sources(
@@ -2640,7 +2677,7 @@ pub fn observe_with_sources(
 pub fn observe_with_app_cooperation(
     mode: ModeId,
     facts: &HostFacts,
-    probe_sources: &[ObservationSource],
+    accepted_sources: &[ObservationSource],
     app_cooperation: AppCooperation,
 ) -> ModeObservation {
     let descriptor = descriptor(mode);
@@ -2652,7 +2689,7 @@ pub fn observe_with_app_cooperation(
     };
     let sip_posture = facts
         .sip_posture
-        .value_from(probe_sources)
+        .value_from(accepted_sources)
         .copied()
         .unwrap_or(SipPosture::Unknown);
     let sip_observed = sip_posture != SipPosture::Unknown;
@@ -2667,7 +2704,7 @@ pub fn observe_with_app_cooperation(
         observed: sip_observed,
         satisfied: sip_satisfied,
     };
-    let filtered = facts.observations_from(probe_sources);
+    let filtered = facts.observations_from(accepted_sources);
     let mut display = spec.display;
     if spec.display.kind == DisplayKind::PhysicalPanel {
         if let Some(panel) = filtered.physical_panel.value() {
@@ -2682,12 +2719,12 @@ pub fn observe_with_app_cooperation(
         presentation,
         mechanisms: DeclaredMechanisms::default(),
         app_cooperation,
-        isolation: isolation_facts_for(mode, facts, probe_sources),
+        isolation: isolation_facts_for(mode, facts, accepted_sources),
     };
-    let capabilities = resolve_capabilities_from(&inputs, probe_sources);
+    let capabilities = resolve_capabilities_from(&inputs, accepted_sources);
     let mut warnings = Vec::new();
     let (status, reason_code, reason, remediation) =
-        mode_availability(mode, spec, facts, probe_sources);
+        mode_availability(mode, spec, facts, accepted_sources);
     let available = status == ProbeState::Available;
     if spec.required_sip.is_none() && sip_posture == SipPosture::Unknown {
         warnings.push(String::from(
@@ -2775,17 +2812,21 @@ pub struct ModesReport {
     pub modes: Vec<ModeReportEntry>,
 }
 
-pub fn modes_report(facts: &HostFacts) -> ModesReport {
-    modes_report_with(facts, AppCooperation::Unknown)
+pub fn modes_report(facts: &HostFacts, accepted_sources: &[ObservationSource]) -> ModesReport {
+    modes_report_with(facts, AppCooperation::Unknown, accepted_sources)
 }
 
-pub fn modes_report_with(facts: &HostFacts, app_cooperation: AppCooperation) -> ModesReport {
+pub fn modes_report_with(
+    facts: &HostFacts,
+    app_cooperation: AppCooperation,
+    accepted_sources: &[ObservationSource],
+) -> ModesReport {
     let modes = ModeId::ALL
         .iter()
         .copied()
         .map(|mode| {
             let observation =
-                observe_with_app_cooperation(mode, facts, HOST_PROBE_OBSERVATIONS, app_cooperation);
+                observe_with_app_cooperation(mode, facts, accepted_sources, app_cooperation);
             let capabilities = observation.capability_results();
             let descriptor = observation.descriptor;
             ModeReportEntry {
@@ -2809,7 +2850,7 @@ pub fn modes_report_with(facts: &HostFacts, app_cooperation: AppCooperation) -> 
         schema_version: METADATA_SCHEMA_VERSION,
         mode_contract_version: MODE_CONTRACT_VERSION,
         capability_catalog_version: String::from(CAPABILITY_CATALOG_VERSION),
-        probed: facts.probed(),
+        probed: facts.probed(accepted_sources),
         capabilities: capability_catalog(),
         modes,
     }
@@ -3009,8 +3050,12 @@ pub fn negotiate(observation: &ModeObservation, requirements: &RequirementSet) -
                     && fidelity != CapabilityFidelity::Native
                 {
                     let mechanism = result.mechanism().unwrap_or("unknown mechanism");
+                    let observed_label = result
+                        .observed_fidelity()
+                        .map(CapabilityFidelity::as_str)
+                        .unwrap_or("simulated");
                     let reason = format!(
-                        "requires native fidelity but observed delivery is {fidelity} via {mechanism}"
+                        "requires native fidelity but observed delivery is {observed_label} via {mechanism}"
                     );
                     missing.push(missing_from_result(
                         capability,
@@ -3130,7 +3175,7 @@ impl ModeContract for BuiltinModeContract {
     }
 
     fn probe(&self, host: &HostFacts) -> ModeObservation {
-        observe(self.mode, host)
+        observe(self.mode, host, REAL_OBSERVATION_SOURCES)
     }
 
     fn negotiate(&self, req: &RequirementSet, obs: &ModeObservation) -> RequirementCheck {
@@ -3175,12 +3220,12 @@ impl ModeContract for BuiltinModeContract {
     }
 }
 
-pub fn probe_json(facts: &HostFacts) -> Value {
+pub fn probe_json(facts: &HostFacts, accepted_sources: &[ObservationSource]) -> Value {
     let modes: Vec<Value> = ModeId::ALL
         .iter()
         .copied()
         .map(|mode| {
-            let obs = observe(mode, facts);
+            let obs = observe(mode, facts, accepted_sources);
             serde_json::json!({
                 "mode": mode,
                 "available": obs.available,
@@ -3194,7 +3239,7 @@ pub fn probe_json(facts: &HostFacts) -> Value {
         })
         .collect();
     serde_json::json!({
-        "probed": facts.probed(),
+        "probed": facts.probed(accepted_sources),
         "sip_posture": facts.sip_posture,
         "physical_panel": facts.physical_panel,
         "modes": modes,
@@ -3337,7 +3382,7 @@ mod tests {
             DeclaredMechanisms::default(),
             AppCooperation::Unknown,
         );
-        let results = resolve_capabilities(&inputs);
+        let results = resolve_capabilities(&inputs, REAL_OBSERVATION_SOURCES);
         for capability in CapabilityId::ALL {
             assert!(results.contains_key(capability.as_str()));
         }
@@ -3346,7 +3391,7 @@ mod tests {
 
     #[test]
     fn no_host_observations_yields_all_unprobed_in_every_mode() {
-        let report = modes_report(&HostFacts::unprobed());
+        let report = modes_report(&HostFacts::unprobed(), REAL_OBSERVATION_SOURCES);
         assert!(!report.probed);
         for entry in &report.modes {
             assert_eq!(entry.status, ProbeState::Unprobed);
@@ -3423,21 +3468,27 @@ mod tests {
             PresentationDescriptor::virtual_display(DisplayDescriptor::virtual_canonical());
         let mechanisms = DeclaredMechanisms::default();
         let baseline_mode = ModeId::Twin;
-        let baseline = resolve_capabilities(&resolution_inputs(
-            baseline_mode,
-            &host,
-            presentation.clone(),
-            mechanisms.clone(),
-            AppCooperation::InAppAdapter,
-        ));
-        for mode in ModeId::ALL {
-            let resolved = resolve_capabilities(&resolution_inputs(
-                *mode,
+        let baseline = resolve_capabilities(
+            &resolution_inputs(
+                baseline_mode,
                 &host,
                 presentation.clone(),
                 mechanisms.clone(),
                 AppCooperation::InAppAdapter,
-            ));
+            ),
+            REAL_OBSERVATION_SOURCES,
+        );
+        for mode in ModeId::ALL {
+            let resolved = resolve_capabilities(
+                &resolution_inputs(
+                    *mode,
+                    &host,
+                    presentation.clone(),
+                    mechanisms.clone(),
+                    AppCooperation::InAppAdapter,
+                ),
+                REAL_OBSERVATION_SOURCES,
+            );
             for id in CapabilityId::ALL {
                 let key = id.as_str();
                 if ISOLATION_MODE_CAPABILITIES.contains(&key) {
@@ -3454,27 +3505,36 @@ mod tests {
                 "full-sip must follow observed host SIP posture only"
             );
         }
-        let shadow = resolve_capabilities(&resolution_inputs(
-            ModeId::Shadow,
-            &host,
-            presentation.clone(),
-            mechanisms.clone(),
-            AppCooperation::InAppAdapter,
-        ));
-        let twin = resolve_capabilities(&resolution_inputs(
-            ModeId::Twin,
-            &host,
-            presentation.clone(),
-            mechanisms.clone(),
-            AppCooperation::InAppAdapter,
-        ));
-        let bare = resolve_capabilities(&resolution_inputs(
-            ModeId::Bare,
-            &host,
-            presentation.clone(),
-            mechanisms.clone(),
-            AppCooperation::InAppAdapter,
-        ));
+        let shadow = resolve_capabilities(
+            &resolution_inputs(
+                ModeId::Shadow,
+                &host,
+                presentation.clone(),
+                mechanisms.clone(),
+                AppCooperation::InAppAdapter,
+            ),
+            REAL_OBSERVATION_SOURCES,
+        );
+        let twin = resolve_capabilities(
+            &resolution_inputs(
+                ModeId::Twin,
+                &host,
+                presentation.clone(),
+                mechanisms.clone(),
+                AppCooperation::InAppAdapter,
+            ),
+            REAL_OBSERVATION_SOURCES,
+        );
+        let bare = resolve_capabilities(
+            &resolution_inputs(
+                ModeId::Bare,
+                &host,
+                presentation.clone(),
+                mechanisms.clone(),
+                AppCooperation::InAppAdapter,
+            ),
+            REAL_OBSERVATION_SOURCES,
+        );
         assert_eq!(
             shadow["isolated-session"].status(),
             CapabilityStatus::Unavailable
@@ -3501,7 +3561,7 @@ mod tests {
             DeclaredMechanisms::default(),
             AppCooperation::NonCooperating,
         );
-        let unprobed_results = resolve_capabilities(&unprobed);
+        let unprobed_results = resolve_capabilities(&unprobed, REAL_OBSERVATION_SOURCES);
         assert_eq!(
             unprobed_results["physical-panel"].status(),
             CapabilityStatus::Unprobed
@@ -3527,7 +3587,7 @@ mod tests {
             DeclaredMechanisms::default(),
             AppCooperation::NonCooperating,
         );
-        let observed_results = resolve_capabilities(&observed_case);
+        let observed_results = resolve_capabilities(&observed_case, REAL_OBSERVATION_SOURCES);
         assert_eq!(
             observed_results["physical-panel"].status(),
             CapabilityStatus::Available
@@ -3551,13 +3611,16 @@ mod tests {
 
         let mut no_virtual = observed_host.clone();
         no_virtual.virtual_display_support = observed(false);
-        let unsupported = resolve_capabilities(&resolution_inputs(
-            ModeId::Twin,
-            &no_virtual,
-            virtual_presentation.clone(),
-            DeclaredMechanisms::default(),
-            AppCooperation::NonCooperating,
-        ));
+        let unsupported = resolve_capabilities(
+            &resolution_inputs(
+                ModeId::Twin,
+                &no_virtual,
+                virtual_presentation.clone(),
+                DeclaredMechanisms::default(),
+                AppCooperation::NonCooperating,
+            ),
+            REAL_OBSERVATION_SOURCES,
+        );
         for id in ["physical-panel", "hardware-notch", "virtual-display"] {
             assert_eq!(
                 unsupported[id].status(),
@@ -3594,7 +3657,7 @@ mod tests {
         );
         let mut shadow_host = host.clone();
         shadow_host.adapter_handshake = observed(false);
-        let shadow = observe(ModeId::Shadow, &shadow_host);
+        let shadow = observe(ModeId::Shadow, &shadow_host, REAL_OBSERVATION_SOURCES);
         assert_eq!(
             shadow.capabilities["physical-panel"].fidelity(),
             Some(CapabilityFidelity::Native)
@@ -3652,7 +3715,7 @@ mod tests {
             DeclaredMechanisms::default(),
             AppCooperation::InAppAdapter,
         );
-        let twin = resolve_capabilities(&twin_inputs);
+        let twin = resolve_capabilities(&twin_inputs, REAL_OBSERVATION_SOURCES);
         assert_eq!(
             twin["pointer-input"].fidelity(),
             Some(CapabilityFidelity::Native)
@@ -3681,7 +3744,7 @@ mod tests {
         let mut no_ax = host.clone();
         no_ax.accessibility = observed(false);
         no_ax.adapter_handshake = observed(false);
-        let shadow_no_ax = observe(ModeId::Shadow, &no_ax);
+        let shadow_no_ax = observe(ModeId::Shadow, &no_ax, REAL_OBSERVATION_SOURCES);
         assert_eq!(
             shadow_no_ax.capabilities["pointer-input"].status(),
             CapabilityStatus::Unavailable
@@ -3695,7 +3758,7 @@ mod tests {
             notch: Some(false),
             display: None,
         });
-        let notchless_shadow = observe(ModeId::Shadow, &notchless);
+        let notchless_shadow = observe(ModeId::Shadow, &notchless, REAL_OBSERVATION_SOURCES);
         assert_eq!(
             notchless_shadow.capabilities["hardware-notch"].fidelity(),
             Some(CapabilityFidelity::Emulated)
@@ -3708,7 +3771,11 @@ mod tests {
             sip_posture: observed(SipPosture::Full),
             ..HostFacts::default()
         };
-        let shadow = observe(ModeId::Shadow, &shadow_facts_for(&host));
+        let shadow = observe(
+            ModeId::Shadow,
+            &shadow_facts_for(&host),
+            REAL_OBSERVATION_SOURCES,
+        );
         assert_eq!(
             shadow.capabilities["physical-panel"].status(),
             CapabilityStatus::Unprobed
@@ -3719,7 +3786,7 @@ mod tests {
         );
         assert_eq!(shadow.capabilities["physical-panel"].fidelity(), None);
 
-        let twin = observe(ModeId::Twin, &host);
+        let twin = observe(ModeId::Twin, &host, REAL_OBSERVATION_SOURCES);
         assert_eq!(
             twin.capabilities["physical-panel"].status(),
             CapabilityStatus::Unprobed
@@ -3741,7 +3808,7 @@ mod tests {
             ),
             ..HostFacts::default()
         };
-        let recovered = observe(ModeId::Twin, &unprobed);
+        let recovered = observe(ModeId::Twin, &unprobed, REAL_OBSERVATION_SOURCES);
         assert_eq!(recovered.status, ProbeState::Unprobed);
         assert_eq!(recovered.sip.posture, SipPosture::Unknown);
         assert_eq!(
@@ -3766,13 +3833,16 @@ mod tests {
     fn console_expected_delivery_matrix_follows_app_cooperation() {
         let console = PresentationDescriptor::console(DisplayDescriptor::physical_unprobed());
         let expected = |cooperation: AppCooperation, id: &str| {
-            resolve_capabilities(&resolution_inputs(
-                ModeId::Shadow,
-                &HostFacts::unprobed(),
-                console.clone(),
-                DeclaredMechanisms::default(),
-                cooperation,
-            ))[id]
+            resolve_capabilities(
+                &resolution_inputs(
+                    ModeId::Shadow,
+                    &HostFacts::unprobed(),
+                    console.clone(),
+                    DeclaredMechanisms::default(),
+                    cooperation,
+                ),
+                REAL_OBSERVATION_SOURCES,
+            )[id]
                 .clone()
         };
         for id in ["pointer-input", "keyboard-input", "input-unicode"] {
@@ -3861,7 +3931,7 @@ mod tests {
             DeclaredMechanisms::default(),
             AppCooperation::InAppAdapter,
         );
-        let results = resolve_capabilities(&cooperating);
+        let results = resolve_capabilities(&cooperating, REAL_OBSERVATION_SOURCES);
         assert_eq!(
             results["pointer-input"].status(),
             CapabilityStatus::Available
@@ -3911,7 +3981,7 @@ mod tests {
             DeclaredMechanisms::default(),
             AppCooperation::NonCooperating,
         );
-        let results = resolve_capabilities(&noncooperating);
+        let results = resolve_capabilities(&noncooperating, REAL_OBSERVATION_SOURCES);
         assert_eq!(
             results["pointer-input"].fidelity(),
             Some(CapabilityFidelity::Emulated)
@@ -3938,7 +4008,7 @@ mod tests {
             DeclaredMechanisms::default(),
             AppCooperation::Unknown,
         );
-        let results = resolve_capabilities(&unknown_manifest);
+        let results = resolve_capabilities(&unknown_manifest, REAL_OBSERVATION_SOURCES);
         assert_eq!(
             results["pointer-input"].fidelity(),
             Some(CapabilityFidelity::Native)
@@ -3949,13 +4019,16 @@ mod tests {
         );
 
         handshake_host.adapter_handshake = observed(false);
-        let rejected = resolve_capabilities(&resolution_inputs(
-            ModeId::Shadow,
-            &handshake_host,
-            console.clone(),
-            DeclaredMechanisms::default(),
-            AppCooperation::InAppAdapter,
-        ));
+        let rejected = resolve_capabilities(
+            &resolution_inputs(
+                ModeId::Shadow,
+                &handshake_host,
+                console.clone(),
+                DeclaredMechanisms::default(),
+                AppCooperation::InAppAdapter,
+            ),
+            REAL_OBSERVATION_SOURCES,
+        );
         assert_eq!(
             rejected["pointer-input"].fidelity(),
             Some(CapabilityFidelity::Emulated)
@@ -3965,13 +4038,16 @@ mod tests {
             CapabilityStatus::Unavailable
         );
 
-        let unknown_no_handshake = resolve_capabilities(&resolution_inputs(
-            ModeId::Shadow,
-            &host,
-            console,
-            DeclaredMechanisms::default(),
-            AppCooperation::Unknown,
-        ));
+        let unknown_no_handshake = resolve_capabilities(
+            &resolution_inputs(
+                ModeId::Shadow,
+                &host,
+                console,
+                DeclaredMechanisms::default(),
+                AppCooperation::Unknown,
+            ),
+            REAL_OBSERVATION_SOURCES,
+        );
         assert_eq!(
             unknown_no_handshake["pointer-input"].status(),
             CapabilityStatus::Unprobed
@@ -4025,13 +4101,16 @@ mod tests {
                 synthesized_notch_geometry: synthesized_notch,
                 ..DeclaredMechanisms::default()
             };
-            let unprobed = resolve_capabilities(&resolution_inputs(
-                ModeId::Twin,
-                &HostFacts::unprobed(),
-                presentation.clone(),
-                mechanisms.clone(),
-                AppCooperation::Unknown,
-            ));
+            let unprobed = resolve_capabilities(
+                &resolution_inputs(
+                    ModeId::Twin,
+                    &HostFacts::unprobed(),
+                    presentation.clone(),
+                    mechanisms.clone(),
+                    AppCooperation::Unknown,
+                ),
+                REAL_OBSERVATION_SOURCES,
+            );
             let expected = &unprobed["hardware-notch"];
             assert_eq!(expected.status(), CapabilityStatus::Unprobed);
             assert_eq!(
@@ -4039,13 +4118,16 @@ mod tests {
                 Some(expected_fidelity),
                 "virtual_display={virtual_display} synthesized_notch={synthesized_notch}"
             );
-            let observed_results = resolve_capabilities(&resolution_inputs(
-                ModeId::Twin,
-                &observed_host,
-                presentation.clone(),
-                mechanisms,
-                AppCooperation::Unknown,
-            ));
+            let observed_results = resolve_capabilities(
+                &resolution_inputs(
+                    ModeId::Twin,
+                    &observed_host,
+                    presentation.clone(),
+                    mechanisms,
+                    AppCooperation::Unknown,
+                ),
+                REAL_OBSERVATION_SOURCES,
+            );
             assert_eq!(
                 observed_results["hardware-notch"].status(),
                 observed_status,
@@ -4056,7 +4138,11 @@ mod tests {
 
     #[test]
     fn negotiation_refuses_static_expected_mismatch_and_observed_mismatch() {
-        let twin = observe(ModeId::Twin, &facts(SipPosture::CustomWithoutFs));
+        let twin = observe(
+            ModeId::Twin,
+            &facts(SipPosture::CustomWithoutFs),
+            REAL_OBSERVATION_SOURCES,
+        );
         let default_check = negotiate(
             &twin,
             &RequirementSet::from_caps([CapabilityId::PhysicalPanel]),
@@ -4101,7 +4187,11 @@ mod tests {
             notch: Some(true),
             display: None,
         });
-        let shadow = observe(ModeId::Shadow, &shadow_facts_for(&host));
+        let shadow = observe(
+            ModeId::Shadow,
+            &shadow_facts_for(&host),
+            REAL_OBSERVATION_SOURCES,
+        );
         let native_ok = negotiate(
             &shadow,
             &RequirementSet::from_requirements([CapabilityRequirement::native(
@@ -4110,7 +4200,7 @@ mod tests {
         );
         assert!(native_ok.satisfied, "{:?}", native_ok.missing);
 
-        let observed_twin = observe(ModeId::Twin, &host);
+        let observed_twin = observe(ModeId::Twin, &host, REAL_OBSERVATION_SOURCES);
         let observed_native = negotiate(
             &observed_twin,
             &RequirementSet::from_requirements([CapabilityRequirement::native(
@@ -4146,7 +4236,11 @@ mod tests {
 
     #[test]
     fn negotiation_fails_invariant_when_observation_lacks_capability_result() {
-        let mut observation = observe(ModeId::Twin, &fully_observed_host(SipPosture::Full));
+        let mut observation = observe(
+            ModeId::Twin,
+            &fully_observed_host(SipPosture::Full),
+            REAL_OBSERVATION_SOURCES,
+        );
         observation.capabilities.remove("gui");
         let check = negotiate(
             &observation,
@@ -4164,7 +4258,7 @@ mod tests {
     #[test]
     fn host_facts_cannot_claim_probed_without_a_host_observation() {
         let unprobed = HostFacts::default();
-        assert!(!unprobed.probed());
+        assert!(!unprobed.probed(REAL_OBSERVATION_SOURCES));
         assert!(unprobed.sip_posture.is_unprobed());
         let config_only = HostFacts {
             modes: BTreeMap::from([(
@@ -4176,18 +4270,18 @@ mod tests {
             )]),
             ..HostFacts::default()
         };
-        assert!(!config_only.probed());
+        assert!(!config_only.probed(REAL_OBSERVATION_SOURCES));
         assert_eq!(
-            observe(ModeId::Shadow, &config_only).status,
+            observe(ModeId::Shadow, &config_only, REAL_OBSERVATION_SOURCES).status,
             ProbeState::Unprobed
         );
         let host_observed = HostFacts {
             sip_posture: observed(SipPosture::Full),
             ..HostFacts::default()
         };
-        assert!(host_observed.probed());
+        assert!(host_observed.probed(REAL_OBSERVATION_SOURCES));
         assert_eq!(
-            observe(ModeId::Twin, &host_observed).status,
+            observe(ModeId::Twin, &host_observed, REAL_OBSERVATION_SOURCES).status,
             ProbeState::Available
         );
         let serialized = serde_json::to_value(&host_observed).unwrap();
@@ -4204,8 +4298,8 @@ mod tests {
             ),
             ..HostFacts::default()
         };
-        assert!(!recovered_only.probed());
-        let twin = observe(ModeId::Twin, &recovered_only);
+        assert!(!recovered_only.probed(REAL_OBSERVATION_SOURCES));
+        let twin = observe(ModeId::Twin, &recovered_only, REAL_OBSERVATION_SOURCES);
         assert_eq!(twin.status, ProbeState::Unprobed);
         assert_eq!(twin.sip.posture, SipPosture::Unknown);
         assert!(!twin.sip.observed);
@@ -4216,7 +4310,7 @@ mod tests {
         );
         let serialized = serde_json::to_value(&recovered_only).unwrap();
         assert_eq!(serialized["sip_posture"]["source"], "evidence");
-        let probe = probe_json(&recovered_only);
+        let probe = probe_json(&recovered_only, REAL_OBSERVATION_SOURCES);
         assert_eq!(probe["probed"], false);
         assert_eq!(probe["sip_posture"]["source"], "evidence");
         assert_eq!(probe["modes"][1]["status"], "unprobed");
@@ -4240,7 +4334,7 @@ mod tests {
                     ..ModeFacts::default()
                 },
             );
-            let shadow = observe(ModeId::Shadow, &facts);
+            let shadow = observe(ModeId::Shadow, &facts, REAL_OBSERVATION_SOURCES);
             assert_eq!(
                 shadow.status,
                 ProbeState::Unprobed,
@@ -4256,7 +4350,7 @@ mod tests {
                 },
             );
             assert_eq!(
-                observe(ModeId::Shadow, &facts).status,
+                observe(ModeId::Shadow, &facts, REAL_OBSERVATION_SOURCES).status,
                 ProbeState::Available,
                 "shadow enabled from {source:?}"
             );
@@ -4274,7 +4368,7 @@ mod tests {
                 login_safe_validated: Observation::observed(true, ObservationSource::Evidence, 1),
             },
         );
-        let observed_bare = observe(ModeId::Bare, &bare);
+        let observed_bare = observe(ModeId::Bare, &bare, REAL_OBSERVATION_SOURCES);
         assert_eq!(observed_bare.status, ProbeState::Unprobed);
         assert_eq!(
             observed_bare
@@ -4286,7 +4380,7 @@ mod tests {
             .get_mut(&ModeId::Bare)
             .expect("bare facts")
             .login_safe_validated = observed(true);
-        let observed_bare = observe(ModeId::Bare, &bare);
+        let observed_bare = observe(ModeId::Bare, &bare, REAL_OBSERVATION_SOURCES);
         assert_eq!(observed_bare.status, ProbeState::Available);
         assert_eq!(
             observed_bare
@@ -4305,7 +4399,7 @@ mod tests {
             mode_facts.enabled = Observation::observed(true, enabled_source, 1);
             mode_facts.consent_valid = Observation::observed(true, consent_source, 1);
             assert_eq!(
-                observe(ModeId::Bare, &invalid).status,
+                observe(ModeId::Bare, &invalid, REAL_OBSERVATION_SOURCES).status,
                 ProbeState::Unprobed,
                 "enabled={enabled_source:?} consent={consent_source:?}"
             );
@@ -4314,12 +4408,20 @@ mod tests {
 
     #[test]
     fn twin_allowed_on_custom_without_fs_and_bare_requires_exact_posture_consent_validation() {
-        let twin = observe(ModeId::Twin, &facts(SipPosture::CustomWithoutFs));
+        let twin = observe(
+            ModeId::Twin,
+            &facts(SipPosture::CustomWithoutFs),
+            REAL_OBSERVATION_SOURCES,
+        );
         assert!(twin.available);
         assert_eq!(twin.sip.posture, SipPosture::CustomWithoutFs);
         assert!(twin.sip.satisfied);
 
-        let bare = observe(ModeId::Bare, &bare_facts(SipPosture::CustomWithoutFs));
+        let bare = observe(
+            ModeId::Bare,
+            &bare_facts(SipPosture::CustomWithoutFs),
+            REAL_OBSERVATION_SOURCES,
+        );
         assert!(bare.available, "{:?}", bare.reason_code);
         assert!(bare.sip.satisfied);
         assert_eq!(
@@ -4328,7 +4430,11 @@ mod tests {
             Some(CapabilityStatus::Available)
         );
 
-        let wrong_sip = observe(ModeId::Bare, &facts(SipPosture::Full));
+        let wrong_sip = observe(
+            ModeId::Bare,
+            &facts(SipPosture::Full),
+            REAL_OBSERVATION_SOURCES,
+        );
         assert!(!wrong_sip.available);
         assert_eq!(
             wrong_sip.reason_code,
@@ -4350,6 +4456,7 @@ mod tests {
                     login_safe_validated: observed(true),
                 },
             ),
+            REAL_OBSERVATION_SOURCES,
         );
         assert!(!no_consent.available);
         assert_eq!(
@@ -4367,6 +4474,7 @@ mod tests {
                     login_safe_validated: observed(false),
                 },
             ),
+            REAL_OBSERVATION_SOURCES,
         );
         assert!(!unvalidated.available);
         assert_eq!(
@@ -4389,7 +4497,7 @@ mod tests {
                 ..ModeFacts::default()
             },
         );
-        let report = modes_report(&negative);
+        let report = modes_report(&negative, REAL_OBSERVATION_SOURCES);
         let shadow = report
             .modes
             .iter()
@@ -4443,7 +4551,7 @@ mod tests {
                 login_safe_validated: observed(true),
             },
         );
-        let observation = observe(ModeId::Bare, &host);
+        let observation = observe(ModeId::Bare, &host, REAL_OBSERVATION_SOURCES);
         let run = RunContext::new("run-20261220T120000Z-a1b2c3d4", "stage.plan");
         let environment =
             EnvironmentMetadata::for_run(&run.run_id, "fr_FR.UTF-8", "Asia/Jakarta", "FR");
@@ -4583,7 +4691,7 @@ mod tests {
         .expect("valid unprobed");
         assert_eq!(valid_unprobed.status(), CapabilityStatus::Unprobed);
 
-        for source in ["evidence", "stagefile", "simulated"] {
+        for source in ["evidence", "stagefile"] {
             let bad_available = serde_json::from_value::<CapabilityResult>(serde_json::json!({
                 "status": "available",
                 "fidelity": "native",
@@ -4606,6 +4714,42 @@ mod tests {
                 "unavailable accepted source {source}"
             );
         }
+        let simulated_available = serde_json::from_value::<CapabilityResult>(serde_json::json!({
+            "status": "available",
+            "fidelity": null,
+            "expected_fidelity": null,
+            "mechanism": "Aqua GUI session",
+            "observation_source": "simulated",
+            "reason": null
+        }));
+        assert!(
+            simulated_available.is_ok(),
+            "simulated null-fidelity result must parse"
+        );
+        let simulated_native = serde_json::from_value::<CapabilityResult>(serde_json::json!({
+            "status": "available",
+            "fidelity": "native",
+            "expected_fidelity": null,
+            "mechanism": "Aqua GUI session",
+            "observation_source": "simulated",
+            "reason": null
+        }));
+        assert!(
+            simulated_native.is_err(),
+            "simulated native result must be rejected"
+        );
+        let simulated_unavailable = serde_json::from_value::<CapabilityResult>(serde_json::json!({
+            "status": "unavailable",
+            "fidelity": null,
+            "expected_fidelity": null,
+            "mechanism": null,
+            "observation_source": "simulated",
+            "reason": "host has no Aqua GUI session"
+        }));
+        assert!(
+            simulated_unavailable.is_ok(),
+            "simulated unavailable result must parse"
+        );
         for payload in [
             serde_json::json!({
                 "status": "available",
@@ -4786,6 +4930,64 @@ mod tests {
                 "reason": "x"
             }))
             .is_err()
+        );
+    }
+    #[test]
+    fn simulated_capabilities_use_null_fidelity_and_reject_native_claims() {
+        let simulated_source = SIMULATED_OBSERVATION_SOURCES[0];
+        let facts = HostFacts {
+            gui_session: Observation::observed(true, simulated_source, 1_700_000_000),
+            ..HostFacts::default()
+        };
+        let inputs = resolution_inputs(
+            ModeId::Twin,
+            &facts,
+            PresentationDescriptor::console(DisplayDescriptor::physical_unprobed()),
+            DeclaredMechanisms::default(),
+            AppCooperation::Unknown,
+        );
+        let result = resolve_capability(CapabilityId::Gui, &inputs, SIMULATED_OBSERVATION_SOURCES);
+        assert_eq!(result.observation_source(), Some(simulated_source));
+        assert_eq!(result.fidelity(), None);
+        let value = serde_json::to_value(&result).unwrap();
+        assert_eq!(value["status"], "available");
+        assert_eq!(value["observation_source"], "simulated");
+        assert_eq!(value["fidelity"], Value::Null);
+
+        let rejected: Result<CapabilityResult, _> = serde_json::from_value(serde_json::json!({
+            "status": "available",
+            "fidelity": "native",
+            "expected_fidelity": null,
+            "mechanism": "fake",
+            "observation_source": "simulated",
+            "reason": null
+        }));
+        assert!(
+            rejected.is_err(),
+            "simulated native wire claim must be rejected"
+        );
+        let accepted: CapabilityResult = serde_json::from_value(serde_json::json!({
+            "status": "available",
+            "fidelity": null,
+            "expected_fidelity": null,
+            "mechanism": "fake",
+            "observation_source": "simulated",
+            "reason": null
+        }))
+        .unwrap();
+        assert_eq!(accepted.fidelity(), None);
+
+        let observation = observe(ModeId::Twin, &facts, SIMULATED_OBSERVATION_SOURCES);
+        let check = negotiate(
+            &observation,
+            &RequirementSet::from_requirements([CapabilityRequirement::native(CapabilityId::Gui)]),
+        );
+        assert!(!check.satisfied);
+        assert_eq!(check.missing.len(), 1);
+        assert!(
+            check.missing[0].reason.contains("simulated"),
+            "{:?}",
+            check.missing
         );
     }
 }

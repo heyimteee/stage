@@ -153,6 +153,7 @@ impl Clock for FakeClock {
 struct FakeInner {
     state: Mutex<FakeState>,
     clock: Arc<dyn Clock>,
+    accepted_observation_sources: &'static [ObservationSource],
 }
 
 impl FakeInner {
@@ -446,7 +447,7 @@ impl ViewerDriver for FakeViewer {
                 operation: request.operation.clone(),
                 action: request.action.clone(),
                 mechanism: String::from("fake-viewer-delivery"),
-                observation_source: String::from("fake"),
+                observation_source: String::from("simulated"),
                 events: 1,
             })
         })
@@ -555,7 +556,7 @@ fn matrix_host_facts(now_unix: u64) -> HostFacts {
     let mut facts = HostFacts {
         sip_posture: Observation::observed(
             SipPosture::CustomWithoutFs,
-            ObservationSource::HostProbe,
+            ObservationSource::Simulated,
             now_unix,
         ),
         physical_panel: Observation::observed(
@@ -565,37 +566,37 @@ fn matrix_host_facts(now_unix: u64) -> HostFacts {
                 notch: Some(true),
                 display: Some(display),
             },
-            ObservationSource::HostProbe,
+            ObservationSource::Simulated,
             now_unix,
         ),
-        gui_session: Observation::observed(true, ObservationSource::HostProbe, now_unix),
-        launch_services: Observation::observed(true, ObservationSource::HostProbe, now_unix),
-        screenshot_capture: Observation::observed(true, ObservationSource::HostProbe, now_unix),
-        recording_capture: Observation::observed(true, ObservationSource::HostProbe, now_unix),
-        accessibility: Observation::observed(true, ObservationSource::HostProbe, now_unix),
-        pointer_input: Observation::observed(true, ObservationSource::HostProbe, now_unix),
-        keyboard_input: Observation::observed(true, ObservationSource::HostProbe, now_unix),
-        text_input: Observation::observed(true, ObservationSource::HostProbe, now_unix),
-        cursor_readback: Observation::observed(true, ObservationSource::HostProbe, now_unix),
-        pasteboard: Observation::observed(true, ObservationSource::HostProbe, now_unix),
-        notifications: Observation::observed(true, ObservationSource::HostProbe, now_unix),
-        locale_support: Observation::observed(true, ObservationSource::HostProbe, now_unix),
-        loopback_network: Observation::observed(true, ObservationSource::HostProbe, now_unix),
+        gui_session: Observation::observed(true, ObservationSource::Simulated, now_unix),
+        launch_services: Observation::observed(true, ObservationSource::Simulated, now_unix),
+        screenshot_capture: Observation::observed(true, ObservationSource::Simulated, now_unix),
+        recording_capture: Observation::observed(true, ObservationSource::Simulated, now_unix),
+        accessibility: Observation::observed(true, ObservationSource::Simulated, now_unix),
+        pointer_input: Observation::observed(true, ObservationSource::Simulated, now_unix),
+        keyboard_input: Observation::observed(true, ObservationSource::Simulated, now_unix),
+        text_input: Observation::observed(true, ObservationSource::Simulated, now_unix),
+        cursor_readback: Observation::observed(true, ObservationSource::Simulated, now_unix),
+        pasteboard: Observation::observed(true, ObservationSource::Simulated, now_unix),
+        notifications: Observation::observed(true, ObservationSource::Simulated, now_unix),
+        locale_support: Observation::observed(true, ObservationSource::Simulated, now_unix),
+        loopback_network: Observation::observed(true, ObservationSource::Simulated, now_unix),
         virtual_display_support: Observation::observed(
             true,
-            ObservationSource::HostProbe,
+            ObservationSource::Simulated,
             now_unix,
         ),
-        isolated_account: Observation::observed(true, ObservationSource::HostProbe, now_unix),
-        external_network: Observation::observed(false, ObservationSource::HostProbe, now_unix),
-        audio_output: Observation::observed(false, ObservationSource::HostProbe, now_unix),
-        adapter_handshake: Observation::observed(true, ObservationSource::HostProbe, now_unix),
+        isolated_account: Observation::observed(true, ObservationSource::Simulated, now_unix),
+        external_network: Observation::observed(false, ObservationSource::Simulated, now_unix),
+        audio_output: Observation::observed(false, ObservationSource::Simulated, now_unix),
+        adapter_handshake: Observation::observed(true, ObservationSource::Simulated, now_unix),
         tcc: Observation::observed(
             stage_core::mode::TccFacts {
                 owner_approved_grants: true,
                 helper_seeding: true,
             },
-            ObservationSource::HostProbe,
+            ObservationSource::Simulated,
             now_unix,
         ),
         ..HostFacts::default()
@@ -604,11 +605,11 @@ fn matrix_host_facts(now_unix: u64) -> HostFacts {
         facts = facts.with_mode_facts(
             *mode_id,
             ModeFacts {
-                enabled: Observation::observed(true, ObservationSource::HostConfig, now_unix),
-                consent_valid: Observation::observed(true, ObservationSource::HostConfig, now_unix),
+                enabled: Observation::observed(true, ObservationSource::Simulated, now_unix),
+                consent_valid: Observation::observed(true, ObservationSource::Simulated, now_unix),
                 login_safe_validated: Observation::observed(
                     true,
-                    ObservationSource::HostProbe,
+                    ObservationSource::Simulated,
                     now_unix,
                 ),
             },
@@ -624,34 +625,34 @@ fn fake_host_facts(now_unix: u64) -> HostFacts {
             ObservationSource::Simulated,
             now_unix,
         ),
-        gui_session: Observation::observed(true, ObservationSource::HostProbe, now_unix),
-        launch_services: Observation::observed(true, ObservationSource::HostProbe, now_unix),
-        screenshot_capture: Observation::observed(true, ObservationSource::HostProbe, now_unix),
-        recording_capture: Observation::observed(true, ObservationSource::HostProbe, now_unix),
-        accessibility: Observation::observed(true, ObservationSource::HostProbe, now_unix),
-        pointer_input: Observation::observed(true, ObservationSource::HostProbe, now_unix),
-        keyboard_input: Observation::observed(true, ObservationSource::HostProbe, now_unix),
-        text_input: Observation::observed(true, ObservationSource::HostProbe, now_unix),
-        cursor_readback: Observation::observed(true, ObservationSource::HostProbe, now_unix),
-        pasteboard: Observation::observed(true, ObservationSource::HostProbe, now_unix),
-        notifications: Observation::observed(true, ObservationSource::HostProbe, now_unix),
-        locale_support: Observation::observed(true, ObservationSource::HostProbe, now_unix),
-        loopback_network: Observation::observed(true, ObservationSource::HostProbe, now_unix),
+        gui_session: Observation::observed(true, ObservationSource::Simulated, now_unix),
+        launch_services: Observation::observed(true, ObservationSource::Simulated, now_unix),
+        screenshot_capture: Observation::observed(true, ObservationSource::Simulated, now_unix),
+        recording_capture: Observation::observed(true, ObservationSource::Simulated, now_unix),
+        accessibility: Observation::observed(true, ObservationSource::Simulated, now_unix),
+        pointer_input: Observation::observed(true, ObservationSource::Simulated, now_unix),
+        keyboard_input: Observation::observed(true, ObservationSource::Simulated, now_unix),
+        text_input: Observation::observed(true, ObservationSource::Simulated, now_unix),
+        cursor_readback: Observation::observed(true, ObservationSource::Simulated, now_unix),
+        pasteboard: Observation::observed(true, ObservationSource::Simulated, now_unix),
+        notifications: Observation::observed(true, ObservationSource::Simulated, now_unix),
+        locale_support: Observation::observed(true, ObservationSource::Simulated, now_unix),
+        loopback_network: Observation::observed(true, ObservationSource::Simulated, now_unix),
         virtual_display_support: Observation::observed(
             true,
-            ObservationSource::HostProbe,
+            ObservationSource::Simulated,
             now_unix,
         ),
-        isolated_account: Observation::observed(true, ObservationSource::HostProbe, now_unix),
-        external_network: Observation::observed(false, ObservationSource::HostProbe, now_unix),
-        audio_output: Observation::observed(false, ObservationSource::HostProbe, now_unix),
-        adapter_handshake: Observation::observed(true, ObservationSource::HostProbe, now_unix),
+        isolated_account: Observation::observed(true, ObservationSource::Simulated, now_unix),
+        external_network: Observation::observed(false, ObservationSource::Simulated, now_unix),
+        audio_output: Observation::observed(false, ObservationSource::Simulated, now_unix),
+        adapter_handshake: Observation::observed(true, ObservationSource::Simulated, now_unix),
         tcc: Observation::observed(
             stage_core::mode::TccFacts {
                 owner_approved_grants: true,
                 helper_seeding: true,
             },
-            ObservationSource::HostProbe,
+            ObservationSource::Simulated,
             now_unix,
         ),
         ..HostFacts::default()
@@ -661,15 +662,15 @@ fn fake_host_facts(now_unix: u64) -> HostFacts {
         facts = facts.with_mode_facts(
             *mode_id,
             ModeFacts {
-                enabled: Observation::observed(enabled, ObservationSource::HostConfig, now_unix),
+                enabled: Observation::observed(enabled, ObservationSource::Simulated, now_unix),
                 consent_valid: Observation::observed(
                     enabled,
-                    ObservationSource::HostConfig,
+                    ObservationSource::Simulated,
                     now_unix,
                 ),
                 login_safe_validated: Observation::observed(
                     enabled,
-                    ObservationSource::HostProbe,
+                    ObservationSource::Simulated,
                     now_unix,
                 ),
             },
@@ -706,6 +707,10 @@ impl PlatformInfo for FakeInfo {
         } else {
             fake_host_facts(self.inner.clock.now_unix())
         }
+    }
+
+    fn accepted_observation_sources(&self) -> &'static [ObservationSource] {
+        self.inner.accepted_observation_sources
     }
 }
 
@@ -772,8 +777,12 @@ impl FakeModeBackend {
     }
 }
 
-fn simulated_observation(mode: ModeId, facts: &HostFacts) -> ModeObservation {
-    mode::observe(mode, facts)
+fn simulated_observation(
+    mode: ModeId,
+    facts: &HostFacts,
+    accepted_sources: &[ObservationSource],
+) -> ModeObservation {
+    mode::observe(mode, facts, accepted_sources)
 }
 
 impl ModeBackend for FakeModeBackend {
@@ -782,11 +791,12 @@ impl ModeBackend for FakeModeBackend {
     }
 
     fn observation(&self) -> ModeObservation {
-        if self.matrix {
-            stage_core::mode::observe(self.mode, &matrix_host_facts(self.inner.clock.now_unix()))
+        let facts = if self.matrix {
+            matrix_host_facts(self.inner.clock.now_unix())
         } else {
-            simulated_observation(self.mode, &self.facts())
-        }
+            self.facts()
+        };
+        simulated_observation(self.mode, &facts, self.inner.accepted_observation_sources)
     }
 
     fn check_plan(&self, plan: &ModePlan) -> Result<(), Vec<RuleViolation>> {
@@ -997,6 +1007,7 @@ impl FakePlatform {
         let inner = Arc::new(FakeInner {
             state: Mutex::new(FakeState::default()),
             clock: clock.clone(),
+            accepted_observation_sources: stage_core::mode::SIMULATED_OBSERVATION_SOURCES,
         });
         let session: Arc<dyn SessionProvider> = Arc::new(FakeSession {
             inner: inner.clone(),

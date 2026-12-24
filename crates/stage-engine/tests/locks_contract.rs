@@ -544,15 +544,7 @@ fn unwind_during_lock_release_releases_locks_despite_inherited_fds() {
     let host_path = root.join("host.lease.json");
     let lease = HostLease::new(&host_path);
     lease
-        .acquire(
-            "alpha:op-1",
-            "op-1",
-            "alpha",
-            "stage.test",
-            60,
-            100,
-            &probe,
-        )
+        .acquire("alpha:op-1", "op-1", "alpha", "stage.test", 60, 100, &probe)
         .unwrap();
     let inherited_lease_fd = lease.claim_handle().expect("host lease claim handle");
     let hook = Arc::new(|boundary: &str| {
@@ -568,15 +560,7 @@ fn unwind_during_lock_release_releases_locks_despite_inherited_fds() {
     assert!(crashed.is_err(), "host lease release should have unwound");
     let renewed = HostLease::new(&host_path);
     renewed
-        .acquire(
-            "alpha:op-2",
-            "op-2",
-            "alpha",
-            "stage.test",
-            60,
-            101,
-            &probe,
-        )
+        .acquire("alpha:op-2", "op-2", "alpha", "stage.test", 60, 101, &probe)
         .expect("host lease must be reacquirable after unwind with inherited fd");
     renewed.release("alpha:op-2", "op-2").unwrap();
     drop(inherited_lease_fd);

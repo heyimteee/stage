@@ -203,6 +203,16 @@ in evidence `mode`. Contains no personal identifiers or secrets.
 
 ### 4.4 Negotiation, preflight and no-fallback
 
+> **Simulated backend provenance:** a simulated/fake backend accepts only
+> `ObservationSource::Simulated` facts (real backends accept `host_probe`,
+> `host_config` and `operator`; the two policies are never mixed). Available
+> capability results resolved from simulated facts report
+> `observation_source: "simulated"` and `fidelity: null` — never `native` or
+> `emulated`. A `{capability, fidelity: native}` requirement is refused on a
+> simulated backend with the canonical `capability.missing` error.
+
+
+
 Negotiation order (all before any `up`/test side effect):
 
 1. Parse mode and validate Stagefile `modes.allowed` contains it (else `config.mode_not_allowed`, exit 2).
