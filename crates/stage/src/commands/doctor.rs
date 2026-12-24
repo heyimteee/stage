@@ -138,13 +138,21 @@ pub(crate) fn cmd_doctor(
                     "no Stagefile discovered in the current tree",
                 ));
             } else {
-                checks.push(DoctorCheck::fail_summary(
-                    "stagefile",
-                    "stagefile",
-                    code,
-                    "Stagefile discovery or validation failed",
-                    "Run `stage validate --json` for sorted field diagnostics.",
-                ));
+                let detail = error
+                    .errors
+                    .first()
+                    .map(|item| item.message.clone())
+                    .unwrap_or_else(|| String::from("Stagefile discovery or validation failed"));
+                checks.push(
+                    DoctorCheck::fail_summary(
+                        "stagefile",
+                        "stagefile",
+                        code,
+                        format!("Stagefile discovery or validation failed: {detail}"),
+                        "Run `stage validate --json` for sorted field diagnostics.",
+                    )
+                    .with_details(json!({"errors": error.errors})),
+                );
             }
         }
         Ok(discovered) => match stage_project::load_discovered(discovered) {
@@ -164,13 +172,24 @@ pub(crate) fn cmd_doctor(
                     .first()
                     .map(|error| error.code)
                     .unwrap_or(ErrorCode::ConfigManifestSchemaInvalid);
-                checks.push(DoctorCheck::fail_summary(
-                    "stagefile",
-                    "stagefile",
-                    code,
-                    format!("Stagefile has {} diagnostic(s)", error.errors.len()),
-                    "Run `stage validate --json` for sorted field diagnostics.",
-                ));
+                let detail = error
+                    .errors
+                    .first()
+                    .map(|item| item.message.clone())
+                    .unwrap_or_else(|| String::from("Stagefile is invalid"));
+                checks.push(
+                    DoctorCheck::fail_summary(
+                        "stagefile",
+                        "stagefile",
+                        code,
+                        format!(
+                            "Stagefile has {} diagnostic(s): {detail}",
+                            error.errors.len()
+                        ),
+                        "Run `stage validate --json` for sorted field diagnostics.",
+                    )
+                    .with_details(json!({"errors": error.errors})),
+                );
             }
         },
     }
@@ -706,19 +725,29 @@ pub(crate) fn cmd_doctor(
                     "Re-plan and run `stage lock` before running tests.",
                 )),
             },
-            Err(error) => checks.push(DoctorCheck::warn(
-                "lockfile",
-                "lockfile",
-                Some(
-                    error
-                        .errors
-                        .first()
-                        .map(|item| item.code)
-                        .unwrap_or(ErrorCode::ConfigStagefileInvalid),
-                ),
-                "plan could not be built for lockfile verification",
-                None,
-            )),
+            Err(error) => {
+                let code = error
+                    .errors
+                    .first()
+                    .map(|item| item.code)
+                    .unwrap_or(ErrorCode::ConfigStagefileInvalid);
+                let detail = error
+                    .errors
+                    .iter()
+                    .map(|item| item.message.clone())
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                checks.push(
+                    DoctorCheck::fail_summary(
+                        "lockfile",
+                        "lockfile",
+                        code,
+                        format!("plan could not be built for lockfile verification: {detail}"),
+                        "Restore read access to project inputs and re-run `stage doctor --json`.",
+                    )
+                    .with_details(json!({"errors": error.errors})),
+                );
+            }
         },
         Err(_) => checks.push(DoctorCheck::not_checked(
             "lockfile",

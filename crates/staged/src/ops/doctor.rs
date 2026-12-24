@@ -264,35 +264,52 @@ pub(crate) fn handle_doctor_named(
             "inspect lease files and recover the daemon",
         )),
     }
-    let stale_locks: Vec<RuntimeLockInspection> = inspect_runtime_locks(&inner.roots.runtime_root)
-        .into_iter()
-        .filter(|lock| lock.stale || lock.problem.is_some())
-        .collect();
-    if stale_locks.is_empty() {
-        checks.push(
-            DoctorCheck::pass(
-                "locks.state",
-                "runtime",
-                "stage and workspace locks are free",
-            )
-            .with_details(json!({"stale_locks": []})),
-        );
-    } else {
-        let names: Vec<String> = stale_locks.iter().map(|lock| lock.file.clone()).collect();
-        checks.push(
+    match inspect_runtime_locks(&inner.roots.runtime_root) {
+        Ok(inspections) => {
+            let stale_locks: Vec<RuntimeLockInspection> = inspections
+                .into_iter()
+                .filter(|lock| lock.stale || lock.problem.is_some())
+                .collect();
+            if stale_locks.is_empty() {
+                checks.push(
+                    DoctorCheck::pass(
+                        "locks.state",
+                        "runtime",
+                        "stage and workspace locks are free",
+                    )
+                    .with_details(json!({"stale_locks": []})),
+                );
+            } else {
+                let names: Vec<String> =
+                    stale_locks.iter().map(|lock| lock.file.clone()).collect();
+                checks.push(
+                    DoctorCheck::fail_summary(
+                        "locks.state",
+                        "runtime",
+                        ErrorCode::DaemonRecoveryRequired,
+                        format!(
+                            "{} stale lock file(s) without an active operation: {}",
+                            stale_locks.len(),
+                            names.join(", ")
+                        ),
+                        "Restore write access and retry the operation; staged reconciles stale locks in-process. Do not remove locks held by an active operation.",
+                    )
+                    .with_details(json!({"stale_locks": stale_locks})),
+                );
+            }
+        }
+        Err(error) => checks.push(
             DoctorCheck::fail_summary(
                 "locks.state",
                 "runtime",
-                ErrorCode::DaemonRecoveryRequired,
-                format!(
-                    "{} stale lock file(s) without an active operation: {}",
-                    stale_locks.len(),
-                    names.join(", ")
-                ),
-                "Restore write access and retry the operation; staged reconciles stale locks in-process. Do not remove locks held by an active operation.",
+                error.code,
+                format!("runtime lock inspection failed: {}", error.message),
+                "Restore read access to runtime locks and retry; do not remove locks held by an active operation.",
             )
-            .with_details(json!({"stale_locks": stale_locks})),
-        );
+            .with_details(json!({
+                "root": inner.roots.runtime_root.display().to_string(),
+            })),
+        ),
     }
     match inner.events.validate_all().and_then(|()| {
         inner

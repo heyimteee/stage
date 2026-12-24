@@ -2259,3 +2259,48 @@ fn health_snapshot_refreshes_on_cadence_in_single_file() {
     collect_health_files(&h.root, &mut files_after);
     assert_eq!(files_after.len(), 1, "{files_after:?}");
 }
+
+#[test]
+fn health_does_not_claim_ok_when_runtime_locks_are_unreadable() {
+    let h = start_harness("health-runtime-lock-unreadable");
+    let locks = h.roots.runtime_root.join("locks");
+    fs::create_dir_all(&locks).unwrap();
+    let lock_path = locks.join("stage-demo.lock");
+    fs::write(
+        &lock_path,
+        r#"{"schema_version":1,"name":"stage-demo","owner":"owner:op","op_id":"op-1","pid":1,"acquired_at_unix":1}"#,
+    )
+    .unwrap();
+    fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o000)).unwrap();
+    let health = call(
+        &h.socket,
+        json!({"op": "daemon.health", "id": "health-unreadable-lock", "params": {}}),
+    );
+    let status = health["result"]["status"].as_str().unwrap_or("");
+    assert_ne!(status, "ok", "{health}");
+    assert!(
+        health["result"]["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|check| {
+                let text = serde_json::to_string(check).unwrap_or_default();
+                text.contains(&lock_path.to_string_lossy().into_owned())
+                    && (check["status"] == "fail" || check["status"] == "not_checked")
+            }),
+        "{health}"
+    );
+    let doctor = call(
+        &h.socket,
+        json!({"op": "doctor.run", "id": "doctor-unreadable-lock", "params": {"offline": true}}),
+    );
+    fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600)).unwrap();
+    // Doctor check inspection must expose the same path-aware lock failure.
+    assert_eq!(doctor["ok"], false, "{doctor}");
+    assert!(
+        serde_json::to_string(&doctor)
+            .unwrap_or_default()
+            .contains(&locks.to_string_lossy().into_owned()),
+        "{doctor}"
+    );
+}

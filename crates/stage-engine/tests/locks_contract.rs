@@ -658,7 +658,7 @@ fn released_flock_marks_lease_and_lock_metadata_stale_for_inspection_and_reacqui
     let lock_metadata = fs::read_to_string(lock.path()).unwrap();
     drop(lock);
     fs::write(root.join("locks/stage-demo.lock"), lock_metadata).unwrap();
-    let inspections = stage_engine::locks::inspect_runtime_locks(&root);
+    let inspections = stage_engine::locks::inspect_runtime_locks(&root).unwrap();
     let stale = inspections
         .iter()
         .find(|item| item.file == "stage-demo.lock")
@@ -671,5 +671,36 @@ fn released_flock_marks_lease_and_lock_metadata_stale_for_inspection_and_reacqui
         .acquire("op-2", "op-2", std::process::id(), 101, &probe)
         .expect("released flock must allow stale stage lock takeover");
     relocked.release("op-2", "op-2").unwrap();
+    cleanup(&root);
+}
+
+#[test]
+fn inspect_runtime_locks_reports_unreadable_directory_and_file_paths() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = temp_root("inspect-unreadable");
+    let locks = root.join("locks");
+    fs::create_dir_all(&locks).unwrap();
+    let path = locks.join("stage-demo.lock");
+    fs::write(
+        &path,
+        r#"{"schema_version":1,"name":"stage-demo","owner":"owner:op","op_id":"op-1","pid":1,"acquired_at_unix":1}"#,
+    )
+    .unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+    let error = stage_engine::locks::inspect_runtime_locks(&root).unwrap_err();
+    assert!(
+        error.message.contains(&path.to_string_lossy().into_owned()),
+        "{error:?}"
+    );
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::set_permissions(&locks, fs::Permissions::from_mode(0o000)).unwrap();
+    let error = stage_engine::locks::inspect_runtime_locks(&root).unwrap_err();
+    assert!(
+        error
+            .message
+            .contains(&locks.to_string_lossy().into_owned()),
+        "{error:?}"
+    );
+    fs::set_permissions(&locks, fs::Permissions::from_mode(0o700)).unwrap();
     cleanup(&root);
 }

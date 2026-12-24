@@ -42,17 +42,37 @@ pub(crate) fn discover_impl(
         } else {
             start.join(path)
         };
-        if !candidate.is_file() {
-            return Err(StagefileError::single(
-                stage_core::error::ErrorCode::ConfigManifestNotFound,
-                "/",
-                format!(
-                    "Stagefile not found: {}",
-                    path.file_name()
-                        .map(|name| name.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| String::from("Stagefile.yaml"))
-                ),
-            ));
+        match std::fs::symlink_metadata(&candidate) {
+            Ok(meta) if meta.is_file() => {}
+            Ok(_) => {
+                return Err(StagefileError::single(
+                    stage_core::error::ErrorCode::ConfigManifestNotFound,
+                    "/",
+                    format!(
+                        "Stagefile path {} is not a regular file",
+                        candidate.display()
+                    ),
+                ))
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(StagefileError::single(
+                    stage_core::error::ErrorCode::ConfigManifestNotFound,
+                    "/",
+                    format!(
+                        "Stagefile not found: {}",
+                        path.file_name()
+                            .map(|name| name.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| String::from("Stagefile.yaml"))
+                    ),
+                ))
+            }
+            Err(error) => {
+                return Err(StagefileError::single(
+                    stage_core::error::ErrorCode::HostIoError,
+                    "/",
+                    format!("cannot inspect Stagefile {}: {error}", candidate.display()),
+                ))
+            }
         }
         let root = candidate
             .parent()
@@ -76,8 +96,17 @@ pub(crate) fn discover_impl(
         let mut candidates = Vec::new();
         for name in DISCOVERY_NAMES {
             let candidate = current.join(name);
-            if candidate.is_file() {
-                candidates.push((name, candidate));
+            match std::fs::symlink_metadata(&candidate) {
+                Ok(meta) if meta.is_file() => candidates.push((name, candidate)),
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(StagefileError::single(
+                        stage_core::error::ErrorCode::HostIoError,
+                        "/",
+                        format!("cannot inspect Stagefile {}: {error}", candidate.display()),
+                    ))
+                }
             }
         }
         if candidates.len() > 1 {

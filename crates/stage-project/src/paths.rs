@@ -30,7 +30,7 @@ pub fn load_file_in_root(
         StagefileError::single(
             ErrorCode::ConfigManifestNotFound,
             "/",
-            format!("cannot read Stagefile: {error}"),
+            format!("cannot read Stagefile {}: {error}", path.display()),
         )
     })?;
     if metadata.len() as usize > STAGEFILE_MAX_BYTES {
@@ -44,7 +44,7 @@ pub fn load_file_in_root(
         StagefileError::single(
             ErrorCode::ConfigManifestParseError,
             "/",
-            format!("Stagefile is not valid UTF-8 text: {error}"),
+            format!("cannot read Stagefile {}: {error}", path.display()),
         )
     })?;
     load_source(&source, root, display_path)
@@ -185,7 +185,7 @@ pub fn validate_project_paths(manifest: &NormalizedManifest, root: &Path) -> Vec
                         Err(_) => diagnostics.push(Diagnostic::new(
                             ErrorCode::ConfigProfileInvalid,
                             pointer,
-                            String::from("profile file is unreadable or malformed"),
+                            format!("profile file {} is unreadable or malformed", full.display()),
                         )),
                     }
                 }

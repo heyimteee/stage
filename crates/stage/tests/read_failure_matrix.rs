@@ -22,6 +22,7 @@ static COUNTER: AtomicU64 = AtomicU64::new(0);
 struct Env {
     root: PathBuf,
     project: PathBuf,
+    work: PathBuf,
     xdg: PathBuf,
     config_path: PathBuf,
     state_root: PathBuf,
@@ -41,8 +42,10 @@ impl Env {
         fs::create_dir_all(&raw).unwrap();
         let root = fs::canonicalize(&raw).unwrap();
         let project = root.join("project");
+        let work = root.join("work");
         let xdg = root.join("xdg");
         fs::create_dir_all(&project).unwrap();
+        fs::create_dir_all(&work).unwrap();
         fs::create_dir_all(xdg.join("home")).unwrap();
         fs::create_dir_all(project.join("tests")).unwrap();
         fs::create_dir_all(project.join("fixtures/profile")).unwrap();
@@ -77,6 +80,7 @@ enabled = false
         Self {
             root,
             project,
+            work,
             xdg,
             config_path,
             state_root,
@@ -89,7 +93,8 @@ enabled = false
         let mut command = Command::new(env!("CARGO_BIN_EXE_stage"));
         command
             .args(args)
-            .current_dir(&self.project)
+            .current_dir(&self.work)
+            .env("STAGE_FILE", self.project.join("Stagefile.yaml"))
             .env("HOME", self.xdg.join("home"))
             .env("USER", "matrix-user")
             .env("XDG_CONFIG_HOME", self.xdg.join("config"))
@@ -99,7 +104,6 @@ enabled = false
             .env("XDG_RUNTIME_DIR", self.xdg.join("runtime"))
             .env("STAGE_CONFIG", &self.config_path)
             .env_remove("STAGE_HOME")
-            .env_remove("STAGE_FILE")
             .env_remove("STAGE_MODE")
             .env_remove("STAGE_MODES")
             .env_remove("STAGE_PROFILE");
@@ -212,6 +216,30 @@ fn factory() -> PlatformFactory {
             )
         })
     })
+}
+
+const ROOT_OPT_OUT_ENV: &str = "STAGE_READ_FAILURE_MATRIX_ALLOW_ROOT";
+
+fn privilege_matrix_action(is_privileged: bool, opt_out: bool) -> Result<bool, String> {
+    if !is_privileged {
+        return Ok(false);
+    }
+    if opt_out {
+        return Ok(true);
+    }
+    Err(format!(
+        "READ-FAILURE MATRIX FAIL: effective user can read chmod 000 files (root or privileged), so chmod read-failure cases would be red/vacuous; this matrix fails loudly rather than skipping silently. A CI job may opt out only by setting {ROOT_OPT_OUT_ENV}=1 explicitly."
+    ))
+}
+
+#[test]
+fn privileged_matrix_requires_explicit_named_opt_out() {
+    assert_eq!(privilege_matrix_action(false, false), Ok(false));
+    assert_eq!(privilege_matrix_action(false, true), Ok(false));
+    assert_eq!(privilege_matrix_action(true, true), Ok(true));
+    let error = privilege_matrix_action(true, false).unwrap_err();
+    assert!(error.contains(ROOT_OPT_OUT_ENV), "{error}");
+    assert!(error.contains("FAIL"), "{error}");
 }
 
 fn privileged() -> bool {
@@ -336,14 +364,16 @@ fn text_contains_path(env: &Env, text: &str, target: &Path) -> bool {
     if text.contains(raw.as_ref()) {
         return true;
     }
-    if let Ok(suffix) = target.strip_prefix(&env.evidence_root) {
-        let redacted = if suffix.as_os_str().is_empty() {
-            String::from("<HOME>")
-        } else {
-            format!("<HOME>/{}", suffix.display())
-        };
-        if text.contains(&redacted) {
-            return true;
+    for base in [&env.evidence_root, &env.project] {
+        if let Ok(suffix) = target.strip_prefix(base) {
+            let redacted = if suffix.as_os_str().is_empty() {
+                String::from("<HOME>")
+            } else {
+                format!("<HOME>/{}", suffix.display())
+            };
+            if text.contains(&redacted) {
+                return true;
+            }
         }
     }
     if (target.starts_with(&env.root) || target == env.config_path)
@@ -380,25 +410,86 @@ fn short(value: &Value) -> String {
     }
 }
 
-const OPS: &[&str] = &[
-    "list",
-    "show",
-    "verify",
-    "artifacts",
-    "measurements",
-    "prune",
-    "doctor",
-    "health",
-    "metrics",
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InputDomain {
+    EvidenceListMetadata,
+    SelectedBundle,
+    EvidenceTree,
+    EvidencePruneInputs,
+    DoctorState,
+    DoctorProject,
+    DoctorConfig,
+    HealthEvidence,
+    HealthState,
+    HealthRuntimeLocks,
+    MetricsEvidence,
+}
+
+struct OpSpec {
+    name: &'static str,
+    inputs: &'static [InputDomain],
+}
+
+const OP_SPECS: &[OpSpec] = &[
+    OpSpec {
+        name: "list",
+        inputs: &[InputDomain::EvidenceListMetadata],
+    },
+    OpSpec {
+        name: "show",
+        inputs: &[InputDomain::SelectedBundle],
+    },
+    OpSpec {
+        name: "verify",
+        inputs: &[InputDomain::SelectedBundle],
+    },
+    OpSpec {
+        name: "artifacts",
+        inputs: &[InputDomain::SelectedBundle],
+    },
+    OpSpec {
+        name: "measurements",
+        inputs: &[InputDomain::SelectedBundle],
+    },
+    OpSpec {
+        name: "prune",
+        inputs: &[InputDomain::EvidencePruneInputs],
+    },
+    OpSpec {
+        name: "doctor",
+        inputs: &[
+            InputDomain::DoctorConfig,
+            InputDomain::DoctorProject,
+            InputDomain::DoctorState,
+            InputDomain::EvidenceTree,
+        ],
+    },
+    OpSpec {
+        name: "health",
+        inputs: &[
+            InputDomain::HealthEvidence,
+            InputDomain::HealthState,
+            InputDomain::HealthRuntimeLocks,
+        ],
+    },
+    OpSpec {
+        name: "metrics",
+        inputs: &[InputDomain::MetricsEvidence],
+    },
 ];
 
 #[test]
 fn generated_read_failure_matrix_has_no_false_claims_or_missing_paths() {
-    if privileged() {
-        eprintln!(
-            "READ-FAILURE MATRIX SKIPPED: effective user can read chmod 000 files (root or privileged); chmod-based matrix would be vacuous"
-        );
-        return;
+    let opt_out = std::env::var(ROOT_OPT_OUT_ENV).as_deref() == Ok("1");
+    match privilege_matrix_action(privileged(), opt_out) {
+        Ok(false) => {}
+        Ok(true) => {
+            eprintln!(
+                "READ-FAILURE MATRIX SKIPPED under privilege with explicit opt-out {ROOT_OPT_OUT_ENV}=1"
+            );
+            return;
+        }
+        Err(message) => panic!("{message}"),
     }
     let env = Env::new();
     env.write_fixture();
@@ -513,6 +604,19 @@ fn generated_read_failure_matrix_has_no_false_claims_or_missing_paths() {
     .unwrap();
     let inner = daemon.inner.clone();
 
+    // Populate the runtime lock root with one live, OS-locked stage lock so the healthy
+    // baseline has real lock metadata to inspect.
+    let runtime_locks = env.runtime_root.join("locks");
+    stage_platform::store::ensure_private_dir(&runtime_locks).unwrap();
+    let runtime_lock_path = runtime_locks.join("stage-matrix.lock");
+    stage_platform::store::write_atomic_private(
+        &runtime_lock_path,
+        br#"{"schema_version":1,"name":"stage-matrix","owner":"matrix:op","op_id":"op-1","pid":1,"acquired_at_unix":1}"#,
+        0o600,
+    )
+    .unwrap();
+    let runtime_lock_guard = stage_platform::store::lock_exclusive(&runtime_lock_path).unwrap();
+
     // Generate a valid events archive and retained-floor state.
     let event_log = EventLog::with_config(
         env.evidence_root.clone(),
@@ -556,10 +660,11 @@ fn generated_read_failure_matrix_has_no_false_claims_or_missing_paths() {
     );
 
     // Baseline sanity: every operation is clean before any chmod.
-    for op in OPS {
+    for spec in OP_SPECS {
+        let op = spec.name;
         let value = run_op(&env, &inner, &run_id, op);
         assert!(ok(&value), "baseline {op} failed: {value}");
-        if *op == "health" {
+        if op == "health" {
             assert_eq!(value["result"]["status"], "ok", "baseline health: {value}");
         }
     }
@@ -569,12 +674,15 @@ fn generated_read_failure_matrix_has_no_false_claims_or_missing_paths() {
     let mut targets = Vec::new();
     collect_tree(&env.evidence_root, &mut targets);
     collect_tree(&env.state_root, &mut targets);
+    collect_tree(&env.runtime_root, &mut targets);
+    collect_tree(&env.project, &mut targets);
     targets.push(env.config_path.clone());
     targets.sort();
     targets.dedup();
 
     let is_evidence = |path: &Path| within(path, &env.evidence_root);
     let is_state = |path: &Path| within(path, &env.state_root);
+    let runtime_locks_dir = env.runtime_root.join("locks");
 
     let list_relevant = |path: &Path| -> bool {
         if !is_evidence(path) {
@@ -608,7 +716,6 @@ fn generated_read_failure_matrix_has_no_false_claims_or_missing_paths() {
             }
         }
         if path.is_dir() {
-            // Any directory containing list-read metadata is relevant.
             for name in ["run.json", "verdict.json", "import.json"] {
                 if path.join(name).exists() {
                     return true;
@@ -618,17 +725,8 @@ fn generated_read_failure_matrix_has_no_false_claims_or_missing_paths() {
         false
     };
 
-    let evidence_bundle_ancestors = [
-        env.evidence_root.clone(),
-        env.evidence_root.join("runs"),
-        env.evidence_root.join("runs/twin"),
-        selected_bundle.clone(),
-    ];
-    let selected_op_relevant = |path: &Path| -> bool {
-        evidence_bundle_ancestors.iter().any(|ancestor| {
-            within(path, &selected_bundle) || within(&selected_bundle, path) || path == ancestor
-        })
-    };
+    let selected_op_relevant =
+        |path: &Path| -> bool { within(path, &selected_bundle) || within(&selected_bundle, path) };
 
     let prune_relevant = |path: &Path| -> bool {
         if !is_evidence(path) {
@@ -658,65 +756,67 @@ fn generated_read_failure_matrix_has_no_false_claims_or_missing_paths() {
         false
     };
 
-    let doctor_relevant = |path: &Path| -> bool {
-        if path == env.config_path {
-            return true;
-        }
-        if is_evidence(path) {
-            return true;
-        }
-        if is_state(path) {
-            return path == env.state_root
-                || path == env.state_root.join("logs")
-                || path == env.state_root.join("logs/daemon.ndjson")
-                || path == env.state_root.join("health.json")
-                || path
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .is_some_and(|name| name.starts_with("journal."))
-                || path == env.state_root;
-        }
-        false
+    let doctor_state = |path: &Path| -> bool {
+        path == env.state_root
+            || path == env.state_root.join("logs")
+            || path == env.state_root.join("logs/daemon.ndjson")
+            || path == env.state_root.join("health.json")
+            || path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("journal."))
     };
-
-    let health_relevant = |path: &Path| -> bool {
-        if is_evidence(path) {
-            return true;
-        }
-        if is_state(path) {
-            return path == env.state_root
-                || within(path, &env.state_root.join("stages"))
-                || path
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .is_some_and(|name| name.starts_with("journal."));
-        }
-        false
+    let health_state = |path: &Path| -> bool {
+        path == env.state_root
+            || within(path, &env.state_root.join("stages"))
+            || path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("journal."))
     };
-
-    let metrics_relevant = |path: &Path| is_evidence(path);
-
+    let runtime_lock_input = |path: &Path| -> bool {
+        path == env.runtime_root || path == runtime_locks_dir || within(path, &runtime_locks_dir)
+    };
+    let domain_contains = |domain: InputDomain, path: &Path| -> bool {
+        match domain {
+            InputDomain::EvidenceListMetadata => list_relevant(path),
+            InputDomain::SelectedBundle => selected_op_relevant(path),
+            InputDomain::EvidenceTree => is_evidence(path),
+            InputDomain::EvidencePruneInputs => prune_relevant(path),
+            InputDomain::DoctorState => is_state(path) && doctor_state(path),
+            InputDomain::DoctorProject => within(path, &env.project),
+            InputDomain::DoctorConfig => path == env.config_path,
+            InputDomain::HealthEvidence => is_evidence(path),
+            InputDomain::HealthState => is_state(path) && health_state(path),
+            InputDomain::HealthRuntimeLocks => runtime_lock_input(path),
+            InputDomain::MetricsEvidence => is_evidence(path),
+        }
+    };
+    let op_relevant = |op: &str, path: &Path| -> bool {
+        OP_SPECS
+            .iter()
+            .find(|spec| spec.name == op)
+            .is_some_and(|spec| {
+                spec.inputs
+                    .iter()
+                    .copied()
+                    .any(|domain| domain_contains(domain, path))
+            })
+    };
     let mut reds: Vec<String> = Vec::new();
     let mut checks_evaluated = 0usize;
     for target in &targets {
         let mut guard = PermGuard::lock(target);
-        for op in OPS {
-            let relevant = match *op {
-                "list" => list_relevant(target),
-                "show" | "verify" | "artifacts" | "measurements" => selected_op_relevant(target),
-                "prune" => prune_relevant(target),
-                "doctor" => doctor_relevant(target),
-                "health" => health_relevant(target),
-                "metrics" => metrics_relevant(target),
-                _ => false,
-            };
+        for spec in OP_SPECS {
+            let op = spec.name;
+            let relevant = op_relevant(op, target);
             // For op-specific missing-path checks, unrelated probes that fail still must name the path.
             let value = run_op(&env, &inner, &run_id, op);
             let success = ok(&value);
             let has_path = contains_path(&env, &value, target);
             let mut verdict: Option<String> = None;
             if relevant {
-                match *op {
+                match op {
                     "list" if success => {
                         let runs = value["result"]["runs"].as_array();
                         let has_error = runs
@@ -793,11 +893,12 @@ fn generated_read_failure_matrix_has_no_false_claims_or_missing_paths() {
         guard.restore();
     }
 
+    drop(runtime_lock_guard);
     let _ignored = daemon;
     eprintln!(
         "READ-FAILURE MATRIX: targets={} cases={} checked={} red={}",
         targets.len(),
-        targets.len() * OPS.len(),
+        targets.len() * OP_SPECS.len(),
         checks_evaluated,
         reds.len()
     );

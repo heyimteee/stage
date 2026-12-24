@@ -124,10 +124,18 @@ pub fn health_snapshot(inner: &Arc<DaemonInner>) -> Result<Value, StageError> {
         );
         error
     })?;
-    let stale_locks: Vec<RuntimeLockInspection> = inspect_runtime_locks(&inner.roots.runtime_root)
-        .into_iter()
-        .filter(|lock| lock.stale || lock.problem.is_some())
-        .collect();
+    let (lock_ok, stale_locks, lock_error): (bool, Vec<RuntimeLockInspection>, Option<StageError>) =
+        match inspect_runtime_locks(&inner.roots.runtime_root) {
+            Ok(inspections) => (
+                true,
+                inspections
+                    .into_iter()
+                    .filter(|lock| lock.stale || lock.problem.is_some())
+                    .collect(),
+                None,
+            ),
+            Err(error) => (false, Vec::new(), Some(error)),
+        };
     let active_runs = inner
         .runs
         .lock()
@@ -189,7 +197,7 @@ pub fn health_snapshot(inner: &Arc<DaemonInner>) -> Result<Value, StageError> {
         })
         .next();
 
-    let status = if !event_ok || !invalid_bundles.is_empty() {
+    let status = if !event_ok || !invalid_bundles.is_empty() || !lock_ok {
         "unhealthy"
     } else if lease_held
         || !lease_ok
@@ -251,36 +259,46 @@ pub fn health_snapshot(inner: &Arc<DaemonInner>) -> Result<Value, StageError> {
         )
         .with_details(json!({"path": lease_path.display().to_string()}))
     }));
-    checks.push(doctor_check_json(
-        &if pending_recovery.is_empty() && stale_locks.is_empty() {
-            DoctorCheck::pass(
-                "recovery",
-                "runtime",
-                "no pending recovery operations or stale locks",
+    checks.push(doctor_check_json(&if let Some(error) = &lock_error {
+        DoctorCheck::fail_summary(
+            "recovery",
+            "runtime",
+            error.code,
+            format!("runtime lock inspection failed: {}", error.message),
+            "Restore read access to runtime locks and retry; health cannot claim locks are free.",
+        )
+        .with_details(json!({
+            "path": inner.roots.runtime_root.display().to_string(),
+            "locks_ok": false,
+        }))
+    } else if pending_recovery.is_empty() && stale_locks.is_empty() {
+        DoctorCheck::pass(
+            "recovery",
+            "runtime",
+            "no pending recovery operations or stale locks",
+        )
+    } else {
+        let message = if !pending_recovery.is_empty() {
+            format!(
+                "{} pending recovery operation(s) ({})",
+                pending_recovery.len(),
+                inner.roots.journal_path().display()
             )
         } else {
-            let message = if !pending_recovery.is_empty() {
-                format!(
-                    "{} pending recovery operation(s) ({})",
-                    pending_recovery.len(),
-                    inner.roots.journal_path().display()
-                )
-            } else {
-                format!(
-                    "{} stale lock(s) ({})",
-                    stale_locks.len(),
-                    inner.roots.runtime_root.display()
-                )
-            };
-            DoctorCheck::fail_summary(
-                "recovery",
-                "runtime",
-                ErrorCode::DaemonRecoveryRequired,
-                message,
-                "Restore write access and retry; staged reconciles in-process.",
+            format!(
+                "{} stale lock(s) ({})",
+                stale_locks.len(),
+                inner.roots.runtime_root.display()
             )
-        },
-    ));
+        };
+        DoctorCheck::fail_summary(
+            "recovery",
+            "runtime",
+            ErrorCode::DaemonRecoveryRequired,
+            message,
+            "Restore write access and retry; staged reconciles in-process.",
+        )
+    }));
     checks.push(doctor_check_json(&if invalid_bundles.is_empty() {
         DoctorCheck::pass(
             "evidence",
@@ -388,6 +406,7 @@ pub fn health_snapshot(inner: &Arc<DaemonInner>) -> Result<Value, StageError> {
         "pending_recovery_ops": pending_recovery.len(),
         "pending_recovery": pending_recovery,
         "stale_locks": stale_locks.len(),
+        "locks_ok": lock_ok,
         "recovery": recovery,
         "viewer": {
             "wanted": viewer_wanted,

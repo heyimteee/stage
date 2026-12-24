@@ -43,12 +43,23 @@ fn digest_tree(root: &Path, relative: &str, pointer: &str) -> Result<String, Sta
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return Ok(sha256_tag(b""));
         }
-        Err(error) => return Err(io_error(pointer, "cannot inspect pinned input", &error)),
+        Err(error) => {
+            return Err(io_error(
+                pointer,
+                &format!("cannot inspect pinned input {}", target.display()),
+                &error,
+            ))
+        }
         Ok(metadata) => metadata,
     };
     if metadata.file_type().is_symlink() {
-        let resolved = std::fs::canonicalize(&target)
-            .map_err(|error| io_error(pointer, "cannot resolve symlink inside project", &error))?;
+        let resolved = std::fs::canonicalize(&target).map_err(|error| {
+            io_error(
+                pointer,
+                &format!("cannot resolve symlink inside project {}", target.display()),
+                &error,
+            )
+        })?;
         if !resolved.starts_with(&canon_root) {
             return Err(escape_error(
                 pointer,
@@ -62,8 +73,13 @@ fn digest_tree(root: &Path, relative: &str, pointer: &str) -> Result<String, Sta
         entries.sort_by(|a, b| a.0.cmp(&b.0));
         let mut hasher = Sha256::new();
         for (relative_path, path) in entries {
-            let bytes = std::fs::read(&path)
-                .map_err(|error| io_error(pointer, "cannot read pinned input", &error))?;
+            let bytes = std::fs::read(&path).map_err(|error| {
+                io_error(
+                    pointer,
+                    &format!("cannot read pinned input {}", path.display()),
+                    &error,
+                )
+            })?;
             hasher.update(relative_path.as_bytes());
             hasher.update(b"\0");
             hasher.update(sha256_hex(&bytes).as_bytes());
@@ -76,8 +92,13 @@ fn digest_tree(root: &Path, relative: &str, pointer: &str) -> Result<String, Sta
             .collect();
         Ok(format!("sha256:{digest}"))
     } else {
-        let bytes = std::fs::read(&target)
-            .map_err(|error| io_error(pointer, "cannot read pinned input", &error))?;
+        let bytes = std::fs::read(&target).map_err(|error| {
+            io_error(
+                pointer,
+                &format!("cannot read pinned input {}", target.display()),
+                &error,
+            )
+        })?;
         Ok(sha256_tag(&bytes))
     }
 }
@@ -89,17 +110,36 @@ fn collect_tree_entries(
     pointer: &str,
     out: &mut Vec<(String, PathBuf)>,
 ) -> Result<(), StagefileError> {
-    let read_dir = std::fs::read_dir(current)
-        .map_err(|error| io_error(pointer, "cannot read pinned directory", &error))?;
+    let read_dir = std::fs::read_dir(current).map_err(|error| {
+        io_error(
+            pointer,
+            &format!("cannot read pinned directory {}", current.display()),
+            &error,
+        )
+    })?;
     for entry in read_dir {
-        let entry = entry
-            .map_err(|error| io_error(pointer, "cannot read pinned directory entry", &error))?;
+        let entry = entry.map_err(|error| {
+            io_error(
+                pointer,
+                &format!("cannot read pinned directory entry {}", current.display()),
+                &error,
+            )
+        })?;
         let path = entry.path();
-        let metadata = std::fs::symlink_metadata(&path)
-            .map_err(|error| io_error(pointer, "cannot inspect pinned input", &error))?;
+        let metadata = std::fs::symlink_metadata(&path).map_err(|error| {
+            io_error(
+                pointer,
+                &format!("cannot inspect pinned input {}", path.display()),
+                &error,
+            )
+        })?;
         if metadata.file_type().is_symlink() {
             let resolved = std::fs::canonicalize(&path).map_err(|error| {
-                io_error(pointer, "cannot resolve symlink in pinned input", &error)
+                io_error(
+                    pointer,
+                    &format!("cannot resolve symlink in pinned input {}", path.display()),
+                    &error,
+                )
             })?;
             if !resolved.starts_with(canon_root) {
                 return Err(escape_error(
