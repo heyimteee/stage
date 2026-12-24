@@ -866,6 +866,29 @@ fn approve_loads_pending_plan_requires_tty_digest_and_consumes_pending() {
 }
 
 #[test]
+fn explicit_config_layout_check_requires_root_owned_read_only_metadata() {
+    let root = TempRoot::new("explicit-layout");
+    let config = fixture_config(&root);
+    let config_path = write_config(&root, &config);
+    // Temp ancestors are not root-owned, so layout ancestry verification refuses first.
+    let error = stage_install::check_layout_file(&config_path).unwrap_err();
+    assert_eq!(error.code, ErrorCode::ConfigUsageInvalid);
+    let metadata_error =
+        stage_install::config::layout_file_metadata_trust(&config_path).unwrap_err();
+    assert_eq!(metadata_error.code, ErrorCode::PolicyHelperIdentityMismatch);
+    assert_eq!(metadata_error.details["reason"], "untrusted_install_layout");
+    // Plan dry-run remains unprivileged parse/validation only; execution checks root+layout first.
+    let (code, stdout, stderr) = run_bin(&[
+        "--json",
+        "--config",
+        &config_path.to_string_lossy(),
+        "--plan",
+        "install-helper",
+    ]);
+    assert_eq!(code, 0, "stdout={stdout} stderr={stderr}");
+}
+
+#[test]
 fn install_and_status_plans_create_state_dir_bind_stage_identity_and_verify_serving() {
     let root = TempRoot::new("fresh-host");
     let config = fixture_config(&root);

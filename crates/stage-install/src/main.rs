@@ -174,6 +174,25 @@ fn resolve_config(cli: &Cli, current_exe: &Path) -> Result<(InstallConfig, bool)
 }
 
 #[expect(clippy::result_large_err, reason = "shared Stage error envelope")]
+fn verify_explicit_config_path(cli: &Cli, config: &InstallConfig) -> Result<(), StageError> {
+    let Some(path) = &cli.config else {
+        return Ok(());
+    };
+    let verified = stage_install::check_layout_file(path)?;
+    if &verified != config {
+        return Err(StageError::new(
+            ErrorCode::PolicyHelperIdentityMismatch,
+            Phase::Preflight,
+            format!(
+                "explicit install config {} changed between validation and trust verification",
+                path.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+#[expect(clippy::result_large_err, reason = "shared Stage error envelope")]
 fn run_approve(
     cli: &Cli,
     config: &InstallConfig,
@@ -219,6 +238,7 @@ fn run_approve(
             ),
         ));
     }
+    verify_explicit_config_path(cli, config)?;
     let approved_by_uid = sudo_uid.unwrap_or(config.owner_uid);
     use stage_engine::platform::Clock as _;
     let now_unix = SystemClock.now_unix();
@@ -300,6 +320,7 @@ fn run(cli: &Cli) -> Result<Value, StageError> {
         .and_then(|value| value.parse::<u32>().ok());
     let sudo_user = std::env::var("SUDO_USER").ok();
     check_privileged_invocation(&config, euid, sudo_uid, sudo_user.as_deref())?;
+    verify_explicit_config_path(cli, &config)?;
     let bootstrap = verb == InstallVerb::InstallHelper && current_exe != config.installer_path;
     if !bootstrap && current_exe != config.installer_path {
         let mut error = StageError::new(
