@@ -26,8 +26,8 @@ pub struct Redactor {
 /// are refused instead of silently disabling user/home redaction rules.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ObservedIdentities {
-    pub console_account: String,
-    pub stage_account: String,
+    console_account: String,
+    stage_account: String,
 }
 
 impl ObservedIdentities {
@@ -63,6 +63,14 @@ impl ObservedIdentities {
             console_account,
             stage_account,
         })
+    }
+
+    pub fn console_account(&self) -> &str {
+        &self.console_account
+    }
+
+    pub fn stage_account(&self) -> &str {
+        &self.stage_account
     }
 }
 
@@ -220,7 +228,7 @@ impl Redactor {
         extra_homes: Vec<String>,
     ) -> Self {
         let mut homes = extra_homes;
-        for account in [&identity.console_account, &identity.stage_account] {
+        for account in [identity.console_account(), identity.stage_account()] {
             let home = format!("/Users/{account}");
             if !homes.iter().any(|existing| existing == &home) {
                 homes.push(home);
@@ -229,8 +237,8 @@ impl Redactor {
         Self::new(
             homes,
             vec![
-                identity.console_account.clone(),
-                identity.stage_account.clone(),
+                identity.console_account().to_owned(),
+                identity.stage_account().to_owned(),
             ],
         )
     }

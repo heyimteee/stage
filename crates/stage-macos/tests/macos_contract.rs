@@ -795,8 +795,8 @@ fn local_v2_config_without_mac_builds_and_redacts_observed_identities() {
         .info
         .observed_identities()
         .expect("observed identities");
-    assert_eq!(identities.console_account, "consoleowner");
-    assert_eq!(identities.stage_account, "stageaccount");
+    assert_eq!(identities.console_account(), "consoleowner");
+    assert_eq!(identities.stage_account(), "stageaccount");
     let console_home = format!("/{}/{}", "Users", "consoleowner");
     let stage_home = format!("/{}/{}", "Users", "stageaccount");
     let redactor = stage_core::redact::Redactor::for_observed_identities(&identities, Vec::new())
