@@ -82,6 +82,16 @@ impl Default for Local {
     }
 }
 
+/// Expand a config path using the shared `~/` HOME rule (same as stage-platform config loading).
+pub fn expand_path(path: &str) -> PathBuf {
+    if let Some(rest) = path.strip_prefix("~/") {
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home).join(rest);
+        }
+    }
+    PathBuf::from(path)
+}
+
 fn default_local_rfb_host() -> String {
     String::from("127.0.0.1")
 }

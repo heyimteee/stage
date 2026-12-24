@@ -86,7 +86,13 @@ pub fn build_export_bundle_with_identity(
     let mut known_secrets = Vec::new();
     let configured_secret = cfg.stage.secret_file.trim();
     if !configured_secret.is_empty() {
-        let text = std::fs::read_to_string(configured_secret).map_err(|error| {
+        let secret_path = crate::config::expand_path(configured_secret);
+        if !secret_path.is_absolute() {
+            return Err(Error::Config(format!(
+                "stage.secret_file must be an absolute or ~/-prefixed path, got {configured_secret:?}"
+            )));
+        }
+        let text = std::fs::read_to_string(&secret_path).map_err(|error| {
             Error::Config(format!(
                 "configured stage secret file could not be read: {error}"
             ))
@@ -559,6 +565,52 @@ mod tests {
         assert!(!text.contains("configured-value-no-newline"), "{text}");
         assert!(text.contains("<REDACTED>"), "{text}");
 
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "test cleanup of the temporary directory is best-effort and has no error channel"
+        )]
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn export_expands_home_prefixed_secret_file_and_refuses_relative_path() {
+        let root = temp_root("home-configured-secret");
+        let personal_home = root.join("home");
+        std::fs::create_dir_all(&personal_home).expect("home dir");
+        let secret_file = personal_home.join("stage-account.secret");
+        std::fs::write(&secret_file, "home-prefixed-secret-value\n").expect("secret");
+        let mut cfg = cfg_with_root(&root);
+        cfg.stage.secret_file = String::from("~/stage-account.secret");
+        let run_dir = root.join("runs/20261219-100000-demo");
+        std::fs::create_dir_all(&run_dir).expect("run dir");
+        std::fs::write(
+            run_dir.join("verdict.json"),
+            r#"{"output":"token home-prefixed-secret-value"}"#,
+        )
+        .expect("artifact");
+
+        let previous_home = std::env::var_os("HOME");
+        std::env::set_var("HOME", &personal_home);
+        let result = build_export_bundle(&cfg, "20261219-100000-demo", 1, 42);
+        match previous_home {
+            Some(value) => std::env::set_var("HOME", value),
+            None => std::env::remove_var("HOME"),
+        }
+        let bundle = result.expect("~/-prefixed secret file under temp HOME must load");
+        let text = serde_json::to_string(&bundle).unwrap();
+        assert!(!text.contains("home-prefixed-secret-value"), "{text}");
+        assert!(text.contains("<REDACTED>"), "{text}");
+
+        cfg.stage.secret_file = String::from("relative/stage.secret");
+        let error = build_export_bundle(&cfg, "20261219-100000-demo", 1, 42).unwrap_err();
+        assert!(
+            matches!(error, Error::Config(_)),
+            "relative secret path must be canonical config error: {error:?}"
+        );
+        assert!(
+            error.to_string().contains("absolute"),
+            "relative path error should explain requirement: {error}"
+        );
         #[expect(
             clippy::let_underscore_must_use,
             reason = "test cleanup of the temporary directory is best-effort and has no error channel"

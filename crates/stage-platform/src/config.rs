@@ -5,12 +5,7 @@ use std::path::{Path, PathBuf};
 use stage_core::{Config, Error, Result};
 
 pub fn expand(p: &str) -> PathBuf {
-    if let Some(rest) = p.strip_prefix("~/") {
-        if let Some(home) = std::env::var_os("HOME") {
-            return Path::new(&home).join(rest);
-        }
-    }
-    PathBuf::from(p)
+    stage_core::config::expand_path(p)
 }
 
 pub fn default_path() -> PathBuf {
