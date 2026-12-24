@@ -593,10 +593,10 @@ pub fn plan_uninstall(config: &InstallConfig, dry_run: bool) -> Result<InstallPl
     )?;
     bootout.launchd_label = Some(config.helper_label.clone());
     steps.push(bootout);
-    for spec in &files {
+    for (index, spec) in files.iter().enumerate() {
         let mut remove = step(
             &format!(
-                "remove-{}",
+                "remove-{index}-{}",
                 spec.path
                     .file_name()
                     .map(|value| value.to_string_lossy().into_owned())
@@ -637,7 +637,7 @@ pub fn plan_uninstall(config: &InstallConfig, dry_run: bool) -> Result<InstallPl
         removed_files,
         launchd_labels: vec![config.helper_label.clone()],
         steps,
-        bootstrap_command: format!("sudo {} install-helper", config.installer_path.display()),
+        bootstrap_command: format!("sudo {} uninstall-helper", config.installer_path.display()),
     })
 }
 
@@ -784,7 +784,7 @@ pub fn plan_status(config: &InstallConfig, dry_run: bool) -> Result<InstallPlan,
         removed_files: Vec::new(),
         launchd_labels: vec![config.helper_label.clone()],
         steps,
-        bootstrap_command: format!("sudo {} install-helper", config.installer_path.display()),
+        bootstrap_command: format!("sudo {} status", config.installer_path.display()),
     })
 }
 
