@@ -11,6 +11,7 @@ workspace = true
 
 [features]
 fault-injection = []
+test-hooks = []
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }

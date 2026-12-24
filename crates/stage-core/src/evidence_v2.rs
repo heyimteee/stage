@@ -35,15 +35,23 @@ pub const EVIDENCE_KIND_IMPORT: &str = "import";
 
 pub const STALE_STAGING_GRACE_SECS: u64 = 24 * 60 * 60;
 
+#[cfg(feature = "test-hooks")]
 static LIGHT_READS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Number of lightweight metadata files read by `list_bundles` since the last reset.
+#[cfg(feature = "test-hooks")]
 pub fn lightweight_read_count() -> u64 {
     LIGHT_READS.load(std::sync::atomic::Ordering::SeqCst)
 }
 
+#[cfg(feature = "test-hooks")]
 pub fn reset_lightweight_read_count() {
     LIGHT_READS.store(0, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(feature = "test-hooks")]
+fn record_lightweight_read() {
+    LIGHT_READS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 }
 
 fn evidence_error(code: ErrorCode, message: impl Into<String>) -> StageError {
@@ -2471,7 +2479,8 @@ fn read_light_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, Sta
     let text = fs::read_to_string(path).map_err(|error| {
         integrity_error(format!("read evidence file {}: {error}", path.display()))
     })?;
-    LIGHT_READS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    #[cfg(feature = "test-hooks")]
+    record_lightweight_read();
     serde_json::from_str(&text).map_err(|error| {
         schema_error(format!(
             "invalid evidence json in {}: {error}",
@@ -2547,7 +2556,8 @@ fn light_bundle_summary(
     let import_path = path.join("import.json");
     let trust = match fs::read_to_string(&import_path) {
         Ok(text) => {
-            LIGHT_READS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            #[cfg(feature = "test-hooks")]
+            record_lightweight_read();
             let record: ImportRecord = serde_json::from_str(&text).map_err(|error| {
                 schema_error(format!(
                     "invalid import.json in {}: {error}",

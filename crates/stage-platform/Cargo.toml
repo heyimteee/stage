@@ -10,7 +10,7 @@ publish.workspace = true
 workspace = true
 
 [features]
-test-hooks = []
+test-hooks = ["stage-core/test-hooks"]
 
 [dependencies]
 stage-core = { path = "../stage-core" }
@@ -21,3 +21,6 @@ toml = "0.8"
 flate2 = "1"
 sha2 = "0.10"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
+
+[dev-dependencies]
+stage-core = { path = "../stage-core", features = ["test-hooks"] }

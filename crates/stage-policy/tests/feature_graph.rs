@@ -93,11 +93,11 @@ fn resolved_feature_graph_has_no_fault_injection_for_non_test_binaries() {
         let output = run_cargo(&root, &args);
         let hits: Vec<&str> = output
             .lines()
-            .filter(|line| line.contains("fault-injection"))
+            .filter(|line| line.contains("fault-injection") || line.contains("test-hooks"))
             .collect();
         assert!(
             hits.is_empty(),
-            "resolved graph for package '{package}' feature {feature:?} enables fault-injection:\n{}",
+            "resolved graph for package '{package}' feature {feature:?} enables test-only hooks:\n{}",
             hits.join("\n")
         );
     }
