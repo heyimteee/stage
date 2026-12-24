@@ -369,43 +369,94 @@ struct PriorDaemonConfig {
     loaded_before: bool,
 }
 
+#[expect(clippy::result_large_err, reason = "stage error envelope is shared")]
 fn capture_prior_daemon_config(
     label: &str,
     uid: u32,
     plist: &Path,
     socket: &Path,
     runner: &dyn ProcessRunner,
-) -> PriorDaemonConfig {
-    let plist_data = std::fs::symlink_metadata(plist).ok().and_then(|metadata| {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = metadata.permissions().mode() & 0o777;
-            std::fs::read(plist).ok().map(|bytes| (bytes, mode))
+) -> std::result::Result<PriorDaemonConfig, StageError> {
+    let plist_data = match std::fs::symlink_metadata(plist) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() || !metadata.is_file() {
+                return Err(setup_error(
+                    ErrorCode::HostIoError,
+                    format!(
+                        "prior LaunchAgent plist {} must be a regular file",
+                        plist.display()
+                    ),
+                ));
+            }
+            #[cfg(unix)]
+            let mode = {
+                use std::os::unix::fs::PermissionsExt;
+                metadata.permissions().mode() & 0o777
+            };
+            #[cfg(not(unix))]
+            let mode = {
+                let _ = metadata;
+                0o644
+            };
+            let bytes = std::fs::read(plist).map_err(|error| {
+                setup_error(
+                    ErrorCode::HostIoError,
+                    format!("read prior LaunchAgent plist {}: {error}", plist.display()),
+                )
+            })?;
+            Some((bytes, mode))
         }
-        #[cfg(not(unix))]
-        {
-            let _ = metadata;
-            std::fs::read(plist).ok().map(|bytes| (bytes, 0o644))
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => {
+            return Err(setup_error(
+                ErrorCode::HostIoError,
+                format!("stat prior LaunchAgent plist {}: {error}", plist.display()),
+            ))
         }
-    });
-    let socket_existed = std::fs::symlink_metadata(socket).is_ok();
-    let loaded_before = runner
-        .run(
-            &[
-                String::from("/bin/launchctl"),
-                String::from("print"),
-                format!("gui/{uid}/{label}"),
-            ],
-            5_000,
-        )
-        .map(|output| output.success)
-        .unwrap_or(false);
-    PriorDaemonConfig {
+    };
+    let socket_existed = match std::fs::symlink_metadata(socket) {
+        Ok(_) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => {
+            return Err(setup_error(
+                ErrorCode::HostIoError,
+                format!("stat prior daemon socket {}: {error}", socket.display()),
+            ))
+        }
+    };
+    let print_argv = [
+        String::from("/bin/launchctl"),
+        String::from("print"),
+        format!("gui/{uid}/{label}"),
+    ];
+    let loaded_before = match runner.run(&print_argv, 5_000) {
+        Ok(output) if output.success => true,
+        Ok(output) if already_absent_output(&output) => false,
+        Ok(output) => {
+            return Err(setup_error(
+                ErrorCode::HostCommandFailed,
+                format!(
+                    "launchctl print gui/{uid}/{label} failed (exit {:?}): {}",
+                    output.exit_code,
+                    output.stderr.trim()
+                ),
+            ))
+        }
+        Err(error) => {
+            return Err(setup_error(
+                error.code,
+                format!(
+                    "launchctl print gui/{uid}/{label} failed: {}",
+                    error.message
+                ),
+            ))
+        }
+    };
+    Ok(PriorDaemonConfig {
         plist: plist_data,
         socket_existed,
         loaded_before,
-    }
+    })
 }
 
 fn rollback_daemon_setup(
@@ -699,7 +750,7 @@ fn run_setup_action(cli: &Cli, action: &SetupCmd) -> std::result::Result<Value, 
                     &plist_path,
                     &inputs.socket,
                     &runner,
-                ))
+                )?)
             } else {
                 None
             };
@@ -933,7 +984,8 @@ mod setup_tests {
             calls: Mutex::new(Vec::new()),
             loaded: Mutex::new(true),
         };
-        let prior = capture_prior_daemon_config("io.stage.staged", 501, &plist, &socket, &runner);
+        let prior = capture_prior_daemon_config("io.stage.staged", 501, &plist, &socket, &runner)
+            .expect("capture prior config");
         assert!(prior.loaded_before);
         assert!(prior.socket_existed);
         // Simulate a refresh that wrote a new plist and bootstrapped it before failing later.
@@ -974,6 +1026,78 @@ mod setup_tests {
             bootstrap.last().map(String::as_str),
             Some(plist.to_str().unwrap())
         );
+        stage_platform::store::remove_dir_all_if_exists(&root).unwrap();
+    }
+
+    struct FailingRunner {
+        result: std::result::Result<stage_macos::CommandOutput, StageError>,
+    }
+
+    impl ProcessRunner for FailingRunner {
+        fn run(
+            &self,
+            _argv: &[String],
+            _timeout_ms: u64,
+        ) -> std::result::Result<stage_macos::CommandOutput, StageError> {
+            self.result.clone()
+        }
+    }
+
+    #[test]
+    fn capture_prior_daemon_config_refuses_unreadable_plist_and_failed_launchctl() {
+        let root = std::env::temp_dir().join(format!(
+            "stage-setup-capture-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let socket = root.join("control.sock");
+        let runner = RecordingRunner {
+            calls: Mutex::new(Vec::new()),
+            loaded: Mutex::new(false),
+        };
+        // Missing plist/socket + explicit launchctl "not loaded" output is a valid snapshot.
+        let plist = root.join("io.stage.staged.plist");
+        let prior = capture_prior_daemon_config("io.stage.staged", 501, &plist, &socket, &runner)
+            .expect("absent prior config is valid when launchctl reports absent");
+        assert!(!prior.loaded_before);
+        assert!(prior.plist.is_none());
+        assert!(!prior.socket_existed);
+
+        // A directory where the plist file belongs is unreadable, never treated as absent.
+        std::fs::create_dir_all(&plist).unwrap();
+        let error = capture_prior_daemon_config("io.stage.staged", 501, &plist, &socket, &runner)
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::HostIoError);
+        std::fs::remove_dir_all(&plist).unwrap();
+
+        // Failed launchctl output that is not an absent-service response is an error.
+        let failed_runner = FailingRunner {
+            result: Ok(stage_macos::CommandOutput::fail(
+                1,
+                "launchctl: Operation not permitted",
+            )),
+        };
+        let error =
+            capture_prior_daemon_config("io.stage.staged", 501, &plist, &socket, &failed_runner)
+                .unwrap_err();
+        assert_eq!(error.code, ErrorCode::HostCommandFailed);
+
+        // Runner execution error is also an error, not "not loaded".
+        let transport_runner = FailingRunner {
+            result: Err(StageError::new(
+                ErrorCode::TimeoutOperation,
+                stage_core::error::Phase::Preflight,
+                "launchctl timed out",
+            )),
+        };
+        let error =
+            capture_prior_daemon_config("io.stage.staged", 501, &plist, &socket, &transport_runner)
+                .unwrap_err();
+        assert_eq!(error.code, ErrorCode::TimeoutOperation);
         stage_platform::store::remove_dir_all_if_exists(&root).unwrap();
     }
 }
