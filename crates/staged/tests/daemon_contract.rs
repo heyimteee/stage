@@ -42,16 +42,7 @@ impl Drop for Harness {
 }
 
 fn temp_root(name: &str) -> PathBuf {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let root = std::env::temp_dir().join(format!(
-        "stage-daemon-{name}-{}-{nanos}",
-        std::process::id()
-    ));
-    fs::create_dir_all(&root).unwrap();
-    root
+    stage_testkit::short_socket_root(name)
 }
 
 fn factory_for_modes(modes: &[ModeId]) -> (PlatformFactory, Vec<stage_testkit::FakePlatform>) {
@@ -87,6 +78,7 @@ fn start_harness_with(
 ) -> Harness {
     let root = temp_root(name);
     let roots = EngineRoots::under(&root);
+    stage_testkit::assert_short_socket_path(&roots.runtime_root.join("control.sock"));
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let mut config = DaemonConfig::default();
     configure(&mut config);
@@ -1049,7 +1041,7 @@ fn low_level_runs_start_requires_ready_stage_and_runs_tests_and_exec() {
             "params": {
                 "file": file.to_string_lossy(),
                 "stage": "demo",
-                "exec": {"argv": ["/bin/true"], "name": "noop"},
+                "exec": {"argv": ["/bin/sh", "-c", "true"], "name": "noop"},
                 "wait": true,
             },
         }),

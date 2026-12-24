@@ -48,16 +48,9 @@ fn factory() -> PlatformFactory {
 }
 
 fn start(name: &str) -> CliHarness {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let root = std::env::temp_dir().join(format!(
-        "stage-cli-daemon-{name}-{}-{nanos}",
-        std::process::id()
-    ));
-    fs::create_dir_all(&root).unwrap();
+    let root = stage_testkit::short_socket_root(name);
     let roots = EngineRoots::under(&root);
+    stage_testkit::assert_short_socket_path(&roots.runtime_root.join("control.sock"));
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let daemon = Daemon::new(roots, factory(), clock, DaemonConfig::default()).unwrap();
     let running = daemon.start(None).unwrap();

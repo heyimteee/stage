@@ -11,16 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
 fn temp_root(name: &str) -> PathBuf {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let root = std::env::temp_dir().join(format!(
-        "stage-restart-{name}-{}-{nanos}",
-        std::process::id()
-    ));
-    fs::create_dir_all(&root).unwrap();
-    root
+    stage_testkit::short_socket_root(name)
 }
 
 fn spawn_staged(root: &Path, socket: &Path) -> Child {
@@ -77,6 +68,7 @@ fn call(socket: &Path, request: Value) -> Value {
 fn kill_9_restart_reconciles_persisted_run_without_duplicate_side_effects() {
     let root = temp_root("kill9");
     let socket = root.join("runtime/control.sock");
+    stage_testkit::assert_short_socket_path(&socket);
     let project = root.join("project");
     fs::create_dir_all(project.join("tests")).unwrap();
     fs::create_dir_all(project.join("fixtures/profile")).unwrap();

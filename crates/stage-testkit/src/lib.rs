@@ -1138,6 +1138,62 @@ impl FakePlatform {
     }
 }
 
+static SHORT_ROOT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Create a short, canonical temporary root suitable for binding Unix sockets inside tests.
+/// The path is canonicalized so macOS `/var` symlinks do not lengthen the bound socket path.
+pub fn short_socket_root(name: &str) -> std::path::PathBuf {
+    use std::sync::atomic::Ordering;
+    let seq = SHORT_ROOT_SEQ.fetch_add(1, Ordering::SeqCst);
+    let tag: String = name
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric())
+        .take(2)
+        .collect();
+    let leaf = format!("s{tag}{:x}{:x}", std::process::id(), seq);
+    let mut bases = Vec::new();
+    let temp = std::env::temp_dir();
+    bases.push(std::fs::canonicalize(&temp).unwrap_or(temp));
+    for alt in ["/tmp", "/private/tmp"] {
+        if let Ok(canonical) = std::fs::canonicalize(alt) {
+            if !bases.contains(&canonical) {
+                bases.push(canonical);
+            }
+        }
+    }
+    for base in &bases {
+        let root = base.join(&leaf);
+        if root.to_string_lossy().len() + 32 >= 104 {
+            continue;
+        }
+        if std::fs::create_dir_all(&root).is_ok() {
+            return std::fs::canonicalize(&root).unwrap_or(root);
+        }
+    }
+    let root = bases
+        .first()
+        .cloned()
+        .unwrap_or_else(std::env::temp_dir)
+        .join(&leaf);
+    if std::fs::create_dir_all(&root).is_err() {
+        eprintln!(
+            "stage-testkit: failed to create short socket root {}",
+            root.display()
+        );
+    }
+    root
+}
+
+/// Assert a Unix socket path stays below the portable 104-byte sockaddr_un limit.
+pub fn assert_short_socket_path(path: &std::path::Path) {
+    let text = path.to_string_lossy();
+    assert!(
+        text.len() < 104,
+        "Unix socket path is too long for macOS/sun_path ({} bytes, must be <104): {text}",
+        text.len()
+    );
+}
+
 /// Best-effort recursive removal for test roots that may contain sealed read-only bundles.
 pub fn cleanup_temp_root(root: &std::path::Path) {
     fn make_writable(path: &std::path::Path) {

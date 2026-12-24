@@ -57,14 +57,9 @@ fn start_mcp(name: &str) -> McpHarness {
 }
 
 fn start_mcp_with(name: &str, configure: impl FnOnce(&Path, &mut DaemonConfig)) -> McpHarness {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let root =
-        std::env::temp_dir().join(format!("stage-mcp-{name}-{}-{nanos}", std::process::id()));
-    fs::create_dir_all(&root).unwrap();
+    let root = stage_testkit::short_socket_root(name);
     let roots = EngineRoots::under(&root);
+    stage_testkit::assert_short_socket_path(&roots.runtime_root.join("control.sock"));
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let mut config = DaemonConfig::default();
     configure(&root, &mut config);

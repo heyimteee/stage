@@ -14,10 +14,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-
-static COUNTER: AtomicU64 = AtomicU64::new(0);
 
 struct Env {
     root: PathBuf,
@@ -32,15 +29,7 @@ struct Env {
 
 impl Env {
     fn new() -> Self {
-        let seq = COUNTER.fetch_add(1, Ordering::SeqCst);
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let raw =
-            std::env::temp_dir().join(format!("stage-rfm-{}-{nanos}-{seq}", std::process::id()));
-        fs::create_dir_all(&raw).unwrap();
-        let root = fs::canonicalize(&raw).unwrap();
+        let root = stage_testkit::short_socket_root("rfm");
         let project = root.join("project");
         let work = root.join("work");
         let xdg = root.join("xdg");
@@ -52,6 +41,7 @@ impl Env {
         fs::write(project.join("fixtures/profile/prefs.txt"), "seed\n").unwrap();
         let state_root = xdg.join("state/stage");
         let runtime_root = xdg.join("runtime/stage");
+        stage_testkit::assert_short_socket_path(&runtime_root.join("control.sock"));
         let evidence_root = xdg.join("data/stage/evidence");
         let config_path = root.join("config/stage.toml");
         fs::create_dir_all(config_path.parent().unwrap()).unwrap();
