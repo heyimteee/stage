@@ -2440,6 +2440,69 @@ fn rule_durable_seam_state(_repo: &Repo, file: &RepoFile) -> Vec<String> {
                             findings.insert(format!("durable-seam-api:{name}"));
                         }
                     }
+                    syn::Item::Impl(item_impl) => {
+                        if test_only_scope || attrs_are_test_only(&item_impl.attrs) {
+                            continue;
+                        }
+                        for impl_item in &item_impl.items {
+                            if let syn::ImplItem::Fn(method) = impl_item {
+                                if attrs_are_test_only(&method.attrs) {
+                                    continue;
+                                }
+                                {
+                                    let mut refs = BodyRefs {
+                                        findings: &mut *findings,
+                                    };
+                                    syn::visit::Visit::visit_block(&mut refs, &method.block);
+                                }
+                                if !is_public(&method.vis) {
+                                    continue;
+                                }
+                                let name = method.sig.ident.to_string();
+                                let returns_state = match &method.sig.output {
+                                    syn::ReturnType::Default => false,
+                                    syn::ReturnType::Type(_, ty) => type_mentions_seam_state(ty),
+                                };
+                                if is_seam_name(&name)
+                                    || name.starts_with("take_")
+                                    || name.contains("seam")
+                                    || returns_state
+                                {
+                                    findings.insert(format!("durable-seam-api:{name}"));
+                                }
+                            }
+                        }
+                    }
+                    syn::Item::Trait(item_trait) => {
+                        if test_only_scope || attrs_are_test_only(&item_trait.attrs) {
+                            continue;
+                        }
+                        for trait_item in &item_trait.items {
+                            if let syn::TraitItem::Fn(method) = trait_item {
+                                if attrs_are_test_only(&method.attrs) {
+                                    continue;
+                                }
+                                if let Some(block) = &method.default {
+                                    let mut refs = BodyRefs {
+                                        findings: &mut *findings,
+                                    };
+                                    syn::visit::Visit::visit_block(&mut refs, block);
+                                }
+                                let name = method.sig.ident.to_string();
+                                let returns_state = match &method.sig.output {
+                                    syn::ReturnType::Default => false,
+                                    syn::ReturnType::Type(_, ty) => type_mentions_seam_state(ty),
+                                };
+                                if is_seam_name(&name)
+                                    || name.starts_with("take_")
+                                    || name.contains("seam")
+                                    || returns_state
+                                {
+                                    findings.insert(format!("durable-seam-api:{name}"));
+                                }
+                            }
+                        }
+                    }
                     syn::Item::Use(item_use) => {
                         let test_only = test_only_scope || attrs_are_test_only(&item_use.attrs);
                         if test_only {
@@ -2543,6 +2606,21 @@ fn rule_expect_ratchet(_repo: &Repo, file: &RepoFile) -> Vec<String> {
     let Ok(parsed) = syn::parse_file(&file.text) else {
         return vec![String::from("parse-error")];
     };
+    fn count_meta(meta: &syn::Meta, count: &mut usize) {
+        if meta.path().is_ident("expect") {
+            *count += 1;
+        } else if meta.path().is_ident("cfg_attr") {
+            if let syn::Meta::List(list) = meta {
+                if let Ok(metas) = list.parse_args_with(
+                    syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+                ) {
+                    for nested in metas.into_iter().skip(1) {
+                        count_meta(&nested, count);
+                    }
+                }
+            }
+        }
+    }
     struct Counter {
         count: usize,
     }
@@ -2555,9 +2633,7 @@ fn rule_expect_ratchet(_repo: &Repo, file: &RepoFile) -> Vec<String> {
                     syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
                 ) {
                     for meta in metas.into_iter().skip(1) {
-                        if meta.path().is_ident("expect") {
-                            self.count += 1;
-                        }
+                        count_meta(&meta, &mut self.count);
                     }
                 }
             }
@@ -3178,6 +3254,27 @@ mod durable_policy_tests {
             rule_durable_seam_state(&repo, &gated_helper).is_empty(),
             "gated private helper must stay allowed"
         );
+        let impl_helper = RepoFile {
+            path: String::from("crates/stage-core/src/durable.rs"),
+            text: String::from(
+                "struct Wrapper; impl Wrapper { fn helper() -> bool { seam::failure_armed() } }",
+            ),
+        };
+        let findings = rule_durable_seam_state(&repo, &impl_helper);
+        assert!(findings.contains(&String::from("durable-seam-state:failure_armed")));
+        let trait_helper = RepoFile {
+            path: String::from("crates/stage-core/src/durable.rs"),
+            text: String::from("trait Helper { fn helper() -> bool { seam::failure_armed() } }"),
+        };
+        let findings = rule_durable_seam_state(&repo, &trait_helper);
+        assert!(findings.contains(&String::from("durable-seam-state:failure_armed")));
+        let gated_impl = RepoFile {
+            path: String::from("crates/stage-core/src/durable.rs"),
+            text: String::from(
+                "struct Wrapper; #[cfg(any(test, feature = \"fault-injection\"))] impl Wrapper { fn helper() -> bool { seam::failure_armed() } }",
+            ),
+        };
+        assert!(rule_durable_seam_state(&repo, &gated_impl).is_empty());
     }
 
     #[test]
@@ -3217,12 +3314,19 @@ mod durable_policy_tests {
         let file = RepoFile {
             path: String::from("crates/stage-engine/src/engine.rs"),
             text: String::from(
-                "#![expect(clippy::expect_used, reason = \"fixture crate\")]\n#[expect(clippy::unwrap_used, reason = \"fixture\")]\nfn one() {}\n#[cfg_attr(test, expect(clippy::panic, reason = \"fixture cfg\"))]\nfn two() { let _ = Some(1).expect(\"method call\"); }\n",
+                "#![expect(clippy::expect_used, reason = \"fixture crate\")]\n#[expect(clippy::unwrap_used, reason = \"fixture\")]\nfn one() {}\n#[cfg_attr(test, expect(clippy::panic, reason = \"fixture cfg\"))]\n#[cfg_attr(test, cfg_attr(unix, expect(clippy::panic, reason = \"nested cfg\")))]\nfn two() { let _ = Some(1).expect(\"method call\"); }\n",
             ),
         };
         let findings = rule_expect_ratchet(&repo, &file);
-        assert_eq!(findings.len(), 3);
+        assert_eq!(findings.len(), 4);
         assert!(findings.iter().all(|item| item == "expect-attribute"));
+        let nested = RepoFile {
+            path: String::from("crates/stage-engine/src/engine.rs"),
+            text: String::from(
+                "#[cfg_attr(test, cfg_attr(unix, expect(clippy::panic, reason = \"nested\")))]\nfn nested() {}\n",
+            ),
+        };
+        assert_eq!(rule_expect_ratchet(&repo, &nested).len(), 1);
         let method_only = RepoFile {
             path: String::from("crates/stage-engine/src/engine.rs"),
             text: String::from("fn x() { let _ = Some(1).expect(\"method call\"); }"),
