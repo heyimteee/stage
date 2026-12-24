@@ -742,6 +742,41 @@ fn sudoers_drop_in_stays_scoped_to_three_verbs_and_never_lists_approve() {
     assert!(!sudoers.contains("approve"));
     assert!(!sudoers.contains("NOPASSWD: ALL"));
     assert!(!sudoers.contains("stage-helper"));
+    assert!(
+        sudoers.contains(&format!(
+            "Defaults!{} timestamp_timeout=0",
+            config.installer_path.display()
+        )),
+        "approve must always ask for the sudo password: {sudoers}"
+    );
+}
+
+#[test]
+fn install_paths_reject_case_insensitive_writable_roots_and_private_aliases() {
+    let root = TempRoot::new("denied-roots");
+    let config = fixture_config(&root);
+    for denied in [
+        "/tmp/stage-install",
+        "/private/tmp/stage-install",
+        "/var/folders/ab/cd/T/stage-install",
+        "/private/var/folders/ab/cd/T/stage-install",
+        "/var/tmp/stage-install",
+        "/private/var/tmp/stage-install",
+        "/VAR/TMP/stage-install",
+        "/Private/Var/Folders/ab/cd/T/stage-install",
+        "/Users/Operator/stage-install",
+        "/home/operator/stage-install",
+        "/usr/local/bin/stage-install",
+    ] {
+        let mut bad = config.clone();
+        bad.installer_path = PathBuf::from(denied);
+        let error = bad.validate().unwrap_err();
+        assert_eq!(error.code, ErrorCode::ConfigUsageInvalid, "{denied}");
+        assert!(
+            error.message.contains("root-only system tree"),
+            "{denied}: {error:?}"
+        );
+    }
 }
 
 #[test]

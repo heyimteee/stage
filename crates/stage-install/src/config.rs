@@ -129,16 +129,20 @@ fn validate_identifier(name: &str, value: &str) -> Result<(), StageError> {
 
 fn reject_non_root_install_root(name: &str, path: &Path) -> Result<(), StageError> {
     let text = path.to_string_lossy();
+    let folded = text.to_ascii_lowercase();
     for denied in [
         "/usr/local",
         "/usr/local/",
-        "/Users/",
+        "/users/",
         "/home/",
         "/tmp/",
         "/private/tmp/",
         "/var/folders/",
+        "/private/var/folders/",
+        "/var/tmp/",
+        "/private/var/tmp/",
     ] {
-        if text == denied.trim_end_matches('/') || text.starts_with(denied) {
+        if folded == denied.trim_end_matches('/') || folded.starts_with(denied) {
             return Err(config_error(format!(
                 "{name} must live under a root-only system tree, not '{text}'"
             )));
@@ -372,6 +376,7 @@ impl InstallConfig {
         let installer = self.installer_path.to_string_lossy();
         Ok(format!(
             "# Managed by stage-install; scoped passwordless sudo for Stage helper maintenance.\n\
+             Defaults!{installer} timestamp_timeout=0\n\
              {owner} ALL=(root) NOPASSWD: {installer} install-helper, {installer} uninstall-helper, {installer} status\n",
             owner = self.owner
         ))
