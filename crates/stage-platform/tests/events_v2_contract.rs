@@ -471,3 +471,83 @@ fn active_tail_recovers_next_seq_without_state_file_and_appends_do_not_rewrite_s
     );
     cleanup(&root);
 }
+
+fn corrupt_middle_line(path: &Path) {
+    let text = fs::read_to_string(path).unwrap();
+    let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+    assert!(lines.len() >= 3, "need a middle line in {path:?}: {lines:?}");
+    lines[1] = String::from("{\"schema_version\":2,\"corrupt\":true}");
+    let mut replacement = lines.join("\n");
+    replacement.push('\n');
+    fs::write(path, replacement).unwrap();
+}
+
+#[test]
+fn middle_line_corruption_is_detected_on_load_read_append_and_validate() {
+    let root = temp_root("middle-active");
+    let log = EventLog::new(&root);
+    for index in 0..4 {
+        log.append(event("run.started", EventCategoryV2::Run, index), 1000 + index)
+            .unwrap();
+    }
+    let active = root.join("events.jsonl");
+    corrupt_middle_line(&active);
+    let fresh = EventLog::new(&root);
+    let read_error = fresh
+        .read_after(None, &EventFilter::default(), None, 200)
+        .expect_err("middle active corruption must fail first read");
+    assert_eq!(read_error.code, ErrorCode::DaemonEventLogUnavailable);
+    let append_error = fresh
+        .append(event("run.finalized", EventCategoryV2::Run, 9), 2000)
+        .expect_err("middle active corruption must fail append");
+    assert_eq!(append_error.code, ErrorCode::DaemonEventLogUnavailable);
+    let validate_error = fresh
+        .validate_all()
+        .expect_err("middle active corruption must fail validation");
+    assert_eq!(validate_error.code, ErrorCode::DaemonEventLogUnavailable);
+    cleanup(&root);
+
+    let root = temp_root("middle-archive");
+    let config = EventLogConfig {
+        max_active_bytes: 4000,
+        max_archives: 4,
+        archive_retention_secs: 100_000,
+        subscriber_queue_frames: 4,
+    };
+    let log = EventLog::with_config(&root, config);
+    let mut found = None;
+    for index in 0..20u64 {
+        let mut item = event("run.finished", EventCategoryV2::Run, index);
+        item.data = json!({"padding": "x".repeat(100), "index": index});
+        log.append(item, 2000 + index).unwrap();
+        for entry in fs::read_dir(&root).unwrap().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with("events.") && name.contains('-') {
+                let lines = fs::read_to_string(entry.path()).unwrap().lines().count();
+                if lines >= 3 {
+                    found = Some(entry.path());
+                    break;
+                }
+            }
+        }
+        if found.is_some() {
+            break;
+        }
+    }
+    let archive = found.expect("expected an archive with a middle line");
+    corrupt_middle_line(&archive);
+    let fresh = EventLog::with_config(&root, config);
+    let read_error = fresh
+        .read_after(None, &EventFilter::default(), None, 200)
+        .expect_err("middle archive corruption must fail first read");
+    assert_eq!(read_error.code, ErrorCode::DaemonEventLogUnavailable);
+    let append_error = fresh
+        .append(event("run.finalized", EventCategoryV2::Run, 99), 3000)
+        .expect_err("middle archive corruption must fail append");
+    assert_eq!(append_error.code, ErrorCode::DaemonEventLogUnavailable);
+    let validate_error = fresh
+        .validate_all()
+        .expect_err("middle archive corruption must fail validation");
+    assert_eq!(validate_error.code, ErrorCode::DaemonEventLogUnavailable);
+    cleanup(&root);
+}

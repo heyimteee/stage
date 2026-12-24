@@ -241,8 +241,6 @@ pub struct SegmentMeta {
     pub size: u64,
     #[serde(default)]
     pub offsets: Vec<(u64, u64)>,
-    #[serde(default)]
-    pub indexed: bool,
 }
 
 impl SegmentMeta {
@@ -254,7 +252,6 @@ impl SegmentMeta {
             last_ts: 0,
             size: 0,
             offsets: Vec::new(),
-            indexed: false,
         }
     }
 
@@ -652,6 +649,17 @@ impl EventLog {
             .unwrap_or(0)
     }
 
+    pub fn validate_all(&self) -> Result<(), StageError> {
+        let _operation = self
+            .operation
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let loaded = self.load_from_disk()?;
+        let mut cache = self.cache();
+        cache.loaded = Some(loaded);
+        Ok(())
+    }
+
     fn state_path(&self) -> PathBuf {
         self.root.join("events-state.json")
     }
@@ -738,115 +746,141 @@ impl EventLog {
             .map_err(|error| map_store_error("write event state", error))
     }
 
+    fn scan_segment_from_disk(
+        &self,
+        name: &str,
+        path: &Path,
+    ) -> Result<Option<SegmentMeta>, StageError> {
+        let file = match probe_open(path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                return Err(event_log_error(
+                    "open event segment",
+                    format!("{}: {error}", path.display()),
+                ))
+            }
+        };
+        let mut reader = BufReader::new(file);
+        let mut offsets = Vec::new();
+        let mut offset = 0u64;
+        let mut first_seq = 0u64;
+        let mut last_seq = 0u64;
+        let mut last_ts = 0u64;
+        loop {
+            let mut line = String::new();
+            let read = probe_read_line(&mut reader, &mut line).map_err(|error| {
+                event_log_error(
+                    "read event segment",
+                    format!("{}: {error}", path.display()),
+                )
+            })?;
+            if read == 0 {
+                break;
+            }
+            let line_start = offset;
+            offset = offset.saturating_add(read as u64);
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let event = parse_event_line(trimmed).map_err(|error| {
+                let mut wrapped = event_log_error(
+                    "validate event segment",
+                    format!("{name}: {}", error.message),
+                );
+                wrapped.details = error.details;
+                wrapped
+            })?;
+            if first_seq == 0 {
+                first_seq = event.seq;
+                last_seq = event.seq;
+                offsets.push((event.seq, line_start));
+            } else {
+                if event.seq <= last_seq {
+                    return Err(event_log_error(
+                        "validate event segment",
+                        format!(
+                            "{name}: seq {} is not strictly after {}",
+                            event.seq, last_seq
+                        ),
+                    ));
+                }
+                if (event.seq - first_seq).is_multiple_of(SPARSE_OFFSET_STRIDE) {
+                    offsets.push((event.seq, line_start));
+                }
+                last_seq = event.seq;
+            }
+            last_ts = event.ts_unix;
+        }
+        if first_seq == 0 {
+            return Ok(None);
+        }
+        Ok(Some(SegmentMeta {
+            name: name.to_owned(),
+            first_seq,
+            last_seq,
+            last_ts,
+            size: offset,
+            offsets,
+        }))
+    }
+
     fn segment_meta_from_disk(
         &self,
         name: &str,
         path: &Path,
-        first_seq: u64,
-        last_seq: u64,
-        size: u64,
+        expected_first: u64,
+        expected_last: u64,
     ) -> Result<SegmentMeta, StageError> {
-        let first_line = read_first_line_strict(path)?
-            .ok_or_else(|| event_log_error("index archive", format!("archive {name} is empty")))?;
-        let first_event = parse_event_line(&first_line)?;
-        if first_event.seq != first_seq {
+        let meta = self
+            .scan_segment_from_disk(name, path)?
+            .ok_or_else(|| {
+                event_log_error("validate event segment", format!("archive {name} is empty"))
+            })?;
+        if meta.first_seq != expected_first || meta.last_seq != expected_last {
             return Err(event_log_error(
-                "index archive",
+                "validate event segment",
                 format!(
-                    "archive {name} first seq {} does not match filename {first_seq}",
-                    first_event.seq
+                    "archive {name} seq range {}-{} does not match filename {expected_first}-{expected_last}",
+                    meta.first_seq, meta.last_seq
                 ),
             ));
         }
-        let last_line = read_last_line_strict(path)?.ok_or_else(|| {
-            event_log_error("index archive", format!("archive {name} has no tail"))
-        })?;
-        let last_event = parse_event_line(&last_line)?;
-        if last_event.seq != last_seq {
-            return Err(event_log_error(
-                "index archive",
-                format!(
-                    "archive {name} last seq {} does not match filename {last_seq}",
-                    last_event.seq
-                ),
-            ));
-        }
-        Ok(SegmentMeta {
-            name: name.to_owned(),
-            first_seq,
-            last_seq,
-            last_ts: last_event.ts_unix,
-            size,
-            offsets: vec![(first_seq, 0)],
-            indexed: false,
-        })
+        Ok(meta)
     }
 
     fn load_from_disk(&self) -> Result<LoadedLog, StageError> {
         let state = self.read_state_file()?;
-        let mut persisted: BTreeMap<String, SegmentMeta> = state
-            .as_ref()
-            .map(|state| {
-                state
-                    .archives
-                    .iter()
-                    .map(|meta| (meta.name.clone(), meta.clone()))
-                    .collect()
-            })
-            .unwrap_or_default();
         let mut archives = Vec::new();
-        for (name, path, from_seq, to_seq, size) in self.list_archive_paths()? {
-            let meta = if let Some(existing) = persisted.remove(&name) {
-                if existing.first_seq == from_seq
-                    && existing.last_seq == to_seq
-                    && existing.size == size
-                {
-                    existing
-                } else {
-                    self.segment_meta_from_disk(&name, &path, from_seq, to_seq, size)?
-                }
-            } else {
-                self.segment_meta_from_disk(&name, &path, from_seq, to_seq, size)?
-            };
+        for (name, path, from_seq, to_seq, expected_size) in self.list_archive_paths()? {
+            let meta = self.segment_meta_from_disk(&name, &path, from_seq, to_seq)?;
+            if meta.size != expected_size {
+                return Err(event_log_error(
+                    "validate event segment",
+                    format!(
+                        "archive {name} size {} does not match directory metadata {expected_size}",
+                        meta.size
+                    ),
+                ));
+            }
             archives.push(meta);
         }
         archives.sort_by_key(|meta| meta.first_seq);
         let active_path = self.active_path();
-        let active_len = fs::metadata(&active_path)
-            .map(|meta| meta.len())
-            .unwrap_or(0);
-        let mut active_opt = None;
+        let active_meta = self.scan_segment_from_disk("events.jsonl", &active_path)?;
         let mut archive_last = archives.iter().map(|meta| meta.last_seq).max().unwrap_or(0);
         let stored_next = state.as_ref().map(|state| state.next_seq).unwrap_or(1);
-        let archive_next = archive_last.saturating_add(1);
-        let mut next_seq = stored_next.max(archive_next).max(1);
-        if active_len > 0 {
-            let first_line = read_first_line_strict(&active_path)?
-                .ok_or_else(|| event_log_error("index active", "active event log is empty"))?;
-            let first_event = parse_event_line(&first_line)?;
-            let last_line = read_last_line_strict(&active_path)?
-                .ok_or_else(|| event_log_error("index active", "active event log has no tail"))?;
-            let last_event = parse_event_line(&last_line)?;
-            if first_event.seq > last_event.seq {
-                return Err(event_log_error(
-                    "index active",
-                    "active segment seq range is invalid",
-                ));
-            }
-            active_opt = Some(SegmentMeta {
-                name: String::from("events.jsonl"),
-                first_seq: first_event.seq,
-                last_seq: last_event.seq,
-                last_ts: last_event.ts_unix,
-                size: active_len,
-                offsets: vec![(first_event.seq, 0)],
-                indexed: false,
-            });
-            next_seq = next_seq.max(last_event.seq.saturating_add(1));
+        let mut next_seq = stored_next
+            .max(archive_last.saturating_add(1))
+            .max(1);
+        if let Some(meta) = &active_meta {
+            next_seq = next_seq.max(meta.last_seq.saturating_add(1));
         }
         archive_last = archives.iter().map(|meta| meta.last_seq).max().unwrap_or(0);
         next_seq = next_seq.max(archive_last.saturating_add(1)).max(1);
-        let active = active_opt.unwrap_or_else(|| SegmentMeta::empty("events.jsonl", next_seq));
+        let active = active_meta
+            .unwrap_or_else(|| SegmentMeta::empty("events.jsonl", next_seq));
         let retained_from_seq = archives
             .first()
             .map(|meta| meta.first_seq)
@@ -1020,47 +1054,6 @@ impl EventLog {
         Ok(())
     }
 
-    fn ensure_sparse_offsets(&self, meta: &mut SegmentMeta) -> Result<(), StageError> {
-        if meta.indexed || meta.is_empty() {
-            return Ok(());
-        }
-        let path = self.root.join(&meta.name);
-        let file = File::open(&path)
-            .map_err(|error| event_log_error("open event segment for index", error.to_string()))?;
-        let mut reader = BufReader::new(file);
-        let mut offsets = Vec::new();
-        let mut offset = 0u64;
-        let mut first_seq = 0u64;
-        loop {
-            let mut line = String::new();
-            let read = reader
-                .read_line(&mut line)
-                .map_err(|error| event_log_error("index event segment", error.to_string()))?;
-            if read == 0 {
-                break;
-            }
-            if line.trim().is_empty() {
-                offset += read as u64;
-                continue;
-            }
-            let event = parse_event_line(line.trim())?;
-            if first_seq == 0 {
-                first_seq = event.seq;
-                meta.first_seq = event.seq;
-                offsets.push((event.seq, offset));
-            } else if (event.seq - first_seq).is_multiple_of(SPARSE_OFFSET_STRIDE) {
-                offsets.push((event.seq, offset));
-            }
-            meta.last_seq = event.seq;
-            meta.last_ts = event.ts_unix;
-            meta.size = offset + read as u64;
-            offset += read as u64;
-        }
-        meta.offsets = offsets;
-        meta.indexed = true;
-        Ok(())
-    }
-
     pub fn recover_tail(&self, ts_unix: u64) -> Result<Option<EventV2>, StageError> {
         let _operation = self
             .operation
@@ -1184,10 +1177,7 @@ impl EventLog {
         if loaded.active.is_empty() {
             loaded.active.first_seq = seq;
             loaded.active.offsets = vec![(seq, offset)];
-            loaded.active.indexed = true;
-        } else if loaded.active.indexed
-            && (seq - loaded.active.first_seq).is_multiple_of(SPARSE_OFFSET_STRIDE)
-        {
+        } else if (seq - loaded.active.first_seq).is_multiple_of(SPARSE_OFFSET_STRIDE) {
             loaded.active.offsets.push((seq, offset));
         }
         store::append_bytes_private(&self.active_path(), line.as_bytes(), 0o600)
@@ -1324,7 +1314,6 @@ impl EventLog {
         if meta.range_end() <= effective_since {
             return Ok(());
         }
-        self.ensure_sparse_offsets(meta)?;
         let start_offset = if effective_since < meta.first_seq {
             0
         } else {

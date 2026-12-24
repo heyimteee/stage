@@ -1417,7 +1417,8 @@ fn handle_doctor(
     }
     match inner
         .events
-        .read_after(None, &EventFilter::default(), Some(1), 200)
+        .validate_all()
+        .and_then(|()| inner.events.read_after(None, &EventFilter::default(), Some(1), 200))
     {
         Ok(page) => checks.push(DoctorCheck::pass(
             "events.parse",
