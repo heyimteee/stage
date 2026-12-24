@@ -2541,7 +2541,7 @@ fn injected_outcome_failed_append_surfaces_both_errors_and_requires_recovery() {
         .unwrap_err();
     assert_eq!(
         blocked.code,
-        stage_core::error::ErrorCode::DaemonStateStale,
+        stage_core::error::ErrorCode::DaemonRecoveryRequired,
         "{blocked:?}"
     );
     assert_eq!(
@@ -2550,6 +2550,11 @@ fn injected_outcome_failed_append_surfaces_both_errors_and_requires_recovery() {
     );
     assert_eq!(blocked.details["status"], "incomplete", "{blocked:?}");
     assert_eq!(blocked.details["recoverable"], true, "{blocked:?}");
+    assert_eq!(blocked.details["op_id"], "op-low-1", "{blocked:?}");
+    assert!(
+        blocked.details["boundary"].as_str().is_some(),
+        "{blocked:?}"
+    );
     let blocked_up = engine
         .lifecycle_up(&LifecycleRequest {
             op_id: String::from("op-up-2"),
@@ -2563,7 +2568,7 @@ fn injected_outcome_failed_append_surfaces_both_errors_and_requires_recovery() {
         .unwrap_err();
     assert_eq!(
         blocked_up.code,
-        stage_core::error::ErrorCode::DaemonStateStale,
+        stage_core::error::ErrorCode::DaemonRecoveryRequired,
         "{blocked_up:?}"
     );
     assert_eq!(
@@ -5086,6 +5091,8 @@ fn generated_write_failure_matrix_covers_every_observed_boundary() {
                 match scenario.family() {
                     MatrixFamily::RunRecovery | MatrixFamily::Lifecycle => {
                         if !pending.is_empty() {
+                            let pending_ids: Vec<String> =
+                                pending.iter().map(|op| op.op_id.clone()).collect();
                             let before = journal.read_all().unwrap();
                             let next = Engine::new(
                                 write_fixture.roots.clone(),
@@ -5097,22 +5104,29 @@ fn generated_write_failure_matrix_covers_every_observed_boundary() {
                                 write_fixture.plan.clone(),
                                 ModeId::Twin,
                             ));
-                            let error = next.expect_err(
-                                "next operation must refuse or reconcile before touching a pending journal",
-                            );
-                            assert!(
-                                matches!(
-                                    error.code,
-                                    stage_core::error::ErrorCode::DaemonStateStale
-                                        | stage_core::error::ErrorCode::PolicyLeaseConflict
-                                ),
-                                "unexpected next-operation refusal code: {error:?}"
-                            );
-                            assert_eq!(
-                                journal.read_all().unwrap(),
-                                before,
-                                "refused next operation must not mutate the journal"
-                            );
+                            match next {
+                                Ok(_) => {
+                                    let after = journal.pending_operations().unwrap_or_default();
+                                    assert!(
+                                        after
+                                            .iter()
+                                            .all(|op| !pending_ids.contains(&op.op_id)),
+                                        "successful next operation must have reconciled pending journal: {after:?}"
+                                    );
+                                }
+                                Err(error) => {
+                                    assert_eq!(
+                                        error.code,
+                                        stage_core::error::ErrorCode::DaemonRecoveryRequired,
+                                        "next operation refusal must be daemon.recovery_required or succeed after in-process reconciliation, never policy.lease_conflict/state_stale: {error:?}"
+                                    );
+                                    assert_eq!(
+                                        journal.read_all().unwrap(),
+                                        before,
+                                        "refused next operation must not mutate the journal"
+                                    );
+                                }
+                            }
                         }
                     }
                     MatrixFamily::MutationLedger => {

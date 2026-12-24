@@ -1405,6 +1405,7 @@ impl Engine {
                 return Ok(*outcome);
             }
         }
+        self.ensure_no_pending_operation(&journal, "tests.run")?;
         let backend_identity = self.platform.info.backend();
         let observation = self.platform.mode.observation();
         if observation.mode != request.mode {
@@ -1534,28 +1535,76 @@ impl Engine {
         Ok(stage_lock)
     }
 
+    fn pending_operation_locked_on_stage(&self, op: &PendingOperation) -> bool {
+        if let Ok(lock) = StageLock::new(&self.roots.runtime_root, &op.stage) {
+            if lock
+                .holder()
+                .ok()
+                .flatten()
+                .is_some_and(|holder| holder.op_id == op.op_id)
+            {
+                return true;
+            }
+        }
+        if let Ok(lock) = StageLock::workspace(&self.roots.runtime_root, &op.stage) {
+            if lock
+                .holder()
+                .ok()
+                .flatten()
+                .is_some_and(|holder| holder.op_id == op.op_id)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Whether the pending journal operation still owns a live flock. A live claim
+    /// flock belongs to an active in-process operation; a released flock means the
+    /// recorded holder is stale even when the recorded pid is our own or still alive.
+    fn pending_operation_active(&self, op: &PendingOperation) -> bool {
+        if HostLease::new(self.roots.host_lease_path())
+            .status(0)
+            .ok()
+            .flatten()
+            .is_some_and(|holder| holder.op_id == op.op_id)
+        {
+            return true;
+        }
+        self.pending_operation_locked_on_stage(op)
+    }
+
     fn ensure_no_pending_operation(
         &self,
         journal: &Journal,
         operation: &str,
     ) -> Result<(), StageError> {
         let pending = journal.pending_operations()?;
-        let Some(op) = pending.first() else {
+        let Some(op) = pending
+            .into_iter()
+            .find(|op| !self.pending_operation_active(op))
+        else {
             return Ok(());
         };
+        let boundary = format!("operation.{}", op.last_phase);
         let mut error = error(
-            ErrorCode::DaemonStateStale,
+            ErrorCode::DaemonRecoveryRequired,
             Phase::Preflight,
             format!(
-                "journal has incomplete operation '{}' on stage '{}'; run recovery before {operation}",
-                op.op_id, op.stage
+                "journal has incomplete operation '{}' on stage '{}' (failing boundary '{}'); recover before {operation}",
+                op.op_id, op.stage, boundary
             ),
         );
         error.details = json!({
             "reason": "recovery_required",
             "pending_op_id": op.op_id,
+            "op_id": op.op_id,
             "pending_operation": op.op_kind,
             "stage": op.stage,
+            "run_id": op.run_id,
+            "phase": op.last_phase,
+            "boundary": boundary,
+            "requested_operation": operation,
             "status": "incomplete",
             "recoverable": true,
         });
@@ -4451,17 +4500,33 @@ impl Engine {
                 }
             }
         }
-        let pending = journal.pending_operations()?;
+        let all_pending = journal.pending_operations()?;
+        let active_pending: BTreeSet<String> = all_pending
+            .iter()
+            .filter(|op| self.pending_operation_locked_on_stage(op))
+            .map(|op| op.op_id.clone())
+            .collect();
+        let active_stages: BTreeSet<String> = all_pending
+            .iter()
+            .filter(|op| active_pending.contains(&op.op_id))
+            .map(|op| op.stage.clone())
+            .collect();
+        let pending: Vec<PendingOperation> = all_pending
+            .into_iter()
+            .filter(|op| !active_pending.contains(&op.op_id))
+            .collect();
         let process_ledger = ProcessLedger::new(self.roots.process_ledger_path());
         let idempotency_ledger = IdempotencyLedger::new(self.roots.idempotency_path());
         let ledger_records = process_ledger.read_all();
         let mut stages: BTreeSet<String> = pending.iter().map(|op| op.stage.clone()).collect();
         for stage in journal.known_stages()? {
-            stages.insert(stage);
+            if !active_stages.contains(&stage) {
+                stages.insert(stage);
+            }
         }
         if let Ok(records) = &ledger_records {
             for record in records {
-                if record.event == "started" {
+                if record.event == "started" && !active_stages.contains(&record.stage) {
                     stages.insert(record.stage.clone());
                 }
             }
@@ -4469,7 +4534,7 @@ impl Engine {
         let recovery_owner = format!("recovery:{}", std::process::id());
         let mut held_locks: Vec<(String, StageLock)> = Vec::new();
         let mut skipped: Vec<RecoverySkip> = Vec::new();
-        let mut skipped_stages: BTreeSet<String> = BTreeSet::new();
+        let mut skipped_stages: BTreeSet<String> = active_stages;
         for stage in &stages {
             let slot = format!("recovery:{stage}");
             let stage_lock = StageLock::new(&self.roots.runtime_root, stage)?;

@@ -48,6 +48,26 @@ pub struct LockHolder {
     pub acquired_at_unix: u64,
 }
 
+/// Result of inspecting the host lease file and its claim flock without mutating it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeaseInspection {
+    pub holder: Option<LeaseHolder>,
+    pub holder_file_present: bool,
+    pub holder_file_corrupt: bool,
+    pub claim_held: bool,
+    pub stale: bool,
+}
+
+/// Result of inspecting a runtime stage/workspace lock file and its flock.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeLockInspection {
+    pub file: String,
+    pub holder: Option<LockHolder>,
+    pub os_locked: bool,
+    pub stale: bool,
+    pub problem: Option<String>,
+}
+
 fn lease_error(code: ErrorCode, message: impl Into<String>) -> StageError {
     StageError::new(code, Phase::Lease, message)
 }
@@ -583,6 +603,35 @@ impl HostLease {
         Ok(read_holder_lenient(&self.path))
     }
 
+    /// Inspect the recorded holder and claim flock without changing either.
+    /// The flock is the only liveness signal; holder metadata (including pid and TTL)
+    /// is informational and stale whenever the flock is not held.
+    pub fn inspect(&self) -> Result<LeaseInspection, StageError> {
+        let holder_file_present = self.path.is_file();
+        let text = if holder_file_present {
+            fs::read_to_string(&self.path).map_err(|error| {
+                io_error(format!(
+                    "read host lease {} for inspection: {error}",
+                    self.path.display()
+                ))
+            })?
+        } else {
+            String::new()
+        };
+        let holder = serde_json::from_str::<LeaseHolder>(&text).ok();
+        let holder_file_corrupt =
+            holder_file_present && !text.trim().is_empty() && holder.is_none();
+        let claim_held = probe_claim_lock(&self.claim_path())?;
+        let stale = holder_file_present && !claim_held;
+        Ok(LeaseInspection {
+            holder,
+            holder_file_present,
+            holder_file_corrupt,
+            claim_held,
+            stale,
+        })
+    }
+
     pub fn claim_held(&self) -> Result<bool, StageError> {
         probe_claim_lock(&self.claim_path())
     }
@@ -623,7 +672,7 @@ impl HostLease {
         reason: &str,
         ttl_secs: u64,
         now_unix: u64,
-        probe: &dyn ProcessProbe,
+        _probe: &dyn ProcessProbe,
     ) -> Result<LeaseHolder, StageError> {
         let owner = owner.trim();
         let reason = reason.trim();
@@ -645,20 +694,14 @@ impl HostLease {
             .claim
             .lock()
             .map_err(|_| io_error("host lease mutex poisoned"))?;
-        let new_claim = if guard.is_none() {
+        let held_claim = guard.is_some();
+        let new_claim = if !held_claim {
             let claim_file = open_private_file(&self.claim_path(), true)?;
             match claim_file.try_lock() {
                 Ok(()) => Some(LockedFile::new(claim_file)),
                 Err(TryLockError::WouldBlock) => {
                     return Err(match read_holder_lenient(&self.path) {
-                        Some(holder) => conflict_error(
-                            &holder,
-                            if now_unix < holder.expires_at_unix {
-                                "lease_active"
-                            } else {
-                                "lease_expired_holder_alive"
-                            },
-                        ),
+                        Some(holder) => conflict_error(&holder, "lease_active"),
                         None => conflict_unreadable(),
                     });
                 }
@@ -670,13 +713,12 @@ impl HostLease {
             None
         };
         let existing = read_holder_lenient(&self.path);
+        // Once the claim flock is newly acquired no live holder exists anywhere; any
+        // existing holder record is stale regardless of its TTL or recorded pid.
         let acquired_at_unix = match &existing {
-            Some(holder) if holder.owner == owner => holder.acquired_at_unix,
-            Some(holder) if now_unix < holder.expires_at_unix => {
+            Some(holder) if held_claim && holder.owner == owner => holder.acquired_at_unix,
+            Some(holder) if held_claim => {
                 return Err(conflict_error(holder, "lease_active"));
-            }
-            Some(holder) if probe.alive(holder.pid) => {
-                return Err(conflict_error(holder, "lease_expired_holder_alive"));
             }
             _ => now_unix,
         };
@@ -1067,4 +1109,63 @@ impl Drop for StageLock {
             }
         }
     }
+}
+
+/// Inspect non-empty runtime stage/workspace lock metadata files. The OS flock on
+/// each lock file is the sole liveness source; holder metadata is informational.
+pub fn inspect_runtime_locks(runtime_root: &Path) -> Vec<RuntimeLockInspection> {
+    let locks_dir = runtime_root.join("locks");
+    let Ok(entries) = fs::read_dir(&locks_dir) else {
+        return Vec::new();
+    };
+    let mut inspections = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let file = entry.file_name().to_string_lossy().into_owned();
+        if !file.ends_with(".lock") || !path.is_file() {
+            continue;
+        }
+        let text = fs::read_to_string(&path).unwrap_or_default();
+        if text.trim().is_empty() {
+            continue;
+        }
+        let holder = read_lock_holder_lenient(&path);
+        let mut os_locked = false;
+        let mut problem: Option<String> = None;
+        let stale;
+        match OpenOptions::new().read(true).write(true).open(&path) {
+            Ok(file_handle) => match file_handle.try_lock() {
+                Ok(()) => {
+                    stage_core::error::best_effort(
+                        file_handle.unlock(),
+                        "locks.inspect_runtime_locks_unlock",
+                    );
+                    stale = true;
+                    problem = Some(String::from("lock metadata remains without a live OS lock"));
+                }
+                Err(TryLockError::WouldBlock) => {
+                    os_locked = true;
+                    stale = false;
+                }
+                Err(TryLockError::Error(error)) => {
+                    stale = true;
+                    problem = Some(format!("probe lock claim: {error}"));
+                }
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                stale = true;
+                problem = Some(format!("open lock for inspection: {error}"));
+            }
+        }
+        inspections.push(RuntimeLockInspection {
+            file,
+            holder,
+            os_locked,
+            stale,
+            problem,
+        });
+    }
+    inspections.sort_by(|a, b| a.file.cmp(&b.file));
+    inspections
 }

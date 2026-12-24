@@ -103,7 +103,7 @@ fn host_lease_conflict_reports_holder_and_releases_only_for_owner() {
 }
 
 #[test]
-fn expired_lease_is_reclaimed_only_when_holder_process_is_dead() {
+fn live_flock_conflicts_regardless_of_ttl_and_released_flock_takes_over_stale_record() {
     let root = temp_root("expiry");
     let path = root.join("host.lease.json");
     let lease = HostLease::new(&path);
@@ -111,17 +111,66 @@ fn expired_lease_is_reclaimed_only_when_holder_process_is_dead() {
     lease
         .acquire("alpha:op-1", "op-1", "alpha", "reason", 10, 100, &probe)
         .unwrap();
-    let error = lease
+    let challenger = HostLease::new(&path);
+    let error = challenger
         .acquire("beta:op-2", "op-2", "beta", "reason", 10, 200, &probe)
         .unwrap_err();
     assert_eq!(error.code, ErrorCode::PolicyLeaseConflict);
-    assert_eq!(error.details["reason"], "lease_expired_holder_alive");
-    probe.mark_dead(std::process::id());
-    let acquired = lease
-        .acquire("beta:op-2", "op-2", "beta", "reason", 10, 200, &probe)
+    assert_eq!(error.details["reason"], "lease_active");
+    assert_eq!(error.details["holder"]["owner"], "alpha:op-1");
+    assert_eq!(error.details["holder"]["op_id"], "op-1");
+    assert_eq!(error.details["holder"]["expires_at_unix"], 110);
+    lease.release("alpha:op-1", "op-1").unwrap();
+
+    // The claim flock is the liveness source: once it is released, the retained
+    // same-process/same-pid holder record is stale even before its TTL expires.
+    lease
+        .acquire("alpha:op-1", "op-1", "alpha", "reason", 600, 100, &probe)
         .unwrap();
+    let stale_record = fs::read_to_string(&path).unwrap();
+    drop(lease);
+    fs::write(&path, &stale_record).unwrap();
+    let next = HostLease::new(&path);
+    let acquired = next
+        .acquire("beta:op-2", "op-2", "beta", "reason", 600, 101, &probe)
+        .expect("stale holder record must not block acquisition after flock release");
     assert_eq!(acquired.owner, "beta:op-2");
-    assert_eq!(acquired.acquired_at_unix, 200);
+    assert_eq!(acquired.acquired_at_unix, 101);
+    assert_eq!(acquired.pid, std::process::id());
+    next.release("beta:op-2", "op-2").unwrap();
+    cleanup(&root);
+}
+
+#[test]
+fn stale_holder_with_recorded_live_unrelated_pid_is_reclaimed_when_flock_free() {
+    let root = temp_root("pid-reuse");
+    let path = root.join("host.lease.json");
+    let mut unrelated = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .expect("spawn unrelated live process");
+    let stale = serde_json::json!({
+        "schema_version": 1,
+        "owner": "stale:op-old",
+        "op_id": "op-old",
+        "stage": "demo",
+        "scope": "host",
+        "reason": "stage.test",
+        "pid": unrelated.id(),
+        "acquired_at_unix": 1,
+        "expires_at_unix": 4_102_444_800_u64,
+    });
+    fs::write(&path, serde_json::to_string(&stale).unwrap()).unwrap();
+    let probe = Probe::default();
+    let lease = HostLease::new(&path);
+    let acquired = lease
+        .acquire("beta:op-2", "op-2", "beta", "reason", 60, 100, &probe)
+        .expect("live unrelated recorded pid must not block acquisition when flock is free");
+    assert_eq!(acquired.owner, "beta:op-2");
+    assert_eq!(acquired.acquired_at_unix, 100);
+    lease.release("beta:op-2", "op-2").unwrap();
+    let _ignored = unrelated.kill();
+    let _ignored = unrelated.wait();
     cleanup(&root);
 }
 
@@ -568,5 +617,59 @@ fn unwind_during_lock_release_releases_locks_despite_inherited_fds() {
         .expect("host lease must be reacquirable after unwind with inherited fd");
     renewed.release("alpha:op-2", "op-2").unwrap();
     drop(inherited_lease_fd);
+    cleanup(&root);
+}
+
+#[test]
+fn released_flock_marks_lease_and_lock_metadata_stale_for_inspection_and_reacquire() {
+    let root = temp_root("own-pid-stale");
+    let probe = Probe::default();
+    let host_path = root.join("host.lease.json");
+    let lease = HostLease::new(&host_path);
+    lease
+        .acquire(
+            "alpha:op-1",
+            "op-1",
+            "alpha",
+            "stage.test",
+            600,
+            100,
+            &probe,
+        )
+        .unwrap();
+    let lease_metadata = fs::read_to_string(&host_path).unwrap();
+    drop(lease);
+    fs::write(&host_path, &lease_metadata).unwrap();
+    let refreshed = HostLease::new(&host_path);
+    let inspection = refreshed.inspect().unwrap();
+    assert!(inspection.holder_file_present);
+    assert!(!inspection.claim_held);
+    assert!(inspection.stale, "{inspection:?}");
+    assert_eq!(inspection.holder.as_ref().unwrap().op_id, "op-1");
+    let owner = refreshed
+        .acquire("beta:op-2", "op-2", "beta", "stage.test", 600, 101, &probe)
+        .expect("released flock must allow stale lease takeover without waiting for TTL");
+    assert_eq!(owner.owner, "beta:op-2");
+    refreshed.release("beta:op-2", "op-2").unwrap();
+
+    let lock = StageLock::new(&root, "demo").unwrap();
+    lock.acquire("op-1", "op-1", std::process::id(), 100, &probe)
+        .unwrap();
+    let lock_metadata = fs::read_to_string(lock.path()).unwrap();
+    drop(lock);
+    fs::write(root.join("locks/stage-demo.lock"), lock_metadata).unwrap();
+    let inspections = stage_engine::locks::inspect_runtime_locks(&root);
+    let stale = inspections
+        .iter()
+        .find(|item| item.file == "stage-demo.lock")
+        .expect("stage lock inspection");
+    assert!(!stale.os_locked, "{stale:?}");
+    assert!(stale.stale, "{stale:?}");
+    assert_eq!(stale.holder.as_ref().unwrap().op_id, "op-1");
+    let relocked = StageLock::new(&root, "demo").unwrap();
+    relocked
+        .acquire("op-2", "op-2", std::process::id(), 101, &probe)
+        .expect("released flock must allow stale stage lock takeover");
+    relocked.release("op-2", "op-2").unwrap();
     cleanup(&root);
 }
