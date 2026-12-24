@@ -21,6 +21,51 @@ pub struct Redactor {
     known_secrets: Vec<String>,
 }
 
+/// Observed console + configured stage account names used to build evidence/output redactors.
+/// Account names must be strict ASCII identifiers; empty/control/non-printing Unicode identities
+/// are refused instead of silently disabling user/home redaction rules.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObservedIdentities {
+    pub console_account: String,
+    pub stage_account: String,
+}
+
+impl ObservedIdentities {
+    pub fn new(
+        console_account: impl Into<String>,
+        stage_account: impl Into<String>,
+    ) -> std::result::Result<Self, String> {
+        let console_account = console_account.into();
+        let stage_account = stage_account.into();
+        for (name, value) in [
+            ("console account", console_account.as_str()),
+            ("stage account", stage_account.as_str()),
+        ] {
+            if value.is_empty()
+                || value.len() > 128
+                || value.starts_with('.')
+                || value.starts_with('-')
+                || !value
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-'))
+            {
+                return Err(format!(
+                    "{name} must be a safe non-empty ASCII account name, got {value:?}"
+                ));
+            }
+        }
+        if console_account.eq_ignore_ascii_case(&stage_account) {
+            return Err(String::from(
+                "console account and stage account must be distinct identities",
+            ));
+        }
+        Ok(Self {
+            console_account,
+            stage_account,
+        })
+    }
+}
+
 fn bearer_header_re() -> Option<&'static Regex> {
     static RE: OnceLock<Option<Regex>> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"(?i)(authorization\s*[:=]\s*bearer\s+)[A-Za-z0-9._~+/=-]+").ok())
@@ -165,6 +210,29 @@ impl Redactor {
             }
         }
         Self::new(homes, vec![user.to_owned()])
+    }
+
+    /// Build a redactor from observed console/stage identities plus extra home paths. The
+    /// non-empty identity is mandatory so an unavailable observation fails before a redactor can
+    /// silently skip user/home rules.
+    pub fn for_observed_identities(
+        identity: &ObservedIdentities,
+        extra_homes: Vec<String>,
+    ) -> Self {
+        let mut homes = extra_homes;
+        for account in [&identity.console_account, &identity.stage_account] {
+            let home = format!("/Users/{account}");
+            if !homes.iter().any(|existing| existing == &home) {
+                homes.push(home);
+            }
+        }
+        Self::new(
+            homes,
+            vec![
+                identity.console_account.clone(),
+                identity.stage_account.clone(),
+            ],
+        )
     }
 
     pub fn with_hostnames(mut self, hosts: Vec<String>) -> Self {
@@ -498,6 +566,48 @@ pub fn redact_str(text: &str, console_user: &str, home_dir: &str) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn observed_identities_reject_empty_control_and_nonprinting_names_and_scrub_both_accounts() {
+        for (console, stage) in [
+            ("", "stageaccount"),
+            ("consoleowner", ""),
+            ("console\nuser", "stageaccount"),
+            ("consoleowner", "stage\u{202e}user"),
+            ("consoleowner", "stage:account"),
+            ("consoleowner", "consoleowner"),
+        ] {
+            assert!(
+                ObservedIdentities::new(console, stage).is_err(),
+                "identity pair ({console:?}, {stage:?}) must be refused"
+            );
+        }
+        let identity = ObservedIdentities::new("consoleowner", "stageaccount").unwrap();
+        let console_home = format!("/{}/{}", "Users", "consoleowner");
+        let stage_home = format!("/{}/{}", "Users", "stageaccount");
+        let redactor = Redactor::for_observed_identities(&identity, vec![String::from("/opt/run")])
+            .with_known_secrets(&[String::from("sk-configured-secret")]);
+        let scrubbed = redactor.scrub_value(&json!({
+            "console": format!("consoleowner wrote {console_home}/Library/x"),
+            "stage": format!("stageaccount wrote {stage_home}/out"),
+            "run": "/opt/run/job.log",
+            "secret": "token=sk-configured-secret",
+        }));
+        let text = serde_json::to_string(&scrubbed).unwrap();
+        for forbidden in [
+            String::from("consoleowner"),
+            String::from("stageaccount"),
+            console_home,
+            stage_home,
+            String::from("/opt/run"),
+            String::from("sk-configured-secret"),
+        ] {
+            assert!(!text.contains(&forbidden), "leaked {forbidden}: {text}");
+        }
+        assert!(text.contains("<USER>"));
+        assert!(text.contains("<HOME>"));
+        assert!(text.contains("<REDACTED>"));
+    }
 
     #[test]
     fn shared_redactor_scrubs_foreign_paths_accounts_hosts_and_external_ids() {

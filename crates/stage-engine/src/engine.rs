@@ -586,6 +586,7 @@ fn build_redactor(
     loaded: &LoadedStagefile,
     paths: &RunPaths,
     secrets: &BTreeMap<String, String>,
+    identities: &stage_core::redact::ObservedIdentities,
 ) -> Redactor {
     let mut homes = vec![
         paths.root.to_string_lossy().into_owned(),
@@ -596,16 +597,8 @@ fn build_redactor(
             homes.push(home);
         }
     }
-    let mut users = Vec::new();
-    for key in ["USER", "LOGNAME"] {
-        if let Ok(value) = std::env::var(key) {
-            if !value.trim().is_empty() {
-                users.push(value);
-            }
-        }
-    }
     let known: Vec<String> = secrets.values().cloned().collect();
-    Redactor::new(homes, users).with_known_secrets(&known)
+    Redactor::for_observed_identities(identities, homes).with_known_secrets(&known)
 }
 
 struct EvidenceSink<'a> {
@@ -1746,6 +1739,7 @@ impl Engine {
             }
             return Err(unavailable);
         }
+        let observed_identities = self.platform.info.observed_identities()?;
         let now = self.platform.clock.now_unix();
         let op_id = format!("{}:{OP_KIND}", request.run_id);
         let lease_owner = format!("{}:{op_id}", request.stage);
@@ -1804,6 +1798,7 @@ impl Engine {
             run_ctx: precheck.run_ctx,
             run_root: precheck.run_root,
             op_now: now,
+            observed_identities,
         })
     }
 
@@ -2097,6 +2092,7 @@ impl Engine {
             run_ctx,
             run_root,
             op_now,
+            observed_identities,
         } = accepted;
         let mode = request.mode;
         let run_id = request.run_id.clone();
@@ -2177,6 +2173,7 @@ impl Engine {
             &request.loaded,
             &RunPaths::new(run_root.clone()),
             &secret_values,
+            &observed_identities,
         );
         let sink = EvidenceSink {
             writer: &writer,
@@ -5652,6 +5649,7 @@ struct AcceptedRun<'a> {
     run_ctx: RunContext,
     run_root: PathBuf,
     op_now: u64,
+    observed_identities: stage_core::redact::ObservedIdentities,
 }
 
 struct SupervisedRun {

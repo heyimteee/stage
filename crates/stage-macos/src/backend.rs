@@ -90,13 +90,15 @@ impl MacHostConfig {
         }
     }
 
-    pub fn from_legacy_config(cfg: &stage_core::Config) -> Self {
+    /// Build local-v2 host config from the typed `[local]` section only; v0 `[mac]` fields are
+    /// never consulted for the local viewer endpoint.
+    pub fn from_config(cfg: &stage_core::Config) -> Self {
         let mut config = Self::new(
             cfg.stage.account.clone(),
             cfg.stage.uid,
             stage_platform::config::expand(&cfg.stage.secret_file),
-            cfg.mac.vnc_host.clone(),
-            cfg.mac.vnc_port,
+            cfg.local.rfb_host.clone(),
+            cfg.local.rfb_port,
         );
         config.panel_probe = cfg.stage.panel_probe.clone();
         if let Some(path) = &cfg.stage.helper_bin {
@@ -117,6 +119,12 @@ impl MacHostConfig {
         config
     }
 
+    /// Compatibility alias for callers using the prior name; reads the same typed `[local]`
+    /// section and never the v0 `[mac]` fields.
+    pub fn from_legacy_config(cfg: &stage_core::Config) -> Self {
+        Self::from_config(cfg)
+    }
+
     pub fn from_env() -> Result<Self, StageError> {
         let cfg = stage_platform::config::load(None).map_err(|error| {
             StageError::new(
@@ -125,7 +133,7 @@ impl MacHostConfig {
                 format!("load host config: {error}"),
             )
         })?;
-        Ok(Self::from_legacy_config(&cfg))
+        Ok(Self::from_config(&cfg))
     }
 
     pub fn probe_config(&self) -> ProbeConfig {
@@ -377,6 +385,8 @@ impl MacPlatform {
             probe: probe.clone(),
             clock: clock.clone(),
             facts: facts.clone(),
+            console: console.clone(),
+            stage_account: config.account.clone(),
         });
         let secrets = Arc::new(MacSecretsProvider {
             runner: runner.clone(),
@@ -470,6 +480,8 @@ struct MacInfo {
     probe: Arc<CommandProbeSource>,
     clock: Arc<dyn Clock>,
     facts: HostFacts,
+    console: Option<ConsoleIdentity>,
+    stage_account: String,
 }
 
 impl PlatformInfo for MacInfo {
@@ -494,6 +506,27 @@ impl PlatformInfo for MacInfo {
 
     fn observation_policy(&self) -> ObservationPolicy {
         ObservationPolicy::Real
+    }
+
+    fn observed_identities(
+        &self,
+    ) -> std::result::Result<stage_core::redact::ObservedIdentities, StageError> {
+        let console = self.console.as_ref().ok_or_else(|| {
+            StageError::new(
+                ErrorCode::PolicyConsoleUserTarget,
+                Phase::Preflight,
+                "console identity was not observed; refusing redaction without an observed identity",
+            )
+        })?;
+        stage_core::redact::ObservedIdentities::new(&console.account, &self.stage_account).map_err(
+            |message| {
+                StageError::new(
+                    ErrorCode::ConfigUsageInvalid,
+                    Phase::Preflight,
+                    format!("invalid observed redaction identities: {message}"),
+                )
+            },
+        )
     }
 }
 

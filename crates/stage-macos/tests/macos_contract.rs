@@ -741,6 +741,105 @@ fn macos_platform_builds_real_observation_bundle_from_probe_source() {
 }
 
 #[test]
+fn local_v2_config_without_mac_builds_and_redacts_observed_identities() {
+    let root = TempRoot::new("local-v2-config");
+    let clock = Arc::new(TestClock::new(1_000));
+    let runner: Arc<dyn ProcessRunner> = Arc::new(fixture_runner(PANEL_JSON, "502", "501"));
+    let probe = Arc::new(CommandProbeSource::new(runner.clone(), clock.clone(), true));
+    let config = stage_core::Config {
+        mac: stage_core::config::Mac::default(),
+        local: stage_core::config::Local::default(),
+        stage: stage_core::config::Stage {
+            name: String::from("demo"),
+            account: String::from("stageaccount"),
+            uid: 502,
+            secret_file: root.join("secret").to_string_lossy().into_owned(),
+            shared: String::from("/Users/Shared/stage"),
+            evidence: root.join("evidence").to_string_lossy().into_owned(),
+            idle_down_minutes: None,
+            helper_bin: None,
+            viewerd_bin: None,
+            panel_probe: Some(vec![String::from("/path/to/panelprobe")]),
+            golden_home_tag: None,
+            profile_hash: None,
+            prelogin_disable_labels: Vec::new(),
+            viewer_grace_ms: None,
+            install_layout: None,
+        },
+        shadow: stage_core::config::ShadowConfig::default(),
+    };
+    config
+        .validate()
+        .expect("local-v2 config validates without [mac]");
+    let host = MacHostConfig::from_config(&config);
+    assert_eq!(host.rfb_host, "127.0.0.1");
+    assert_eq!(host.rfb_port, 5900);
+    host.validate().expect("local host config validates");
+    let platform = MacPlatform::build(
+        host,
+        EngineRoots::under(&root),
+        clock,
+        runner,
+        probe,
+        Arc::new(stage_macos::SystemViewerSpawner),
+    )
+    .expect("local-v2 MacPlatform::build succeeds without [mac]");
+    assert_eq!(
+        platform
+            .console_identity()
+            .map(|identity| identity.account.as_str()),
+        Some("consoleowner")
+    );
+    let identities = platform
+        .bundle()
+        .info
+        .observed_identities()
+        .expect("observed identities");
+    assert_eq!(identities.console_account, "consoleowner");
+    assert_eq!(identities.stage_account, "stageaccount");
+    let console_home = format!("/{}/{}", "Users", "consoleowner");
+    let stage_home = format!("/{}/{}", "Users", "stageaccount");
+    let redactor = stage_core::redact::Redactor::for_observed_identities(&identities, Vec::new())
+        .with_known_secrets(&[String::from("configured-secret")]);
+    let scrubbed = redactor.scrub_value(&serde_json::json!({
+        "console": format!("consoleowner {console_home}/Library/out"),
+        "stage": format!("stageaccount {stage_home}/out"),
+        "secret": "token=configured-secret",
+    }));
+    let text = serde_json::to_string(&scrubbed).unwrap();
+    for forbidden in [
+        String::from("consoleowner"),
+        String::from("stageaccount"),
+        console_home,
+        stage_home,
+        String::from("configured-secret"),
+    ] {
+        assert!(!text.contains(&forbidden), "leaked {forbidden}: {text}");
+    }
+    assert!(text.contains("<USER>"));
+    assert!(text.contains("<HOME>"));
+    assert!(text.contains("<REDACTED>"));
+
+    // Local typed section ignores the legacy [mac] endpoint/console fields completely.
+    let mut ignored_mac = config.clone();
+    ignored_mac.mac = stage_core::config::Mac {
+        ssh_host: None,
+        vnc_host: String::from("192.0.2.10"),
+        vnc_port: 5999,
+        console_user: String::from("legacy-console"),
+        lab_dir: String::from("dev/stage-lab"),
+    };
+    ignored_mac.local = stage_core::config::Local {
+        rfb_host: String::from("::1"),
+        rfb_port: 5901,
+    };
+    ignored_mac.validate().expect("local override validates");
+    let host = MacHostConfig::from_config(&ignored_mac);
+    assert_eq!(host.rfb_host, "::1");
+    assert_eq!(host.rfb_port, 5901);
+}
+
+#[test]
 fn host_config_refuses_non_loopback_endpoint_and_uid_floor() {
     let root = TempRoot::new("config");
     let config = MacHostConfig::new("stageaccount", 502, root.join("secret"), "192.0.2.7", 5901);
@@ -993,6 +1092,7 @@ fn legacy_config_maps_lifecycle_fields_without_environment_selection() {
             console_user: String::from("consoleuser"),
             lab_dir: String::from("dev/stage-lab"),
         },
+        local: stage_core::config::Local::default(),
         stage: stage_core::config::Stage {
             name: String::from("demo"),
             account: String::from("stageaccount"),

@@ -289,6 +289,7 @@ mod tests {
                 console_user: String::from("alice"),
                 lab_dir: String::from("dev/stage-lab"),
             },
+            local: crate::config::Local::default(),
             stage: crate::config::Stage {
                 name: String::from("glance"),
                 account: String::from("glance-stage"),

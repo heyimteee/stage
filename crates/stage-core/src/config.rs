@@ -8,6 +8,9 @@ pub struct Config {
     /// Remote-controller transport settings. Absent (or without `ssh_host`) selects local v2.
     #[serde(default)]
     pub mac: Mac,
+    /// Local-v2 host transport settings. Never reads the v0 `[mac]` fields.
+    #[serde(default)]
+    pub local: Local,
     pub stage: Stage,
     /// Shadow stage policy (off by default). Older stage.toml files without a `[shadow]`
     /// section still load through serde's default.
@@ -57,6 +60,33 @@ fn default_compose_max_age_hours() -> u64 {
 }
 fn default_heartbeat_timeout_secs() -> u64 {
     15
+}
+
+/// Local-v2 host transport. The RFB endpoint is always a loopback address (default
+/// `127.0.0.1:5900`); both host and port are overridable in `[local]`.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct Local {
+    #[serde(default = "default_local_rfb_host")]
+    pub rfb_host: String,
+    #[serde(default = "default_local_rfb_port")]
+    pub rfb_port: u16,
+}
+
+impl Default for Local {
+    fn default() -> Self {
+        Self {
+            rfb_host: default_local_rfb_host(),
+            rfb_port: default_local_rfb_port(),
+        }
+    }
+}
+
+fn default_local_rfb_host() -> String {
+    String::from("127.0.0.1")
+}
+
+fn default_local_rfb_port() -> u16 {
+    default_vnc_port()
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -168,6 +198,11 @@ fn default_lab_dir() -> String {
     "dev/stage-lab".into()
 }
 
+fn valid_loopback_host(host: &str) -> bool {
+    let normalized = host.trim().trim_start_matches('[').trim_end_matches(']');
+    matches!(normalized, "localhost" | "127.0.0.1" | "::1")
+}
+
 impl Config {
     pub fn host_topology(&self) -> HostTopology {
         if self.mac.ssh_host.is_some() {
@@ -178,6 +213,18 @@ impl Config {
     }
 
     pub fn validate(&self) -> Result<()> {
+        if self.local.rfb_host != self.local.rfb_host.trim()
+            || !valid_loopback_host(&self.local.rfb_host)
+        {
+            return Err(Error::Config(
+                "local.rfb_host must be a loopback address (127.0.0.1, ::1 or localhost)".into(),
+            ));
+        }
+        if self.local.rfb_port == 0 {
+            return Err(Error::Config(
+                "local.rfb_port must be a non-zero port".into(),
+            ));
+        }
         if self.host_topology() == HostTopology::RemoteControllerV0 {
             if self
                 .mac
@@ -389,5 +436,45 @@ legacy_v0 = true
         let mut missing_vnc: Config = toml::from_str(OLD).expect("remote config");
         missing_vnc.mac.vnc_host.clear();
         assert!(missing_vnc.validate().is_err());
+    }
+
+    #[test]
+    fn local_v2_section_defaults_to_loopback_and_validates_overrides() {
+        let local_text = r#"
+[stage]
+name = "demo"
+account = "stage-user"
+uid = 502
+secret_file = "~/.secret"
+shared = "/Users/Shared/demo-lab"
+evidence = "~/.stage/evidence"
+"#;
+        let cfg: Config = toml::from_str(local_text).expect("local config");
+        assert_eq!(cfg.local.rfb_host, "127.0.0.1");
+        assert_eq!(cfg.local.rfb_port, 5900);
+        assert_eq!(cfg.mac.ssh_target(), None);
+        cfg.validate().expect("local defaults validate");
+
+        let overridden: Config = toml::from_str(&format!(
+            "{local_text}\n[local]\nrfb_host = \"::1\"\nrfb_port = 5901\n"
+        ))
+        .expect("local override config");
+        assert_eq!(overridden.local.rfb_host, "::1");
+        assert_eq!(overridden.local.rfb_port, 5901);
+        overridden.validate().expect("loopback override validates");
+
+        for (name, override_text) in [
+            ("non-loopback", "rfb_host = \"192.0.2.10\"\n"),
+            ("empty-host", "rfb_host = \"\"\n"),
+            ("padded-host", "rfb_host = \" 127.0.0.1 \"\n"),
+            ("zero-port", "rfb_port = 0\n"),
+        ] {
+            let cfg: Config = toml::from_str(&format!("{local_text}\n[local]\n{override_text}"))
+                .expect("parse override");
+            assert!(
+                cfg.validate().is_err(),
+                "local {name} override must be refused"
+            );
+        }
     }
 }

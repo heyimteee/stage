@@ -464,6 +464,15 @@ pub trait PlatformInfo: Send + Sync {
     fn host_facts(&self) -> HostFacts;
     /// Observation provenance policy chosen by this backend.
     fn observation_policy(&self) -> stage_core::observe::ObservationPolicy;
+    /// Observed console/stage account identities used to build evidence redactors. Backends that
+    /// have not observed a non-empty identity fail closed instead of returning an empty name.
+    fn observed_identities(&self) -> Result<stage_core::redact::ObservedIdentities, StageError> {
+        Err(StageError::new(
+            ErrorCode::PolicyConsoleUserTarget,
+            Phase::Preflight,
+            "platform backend has no observed console/stage identities for redaction",
+        ))
+    }
 }
 
 pub trait SecretsProvider: Send + Sync {

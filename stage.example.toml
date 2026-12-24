@@ -1,5 +1,11 @@
 # [mac] with ssh_host selects the remote-controller (v0 SSH) topology.
 # Omit ssh_host (or the whole [mac] section) for local v2 daemon topology.
+# Local v2 host transport (used when [mac].ssh_host is absent; never reads [mac] fields).
+# RFB endpoint must be loopback (default 127.0.0.1:5900), both overridable:
+# [local]
+# rfb_host = "127.0.0.1"
+# rfb_port = 5900
+
 [mac]
 ssh_host = "macbook"
 vnc_host = "192.0.2.10"

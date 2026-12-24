@@ -28,7 +28,7 @@ use stage_core::events::{append_event, events_path, read_events, EventCategory};
 use stage_core::evidence::{
     list_evidence, read_evidence_verdict, Bundle, EvidenceKind, EvidenceSummary,
 };
-use stage_core::export::{build_export_bundle, write_export_bundle};
+use stage_core::export::{build_export_bundle_with_identity, write_export_bundle};
 use stage_core::guard::Mode;
 use stage_core::helper::{plan_helper_op, HelperOp};
 use stage_core::lease::{
@@ -1312,6 +1312,26 @@ fn required_helper_arg(value: &Option<String>, flag: &str) -> Result<String> {
 
 fn deterministic_ctx(operation: &str, mode: Option<String>) -> RunContext {
     RunContext::deterministic(operation).with_mode(mode)
+}
+
+fn observed_identities_for_config(
+    cfg: &Config,
+) -> Result<stage_core::redact::ObservedIdentities, anyhow::Error> {
+    match cfg.host_topology() {
+        stage_core::config::HostTopology::RemoteControllerV0 => {
+            stage_core::redact::ObservedIdentities::new(&cfg.mac.console_user, &cfg.stage.account)
+                .map_err(|message| anyhow!(message))
+        }
+        stage_core::config::HostTopology::LocalV2 => {
+            let clock: std::sync::Arc<dyn stage_engine::platform::Clock> =
+                std::sync::Arc::new(stage_engine::platform::SystemClock);
+            let runner = stage_macos::SystemProcessRunner::new(clock);
+            let console = stage_macos::probe_console_identity(&runner)
+                .map_err(|error| anyhow!(error.message))?;
+            stage_core::redact::ObservedIdentities::new(&console.account, &cfg.stage.account)
+                .map_err(|message| anyhow!(message))
+        }
+    }
 }
 
 fn cli_redactor() -> Redactor {
@@ -4511,7 +4531,14 @@ fn real_main(cli: &Cli) -> Result<i32> {
                 include_events,
             } => {
                 let now_unix = now().max(0) as u64;
-                let bundle = build_export_bundle(&cfg, id_or_path, *include_events, now_unix)?;
+                let identity = observed_identities_for_config(&cfg)?;
+                let bundle = build_export_bundle_with_identity(
+                    &cfg,
+                    id_or_path,
+                    *include_events,
+                    now_unix,
+                    &identity,
+                )?;
                 write_export_bundle(out_path, &bundle)?;
                 out(cli, &bundle, || {
                     format!(

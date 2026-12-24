@@ -8,7 +8,7 @@ use crate::approvals::{approvals_path, list_requests};
 use crate::events::{events_path, read_events};
 use crate::evidence::{list_evidence, read_evidence_verdict};
 use crate::lease::{lease_path, status as lease_status, LeaseState};
-use crate::redact::redact_value;
+use crate::redact::{ObservedIdentities, Redactor};
 use crate::registry::{list_stages, registry_path};
 use crate::{Config, Error, Result};
 
@@ -48,18 +48,51 @@ fn resolve_artifact_path(cfg: &Config, id_or_path: &str) -> Result<PathBuf> {
 }
 
 /// Assemble a redacted R23 export bundle for one evidence artifact plus the current lease,
-/// stage registry, approvals queue and a tail of the event stream.
+/// stage registry, approvals queue and a tail of the event stream. Local-v2 callers must use
+/// [`build_export_bundle_with_identity`] with observed console/stage identities; this entry point
+/// refuses local-v2 configs rather than redacting with an empty console name.
 pub fn build_export_bundle(
     cfg: &Config,
     id_or_path: &str,
     include_events: usize,
     now_unix: u64,
 ) -> Result<Value> {
+    let identity = match cfg.host_topology() {
+        crate::config::HostTopology::RemoteControllerV0 => {
+            ObservedIdentities::new(&cfg.mac.console_user, &cfg.stage.account)
+                .map_err(Error::Config)?
+        }
+        crate::config::HostTopology::LocalV2 => {
+            return Err(Error::Config(
+                "local-v2 evidence export requires observed console/stage identities from the host platform"
+                    .into(),
+            ))
+        }
+    };
+    build_export_bundle_with_identity(cfg, id_or_path, include_events, now_unix, &identity)
+}
+
+/// Assemble a redacted export with validated observed console/stage identities and configured
+/// stage secret redaction.
+pub fn build_export_bundle_with_identity(
+    cfg: &Config,
+    id_or_path: &str,
+    include_events: usize,
+    now_unix: u64,
+    identity: &ObservedIdentities,
+) -> Result<Value> {
     let artifact_path = resolve_artifact_path(cfg, id_or_path)?;
     let artifact = read_evidence_verdict(cfg, id_or_path)?;
-    let console_user = cfg.mac.console_user.as_str();
-    let home_dir = format!("/Users/{}", cfg.mac.console_user);
-    let redact = |value: &Value| redact_value(value, console_user, &home_dir);
+    let mut known_secrets = Vec::new();
+    if let Ok(text) = std::fs::read_to_string(&cfg.stage.secret_file) {
+        let trimmed = text.trim_end_matches(['\r', '\n']);
+        if !trimmed.is_empty() {
+            known_secrets.push(trimmed.to_owned());
+        }
+    }
+    let redactor =
+        Redactor::for_observed_identities(identity, Vec::new()).with_known_secrets(&known_secrets);
+    let redact_value = |value: &Value| redactor.scrub_value(value);
 
     let lease_value = match lease_status(&lease_path(cfg), now_unix)? {
         None => json!({"held": false, "state": null, "lease": null}),
@@ -85,11 +118,11 @@ pub fn build_export_bundle(
         "schema_version": 1,
         "exported_at_unix": now_unix,
         "artifact_path": artifact_path,
-        "artifact": redact(&artifact),
-        "lease": redact(&lease_value),
-        "stages": redact(&stages),
-        "approvals": redact(&approvals),
-        "recent_events": redact(&recent_events),
+        "artifact": redact_value(&artifact),
+        "lease": redact_value(&lease_value),
+        "stages": redact_value(&stages),
+        "approvals": redact_value(&approvals),
+        "recent_events": redact_value(&recent_events),
     }))
 }
 
@@ -133,6 +166,7 @@ mod tests {
     use crate::events::{append_event, EventCategory};
     use crate::lease::acquire;
     use crate::profile::{preset_profile, Preset, StageKind};
+    use crate::redact::redact_value;
     use crate::registry::register_stage;
     use serde_json::json;
 
@@ -145,6 +179,7 @@ mod tests {
                 console_user: String::from("alice"),
                 lab_dir: String::from("dev/stage-lab"),
             },
+            local: crate::config::Local::default(),
             stage: crate::config::Stage {
                 name: String::from("glance"),
                 account: String::from("glance-stage"),
@@ -333,6 +368,53 @@ mod tests {
         assert!(text.contains("<HOME>"));
         assert!(text.contains("<REDACTED>"));
         assert!(text.contains("<USER>"));
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "test cleanup of the temporary directory is best-effort and has no error channel"
+        )]
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn local_v2_export_requires_observed_identities_and_redacts_them_with_secret_file() {
+        let root = temp_root("local-observed");
+        let mut cfg = cfg_with_root(&root);
+        cfg.mac = crate::config::Mac::default();
+        cfg.local = crate::config::Local::default();
+        cfg.stage.account = String::from("stageaccount");
+        let console_home = format!("/{}/{}", "Users", "consoleowner");
+        let stage_home = format!("/{}/{}", "Users", "stageaccount");
+        let secret_file = root.join("stage-secret.txt");
+        std::fs::write(&secret_file, "configured-stage-secret\n").expect("secret");
+        cfg.stage.secret_file = secret_file.to_string_lossy().into_owned();
+        let run_dir = root.join("runs/20261219-100000-demo");
+        std::fs::create_dir_all(&run_dir).expect("run dir");
+        std::fs::write(
+            run_dir.join("verdict.json"),
+            serde_json::json!({"output": format!("consoleowner {console_home}/x stageaccount {stage_home}/y configured-stage-secret")}).to_string(),
+        )
+        .expect("artifact");
+        let error = build_export_bundle(&cfg, "20261219-100000-demo", 1, 42).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("observed console/stage identities"));
+        let identity = ObservedIdentities::new("consoleowner", "stageaccount").unwrap();
+        let bundle =
+            build_export_bundle_with_identity(&cfg, "20261219-100000-demo", 1, 42, &identity)
+                .expect("local export");
+        let text = serde_json::to_string(&bundle).unwrap();
+        for forbidden in [
+            String::from("consoleowner"),
+            String::from("stageaccount"),
+            console_home,
+            stage_home,
+            String::from("configured-stage-secret"),
+        ] {
+            assert!(!text.contains(&forbidden), "leaked {forbidden}: {text}");
+        }
+        assert!(text.contains("<USER>"));
+        assert!(text.contains("<HOME>"));
+        assert!(text.contains("<REDACTED>"));
         #[expect(
             clippy::let_underscore_must_use,
             reason = "test cleanup of the temporary directory is best-effort and has no error channel"

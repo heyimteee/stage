@@ -713,6 +713,18 @@ impl PlatformInfo for FakeInfo {
     fn observation_policy(&self) -> ObservationPolicy {
         self.inner.observation_policy
     }
+
+    fn observed_identities(&self) -> Result<stage_core::redact::ObservedIdentities, StageError> {
+        stage_core::redact::ObservedIdentities::new("fake-console-user", "fake-stage-user").map_err(
+            |message| {
+                fake_error(
+                    ErrorCode::HarnessInvariantViolation,
+                    Phase::Preflight,
+                    message,
+                )
+            },
+        )
+    }
 }
 
 #[derive(Clone)]
