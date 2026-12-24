@@ -1424,6 +1424,19 @@ impl Engine {
             busy.details = json!({"active_op": active, "stage": request.stage});
             return Err(busy);
         }
+        let host_lease = HostLease::new(self.roots.host_lease_path());
+        if let Some(holder) = host_lease.status(now)? {
+            let mut conflict = error(
+                ErrorCode::PolicyLeaseConflict,
+                Phase::Preflight,
+                format!(
+                    "host lease held by '{}' until {} ({})",
+                    holder.owner, holder.expires_at_unix, holder.reason
+                ),
+            );
+            conflict.details = json!({"holder": holder, "reason": "lease_active"});
+            return Err(conflict);
+        }
         lifecycle::transition(precheck_runtime.state, LifecycleEvent::Up)?;
         let expected_epoch = precheck_runtime.epoch;
 
@@ -1454,7 +1467,6 @@ impl Engine {
             .mode
             .metadata(&run_ctx, &environment_metadata)?;
 
-        let host_lease = HostLease::new(self.roots.host_lease_path());
         host_lease.acquire(
             &lease_owner,
             &op_id,
