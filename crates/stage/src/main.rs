@@ -1,5 +1,6 @@
 //! `stage`: CLI + viewer daemon for Stage v0 (see docs/SPEC.md).
 #![forbid(unsafe_code)]
+#![allow(clippy::result_large_err)]
 
 use anyhow::{anyhow, bail, Context, Result};
 use clap::{Parser, Subcommand};
@@ -25,9 +26,7 @@ use stage_core::error::{
     Remediation, RemediationStep, RunContext, StageError,
 };
 use stage_core::events::{append_event, events_path, read_events, EventCategory};
-use stage_core::evidence::{
-    list_evidence, read_evidence_verdict, Bundle, EvidenceKind, EvidenceSummary,
-};
+use stage_core::evidence::{list_evidence, Bundle, EvidenceKind};
 use stage_core::export::{build_export_bundle, write_export_bundle};
 use stage_core::guard::Mode;
 use stage_core::helper::{plan_helper_op, HelperOp};
@@ -35,7 +34,7 @@ use stage_core::lease::{
     acquire as lease_acquire, lease_path, release as lease_release, status as lease_status,
     LeaseState,
 };
-use stage_core::mode::{self as mode_contract, CapabilityId, ModeId};
+use stage_core::mode::{self as mode_contract, CapabilityId, ModeId, SipPosture};
 use stage_core::profile::{
     builtin_catalog, diff_profiles, load_profile, preset_profile, save_profile, validate_profile,
     Preset, StageKind,
@@ -91,6 +90,8 @@ enum Cmd {
         #[arg(long)]
         footprint: bool,
     },
+    /// Local-only low-cardinality daemon metrics snapshot
+    Metrics,
     /// Bring the stage up (log in if needed) with snapshots and watchdog
     Up {
         #[arg(long)]
@@ -302,12 +303,20 @@ enum Cmd {
         #[command(subcommand)]
         action: RunsCmd,
     },
-    /// Bounded local log tail through the daemon event stream
+    /// Bounded local log tail (daemon NDJSON logs or run/event stream)
     Logs {
+        #[arg(long, value_parser = ["daemon", "run"])]
+        component: Option<String>,
         #[arg(long)]
         run_id: Option<String>,
         #[arg(long)]
         stage: Option<String>,
+        #[arg(long)]
+        test: Option<String>,
+        #[arg(long, value_parser = ["json", "ndjson"])]
+        format: Option<String>,
+        #[arg(long)]
+        follow: bool,
         #[arg(long)]
         limit: Option<usize>,
     },
@@ -316,12 +325,22 @@ enum Cmd {
         #[command(subcommand)]
         action: HelperCmd,
     },
-    /// Local diagnostics (read-only; canonical doctor report with --json)
+    /// Local diagnostics (read-only by default; canonical doctor report with --json)
     Doctor {
-        #[arg(long)]
+        #[arg(long, conflicts_with = "online")]
         offline: bool,
+        #[arg(long, conflicts_with = "offline")]
+        online: bool,
+        #[arg(long)]
+        deep: bool,
         #[arg(long)]
         mode: Option<String>,
+        /// Write a deterministic redacted .stage-diag.tar.gz diagnostic bundle
+        #[arg(long)]
+        bundle: Option<PathBuf>,
+        /// Apply only safe user-scope repairs (trash, expired pins, doctor bundle trim)
+        #[arg(long)]
+        fix: bool,
     },
     /// Report closed capability catalog, modes metadata and availability
     Modes {
@@ -606,32 +625,93 @@ enum ProfileCmd {
 
 #[derive(Subcommand)]
 enum EvidenceCmd {
-    /// List evidence verdicts newest-first
+    /// List evidence summaries newest-first (v2 sealed + legacy v1 read-only)
     List {
-        #[arg(long, value_parser = ["all", "twin", "shadow", "composite"], default_value = "all")]
+        #[arg(long, value_parser = ["all", "run", "twin", "shadow", "bare", "composite", "legacy"], default_value = "all")]
         kind: String,
+        #[arg(long, value_parser = ["shadow", "twin", "bare"])]
+        mode: Option<String>,
+        #[arg(long)]
+        result: Option<String>,
+        #[arg(long)]
+        since: Option<String>,
         #[arg(long, default_value_t = 20)]
         limit: usize,
-    },
-    /// Show one verdict JSON by path, bundle directory, or listed id
-    Show { id_or_path: String },
-    /// Prune one evidence kind to the newest N entries
-    Prune {
-        #[arg(long, value_parser = ["twin", "shadow", "composite"])]
-        kind: String,
         #[arg(long)]
-        keep: usize,
+        cursor: Option<String>,
     },
-    /// Export one evidence artifact as a redacted R23 bundle
+    /// Show one evidence bundle or section
+    Show {
+        id_or_path: String,
+        #[arg(long, value_parser = ["summary", "verdict", "tests", "measurements", "events", "artifacts", "cleanup", "all"], default_value = "summary")]
+        section: String,
+    },
+    /// Verify schema, integrity and path safety of one bundle
+    Verify { id_or_path: String },
+    /// List artifacts and optionally rehash stored bytes
+    Artifacts {
+        id_or_path: String,
+        #[arg(long)]
+        verify: bool,
+    },
+    /// Show measurement records and quality/not_measured metadata
+    Measurements {
+        id_or_path: String,
+        #[arg(long)]
+        test: Option<String>,
+    },
+    /// Protect one bundle from automatic prune
+    Pin {
+        id_or_path: String,
+        #[arg(long)]
+        reason: String,
+        #[arg(long)]
+        until: Option<String>,
+    },
+    /// Remove a retention pin
+    Unpin { id_or_path: String },
+    /// Prune evidence beyond retention (pins/composites/pending-cleanup protected)
+    Prune {
+        #[arg(long, value_parser = ["all", "run", "twin", "shadow", "bare", "composite", "legacy"])]
+        kind: Option<String>,
+        #[arg(long)]
+        keep: Option<usize>,
+        #[arg(long)]
+        keep_completed: Option<usize>,
+        #[arg(long)]
+        keep_failed: Option<usize>,
+        #[arg(long)]
+        older_than: Option<String>,
+        #[arg(long)]
+        max_bytes: Option<String>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        force: bool,
+    },
+    /// Export a deterministic redacted evidence bundle (default) or legacy v1 JSON
     Export {
         id_or_path: String,
         #[arg(long)]
         out: PathBuf,
+        #[arg(long, value_parser = ["json", "bundle"])]
+        format: Option<String>,
+        #[arg(long)]
+        include_logs: bool,
+        #[arg(long)]
+        include_artifacts: bool,
+        #[arg(long)]
+        include_visual: bool,
         #[arg(long, default_value_t = 50)]
         include_events: usize,
     },
+    /// Import a redacted export archive as untrusted imported evidence
+    Import {
+        file: PathBuf,
+        #[arg(long)]
+        target: Option<PathBuf>,
+    },
 }
-
 #[derive(Subcommand)]
 enum ShadowCmd {
     /// Print the STAGE_SHADOW app contract environment and badge
@@ -1164,22 +1244,6 @@ fn load_approval_by_id(
             Err(stage_core::Error::Refused(vec![format!("approval request {id} not found")]).into())
         }
     }
-}
-
-fn format_evidence_line(summary: &EvidenceSummary) -> String {
-    format!(
-        "{:<9} {:<44} stamp={} rc={} console={} overall={} {}",
-        summary.kind,
-        summary.id,
-        summary.stamp,
-        summary
-            .rc
-            .map(|value| value.to_string())
-            .unwrap_or_else(|| String::from("-")),
-        summary.console_verdict.as_deref().unwrap_or("-"),
-        summary.overall.as_deref().unwrap_or("-"),
-        summary.path.display(),
-    )
 }
 
 fn record_event(
@@ -2071,12 +2135,313 @@ fn cmd_test(cli: &Cli, args: TestArgs<'_>) -> Result<i32> {
     }
 }
 
+fn emit_local_evidence_result(
+    cli: &Cli,
+    operation: &str,
+    mode: Option<String>,
+    result: std::result::Result<Value, StageError>,
+) -> i32 {
+    let ctx = deterministic_ctx(operation, mode);
+    let envelope = match result {
+        Ok(value) => ErrorEnvelope::success(ctx, value, CleanupReport::not_required()),
+        Err(error) => ErrorEnvelope::failure(
+            ctx,
+            vec![error],
+            CleanupReport::not_required(),
+            PartialState::none(),
+        ),
+    };
+    print_envelope(cli, &envelope, |value| {
+        serde_json::to_string_pretty(value).unwrap_or_default()
+    })
+}
+
+fn cmd_evidence(cli: &Cli, action: &EvidenceCmd, config_path: Option<&Path>) -> Result<i32> {
+    let config_file = config_path
+        .map(Path::to_path_buf)
+        .unwrap_or_else(stage_platform::config::default_path);
+    let evidence_root = if config_file.is_file() {
+        stage_platform::config::load(Some(&config_file))
+            .map(|cfg| cfg.evidence_root())
+            .unwrap_or_else(|_| stage_engine::roots::EngineRoots::from_env().evidence_root)
+    } else {
+        stage_engine::roots::EngineRoots::from_env().evidence_root
+    };
+    let now_unix = now().max(0) as u64;
+    let operation = match action {
+        EvidenceCmd::List { .. } => "stage.evidence.list",
+        EvidenceCmd::Show { .. } => "stage.evidence.show",
+        EvidenceCmd::Verify { .. } => "stage.evidence.verify",
+        EvidenceCmd::Artifacts { .. } => "stage.evidence.artifacts",
+        EvidenceCmd::Measurements { .. } => "stage.evidence.measurements",
+        EvidenceCmd::Pin { .. } => "stage.evidence.pin",
+        EvidenceCmd::Unpin { .. } => "stage.evidence.unpin",
+        EvidenceCmd::Prune { .. } => "stage.evidence.prune",
+        EvidenceCmd::Export { .. } => "stage.evidence.export",
+        EvidenceCmd::Import { .. } => "stage.evidence.import",
+    };
+    let result = match action {
+        EvidenceCmd::List {
+            kind,
+            mode,
+            result,
+            since,
+            limit,
+            cursor,
+        } => (|| -> std::result::Result<Value, StageError> {
+            let parsed_mode = match mode.as_deref() {
+                Some(text) => Some(stage_core::evidence_ops::parse_mode_filter(text)?),
+                None => None,
+            };
+            let parsed_result = match result.as_deref() {
+                Some(text) => Some(stage_core::evidence_ops::parse_result_filter(text)?),
+                None => None,
+            };
+            let since_unix = match since.as_deref() {
+                Some(text) => Some(stage_core::evidence_ops::parse_since(text)?),
+                None => None,
+            };
+            let query = stage_core::evidence_ops::EvidenceQuery {
+                kind: if kind == "all" {
+                    None
+                } else {
+                    Some(kind.clone())
+                },
+                mode: parsed_mode,
+                result: parsed_result,
+                since_unix,
+                limit: *limit,
+                cursor: cursor.clone(),
+            };
+            stage_core::evidence_ops::list_evidence(&evidence_root, &query)
+        })(),
+        EvidenceCmd::Show {
+            id_or_path,
+            section,
+        } => stage_core::evidence_ops::show_evidence(&evidence_root, id_or_path, section),
+        EvidenceCmd::Verify { id_or_path } => {
+            stage_core::evidence_ops::verify_evidence(&evidence_root, id_or_path)
+        }
+        EvidenceCmd::Artifacts { id_or_path, verify } => {
+            stage_core::evidence_ops::artifact_evidence(&evidence_root, id_or_path, *verify)
+        }
+        EvidenceCmd::Measurements { id_or_path, test } => {
+            stage_core::evidence_ops::measurement_evidence(
+                &evidence_root,
+                id_or_path,
+                test.as_deref(),
+            )
+        }
+        EvidenceCmd::Pin {
+            id_or_path,
+            reason,
+            until,
+        } => stage_core::evidence_ops::pin_evidence(
+            &evidence_root,
+            id_or_path,
+            reason,
+            until.as_deref(),
+            now_unix,
+        ),
+        EvidenceCmd::Unpin { id_or_path } => {
+            stage_core::evidence_ops::unpin_evidence(&evidence_root, id_or_path)
+        }
+        EvidenceCmd::Prune {
+            kind,
+            keep,
+            keep_completed,
+            keep_failed,
+            older_than,
+            max_bytes,
+            dry_run,
+            force,
+        } => (|| -> std::result::Result<Value, StageError> {
+            let max_age_secs = match older_than.as_deref() {
+                Some(text) => Some(stage_core::evidence_ops::parse_duration_secs(text)?),
+                None => None,
+            };
+            let max_bytes = match max_bytes.as_deref() {
+                Some(text) => Some(stage_core::evidence_ops::parse_bytes(text)?),
+                None => None,
+            };
+            let options = stage_core::evidence_ops::PruneOptions {
+                kind: kind.clone(),
+                keep_completed: keep_completed.or(*keep),
+                keep_failed: keep_failed.or(*keep),
+                max_age_secs,
+                max_bytes,
+                dry_run: *dry_run,
+                force: *force,
+            };
+            stage_core::evidence_ops::prune_evidence(&evidence_root, &options, now_unix)
+        })(),
+        EvidenceCmd::Export {
+            id_or_path,
+            out,
+            format,
+            include_logs,
+            include_artifacts,
+            include_visual,
+            include_events,
+        } => (|| -> std::result::Result<Value, StageError> {
+            let redactor = cli_redactor();
+            let format = match format.as_deref() {
+                Some(value) => value.to_owned(),
+                None => {
+                    match stage_core::evidence_ops::resolve_bundle(&evidence_root, id_or_path) {
+                        Ok(stage_core::evidence_ops::ResolvedBundle::Legacy { .. }) => {
+                            String::from("json")
+                        }
+                        _ => String::from("bundle"),
+                    }
+                }
+            };
+            if format == "json" {
+                let config_file = config_path
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(stage_platform::config::default_path);
+                if config_file.is_file() {
+                    if let Ok(cfg) = stage_platform::config::load(Some(&config_file)) {
+                        let bundle =
+                            build_export_bundle(&cfg, id_or_path, *include_events, now_unix)
+                                .map_err(|error| {
+                                    StageError::new(
+                                        ErrorCode::ConfigBundleMissing,
+                                        Phase::Report,
+                                        format!("{error:#}"),
+                                    )
+                                })?;
+                        write_export_bundle(out, &bundle).map_err(|error| {
+                            StageError::new(
+                                ErrorCode::HostIoError,
+                                Phase::Report,
+                                format!("{error:#}"),
+                            )
+                        })?;
+                        return Ok(json!({
+                            "schema_version": 1,
+                            "format": "json",
+                            "written": true,
+                            "redacted": true,
+                            "export": bundle,
+                        }));
+                    }
+                }
+                let resolved =
+                    stage_core::evidence_ops::resolve_bundle(&evidence_root, id_or_path)?;
+                let verdict_value = match resolved {
+                    stage_core::evidence_ops::ResolvedBundle::V2 { verified, .. } => {
+                        serde_json::to_value(&verified.verdict).unwrap_or(Value::Null)
+                    }
+                    stage_core::evidence_ops::ResolvedBundle::Legacy { verdict, .. } => verdict,
+                };
+                let export = json!({
+                    "schema_version": 1,
+                    "kind": "stage.evidence.export",
+                    "exported_at_unix": now_unix,
+                    "source_run_id": id_or_path,
+                    "artifact": redactor.scrub_value(&verdict_value),
+                    "redacted": true,
+                    "rules_version": stage_core::redact::REDACTION_RULES_VERSION,
+                });
+                let mut text = serde_json::to_string_pretty(&export).map_err(|error| {
+                    StageError::new(
+                        ErrorCode::HarnessInternalError,
+                        Phase::Report,
+                        format!("export json: {error}"),
+                    )
+                })?;
+                text.push('\n');
+                stage_core::evidence_v2::write_output_file(out, text.as_bytes())?;
+                return Ok(json!({
+                    "schema_version": 1,
+                    "format": "json",
+                    "written": true,
+                    "redacted": true,
+                    "export": export,
+                }));
+            }
+            if format != "bundle" {
+                return Err(StageError::new(
+                    ErrorCode::RequestInvalid,
+                    Phase::Parse,
+                    format!("unsupported export format '{format}'"),
+                ));
+            }
+            let options = stage_core::evidence_archive::ExportOptions {
+                format: stage_core::evidence_archive::ExportFormat::Bundle,
+                include_logs: *include_logs,
+                include_artifacts: *include_artifacts,
+                include_visual: *include_visual,
+                include_events: *include_events,
+            };
+            let export = stage_core::evidence_archive::write_export_file(
+                &evidence_root,
+                id_or_path,
+                out,
+                &options,
+                &redactor,
+                now_unix,
+            )?;
+            let bytes = std::fs::metadata(out).map(|meta| meta.len()).unwrap_or(0);
+            Ok(json!({
+                "schema_version": 2,
+                "format": "bundle",
+                "run_id": id_or_path,
+                "export_id": export.get("export_id"),
+                "written": true,
+                "redacted": true,
+                "bytes": bytes,
+                "selection": {
+                    "include_logs": include_logs,
+                    "include_artifacts": include_artifacts,
+                    "include_visual": include_visual,
+                    "include_events": include_events,
+                },
+                "export": export,
+            }))
+        })(),
+        EvidenceCmd::Import { file, target } => (|| -> std::result::Result<Value, StageError> {
+            let cwd = std::env::current_dir().map_err(|error| {
+                StageError::new(
+                    ErrorCode::HostIoError,
+                    Phase::Parse,
+                    format!("cwd: {error}"),
+                )
+            })?;
+            let file_path = if file.is_absolute() {
+                file.clone()
+            } else {
+                cwd.join(file)
+            };
+            let target_root = match target {
+                Some(target) if target.is_absolute() => target.clone(),
+                Some(target) => cwd.join(target),
+                None => evidence_root.clone(),
+            };
+            let redactor = cli_redactor();
+            stage_core::evidence_archive::import_evidence_archive(
+                &target_root,
+                &file_path,
+                &redactor,
+                now_unix,
+            )
+        })(),
+    };
+    Ok(emit_local_evidence_result(cli, operation, None, result))
+}
+#[allow(clippy::too_many_arguments)]
 fn cmd_doctor(
     cli: &Cli,
     config_path: Option<&Path>,
     offline: bool,
+    online: bool,
+    deep: bool,
     mode_arg: Option<&str>,
+    bundle_out: Option<&Path>,
+    fix: bool,
 ) -> Result<i32> {
+    let offline = offline && !online;
     let parsed_mode = match mode_arg {
         Some(text) => match parse_mode_arg(text, "/mode") {
             Ok(mode) => Some(mode),
@@ -2621,10 +2986,528 @@ fn cmd_doctor(
         }
     }
 
+    let evidence_root = loaded_config
+        .as_ref()
+        .map(|cfg| cfg.evidence_root())
+        .unwrap_or_else(|| stage_engine::roots::EngineRoots::from_env().evidence_root);
+    let state_root = stage_engine::roots::EngineRoots::from_env().state_root;
+    let now_unix = now().max(0) as u64;
+    // Lockfile consistency and provenance summary.
+    match discover_manifest(None).and_then(stage_project::load_discovered) {
+        Ok(loaded) => match stage_project::build_plan(&loaded, &PlanOptions::default()) {
+            Ok(outcome) => match outcome.plan.lock.status {
+                stage_core::stagefile::LockStatus::Current => checks.push(
+                    DoctorCheck::pass(
+                        "lockfile",
+                        "lockfile",
+                        "Stagefile.lock matches the manifest, files and plan hash",
+                    )
+                    .with_details(json!({
+                        "status": "current",
+                        "plan_hash": outcome.plan.plan_hash,
+                        "lockfile_sha256": outcome.plan.lock.sha256,
+                    })),
+                ),
+                stage_core::stagefile::LockStatus::Missing => {
+                    checks.push(DoctorCheck::warn_summary(
+                        "lockfile",
+                        "lockfile",
+                        Some(ErrorCode::ConfigLockMissing),
+                        "Stagefile.lock is missing; plan has not been pinned",
+                        Some("Run `stage lock` to pin manifest/file hashes and plan_hash."),
+                    ))
+                }
+                stage_core::stagefile::LockStatus::Stale => checks.push(DoctorCheck::fail_summary(
+                    "lockfile",
+                    "lockfile",
+                    ErrorCode::ConfigPlanStale,
+                    "Stagefile.lock is stale relative to the Stagefile or inputs",
+                    "Re-plan and run `stage lock` before running tests.",
+                )),
+            },
+            Err(error) => checks.push(DoctorCheck::warn(
+                "lockfile",
+                "lockfile",
+                Some(
+                    error
+                        .errors
+                        .first()
+                        .map(|item| item.code)
+                        .unwrap_or(ErrorCode::ConfigStagefileInvalid),
+                ),
+                "plan could not be built for lockfile verification",
+                None,
+            )),
+        },
+        Err(_) => checks.push(DoctorCheck::not_checked(
+            "lockfile",
+            "lockfile",
+            "lockfile/provenance consistency not checked without a valid manifest",
+        )),
+    }
+    match stage_core::evidence_v2::list_bundles(&evidence_root) {
+        Ok(bundles) => {
+            let unverified = bundles.iter().filter(|item| !item.verified).count();
+            if unverified == 0 {
+                checks.push(
+                    DoctorCheck::pass(
+                        "evidence.integrity",
+                        "evidence",
+                        format!(
+                            "{} sealed evidence bundle(s) passed integrity verification",
+                            bundles.len()
+                        ),
+                    )
+                    .with_details(json!({"bundles": bundles.len()})),
+                );
+            } else {
+                checks.push(DoctorCheck::fail_summary(
+                    "evidence.integrity",
+                    "evidence",
+                    ErrorCode::HarnessEvidenceIntegrityFailed,
+                    format!("{unverified} evidence bundle(s) failed verification"),
+                    "Restore corrupted evidence from a trusted copy; do not treat invalid bundles as trusted.",
+                ));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fn collect_lax(path: &Path, lax: &mut Vec<String>) {
+                    let Ok(meta) = std::fs::symlink_metadata(path) else {
+                        return;
+                    };
+                    let mode = meta.permissions().mode() & 0o777;
+                    if mode & 0o077 != 0 {
+                        lax.push(format!(
+                            "{} mode={mode:o}",
+                            path.file_name()
+                                .map(|name| name.to_string_lossy())
+                                .unwrap_or_default()
+                        ));
+                    }
+                    if meta.is_dir() {
+                        if let Ok(entries) = std::fs::read_dir(path) {
+                            for entry in entries.flatten() {
+                                collect_lax(&entry.path(), lax);
+                            }
+                        }
+                    }
+                }
+                let mut lax = Vec::new();
+                for summary in &bundles {
+                    collect_lax(&summary.path, &mut lax);
+                }
+                if lax.is_empty() {
+                    checks.push(DoctorCheck::pass(
+                        "evidence.permissions",
+                        "evidence",
+                        "evidence root and sealed bundles are private where present",
+                    ));
+                } else {
+                    checks.push(DoctorCheck::fail_summary(
+                        "evidence.permissions",
+                        "evidence",
+                        ErrorCode::HarnessEvidenceIntegrityFailed,
+                        format!("evidence permissions are too broad: {}", lax.join(", ")),
+                        "Set evidence directories to 0700 and files to 0600.",
+                    ));
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                checks.push(DoctorCheck::pass(
+                    "evidence.permissions",
+                    "evidence",
+                    "evidence permissions checked on POSIX hosts",
+                ));
+            }
+        }
+        Err(error) => checks.push(DoctorCheck::fail_summary(
+            "evidence.integrity",
+            "evidence",
+            error.code,
+            error.message,
+            "Inspect the evidence root for malformed entries.",
+        )),
+    }
+    match stage_platform::disk::free_bytes(&evidence_root) {
+        Some(free) if free < 100 * 1024 * 1024 => checks.push(
+            DoctorCheck::fail_summary(
+                "evidence.free_space",
+                "evidence",
+                ErrorCode::HostDiskPressure,
+                "critical free disk space below evidence root (<100 MiB)",
+                "Free disk space before running tests or archiving evidence.",
+            )
+            .with_details(json!({"free_space_bucket": "critical", "threshold_mib": 100})),
+        ),
+        Some(free) if free < 1024 * 1024 * 1024 => checks.push(
+            DoctorCheck::warn(
+                "evidence.free_space",
+                "evidence",
+                Some(ErrorCode::HostDiskPressure),
+                "low free disk space below evidence root (<1 GiB)",
+                None,
+            )
+            .with_details(json!({"free_space_bucket": "low", "threshold_mib": 1024})),
+        ),
+        Some(_) => checks.push(
+            DoctorCheck::pass(
+                "evidence.free_space",
+                "evidence",
+                "sufficient free disk space below evidence root (>=1 GiB)",
+            )
+            .with_details(json!({"free_space_bucket": "ok", "threshold_mib": 1024})),
+        ),
+        None => checks.push(DoctorCheck::not_checked(
+            "evidence.free_space",
+            "evidence",
+            "filesystem free-space probe unavailable",
+        )),
+    }
+    let staging = stage_core::evidence_ops::stale_staging_dirs(
+        &evidence_root,
+        now_unix,
+        stage_core::evidence_ops::RETENTION_STAGING_GRACE_SECS,
+    );
+    let stale_staging = staging
+        .iter()
+        .filter(|item| item.get("stale").and_then(Value::as_bool) == Some(true))
+        .count();
+    if stale_staging > 0 {
+        checks.push(
+            DoctorCheck::fail_summary(
+                "evidence.staging",
+                "evidence",
+                ErrorCode::DaemonStateStale,
+                format!("{stale_staging} stale staging run(s) require crash recovery"),
+                "Start or restart staged (or run `stage test`) so stale staging is recovered as incomplete evidence.",
+            )
+            .with_details(json!({"staging": staging})),
+        );
+    } else {
+        checks.push(
+            DoctorCheck::pass(
+                "evidence.staging",
+                "evidence",
+                if staging.is_empty() {
+                    "no staging entries present"
+                } else {
+                    "staging entries are fresh and owned"
+                },
+            )
+            .with_details(json!({"staging": staging})),
+        );
+    }
+    match stage_platform::events_v2::EventLog::new(evidence_root.clone())
+        .validate_all()
+        .and_then(|()| {
+            stage_platform::events_v2::EventLog::new(evidence_root.clone()).read_after(
+                None,
+                &stage_platform::events_v2::EventFilter::default(),
+                Some(1),
+                200,
+            )
+        }) {
+        Ok(page) => checks.push(
+            DoctorCheck::pass(
+                "events.retention",
+                "events",
+                format!(
+                    "event seq monotonic through {}; retained_from_seq={}",
+                    page.next_seq, page.retained_from_seq,
+                ),
+            )
+            .with_details(json!({
+                "next_seq": page.next_seq,
+                "retained_from_seq": page.retained_from_seq,
+            })),
+        ),
+        Err(error) => checks.push(DoctorCheck::fail_summary(
+            "events.retention",
+            "events",
+            error.code,
+            error.message,
+            "Inspect the events log and state file for corruption.",
+        )),
+    }
+    let daemon_log_path = state_root.join("logs").join("daemon.ndjson");
+    let daemon_logs = stage_core::evidence_ops::read_ndjson_tail(&daemon_log_path, 50);
+    match daemon_logs {
+        Ok(lines) if daemon_log_path.exists() => checks.push(
+            DoctorCheck::pass(
+                "daemon.logs",
+                "daemon",
+                format!("daemon log readable ({} recent line(s))", lines.len()),
+            )
+            .with_details(json!({"path": "logs/daemon.ndjson", "lines": lines.len()})),
+        ),
+        Ok(_) => checks.push(DoctorCheck::not_checked(
+            "daemon.logs",
+            "daemon",
+            "no daemon log file present yet",
+        )),
+        Err(error) => checks.push(DoctorCheck::fail_summary(
+            "daemon.logs",
+            "daemon",
+            error.code,
+            error.message,
+            "Inspect the daemon log permissions.",
+        )),
+    }
+    let health_path = state_root.join("health.json");
+    match std::fs::read_to_string(&health_path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+    {
+        Some(value) => {
+            let status = value
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            if status == "ok" {
+                checks.push(
+                    DoctorCheck::pass("daemon.health", "daemon", "daemon health snapshot is ok")
+                        .with_details(json!({"status": status, "last_event_seq": value.get("last_event_seq")})),
+                );
+            } else if status == "degraded" {
+                checks.push(
+                    DoctorCheck::warn(
+                        "daemon.health",
+                        "daemon",
+                        Some(ErrorCode::DaemonRecoveryRequired),
+                        "daemon health snapshot is degraded",
+                        None,
+                    )
+                    .with_details(json!({"status": status})),
+                );
+            } else {
+                checks.push(
+                    DoctorCheck::fail_summary(
+                        "daemon.health",
+                        "daemon",
+                        ErrorCode::DaemonRecoveryRequired,
+                        format!("daemon health snapshot is {status}"),
+                        "Run `stage doctor --json` and inspect the daemon health checks.",
+                    )
+                    .with_details(json!({"status": status})),
+                );
+            }
+        }
+        None => checks.push(DoctorCheck::not_checked(
+            "daemon.health",
+            "daemon",
+            "no daemon health snapshot present",
+        )),
+    }
+    checks.push(
+        DoctorCheck::pass(
+            "mode.capabilities",
+            "mode",
+            "mode capability catalog evaluated from observed host facts",
+        )
+        .with_details(json!({
+            "catalog_version": mode_contract::CAPABILITY_CATALOG_VERSION,
+            "modes": modes_report.modes.iter().map(|entry| json!({
+                "mode": entry.id.as_str(),
+                "status": entry.status.as_str(),
+                "available": entry.available,
+            })).collect::<Vec<_>>(),
+        })),
+    );
+    let probe_facts_sip = probe_facts.sip_posture.value().copied();
+    if offline {
+        checks.push(DoctorCheck::not_checked(
+            "sip.posture",
+            "mode",
+            "offline: SIP posture probe not run",
+        ));
+    } else if let Some(posture) = probe_facts_sip {
+        checks.push(
+            DoctorCheck::pass(
+                "sip.posture",
+                "mode",
+                format!("observed SIP posture: {}", posture.as_str()),
+            )
+            .with_details(json!({"posture": posture.as_str()})),
+        );
+    } else {
+        checks.push(DoctorCheck::not_checked(
+            "sip.posture",
+            "mode",
+            "SIP posture probe unavailable on this host",
+        ));
+    }
+    if parsed_mode == Some(ModeId::Bare) {
+        if offline || probe_facts_sip.is_none() {
+            checks.push(DoctorCheck::not_checked(
+                "bare.sip_posture",
+                "mode",
+                "Bare SIP posture validation requires live macOS host facts",
+            ));
+        } else if probe_facts_sip == Some(SipPosture::CustomWithoutFs) {
+            checks.push(DoctorCheck::pass(
+                "bare.sip_posture",
+                "mode",
+                "Bare SIP posture is custom_without_fs",
+            ));
+        } else {
+            checks.push(
+                DoctorCheck::fail(
+                    "bare.sip_posture",
+                    "mode",
+                    ErrorCode::CapabilitySipPostureMismatch,
+                    "Bare requires SIP with filesystem protections disabled",
+                    Remediation::for_code(
+                        ErrorCode::CapabilitySipPostureMismatch,
+                        stage_core::sip::SIP_RECOVERY_INSTRUCTION,
+                    )
+                    .do_not("change SIP through Stage automatically"),
+                )
+                .with_details(json!({"observed": probe_facts_sip})),
+            );
+        }
+        checks.push(DoctorCheck::not_checked(
+            "bare.login_quorum",
+            "mode",
+            "protected login-quorum profile validation requires the macOS login session",
+        ));
+    } else {
+        checks.push(DoctorCheck::not_checked(
+            "bare.sip_posture",
+            "mode",
+            "Bare not selected; SIP posture check not run",
+        ));
+        checks.push(DoctorCheck::not_checked(
+            "bare.login_quorum",
+            "mode",
+            "protected login-quorum profile validation requires the macOS login session",
+        ));
+    }
+    for (id, category, message) in [
+        (
+            "guard.restore",
+            "security",
+            "restore-guard state probe requires the macOS Stage guard",
+        ),
+        (
+            "display.probe",
+            "display",
+            "display/panel probe requires the macOS host display",
+        ),
+        (
+            "identity.signing",
+            "identity",
+            "local self-signed signing identity probe requires macOS keychain access",
+        ),
+        (
+            "tcc.grants",
+            "tcc",
+            "TCC grant state probe requires the macOS stage session",
+        ),
+        (
+            "helper.install",
+            "helper",
+            "stage-helper install/signature probe requires the macOS helper boundary",
+        ),
+    ] {
+        checks.push(DoctorCheck::not_checked(id, category, message));
+    }
+    let failed_runs = stage_core::evidence_ops::latest_failed_runs(&evidence_root, 10);
+    if failed_runs.is_empty() {
+        checks.push(DoctorCheck::pass(
+            "runs.recent_failed",
+            "runs",
+            "no recent failed/error/incomplete runs",
+        ));
+    } else {
+        checks.push(
+            DoctorCheck::warn(
+                "runs.recent_failed",
+                "runs",
+                Some(ErrorCode::TestAssertionFailed),
+                format!(
+                    "{} recent failed/error/incomplete run(s)",
+                    failed_runs.len()
+                ),
+                None,
+            )
+            .with_details(json!({"runs": failed_runs})),
+        );
+    }
+    let mut fixes = Vec::new();
+    if fix {
+        match stage_core::evidence_ops::safe_user_scope_fixes(&evidence_root, now_unix) {
+            Ok(applied) => {
+                fixes = applied.clone();
+                checks.push(
+                    DoctorCheck::pass(
+                        "fix.apply",
+                        "fix",
+                        format!("{} safe user-scope repair(s) applied", applied.len()),
+                    )
+                    .with_details(json!({"fixes": applied})),
+                );
+            }
+            Err(error) => checks.push(DoctorCheck::fail_summary(
+                "fix.apply",
+                "fix",
+                error.code,
+                error.message,
+                "Inspect evidence root permissions and retry `stage doctor --fix`.",
+            )),
+        }
+    }
     let report = DoctorReport::new(offline, parsed_mode, checks);
     let errors = report.failing_errors(0);
     let warnings = report.warning_errors(0);
-    let result = report.to_value();
+    let mut result = report.to_value();
+    let report_for_bundle = result.clone();
+    if let Some(object) = result.as_object_mut() {
+        if !fixes.is_empty() {
+            object.insert(String::from("fixes"), json!(fixes));
+        }
+        object.insert(String::from("deep"), json!(deep));
+        if let Some(out) = bundle_out {
+            let redactor = cli_redactor();
+            let log_tail = stage_core::evidence_ops::read_ndjson_tail(&daemon_log_path, 50)
+                .unwrap_or_default();
+            let stable_timestamp =
+                stage_core::evidence_ops::deterministic_evidence_timestamp(&evidence_root);
+            let (entries, redacted_fields) = stage_core::evidence_ops::doctor_bundle_entries(
+                &report_for_bundle,
+                &redactor,
+                stable_timestamp,
+                log_tail,
+            )
+            .map_err(|error| anyhow!(error.message))?;
+            let target = if out.to_string_lossy().ends_with('/') || out.is_dir() {
+                out.join("doctor.stage-diag.tar.gz")
+            } else {
+                out.to_path_buf()
+            };
+            let bytes = stage_core::evidence_archive::write_diagnostic_archive(&target, entries)
+                .map_err(|error| anyhow!(error.message))?;
+            let pruned = stage_core::evidence_ops::prune_doctor_bundles(
+                &evidence_root,
+                stage_core::evidence_ops::RETENTION_DOCTOR_BUNDLES,
+            )
+            .map_err(|error| anyhow!(error.message))?;
+            object.insert(
+                String::from("bundle"),
+                json!({
+                    "path": target.to_string_lossy(),
+                    "bytes": bytes,
+                    "deterministic": true,
+                    "redacted": true,
+                    "redacted_fields": redacted_fields,
+                    "rules_version": stage_core::redact::REDACTION_RULES_VERSION,
+                    "excludes": ["visual-artifacts", "raw-logs", "secrets"],
+                    "trimmed_doctor_bundles": pruned,
+                }),
+            );
+        }
+    }
     let ctx = deterministic_ctx("stage.doctor", parsed_mode.map(|mode| mode.to_string()));
     let envelope = if errors.is_empty() {
         ErrorEnvelope::success_with(
@@ -3461,21 +4344,54 @@ fn try_daemon_command(cli: &Cli) -> Result<Option<i32>> {
                 )
             })))
         }
-        Cmd::Doctor { offline, mode } => {
+        Cmd::Doctor {
+            offline,
+            online,
+            deep,
+            mode,
+            bundle,
+            fix,
+        } => {
             let mut params = serde_json::Map::new();
-            params.insert(String::from("offline"), json!(offline));
+            params.insert(String::from("offline"), json!(*offline));
+            params.insert(String::from("online"), json!(*online));
+            params.insert(String::from("deep"), json!(*deep));
+            params.insert(String::from("fix"), json!(*fix));
             if let Some(mode) = mode {
                 params.insert(String::from("mode"), json!(mode));
             }
+            if let Some(path) = bundle {
+                let resolved = if path.is_absolute() {
+                    path.clone()
+                } else {
+                    std::env::current_dir()?.join(path)
+                };
+                params.insert(
+                    String::from("bundle"),
+                    json!(resolved.to_string_lossy().into_owned()),
+                );
+            }
             let value = client.call("doctor", Value::Object(params));
             Ok(Some(print_daemon_response(cli, value, |result| {
-                format!(
-                    "doctor: {}",
-                    result["overall"]
-                        .as_str()
-                        .or(result["status"].as_str())
-                        .unwrap_or("reported")
-                )
+                result["checks"]
+                    .as_array()
+                    .map(|checks| {
+                        checks
+                            .iter()
+                            .map(|check| {
+                                format!(
+                                    "{:<24} {:<10} {}",
+                                    check["id"].as_str().unwrap_or("?"),
+                                    check["status"].as_str().unwrap_or("?"),
+                                    check["message"].as_str().unwrap_or("")
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    })
+                    .unwrap_or_else(|| {
+                        format!("doctor: {}", result["kind"].as_str().unwrap_or("reported"))
+                    })
             })))
         }
         Cmd::Test {
@@ -3636,32 +4552,95 @@ fn try_daemon_command(cli: &Cli) -> Result<Option<i32>> {
             })))
         }
         Cmd::Logs {
+            component,
             run_id,
             stage,
+            test,
+            format,
+            follow,
             limit,
         } => {
             let mut params = serde_json::Map::new();
+            if let Some(component) = component {
+                params.insert(String::from("component"), json!(component));
+            }
             if let Some(run_id) = run_id {
                 params.insert(String::from("run_id"), json!(run_id));
             }
             if let Some(stage) = stage {
                 params.insert(String::from("stage"), json!(stage));
             }
+            if let Some(test) = test {
+                params.insert(String::from("test"), json!(test));
+            }
             if let Some(limit) = limit {
                 params.insert(String::from("limit"), json!(limit));
             }
+            if let Some(format) = format {
+                params.insert(String::from("format"), json!(format));
+            }
+            if *follow {
+                params.insert(String::from("follow"), json!(true));
+            }
             let value = client.call("logs.tail", Value::Object(params));
+            if format.as_deref() == Some("ndjson") {
+                let redactor = cli_redactor();
+                let value = redact_envelope_value(&redactor, value);
+                let exit = daemon_envelope_exit(&value);
+                if let Some(lines) = value
+                    .get("result")
+                    .and_then(|result| result.get("lines"))
+                    .and_then(Value::as_array)
+                {
+                    for line in lines {
+                        println!("{}", serde_json::to_string(line).unwrap_or_default());
+                    }
+                } else if value.get("ok").and_then(Value::as_bool) != Some(true) {
+                    eprintln!("{}", serde_json::to_string(&value).unwrap_or_default());
+                }
+                return Ok(Some(exit));
+            }
             Ok(Some(print_daemon_response(cli, value, |result| {
                 result["lines"]
                     .as_array()
                     .map(|lines| {
                         lines
                             .iter()
-                            .map(|line| line["message"].as_str().unwrap_or("").to_owned())
+                            .map(|line| {
+                                line["message"]
+                                    .as_str()
+                                    .map(str::to_owned)
+                                    .unwrap_or_else(|| {
+                                        serde_json::to_string(line).unwrap_or_default()
+                                    })
+                            })
                             .collect::<Vec<_>>()
                             .join("\n")
                     })
                     .unwrap_or_default()
+            })))
+        }
+        Cmd::Metrics => {
+            let value = client.call("daemon.metrics", json!({}));
+            Ok(Some(print_daemon_response(cli, value, |result| {
+                format!(
+                    "metrics: runs={} evidence_runs={} local_only={}",
+                    result["counters"]
+                        .as_array()
+                        .and_then(|items| items
+                            .iter()
+                            .find(|item| item["name"] == "stage.runs.total"))
+                        .and_then(|item| item["value"].as_u64())
+                        .unwrap_or(0),
+                    result["gauges"]
+                        .as_array()
+                        .and_then(|items| items
+                            .iter()
+                            .find(|item| item["name"] == "stage.evidence.runs"))
+                        .and_then(|item| item["value"].as_u64())
+                        .unwrap_or(0),
+                    result["local_only"].as_bool().unwrap_or(true),
+                )
             })))
         }
         Cmd::Status { .. } => {
@@ -3823,19 +4802,129 @@ fn try_daemon_command(cli: &Cli) -> Result<Option<i32>> {
             })))
         }
         Cmd::Evidence { action } => match action {
-            EvidenceCmd::List { kind, limit } => {
+            EvidenceCmd::List {
+                kind,
+                mode,
+                result,
+                since,
+                limit,
+                cursor,
+            } => {
                 let mut params = serde_json::Map::new();
-                if kind != "all" && kind != "composite" {
-                    params.insert(String::from("mode"), json!(kind));
+                if kind != "all" {
+                    params.insert(String::from("kind"), json!(kind));
+                }
+                if let Some(mode) = mode {
+                    params.insert(String::from("mode"), json!(mode));
+                }
+                if let Some(result) = result {
+                    params.insert(String::from("result"), json!(result));
+                }
+                if let Some(since) = since {
+                    params.insert(String::from("since"), json!(since));
                 }
                 params.insert(String::from("limit"), json!(limit));
+                if let Some(cursor) = cursor {
+                    params.insert(String::from("cursor"), json!(cursor));
+                }
                 let value = client.call("evidence.list", Value::Object(params));
                 Ok(Some(print_daemon_response(cli, value, |result| {
                     serde_json::to_string_pretty(result).unwrap_or_default()
                 })))
             }
-            EvidenceCmd::Show { id_or_path } => {
-                let value = client.call("evidence.show", json!({"id": id_or_path}));
+            EvidenceCmd::Show {
+                id_or_path,
+                section,
+            } => {
+                let value = client.call(
+                    "evidence.show",
+                    json!({"id": id_or_path, "section": section}),
+                );
+                Ok(Some(print_daemon_response(cli, value, |result| {
+                    serde_json::to_string_pretty(result).unwrap_or_default()
+                })))
+            }
+            EvidenceCmd::Verify { id_or_path } => {
+                let value = client.call("evidence.verify", json!({"id": id_or_path}));
+                Ok(Some(print_daemon_response(cli, value, |result| {
+                    serde_json::to_string_pretty(result).unwrap_or_default()
+                })))
+            }
+            EvidenceCmd::Artifacts { id_or_path, verify } => {
+                let value = client.call(
+                    "evidence.artifacts",
+                    json!({"id": id_or_path, "verify": verify}),
+                );
+                Ok(Some(print_daemon_response(cli, value, |result| {
+                    serde_json::to_string_pretty(result).unwrap_or_default()
+                })))
+            }
+            EvidenceCmd::Measurements { id_or_path, test } => {
+                let mut params = serde_json::Map::new();
+                params.insert(String::from("id"), json!(id_or_path));
+                if let Some(test) = test {
+                    params.insert(String::from("test"), json!(test));
+                }
+                let value = client.call("evidence.measurements", Value::Object(params));
+                Ok(Some(print_daemon_response(cli, value, |result| {
+                    serde_json::to_string_pretty(result).unwrap_or_default()
+                })))
+            }
+            EvidenceCmd::Pin {
+                id_or_path,
+                reason,
+                until,
+            } => {
+                let mut params = serde_json::Map::new();
+                params.insert(String::from("id"), json!(id_or_path));
+                params.insert(String::from("reason"), json!(reason));
+                if let Some(until) = until {
+                    params.insert(String::from("until"), json!(until));
+                }
+                let value = client.call("evidence.pin", Value::Object(params));
+                Ok(Some(print_daemon_response(cli, value, |result| {
+                    serde_json::to_string_pretty(result).unwrap_or_default()
+                })))
+            }
+            EvidenceCmd::Unpin { id_or_path } => {
+                let value = client.call("evidence.unpin", json!({"id": id_or_path}));
+                Ok(Some(print_daemon_response(cli, value, |result| {
+                    serde_json::to_string_pretty(result).unwrap_or_default()
+                })))
+            }
+            EvidenceCmd::Prune {
+                kind,
+                keep,
+                keep_completed,
+                keep_failed,
+                older_than,
+                max_bytes,
+                dry_run,
+                force,
+            } => {
+                let mut params = serde_json::Map::new();
+                if let Some(kind) = kind {
+                    params.insert(String::from("kind"), json!(kind));
+                }
+                if let Some(keep) = keep {
+                    params.insert(String::from("keep"), json!(keep));
+                }
+                if let Some(keep) = keep_completed {
+                    params.insert(String::from("keep_completed"), json!(keep));
+                }
+                if let Some(keep) = keep_failed {
+                    params.insert(String::from("keep_failed"), json!(keep));
+                }
+                if let Some(older) = older_than {
+                    params.insert(String::from("older_than"), json!(older));
+                }
+                if let Some(bytes) = max_bytes {
+                    params.insert(String::from("max_bytes"), json!(bytes));
+                }
+                params.insert(String::from("dry_run"), json!(*dry_run));
+                params.insert(String::from("confirm"), json!(!*dry_run));
+                params.insert(String::from("force"), json!(*force));
+                let value = client.call("evidence.prune", Value::Object(params));
                 Ok(Some(print_daemon_response(cli, value, |result| {
                     serde_json::to_string_pretty(result).unwrap_or_default()
                 })))
@@ -3843,17 +4932,55 @@ fn try_daemon_command(cli: &Cli) -> Result<Option<i32>> {
             EvidenceCmd::Export {
                 id_or_path,
                 out,
-                include_events: _,
+                format,
+                include_logs,
+                include_artifacts,
+                include_visual,
+                include_events,
             } => {
-                let value = client.call(
-                    "evidence.export",
-                    json!({"id": id_or_path, "out": out.to_string_lossy()}),
-                );
+                let mut params = serde_json::Map::new();
+                params.insert(String::from("id"), json!(id_or_path));
+                params.insert(String::from("out"), json!(out.to_string_lossy()));
+                if let Some(format) = format {
+                    params.insert(String::from("format"), json!(format));
+                }
+                params.insert(String::from("include_logs"), json!(include_logs));
+                params.insert(String::from("include_artifacts"), json!(include_artifacts));
+                params.insert(String::from("include_visual"), json!(include_visual));
+                params.insert(String::from("include_events"), json!(include_events));
+                let value = client.call("evidence.export", Value::Object(params));
                 Ok(Some(print_daemon_response(cli, value, |result| {
                     serde_json::to_string_pretty(result).unwrap_or_default()
                 })))
             }
-            _ => Ok(None),
+            EvidenceCmd::Import { file, target } => {
+                let cwd = std::env::current_dir()?;
+                let file_path = if file.is_absolute() {
+                    file.clone()
+                } else {
+                    cwd.join(file)
+                };
+                let mut params = serde_json::Map::new();
+                params.insert(
+                    String::from("file"),
+                    json!(file_path.to_string_lossy().into_owned()),
+                );
+                if let Some(target) = target {
+                    let resolved = if target.is_absolute() {
+                        target.clone()
+                    } else {
+                        cwd.join(target)
+                    };
+                    params.insert(
+                        String::from("target"),
+                        json!(resolved.to_string_lossy().into_owned()),
+                    );
+                }
+                let value = client.call("evidence.import", Value::Object(params));
+                Ok(Some(print_daemon_response(cli, value, |result| {
+                    serde_json::to_string_pretty(result).unwrap_or_default()
+                })))
+            }
         },
         Cmd::Approvals { action } => match action {
             ApprovalsCmd::List { status, .. } => {
@@ -4005,11 +5132,108 @@ fn real_main(cli: &Cli) -> Result<i32> {
     if let Some(code) = try_daemon_command(cli)? {
         return Ok(code);
     }
+    if let Cmd::Evidence { action } = &cli.cmd {
+        return cmd_evidence(cli, action, cli.config.as_deref());
+    }
+    if matches!(cli.cmd, Cmd::Metrics) {
+        let error = StageError::new(
+            ErrorCode::DaemonUnavailable,
+            Phase::Preflight,
+            "daemon metrics require the local daemon (start staged)",
+        );
+        let envelope = failure_envelope("stage.metrics", None, vec![error], None);
+        return Ok(print_envelope(cli, &envelope, |_| String::new()));
+    }
+    if let Cmd::Logs {
+        component,
+        run_id,
+        stage,
+        test,
+        format,
+        follow: _,
+        limit,
+    } = &cli.cmd
+    {
+        let component = component.as_deref().unwrap_or("daemon");
+        if component == "daemon" {
+            let state_root = stage_engine::roots::EngineRoots::from_env().state_root;
+            let path = state_root.join("logs").join("daemon.ndjson");
+            let lines = stage_core::evidence_ops::read_ndjson_tail(&path, limit.unwrap_or(50))
+                .unwrap_or_default();
+            let ctx = deterministic_ctx("stage.logs", None);
+            let value = json!({
+                "schema_version": 1,
+                "component": "daemon",
+                "lines": lines,
+                "count": lines.len(),
+                "redacted": true,
+            });
+            let envelope = ErrorEnvelope::success(ctx, value, CleanupReport::not_required());
+            if format.as_deref() == Some("ndjson") {
+                let redactor = cli_redactor();
+                let redacted = redact_envelope_value(&redactor, envelope.to_json());
+                if let Some(lines) = redacted
+                    .get("result")
+                    .and_then(|result| result.get("lines"))
+                    .and_then(Value::as_array)
+                {
+                    for line in lines {
+                        println!("{}", serde_json::to_string(line).unwrap_or_default());
+                    }
+                }
+                return Ok(0);
+            }
+            return Ok(print_envelope(cli, &envelope, |value| {
+                value["lines"]
+                    .as_array()
+                    .map(|lines| {
+                        lines
+                            .iter()
+                            .map(|line| {
+                                line["message"]
+                                    .as_str()
+                                    .map(str::to_owned)
+                                    .unwrap_or_else(|| {
+                                        serde_json::to_string(line).unwrap_or_default()
+                                    })
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    })
+                    .unwrap_or_default()
+            }));
+        }
+        let _ = (run_id, stage, test);
+        let error = StageError::new(
+            ErrorCode::DaemonUnavailable,
+            Phase::Preflight,
+            "run logs require the local daemon",
+        );
+        let envelope = failure_envelope("stage.logs", None, vec![error], None);
+        return Ok(print_envelope(cli, &envelope, |_| String::new()));
+    }
     if let Cmd::Profile { action } = &cli.cmd {
         return cmd_profile(cli, action, cli.config.as_deref());
     }
-    if let Cmd::Doctor { offline, mode } = &cli.cmd {
-        return cmd_doctor(cli, cli.config.as_deref(), *offline, mode.as_deref());
+    if let Cmd::Doctor {
+        offline,
+        online,
+        deep,
+        mode,
+        bundle,
+        fix,
+    } = &cli.cmd
+    {
+        return cmd_doctor(
+            cli,
+            cli.config.as_deref(),
+            *offline,
+            *online,
+            *deep,
+            mode.as_deref(),
+            bundle.as_deref(),
+            *fix,
+        );
     }
     if let Cmd::Modes { mode } = &cli.cmd {
         return cmd_modes(cli, mode.as_deref());
@@ -4079,70 +5303,7 @@ fn real_main(cli: &Cli) -> Result<i32> {
         Cmd::Validate { .. } => bail!("validate command must be handled before loading config"),
         Cmd::Lock { .. } => bail!("lock command must be handled before loading config"),
         Cmd::Test { .. } => bail!("test command must be handled before loading config"),
-        Cmd::Evidence { action } => match action {
-            EvidenceCmd::List { kind, limit } => {
-                let filter = match kind.as_str() {
-                    "all" => None,
-                    "twin" => Some(EvidenceKind::Twin),
-                    "shadow" => Some(EvidenceKind::Shadow),
-                    "composite" => Some(EvidenceKind::Composite),
-                    other => bail!("unknown evidence kind: {other}"),
-                };
-                let summaries = list_evidence(&cfg, filter, Some(*limit))?;
-                let v = serde_json::to_value(&summaries)?;
-                out(cli, &v, || {
-                    summaries
-                        .iter()
-                        .map(format_evidence_line)
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                });
-                Ok(0)
-            }
-            EvidenceCmd::Show { id_or_path } => {
-                let value = read_evidence_verdict(&cfg, id_or_path).map_err(|e| anyhow!(e))?;
-                out(cli, &value, || {
-                    serde_json::to_string_pretty(&value).unwrap_or_default()
-                });
-                Ok(0)
-            }
-            EvidenceCmd::Prune { kind, keep } => {
-                let evidence_kind = match kind.as_str() {
-                    "twin" => EvidenceKind::Twin,
-                    "shadow" => EvidenceKind::Shadow,
-                    "composite" => EvidenceKind::Composite,
-                    other => bail!("unknown evidence kind: {other}"),
-                };
-                let pruned = Bundle::prune_kind(&cfg, evidence_kind, *keep)?;
-                let v = json!({
-                    "ok": true,
-                    "kind": evidence_kind,
-                    "keep": keep,
-                    "pruned": pruned,
-                });
-                out(cli, &v, || {
-                    format!("pruned {pruned} {evidence_kind} evidence entries (kept newest {keep})")
-                });
-                Ok(0)
-            }
-            EvidenceCmd::Export {
-                id_or_path,
-                out: out_path,
-                include_events,
-            } => {
-                let now_unix = now().max(0) as u64;
-                let bundle = build_export_bundle(&cfg, id_or_path, *include_events, now_unix)?;
-                write_export_bundle(out_path, &bundle)?;
-                out(cli, &bundle, || {
-                    format!(
-                        "exported {id_or_path} -> {} (schema_version=1, recent_events={})",
-                        out_path.display(),
-                        include_events
-                    )
-                });
-                Ok(0)
-            }
-        },
+        Cmd::Evidence { .. } => bail!("evidence command must be handled before loading config"),
         Cmd::Approvals { action } => {
             let path = approvals_path(&cfg);
             let now_unix = now().max(0) as u64;
@@ -4677,6 +5838,7 @@ fn real_main(cli: &Cli) -> Result<i32> {
         Cmd::Daemon { .. } => bail!("stage daemon alias is handled before command dispatch"),
         Cmd::Runs { .. } => bail!("runs command requires the local daemon"),
         Cmd::Logs { .. } => bail!("logs command requires the local daemon"),
+        Cmd::Metrics => bail!("metrics command requires the local daemon"),
         Cmd::Status { footprint: fp } => {
             let viewer = request(&cfg, &json!({"op":"status"}), Duration::from_secs(10))
                 .unwrap_or_else(|e| json!({"error": format!("{e:#}")}));
