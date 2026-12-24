@@ -36,12 +36,6 @@ struct Cli {
     /// Structured JSON output
     #[arg(long, global = true)]
     json: bool,
-    /// Console user account to refuse touching (default: probe read-only on macOS)
-    #[arg(long, global = true)]
-    console_account: Option<String>,
-    /// Console user uid to refuse touching (default: probe read-only on macOS)
-    #[arg(long, global = true)]
-    console_uid: Option<u32>,
     #[command(subcommand)]
     command: HelperCommand,
 }
@@ -109,6 +103,13 @@ enum HelperCommand {
     },
     /// Verify the stage account baseline label state
     VerifyBaseline {
+        #[arg(long)]
+        account: String,
+        #[arg(long)]
+        uid: u32,
+    },
+    /// Log out only the stage account GUI session (never the console user)
+    LogoutStageSession {
         #[arg(long)]
         account: String,
         #[arg(long)]
@@ -213,6 +214,10 @@ fn to_helper_op(command: &HelperCommand) -> HelperOp {
             uid: *uid,
         },
         HelperCommand::VerifyBaseline { account, uid } => HelperOp::VerifyBaseline {
+            account: account.clone(),
+            uid: *uid,
+        },
+        HelperCommand::LogoutStageSession { account, uid } => HelperOp::LogoutStageSession {
             account: account.clone(),
             uid: *uid,
         },
@@ -427,6 +432,18 @@ fn underlying_commands(op: &HelperOp) -> Vec<Vec<String>> {
                 format!("gui/{uid}"),
             ]));
         }
+        HelperOp::LogoutStageSession { uid, .. } => {
+            commands.push(os_argv(vec![
+                String::from("/bin/launchctl"),
+                String::from("bootout"),
+                format!("gui/{uid}"),
+            ]));
+            commands.push(os_argv(vec![
+                String::from("/bin/ps"),
+                String::from("-axo"),
+                String::from("uid=,comm="),
+            ]));
+        }
         HelperOp::ApplyFirewallRules {
             uid,
             allow_localhost_only,
@@ -524,6 +541,19 @@ pub fn validate_execution(op: &HelperOp, outputs: &[String]) -> Result<()> {
                     "stage account {account} uid mismatch: expected {uid}, found '{reported_uid}'"
                 ));
             }
+            let unique_id_observed = outputs
+                .get(1)
+                .map(|value| {
+                    value
+                        .lines()
+                        .any(|line| line.trim() == format!("UniqueID: {uid}"))
+                })
+                .unwrap_or(false);
+            if !unique_id_observed {
+                return Err(anyhow!(
+                    "stage account {account} directory-service UniqueID does not match {uid}"
+                ));
+            }
             if outputs
                 .get(2)
                 .map(|membership| {
@@ -545,6 +575,19 @@ pub fn validate_execution(op: &HelperOp, outputs: &[String]) -> Result<()> {
                 return Err(anyhow!(
                     "golden-home verification returned no observed paths for {golden_home_tag}"
                 ));
+            }
+        }
+        HelperOp::LogoutStageSession { uid, .. } => {
+            let processes = outputs.last().map(String::as_str).unwrap_or("");
+            for line in processes.lines() {
+                let mut parts = line.split_whitespace();
+                let line_uid = parts.next().and_then(|value| value.parse::<u32>().ok());
+                let comm = parts.collect::<Vec<_>>().join(" ");
+                if line_uid == Some(*uid) && comm.trim_end().ends_with("/loginwindow") {
+                    return Err(anyhow!(
+                        "stage session for uid {uid} is still present after logout"
+                    ));
+                }
             }
         }
         HelperOp::SnapshotBaseline { .. }
@@ -633,62 +676,16 @@ fn mutating_op(op: &HelperOp) -> bool {
             | HelperOp::ResetHomeFromGolden { .. }
             | HelperOp::ApplyFirewallRules { .. }
             | HelperOp::SeedTccApproval { .. }
+            | HelperOp::LogoutStageSession { .. }
     )
 }
 
-#[cfg(target_os = "macos")]
-fn parse_console_probe(uid_out: &str, account_out: &str) -> Option<ConsoleIdentity> {
-    let uid = uid_out.trim().parse::<u32>().ok()?;
-    let account = account_out.trim().trim_start_matches('_').to_owned();
-    if account.is_empty() || account == "root" || account == "loginwindow" {
-        return None;
-    }
-    Some(ConsoleIdentity { account, uid })
-}
-
-fn probe_console_identity() -> Option<ConsoleIdentity> {
-    #[cfg(target_os = "macos")]
-    {
-        let uid = ProcessCommand::new("/usr/bin/stat")
-            .args(["-f", "%u", "/dev/console"])
-            .output()
-            .ok()?;
-        let account = ProcessCommand::new("/usr/bin/stat")
-            .args(["-f", "%Su", "/dev/console"])
-            .output()
-            .ok()?;
-        if !uid.status.success() || !account.status.success() {
-            return None;
-        }
-        parse_console_probe(
-            &String::from_utf8_lossy(&uid.stdout),
-            &String::from_utf8_lossy(&account.stdout),
-        )
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        None
-    }
-}
-
-fn resolve_console_identity(cli: &Cli) -> Option<ConsoleIdentity> {
-    let probed = probe_console_identity();
-    let account = cli
-        .console_account
-        .clone()
-        .or_else(|| probed.as_ref().map(|item| item.account.clone()));
-    let uid = cli
-        .console_uid
-        .or_else(|| probed.as_ref().map(|item| item.uid));
-    match (account, uid) {
-        (Some(account), Some(uid)) => Some(ConsoleIdentity { account, uid }),
-        (Some(account), None) => Some(ConsoleIdentity { account, uid: 501 }),
-        (None, Some(uid)) => Some(ConsoleIdentity {
-            account: String::new(),
-            uid,
-        }),
-        (None, None) => None,
-    }
+fn console_probe() -> Result<ConsoleIdentity> {
+    let clock: std::sync::Arc<dyn stage_engine::platform::Clock> =
+        std::sync::Arc::new(stage_engine::platform::SystemClock);
+    let runner = stage_macos::SystemProcessRunner::new(clock);
+    stage_macos::console::probe_console_identity(&runner)
+        .map_err(|error| refusal(format!("{}: {}", error.code, error.message)))
 }
 
 fn current_euid() -> u32 {
@@ -719,8 +716,8 @@ fn run(cli: Cli) -> Result<i32> {
     let op = to_helper_op(&cli.command);
     let now = now_unix();
     let approval = load_approval(&cli, &op, now)?;
-    let console = resolve_console_identity(&cli);
-    let plan = plan_helper_op_with_console(op, approval.as_ref(), now, console.as_ref())?;
+    let console = console_probe()?;
+    let plan = plan_helper_op_with_console(op, approval.as_ref(), now, Some(&console))?;
     let commands = underlying_commands(&plan.op);
     ensure_shell_free(&commands)?;
 
@@ -735,6 +732,12 @@ fn run(cli: Cli) -> Result<i32> {
     }
     let outputs = execute_commands(&commands)?;
     validate_execution(&plan.op, &outputs)?;
+    let console_after = console_probe()?;
+    if console_after != console {
+        return Err(refusal(
+            "console user identity changed during helper execution",
+        ));
+    }
     print_output(cli.json, &plan, &commands, false)?;
     Ok(0)
 }
@@ -748,7 +751,8 @@ fn main() {
             let code = match error.downcast_ref::<stage_core::Error>() {
                 Some(stage_core::Error::Refused(_)) => 97,
                 Some(stage_core::Error::Timeout(_)) => 98,
-                _ => 1,
+                None => 1,
+                Some(_) => 1,
             };
             if json_mode {
                 let error_code = if code == 97 { "refused" } else { "error" };

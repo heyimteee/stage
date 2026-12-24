@@ -34,8 +34,6 @@ const DEFAULT_HELPER_BIN: &str = "/Library/PrivilegedHelperTools/stage-helper";
 pub struct MacHostConfig {
     pub account: String,
     pub uid: u32,
-    pub console_account: Option<String>,
-    pub console_uid: Option<u32>,
     pub password_file: PathBuf,
     pub rfb_host: String,
     pub rfb_port: u16,
@@ -65,8 +63,6 @@ impl MacHostConfig {
         Self {
             account: account.into(),
             uid,
-            console_account: None,
-            console_uid: None,
             password_file,
             rfb_host: rfb_host.into(),
             rfb_port,
@@ -94,7 +90,6 @@ impl MacHostConfig {
             cfg.mac.vnc_host.clone(),
             cfg.mac.vnc_port,
         );
-        config.console_account = Some(cfg.mac.console_user.clone());
         config.panel_probe = std::env::var_os("STAGE_PANEL_PROBE_BIN")
             .filter(|value| !value.is_empty())
             .map(|value| vec![PathBuf::from(value).to_string_lossy().into_owned()]);
@@ -119,11 +114,6 @@ impl MacHostConfig {
                 .map(str::to_owned)
                 .collect();
         }
-        if let Ok(value) = std::env::var("STAGE_CONSOLE_UID") {
-            if let Ok(uid) = value.parse::<u32>() {
-                config.console_uid = Some(uid);
-            }
-        }
         if let Ok(value) = std::env::var("STAGE_VIEWER_GRACE_MS") {
             if let Ok(ms) = value.parse::<u64>() {
                 config.viewer_grace_ms = ms.max(1);
@@ -143,22 +133,10 @@ impl MacHostConfig {
         Ok(Self::from_legacy_config(&cfg))
     }
 
-    pub fn console_identity(&self) -> Option<ConsoleIdentity> {
-        self.console_account.as_ref().and_then(|account| {
-            self.console_uid.map(|uid| ConsoleIdentity {
-                account: account.clone(),
-                uid,
-            })
-        })
-    }
-
     pub fn probe_config(&self) -> ProbeConfig {
         ProbeConfig {
             account: self.account.clone(),
             uid: self.uid,
-            console_account: self.console_account.clone(),
-            console_uid: self.console_uid,
-            rfb_endpoint: Some((self.rfb_host.clone(), self.rfb_port)),
             panel_probe: self.panel_probe.clone(),
         }
     }
@@ -176,18 +154,6 @@ impl MacHostConfig {
                 ErrorCode::ConfigUsageInvalid,
                 Phase::Preflight,
                 format!("stage uid {} is below 502", self.uid),
-            ));
-        }
-        if self
-            .console_account
-            .as_deref()
-            .is_some_and(|console| console == self.account)
-            || self.console_uid == Some(self.uid)
-        {
-            return Err(StageError::new(
-                ErrorCode::PolicyConsoleUserTarget,
-                Phase::Preflight,
-                "stage account must differ from the console user",
             ));
         }
         stage_viewerd::rfb::require_loopback(&self.rfb_host).map_err(|error| {
@@ -225,6 +191,7 @@ pub struct MacPlatform {
     runner: Arc<dyn ProcessRunner>,
     probe: Arc<CommandProbeSource>,
     facts: HostFacts,
+    console: Option<ConsoleIdentity>,
     observation: ModeObservation,
     viewer: Arc<MacViewerDriver>,
     helper: Arc<MacHelperClient>,
@@ -294,24 +261,28 @@ impl MacPlatform {
             spawner,
             backing_scale,
         ));
-        let console = config.console_identity();
+        let console = crate::console::probe_console_identity(runner.as_ref()).ok();
         let helper = Arc::new(MacHelperClient::new(
             runner.clone(),
             config.helper_bin.clone(),
             config.account.clone(),
             config.uid,
-            console,
+            console.clone(),
             config.helper_timeout_ms,
         ));
         let account = Arc::new(MacAccountProvider {
             config: config.clone(),
             helper: helper.clone(),
+            runner: runner.clone(),
+            console: console.clone(),
         });
         let session = Arc::new(MacSessionProvider {
             config: config.clone(),
             runner: runner.clone(),
             clock: clock.clone(),
             viewer: viewer.clone(),
+            helper: helper.clone(),
+            console: console.clone(),
             display: observation.display,
         });
         let backend = Arc::new(TwinBackend {
@@ -338,6 +309,7 @@ impl MacPlatform {
             runner,
             probe,
             facts,
+            console,
             observation,
             viewer,
             helper,
@@ -381,6 +353,10 @@ impl MacPlatform {
 
     pub fn host_facts(&self) -> &HostFacts {
         &self.facts
+    }
+
+    pub fn console_identity(&self) -> Option<&ConsoleIdentity> {
+        self.console.as_ref()
     }
 
     pub fn helper(&self) -> &Arc<MacHelperClient> {
@@ -506,10 +482,11 @@ impl SecretsProvider for MacSecretsProvider {
     }
 }
 
-#[derive(Debug)]
 pub struct MacAccountProvider {
     config: Arc<MacHostConfig>,
     helper: Arc<MacHelperClient>,
+    runner: Arc<dyn ProcessRunner>,
+    console: Option<ConsoleIdentity>,
 }
 
 impl MacAccountProvider {
@@ -517,17 +494,39 @@ impl MacAccountProvider {
         &self.config
     }
 
-    fn refuse_console(&self) -> Result<(), StageError> {
-        if self.config.console_account.as_deref() == Some(self.config.account.as_str())
-            || self.config.console_uid == Some(self.config.uid)
-        {
+    pub(crate) fn observed_console(&self) -> Result<ConsoleIdentity, StageError> {
+        let observed =
+            crate::console::probe_console_identity(self.runner.as_ref()).map_err(|error| {
+                StageError::new(
+                    ErrorCode::PolicyConsoleUserTarget,
+                    Phase::Preflight,
+                    format!(
+                        "console identity could not be observed; refusing mutating operation: {}",
+                        error.message
+                    ),
+                )
+            })?;
+        if observed.account == self.config.account || observed.uid == self.config.uid {
             return Err(StageError::new(
                 ErrorCode::PolicyConsoleUserTarget,
                 Phase::Preflight,
                 "refusing to operate on the console user",
             ));
         }
-        Ok(())
+        if let Some(stored) = &self.console {
+            if stored.account == self.config.account || stored.uid == self.config.uid {
+                return Err(StageError::new(
+                    ErrorCode::PolicyConsoleUserTarget,
+                    Phase::Preflight,
+                    "refusing to operate on the console user",
+                ));
+            }
+        }
+        Ok(observed)
+    }
+
+    fn refuse_console(&self) -> Result<(), StageError> {
+        self.observed_console().map(|_| ())
     }
 
     pub fn reset_from_golden(&self, phase: Phase) -> Result<(), StageError> {
@@ -551,7 +550,13 @@ impl MacAccountProvider {
 
 impl AccountProvider for MacAccountProvider {
     fn verify_account(&self, _ctx: &OpContext) -> Result<AccountStatus, StageError> {
-        self.refuse_console()?;
+        let console = self.observed_console()?;
+        crate::console::observe_stage_account(
+            self.runner.as_ref(),
+            &self.config.account,
+            self.config.uid,
+            Some(&console),
+        )?;
         let op = HelperOp::VerifyStageAccount {
             account: self.config.account.clone(),
             uid: self.config.uid,
@@ -595,6 +600,8 @@ pub struct MacSessionProvider {
     runner: Arc<dyn ProcessRunner>,
     clock: Arc<dyn Clock>,
     viewer: Arc<MacViewerDriver>,
+    helper: Arc<MacHelperClient>,
+    console: Option<ConsoleIdentity>,
     display: stage_core::mode::DisplayDescriptor,
 }
 
@@ -620,7 +627,45 @@ impl MacSessionProvider {
         ))
     }
 
+    fn observed_console(&self) -> Result<ConsoleIdentity, StageError> {
+        let observed =
+            crate::console::probe_console_identity(self.runner.as_ref()).map_err(|error| {
+                StageError::new(
+                    ErrorCode::PolicyConsoleUserTarget,
+                    Phase::Preflight,
+                    format!(
+                        "console identity could not be observed; refusing mutating operation: {}",
+                        error.message
+                    ),
+                )
+            })?;
+        if observed.account == self.config.account || observed.uid == self.config.uid {
+            return Err(StageError::new(
+                ErrorCode::PolicyConsoleUserTarget,
+                Phase::Preflight,
+                "refusing to operate on the console user",
+            ));
+        }
+        if let Some(stored) = &self.console {
+            if stored.account == self.config.account || stored.uid == self.config.uid {
+                return Err(StageError::new(
+                    ErrorCode::PolicyConsoleUserTarget,
+                    Phase::Preflight,
+                    "refusing to operate on the console user",
+                ));
+            }
+        }
+        Ok(observed)
+    }
+
     fn logout_current(&self, ctx: &OpContext) -> Result<(), StageError> {
+        let before_console = self.observed_console().map_err(|error| {
+            StageError::new(
+                ErrorCode::CleanupLogoutFailed,
+                Phase::Cleanup,
+                format!("console precheck failed before logout: {}", error.message),
+            )
+        })?;
         let probe = self.probe_sessions().map_err(|error| {
             StageError::new(
                 ErrorCode::CleanupLogoutFailed,
@@ -631,25 +676,19 @@ impl MacSessionProvider {
         if !probe.present {
             return Ok(());
         }
-        let argv = vec![
-            String::from("/usr/bin/osascript"),
-            String::from("-e"),
-            String::from("tell application \"loginwindow\" to «event aevtrlgo»"),
-        ];
-        let command = self.runner.run(&argv, 10_000).map_err(|error| {
-            StageError::new(
-                ErrorCode::CleanupLogoutFailed,
-                Phase::Cleanup,
-                format!("logout request failed: {}", error.message),
-            )
-        })?;
-        if !command.success {
-            return Err(StageError::new(
-                ErrorCode::CleanupLogoutFailed,
-                Phase::Cleanup,
-                format!("logout request exited {:?}", command.exit_code),
-            ));
-        }
+        let op = HelperOp::LogoutStageSession {
+            account: self.config.account.clone(),
+            uid: self.config.uid,
+        };
+        self.helper
+            .invoke_op(&op, Phase::Cleanup)
+            .map_err(|error| {
+                StageError::new(
+                    ErrorCode::CleanupLogoutFailed,
+                    Phase::Cleanup,
+                    format!("helper stage-session logout failed: {}", error.message),
+                )
+            })?;
         let deadline = self
             .clock
             .now_unix_ms()
@@ -657,7 +696,7 @@ impl MacSessionProvider {
         loop {
             let probe = self.probe_sessions()?;
             if !probe.present {
-                return Ok(());
+                break;
             }
             if self.clock.now_unix_ms() >= deadline {
                 return Err(StageError::new(
@@ -671,11 +710,27 @@ impl MacSessionProvider {
             }
             self.clock.sleep_ms(250);
         }
+        let after_console = self.observed_console().map_err(|error| {
+            StageError::new(
+                ErrorCode::CleanupLogoutFailed,
+                Phase::Cleanup,
+                format!("console postcheck failed after logout: {}", error.message),
+            )
+        })?;
+        if before_console != after_console {
+            return Err(StageError::new(
+                ErrorCode::CleanupLogoutFailed,
+                Phase::Cleanup,
+                "console user identity changed during stage-session logout",
+            ));
+        }
+        Ok(())
     }
 }
 
 impl SessionProvider for MacSessionProvider {
     fn login(&self, ctx: &OpContext) -> Result<SessionBinding, StageError> {
+        self.observed_console()?;
         let probe = self.probe_sessions()?;
         if probe.present {
             let epoch = probe.login_epoch.ok_or_else(|| {
@@ -837,6 +892,7 @@ impl ModeBackend for TwinBackend {
     }
 
     fn prepare(&self, ctx: &OpContext) -> Result<PreparedMode, StageError> {
+        self.account.observed_console()?;
         let status = self.account.verify_account(ctx)?;
         if !status.verified {
             return Err(StageError::new(

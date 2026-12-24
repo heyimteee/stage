@@ -836,6 +836,8 @@ dependencies = [
  "clap",
  "serde_json",
  "stage-core",
+ "stage-engine",
+ "stage-macos",
 ]
 
 [[package]]

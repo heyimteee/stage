@@ -1,6 +1,4 @@
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::Arc;
-use std::time::Duration;
 
 use serde_json::Value;
 
@@ -17,9 +15,6 @@ use crate::process::{CommandOutput, ProcessRunner};
 pub struct ProbeConfig {
     pub account: String,
     pub uid: u32,
-    pub console_account: Option<String>,
-    pub console_uid: Option<u32>,
-    pub rfb_endpoint: Option<(String, u16)>,
     pub panel_probe: Option<Vec<String>>,
 }
 
@@ -295,71 +290,24 @@ impl CommandProbeSource {
                     Observation::observed(true, ObservationSource::HostProbe, now);
             }
         }
-        // Console identity is a real read-only probe on macOS.
-        let console_uid = self
-            .run(&["/usr/bin/stat", "-f", "%u", "/dev/console"])
-            .filter(|output| output.success)
-            .and_then(|output| output.stdout.trim().parse::<u32>().ok());
-        let console_account = self
-            .run(&["/usr/bin/stat", "-f", "%Su", "/dev/console"])
-            .filter(|output| output.success)
-            .map(|output| output.stdout.trim().to_owned())
-            .filter(|value| !value.is_empty());
-        let account_known = !config.account.is_empty() && config.uid >= 502;
-        let account_probe = if account_known {
-            self.run(&["/usr/bin/id", "-u", &config.account])
-        } else {
-            None
-        };
-        if let Some(output) = account_probe {
-            let parsed_uid = output
-                .stdout
-                .trim()
-                .parse::<u32>()
-                .ok()
-                .filter(|_| output.success);
-            let console_conflict = console_uid.is_some_and(|uid| uid == config.uid)
-                || console_account
-                    .as_deref()
-                    .is_some_and(|account| account == config.account)
-                || config
-                    .console_account
-                    .as_deref()
-                    .is_some_and(|account| account == config.account)
-                || config.console_uid.is_some_and(|uid| uid == config.uid);
-            let observed = parsed_uid == Some(config.uid) && !console_conflict;
-            facts.isolated_account =
-                Observation::observed(observed, ObservationSource::HostProbe, now);
-        }
-        if let Some((host, port)) = &config.rfb_endpoint {
-            if let Some(reachable) = probe_loopback_endpoint(host, *port) {
-                for fact in [
-                    &mut facts.screenshot_capture,
-                    &mut facts.recording_capture,
-                    &mut facts.pointer_input,
-                    &mut facts.keyboard_input,
-                    &mut facts.text_input,
-                    &mut facts.cursor_readback,
-                ] {
-                    *fact = Observation::observed(reachable, ObservationSource::HostProbe, now);
-                }
+        let console = crate::console::probe_console_identity(self.runner.as_ref()).ok();
+        if let Some(console) = console.as_ref() {
+            if !config.account.is_empty() && config.uid >= 502 {
+                let observed = crate::console::observe_stage_account(
+                    self.runner.as_ref(),
+                    &config.account,
+                    config.uid,
+                    Some(console),
+                )
+                .is_ok();
+                facts.isolated_account =
+                    Observation::observed(observed, ObservationSource::HostProbe, now);
             }
         }
+        // Capture/input host facts are never inferred from TCP reachability; they become
+        // available only from authenticated viewer receipts recorded by the platform.
         facts
     }
-}
-
-fn probe_loopback_endpoint(host: &str, port: u16) -> Option<bool> {
-    let normalized = host.trim().trim_start_matches('[').trim_end_matches(']');
-    if !matches!(normalized, "localhost" | "127.0.0.1" | "::1") {
-        return None;
-    }
-    let target = format!("{normalized}:{port}");
-    let mut addrs: Vec<SocketAddr> = target.to_socket_addrs().ok()?.collect();
-    addrs.retain(|addr| addr.ip().is_loopback());
-    let addr = addrs.first().copied()?;
-    let reachable = TcpStream::connect_timeout(&addr, Duration::from_millis(300)).is_ok();
-    Some(reachable)
 }
 
 pub fn probe_host_facts(probe: &CommandProbeSource, config: &ProbeConfig, now: u64) -> HostFacts {

@@ -482,10 +482,6 @@ enum SetupCmd {
         #[arg(long = "disable-label")]
         disable_label: Vec<String>,
         #[arg(long)]
-        console_account: Option<String>,
-        #[arg(long)]
-        console_uid: Option<u32>,
-        #[arg(long)]
         approvals_file: Option<PathBuf>,
         #[arg(long)]
         approval_id: Option<String>,
@@ -508,6 +504,7 @@ enum HelperCmd {
                 "snapshot-baseline",
                 "restore-baseline",
                 "verify-baseline",
+                "logout-stage-session",
                 "firewall",
                 "tcc"
             ]
@@ -4164,8 +4161,6 @@ fn setup_account_inputs(
         profile_hash,
         golden_tag,
         disable_label,
-        console_account,
-        console_uid,
         approvals_file,
         approval_id,
         uninstall,
@@ -4235,28 +4230,18 @@ fn setup_account_inputs(
     } else {
         disable_label.clone()
     };
-    let console_name = console_account
-        .clone()
-        .or_else(|| {
-            std::env::var("STAGE_CONSOLE_ACCOUNT")
-                .ok()
-                .filter(|value| !value.is_empty())
-        })
-        .or_else(|| config.as_ref().map(|cfg| cfg.mac.console_user.clone()));
-    let parsed_console_uid = match console_uid {
-        Some(value) => Some(*value),
-        None => std::env::var("STAGE_CONSOLE_UID")
-            .ok()
-            .and_then(|value| value.parse::<u32>().ok()),
-    };
-    let console = match (console_name, parsed_console_uid) {
-        (Some(account), Some(uid)) => Some(stage_core::helper::ConsoleIdentity { account, uid }),
-        (Some(account), None) => Some(stage_core::helper::ConsoleIdentity { account, uid: 0 }),
-        (None, Some(uid)) => Some(stage_core::helper::ConsoleIdentity {
-            account: String::new(),
-            uid,
-        }),
-        (None, None) => None,
+    let console = {
+        let runner = setup_runner();
+        let observed = stage_macos::console::probe_console_identity(&runner).map_err(|error| {
+            setup_error(
+                error.code,
+                format!(
+                    "console identity must be observed before account provisioning: {}",
+                    error.message
+                ),
+            )
+        })?;
+        Some(observed)
     };
     let helper_binary = std::env::var_os("STAGE_HELPER_BIN")
         .filter(|value| !value.is_empty())
@@ -5514,6 +5499,10 @@ fn real_main(cli: &Cli) -> Result<i32> {
                         uid,
                     },
                     "verify-baseline" => HelperOp::VerifyBaseline {
+                        account: required_helper_arg(account, "--account")?,
+                        uid,
+                    },
+                    "logout-stage-session" => HelperOp::LogoutStageSession {
                         account: required_helper_arg(account, "--account")?,
                         uid,
                     },

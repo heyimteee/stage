@@ -187,6 +187,12 @@ pub const RULES: &[Rule] = &[
         include_policy_crate: true,
         matcher: rule_workspace_lints,
     },
+    Rule {
+        id: "console-session-invocation",
+        description: "product src must not invoke osascript/AppleScript/Apple Events or loginwindow logout events",
+        include_policy_crate: false,
+        matcher: rule_console_session_invocation,
+    },
 ];
 
 pub fn scan_rule(rule: &Rule, repo: &Repo) -> Findings {
@@ -839,6 +845,38 @@ pub fn match_shell_construction(path: &str, text: &str) -> Vec<String> {
         return invalid_regex();
     }
     findings
+}
+
+pub fn match_console_session_invocation(path: &str, text: &str) -> Vec<String> {
+    if !is_product_source(path) {
+        return Vec::new();
+    }
+    let mut findings = Vec::new();
+    let Some(re) = static_regex(
+        &RE_CONSOLE_SESSION,
+        r#"(?i)\b(osascript|nsapplescript|aevtrlgo)\b|tell\s+application\s+"?loginwindow"?|«event\s+aevtrlgo»"#,
+    ) else {
+        return invalid_regex();
+    };
+    for line in text.lines() {
+        for matched in re.find_iter(line) {
+            let token = matched.as_str().to_ascii_lowercase();
+            if token.contains("osascript") {
+                findings.push(String::from("osascript"));
+            } else if token.contains("nsapplescript") {
+                findings.push(String::from("nsapplescript"));
+            } else {
+                findings.push(String::from("loginwindow-logout-event"));
+            }
+        }
+    }
+    findings
+}
+
+static RE_CONSOLE_SESSION: OnceLock<Option<Regex>> = OnceLock::new();
+
+fn rule_console_session_invocation(_repo: &Repo, file: &RepoFile) -> Vec<String> {
+    match_console_session_invocation(&file.path, &file.text)
 }
 
 fn is_product_source(path: &str) -> bool {
@@ -3114,5 +3152,31 @@ mod durable_policy_tests2 {
         );
         assert!(!opts.contains(&String::from("File::write")), "{opts:?}");
         assert!(findings("fn x(){ use std::io::Write as W; let mut f = std::fs::File::create(\"a\").unwrap(); W::write_all(&mut f, b\"x\").unwrap(); }").contains(&String::from("std::io::Write::write_all")));
+    }
+}
+
+#[cfg(test)]
+mod console_session_rule_tests {
+    use super::match_console_session_invocation;
+
+    #[test]
+    fn console_session_rule_flags_osascript_apple_events_and_loginwindow_logout() {
+        for text in [
+            "Command::new(\"/usr/bin/osascript\").arg(\"-e\");",
+            "let script = \"tell application \\\"loginwindow\\\" to «event aevtrlgo»\";",
+            "tell application \"loginwindow\" to «event aevtrlgo»",
+            "NSAppleScript::new()",
+        ] {
+            let findings = match_console_session_invocation("crates/stage/src/x.rs", text);
+            assert!(!findings.is_empty(), "expected red fixture for: {text}");
+        }
+        assert!(match_console_session_invocation(
+            "crates/stage/src/x.rs",
+            "probe loginwindow process via ps -axo uid=,comm="
+        )
+        .is_empty());
+        assert!(
+            match_console_session_invocation("docs/notes.md", "osascript is forbidden").is_empty()
+        );
     }
 }

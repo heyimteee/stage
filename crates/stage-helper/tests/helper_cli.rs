@@ -475,14 +475,13 @@ fn protected_labels_console_user_and_sip_are_refused_by_helper() {
     assert_eq!(value["ok"], false);
     assert!(value["error"].as_str().unwrap_or("").contains("protected"));
 
+    // Caller-supplied console overrides are rejected by the parser (exit 2).
     let console = Command::new(binary())
         .args([
             "--json",
             "--plan",
             "--console-account",
             "owner",
-            "--console-uid",
-            "501",
             "create-account",
             "--account",
             "owner",
@@ -490,22 +489,14 @@ fn protected_labels_console_user_and_sip_are_refused_by_helper() {
             "502",
         ])
         .output()
-        .expect("console");
-    assert_eq!(console.status.code(), Some(97));
-    let value: Value = serde_json::from_slice(&console.stdout).expect("json");
-    assert!(value["error"]
-        .as_str()
-        .unwrap_or("")
-        .contains("console user"));
-
+        .expect("console override");
+    assert_eq!(console.status.code(), Some(2));
     let console_uid = Command::new(binary())
         .args([
             "--json",
             "--plan",
-            "--console-account",
-            "owner",
             "--console-uid",
-            "502",
+            "501",
             "verify-account",
             "--account",
             "smoke",
@@ -513,8 +504,8 @@ fn protected_labels_console_user_and_sip_are_refused_by_helper() {
             "502",
         ])
         .output()
-        .expect("console uid");
-    assert_eq!(console_uid.status.code(), Some(97));
+        .expect("console uid override");
+    assert_eq!(console_uid.status.code(), Some(2));
 
     let source = include_str!("../src/main.rs");
     assert!(

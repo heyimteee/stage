@@ -475,10 +475,6 @@ fn setup_plan_and_selftest_opt_in_contracts() {
                 "stageaccount",
                 "--uid",
                 "502",
-                "--console-account",
-                "consoleowner",
-                "--console-uid",
-                "501",
                 "--json",
             ],
         )
@@ -536,19 +532,15 @@ fn setup_plan_and_selftest_opt_in_contracts() {
             "account",
             "--plan",
             "--account",
-            "consoleowner",
+            "stageaccount",
             "--uid",
             "502",
             "--console-account",
             "consoleowner",
-            "--console-uid",
-            "501",
             "--json",
         ],
     );
-    assert_eq!(code, 97, "{stdout}");
-    let refused = parse_envelope(&stdout);
-    assert_eq!(refused["errors"][0]["code"], "policy.console_user_target");
+    assert_eq!(code, 2, "{stdout}");
 
     let (code, stdout, _stderr) = run_cli(&h.root, &["selftest", "--stage", "demo", "--json"]);
     assert_eq!(code, 97, "{stdout}");

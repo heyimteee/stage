@@ -486,6 +486,7 @@ impl HelperOpExt for HelperOp {
             HelperOp::SnapshotBaseline { .. } => "snapshot-baseline",
             HelperOp::RestoreBaseline { .. } => "restore-baseline",
             HelperOp::VerifyBaseline { .. } => "verify-baseline",
+            HelperOp::LogoutStageSession { .. } => "logout-stage-session",
             HelperOp::ApplyFirewallRules { .. } => "apply-firewall-rules",
             HelperOp::SeedTccApproval { .. } => "seed-tcc-approval",
         }

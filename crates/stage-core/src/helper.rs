@@ -95,6 +95,10 @@ pub enum HelperOp {
         account: String,
         uid: u32,
     },
+    LogoutStageSession {
+        account: String,
+        uid: u32,
+    },
     ApplyFirewallRules {
         uid: u32,
         allow_localhost_only: bool,
@@ -129,6 +133,7 @@ fn op_uid(op: &HelperOp) -> u32 {
         | HelperOp::SnapshotBaseline { uid, .. }
         | HelperOp::RestoreBaseline { uid, .. }
         | HelperOp::VerifyBaseline { uid, .. }
+        | HelperOp::LogoutStageSession { uid, .. }
         | HelperOp::ApplyFirewallRules { uid, .. }
         | HelperOp::SeedTccApproval { uid, .. } => *uid,
     }
@@ -145,6 +150,7 @@ fn op_account(op: &HelperOp) -> Option<&str> {
         | HelperOp::SnapshotBaseline { account, .. }
         | HelperOp::RestoreBaseline { account, .. }
         | HelperOp::VerifyBaseline { account, .. }
+        | HelperOp::LogoutStageSession { account, .. }
         | HelperOp::SeedTccApproval { account, .. } => Some(account),
         HelperOp::ApplyFirewallRules { .. } => None,
     }
@@ -262,7 +268,7 @@ fn build_helper_plan(
     }
     if uid < 502 {
         return Err(Error::Refused(vec![format!(
-            "uid {uid} is below 502 (console uid 501 and system uids are protected by R1)"
+            "uid {uid} is below 502 (console and system uids are protected by R1)"
         )]));
     }
     if let Some(account) = op_account(&op) {
@@ -439,6 +445,12 @@ fn build_helper_plan(
             push_flag(&mut argv, "--uid", uid.to_string());
             format!("verify baseline labels for {account} (uid {uid})")
         }
+        HelperOp::LogoutStageSession { account, uid } => {
+            argv.push(String::from("logout-stage-session"));
+            push_flag(&mut argv, "--account", account.clone());
+            push_flag(&mut argv, "--uid", uid.to_string());
+            format!("log out only the stage GUI session for {account} (uid {uid})")
+        }
         HelperOp::ApplyFirewallRules {
             uid,
             allow_localhost_only,
@@ -576,6 +588,15 @@ pub fn plan_details(op: &HelperOp) -> HelperPlanDetails {
             details
                 .privileges
                 .push(String::from("root helper (baseline)"));
+        }
+        HelperOp::LogoutStageSession { account, uid } => {
+            details.users.push(account.clone());
+            details
+                .launchd_labels
+                .push(format!("gui/{uid} (stage session only)"));
+            details
+                .privileges
+                .push(String::from("root helper (uid-scoped session logout)"));
         }
         HelperOp::ApplyFirewallRules { uid, .. } => {
             details

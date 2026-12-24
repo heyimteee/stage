@@ -10,6 +10,7 @@
 #![allow(clippy::result_large_err)]
 
 pub mod backend;
+pub mod console;
 pub mod helper;
 pub mod plan;
 pub mod probe;
@@ -18,6 +19,9 @@ pub mod signing;
 pub mod viewer;
 
 pub use backend::{capability_status_map, probe_summary, MacHostConfig, MacPlatform};
+pub use console::{
+    console_uid_probe_argv, observe_stage_account, probe_console_identity, StageAccountObservation,
+};
 pub use helper::MacHelperClient;
 pub use plan::{
     plan_account_setup, plan_daemon_setup, plan_helper_command, AccountPlanInputs,
