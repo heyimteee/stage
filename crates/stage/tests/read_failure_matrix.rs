@@ -589,11 +589,13 @@ fn generated_read_failure_matrix_has_no_false_claims_or_missing_paths() {
     fs::write(bundles.join("old.stage-diag.tar.gz"), b"diag").unwrap();
 
     // Valid daemon state + logs + health/metrics.
-    let mut daemon_config = DaemonConfig::default();
-    daemon_config.redactor = Some(stage_core::redact::Redactor::for_single_user(
-        "console-user",
-        "/Users/console-user",
-    ));
+    let daemon_config = DaemonConfig {
+        redactor: Some(stage_core::redact::Redactor::for_single_user(
+            "console-user",
+            "/tmp/stage-console-home",
+        )),
+        ..DaemonConfig::default()
+    };
     let daemon = Daemon::new(env.roots(), factory(), Arc::new(SystemClock), daemon_config).unwrap();
     let inner = daemon.inner.clone();
 

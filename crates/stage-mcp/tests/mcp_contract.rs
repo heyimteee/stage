@@ -73,11 +73,16 @@ fn start_mcp_with(name: &str, configure: impl FnOnce(&Path, &mut DaemonConfig)) 
     .unwrap();
     fs::write(root.join("secret.txt"), "zebra-quartz-7788\n").unwrap();
     let config_path = root.join("config/stage.toml");
-    let mut config = DaemonConfig::default();
-    config.redactor = Some(
-        stage_core::redact::Redactor::for_single_user("fixture-account", "/Users/fixture-account")
+    let mut config = DaemonConfig {
+        redactor: Some(
+            stage_core::redact::Redactor::for_single_user(
+                "fixture-account",
+                "/tmp/stage-fixture-home",
+            )
             .with_known_secrets(&[String::from("zebra-quartz-7788")]),
-    );
+        ),
+        ..DaemonConfig::default()
+    };
     configure(&root, &mut config);
     let daemon = Daemon::new(roots, factory(), clock, config).unwrap();
     let running = daemon.start(None).unwrap();

@@ -187,7 +187,7 @@ pub(crate) fn cmd_evidence(
                 id_or_path,
                 out,
                 &options,
-                &redactor,
+                redactor,
                 now_unix,
             )?;
             let bytes = std::fs::metadata(out)
@@ -238,7 +238,7 @@ pub(crate) fn cmd_evidence(
             stage_platform::evidence_archive::import_evidence_archive(
                 &target_root,
                 &file_path,
-                &redactor,
+                redactor,
                 now_unix,
             )
         })(),

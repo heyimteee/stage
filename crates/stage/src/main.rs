@@ -839,8 +839,8 @@ fn init_cli_process(cli: &Cli) -> std::result::Result<(), StageError> {
             );
         }
     }
-    let _ = CLI_CONFIG.set(cfg);
-    let _ = CLI_REDACTOR.set(redactor);
+    CLI_CONFIG.get_or_init(|| cfg);
+    CLI_REDACTOR.get_or_init(|| redactor);
     Ok(())
 }
 
