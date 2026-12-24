@@ -4142,17 +4142,13 @@ fn matrix_fixture_tracked(
         if scenario == MatrixScenario::EvidenceImport {
             let options = stage_platform::evidence_archive::ExportOptions::default();
             let redactor = stage_core::redact::Redactor::from_env();
-            let (bytes, _) = stage_platform::evidence_archive::build_export_archive(
+            stage_platform::evidence_archive::write_export_file(
                 &fixture.roots.evidence_root,
                 &seeded,
+                &fixture.roots.evidence_root.join("source-export.tar.gz"),
                 &options,
                 &redactor,
                 now,
-            )
-            .unwrap();
-            stage_platform::store::write_atomic_user(
-                &fixture.roots.evidence_root.join("source-export.tar.gz"),
-                &bytes,
             )
             .unwrap();
         }

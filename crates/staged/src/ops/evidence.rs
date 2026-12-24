@@ -420,20 +420,24 @@ pub(crate) fn handle_evidence_export(
             include_visual,
             include_events,
         };
-        let (archive_bytes, export_value) = evidence_archive::build_export_archive(
-            &inner.roots.evidence_root,
-            id,
-            &options,
-            &redactor,
-            now,
-        )?;
         if let Some(path) = &out_path {
-            stage_platform::store::write_atomic_user(path, &archive_bytes)?;
+            evidence_archive::write_export_file_counted(
+                &inner.roots.evidence_root,
+                id,
+                path,
+                &options,
+                &redactor,
+                now,
+            )?
+        } else {
+            evidence_archive::export_archive_stream_count(
+                &inner.roots.evidence_root,
+                id,
+                &options,
+                &redactor,
+                now,
+            )?
         }
-        (
-            export_value,
-            u64::try_from(archive_bytes.len()).unwrap_or(u64::MAX),
-        )
     } else {
         return Err(request_error(
             ErrorCode::RequestInvalid,

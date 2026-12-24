@@ -98,29 +98,6 @@ fn is_text_path(path: &str) -> bool {
     .any(|suffix| lower.ends_with(suffix))
 }
 
-fn redact_json_file(redactor: &Redactor, bytes: &[u8]) -> (Vec<u8>, BTreeMap<String, u64>) {
-    match serde_json::from_slice::<Value>(bytes) {
-        Ok(value) => {
-            let (scrubbed, report) = redactor.scrub_with_report(&value, 0);
-            let mut text =
-                serde_json::to_string_pretty(&scrubbed).unwrap_or_else(|_| "null".into());
-            text.push('\n');
-            (text.into_bytes(), report.counts_by_rule)
-        }
-        Err(_) => {
-            let text = String::from_utf8_lossy(bytes);
-            let (scrubbed, counts) = redactor.scrub_str_counted(&text);
-            (scrubbed.into_bytes(), counts)
-        }
-    }
-}
-
-fn redact_text_file(redactor: &Redactor, bytes: &[u8]) -> (Vec<u8>, BTreeMap<String, u64>) {
-    let text = String::from_utf8_lossy(bytes);
-    let (scrubbed, counts) = redactor.scrub_str_counted(&text);
-    (scrubbed.into_bytes(), counts)
-}
-
 fn merge_counts(target: &mut BTreeMap<String, u64>, source: BTreeMap<String, u64>) {
     for (key, value) in source {
         *target.entry(key).or_insert(0) += value;
@@ -181,6 +158,7 @@ fn write_tar_entry<W: Write>(
         .write_all(&header)
         .map_err(|error| archive_io_error("write archive header", error))?;
     let mut buffer = [0u8; 64 * 1024];
+    crate::test_io::record_buffered(buffer.len() as u64);
     let mut remaining = size;
     while remaining > 0 {
         let want = usize::try_from(remaining.min(buffer.len() as u64)).unwrap_or(buffer.len());
@@ -369,6 +347,7 @@ fn stream_file_sha256(path: &Path) -> Result<(u64, String), StageError> {
     let mut reader = BufReader::new(file);
     let mut hasher = Sha256::new();
     let mut buffer = [0u8; 64 * 1024];
+    crate::test_io::record_buffered(buffer.len() as u64);
     let mut total = 0u64;
     loop {
         let read = reader
@@ -425,25 +404,44 @@ fn read_exact_or_error<R: Read>(
     Ok(())
 }
 
-fn parse_tar_reader<R: Read>(
-    reader: &mut R,
-    consumed: &mut u64,
-) -> Result<Vec<(String, Vec<u8>)>, StageError> {
-    let mut entries = Vec::new();
-    let mut seen = BTreeSet::new();
-    let mut total: u64 = 0;
-    let limit = EXPORT_MAX_DECOMPRESSED_BYTES;
-    loop {
+struct TarStream<R: Read> {
+    reader: R,
+    consumed: u64,
+    total: u64,
+    files: usize,
+    seen: BTreeSet<String>,
+    finished: bool,
+}
+
+impl<R: Read> TarStream<R> {
+    fn new(reader: R) -> Self {
+        Self {
+            reader,
+            consumed: 0,
+            total: 0,
+            files: 0,
+            seen: BTreeSet::new(),
+            finished: false,
+        }
+    }
+
+    fn next_header(&mut self) -> Result<Option<(String, u64)>, StageError> {
+        if self.finished {
+            return Ok(None);
+        }
+        let limit = EXPORT_MAX_DECOMPRESSED_BYTES;
         let mut header = [0u8; 512];
-        let filled = read_up_to(reader, &mut header, consumed, limit)?;
+        let filled = read_up_to(&mut self.reader, &mut header, &mut self.consumed, limit)?;
         if filled == 0 {
-            break;
+            self.finished = true;
+            return Ok(None);
         }
         if filled < 512 {
             return Err(integrity_error("archive header is truncated"));
         }
         if header.iter().all(|byte| *byte == 0) {
-            break;
+            self.finished = true;
+            return Ok(None);
         }
         let name_raw = &header[..100];
         let name_end = name_raw
@@ -451,14 +449,14 @@ fn parse_tar_reader<R: Read>(
             .position(|byte| *byte == 0)
             .unwrap_or(name_raw.len());
         let name = std::str::from_utf8(&name_raw[..name_end])
-            .map_err(|_| schema_error("archive path is not UTF-8"))?;
+            .map_err(|_| schema_error("archive path is not valid UTF-8"))?;
         let prefix_raw = &header[345..500];
         let prefix_end = prefix_raw
             .iter()
             .position(|byte| *byte == 0)
             .unwrap_or(prefix_raw.len());
         let prefix = std::str::from_utf8(&prefix_raw[..prefix_end])
-            .map_err(|_| schema_error("archive prefix is not UTF-8"))?;
+            .map_err(|_| schema_error("archive prefix is not valid UTF-8"))?;
         let path = if prefix.is_empty() {
             name.to_owned()
         } else {
@@ -501,37 +499,132 @@ fn parse_tar_reader<R: Read>(
                 "archive entry exceeds decompressed size limit",
             ));
         }
-        total = total.saturating_add(size);
-        if total > EXPORT_MAX_DECOMPRESSED_BYTES {
+        self.total = self.total.saturating_add(size);
+        if self.total > EXPORT_MAX_DECOMPRESSED_BYTES {
             return Err(integrity_error("archive exceeds decompressed size limit"));
         }
-        if entries.len() >= EXPORT_MAX_FILES {
+        if self.files >= EXPORT_MAX_FILES {
             return Err(integrity_error("archive exceeds file count limit"));
         }
-        if !seen.insert(path.clone()) {
+        self.files += 1;
+        if !self.seen.insert(path.clone()) {
             return Err(integrity_error(format!(
                 "archive contains duplicate path '{path}'"
             )));
         }
-        let size_usize = usize::try_from(size)
-            .map_err(|_| integrity_error("archive entry size does not fit memory"))?;
-        let mut bytes = vec![0u8; size_usize];
-        if size_usize > 0 {
-            read_exact_or_error(
-                reader,
-                &mut bytes,
-                consumed,
-                limit,
-                &format!("entry '{path}'"),
-            )?;
+        Ok(Some((path, size)))
+    }
+
+    fn stream_entry<F>(
+        &mut self,
+        path: &str,
+        size: u64,
+        mut consume: F,
+    ) -> Result<(u64, String), StageError>
+    where
+        F: FnMut(&[u8]) -> Result<(), StageError>,
+    {
+        use sha2::{Digest, Sha256};
+        let limit = EXPORT_MAX_DECOMPRESSED_BYTES;
+        let mut hasher = Sha256::new();
+        let mut buffer = [0u8; 64 * 1024];
+        crate::test_io::record_buffered(buffer.len() as u64);
+        let mut remaining = size;
+        while remaining > 0 {
+            let want = usize::try_from(remaining.min(buffer.len() as u64)).unwrap_or(buffer.len());
+            let read = self
+                .reader
+                .read(&mut buffer[..want])
+                .map_err(|error| integrity_error(format!("archive read failed: {error}")))?;
+            if read == 0 {
+                return Err(integrity_error(format!(
+                    "archive entry '{path}' is truncated"
+                )));
+            }
+            self.consumed = self.consumed.saturating_add(read as u64);
+            if self.consumed > limit {
+                return Err(integrity_error("archive exceeds decompressed size limit"));
+            }
+            hasher.update(&buffer[..read]);
+            consume(&buffer[..read])?;
+            remaining = remaining.saturating_sub(read as u64);
         }
-        let pad = ((512 - (size_usize % 512)) % 512) as usize;
+        let pad = ((512 - (size % 512)) % 512) as usize;
         if pad > 0 {
             let mut padding = [0u8; 512];
-            read_exact_or_error(reader, &mut padding[..pad], consumed, limit, "padding")?;
+            read_exact_or_error(
+                &mut self.reader,
+                &mut padding[..pad],
+                &mut self.consumed,
+                limit,
+                "padding",
+            )?;
         }
+        let digest = hasher
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        Ok((size, digest))
+    }
+
+    fn skip_entry(&mut self, path: &str, size: u64) -> Result<(), StageError> {
+        self.stream_entry(path, size, |_| Ok(())).map(|_| ())
+    }
+
+    fn read_entry_vec(
+        &mut self,
+        path: &str,
+        size: u64,
+        max_bytes: u64,
+    ) -> Result<Vec<u8>, StageError> {
+        if size > max_bytes {
+            return Err(integrity_error(format!(
+                "archive entry '{path}' exceeds size limit"
+            )));
+        }
+        let size_usize = usize::try_from(size)
+            .map_err(|_| integrity_error("archive entry size does not fit memory"))?;
+        crate::test_io::record_buffered(size);
+        let mut bytes = Vec::with_capacity(size_usize);
+        self.stream_entry(path, size, |chunk| {
+            bytes.extend_from_slice(chunk);
+            Ok(())
+        })?;
+        Ok(bytes)
+    }
+}
+
+fn finish_tar_gz<R: Read>(reader: &mut R, consumed: &mut u64) -> Result<(), StageError> {
+    let mut buffer = [0u8; 8192];
+    loop {
+        let read = reader
+            .read(&mut buffer)
+            .map_err(|error| integrity_error(format!("archive gzip is invalid: {error}")))?;
+        if read == 0 {
+            break;
+        }
+        *consumed = consumed.saturating_add(read as u64);
+        if *consumed > EXPORT_MAX_DECOMPRESSED_BYTES {
+            return Err(integrity_error(
+                "archive decompressed data exceeds size limit",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn parse_tar_reader<R: Read>(
+    reader: &mut R,
+    consumed: &mut u64,
+) -> Result<Vec<(String, Vec<u8>)>, StageError> {
+    let mut stream = TarStream::new(reader);
+    let mut entries = Vec::new();
+    while let Some((path, size)) = stream.next_header()? {
+        let bytes = stream.read_entry_vec(&path, size, EXPORT_MAX_DECOMPRESSED_BYTES)?;
         entries.push((path, bytes));
     }
+    *consumed = stream.consumed;
     Ok(entries)
 }
 
@@ -564,22 +657,7 @@ pub fn read_tar_gz(path: &Path) -> Result<Vec<(String, Vec<u8>)>, StageError> {
     let mut decoder = flate2::read::GzDecoder::new(BufReader::new(file));
     let mut consumed = 0u64;
     let entries = parse_tar_reader(&mut decoder, &mut consumed)?;
-    // Drain the remaining tar padding and gzip trailer so CRC errors are detected.
-    let mut buffer = [0u8; 8192];
-    loop {
-        let read = decoder
-            .read(&mut buffer)
-            .map_err(|error| integrity_error(format!("archive gzip is invalid: {error}")))?;
-        if read == 0 {
-            break;
-        }
-        consumed = consumed.saturating_add(read as u64);
-        if consumed > EXPORT_MAX_DECOMPRESSED_BYTES {
-            return Err(integrity_error(
-                "archive decompressed data exceeds size limit",
-            ));
-        }
-    }
+    finish_tar_gz(&mut decoder, &mut consumed)?;
     Ok(entries)
 }
 
@@ -633,61 +711,6 @@ fn collect_bundle_paths_inner(
             collect_bundle_paths_inner(bundle_dir, &child_rel, out)?;
         } else if meta.is_file() {
             out.push(child_rel);
-        } else {
-            return Err(integrity_error(format!(
-                "bundle contains non-regular file '{child_rel}'"
-            )));
-        }
-    }
-    Ok(())
-}
-
-fn collect_bundle_files(
-    bundle_dir: &Path,
-    relative: &str,
-    out: &mut BTreeMap<String, Vec<u8>>,
-) -> Result<(), StageError> {
-    let dir = if relative.is_empty() {
-        bundle_dir.to_path_buf()
-    } else {
-        bundle_dir.join(relative)
-    };
-    let entries = fs::read_dir(&dir).map_err(|error| {
-        integrity_error(format!("read bundle directory {}: {error}", dir.display()))
-    })?;
-    let mut names: Vec<String> = Vec::new();
-    for entry in entries {
-        let entry = entry.map_err(|error| {
-            integrity_error(format!(
-                "read bundle directory entry {}: {error}",
-                dir.display()
-            ))
-        })?;
-        names.push(entry.file_name().to_string_lossy().into_owned());
-    }
-    names.sort();
-    for name in names {
-        let child_rel = if relative.is_empty() {
-            name
-        } else {
-            format!("{relative}/{name}")
-        };
-        let path = bundle_dir.join(&child_rel);
-        let meta = fs::symlink_metadata(&path).map_err(|error| {
-            integrity_error(format!("stat bundle file '{}': {error}", child_rel))
-        })?;
-        if meta.file_type().is_symlink() {
-            return Err(integrity_error(format!(
-                "bundle contains symlink '{child_rel}'"
-            )));
-        }
-        if meta.is_dir() {
-            collect_bundle_files(bundle_dir, &child_rel, out)?;
-        } else if meta.is_file() {
-            let bytes = fs::read(&path).map_err(|error| {
-                integrity_error(format!("read bundle file '{}': {error}", child_rel))
-            })?;
-            out.insert(child_rel, bytes);
         } else {
             return Err(integrity_error(format!(
                 "bundle contains non-regular file '{child_rel}'"
@@ -1179,20 +1202,34 @@ fn build_export_archive_entries(
     Ok((archive_entries, export_json))
 }
 
-/// Build the deterministic redacted schema-v2 export archive bytes for a sealed v2 bundle.
-pub fn build_export_archive(
-    evidence_root: &Path,
-    run_id: &str,
-    options: &ExportOptions,
-    redactor: &Redactor,
-    now_unix: u64,
-) -> Result<(Vec<u8>, Value), StageError> {
-    let (entries, export_json) =
-        build_export_archive_entries(evidence_root, run_id, options, redactor, now_unix)?;
+struct CountingWriter<W: Write> {
+    inner: W,
+    bytes: u64,
+}
+
+impl<W: Write> Write for CountingWriter<W> {
+    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+        let written = self.inner.write(buffer)?;
+        self.bytes = self.bytes.saturating_add(written as u64);
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+fn write_archive_entries_stream<W: Write>(
+    entries: &[ArchiveEntry],
+    writer: W,
+) -> Result<u64, StageError> {
+    let mut counting = CountingWriter {
+        inner: writer,
+        bytes: 0,
+    };
     let items: Vec<&ArchiveEntry> = entries.iter().collect();
-    let mut out = Vec::new();
-    write_tar_gz_items(&mut out, items)?;
-    Ok((out, export_json))
+    write_tar_gz_items(&mut counting, items)?;
+    Ok(counting.bytes)
 }
 
 fn find_v2_bundle(
@@ -1254,8 +1291,36 @@ fn stage_core_mode_all() -> [stage_core::mode::ModeId; 3] {
     ]
 }
 
-pub fn default_redactor() -> Redactor {
-    Redactor::from_env()
+/// Write a deterministic redacted export archive through a bounded streaming writer.
+pub fn write_export_file_counted(
+    evidence_root: &Path,
+    run_id: &str,
+    out: &Path,
+    options: &ExportOptions,
+    redactor: &Redactor,
+    now_unix: u64,
+) -> Result<(Value, u64), StageError> {
+    let (entries, export_json) =
+        build_export_archive_entries(evidence_root, run_id, options, redactor, now_unix)?;
+    let bytes = store::write_atomic_user_stream(out, |file| {
+        let items: Vec<&ArchiveEntry> = entries.iter().collect();
+        write_tar_gz_items(file, items)
+    })?;
+    Ok((export_json, bytes))
+}
+
+/// Report the deterministic archive byte length without materializing the archive.
+pub fn export_archive_stream_count(
+    evidence_root: &Path,
+    run_id: &str,
+    options: &ExportOptions,
+    redactor: &Redactor,
+    now_unix: u64,
+) -> Result<(Value, u64), StageError> {
+    let (entries, export_json) =
+        build_export_archive_entries(evidence_root, run_id, options, redactor, now_unix)?;
+    let bytes = write_archive_entries_stream(&entries, std::io::sink())?;
+    Ok((export_json, bytes))
 }
 
 /// Write deterministic redacted export bytes atomically to `out`.
@@ -1267,13 +1332,8 @@ pub fn write_export_file(
     redactor: &Redactor,
     now_unix: u64,
 ) -> Result<Value, StageError> {
-    let (entries, export_json) =
-        build_export_archive_entries(evidence_root, run_id, options, redactor, now_unix)?;
-    store::write_atomic_user_stream(out, |file| {
-        let items: Vec<&ArchiveEntry> = entries.iter().collect();
-        write_tar_gz_items(file, items)
-    })?;
-    Ok(export_json)
+    write_export_file_counted(evidence_root, run_id, out, options, redactor, now_unix)
+        .map(|(value, _bytes)| value)
 }
 
 fn parse_import_run_id(now_unix: u64, archive_hash: &str, attempt: u32) -> String {
@@ -1307,24 +1367,80 @@ fn rewrite_run_id(value: &mut Value, old: &str, new: &str) {
     }
 }
 
-/// Validate and import a redacted export archive into a new local bundle. Never overwrites.
-pub fn import_evidence_archive(
-    target_root: &Path,
-    archive_path: &Path,
-    redactor: &Redactor,
-    now_unix: u64,
-) -> Result<Value, StageError> {
-    let entries = read_tar_gz(archive_path)?;
-    let mut by_name: BTreeMap<String, Vec<u8>> = BTreeMap::new();
-    for (name, bytes) in entries {
-        if by_name.insert(name.clone(), bytes).is_some() {
-            return Err(integrity_error(format!(
-                "archive contains duplicate entry '{name}'"
-            )));
-        }
+const IMPORT_METADATA_MAX_BYTES: u64 = 4 * 1024 * 1024;
+const IMPORT_REQUIRED_BUNDLE_FILES: [&str; 8] = [
+    "run.json",
+    "verdict.json",
+    "provenance.json",
+    "fingerprint.json",
+    "cleanup.json",
+    "capture.json",
+    "artifacts/manifest.json",
+    "events.ndjson",
+];
+
+struct ImportManifestFile {
+    bytes: u64,
+    sha256: String,
+}
+
+struct ImportHeader {
+    manifest_files: BTreeMap<String, ImportManifestFile>,
+    export_id: String,
+    original_run_id: String,
+    mode: stage_core::mode::ModeId,
+}
+
+fn open_import_archive(path: &Path) -> Result<fs::File, StageError> {
+    let metadata = fs::metadata(path).map_err(|error| {
+        archive_error(
+            ErrorCode::ConfigBundleMissing,
+            format!("read archive {}: {error}", path.display()),
+        )
+    })?;
+    if metadata.len() > EXPORT_MAX_ARCHIVE_BYTES {
+        return Err(integrity_error(format!(
+            "archive exceeds size limit of {EXPORT_MAX_ARCHIVE_BYTES} bytes"
+        )));
     }
-    let manifest_bytes = by_name
-        .remove("EXPORT-MANIFEST.json")
+    fs::File::open(path).map_err(|error| {
+        archive_error(
+            ErrorCode::ConfigBundleMissing,
+            format!("open archive {}: {error}", path.display()),
+        )
+    })
+}
+
+fn scan_import_header(archive_path: &Path) -> Result<ImportHeader, StageError> {
+    let file = open_import_archive(archive_path)?;
+    let mut decoder = flate2::read::GzDecoder::new(BufReader::new(file));
+    let mut manifest_bytes: Option<Vec<u8>> = None;
+    let mut export_bytes: Option<Vec<u8>> = None;
+    let mut run_bytes: Option<Vec<u8>> = None;
+    {
+        let mut stream = TarStream::new(&mut decoder);
+        while let Some((path, size)) = stream.next_header()? {
+            match path.as_str() {
+                "EXPORT-MANIFEST.json" => {
+                    manifest_bytes =
+                        Some(stream.read_entry_vec(&path, size, IMPORT_METADATA_MAX_BYTES)?);
+                }
+                "export.json" => {
+                    export_bytes =
+                        Some(stream.read_entry_vec(&path, size, IMPORT_METADATA_MAX_BYTES)?);
+                }
+                "bundle/run.json" => {
+                    run_bytes =
+                        Some(stream.read_entry_vec(&path, size, IMPORT_METADATA_MAX_BYTES)?);
+                }
+                _ => stream.skip_entry(&path, size)?,
+            }
+        }
+        let mut consumed = stream.consumed;
+        drop(stream);
+        finish_tar_gz(&mut decoder, &mut consumed)?;
+    }
+    let manifest_bytes = manifest_bytes
         .ok_or_else(|| schema_error("import archive is missing EXPORT-MANIFEST.json"))?;
     let manifest: Value = serde_json::from_slice(&manifest_bytes)
         .map_err(|error| schema_error(format!("import manifest json: {error}")))?;
@@ -1336,12 +1452,12 @@ pub fn import_evidence_archive(
             "import manifest has unsupported schema_version, kind or algorithm",
         ));
     }
-    let manifest_files = manifest
+    let manifest_files_value = manifest
         .get("files")
         .and_then(Value::as_array)
         .ok_or_else(|| schema_error("import manifest files must be an array"))?;
-    let mut listed = BTreeSet::new();
-    for item in manifest_files {
+    let mut manifest_files: BTreeMap<String, ImportManifestFile> = BTreeMap::new();
+    for item in manifest_files_value {
         let path = item
             .get("path")
             .and_then(Value::as_str)
@@ -1351,14 +1467,11 @@ pub fn import_evidence_archive(
                 "import manifest lists invalid path '{path}'"
             )));
         }
-        if !listed.insert(path.to_owned()) {
+        if manifest_files.contains_key(path) {
             return Err(integrity_error(format!(
                 "import manifest lists duplicate path '{path}'"
             )));
         }
-        let bytes = by_name
-            .get(path)
-            .ok_or_else(|| integrity_error(format!("import archive missing '{path}'")))?;
         let expected_bytes = item
             .get("bytes")
             .and_then(Value::as_u64)
@@ -1366,28 +1479,24 @@ pub fn import_evidence_archive(
         let expected_sha = item.get("sha256").and_then(Value::as_str).ok_or_else(|| {
             schema_error(format!("import manifest entry '{path}' missing sha256"))
         })?;
-        if bytes.len() as u64 != expected_bytes {
-            return Err(integrity_error(format!(
-                "import entry '{path}' size does not match manifest"
-            )));
-        }
-        if evidence_v2::sha256_hex(bytes) != expected_sha {
-            return Err(integrity_error(format!(
-                "import entry '{path}' hash does not match manifest"
+        manifest_files.insert(
+            path.to_owned(),
+            ImportManifestFile {
+                bytes: expected_bytes,
+                sha256: expected_sha.to_owned(),
+            },
+        );
+    }
+    for required in IMPORT_REQUIRED_BUNDLE_FILES {
+        if !manifest_files.contains_key(&format!("bundle/{required}")) {
+            return Err(schema_error(format!(
+                "import bundle is missing required file '{required}'"
             )));
         }
     }
-    for name in by_name.keys() {
-        if !listed.contains(name) {
-            return Err(integrity_error(format!(
-                "import archive contains unmanifested entry '{name}'"
-            )));
-        }
-    }
-    let export_bytes = by_name
-        .get("export.json")
-        .ok_or_else(|| schema_error("import archive is missing export.json"))?;
-    let export_value: Value = serde_json::from_slice(export_bytes)
+    let export_bytes =
+        export_bytes.ok_or_else(|| schema_error("import archive is missing export.json"))?;
+    let export_value: Value = serde_json::from_slice(&export_bytes)
         .map_err(|error| schema_error(format!("import export.json: {error}")))?;
     if export_value.get("schema_version").and_then(Value::as_u64)
         != Some(EXPORT_SCHEMA_VERSION as u64)
@@ -1409,74 +1518,10 @@ pub fn import_evidence_archive(
             ));
         }
     }
-    let mut counts: BTreeMap<String, u64> = BTreeMap::new();
-
-    // Re-run redaction on every text/json file before any document validation.
-    let mut bundle_files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
-    for (name, bytes) in &by_name {
-        let Some(relative) = name.strip_prefix("bundle/") else {
-            continue;
-        };
-        if !safe_relative(relative) {
-            return Err(integrity_error(format!(
-                "import bundle path is invalid: '{relative}'"
-            )));
-        }
-        if relative == "integrity.json" || relative == "import.json" {
-            continue;
-        }
-        let is_json = relative.ends_with(".json");
-        let is_text = is_json || is_text_path(relative);
-        let scrubbed = if is_json {
-            let (bytes, local) = redact_json_file(redactor, bytes);
-            merge_counts(&mut counts, local);
-            bytes
-        } else if is_text {
-            let (bytes, local) = redact_text_file(redactor, bytes);
-            merge_counts(&mut counts, local);
-            bytes
-        } else {
-            bytes.clone()
-        };
-        bundle_files.insert(relative.to_owned(), scrubbed);
-    }
-    for required in [
-        "run.json",
-        "verdict.json",
-        "provenance.json",
-        "fingerprint.json",
-        "cleanup.json",
-        "capture.json",
-        "artifacts/manifest.json",
-        "events.ndjson",
-    ] {
-        if !bundle_files.contains_key(required) {
-            return Err(schema_error(format!(
-                "import bundle is missing required file '{required}'"
-            )));
-        }
-    }
-    // Validate every JSON/NDJSON document before creating any staging path.
-    for (relative, bytes) in &bundle_files {
-        if relative.ends_with(".json") {
-            let _: Value = serde_json::from_slice(bytes)
-                .map_err(|error| schema_error(format!("import {relative} json: {error}")))?;
-        } else if relative == "events.ndjson" {
-            for line in String::from_utf8_lossy(bytes).lines() {
-                if line.trim().is_empty() {
-                    continue;
-                }
-                let _: Value = serde_json::from_str(line.trim())
-                    .map_err(|error| schema_error(format!("import event line: {error}")))?;
-            }
-        }
-    }
-    let run_value: Value = serde_json::from_slice(
-        bundle_files
-            .get("run.json")
-            .ok_or_else(|| schema_error("import bundle missing run.json"))?,
-    )
-    .map_err(|error| schema_error(format!("import run.json: {error}")))?;
+    let run_bytes = run_bytes
+        .ok_or_else(|| integrity_error(format!("import archive missing 'bundle/run.json'")))?;
+    let run_value: Value = serde_json::from_slice(&run_bytes)
+        .map_err(|error| schema_error(format!("import run.json: {error}")))?;
     if run_value.get("schema_version").and_then(Value::as_u64)
         != Some(EVIDENCE_SCHEMA_VERSION as u64)
         || run_value.get("kind").and_then(Value::as_str) != Some("run")
@@ -1485,15 +1530,105 @@ pub fn import_evidence_archive(
             "import bundle run.json has unsupported schema_version or kind",
         ));
     }
-    let run: RunRecord = serde_json::from_value(run_value.clone())
+    let run: RunRecord = serde_json::from_value(run_value)
         .map_err(|error| schema_error(format!("import run.json shape: {error}")))?;
-    let original_run_id = run.run_id.clone();
+    Ok(ImportHeader {
+        manifest_files,
+        export_id,
+        original_run_id: run.run_id,
+        mode: run.mode,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_import_bundle_text(
+    relative: &str,
+    bytes: &[u8],
+    original_run_id: &str,
+    new_run_id: &str,
+    manifest_files: &BTreeMap<String, ImportManifestFile>,
+    redactor: &Redactor,
+    now_unix: u64,
+    counts: &mut BTreeMap<String, u64>,
+) -> Result<Vec<u8>, StageError> {
+    if relative == "events.ndjson" {
+        let mut out = String::new();
+        for line in String::from_utf8_lossy(bytes).lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let mut value: Value = serde_json::from_str(trimmed)
+                .map_err(|error| schema_error(format!("import event line: {error}")))?;
+            rewrite_run_id(&mut value, original_run_id, new_run_id);
+            let (scrubbed, local) = redactor.scrub_with_report(&value, now_unix);
+            merge_counts(counts, local.counts_by_rule);
+            out.push_str(
+                &serde_json::to_string(&scrubbed)
+                    .map_err(|error| schema_error(format!("serialize import event: {error}")))?,
+            );
+            out.push('\n');
+        }
+        return Ok(out.into_bytes());
+    }
+    if relative.ends_with(".json") {
+        let mut value: Value = serde_json::from_slice(bytes)
+            .map_err(|error| schema_error(format!("import {relative} json: {error}")))?;
+        rewrite_run_id(&mut value, original_run_id, new_run_id);
+        if relative == "run.json" && !manifest_files.contains_key("bundle/measurements.json") {
+            if let Some(files) = value.get_mut("files").and_then(Value::as_object_mut) {
+                files.remove("measurements");
+            }
+        }
+        let (scrubbed, local) = redactor.scrub_with_report(&value, now_unix);
+        merge_counts(counts, local.counts_by_rule);
+        if relative == "run.json" {
+            if scrubbed.get("schema_version").and_then(Value::as_u64)
+                != Some(EVIDENCE_SCHEMA_VERSION as u64)
+                || scrubbed.get("kind").and_then(Value::as_str) != Some("run")
+            {
+                return Err(schema_error(
+                    "import bundle run.json has unsupported schema_version or kind",
+                ));
+            }
+            let run: RunRecord = serde_json::from_value(scrubbed.clone())
+                .map_err(|error| schema_error(format!("import run.json shape: {error}")))?;
+            if run.run_id != new_run_id {
+                return Err(schema_error("import run.json run_id rewrite failed"));
+            }
+        }
+        if relative == "measurements.json" {
+            let doc: stage_core::evidence_v2::MeasurementsDocument =
+                serde_json::from_value(scrubbed.clone())
+                    .map_err(|error| schema_error(format!("import measurements.json: {error}")))?;
+            doc.validate(new_run_id)?;
+        }
+        let mut text = serde_json::to_string_pretty(&scrubbed)
+            .map_err(|error| schema_error(format!("serialize import {relative}: {error}")))?;
+        text.push('\n');
+        return Ok(text.into_bytes());
+    }
+    let text = String::from_utf8_lossy(bytes);
+    let (scrubbed, local) = redactor.scrub_str_counted(&text);
+    merge_counts(counts, local);
+    Ok(scrubbed.into_bytes())
+}
+
+/// Validate and import a redacted export archive into a new local bundle. Never overwrites.
+pub fn import_evidence_archive(
+    target_root: &Path,
+    archive_path: &Path,
+    redactor: &Redactor,
+    now_unix: u64,
+) -> Result<Value, StageError> {
+    let header = scan_import_header(archive_path)?;
+    let original_run_id = header.original_run_id;
     let (_, archive_hash) = stream_file_sha256(archive_path)?;
     let mut attempt = 0u32;
     let mut new_run_id = parse_import_run_id(now_unix, &archive_hash, attempt);
     while target_root
         .join("runs")
-        .join(run.mode.as_str())
+        .join(header.mode.as_str())
         .join(&new_run_id)
         .exists()
         || target_root.join("staging").join(&new_run_id).exists()
@@ -1502,89 +1637,6 @@ pub fn import_evidence_archive(
         new_run_id = parse_import_run_id(now_unix, &archive_hash, attempt);
     }
     let staging_dir = target_root.join("staging").join(&new_run_id);
-
-    // Rewrite run_id and redact everything in memory before touching the target root.
-    let mut prepared: BTreeMap<String, Vec<u8>> = BTreeMap::new();
-    for (relative, bytes) in bundle_files {
-        let rewritten = if relative == "events.ndjson" {
-            let mut out = String::new();
-            for line in String::from_utf8_lossy(&bytes).lines() {
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                let mut value: Value = serde_json::from_str(trimmed)
-                    .map_err(|error| schema_error(format!("import event line: {error}")))?;
-                rewrite_run_id(&mut value, &original_run_id, &new_run_id);
-                let (scrubbed, local) = redactor.scrub_with_report(&value, now_unix);
-                merge_counts(&mut counts, local.counts_by_rule);
-                out.push_str(
-                    &serde_json::to_string(&scrubbed).map_err(|error| {
-                        schema_error(format!("serialize import event: {error}"))
-                    })?,
-                );
-                out.push('\n');
-            }
-            out.into_bytes()
-        } else if relative.ends_with(".json") {
-            let mut value: Value = serde_json::from_slice(&bytes)
-                .map_err(|error| schema_error(format!("import {relative} json: {error}")))?;
-            rewrite_run_id(&mut value, &original_run_id, &new_run_id);
-            let (scrubbed, local) = redactor.scrub_with_report(&value, now_unix);
-            merge_counts(&mut counts, local.counts_by_rule);
-            let mut text = serde_json::to_string_pretty(&scrubbed)
-                .map_err(|error| schema_error(format!("serialize import {relative}: {error}")))?;
-            text.push('\n');
-            text.into_bytes()
-        } else {
-            bytes
-        };
-        prepared.insert(relative, rewritten);
-    }
-    // Normalize run.files to drop stale measurements reference when absent.
-    let run_bytes = prepared
-        .get("run.json")
-        .ok_or_else(|| schema_error("import bundle missing run.json"))?;
-    let mut run_value: Value = serde_json::from_slice(run_bytes)
-        .map_err(|error| schema_error(format!("staged run.json: {error}")))?;
-    if let Some(object) = run_value.as_object_mut() {
-        if !prepared.contains_key("measurements.json") {
-            if let Some(files) = object.get_mut("files").and_then(Value::as_object_mut) {
-                files.remove("measurements");
-            }
-        }
-    }
-    let run: RunRecord = serde_json::from_value(run_value.clone())
-        .map_err(|error| schema_error(format!("import run.json shape: {error}")))?;
-    if run.run_id != new_run_id {
-        return Err(schema_error("import run.json run_id rewrite failed"));
-    }
-    let mut run_text = serde_json::to_string_pretty(&run_value)
-        .map_err(|error| schema_error(format!("serialize staged run.json: {error}")))?;
-    run_text.push('\n');
-    prepared.insert(String::from("run.json"), run_text.into_bytes());
-    if let Some(measurements) = prepared.get("measurements.json") {
-        let doc: stage_core::evidence_v2::MeasurementsDocument =
-            serde_json::from_slice(measurements)
-                .map_err(|error| schema_error(format!("import measurements.json: {error}")))?;
-        doc.validate(&new_run_id)?;
-    }
-    let import_record = ImportRecord {
-        schema_version: EVIDENCE_SCHEMA_VERSION,
-        kind: String::from("import"),
-        run_id: new_run_id.clone(),
-        export_id: export_id.clone(),
-        original_run_id: original_run_id.clone(),
-        trust: String::from("imported"),
-        imported_at: format_timestamp(now_unix),
-        rules_version: REDACTION_RULES_VERSION,
-    };
-    let mut import_text = serde_json::to_string_pretty(&import_record)
-        .map_err(|error| schema_error(format!("serialize import.json: {error}")))?;
-    import_text.push('\n');
-    prepared.insert(String::from("import.json"), import_text.into_bytes());
-
-    // All documents validated and rewritten in memory; now create staging.
     if staging_dir.exists() {
         return Err(integrity_error(
             "import staging directory already exists; retry",
@@ -1595,14 +1647,130 @@ pub fn import_evidence_archive(
         armed: true,
     };
     store::ensure_private_dir(&staging_dir)?;
-    let write_result: Result<(), StageError> = (|| {
-        for (relative, bytes) in &prepared {
-            store::write_atomic_private(&staging_dir.join(relative), bytes, 0o600)?;
+
+    let file = open_import_archive(archive_path)?;
+    let mut decoder = flate2::read::GzDecoder::new(BufReader::new(file));
+    let mut counts: BTreeMap<String, u64> = BTreeMap::new();
+    let mut seen_actual: BTreeSet<String> = BTreeSet::new();
+    let mut written_bundle: BTreeSet<String> = BTreeSet::new();
+    {
+        let mut stream = TarStream::new(&mut decoder);
+        while let Some((path, size)) = stream.next_header()? {
+            if path == "EXPORT-MANIFEST.json" {
+                stream.skip_entry(&path, size)?;
+                continue;
+            }
+            let expected = header.manifest_files.get(&path).ok_or_else(|| {
+                integrity_error(format!(
+                    "import archive contains unmanifested entry '{path}'"
+                ))
+            })?;
+            if expected.bytes != size {
+                return Err(integrity_error(format!(
+                    "import entry '{path}' size does not match manifest"
+                )));
+            }
+            if let Some(relative) = path.strip_prefix("bundle/") {
+                if !safe_relative(relative) {
+                    return Err(integrity_error(format!(
+                        "import bundle path is invalid: '{relative}'"
+                    )));
+                }
+                if relative == "integrity.json" || relative == "import.json" {
+                    let (_, sha) = stream.stream_entry(&path, size, |_| Ok(()))?;
+                    if sha != expected.sha256 {
+                        return Err(integrity_error(format!(
+                            "import entry '{path}' hash does not match manifest"
+                        )));
+                    }
+                    seen_actual.insert(path.clone());
+                    continue;
+                }
+                let is_text = relative.ends_with(".json")
+                    || relative == "events.ndjson"
+                    || is_text_path(relative);
+                let destination = staging_dir.join(relative);
+                if is_text {
+                    let bytes =
+                        stream.read_entry_vec(&path, size, EXPORT_MAX_DECOMPRESSED_BYTES)?;
+                    if evidence_v2::sha256_hex(&bytes) != expected.sha256 {
+                        return Err(integrity_error(format!(
+                            "import entry '{path}' hash does not match manifest"
+                        )));
+                    }
+                    let rewritten = process_import_bundle_text(
+                        relative,
+                        &bytes,
+                        &original_run_id,
+                        &new_run_id,
+                        &header.manifest_files,
+                        redactor,
+                        now_unix,
+                        &mut counts,
+                    )?;
+                    store::write_atomic_private(&destination, &rewritten, 0o600)?;
+                    written_bundle.insert(relative.to_owned());
+                } else {
+                    store::write_atomic_private_stream(&destination, 0o600, |out| {
+                        let (_, sha) = stream.stream_entry(&path, size, |chunk| {
+                            out.write_all(chunk)
+                                .map_err(|error| archive_io_error("write import entry", error))
+                        })?;
+                        if sha != expected.sha256 {
+                            return Err(integrity_error(format!(
+                                "import entry '{path}' hash does not match manifest"
+                            )));
+                        }
+                        Ok(())
+                    })?;
+                    written_bundle.insert(relative.to_owned());
+                }
+                seen_actual.insert(path.clone());
+            } else {
+                let (_, sha) = stream.stream_entry(&path, size, |_| Ok(()))?;
+                if sha != expected.sha256 {
+                    return Err(integrity_error(format!(
+                        "import entry '{path}' hash does not match manifest"
+                    )));
+                }
+                seen_actual.insert(path.clone());
+            }
         }
-        Ok(())
-    })();
-    write_result?;
-    let published = publish_staging_bundle(target_root, &staging_dir, &new_run_id, run.mode)?;
+        let mut consumed = stream.consumed;
+        drop(stream);
+        finish_tar_gz(&mut decoder, &mut consumed)?;
+    }
+    for path in header.manifest_files.keys() {
+        if !seen_actual.contains(path) {
+            return Err(integrity_error(format!("import archive missing '{path}'")));
+        }
+    }
+    for required in IMPORT_REQUIRED_BUNDLE_FILES {
+        if !written_bundle.contains(required) {
+            return Err(schema_error(format!(
+                "import bundle is missing required file '{required}'"
+            )));
+        }
+    }
+    let import_record = ImportRecord {
+        schema_version: EVIDENCE_SCHEMA_VERSION,
+        kind: String::from("import"),
+        run_id: new_run_id.clone(),
+        export_id: header.export_id.clone(),
+        original_run_id: original_run_id.clone(),
+        trust: String::from("imported"),
+        imported_at: format_timestamp(now_unix),
+        rules_version: REDACTION_RULES_VERSION,
+    };
+    let mut import_text = serde_json::to_string_pretty(&import_record)
+        .map_err(|error| schema_error(format!("serialize import.json: {error}")))?;
+    import_text.push('\n');
+    store::write_atomic_private(
+        &staging_dir.join("import.json"),
+        import_text.as_bytes(),
+        0o600,
+    )?;
+    let published = publish_staging_bundle(target_root, &staging_dir, &new_run_id, header.mode)?;
     staging_guard.armed = false;
     let verified = match verify_bundle(&published) {
         Ok(verified) => verified,
@@ -1621,7 +1789,7 @@ pub fn import_evidence_archive(
         "schema_version": EXPORT_SCHEMA_VERSION,
         "run_id": verified.run_id,
         "original_run_id": original_run_id,
-        "export_id": export_id,
+        "export_id": header.export_id,
         "mode": verified.mode.as_str(),
         "result": verified.result.as_str(),
         "trust": "imported",
@@ -1716,9 +1884,8 @@ fn publish_staging_bundle(
         store::remove_file_if_exists(&mode_marker)?;
     }
     let mut entries = Vec::new();
-    let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
-    collect_bundle_files(staging_dir, "", &mut files)?;
-    for relative in files.keys() {
+    let files = collect_bundle_paths(staging_dir)?;
+    for relative in &files {
         if relative == "integrity.json" {
             continue;
         }
@@ -1745,7 +1912,10 @@ fn publish_staging_bundle(
         .map_err(|error| schema_error(format!("serialize integrity.json: {error}")))?;
     text.push('\n');
     store::write_atomic_private(&staging_dir.join("integrity.json"), text.as_bytes(), 0o600)?;
-    for file in files.keys() {
+    for file in &files {
+        if file == "integrity.json" {
+            continue;
+        }
         store::sync_file(&staging_dir.join(file))?;
     }
     let parent = evidence_root.join("runs").join(mode.as_str());

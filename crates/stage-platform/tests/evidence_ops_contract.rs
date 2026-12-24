@@ -24,8 +24,8 @@ use stage_core::observe::{Observation, ObservationSource};
 use stage_core::redact::Redactor;
 use stage_platform::events_v2::{EventFilter, EventLog, EventLogConfig, EventV2};
 use stage_platform::evidence_archive::{
-    build_export_archive, deterministic_tar_gz, import_evidence_archive, read_tar_gz,
-    write_diagnostic_archive, write_export_file, ExportOptions,
+    deterministic_tar_gz, import_evidence_archive, read_tar_gz, write_diagnostic_archive,
+    write_export_file, ExportOptions,
 };
 use stage_platform::evidence_ops::{
     artifact_evidence, list_evidence, list_pins, measurement_evidence, pin_evidence,
@@ -1022,14 +1022,8 @@ fn export_import_roundtrip_redacted_deterministic_and_trust() {
         .with_known_secrets(&[String::from("sk-canary-0123456789")]);
 
     // Default export is deterministic and excludes logs/artifacts/visuals.
-    let (bytes1, export1) =
-        build_export_archive(&root, run_id, &ExportOptions::default(), &redactor, 100).unwrap();
-    let (bytes2, export2) =
-        build_export_archive(&root, run_id, &ExportOptions::default(), &redactor, 999).unwrap();
-    assert_eq!(bytes1, bytes2, "default export must be deterministic");
-    assert_eq!(export1["export_id"], export2["export_id"]);
     let out = root.join("export.stage-export.tar.gz");
-    write_export_file(
+    let export1 = write_export_file(
         &root,
         run_id,
         &out,
@@ -1038,7 +1032,23 @@ fn export_import_roundtrip_redacted_deterministic_and_trust() {
         100,
     )
     .unwrap();
-    assert_eq!(fs::read(&out).unwrap(), bytes1);
+    let out2 = root.join("export2.stage-export.tar.gz");
+    let export2 = write_export_file(
+        &root,
+        run_id,
+        &out2,
+        &ExportOptions::default(),
+        &redactor,
+        999,
+    )
+    .unwrap();
+    let bytes1 = fs::read(&out).unwrap();
+    assert_eq!(
+        bytes1,
+        fs::read(&out2).unwrap(),
+        "default export must be deterministic"
+    );
+    assert_eq!(export1["export_id"], export2["export_id"]);
     let entries = read_tar_gz(&out).unwrap();
     let names: Vec<&str> = entries.iter().map(|(name, _)| name.as_str()).collect();
     assert!(names.contains(&"export.json"));
@@ -1077,7 +1087,6 @@ fn export_import_roundtrip_redacted_deterministic_and_trust() {
         include_logs: true,
         ..ExportOptions::default()
     };
-    let (_, _) = build_export_archive(&root, run_id, &logs_only, &redactor, 100).unwrap();
     let logs_entries = read_tar_gz(&{
         let p = root.join("logs.tar.gz");
         write_export_file(&root, run_id, &p, &logs_only, &redactor, 100).unwrap();
