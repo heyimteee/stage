@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 use stage_core::api::{self, OperationDescriptor, RpcRequest, PROTOCOL_VERSION};
 use stage_core::doctor::{DoctorCheck, DoctorReport};
 use stage_core::error::{
-    CleanupReport, ErrorCode, ErrorEnvelope, PartialState, Phase, ResidualState, RunContext,
-    StageError,
+    CleanupReport, ErrorCode, ErrorEnvelope, PartialState, Phase, Remediation, ResidualState,
+    RetryRequirement, RunContext, StageError,
 };
 use stage_core::evidence_v2::{EventCategoryV2, RunResult};
 use stage_core::mode::ModeId;
@@ -26,13 +26,16 @@ use stage_engine::engine::{
     LifecycleRequest, LowLevelExec, LowLevelRunOutcome, LowLevelRunRequest, RecoveryReport,
     TestRunRequest,
 };
-use stage_engine::journal::{IdempotencyScope, Journal, JournalIdempotencyRecord, MutationBegin};
-use stage_engine::locks::HostLease;
+use stage_engine::journal::{
+    IdempotencyScope, Journal, JournalIdempotencyRecord, MutationBegin, PendingOperation,
+};
+use stage_engine::locks::{inspect_runtime_locks, HostLease, RuntimeLockInspection, StageLock};
 use stage_platform::events_v2::{EventFilter, EventV2, SubscriptionNext};
 use stage_platform::store;
 
 use crate::daemon::{
     run_meta_for, stamp_envelope_backend, ApprovalRecord, DaemonInner, DaemonResponse,
+    PendingRecovery,
 };
 use crate::runs::{finished_from_error, finished_from_outcome, FinishedRun, RunHandle};
 
@@ -315,6 +318,266 @@ pub fn recover_on_startup(inner: &Arc<DaemonInner>) -> Result<RecoveryReport, St
         return Err(error.clone());
     }
     Ok(merged)
+}
+
+fn recovery_inspection_error(operation: &str, cause: &StageError) -> StageError {
+    let boundary = cause
+        .durable_write
+        .as_ref()
+        .map(|write| write.boundary.clone())
+        .unwrap_or_else(|| String::from("journal.pending_operations"));
+    let mut error = StageError::new(
+        ErrorCode::DaemonRecoveryRequired,
+        Phase::Preflight,
+        format!(
+            "cannot inspect pending operations before '{operation}' (failing boundary '{boundary}'): {}",
+            cause.message
+        ),
+    )
+    .with_conditional_retry(
+        1,
+        vec![RetryRequirement::RemediationComplete],
+        "repair the host journal read failure, then retry; recovery is attempted in-process before admission",
+    );
+    error.details = json!({
+        "operation": operation,
+        "boundary": boundary,
+        "cause": cause.code.as_str(),
+        "cause_message": cause.message,
+        "status": "recovery_required",
+        "recoverable": true,
+    });
+    error = error.with_remediation(Remediation::for_code(
+        ErrorCode::DaemonRecoveryRequired,
+        format!(
+            "Repair the state directory read failure at '{boundary}', then retry '{operation}'."
+        ),
+    ));
+    error
+}
+
+fn recovery_required_error(
+    pending: &PendingRecovery,
+    requested_operation: &str,
+    cause: &StageError,
+    boundary_override: Option<&str>,
+) -> StageError {
+    let boundary = boundary_override
+        .map(str::to_owned)
+        .or_else(|| {
+            cause
+                .durable_write
+                .as_ref()
+                .map(|write| write.boundary.clone())
+        })
+        .unwrap_or_else(|| String::from("recovery.pending"));
+    let mut error = StageError::new(
+        ErrorCode::DaemonRecoveryRequired,
+        Phase::Preflight,
+        format!(
+            "operation '{}' on stage '{}' requires in-process recovery before '{requested_operation}' (failing boundary '{boundary}'): {}",
+            pending.op_id, pending.stage, cause.message
+        ),
+    )
+    .with_conditional_retry(
+        1,
+        vec![RetryRequirement::RemediationComplete],
+        "restore write access for the failing boundary, then retry; the daemon reconciles the pending operation in-process",
+    );
+    error.details = json!({
+        "op_id": pending.op_id,
+        "pending_op_id": pending.op_id,
+        "pending_operation": pending.op_kind,
+        "stage": pending.stage,
+        "run_id": pending.run_id,
+        "mode": pending.mode,
+        "phase": pending.last_phase,
+        "boundary": boundary,
+        "operation": requested_operation,
+        "cause": cause.code.as_str(),
+        "cause_message": cause.message,
+        "status": "recovery_required",
+        "recoverable": true,
+    });
+    error = error.with_remediation(Remediation::for_code(
+        ErrorCode::DaemonRecoveryRequired,
+        format!(
+            "Fix the write failure at '{boundary}', then retry '{requested_operation}'; staged reconciles pending operation '{}' in-process before admitting new work.",
+            pending.op_id
+        ),
+    ));
+    error
+}
+
+fn pending_operation_active_in_daemon(inner: &DaemonInner, op: &PendingOperation) -> bool {
+    if HostLease::new(inner.roots.host_lease_path())
+        .status(0)
+        .ok()
+        .flatten()
+        .is_some_and(|holder| holder.op_id == op.op_id)
+    {
+        return true;
+    }
+    if let Ok(lock) = StageLock::new(&inner.roots.runtime_root, &op.stage) {
+        if lock
+            .holder()
+            .ok()
+            .flatten()
+            .is_some_and(|holder| holder.op_id == op.op_id)
+        {
+            return true;
+        }
+    }
+    if let Ok(lock) = StageLock::workspace(&inner.roots.runtime_root, &op.stage) {
+        if lock
+            .holder()
+            .ok()
+            .flatten()
+            .is_some_and(|holder| holder.op_id == op.op_id)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn refresh_pending_recovery(
+    inner: &Arc<DaemonInner>,
+    boundary: Option<&str>,
+) -> Result<Vec<PendingRecovery>, StageError> {
+    let journal = Journal::new(inner.roots.journal_path());
+    let pending: Vec<PendingOperation> = journal
+        .pending_operations()?
+        .into_iter()
+        .filter(|op| !pending_operation_active_in_daemon(inner, op))
+        .collect();
+    let mut entries = inner
+        .pending_recovery
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut next = BTreeMap::new();
+    for op in pending {
+        let inherited = entries
+            .get(&op.op_id)
+            .and_then(|entry| entry.boundary.clone());
+        let entry = PendingRecovery {
+            op_id: op.op_id.clone(),
+            op_kind: op.op_kind,
+            stage: op.stage,
+            run_id: op.run_id,
+            mode: op.mode.to_string(),
+            last_phase: op.last_phase,
+            boundary: inherited.or_else(|| boundary.map(str::to_owned)),
+        };
+        next.insert(op.op_id, entry);
+    }
+    *entries = next;
+    Ok(entries.values().cloned().collect())
+}
+
+pub fn pending_recovery_snapshot(
+    inner: &Arc<DaemonInner>,
+) -> Result<Vec<PendingRecovery>, StageError> {
+    refresh_pending_recovery(inner, None)
+}
+
+fn is_engine_admission_operation(operation: &str) -> bool {
+    matches!(
+        operation,
+        "tests.run"
+            | "runs.start"
+            | "stages.up"
+            | "stages.down"
+            | "stages.reset"
+            | "shots.capture"
+            | "input.click"
+            | "input.move"
+            | "input.drag"
+            | "input.type"
+            | "input.key"
+            | "input.combo"
+    )
+}
+
+fn ensure_recovered_for_admission(
+    inner: &Arc<DaemonInner>,
+    operation: &str,
+) -> Result<(), StageError> {
+    let pending = match refresh_pending_recovery(inner, None) {
+        Ok(pending) => pending,
+        Err(cause) => return Err(recovery_inspection_error(operation, &cause)),
+    };
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let _gate = inner
+        .recovery_gate
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let pending = match refresh_pending_recovery(inner, None) {
+        Ok(pending) => pending,
+        Err(cause) => return Err(recovery_inspection_error(operation, &cause)),
+    };
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let first = pending[0].clone();
+    match recover_on_startup(inner) {
+        Ok(report) => {
+            if let Some(cause) = report.errors.first() {
+                let boundary = cause
+                    .durable_write
+                    .as_ref()
+                    .map(|write| write.boundary.clone());
+                let remaining = refresh_pending_recovery(inner, boundary.as_deref())
+                    .unwrap_or_else(|_| pending.clone());
+                let target = remaining.first().cloned().unwrap_or(first);
+                return Err(recovery_required_error(&target, operation, cause, None));
+            }
+            let remaining = refresh_pending_recovery(inner, None)?;
+            if !remaining.is_empty() {
+                let boundary = report
+                    .skipped
+                    .first()
+                    .map(|skip| format!("recovery.skipped.{}", skip.reason))
+                    .unwrap_or_else(|| String::from("recovery.pending"));
+                let cause = StageError::new(
+                    ErrorCode::DaemonRecoveryRequired,
+                    Phase::Preflight,
+                    format!(
+                        "in-process recovery left {} pending operation(s)",
+                        remaining.len()
+                    ),
+                );
+                let remaining =
+                    refresh_pending_recovery(inner, Some(&boundary)).unwrap_or(remaining);
+                let target = remaining.first().cloned().unwrap_or(first);
+                return Err(recovery_required_error(
+                    &target,
+                    operation,
+                    &cause,
+                    Some(&boundary),
+                ));
+            }
+            Ok(())
+        }
+        Err(cause) => {
+            let boundary = cause
+                .durable_write
+                .as_ref()
+                .map(|write| write.boundary.clone())
+                .unwrap_or_else(|| format!("recovery.{}", cause.code.as_str()));
+            let remaining = refresh_pending_recovery(inner, Some(&boundary))
+                .unwrap_or_else(|_| pending.clone());
+            let target = remaining.first().cloned().unwrap_or(first);
+            Err(recovery_required_error(
+                &target,
+                operation,
+                &cause,
+                Some(&boundary),
+            ))
+        }
+    }
 }
 
 pub fn resolve_pending_mutations(inner: &Arc<DaemonInner>) -> Result<(), StageError> {
@@ -836,6 +1099,20 @@ pub fn dispatch(inner: &Arc<DaemonInner>, request: &RpcRequest, peer_uid: u32) -
         );
         return finish_response(inner, request, envelope);
     }
+    if is_engine_admission_operation(descriptor.name) {
+        if let Err(error) = ensure_recovered_for_admission(inner, descriptor.name) {
+            let envelope = inner.failure_envelope(
+                descriptor.name,
+                request,
+                None,
+                vec![error],
+                None,
+                None,
+                None,
+            );
+            return finish_response(inner, request, envelope);
+        }
+    }
     let params_hash = canonical_params_hash(&request.params);
     let is_mutation = descriptor.policy.requires_owner();
     if !is_mutation {
@@ -1235,7 +1512,7 @@ fn execute_op(
     scope: Option<&IdempotencyScope>,
     params_hash: &str,
 ) -> Result<ErrorEnvelope, StageError> {
-    match descriptor.name {
+    let result = match descriptor.name {
         "modes.list" => handle_modes_list(inner, request),
         "plan.resolve" => handle_plan_resolve(inner, request),
         "doctor" => handle_doctor(inner, request),
@@ -1267,7 +1544,26 @@ fn execute_op(
             ErrorCode::RequestUnknownOp,
             format!("operation '{other}' is not implemented"),
         )),
+    };
+    if is_engine_admission_operation(descriptor.name) {
+        let boundary = match &result {
+            Ok(envelope) => envelope.errors.iter().find_map(|error| {
+                error
+                    .durable_write
+                    .as_ref()
+                    .map(|write| write.boundary.clone())
+            }),
+            Err(error) => error
+                .durable_write
+                .as_ref()
+                .map(|write| write.boundary.clone()),
+        };
+        stage_core::error::best_effort(
+            refresh_pending_recovery(inner, boundary.as_deref()),
+            "daemon.execute_op_refresh_pending_recovery",
+        );
     }
+    result
 }
 
 fn handle_modes_list(
@@ -1384,23 +1680,63 @@ fn handle_doctor(
             None,
         )),
     }
-    let now = inner.now();
-    match HostLease::new(inner.roots.host_lease_path()).status(now) {
-        Ok(None) => checks.push(DoctorCheck::pass(
-            "lease.state",
-            "runtime",
-            "host lease is free",
-        )),
-        Ok(Some(holder)) => checks.push(DoctorCheck::warn(
-            "lease.state",
-            "runtime",
-            Some(ErrorCode::PolicyLeaseConflict),
-            format!(
-                "host lease held by {} until {}",
-                holder.owner, holder.expires_at_unix
-            ),
-            None,
-        )),
+    let now_unix = inner.now();
+    match HostLease::new(inner.roots.host_lease_path()).inspect() {
+        Ok(info) if info.stale => {
+            let detail = match &info.holder {
+                Some(holder) => format!(
+                    "stale host lease record held by {} for operation {} (pid {}, claim_held={})",
+                    holder.owner, holder.op_id, holder.pid, info.claim_held
+                ),
+                None => format!(
+                    "stale or unreadable host lease metadata present (claim_held={})",
+                    info.claim_held
+                ),
+            };
+            checks.push(
+                DoctorCheck::fail_summary(
+                    "lease.state",
+                    "runtime",
+                    ErrorCode::DaemonRecoveryRequired,
+                    detail,
+                    "Restore write access and retry the operation; staged reconciles the stale lease in-process. Never force-release another owner's lease.",
+                )
+                .with_details(serde_json::to_value(&info).unwrap_or(Value::Null)),
+            );
+        }
+        Ok(info) if info.claim_held || info.holder.is_some() => {
+            let message = match &info.holder {
+                Some(holder) if now_unix > holder.expires_at_unix => format!(
+                    "host lease holder alive past TTL: {} held by {} until {}",
+                    holder.op_id, holder.owner, holder.expires_at_unix
+                ),
+                Some(holder) => format!(
+                    "host lease held by {} by live flock until {}",
+                    holder.owner, holder.expires_at_unix
+                ),
+                None => {
+                    String::from("host lease claim held by live flock; holder metadata unreadable")
+                }
+            };
+            checks.push(
+                DoctorCheck::warn(
+                    "lease.state",
+                    "runtime",
+                    Some(ErrorCode::PolicyLeaseConflict),
+                    message,
+                    None,
+                )
+                .with_details(json!({
+                    "inspection": serde_json::to_value(&info).unwrap_or(Value::Null),
+                    "past_ttl": info.holder.as_ref().is_some_and(|holder| now_unix > holder.expires_at_unix),
+                    "now_unix": now_unix,
+                })),
+            );
+        }
+        Ok(info) => checks.push(
+            DoctorCheck::pass("lease.state", "runtime", "host lease is free")
+                .with_details(serde_json::to_value(&info).unwrap_or(Value::Null)),
+        ),
         Err(error) => checks.push(DoctorCheck::fail_summary(
             "lease.state",
             "runtime",
@@ -1408,6 +1744,36 @@ fn handle_doctor(
             error.message,
             "inspect lease files and recover the daemon",
         )),
+    }
+    let stale_locks: Vec<RuntimeLockInspection> = inspect_runtime_locks(&inner.roots.runtime_root)
+        .into_iter()
+        .filter(|lock| lock.stale || lock.problem.is_some())
+        .collect();
+    if stale_locks.is_empty() {
+        checks.push(
+            DoctorCheck::pass(
+                "locks.state",
+                "runtime",
+                "stage and workspace locks are free",
+            )
+            .with_details(json!({"stale_locks": []})),
+        );
+    } else {
+        let names: Vec<String> = stale_locks.iter().map(|lock| lock.file.clone()).collect();
+        checks.push(
+            DoctorCheck::fail_summary(
+                "locks.state",
+                "runtime",
+                ErrorCode::DaemonRecoveryRequired,
+                format!(
+                    "{} stale lock file(s) without an active operation: {}",
+                    stale_locks.len(),
+                    names.join(", ")
+                ),
+                "Restore write access and retry the operation; staged reconciles stale locks in-process. Do not remove locks held by an active operation.",
+            )
+            .with_details(json!({"stale_locks": stale_locks})),
+        );
     }
     match inner.events.validate_all().and_then(|()| {
         inner
@@ -1484,18 +1850,56 @@ fn handle_doctor(
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clone();
-    checks.push(DoctorCheck::pass(
-        "recovery.state",
-        "runtime",
-        format!(
-            "daemon restart recovery reconciled {} operations",
-            recovery
-                .get("recovered_operations")
-                .and_then(Value::as_array)
-                .map(|items| items.len())
-                .unwrap_or(0)
+    let recovered_count = recovery
+        .get("recovered_operations")
+        .and_then(Value::as_array)
+        .map(|items| items.len())
+        .unwrap_or(0);
+    match pending_recovery_snapshot(inner) {
+        Ok(pending) if pending.is_empty() => checks.push(
+            DoctorCheck::pass(
+                "recovery.state",
+                "runtime",
+                format!(
+                    "daemon restart recovery reconciled {recovered_count} operations; no pending recovery operations"
+                ),
+            )
+            .with_details(json!({"pending_operations": [], "recovery_required": false})),
         ),
-    ));
+        Ok(pending) => {
+            let summary = pending
+                .iter()
+                .map(|item| format!("{} on stage {}", item.op_id, item.stage))
+                .collect::<Vec<_>>()
+                .join(", ");
+            checks.push(
+                DoctorCheck::fail(
+                    "recovery.state",
+                    "runtime",
+                    ErrorCode::DaemonRecoveryRequired,
+                    format!(
+                        "{} pending recovery operation(s): {summary}",
+                        pending.len()
+                    ),
+                    Remediation::for_code(
+                        ErrorCode::DaemonRecoveryRequired,
+                        "Restore write access for the failing boundary, then retry an operation or run recovery; staged reconciles pending operations in-process before admitting new work.",
+                    ),
+                )
+                .with_details(json!({
+                    "pending_operations": pending,
+                    "recovery_required": true,
+                })),
+            );
+        }
+        Err(error) => checks.push(DoctorCheck::fail_summary(
+            "recovery.state",
+            "runtime",
+            error.code,
+            error.message,
+            "inspect journal state and restore write access before retrying",
+        )),
+    }
     checks.push(DoctorCheck::not_checked(
         "helper.boundary",
         "security",
@@ -1516,10 +1920,21 @@ fn handle_health(
     request: &RpcRequest,
 ) -> Result<ErrorEnvelope, StageError> {
     let now = inner.now();
-    let (lease_held, lease_ok) = match HostLease::new(inner.roots.host_lease_path()).status(now) {
-        Ok(holder) => (holder.is_some(), true),
-        Err(_) => (false, false),
-    };
+    let (lease_held, lease_ok, lease_stale, lease_inspection) =
+        match HostLease::new(inner.roots.host_lease_path()).inspect() {
+            Ok(info) => (
+                info.holder.is_some() || info.claim_held,
+                true,
+                info.stale || (info.claim_held && info.holder_file_corrupt),
+                serde_json::to_value(&info).unwrap_or(Value::Null),
+            ),
+            Err(_) => (false, false, false, Value::Null),
+        };
+    let pending_recovery = pending_recovery_snapshot(inner).unwrap_or_default();
+    let stale_locks: Vec<RuntimeLockInspection> = inspect_runtime_locks(&inner.roots.runtime_root)
+        .into_iter()
+        .filter(|lock| lock.stale || lock.problem.is_some())
+        .collect();
     let active_runs = inner
         .runs
         .lock()
@@ -1533,7 +1948,12 @@ fn handle_health(
         .is_ok();
     let status = if !event_ok {
         "unhealthy"
-    } else if lease_held || !lease_ok {
+    } else if lease_held
+        || !lease_ok
+        || lease_stale
+        || !pending_recovery.is_empty()
+        || !stale_locks.is_empty()
+    {
         "degraded"
     } else {
         "ok"
@@ -1560,6 +1980,11 @@ fn handle_health(
         "active_runs": active_runs,
         "host_lease_held": lease_held,
         "lease_status": if lease_ok { "ok" } else { "error" },
+        "lease_stale": lease_stale,
+        "lease": lease_inspection,
+        "pending_recovery_ops": pending_recovery.len(),
+        "pending_recovery": pending_recovery,
+        "stale_locks": stale_locks.len(),
         "recovery": recovery,
         "checks": [],
         "stale_after_ms": inner.config.limits.max_wait_ms.saturating_mul(2),
@@ -2182,6 +2607,10 @@ fn finish_run(
     finished.envelope.operation = operation.to_owned();
     finished.envelope.run_id = run_id;
     handle.finish(finished);
+    stage_core::error::best_effort(
+        refresh_pending_recovery(inner, None),
+        "daemon.finish_run_refresh_pending_recovery",
+    );
 }
 
 fn handle_tests_run(

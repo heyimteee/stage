@@ -1,5 +1,6 @@
 #![allow(clippy::result_large_err)]
 
+use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{BufRead, BufReader, Write};
@@ -87,6 +88,18 @@ pub(crate) fn stamp_envelope_backend(backend: &BackendIdentity, envelope: &mut E
     envelope.backend_kind = Some(backend.kind.clone());
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PendingRecovery {
+    pub op_id: String,
+    pub op_kind: String,
+    pub stage: String,
+    pub run_id: String,
+    pub mode: String,
+    pub last_phase: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub boundary: Option<String>,
+}
+
 pub struct DaemonInner {
     pub roots: EngineRoots,
     pub factory: PlatformFactory,
@@ -108,6 +121,8 @@ pub struct DaemonInner {
     pub input_times: Mutex<VecDeque<Instant>>,
     pub shutdown: AtomicBool,
     pub recovery_summary: Mutex<Value>,
+    pub pending_recovery: Mutex<BTreeMap<String, PendingRecovery>>,
+    pub recovery_gate: Mutex<()>,
 }
 
 pub struct Daemon {
@@ -263,9 +278,15 @@ impl Daemon {
             input_times: Mutex::new(VecDeque::new()),
             shutdown: AtomicBool::new(false),
             recovery_summary: Mutex::new(Value::Null),
+            pending_recovery: Mutex::new(BTreeMap::new()),
+            recovery_gate: Mutex::new(()),
         });
         let recovery = ops::recover_on_startup(&inner)?;
         ops::resolve_pending_mutations(&inner)?;
+        stage_core::error::best_effort(
+            ops::refresh_pending_recovery(&inner, None),
+            "daemon.startup_refresh_pending_recovery",
+        );
         let restart_needed = tail_marker.is_some()
             || !recovery.recovered_staging.is_empty()
             || !recovery.recovered_operations.is_empty()

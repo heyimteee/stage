@@ -4,7 +4,9 @@
 use serde_json::{json, Value};
 use stage_core::api::Limits;
 use stage_core::mode::ModeId;
-use stage_engine::platform::{Clock, SystemClock};
+use stage_engine::journal::Journal;
+use stage_engine::locks::HostLease;
+use stage_engine::platform::{Clock, SystemClock, SystemProcessProbe};
 use stage_engine::roots::EngineRoots;
 use staged::daemon::{Daemon, DaemonConfig, PlatformFactory};
 use std::collections::BTreeMap;
@@ -1937,4 +1939,259 @@ tests:
         !counter.exists(),
         "native refusal must happen before execution"
     );
+}
+
+#[test]
+fn real_chmod_failure_recovers_in_process_or_reports_recovery_required() {
+    struct RestoreMode {
+        path: PathBuf,
+    }
+    impl Drop for RestoreMode {
+        fn drop(&mut self) {
+            let _ignored = fs::set_permissions(&self.path, fs::Permissions::from_mode(0o700));
+        }
+    }
+    let request = |file: &Path, id: &str| {
+        json!({
+            "op": "tests.run",
+            "id": id,
+            "owner": "agent-a",
+            "params": {
+                "file": file.to_string_lossy(),
+                "mode": "twin",
+                "test": "smoke",
+                "wait": true,
+            },
+        })
+    };
+    let doctor_check = |doctor: &Value, id: &str| {
+        doctor["result"]["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|check| check["id"] == id)
+            .cloned()
+            .unwrap_or_else(|| panic!("missing {id} check in {doctor}"))
+    };
+
+    // Failure -> restore permissions -> next operation reconciles in-process and succeeds.
+    let h = start_harness("chmod-recover");
+    let project = h.root.join("project");
+    write_fixture(
+        &project,
+        &[(
+            "tests/smoke.sh",
+            "#!/bin/sh\nset -eu\necho run >> \"$COUNTER_FILE\"\nexit 0\n",
+        )],
+    );
+    let counter = h.root.join("counter.txt");
+    let file = write_stagefile(&project, &counter, false);
+    let initial = call(&h.socket, request(&file, "initial"));
+    assert_eq!(initial["ok"], true, "{initial}");
+    let stages_dir = h.roots.state_root.join("stages");
+    assert!(stages_dir.is_dir());
+    let probe = stages_dir.join(".permission-probe");
+    fs::set_permissions(&stages_dir, fs::Permissions::from_mode(0o500)).unwrap();
+    let guard = RestoreMode {
+        path: stages_dir.clone(),
+    };
+    if fs::write(&probe, b"x").is_ok() {
+        let _ignored = fs::remove_file(&probe);
+        drop(guard);
+        eprintln!("not run: daemon chmod recovery check skipped: chmod 0500 directory is writable");
+        return;
+    }
+    let failed = call(&h.socket, request(&file, "failed"));
+    assert_eq!(failed["ok"], false, "{failed}");
+    assert_eq!(failed["errors"][0]["code"], "host.io_error", "{failed}");
+    assert!(!Journal::new(h.roots.journal_path())
+        .pending_operations()
+        .unwrap()
+        .is_empty());
+    assert!(h.roots.host_lease_path().exists());
+    fs::set_permissions(&stages_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    drop(guard);
+    let recovered = call(&h.socket, request(&file, "recovered"));
+    assert_eq!(recovered["ok"], true, "{recovered}");
+    assert_eq!(recovered["result"]["result"], "pass", "{recovered}");
+    assert!(Journal::new(h.roots.journal_path())
+        .pending_operations()
+        .unwrap()
+        .is_empty());
+    assert!(!h.roots.host_lease_path().exists());
+    let doctor = call(
+        &h.socket,
+        json!({"op": "doctor", "id": "doctor-ok", "params": {"offline": true}}),
+    );
+    assert_eq!(doctor["ok"], true, "{doctor}");
+    drop(h);
+
+    // Failure -> keep permissions -> next op refuses with daemon.recovery_required,
+    // doctor fails with remediation, health is degraded; restore still recovers.
+    let h = start_harness("chmod-stuck");
+    let project = h.root.join("project");
+    write_fixture(
+        &project,
+        &[(
+            "tests/smoke.sh",
+            "#!/bin/sh\nset -eu\necho run >> \"$COUNTER_FILE\"\nexit 0\n",
+        )],
+    );
+    let counter = h.root.join("counter.txt");
+    let file = write_stagefile(&project, &counter, false);
+    let initial = call(&h.socket, request(&file, "initial"));
+    assert_eq!(initial["ok"], true, "{initial}");
+    let stages_dir = h.roots.state_root.join("stages");
+    assert!(stages_dir.is_dir());
+    fs::set_permissions(&stages_dir, fs::Permissions::from_mode(0o500)).unwrap();
+    let _guard = RestoreMode {
+        path: stages_dir.clone(),
+    };
+    let failed = call(&h.socket, request(&file, "failed"));
+    assert_eq!(failed["ok"], false, "{failed}");
+    assert_eq!(failed["errors"][0]["code"], "host.io_error", "{failed}");
+    let pending = Journal::new(h.roots.journal_path())
+        .pending_operations()
+        .unwrap();
+    assert_eq!(pending.len(), 1, "{pending:?}");
+    let pending_op = pending[0].op_id.clone();
+
+    let refused = call(&h.socket, request(&file, "refused"));
+    assert_eq!(refused["ok"], false, "{refused}");
+    assert_eq!(
+        refused["errors"][0]["code"], "daemon.recovery_required",
+        "{refused}"
+    );
+    assert_eq!(refused["errors"][0]["class"], "environment_failure");
+    assert_eq!(
+        refused["errors"][0]["details"]["op_id"],
+        Value::String(pending_op.clone()),
+        "{refused}"
+    );
+    assert_eq!(
+        refused["errors"][0]["details"]["boundary"], "runtime.view.save",
+        "{refused}"
+    );
+    assert_eq!(
+        refused["errors"][0]["details"]["stage"], "demo",
+        "{refused}"
+    );
+    assert_eq!(refused["errors"][0]["retryable"], true, "{refused}");
+
+    let doctor = call(
+        &h.socket,
+        json!({"op": "doctor", "id": "doctor-stuck", "params": {"offline": true}}),
+    );
+    assert_eq!(doctor["ok"], false, "{doctor}");
+    assert_eq!(
+        doctor["errors"][0]["code"], "daemon.recovery_required",
+        "{doctor}"
+    );
+    let pending_check = doctor_check(&doctor, "recovery.state");
+    assert_eq!(pending_check["status"], "fail", "{pending_check}");
+    assert_eq!(
+        pending_check["code"], "daemon.recovery_required",
+        "{pending_check}"
+    );
+    assert!(
+        pending_check.get("remediation").is_some(),
+        "{pending_check}"
+    );
+    let lease_check = doctor_check(&doctor, "lease.state");
+    assert_eq!(lease_check["status"], "fail", "{lease_check}");
+    assert_eq!(
+        lease_check["code"], "daemon.recovery_required",
+        "{lease_check}"
+    );
+    assert!(lease_check.get("remediation").is_some(), "{lease_check}");
+    let health = call(
+        &h.socket,
+        json!({"op": "daemon.health", "id": "health-stuck", "params": {}}),
+    );
+    assert_eq!(health["ok"], true, "{health}");
+    assert_eq!(health["result"]["status"], "degraded", "{health}");
+    assert!(
+        health["result"]["pending_recovery_ops"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 1,
+        "{health}"
+    );
+    assert_eq!(health["result"]["lease_stale"], true, "{health}");
+
+    fs::set_permissions(&stages_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let recovered = call(&h.socket, request(&file, "recovered-after-stuck"));
+    assert_eq!(recovered["ok"], true, "{recovered}");
+    assert_eq!(recovered["result"]["result"], "pass", "{recovered}");
+    assert!(Journal::new(h.roots.journal_path())
+        .pending_operations()
+        .unwrap()
+        .is_empty());
+    assert!(!h.roots.host_lease_path().exists());
+    let doctor = call(
+        &h.socket,
+        json!({"op": "doctor", "id": "doctor-recovered", "params": {"offline": true}}),
+    );
+    assert_eq!(doctor["ok"], true, "{doctor}");
+    let health = call(
+        &h.socket,
+        json!({"op": "daemon.health", "id": "health-recovered", "params": {}}),
+    );
+    assert_eq!(health["ok"], true, "{health}");
+    assert_eq!(health["result"]["status"], "ok", "{health}");
+    let _ = pending_op;
+}
+
+#[test]
+fn doctor_warns_when_live_flock_holder_is_alive_past_ttl() {
+    let h = start_harness("lease-ttl-diagnostic");
+    let lease = HostLease::new(h.roots.host_lease_path());
+    lease
+        .acquire(
+            "alpha:op-old",
+            "op-old",
+            "demo",
+            "stage.test",
+            1,
+            1,
+            &SystemProcessProbe,
+        )
+        .unwrap();
+    let doctor = call(
+        &h.socket,
+        json!({"op": "doctor", "id": "doctor-ttl", "params": {"offline": true}}),
+    );
+    assert_eq!(doctor["ok"], true, "{doctor}");
+    let lease_check = doctor["result"]["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|check| check["id"] == "lease.state")
+        .expect("lease.state check");
+    assert_eq!(lease_check["status"], "warn", "{lease_check}");
+    assert_eq!(
+        lease_check["code"], "policy.lease_conflict",
+        "{lease_check}"
+    );
+    assert!(
+        lease_check["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("holder alive past TTL"),
+        "{lease_check}"
+    );
+    assert_eq!(lease_check["details"]["past_ttl"], true, "{lease_check}");
+    lease.release("alpha:op-old", "op-old").unwrap();
+    let clean = call(
+        &h.socket,
+        json!({"op": "doctor", "id": "doctor-clean", "params": {"offline": true}}),
+    );
+    assert_eq!(clean["ok"], true, "{clean}");
+    let lease_check = clean["result"]["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|check| check["id"] == "lease.state")
+        .expect("lease.state check");
+    assert_eq!(lease_check["status"], "pass", "{lease_check}");
 }
