@@ -1279,7 +1279,7 @@ pub fn bind_helper_socket(socket: &Path, owner_uid: u32, euid: u32) -> Result<Un
         failure(
             ErrorCode::HostIoError,
             format!(
-                "chown helper socket {} to uid {owner_uid}: {error}",
+                "unable to set owner of helper socket {} to uid {owner_uid}: {error}",
                 socket.display()
             ),
         )
