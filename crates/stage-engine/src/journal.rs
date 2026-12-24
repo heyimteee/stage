@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 pub use stage_core::api::IdempotencyScope;
+use stage_core::durable::{self, DurableWriteClass};
 use stage_core::error::{ErrorCode, Phase, ResidualState, StageError};
 use stage_core::lifecycle::{LifecycleEvent, StageRuntime, StageState};
 use stage_core::mode::ModeId;
@@ -510,6 +511,14 @@ fn collect_run_records(entries: &[JournalEntry]) -> BTreeMap<String, JournalRunR
 }
 
 fn repair_journal_tail(path: &Path) -> Result<(), StageError> {
+    durable::tag(
+        "journal.tail_repair",
+        DurableWriteClass::Authoritative,
+        repair_journal_tail_inner(path),
+    )
+}
+
+fn repair_journal_tail_inner(path: &Path) -> Result<(), StageError> {
     let mut file = match OpenOptions::new().read(true).write(true).open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -563,7 +572,8 @@ fn repair_journal_tail(path: &Path) -> Result<(), StageError> {
     }
     file.sync_all()
         .map_err(|error| journal_error(format!("sync repaired journal: {error}")))?;
-    crate::durable::observe("journal.tail_repair")?;
+    durable::observe("journal.tail_repair", DurableWriteClass::Authoritative)
+        .map_err(|error| journal_error(format!("repair journal tail: {error}")))?;
     Ok(())
 }
 
@@ -920,7 +930,17 @@ impl Journal {
         }
         let text = encode_journal(snapshot.generation, &snapshot.retained_entries)?;
         store::write_atomic_private(&self.path, text.as_bytes(), 0o600)?;
-        crate::durable::observe("journal.generation_repair")?;
+        durable::observe(
+            "journal.generation_repair",
+            DurableWriteClass::Authoritative,
+        )
+        .map_err(|error| {
+            durable::tag_error(
+                journal_error(format!("repair journal generation: {error}")),
+                "journal.generation_repair",
+                DurableWriteClass::Authoritative,
+            )
+        })?;
         let generation = snapshot.generation;
         let repaired = CachedJournal {
             active: snapshot.retained_entries.clone(),
@@ -982,11 +1002,30 @@ impl Journal {
     ) -> Result<(), StageError> {
         let kind = Self::journal_entry_kind(entry);
         self.append_unlocked(cache, entry)?;
-        crate::durable::observe("journal.append")?;
+        durable::observe("journal.append", DurableWriteClass::Authoritative).map_err(|error| {
+            durable::tag_error(
+                journal_error(format!("append journal entry: {error}")),
+                "journal.append",
+                DurableWriteClass::Authoritative,
+            )
+        })?;
         self.sync_unlocked()?;
         cache.journal_sig = file_sig(&self.path);
-        crate::durable::observe("journal.sync")?;
-        crate::durable::observe(&format!("journal.append_synced.{kind}"))?;
+        durable::observe("journal.sync", DurableWriteClass::Authoritative).map_err(|error| {
+            durable::tag_error(
+                journal_error(format!("sync journal: {error}")),
+                "journal.sync",
+                DurableWriteClass::Authoritative,
+            )
+        })?;
+        let synced_boundary = format!("journal.append_synced.{kind}");
+        durable::observe(&synced_boundary, DurableWriteClass::Authoritative).map_err(|error| {
+            durable::tag_error(
+                journal_error(format!("append synced journal entry: {error}")),
+                &synced_boundary,
+                DurableWriteClass::Authoritative,
+            )
+        })?;
         self.maybe_compact_unlocked(cache, entry.ts_unix)
     }
 
@@ -994,14 +1033,26 @@ impl Journal {
         let _guard = store::lock_exclusive(&self.lock_path())?;
         let mut cache = self.cache();
         self.append_unlocked(&mut cache, entry)?;
-        crate::durable::observe("journal.append")?;
+        durable::observe("journal.append", DurableWriteClass::Authoritative).map_err(|error| {
+            durable::tag_error(
+                journal_error(format!("append journal entry: {error}")),
+                "journal.append",
+                DurableWriteClass::Authoritative,
+            )
+        })?;
         Ok(())
     }
 
     pub fn sync(&self) -> Result<(), StageError> {
         let _guard = store::lock_exclusive(&self.lock_path())?;
         self.sync_unlocked()?;
-        crate::durable::observe("journal.sync")?;
+        durable::observe("journal.sync", DurableWriteClass::Authoritative).map_err(|error| {
+            durable::tag_error(
+                journal_error(format!("sync journal: {error}")),
+                "journal.sync",
+                DurableWriteClass::Authoritative,
+            )
+        })?;
         Ok(())
     }
 
@@ -1165,10 +1216,30 @@ impl Journal {
             .map_err(|error| journal_error(format!("serialize journal snapshot: {error}")))?;
         snapshot_text.push('\n');
         store::write_atomic_private(&self.snapshot_path(), snapshot_text.as_bytes(), 0o600)?;
-        crate::durable::observe("journal.compact_snapshot_published")?;
+        durable::observe(
+            "journal.compact_snapshot_published",
+            DurableWriteClass::Authoritative,
+        )
+        .map_err(|error| {
+            durable::tag_error(
+                journal_error(format!("publish journal snapshot: {error}")),
+                "journal.compact_snapshot_published",
+                DurableWriteClass::Authoritative,
+            )
+        })?;
         let journal_text = encode_journal(generation, &retained_entries)?;
         store::write_atomic_private(&self.path, journal_text.as_bytes(), 0o600)?;
-        crate::durable::observe("journal.compact_journal_published")?;
+        durable::observe(
+            "journal.compact_journal_published",
+            DurableWriteClass::Authoritative,
+        )
+        .map_err(|error| {
+            durable::tag_error(
+                journal_error(format!("publish compacted journal: {error}")),
+                "journal.compact_journal_published",
+                DurableWriteClass::Authoritative,
+            )
+        })?;
         let updated = CachedJournal {
             snapshot: Some(snapshot),
             active: retained_entries,
@@ -1726,7 +1797,17 @@ impl IdempotencyLedger {
             map.insert(record.scope.ledger_key(), value);
         }
         self.write_map(&map)?;
-        crate::durable::observe("idempotency.view.materialize")?;
+        durable::observe(
+            "idempotency.view.materialize",
+            DurableWriteClass::DerivedView,
+        )
+        .map_err(|error| {
+            durable::tag_error(
+                journal_error(format!("materialize idempotency view: {error}")),
+                "idempotency.view.materialize",
+                DurableWriteClass::DerivedView,
+            )
+        })?;
         Ok(())
     }
 
@@ -1734,8 +1815,16 @@ impl IdempotencyLedger {
         let mut text = serde_json::to_string_pretty(map)
             .map_err(|error| journal_error(format!("render idempotency ledger: {error}")))?;
         text.push('\n');
-        store::write_atomic_private(&self.path, text.as_bytes(), 0o600)?;
-        crate::durable::observe("idempotency.view.write")?;
+        store::write_derived_view(&self.path, text.as_bytes(), 0o600)?;
+        durable::observe("idempotency.view.write", DurableWriteClass::DerivedView).map_err(
+            |error| {
+                durable::tag_error(
+                    journal_error(format!("write idempotency view: {error}")),
+                    "idempotency.view.write",
+                    DurableWriteClass::DerivedView,
+                )
+            },
+        )?;
         Ok(())
     }
 }
@@ -1743,7 +1832,7 @@ impl IdempotencyLedger {
 /// Functions in this module that own durable writes and emit exactly one observation per write.
 #[doc(hidden)]
 pub const DURABLE_PRIMITIVES: &[&str] = &[
-    "repair_journal_tail",
+    "repair_journal_tail_inner",
     "ensure_journal_generation_unlocked",
     "append_synced_unlocked",
     "append",

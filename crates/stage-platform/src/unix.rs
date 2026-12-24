@@ -3,6 +3,7 @@
 
 use std::os::unix::net::UnixStream;
 
+use stage_core::durable::{self, DurableWriteClass};
 use stage_core::error::{ErrorCode, Phase, StageError};
 
 /// Return the effective UID of the peer connected to a Unix-domain socket.
@@ -81,6 +82,14 @@ pub fn current_uid() -> Result<u32, StageError> {
 
 /// Set socket permissions without changing any directory permissions.
 pub fn set_file_permissions(path: &std::path::Path, mode: u32) -> Result<(), StageError> {
+    durable::tag(
+        "unix.set_file_permissions",
+        DurableWriteClass::Authoritative,
+        set_file_permissions_inner(path, mode),
+    )
+}
+
+fn set_file_permissions_inner(path: &std::path::Path, mode: u32) -> Result<(), StageError> {
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).map_err(|error| {
         StageError::new(
@@ -89,7 +98,17 @@ pub fn set_file_permissions(path: &std::path::Path, mode: u32) -> Result<(), Sta
             format!("permission error for socket file: {error}"),
         )
     })?;
-    stage_core::durable::observe("unix.set_file_permissions")?;
+    durable::observe(
+        "unix.set_file_permissions",
+        DurableWriteClass::Authoritative,
+    )
+    .map_err(|error| {
+        StageError::new(
+            ErrorCode::HostIoError,
+            Phase::Report,
+            format!("permission error for socket file: {error}"),
+        )
+    })?;
     Ok(())
 }
 
@@ -134,4 +153,4 @@ pub fn socket_identity(path: &std::path::Path) -> Result<Option<SocketIdentity>,
 
 /// Functions in this module that own durable writes and emit exactly one observation per write.
 #[doc(hidden)]
-pub const DURABLE_PRIMITIVES: &[&str] = &["set_file_permissions"];
+pub const DURABLE_PRIMITIVES: &[&str] = &["set_file_permissions_inner"];

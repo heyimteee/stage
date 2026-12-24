@@ -843,6 +843,8 @@ pub struct StageError {
     pub context: Map<String, Value>,
     #[serde(default)]
     pub details: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub durable_write: Option<crate::durable::DurableWrite>,
 }
 
 impl StageError {
@@ -869,6 +871,7 @@ impl StageError {
             remediation,
             context: Map::new(),
             details: Value::Object(Map::new()),
+            durable_write: None,
         }
     }
 

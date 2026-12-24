@@ -11,6 +11,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 
+use crate::durable::{self, DurableWriteClass};
 use crate::error::{
     CleanupReport, CleanupStep, ErrorCode, PartialState, Phase, RunContext, StageError,
 };
@@ -1056,6 +1057,14 @@ fn safe_relative(path: &str) -> bool {
 }
 
 fn ensure_dir(path: &Path) -> Result<(), StageError> {
+    durable::tag(
+        "evidence.ensure_dir",
+        DurableWriteClass::Authoritative,
+        ensure_dir_inner(path),
+    )
+}
+
+fn ensure_dir_inner(path: &Path) -> Result<(), StageError> {
     if path.is_dir() {
         return Ok(());
     }
@@ -1068,7 +1077,8 @@ fn ensure_dir(path: &Path) -> Result<(), StageError> {
     }
     match builder.create(path) {
         Ok(()) => {
-            crate::durable::observe("evidence.ensure_dir")?;
+            durable::observe("evidence.ensure_dir", DurableWriteClass::Authoritative)
+                .map_err(|error| write_error(format!("create directory: {error}")))?;
             Ok(())
         }
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && path.is_dir() => Ok(()),
@@ -1077,6 +1087,20 @@ fn ensure_dir(path: &Path) -> Result<(), StageError> {
 }
 
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), StageError> {
+    let boundary = format!(
+        "evidence.write_atomic.{}",
+        path.file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| String::from("unknown"))
+    );
+    durable::tag(
+        &boundary,
+        DurableWriteClass::Authoritative,
+        write_atomic_inner(path, bytes, &boundary),
+    )
+}
+
+fn write_atomic_inner(path: &Path, bytes: &[u8], boundary: &str) -> Result<(), StageError> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     ensure_dir(parent)?;
     let file_name = path
@@ -1103,12 +1127,8 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), StageError> {
         return Err(write_error(format!("replace file atomically: {error}")));
     }
     fsync_dir(parent)?;
-    crate::durable::observe(&format!(
-        "evidence.write_atomic.{}",
-        path.file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| String::from("unknown"))
-    ))?;
+    durable::observe(boundary, DurableWriteClass::Authoritative)
+        .map_err(|error| write_error(format!("publish evidence file: {error}")))?;
     Ok(())
 }
 
@@ -1343,6 +1363,14 @@ impl BundleWriter {
     }
 
     pub fn append_event(&self, event: &mut RunEvent) -> Result<(), StageError> {
+        durable::tag(
+            "evidence.append_event",
+            DurableWriteClass::Authoritative,
+            self.append_event_inner(event),
+        )
+    }
+
+    fn append_event_inner(&self, event: &mut RunEvent) -> Result<(), StageError> {
         if event.run_id != self.run_id || event.mode != self.mode {
             return Err(evidence_error(
                 ErrorCode::HarnessInvariantViolation,
@@ -1369,6 +1397,14 @@ impl BundleWriter {
     }
 
     pub fn flush_events(&self) -> Result<(), StageError> {
+        durable::tag(
+            "evidence.events_flush",
+            DurableWriteClass::Authoritative,
+            self.flush_events_inner(),
+        )
+    }
+
+    fn flush_events_inner(&self) -> Result<(), StageError> {
         let path = self.staging_dir.join("events.ndjson");
         let file = fs::OpenOptions::new()
             .append(true)
@@ -1376,7 +1412,8 @@ impl BundleWriter {
             .map_err(|error| write_error(format!("open events file for sync: {error}")))?;
         file.sync_all()
             .map_err(|error| write_error(format!("sync run events: {error}")))?;
-        crate::durable::observe("evidence.events_flush")?;
+        durable::observe("evidence.events_flush", DurableWriteClass::Authoritative)
+            .map_err(|error| write_error(format!("flush run events: {error}")))?;
         Ok(())
     }
 
@@ -1483,7 +1520,31 @@ impl BundleWriter {
         fingerprint: &EvidenceFingerprint,
         cleanup: &CleanupRecord,
     ) -> Result<SealedBundle, StageError> {
-        if run.run_id != self.run_id || run.mode != self.mode {
+        let run_id = self.run_id.clone();
+        let mode = self.mode;
+        self.seal_inner(
+            run,
+            verdict,
+            provenance,
+            fingerprint,
+            cleanup,
+            &run_id,
+            mode,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn seal_inner(
+        self,
+        run: &RunRecord,
+        verdict: &Verdict,
+        provenance: &Provenance,
+        fingerprint: &EvidenceFingerprint,
+        cleanup: &CleanupRecord,
+        run_id: &str,
+        mode: ModeId,
+    ) -> Result<SealedBundle, StageError> {
+        if run.run_id != run_id || run.mode != mode {
             return Err(evidence_error(
                 ErrorCode::HarnessInvariantViolation,
                 "run record does not match evidence writer",
@@ -1542,13 +1603,26 @@ impl BundleWriter {
         self.flush_events()?;
         let mode_marker = self.staging_dir.join(".mode");
         if mode_marker.exists() {
-            fs::remove_file(&mode_marker)
-                .map_err(|error| write_error(format!("remove staging mode marker: {error}")))?;
+            fs::remove_file(&mode_marker).map_err(|error| {
+                durable::tag_error(
+                    write_error(format!("remove staging mode marker: {error}")),
+                    "evidence.seal_published",
+                    DurableWriteClass::Authoritative,
+                )
+            })?;
         }
         let integrity = compute_integrity(&self.staging_dir)?;
         write_json_atomic(&self.staging_dir.join("integrity.json"), &integrity)?;
-        sync_bundle_files(&self.staging_dir)?;
-        fsync_dir(&self.staging_dir)?;
+        durable::tag(
+            "evidence.seal_published",
+            DurableWriteClass::Authoritative,
+            sync_bundle_files(&self.staging_dir),
+        )?;
+        durable::tag(
+            "evidence.seal_published",
+            DurableWriteClass::Authoritative,
+            fsync_dir(&self.staging_dir),
+        )?;
         let parent = self.evidence_root.join("runs").join(self.mode.as_str());
         ensure_dir(&parent)?;
         let final_path = parent.join(&self.run_id);
@@ -1559,16 +1633,34 @@ impl BundleWriter {
             )));
         }
         if let Err(error) = fs::rename(&self.staging_dir, &final_path) {
-            return Err(write_error(format!(
-                "publish sealed bundle atomically: {error}"
-            )));
+            return Err(durable::tag_error(
+                write_error(format!("publish sealed bundle atomically: {error}")),
+                "evidence.seal_published",
+                DurableWriteClass::Authoritative,
+            ));
         }
         if let Some(staging_parent) = self.staging_dir.parent() {
-            fsync_dir(staging_parent)?;
+            durable::tag(
+                "evidence.seal_published",
+                DurableWriteClass::Authoritative,
+                fsync_dir(staging_parent),
+            )?;
         }
         mark_read_only_tree(&final_path)?;
-        fsync_dir(&parent)?;
-        crate::durable::observe("evidence.seal_published")?;
+        durable::tag(
+            "evidence.seal_published",
+            DurableWriteClass::Authoritative,
+            fsync_dir(&parent),
+        )?;
+        durable::observe("evidence.seal_published", DurableWriteClass::Authoritative).map_err(
+            |error| {
+                durable::tag_error(
+                    write_error(format!("publish sealed bundle: {error}")),
+                    "evidence.seal_published",
+                    DurableWriteClass::Authoritative,
+                )
+            },
+        )?;
         Ok(SealedBundle {
             run_id: self.run_id.clone(),
             mode: self.mode,
@@ -1600,6 +1692,14 @@ fn sync_bundle_files(dir: &Path) -> Result<(), StageError> {
 }
 
 fn mark_read_only_tree(root: &Path) -> Result<(), StageError> {
+    durable::tag(
+        "evidence.chmod_tree",
+        DurableWriteClass::Authoritative,
+        mark_read_only_tree_inner(root),
+    )
+}
+
+fn mark_read_only_tree_inner(root: &Path) -> Result<(), StageError> {
     fn apply(path: &Path) -> Result<(), StageError> {
         let metadata = fs::symlink_metadata(path)
             .map_err(|error| write_error(format!("stat sealed path: {error}")))?;
@@ -1629,7 +1729,8 @@ fn mark_read_only_tree(root: &Path) -> Result<(), StageError> {
             .map_err(|error| write_error(format!("sealed permissions: {error}")))
     }
     apply(root)?;
-    crate::durable::observe("evidence.chmod_tree")?;
+    durable::observe("evidence.chmod_tree", DurableWriteClass::Authoritative)
+        .map_err(|error| write_error(format!("seal bundle permissions: {error}")))?;
     Ok(())
 }
 
@@ -2005,6 +2106,20 @@ fn recover_one_staging(
     now_unix: u64,
     stale_after_secs: u64,
 ) -> Result<Option<RecoveredStaging>, StageError> {
+    durable::tag(
+        "evidence.recover_rename",
+        DurableWriteClass::Authoritative,
+        recover_one_staging_inner(evidence_root, staging, run_id, now_unix, stale_after_secs),
+    )
+}
+
+fn recover_one_staging_inner(
+    evidence_root: &Path,
+    staging: &Path,
+    run_id: &str,
+    now_unix: u64,
+    stale_after_secs: u64,
+) -> Result<Option<RecoveredStaging>, StageError> {
     let existing_run = fs::read_to_string(staging.join("run.json"))
         .ok()
         .and_then(|text| serde_json::from_str::<RunRecord>(&text).ok());
@@ -2202,7 +2317,8 @@ fn recover_one_staging(
             "publish recovered staging bundle: {error}"
         )));
     }
-    crate::durable::observe("evidence.recover_rename")?;
+    durable::observe("evidence.recover_rename", DurableWriteClass::Authoritative)
+        .map_err(|error| write_error(format!("publish recovered staging bundle: {error}")))?;
     mark_read_only_tree(&destination)?;
     fsync_dir(&destination_dir)?;
     if let Some(parent) = destination_dir.parent() {
@@ -2265,10 +2381,10 @@ pub fn recover_staging(
 /// Functions in this module that own durable writes and emit exactly one observation per write.
 #[doc(hidden)]
 pub const DURABLE_PRIMITIVES: &[&str] = &[
-    "ensure_dir",
-    "write_atomic",
-    "flush_events",
-    "seal",
-    "mark_read_only_tree",
-    "recover_one_staging",
+    "ensure_dir_inner",
+    "write_atomic_inner",
+    "flush_events_inner",
+    "seal_inner",
+    "mark_read_only_tree_inner",
+    "recover_one_staging_inner",
 ];

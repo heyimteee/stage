@@ -2,6 +2,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use stage_core::durable::{self, DurableWriteClass};
 use stage_core::error::{ErrorCode, Phase, StageError};
 use stage_core::lifecycle::{StageRuntime, STAGE_RUNTIME_SCHEMA_VERSION};
 
@@ -78,6 +79,14 @@ impl RuntimeStore {
     }
 
     pub fn save(&self, runtime: &StageRuntime) -> Result<(), StageError> {
+        durable::tag(
+            "runtime.view.save",
+            DurableWriteClass::DerivedView,
+            self.save_inner(runtime),
+        )
+    }
+
+    fn save_inner(&self, runtime: &StageRuntime) -> Result<(), StageError> {
         let parent = self.path.parent().unwrap_or_else(|| Path::new("."));
         fs::create_dir_all(parent)
             .map_err(|error| state_error(format!("create state directory: {error}")))?;
@@ -125,11 +134,12 @@ impl RuntimeStore {
             return Err(state_error(format!("replace runtime state: {error}")));
         }
         fsync_parent_dir(parent)?;
-        crate::durable::observe("runtime.view.save")?;
+        durable::observe("runtime.view.save", DurableWriteClass::DerivedView)
+            .map_err(|error| state_error(format!("save runtime state: {error}")))?;
         Ok(())
     }
 }
 
 /// Functions in this module that own durable writes and emit exactly one observation per write.
 #[doc(hidden)]
-pub const DURABLE_PRIMITIVES: &[&str] = &["save"];
+pub const DURABLE_PRIMITIVES: &[&str] = &["save_inner"];

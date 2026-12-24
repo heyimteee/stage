@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Read;
@@ -193,7 +193,7 @@ struct OpFinalizer<'a> {
     journal: &'a Journal,
     op_id: String,
     clock: Arc<dyn Clock>,
-    consumed: bool,
+    consumed: Cell<bool>,
 }
 
 impl<'a> OpFinalizer<'a> {
@@ -202,15 +202,21 @@ impl<'a> OpFinalizer<'a> {
             journal,
             op_id: op_id.to_owned(),
             clock,
-            consumed: false,
+            consumed: Cell::new(false),
         }
     }
+    fn disarm(&self) {
+        self.consumed.set(true);
+    }
+    fn is_consumed(&self) -> bool {
+        self.consumed.get()
+    }
     fn commit_failure(
-        mut self,
+        &self,
         error: &StageError,
         cleanup: CleanupVerdict,
     ) -> Result<(), StageError> {
-        self.consumed = true;
+        self.consumed.set(true);
         self.journal.append_synced(&JournalEntry::new(
             self.clock.now_unix(),
             &self.op_id,
@@ -229,14 +235,14 @@ impl<'a> OpFinalizer<'a> {
         ))
     }
     fn commit_outcome(
-        mut self,
+        &self,
         outcome: &RunOutcome,
         status: &str,
         error_code: Option<ErrorCode>,
         fallback_on_commit_error: bool,
         cleanup: CleanupVerdict,
     ) -> Result<(), StageError> {
-        self.consumed = true;
+        self.consumed.set(true);
         let value = serde_json::to_value(outcome).map_err(|err| {
             durable_write_error(
                 "journal_outcome_committed",
@@ -302,28 +308,6 @@ impl<'a> OpFinalizer<'a> {
             }
             Err(err) => Err(err),
         }
-    }
-}
-impl Drop for OpFinalizer<'_> {
-    fn drop(&mut self) {
-        if self.consumed {
-            return;
-        }
-        if stage_core::durable::write_failure_seen() {
-            return;
-        }
-        #[cfg(any(test, feature = "fault-injection"))]
-        {
-            if stage_core::durable::crashing()
-                || stage_core::durable::take_unconsumed_finalizer_allowed()
-            {
-                return;
-            }
-        }
-        debug_assert!(
-            self.consumed,
-            "OpFinalizer dropped without consuming its terminal outcome"
-        );
     }
 }
 
@@ -395,6 +379,7 @@ fn read_capture_file(path: &Path, max_bytes: usize) -> Result<Vec<u8>, StageErro
 }
 
 fn durable_write_error(step: &str, err: StageError) -> StageError {
+    let durable_write = err.durable_write.clone();
     let mut mapped = error(
         ErrorCode::HarnessInternalError,
         Phase::Report,
@@ -404,7 +389,43 @@ fn durable_write_error(step: &str, err: StageError) -> StageError {
         "step": step,
         "cause": err.code.as_str(),
     });
+    mapped.durable_write = durable_write;
     mapped
+}
+
+fn abort_on_durable_write(err: &StageError) -> bool {
+    err.durable_write.is_some()
+}
+
+fn record_durable_error(
+    errors: &mut Vec<StageError>,
+    step: &str,
+    err: StageError,
+) -> Result<(), StageError> {
+    let mapped = durable_write_error(step, err);
+    if abort_on_durable_write(&mapped) {
+        return Err(mapped);
+    }
+    errors.push(mapped);
+    Ok(())
+}
+
+fn handle_derived_view_result(
+    boundary: &str,
+    result: Result<(), StageError>,
+) -> Result<(), StageError> {
+    match result {
+        Ok(()) => Ok(()),
+        Err(error)
+            if error.durable_write.as_ref().is_some_and(|write| {
+                write.class == stage_core::durable::DurableWriteClass::DerivedView
+            }) =>
+        {
+            stage_core::durable::handle_derived_view_failure(boundary, Err(error));
+            Ok(())
+        }
+        Err(error) => Err(error),
+    }
 }
 
 fn media_type_for(name: &str) -> &'static str {
@@ -906,10 +927,6 @@ fn build_outcome_documents(
     }
 }
 
-fn abort_injected_durable_write(_err: &StageError) -> bool {
-    stage_core::durable::write_failure_seen()
-}
-
 fn merge_release_error(primary: StageError, release: Result<(), StageError>) -> StageError {
     match release {
         Ok(()) => primary,
@@ -965,7 +982,7 @@ fn push_transition_result(
     step: &str,
 ) -> Result<(), StageError> {
     if let Err(err) = result {
-        if abort_injected_durable_write(&err) {
+        if abort_on_durable_write(&err) {
             return Err(err);
         }
         if matches!(
@@ -986,6 +1003,9 @@ fn merge_release_errors(primary: StageError, release_err: Option<StageError>) ->
     match release_err {
         None => primary,
         Some(mut release_err) => {
+            if release_err.durable_write.is_none() {
+                release_err.durable_write = primary.durable_write.clone();
+            }
             release_err.details = json!({
                 "primary_code": primary.code.as_str(),
                 "primary_message": primary.message,
@@ -1380,13 +1400,8 @@ impl Engine {
             }
             TestIdempotencyLookup::Failed { error: failure, .. } => return Err(*failure),
             TestIdempotencyLookup::Committed(outcome) => {
-                let result = stage_core::durable::with_derived_view(|| {
-                    ledger.materialize_from_journal(&journal)
-                });
-                stage_core::durable::handle_derived_view_failure(
-                    "idempotency.view.materialize",
-                    result,
-                );
+                let result = ledger.materialize_from_journal(&journal);
+                handle_derived_view_result("idempotency.view.materialize", result)?;
                 return Ok(*outcome);
             }
         }
@@ -1647,12 +1662,88 @@ impl Engine {
         })
     }
 
-    #[allow(clippy::too_many_lines)]
     fn execute_accepted(&self, accepted: AcceptedRun<'_>) -> Result<RunOutcome, StageError> {
+        let journal = self.journal();
+        let clock = self.platform.clock.clone();
+        let op_id = accepted.op_id.clone();
+        let op_now = accepted.op_now;
+        let mode = accepted.request.mode;
+        let run_id = accepted.request.run_id.clone();
+        let stage = accepted.request.stage.clone();
+        if let Err(err) = self.append_wal(
+            &journal,
+            &JournalEntry::new(
+                op_now,
+                &op_id,
+                JournalEvent::OpCreated {
+                    op_kind: String::from(OP_KIND),
+                    stage: stage.clone(),
+                    run_id: run_id.clone(),
+                    mode,
+                    owner: accepted.request.owner.clone(),
+                    params_hash: accepted.params_hash.clone(),
+                    idempotency_scope: accepted.request.idempotency_scope.clone(),
+                },
+            ),
+        ) {
+            let op_pending = journal
+                .pending_operations()
+                .map(|ops| ops.iter().any(|op| op.op_id == op_id))
+                .unwrap_or(false);
+            let release_error = if op_pending {
+                let mut first: Option<StageError> = None;
+                for result in [
+                    accepted
+                        .workspace_lock
+                        .release(&accepted.lease_owner, &accepted.op_id),
+                    accepted
+                        .stage_lock
+                        .release(&accepted.lease_owner, &accepted.op_id),
+                ] {
+                    if let Err(release) = result {
+                        if first.is_none() {
+                            first = Some(release);
+                        }
+                    }
+                }
+                first
+            } else {
+                release_all_locks(
+                    &accepted.workspace_lock,
+                    &accepted.stage_lock,
+                    &accepted.host_lease,
+                    &accepted.lease_owner,
+                    &accepted.op_id,
+                )
+            };
+            return Err(merge_release_errors(
+                durable_write_error("journal", err),
+                release_error,
+            ));
+        }
+        let finalizer = OpFinalizer::new(&journal, &op_id, clock);
+        let result = self.execute_accepted_body(accepted, &finalizer);
+        if result.is_err() {
+            finalizer.disarm();
+        } else {
+            debug_assert!(
+                finalizer.is_consumed(),
+                "OpFinalizer returned success without consuming its terminal outcome"
+            );
+        }
+        result
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn execute_accepted_body(
+        &self,
+        accepted: AcceptedRun<'_>,
+        finalizer: &OpFinalizer<'_>,
+    ) -> Result<RunOutcome, StageError> {
         let AcceptedRun {
             request,
             selected,
-            params_hash,
+            params_hash: _,
             observation,
             mode_metadata,
             secret_values,
@@ -1668,7 +1759,6 @@ impl Engine {
             run_root,
             op_now,
         } = accepted;
-        stage_core::durable::begin_operation();
         let mode = request.mode;
         let run_id = request.run_id.clone();
         let stage = request.stage.clone();
@@ -1683,42 +1773,8 @@ impl Engine {
             .filter(|test| selected.iter().any(|name| name == &test.name))
             .cloned()
             .collect();
-
-        if let Err(err) = self.append_wal(
-            &journal,
-            &JournalEntry::new(
-                now,
-                &op_id,
-                JournalEvent::OpCreated {
-                    op_kind: String::from(OP_KIND),
-                    stage: stage.clone(),
-                    run_id: run_id.clone(),
-                    mode,
-                    owner: request.owner.clone(),
-                    params_hash: params_hash.clone(),
-                    idempotency_scope: request.idempotency_scope.clone(),
-                },
-            ),
-        ) {
-            if abort_injected_durable_write(&err) {
-                return Err(err);
-            }
-            let release_error = release_all_locks(
-                &workspace_lock,
-                &stage_lock,
-                &host_lease,
-                &lease_owner,
-                &op_id,
-            );
-            return Err(merge_release_errors(
-                durable_write_error("journal", err),
-                release_error,
-            ));
-        }
-        let finalizer = OpFinalizer::new(&journal, &op_id, clock.clone());
         #[cfg(any(test, feature = "fault-injection"))]
         if self.simulate_unconsumed_finalizer {
-            stage_core::durable::allow_unconsumed_finalizer_once();
             return Err(error(
                 ErrorCode::HarnessInternalError,
                 Phase::Report,
@@ -1746,7 +1802,7 @@ impl Engine {
             match BundleWriter::create(&self.roots.evidence_root, &run_id, mode, &run_record) {
                 Ok(writer) => writer,
                 Err(mut err) => {
-                    if abort_injected_durable_write(&err) {
+                    if abort_on_durable_write(&err) {
                         return Err(err);
                     }
                     let release_error = release_all_locks(
@@ -1756,6 +1812,12 @@ impl Engine {
                         &lease_owner,
                         &op_id,
                     );
+                    if release_error.as_ref().is_some_and(abort_on_durable_write) {
+                        return Err(merge_release_errors(
+                            durable_write_error("writer_create", err),
+                            release_error,
+                        ));
+                    }
                     if let Err(journal_err) =
                         finalizer.commit_failure(&err, CleanupVerdict::not_required())
                     {
@@ -1910,7 +1972,7 @@ impl Engine {
             &sink,
             now,
         ) {
-            if abort_injected_durable_write(&err) {
+            if abort_on_durable_write(&err) {
                 return Err(err);
             }
             let mut terminal_error = durable_write_error("transition", err);
@@ -1958,7 +2020,7 @@ impl Engine {
         match prepare_workspace(&self.roots, &run_id, &request.loaded, &mode_metadata) {
             Ok(_) => workspace_ready = true,
             Err(err) => {
-                if abort_injected_durable_write(&err) {
+                if abort_on_durable_write(&err) {
                     return Err(err);
                 }
                 let err = error(
@@ -2065,7 +2127,7 @@ impl Engine {
                     &sink,
                     clock.now_unix(),
                 ) {
-                    if abort_injected_durable_write(&err) {
+                    if abort_on_durable_write(&err) {
                         return Err(err);
                     }
                     start_err = Some(err);
@@ -2102,7 +2164,7 @@ impl Engine {
                     &sink,
                     clock.now_unix(),
                 ) {
-                    if abort_injected_durable_write(&err) {
+                    if abort_on_durable_write(&err) {
                         return Err(err);
                     }
                     start_err = Some(err);
@@ -2111,7 +2173,7 @@ impl Engine {
                 }
             }
             if let Some(err) = start_err {
-                if abort_injected_durable_write(&err) {
+                if abort_on_durable_write(&err) {
                     return Err(err);
                 }
                 work_errors.push(err);
@@ -2288,7 +2350,7 @@ impl Engine {
                         )?;
                     }
                     Err(err) => {
-                        if abort_injected_durable_write(&err) {
+                        if abort_on_durable_write(&err) {
                             return Err(err);
                         }
                         setup_failed = true;
@@ -2402,7 +2464,7 @@ impl Engine {
                             }
                             if test.retries.reset_home {
                                 if let Err(err) = self.platform.account.reset_home(&ctx) {
-                                    if abort_injected_durable_write(&err) {
+                                    if abort_on_durable_write(&err) {
                                         return Err(err);
                                     }
                                     work_errors.push(err);
@@ -2412,7 +2474,7 @@ impl Engine {
                                 if let Err(err) =
                                     crate::workspace::reseed_fixture_home(&request.loaded, &paths)
                                 {
-                                    if abort_injected_durable_write(&err) {
+                                    if abort_on_durable_write(&err) {
                                         return Err(err);
                                     }
                                     work_errors.push(durable_write_error("retry_reset_home", err));
@@ -2503,7 +2565,7 @@ impl Engine {
                                         }
                                     }
                                     Err(mut err) => {
-                                        if abort_injected_durable_write(&err) {
+                                        if abort_on_durable_write(&err) {
                                             return Err(err);
                                         }
                                         err.context.insert(String::from("test"), json!(test.name));
@@ -2593,7 +2655,7 @@ impl Engine {
                                 break;
                             }
                             Err(err) => {
-                                if abort_injected_durable_write(&err) {
+                                if abort_on_durable_write(&err) {
                                     return Err(err);
                                 }
                                 let mut failure = error(
@@ -2826,7 +2888,7 @@ impl Engine {
                         )?;
                     }
                     Err(err) => {
-                        if abort_injected_durable_write(&err) {
+                        if abort_on_durable_write(&err) {
                             return Err(err);
                         }
                         teardown_failed = true;
@@ -2905,7 +2967,7 @@ impl Engine {
                         Err(err) => Err(err.clone()),
                     };
                     if let Err(err) = &ledger_result {
-                        if abort_injected_durable_write(err) {
+                        if abort_on_durable_write(err) {
                             return Err(err.clone());
                         }
                     }
@@ -3079,7 +3141,7 @@ impl Engine {
                         Err(err) => Err(err.clone()),
                     };
                     if let Err(err) = &ledger_result {
-                        if abort_injected_durable_write(err) {
+                        if abort_on_durable_write(err) {
                             return Err(err.clone());
                         }
                     }
@@ -3202,7 +3264,7 @@ impl Engine {
                 }
                 CleanupStepKind::ReleaseLocks => {
                     if let Err(err) = workspace_lock.release(&lease_owner, &op_id) {
-                        if abort_injected_durable_write(&err) {
+                        if abort_on_durable_write(&err) {
                             return Err(err);
                         }
                         cleanup_failed = true;
@@ -3218,7 +3280,7 @@ impl Engine {
                         ));
                     }
                     if let Err(err) = stage_lock.release(&lease_owner, &op_id) {
-                        if abort_injected_durable_write(&err) {
+                        if abort_on_durable_write(&err) {
                             return Err(err);
                         }
                         cleanup_failed = true;
@@ -3246,7 +3308,7 @@ impl Engine {
                                 cleanup_steps.push(CleanupStep::ok(step_name));
                             }
                             Err(err) => {
-                                if abort_injected_durable_write(&err) {
+                                if abort_on_durable_write(&err) {
                                     return Err(err);
                                 }
                                 cleanup_failed = true;
@@ -3389,7 +3451,7 @@ impl Engine {
             if let Err(err) =
                 stage_core::evidence_v2::write_atomic(&marker_path, marker_text.as_bytes())
             {
-                if abort_injected_durable_write(&err) {
+                if abort_on_durable_write(&err) {
                     return Err(err);
                 }
                 cleanup_errors.push(err);
@@ -3634,7 +3696,7 @@ impl Engine {
         let pending_recorded = match pending_result {
             Ok(()) => true,
             Err(err) => {
-                if abort_injected_durable_write(&err) {
+                if abort_on_durable_write(&err) {
                     return Err(err);
                 }
                 let mut items = outcome.verdict.errors.clone();
@@ -3685,16 +3747,11 @@ impl Engine {
                     !pending_recorded,
                     CleanupVerdict::from_residual(residual.clone()),
                 )?;
-                let result = stage_core::durable::with_derived_view(|| {
-                    ledger.materialize_from_journal(&journal)
-                });
-                stage_core::durable::handle_derived_view_failure(
-                    "idempotency.view.materialize",
-                    result,
-                );
+                let result = ledger.materialize_from_journal(&journal);
+                handle_derived_view_result("idempotency.view.materialize", result)?;
             }
             Err(mut seal_err) => {
-                if abort_injected_durable_write(&seal_err) {
+                if abort_on_durable_write(&seal_err) {
                     return Err(seal_err);
                 }
                 seal_err.phase = Phase::Report;
@@ -4226,7 +4283,7 @@ impl Engine {
                         error_code: *error_code,
                     },
                 )) {
-                    repair_errors.push(durable_write_error("terminal_repair_op_completed", err));
+                    record_durable_error(&mut repair_errors, "terminal_repair_op_completed", err)?;
                 }
             }
             let created = op_created.get(op_id);
@@ -4234,10 +4291,11 @@ impl Engine {
                 if let Some(holder) = host_claim.holder() {
                     if holder.op_id == *op_id {
                         if let Err(err) = host_claim.release_holder(&holder.owner, &holder.op_id) {
-                            repair_errors.push(durable_write_error(
+                            record_durable_error(
+                                &mut repair_errors,
                                 "terminal_repair_release_host_lease",
                                 err,
-                            ));
+                            )?;
                         }
                     }
                 }
@@ -4246,19 +4304,23 @@ impl Engine {
                         Ok(marker) => {
                             if let Err(err) = fs::remove_file(&marker) {
                                 if err.kind() != std::io::ErrorKind::NotFound {
-                                    repair_errors.push(durable_write_error(
+                                    record_durable_error(
+                                        &mut repair_errors,
                                         "terminal_repair_marker_remove",
                                         error(
                                             ErrorCode::HostIoError,
                                             Phase::Cleanup,
                                             format!("remove pending marker: {err}"),
                                         ),
-                                    ));
+                                    )?;
                                 }
                             }
                         }
-                        Err(err) => repair_errors
-                            .push(durable_write_error("terminal_repair_marker_path", err)),
+                        Err(err) => record_durable_error(
+                            &mut repair_errors,
+                            "terminal_repair_marker_path",
+                            err,
+                        )?,
                     }
                 }
             } else if let Some((stage, run_id, mode)) = created {
@@ -4284,26 +4346,30 @@ impl Engine {
                                         &marker,
                                         text.as_bytes(),
                                     ) {
-                                        repair_errors.push(durable_write_error(
+                                        record_durable_error(
+                                            &mut repair_errors,
                                             "terminal_repair_marker",
                                             err,
-                                        ));
+                                        )?;
                                     }
                                 }
-                                Err(err) => repair_errors.push(durable_write_error(
+                                Err(err) => record_durable_error(
+                                    &mut repair_errors,
                                     "terminal_repair_marker_serialize",
                                     error(
                                         ErrorCode::HostEvidenceWriteFailed,
                                         Phase::Cleanup,
                                         format!("serialize terminal repair marker: {err}"),
                                     ),
-                                )),
+                                )?,
                             }
                         }
                     }
-                    Err(err) => {
-                        repair_errors.push(durable_write_error("terminal_repair_marker_path", err))
-                    }
+                    Err(err) => record_durable_error(
+                        &mut repair_errors,
+                        "terminal_repair_marker_path",
+                        err,
+                    )?,
                 }
                 match self.roots.stage_runtime_path(stage) {
                     Ok(runtime_path) => {
@@ -4349,31 +4415,39 @@ impl Engine {
                                             if let Err(err) =
                                                 journal.append_synced(&transition_entry)
                                             {
-                                                repair_errors.push(durable_write_error(
+                                                record_durable_error(
+                                                    &mut repair_errors,
                                                     "terminal_repair_transition",
                                                     err,
-                                                ));
+                                                )?;
                                             } else if let Err(err) = store.save(&next) {
-                                                repair_errors.push(durable_write_error(
+                                                record_durable_error(
+                                                    &mut repair_errors,
                                                     "terminal_repair_runtime_save",
                                                     err,
-                                                ));
+                                                )?;
                                             }
                                         }
-                                        Err(err) => repair_errors.push(durable_write_error(
+                                        Err(err) => record_durable_error(
+                                            &mut repair_errors,
                                             "terminal_repair_transition",
                                             err,
-                                        )),
+                                        )?,
                                     }
                                 }
                             }
-                            Err(err) => repair_errors
-                                .push(durable_write_error("terminal_repair_runtime_load", err)),
+                            Err(err) => record_durable_error(
+                                &mut repair_errors,
+                                "terminal_repair_runtime_load",
+                                err,
+                            )?,
                         }
                     }
-                    Err(err) => {
-                        repair_errors.push(durable_write_error("terminal_repair_runtime_path", err))
-                    }
+                    Err(err) => record_durable_error(
+                        &mut repair_errors,
+                        "terminal_repair_runtime_path",
+                        err,
+                    )?,
                 }
             }
         }
@@ -4516,7 +4590,7 @@ impl Engine {
         if let Some(holder) = host_claim.holder() {
             if !op_created.contains_key(&holder.op_id) {
                 if let Err(err) = host_claim.release_holder(&holder.owner, &holder.op_id) {
-                    repair_errors.push(durable_write_error("recover_orphan_host_lease", err));
+                    record_durable_error(&mut repair_errors, "recover_orphan_host_lease", err)?;
                 }
             }
         }
@@ -4612,7 +4686,7 @@ impl Engine {
                                     },
                                 ),
                             ) {
-                                errors.push(durable_write_error("recovery_journal", err));
+                                record_durable_error(&mut errors, "recovery_journal", err)?;
                             }
                             if cleanup_verified {
                                 if let Some(holder) = host_claim.holder() {
@@ -4620,10 +4694,11 @@ impl Engine {
                                         if let Err(err) =
                                             host_claim.release_holder(&holder.owner, &holder.op_id)
                                         {
-                                            errors.push(durable_write_error(
+                                            record_durable_error(
+                                                &mut errors,
                                                 "recovery_release_host_lease",
                                                 err,
-                                            ));
+                                            )?;
                                         }
                                     }
                                 }
@@ -4631,19 +4706,23 @@ impl Engine {
                                     Ok(marker) => {
                                         if let Err(err) = fs::remove_file(&marker) {
                                             if err.kind() != std::io::ErrorKind::NotFound {
-                                                errors.push(durable_write_error(
+                                                record_durable_error(
+                                                    &mut errors,
                                                     "recovery_marker_remove",
                                                     error(
                                                         ErrorCode::HostIoError,
                                                         Phase::Cleanup,
                                                         format!("remove pending marker: {err}"),
                                                     ),
-                                                ));
+                                                )?;
                                             }
                                         }
                                     }
-                                    Err(err) => errors
-                                        .push(durable_write_error("recovery_marker_path", err)),
+                                    Err(err) => record_durable_error(
+                                        &mut errors,
+                                        "recovery_marker_path",
+                                        err,
+                                    )?,
                                 }
                             } else {
                                 match self.roots.pending_cleanup_path(&op.run_id) {
@@ -4670,25 +4749,30 @@ impl Engine {
                                                             text.as_bytes(),
                                                         )
                                                     {
-                                                        errors.push(durable_write_error(
+                                                        record_durable_error(
+                                                            &mut errors,
                                                             "recovery_marker",
                                                             err,
-                                                        ));
+                                                        )?;
                                                     }
                                                 }
-                                                Err(err) => errors.push(durable_write_error(
+                                                Err(err) => record_durable_error(
+                                                    &mut errors,
                                                     "recovery_marker_serialize",
                                                     error(
                                                         ErrorCode::HostEvidenceWriteFailed,
                                                         Phase::Cleanup,
                                                         format!("serialize recovery marker: {err}"),
                                                     ),
-                                                )),
+                                                )?,
                                             }
                                         }
                                     }
-                                    Err(err) => errors
-                                        .push(durable_write_error("recovery_marker_path", err)),
+                                    Err(err) => record_durable_error(
+                                        &mut errors,
+                                        "recovery_marker_path",
+                                        err,
+                                    )?,
                                 }
                             }
                             if !cleanup_verified
@@ -4732,21 +4816,24 @@ impl Engine {
                                         if let Err(err) =
                                             self.append_wal(journal, &transition_entry)
                                         {
-                                            errors.push(durable_write_error(
+                                            record_durable_error(
+                                                &mut errors,
                                                 "recovery_transition",
                                                 err,
-                                            ));
+                                            )?;
                                         } else {
                                             runtime = next;
                                         }
                                     }
-                                    Err(err) => {
-                                        errors.push(durable_write_error("recovery_transition", err))
-                                    }
+                                    Err(err) => record_durable_error(
+                                        &mut errors,
+                                        "recovery_transition",
+                                        err,
+                                    )?,
                                 }
                             }
                             if let Err(err) = store.save(&runtime) {
-                                errors.push(durable_write_error("recovery_runtime_save", err));
+                                record_durable_error(&mut errors, "recovery_runtime_save", err)?;
                             }
                             let mut actions = vec![String::from("commit_pending_outcome")];
                             if !cleanup_verified {
@@ -4954,7 +5041,7 @@ impl Engine {
                     },
                 ),
             ) {
-                errors.push(durable_write_error("recovery_journal", err));
+                record_durable_error(&mut errors, "recovery_journal", err)?;
             }
         }
         if let Err(err) = self.append_wal(
@@ -4978,32 +5065,33 @@ impl Engine {
                 },
             ),
         ) {
-            errors.push(durable_write_error("recovery_journal", err));
+            record_durable_error(&mut errors, "recovery_journal", err)?;
         }
         if cleanup_allows_release(&cleanup_verdict) {
             match self.roots.pending_cleanup_path(&op.run_id) {
                 Ok(marker) => {
                     if let Err(err) = fs::remove_file(&marker) {
                         if err.kind() != std::io::ErrorKind::NotFound {
-                            errors.push(durable_write_error(
+                            record_durable_error(
+                                &mut errors,
                                 "recovery_marker_remove",
                                 error(
                                     ErrorCode::HostIoError,
                                     Phase::Cleanup,
                                     format!("remove pending marker: {err}"),
                                 ),
-                            ));
+                            )?;
                         }
                     }
                 }
                 Err(err) => {
-                    errors.push(durable_write_error("recovery_marker_path", err));
+                    record_durable_error(&mut errors, "recovery_marker_path", err)?;
                 }
             }
             if let Some(holder) = host_claim.holder() {
                 if holder.op_id == op.op_id {
                     if let Err(err) = host_claim.release_holder(&holder.owner, &holder.op_id) {
-                        errors.push(durable_write_error("recovery_release_host_lease", err));
+                        record_durable_error(&mut errors, "recovery_release_host_lease", err)?;
                     }
                 }
             }
@@ -5011,7 +5099,7 @@ impl Engine {
             let marker_path = match self.roots.pending_cleanup_path(&op.run_id) {
                 Ok(path) => Some(path),
                 Err(err) => {
-                    errors.push(durable_write_error("recovery_marker_path", err));
+                    record_durable_error(&mut errors, "recovery_marker_path", err)?;
                     None
                 }
             };
@@ -5031,14 +5119,15 @@ impl Engine {
             let marker_text = match serde_json::to_string_pretty(&marker) {
                 Ok(text) => text,
                 Err(err) => {
-                    errors.push(durable_write_error(
+                    record_durable_error(
+                        &mut errors,
                         "recovery_marker",
                         error(
                             ErrorCode::HostEvidenceWriteFailed,
                             Phase::Report,
                             format!("serialize recovery marker: {err}"),
                         ),
-                    ));
+                    )?;
                     String::new()
                 }
             };
@@ -5046,12 +5135,12 @@ impl Engine {
                 if let Err(err) =
                     stage_core::evidence_v2::write_atomic(&marker_path, marker_text.as_bytes())
                 {
-                    errors.push(durable_write_error("recovery_marker", err));
+                    record_durable_error(&mut errors, "recovery_marker", err)?;
                 }
             }
         }
         if let Err(err) = self.load_runtime(journal, &store, &op.stage, now_unix, true) {
-            errors.push(durable_write_error("recovery_runtime_save", err));
+            record_durable_error(&mut errors, "recovery_runtime_save", err)?;
         }
         Ok(Some(RecoveredOperation {
             op_id: op.op_id.clone(),
@@ -5855,9 +5944,13 @@ impl Engine {
             Ok(())
         })();
         if let Err(operation_error) = operation {
+            if abort_on_durable_write(&operation_error) {
+                return Err(operation_error);
+            }
             let (cleanup_error, residual) =
                 self.lifecycle_failure_cleanup(&ctx, session.as_ref(), viewer.as_ref());
             let mut terminal_error = operation_error;
+            let cleanup_failed = cleanup_error.is_some();
             let failing = cleanup_error.unwrap_or_else(|| terminal_error.clone());
             let failure_payload = TransitionPayload {
                 last_error: Some(RuntimeError {
@@ -5882,7 +5975,12 @@ impl Engine {
                     Some(durable_write_error("lifecycle_transition", err)),
                 );
             }
-            let cleaned = residual.verified_clean();
+            let cleaned = !cleanup_failed
+                && ResidualState {
+                    lease_held: Some(false),
+                    ..residual.clone()
+                }
+                .verified_clean();
             if cleaned {
                 if let Err(err) = Self::lifecycle_release(
                     &workspace_lock,
@@ -5952,7 +6050,19 @@ impl Engine {
                 ),
             )
         })?;
-        self.append_wal(
+        let release_on_error = |error: StageError| -> StageError {
+            match Self::lifecycle_release(
+                &workspace_lock,
+                &stage_lock,
+                &host_lease,
+                &lease_owner,
+                &request.op_id,
+            ) {
+                Ok(()) => error,
+                Err(release_error) => merge_release_errors(error, Some(release_error)),
+            }
+        };
+        if let Err(err) = self.append_wal(
             &journal,
             &JournalEntry::new(
                 now_unix,
@@ -5962,8 +6072,10 @@ impl Engine {
                     cleanup: CleanupVerdict::not_required(),
                 },
             ),
-        )?;
-        self.append_wal(
+        ) {
+            return Err(release_on_error(err));
+        }
+        if let Err(err) = self.append_wal(
             &journal,
             &JournalEntry::new(
                 now_unix,
@@ -5973,7 +6085,9 @@ impl Engine {
                     error_code: None,
                 },
             ),
-        )?;
+        ) {
+            return Err(release_on_error(err));
+        }
         Self::lifecycle_release(
             &workspace_lock,
             &stage_lock,
@@ -6137,6 +6251,9 @@ impl Engine {
                 ));
             }
             Err(err) => {
+                if abort_on_durable_write(&err) {
+                    return Err(err);
+                }
                 clean = false;
                 steps.push(CleanupStep::failed("stop_jobs", err.code, &err.message));
                 cleanup_errors.push(err);
@@ -6321,6 +6438,9 @@ impl Engine {
                     steps.push(CleanupStep::ok("release_locks"));
                 }
                 Err(err) => {
+                    if abort_on_durable_write(&err) {
+                        return Err(err);
+                    }
                     clean = false;
                     residual.lease_held = Some(host_lease.exists());
                     steps.push(CleanupStep::failed(

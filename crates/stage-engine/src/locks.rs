@@ -3,11 +3,11 @@
 /// Functions in this module that own durable writes and emit exactly one observation per write.
 #[doc(hidden)]
 pub const DURABLE_PRIMITIVES: &[&str] = &[
-    "open_private_file",
-    "write_holder_atomic",
-    "remove_file_if_present",
-    "write_lock_holder",
-    "clear_lock_file",
+    "open_private_file_inner",
+    "write_holder_atomic_inner",
+    "remove_file_if_present_inner",
+    "write_lock_holder_inner",
+    "clear_lock_file_inner",
 ];
 
 use serde::{Deserialize, Serialize};
@@ -16,6 +16,7 @@ use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use stage_core::durable::{self, DurableWriteClass};
 use stage_core::error::{ErrorCode, Phase, StageError};
 
 use crate::platform::ProcessProbe;
@@ -322,6 +323,14 @@ fn read_lock_holder_lenient(path: &Path) -> Option<LockHolder> {
 }
 
 fn open_private_file(path: &Path, create_parent: bool) -> Result<File, StageError> {
+    durable::tag(
+        "lock.open_private_file",
+        DurableWriteClass::Authoritative,
+        open_private_file_inner(path, create_parent),
+    )
+}
+
+fn open_private_file_inner(path: &Path, create_parent: bool) -> Result<File, StageError> {
     if create_parent {
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -340,7 +349,8 @@ fn open_private_file(path: &Path, create_parent: bool) -> Result<File, StageErro
     let file = options
         .open(path)
         .map_err(|error| io_error(format!("open lock file: {error}")))?;
-    crate::durable::observe("lock.open_private_file")?;
+    durable::observe("lock.open_private_file", DurableWriteClass::Authoritative)
+        .map_err(|error| io_error(format!("open lock file: {error}")))?;
     Ok(file)
 }
 
@@ -357,6 +367,14 @@ fn temp_sibling(path: &Path, label: &str) -> PathBuf {
 }
 
 fn write_holder_atomic(path: &Path, value: &impl Serialize) -> Result<(), StageError> {
+    durable::tag(
+        "lock.write_holder_atomic",
+        DurableWriteClass::Authoritative,
+        write_holder_atomic_inner(path, value),
+    )
+}
+
+fn write_holder_atomic_inner(path: &Path, value: &impl Serialize) -> Result<(), StageError> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)
@@ -402,14 +420,27 @@ fn write_holder_atomic(path: &Path, value: &impl Serialize) -> Result<(), StageE
             }
         }
     }
-    crate::durable::observe("lock.write_holder_atomic")?;
+    durable::observe("lock.write_holder_atomic", DurableWriteClass::Authoritative)
+        .map_err(|error| io_error(format!("publish lock file: {error}")))?;
     Ok(())
 }
 
 fn remove_file_if_present(path: &Path) -> Result<(), StageError> {
+    durable::tag(
+        "lock.remove_file_if_present",
+        DurableWriteClass::Authoritative,
+        remove_file_if_present_inner(path),
+    )
+}
+
+fn remove_file_if_present_inner(path: &Path) -> Result<(), StageError> {
     match fs::remove_file(path) {
         Ok(()) => {
-            crate::durable::observe("lock.remove_file_if_present")?;
+            durable::observe(
+                "lock.remove_file_if_present",
+                DurableWriteClass::Authoritative,
+            )
+            .map_err(|error| io_error(format!("remove lock file: {error}")))?;
             Ok(())
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -660,7 +691,16 @@ impl HostLease {
             acquired_at_unix,
             expires_at_unix: now_unix.saturating_add(ttl_secs),
         };
-        write_holder_atomic(&self.path, &holder)?;
+        if let Err(error) = write_holder_atomic(&self.path, &holder) {
+            if let Err(cleanup_error) = remove_file_if_present(&self.path) {
+                let mut merged = error;
+                merged.details = serde_json::json!({
+                    "cleanup_error": cleanup_error.message,
+                });
+                return Err(merged);
+            }
+            return Err(error);
+        }
         if let Some(claim_file) = new_claim {
             *guard = Some(claim_file);
         }
@@ -766,6 +806,14 @@ fn safe_lock_component(value: &str) -> bool {
 }
 
 fn write_lock_holder(file: &mut File, holder: &LockHolder) -> Result<(), StageError> {
+    durable::tag(
+        "lock.write_lock_holder",
+        DurableWriteClass::Authoritative,
+        write_lock_holder_inner(file, holder),
+    )
+}
+
+fn write_lock_holder_inner(file: &mut File, holder: &LockHolder) -> Result<(), StageError> {
     let mut text = serde_json::to_string_pretty(holder)
         .map_err(|error| io_error(format!("serialize lock holder: {error}")))?;
     text.push('\n');
@@ -777,18 +825,28 @@ fn write_lock_holder(file: &mut File, holder: &LockHolder) -> Result<(), StageEr
         .map_err(|error| io_error(format!("write lock holder: {error}")))?;
     file.sync_all()
         .map_err(|error| io_error(format!("sync lock holder: {error}")))?;
-    crate::durable::observe("lock.write_lock_holder")?;
+    durable::observe("lock.write_lock_holder", DurableWriteClass::Authoritative)
+        .map_err(|error| io_error(format!("write lock holder: {error}")))?;
     Ok(())
 }
 
 fn clear_lock_file(file: &mut File) -> Result<(), StageError> {
+    durable::tag(
+        "lock.clear_lock_file",
+        DurableWriteClass::Authoritative,
+        clear_lock_file_inner(file),
+    )
+}
+
+fn clear_lock_file_inner(file: &mut File) -> Result<(), StageError> {
     file.seek(SeekFrom::Start(0))
         .map_err(|error| io_error(format!("seek lock file: {error}")))?;
     file.set_len(0)
         .map_err(|error| io_error(format!("truncate lock file: {error}")))?;
     file.sync_all()
         .map_err(|error| io_error(format!("sync lock file: {error}")))?;
-    crate::durable::observe("lock.clear_lock_file")?;
+    durable::observe("lock.clear_lock_file", DurableWriteClass::Authoritative)
+        .map_err(|error| io_error(format!("clear lock file: {error}")))?;
     Ok(())
 }
 

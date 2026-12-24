@@ -8,7 +8,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use stage_core::durable;
+use stage_core::durable::{self, DurableWriteClass};
 use stage_core::error::{ErrorCode, Phase, StageError};
 
 fn io_error(context: &str, error: std::io::Error) -> StageError {
@@ -61,6 +61,18 @@ fn create_private_dir(path: &Path) -> std::io::Result<()> {
 /// Create a stage-owned private directory tree with 0700 on newly created components only.
 /// Existing directories (including user ancestors) are never chmodded.
 pub fn ensure_private_dir(path: &Path) -> Result<(), StageError> {
+    ensure_private_dir_class(path, DurableWriteClass::Authoritative)
+}
+
+fn ensure_private_dir_class(path: &Path, class: DurableWriteClass) -> Result<(), StageError> {
+    durable::tag(
+        "store.ensure_private_dir",
+        class,
+        ensure_private_dir_inner(path, class),
+    )
+}
+
+fn ensure_private_dir_inner(path: &Path, class: DurableWriteClass) -> Result<(), StageError> {
     if path.exists() {
         if !path.is_dir() {
             return Err(io_error(
@@ -96,14 +108,50 @@ pub fn ensure_private_dir(path: &Path) -> Result<(), StageError> {
             dir_sync(parent)?;
         }
     }
-    durable::observe("store.ensure_private_dir")?;
+    durable::observe("store.ensure_private_dir", class)
+        .map_err(|error| io_error("ensure private directory", error))?;
     Ok(())
 }
 
 /// Atomically replace a private state file with `bytes`, ensuring private parents and 0600.
 pub fn write_atomic_private(path: &Path, bytes: &[u8], mode: u32) -> Result<(), StageError> {
+    durable::tag(
+        "store.write_atomic_private",
+        DurableWriteClass::Authoritative,
+        write_atomic_private_inner(
+            path,
+            bytes,
+            mode,
+            "store.write_atomic_private",
+            DurableWriteClass::Authoritative,
+        ),
+    )
+}
+
+/// Atomically replace a derived view (rebuildable from the journal) with `bytes`.
+pub fn write_derived_view(path: &Path, bytes: &[u8], mode: u32) -> Result<(), StageError> {
+    durable::tag(
+        "store.write_derived_view",
+        DurableWriteClass::DerivedView,
+        write_atomic_private_inner(
+            path,
+            bytes,
+            mode,
+            "store.write_derived_view",
+            DurableWriteClass::DerivedView,
+        ),
+    )
+}
+
+fn write_atomic_private_inner(
+    path: &Path,
+    bytes: &[u8],
+    mode: u32,
+    boundary: &str,
+    class: DurableWriteClass,
+) -> Result<(), StageError> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    ensure_private_dir(parent)?;
+    ensure_private_dir_class(parent, class)?;
     let file_name = path
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
@@ -145,12 +193,21 @@ pub fn write_atomic_private(path: &Path, bytes: &[u8], mode: u32) -> Result<(), 
     if !parent.as_os_str().is_empty() {
         dir_sync(parent)?;
     }
-    durable::observe("store.write_atomic_private")?;
+    durable::observe(boundary, class)
+        .map_err(|error| io_error("write atomic private file", error))?;
     Ok(())
 }
 
 /// Atomically replace a user-requested output file without chmodding existing user directories.
 pub fn write_atomic_user(path: &Path, bytes: &[u8]) -> Result<(), StageError> {
+    durable::tag(
+        "store.write_atomic_user",
+        DurableWriteClass::Authoritative,
+        write_atomic_user_inner(path, bytes),
+    )
+}
+
+fn write_atomic_user_inner(path: &Path, bytes: &[u8]) -> Result<(), StageError> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     if !parent.as_os_str().is_empty() && !parent.exists() {
         fs::create_dir_all(parent).map_err(|error| io_error("create output directory", error))?;
@@ -196,12 +253,21 @@ pub fn write_atomic_user(path: &Path, bytes: &[u8]) -> Result<(), StageError> {
     if !parent.as_os_str().is_empty() {
         dir_sync(parent)?;
     }
-    durable::observe("store.write_atomic_user")?;
+    durable::observe("store.write_atomic_user", DurableWriteClass::Authoritative)
+        .map_err(|error| io_error("write atomic user file", error))?;
     Ok(())
 }
 
 /// Append bytes to a private append-only file without syncing.
 pub fn append_bytes_private(path: &Path, bytes: &[u8], mode: u32) -> Result<(), StageError> {
+    durable::tag(
+        "store.append_bytes_private",
+        DurableWriteClass::Authoritative,
+        append_bytes_private_inner(path, bytes, mode),
+    )
+}
+
+fn append_bytes_private_inner(path: &Path, bytes: &[u8], mode: u32) -> Result<(), StageError> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     ensure_private_dir(parent)?;
     let mut options = OpenOptions::new();
@@ -217,12 +283,24 @@ pub fn append_bytes_private(path: &Path, bytes: &[u8], mode: u32) -> Result<(), 
         .map_err(|error| io_error("open append file", error))?;
     file.write_all(bytes)
         .map_err(|error| io_error("append file", error))?;
-    durable::observe("store.append_bytes_private")?;
+    durable::observe(
+        "store.append_bytes_private",
+        DurableWriteClass::Authoritative,
+    )
+    .map_err(|error| io_error("append private file", error))?;
     Ok(())
 }
 
 /// Sync a file and its parent directory after external appends.
 pub fn sync_file(path: &Path) -> Result<(), StageError> {
+    durable::tag(
+        "store.sync_file",
+        DurableWriteClass::Authoritative,
+        sync_file_inner(path),
+    )
+}
+
+fn sync_file_inner(path: &Path) -> Result<(), StageError> {
     crate::test_io::record_open();
     let file = OpenOptions::new()
         .append(true)
@@ -235,12 +313,21 @@ pub fn sync_file(path: &Path) -> Result<(), StageError> {
             dir_sync(parent)?;
         }
     }
-    durable::observe("store.sync_file")?;
+    durable::observe("store.sync_file", DurableWriteClass::Authoritative)
+        .map_err(|error| io_error("sync file", error))?;
     Ok(())
 }
 
 /// Remove a file if it exists.
 pub fn remove_file_if_exists(path: &Path) -> Result<(), StageError> {
+    durable::tag(
+        "store.remove_file",
+        DurableWriteClass::Authoritative,
+        remove_file_if_exists_inner(path),
+    )
+}
+
+fn remove_file_if_exists_inner(path: &Path) -> Result<(), StageError> {
     match fs::remove_file(path) {
         Ok(()) => {
             if let Some(parent) = path.parent() {
@@ -248,7 +335,8 @@ pub fn remove_file_if_exists(path: &Path) -> Result<(), StageError> {
                     dir_sync(parent)?;
                 }
             }
-            durable::observe("store.remove_file")?;
+            durable::observe("store.remove_file", DurableWriteClass::Authoritative)
+                .map_err(|error| io_error("remove file", error))?;
             Ok(())
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -258,6 +346,14 @@ pub fn remove_file_if_exists(path: &Path) -> Result<(), StageError> {
 
 /// Remove a directory tree if it exists.
 pub fn remove_dir_all_if_exists(path: &Path) -> Result<(), StageError> {
+    durable::tag(
+        "store.remove_dir_all",
+        DurableWriteClass::Authoritative,
+        remove_dir_all_if_exists_inner(path),
+    )
+}
+
+fn remove_dir_all_if_exists_inner(path: &Path) -> Result<(), StageError> {
     match fs::remove_dir_all(path) {
         Ok(()) => {
             if let Some(parent) = path.parent() {
@@ -265,7 +361,8 @@ pub fn remove_dir_all_if_exists(path: &Path) -> Result<(), StageError> {
                     dir_sync(parent)?;
                 }
             }
-            durable::observe("store.remove_dir_all")?;
+            durable::observe("store.remove_dir_all", DurableWriteClass::Authoritative)
+                .map_err(|error| io_error("remove directory tree", error))?;
             Ok(())
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -286,18 +383,35 @@ fn temp_suffix() -> String {
 
 /// Atomically rename a file within the same directory tree without touching parent modes.
 pub fn rename_file(from: &Path, to: &Path) -> Result<(), StageError> {
+    durable::tag(
+        "store.rename_file",
+        DurableWriteClass::Authoritative,
+        rename_file_inner(from, to),
+    )
+}
+
+fn rename_file_inner(from: &Path, to: &Path) -> Result<(), StageError> {
     fs::rename(from, to).map_err(|error| io_error("rename file", error))?;
     if let Some(parent) = to.parent() {
         if !parent.as_os_str().is_empty() {
             dir_sync(parent)?;
         }
     }
-    durable::observe("store.rename_file")?;
+    durable::observe("store.rename_file", DurableWriteClass::Authoritative)
+        .map_err(|error| io_error("rename file", error))?;
     Ok(())
 }
 
 /// Truncate an existing file to an exact byte length and sync it.
 pub fn truncate_file(path: &Path, len: u64) -> Result<(), StageError> {
+    durable::tag(
+        "store.truncate_file",
+        DurableWriteClass::Authoritative,
+        truncate_file_inner(path, len),
+    )
+}
+
+fn truncate_file_inner(path: &Path, len: u64) -> Result<(), StageError> {
     crate::test_io::record_open();
     let file = OpenOptions::new()
         .write(true)
@@ -312,7 +426,8 @@ pub fn truncate_file(path: &Path, len: u64) -> Result<(), StageError> {
             dir_sync(parent)?;
         }
     }
-    durable::observe("store.truncate_file")?;
+    durable::observe("store.truncate_file", DurableWriteClass::Authoritative)
+        .map_err(|error| io_error("truncate file", error))?;
     Ok(())
 }
 
@@ -320,19 +435,37 @@ pub type LockGuard = nix::fcntl::Flock<File>;
 
 /// Acquire an exclusive advisory lock on `path`, creating a private lock file if needed.
 pub fn lock_exclusive(path: &Path) -> Result<LockGuard, StageError> {
+    durable::tag(
+        "store.lock_exclusive",
+        DurableWriteClass::Authoritative,
+        lock_exclusive_inner(path),
+    )
+}
+
+fn lock_exclusive_inner(path: &Path) -> Result<LockGuard, StageError> {
     let file = open_lock_file(path)?;
     let lock = nix::fcntl::Flock::lock(file, nix::fcntl::FlockArg::LockExclusive)
         .map_err(|(_, error)| io_error("acquire exclusive lock", std::io::Error::from(error)))?;
-    durable::observe("store.lock_exclusive")?;
+    durable::observe("store.lock_exclusive", DurableWriteClass::Authoritative)
+        .map_err(|error| io_error("acquire exclusive lock", error))?;
     Ok(lock)
 }
 
 /// Try to acquire an exclusive advisory lock without blocking; returns None when held elsewhere.
 pub fn try_lock_exclusive(path: &Path) -> Result<Option<LockGuard>, StageError> {
+    durable::tag(
+        "store.try_lock_exclusive",
+        DurableWriteClass::Authoritative,
+        try_lock_exclusive_inner(path),
+    )
+}
+
+fn try_lock_exclusive_inner(path: &Path) -> Result<Option<LockGuard>, StageError> {
     let file = open_lock_file(path)?;
     match nix::fcntl::Flock::lock(file, nix::fcntl::FlockArg::LockExclusiveNonblock) {
         Ok(lock) => {
-            durable::observe("store.try_lock_exclusive")?;
+            durable::observe("store.try_lock_exclusive", DurableWriteClass::Authoritative)
+                .map_err(|error| io_error("try exclusive lock", error))?;
             Ok(Some(lock))
         }
         Err((_file, nix::errno::Errno::EAGAIN)) => Ok(None),
@@ -342,14 +475,31 @@ pub fn try_lock_exclusive(path: &Path) -> Result<Option<LockGuard>, StageError> 
 
 /// Acquire a shared advisory lock on `path`, creating a private lock file if needed.
 pub fn lock_shared(path: &Path) -> Result<LockGuard, StageError> {
+    durable::tag(
+        "store.lock_shared",
+        DurableWriteClass::Authoritative,
+        lock_shared_inner(path),
+    )
+}
+
+fn lock_shared_inner(path: &Path) -> Result<LockGuard, StageError> {
     let file = open_lock_file(path)?;
     let lock = nix::fcntl::Flock::lock(file, nix::fcntl::FlockArg::LockShared)
         .map_err(|(_, error)| io_error("acquire shared lock", std::io::Error::from(error)))?;
-    durable::observe("store.lock_shared")?;
+    durable::observe("store.lock_shared", DurableWriteClass::Authoritative)
+        .map_err(|error| io_error("acquire shared lock", error))?;
     Ok(lock)
 }
 
 fn open_lock_file(path: &Path) -> Result<File, StageError> {
+    durable::tag(
+        "store.open_lock_file",
+        DurableWriteClass::Authoritative,
+        open_lock_file_inner(path),
+    )
+}
+
+fn open_lock_file_inner(path: &Path) -> Result<File, StageError> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     ensure_private_dir(parent)?;
     let existed = path.exists();
@@ -365,7 +515,8 @@ fn open_lock_file(path: &Path) -> Result<File, StageError> {
         .open(path)
         .map_err(|error| io_error("open lock file", error))?;
     if !existed {
-        durable::observe("store.open_lock_file")?;
+        durable::observe("store.open_lock_file", DurableWriteClass::Authoritative)
+            .map_err(|error| io_error("open lock file", error))?;
     }
     Ok(file)
 }
@@ -373,17 +524,17 @@ fn open_lock_file(path: &Path) -> Result<File, StageError> {
 /// Functions in this module that own durable writes and emit exactly one observation per write.
 #[doc(hidden)]
 pub const DURABLE_PRIMITIVES: &[&str] = &[
-    "ensure_private_dir",
-    "write_atomic_private",
-    "write_atomic_user",
-    "append_bytes_private",
-    "sync_file",
-    "remove_file_if_exists",
-    "remove_dir_all_if_exists",
-    "rename_file",
-    "truncate_file",
-    "lock_exclusive",
-    "try_lock_exclusive",
-    "lock_shared",
-    "open_lock_file",
+    "ensure_private_dir_inner",
+    "write_atomic_private_inner",
+    "write_atomic_user_inner",
+    "append_bytes_private_inner",
+    "sync_file_inner",
+    "remove_file_if_exists_inner",
+    "remove_dir_all_if_exists_inner",
+    "rename_file_inner",
+    "truncate_file_inner",
+    "lock_exclusive_inner",
+    "try_lock_exclusive_inner",
+    "lock_shared_inner",
+    "open_lock_file_inner",
 ];

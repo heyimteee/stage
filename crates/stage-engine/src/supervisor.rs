@@ -10,6 +10,7 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use stage_core::durable::{self, DurableWriteClass};
 use stage_core::error::{ErrorCode, Phase, StageError};
 
 use crate::platform::{ProcessProbe, SystemProcessProbe};
@@ -78,6 +79,14 @@ fn ledger_error(message: impl Into<String>) -> StageError {
 }
 
 fn repair_ledger_tail(path: &Path) -> Result<(), StageError> {
+    durable::tag(
+        "process_ledger.tail_repair",
+        DurableWriteClass::Authoritative,
+        repair_ledger_tail_inner(path),
+    )
+}
+
+fn repair_ledger_tail_inner(path: &Path) -> Result<(), StageError> {
     let mut file = match OpenOptions::new().read(true).write(true).open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -135,7 +144,11 @@ fn repair_ledger_tail(path: &Path) -> Result<(), StageError> {
     }
     file.sync_all()
         .map_err(|error| ledger_error(format!("sync repaired process ledger: {error}")))?;
-    crate::durable::observe("process_ledger.tail_repair")?;
+    durable::observe(
+        "process_ledger.tail_repair",
+        DurableWriteClass::Authoritative,
+    )
+    .map_err(|error| ledger_error(format!("repair process ledger tail: {error}")))?;
     Ok(())
 }
 
@@ -156,6 +169,14 @@ impl ProcessLedger {
     }
 
     pub fn append(&self, record: &ProcessLedgerRecord) -> Result<(), StageError> {
+        durable::tag(
+            "process_ledger.append",
+            DurableWriteClass::Authoritative,
+            self.append_inner(record),
+        )
+    }
+
+    fn append_inner(&self, record: &ProcessLedgerRecord) -> Result<(), StageError> {
         if let Some(parent) = self.path.parent() {
             if !parent.as_os_str().is_empty() {
                 fs::create_dir_all(parent)
@@ -185,7 +206,8 @@ impl ProcessLedger {
             .map_err(|error| ledger_error(format!("write process ledger: {error}")))?;
         file.sync_all()
             .map_err(|error| ledger_error(format!("sync process ledger: {error}")))?;
-        crate::durable::observe("process_ledger.append")?;
+        durable::observe("process_ledger.append", DurableWriteClass::Authoritative)
+            .map_err(|error| ledger_error(format!("append process ledger: {error}")))?;
         Ok(())
     }
 
@@ -431,7 +453,15 @@ impl ProcessLedger {
                 self.append(&killed)?;
             }
         }
-        crate::durable::observe("process_ledger.stop_live")?;
+        durable::observe("process_ledger.stop_live", DurableWriteClass::Authoritative).map_err(
+            |error| {
+                durable::tag_error(
+                    ledger_error(format!("stop live process ledger entries: {error}")),
+                    "process_ledger.stop_live",
+                    DurableWriteClass::Authoritative,
+                )
+            },
+        )?;
         Ok(report)
     }
 }
@@ -498,23 +528,47 @@ fn command_error(message: impl Into<String>) -> StageError {
 }
 
 fn create_output(path: &Path) -> Result<File, StageError> {
+    durable::tag(
+        "process_ledger.create_output",
+        DurableWriteClass::Authoritative,
+        create_output_inner(path),
+    )
+}
+
+fn create_output_inner(path: &Path) -> Result<File, StageError> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .map_err(|error| command_error(format!("create process log directory: {error}")))?;
     }
     let file = File::create(path)
         .map_err(|error| command_error(format!("create process log file: {error}")))?;
-    crate::durable::observe("process_ledger.create_output")?;
+    durable::observe(
+        "process_ledger.create_output",
+        DurableWriteClass::Authoritative,
+    )
+    .map_err(|error| command_error(format!("create process log file: {error}")))?;
     Ok(file)
 }
 
 fn write_output(path: &Path, bytes: &[u8]) -> Result<(), StageError> {
+    durable::tag(
+        "process_ledger.write_output",
+        DurableWriteClass::Authoritative,
+        write_output_inner(path, bytes),
+    )
+}
+
+fn write_output_inner(path: &Path, bytes: &[u8]) -> Result<(), StageError> {
     let mut file = create_output(path)?;
     file.write_all(bytes)
         .map_err(|error| command_error(format!("write process log: {error}")))?;
     file.flush()
         .map_err(|error| command_error(format!("flush process log: {error}")))?;
-    crate::durable::observe("process_ledger.write_output")?;
+    durable::observe(
+        "process_ledger.write_output",
+        DurableWriteClass::Authoritative,
+    )
+    .map_err(|error| command_error(format!("write process log: {error}")))?;
     Ok(())
 }
 
@@ -884,9 +938,9 @@ impl ProcessSupervisor for LocalSupervisor {
 /// Functions in this module that own durable writes and emit exactly one observation per write.
 #[doc(hidden)]
 pub const DURABLE_PRIMITIVES: &[&str] = &[
-    "repair_ledger_tail",
-    "append",
+    "repair_ledger_tail_inner",
+    "append_inner",
     "stop_live_with_records",
-    "create_output",
-    "write_output",
+    "create_output_inner",
+    "write_output_inner",
 ];
