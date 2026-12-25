@@ -77,7 +77,7 @@ pub fn redactor_for_config(cfg: &Config) -> std::result::Result<Redactor, StageE
             ))));
         }
     }
-    Ok(Redactor::new(homes, users)
+    Ok(Redactor::new(homes, users)?
         .with_hostnames(vec![cfg.mac.ssh_host.clone(), cfg.mac.vnc_host.clone()])
         .with_known_secrets(&secrets))
 }
@@ -85,7 +85,8 @@ pub fn redactor_for_config(cfg: &Config) -> std::result::Result<Redactor, StageE
 /// Generic redaction rules with no configured identities. Used only where no config exists
 /// (canonical config-load error envelopes) and by legacy test constructors; never reads the
 /// process environment.
-pub fn neutral_redactor() -> Redactor {
+/// Fails (never weakens) when a redaction rule does not compile.
+pub fn neutral_redactor() -> std::result::Result<Redactor, StageError> {
     Redactor::new(Vec::new(), Vec::new())
 }
 
@@ -204,7 +205,7 @@ pub fn redactor_with_manifest(
             "cannot inspect Stagefile identities for redaction: {error}"
         )))
     })?;
-    let (mut homes, users) = stage_core::redact::extract_identities(&value);
+    let (mut homes, users) = stage_core::redact::extract_identities(&value)?;
     homes.push(root.to_string_lossy().into_owned());
     if let Some(fixture_home) = &manifest.environment.fixture_home {
         if !fixture_home.trim().is_empty() {

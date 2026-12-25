@@ -846,7 +846,13 @@ fn configured_redactor() -> &'static Redactor {
     if let Some(redactor) = CLI_REDACTOR.get() {
         return redactor;
     }
-    EMERGENCY_REDACTOR.get_or_init(stage_platform::config::neutral_redactor)
+    EMERGENCY_REDACTOR.get_or_init(|| {
+        // No redactor means nothing may be printed: exit with the code only (fail closed).
+        stage_platform::config::neutral_redactor().unwrap_or_else(|error| {
+            eprintln!("stage: {}", error.code);
+            std::process::exit(i32::from(error.code.exit()))
+        })
+    })
 }
 
 enum InitFailure {
@@ -861,7 +867,11 @@ fn init_cli_process(cli: &Cli) -> std::result::Result<(), InitFailure> {
     // identities below) apply; commands that need a stage config report that themselves.
     let (cfg, mut redactor) = match loaded {
         Some((cfg, redactor)) => (Some(cfg), redactor),
-        None => (None, stage_platform::config::neutral_redactor()),
+        None => (
+            None,
+            stage_platform::config::neutral_redactor()
+                .map_err(|e| InitFailure::Config(Box::new(e)))?,
+        ),
     };
     // Commands that consume the Stagefile report its failure in their own result shape; every
     // other command fails here rather than silently running with a weaker redactor.

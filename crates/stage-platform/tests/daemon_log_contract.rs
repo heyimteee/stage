@@ -12,6 +12,7 @@ mod tests {
 
     fn redactor_fixture() -> stage_core::redact::Redactor {
         stage_core::redact::Redactor::for_single_user("stage-test", "/tmp/stage-test-home")
+            .expect("redactor")
     }
 
     fn temp_root(_name: &str) -> stage_test_support::ShortTempRoot {

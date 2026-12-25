@@ -141,6 +141,7 @@ fn export_and_import_stream_large_text_archive_with_bounded_peak_rss() {
         Selection::default(),
     );
     let redactor = Redactor::for_single_user("local-user", "/tmp/local-home")
+        .expect("redactor")
         .with_known_secrets(&[String::from(SECRET), String::from(SPACED_SECRET)]);
     let writer = create_bundle_writer(root.path(), run_id, ModeId::Twin, &run, &redactor).unwrap();
     let meta = metadata(run_id).unwrap();

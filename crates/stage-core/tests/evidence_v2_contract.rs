@@ -47,7 +47,7 @@ fn create_writer(root: &Path, run_id: &str, mode: ModeId, run: &RunRecord) -> Bu
         run_id,
         mode,
         run,
-        &Redactor::for_single_user("local-user", "/tmp/local-home"),
+        &Redactor::for_single_user("local-user", "/tmp/local-home").unwrap(),
     )
 }
 
@@ -263,6 +263,7 @@ fn configured_redactor_scrubs_event_provenance_and_run_correlation_at_writer_bou
     let secret = String::from("zebra-quartz-7788");
     let raw_correlation = String::from("corr-fixture-account-zebra-quartz-7788");
     let redactor = Redactor::for_single_user("local-user", "/tmp/local-home")
+        .unwrap()
         .with_accounts(
             vec![format!("/{}/{}", "Users", "fixture-account")],
             vec![String::from("fixture-account")],

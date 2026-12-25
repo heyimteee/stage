@@ -1018,7 +1018,7 @@ mod tests {
         assert!(!remediation.steps.is_empty(), "{remediation:?}");
         // Redaction must never delete remediation steps.
         let value = serde_json::to_value(&remediation).expect("remediation json");
-        let redactor = stage_platform::config::neutral_redactor();
+        let redactor = stage_platform::config::neutral_redactor().expect("redactor");
         let scrubbed = redactor.scrub_value(&value);
         assert_eq!(
             scrubbed["steps"].as_array().map(Vec::len),

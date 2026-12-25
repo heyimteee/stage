@@ -2,7 +2,9 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
+
+use crate::error::{ErrorCode, Phase, StageError};
 
 /// Version 2: key/value rules span lines through bounded carry state ([`ScrubCarry`]).
 /// Version 3: the redaction contract's line-local classes (env names, HTTP auth/cookies, URL
@@ -74,96 +76,227 @@ impl ScrubCarry {
 pub struct Redactor {
     home_paths: Vec<String>,
     users: Vec<String>,
-    user_res: Vec<Regex>,
-    host_res: Vec<Regex>,
+    hosts: Vec<String>,
     known_secrets: Vec<String>,
+    rules: Arc<CompiledRules>,
 }
 
-fn bearer_header_re() -> Option<&'static Regex> {
-    static RE: OnceLock<Option<Regex>> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r"(?i)(authorization[^\S\n]*[:=][^\S\n]*bearer[^\S\n]+)[A-Za-z0-9._~+/=-]+").ok()
-    })
-    .as_ref()
-}
-
-fn bearer_any_re() -> Option<&'static Regex> {
-    static RE: OnceLock<Option<Regex>> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?i)\bbearer[^\S\n]+[A-Za-z0-9._~+/=-]+").ok())
-        .as_ref()
-}
-
-fn sk_secret_re() -> Option<&'static Regex> {
-    static RE: OnceLock<Option<Regex>> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?i)\bsk[-_][A-Za-z0-9._-]{3,}").ok())
-        .as_ref()
-}
-
-fn secret_kv_re() -> Option<&'static Regex> {
-    static RE: OnceLock<Option<Regex>> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r#"(?i)\b([A-Za-z0-9_-]*(?:password|passwd|secret|token|credentials?|private[ _-]?key)[A-Za-z0-9_-]*)("?)([^\S\n]*[:=][^\S\n]*|[^\S\n]+)("[^"\n]*"|'[^'\n]*'|"[^\n]*|'[^\n]*|[^\s,;}\]]+)"#)
-            .ok()
-    })
-    .as_ref()
-}
-
-fn api_key_re() -> Option<&'static Regex> {
-    static RE: OnceLock<Option<Regex>> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r#"(?i)\b(x[-_]?api[-_]?keys?|api[ _-]?keys?|apikeys?)\b("?)([^\S\n]*[:=][^\S\n]*|[^\S\n]+)("[^"\n]*"|'[^'\n]*'|"[^\n]*|'[^\n]*|[^\s,;}\]]+)"#)
-            .ok()
-    })
-    .as_ref()
-}
-
-/// First value on a continuation line after a key that ended the previous line.
-fn pending_value_re() -> Option<&'static Regex> {
-    static RE: OnceLock<Option<Regex>> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(
+/// Every rule pattern by name: the input of [`compile_rules`]. A pattern that does not compile
+/// is a construction error, never a silently dropped rule.
+///
+/// Inside `(?i)` patterns, negated classes and `\S` are wrapped in `(?-i:…)`: they hold no
+/// letters, so the match is identical, but case-folding a negated Unicode class costs tens of
+/// milliseconds per occurrence at compile time (process start-up).
+pub fn default_rule_patterns() -> Vec<(&'static str, String)> {
+    const VALUE_NOT_BLOCK: &str = r#""(?-i:[^"\n])*"|'(?-i:[^'\n])*'|(?-i:[^\s,;}\]"'|>])(?-i:[^\s,;}\]"'])*|[|>](?-i:[^\s,;}\]"'])+"#;
+    // A bare `|` or `>` is a YAML block-scalar header, not a value (the carry handles it).
+    let env = format!(
+        r#"(?i)(\b(?:(?:[A-Za-z0-9]+[_-])*(?:pass|pwd|auth|credentials?)|(?:[A-Za-z0-9]+[_-])+key)"?(?-i:[^\S\n])*[:=](?-i:[^\S\n])*)(?:{VALUE_NOT_BLOCK})"#
+    );
+    let table: [(&'static str, &str); 27] = [
+        (
+            "bearer_header",
+            r"(?i)(authorization(?-i:[^\S\n])*[:=](?-i:[^\S\n])*bearer(?-i:[^\S\n])+)[A-Za-z0-9._~+/=-]+",
+        ),
+        (
+            "bearer_any",
+            r"(?i)\bbearer(?-i:[^\S\n])+[A-Za-z0-9._~+/=-]+",
+        ),
+        ("sk_secret", r"(?i)\bsk[-_][A-Za-z0-9._-]{3,}"),
+        (
+            "secret_kv",
+            r#"(?i)\b([A-Za-z0-9_-]*(?:password|passwd|secret|token|credentials?|private[ _-]?key)[A-Za-z0-9_-]*)("?)((?-i:[^\S\n])*[:=](?-i:[^\S\n])*|(?-i:[^\S\n])+)("(?-i:[^"\n])*"|'(?-i:[^'\n])*'|"(?-i:[^\n])*|'(?-i:[^\n])*|(?-i:[^\s,;}\]])+)"#,
+        ),
+        (
+            "api_key",
+            r#"(?i)\b(x[-_]?api[-_]?keys?|api[ _-]?keys?|apikeys?)\b("?)((?-i:[^\S\n])*[:=](?-i:[^\S\n])*|(?-i:[^\S\n])+)("(?-i:[^"\n])*"|'(?-i:[^'\n])*'|"(?-i:[^\n])*|'(?-i:[^\n])*|(?-i:[^\s,;}\]])+)"#,
+        ),
+        // First value on a continuation line after a key that ended the previous line.
+        (
+            "pending_value",
             r#"^([^\S\n]*(?:[:=][^\S\n]*)?)("[^"\n]*"|'[^'\n]*'|"[^\n]*|'[^\n]*|[^\s,;}\]]+)"#,
-        )
-        .ok()
+        ),
+        ("pending_bearer", r"^([^\S\n]*)[A-Za-z0-9._~+/=-]+"),
+        (
+            "trailing_secret_key",
+            r#"(?i)\b[A-Za-z0-9_-]*(?:password|passwd|secret|token|credentials?|private[ _-]?key)[A-Za-z0-9_-]*"?(?-i:[^\S\n])*[:=]?(?-i:[^\S\n])*$"#,
+        ),
+        (
+            "trailing_api_key",
+            r#"(?i)\b(?:x[-_]?api[-_]?keys?|api[ _-]?keys?|apikeys?)\b"?(?-i:[^\S\n])*[:=]?(?-i:[^\S\n])*$"#,
+        ),
+        (
+            "trailing_auth",
+            r#"(?i)\b(?:proxy-)?authorization"?(?-i:[^\S\n])*[:=]?(?-i:[^\S\n])*$"#,
+        ),
+        ("trailing_bearer", r"(?i)\bbearer(?-i:[^\S\n])*$"),
+        ("escape_break", r"\\[nrt]"),
+        ("env_secret", ""),
+        (
+            "http_auth_scheme",
+            r"(?i)(\b(?:proxy-)?authorization(?-i:[^\S\n])*[:=](?-i:[^\S\n])*(?:basic|digest|negotiate|ntlm|token|aws4-hmac-sha256)(?-i:[^\S\n])+)(?-i:[^\n])+",
+        ),
+        (
+            "http_cookie",
+            r"(?i)(\b(?:set-)?cookie(?-i:[^\S\n])*[:=](?-i:[^\S\n])*)(?-i:[^\n])+",
+        ),
+        (
+            "url_query_secret",
+            r"(?i)([?&;][A-Za-z0-9_.-]*(?:token|secret|password|passwd|api[_-]?key|signature|credential|sig|code|key)=)(?-i:[^&\s#\x22'])+",
+        ),
+        (
+            "jwt",
+            r"\beyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+",
+        ),
+        (
+            "vendor_token",
+            r"\b(?:gh[pousr]_[A-Za-z0-9]{6,}|github_pat_[A-Za-z0-9_]{10,}|glpat-[A-Za-z0-9_-]{6,}|xox[abprs]-[A-Za-z0-9-]{6,}|(?:AKIA|ASIA)[A-Z0-9]{12,})",
+        ),
+        (
+            "shell_user_flag",
+            r#"((?:^|[^\S\n])(?:-u|--user)(?:[^\S\n]+|=)['"]?[^\s:'"]+:)[^\s'"]+"#,
+        ),
+        (
+            "shell_p_flag",
+            r#"(?i)((?:^|[\s$#%>+;&|"'`(/])(?:mysql\w*|mariadb\w*|psql|sshpass|mongo\w*|redis-cli|pg_\w+|(?:docker|podman|oras|helm(?-i:[^\S\n])+registry)(?-i:[^\S\n])+login)\b(?-i:[^\n])*?(?-i:[^\S\n])-p(?-i:[^\S\n])*)(?-i:[^\s-])(?-i:\S)*"#,
+        ),
+        // URL userinfo (`user:password` before the host): runs before the email rule, which
+        // would otherwise take the password and host for an address.
+        (
+            "url_userinfo",
+            r"(?i)(\b[a-z][a-z0-9+.-]*://(?-i:[^\s:/@])+:)(?-i:[^\s@/])+(@)",
+        ),
+        (
+            "temp_path",
+            r#"(?:/private)?(?:/tmp/[^\s"',;)}\]]+|/var/folders/[^\s"',;)}\]]+)"#,
+        ),
+        (
+            "private_host",
+            r"(?i)\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}|169\.254\.\d{1,3}\.\d{1,3})\b",
+        ),
+        (
+            "email",
+            r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b",
+        ),
+        ("generic_user_path", r"/(?:Users|home)/([A-Za-z0-9._-]+)"),
+        (
+            "local_hostname",
+            r"(?i)\b[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.local\b",
+        ),
+        (
+            "external_id",
+            r"(?i)\b(?:sess|session|chat|conv|window|win)[-_][A-Za-z0-9._-]{3,}\b",
+        ),
+    ];
+    table
+        .into_iter()
+        .map(|(name, pattern)| {
+            let pattern = if name == "env_secret" {
+                env.clone()
+            } else {
+                pattern.to_owned()
+            };
+            (name, pattern)
+        })
+        .collect()
+}
+
+/// Line-local rules of the redaction contract, in order, with their replacements. Each
+/// pattern is confined to one line (no pattern contains `\n`), so per-line and whole-text
+/// scrubbing are identical.
+const LINE_RULES: [(&str, &str); 8] = [
+    ("env_secret", "${1}<REDACTED>"),
+    ("http_auth_scheme", "${1}<REDACTED>"),
+    ("http_cookie", "${1}<REDACTED>"),
+    ("url_query_secret", "${1}<REDACTED>"),
+    ("jwt", "<REDACTED>"),
+    ("vendor_token", "<REDACTED>"),
+    ("shell_user_flag", "${1}<REDACTED>"),
+    ("shell_p_flag", "${1}<REDACTED>"),
+];
+
+/// The compiled redaction rules. Built once per process from [`default_rule_patterns`] and
+/// shared by every [`Redactor`]; every field is a compiled pattern, so no scrub path has a
+/// rule that may be missing.
+#[derive(Debug)]
+pub struct CompiledRules {
+    bearer_header: Regex,
+    bearer_any: Regex,
+    sk_secret: Regex,
+    secret_kv: Regex,
+    api_key: Regex,
+    pending_value: Regex,
+    pending_bearer: Regex,
+    trailing_secret_key: Regex,
+    trailing_api_key: Regex,
+    trailing_auth: Regex,
+    trailing_bearer: Regex,
+    escape_break: Regex,
+    line: Vec<(&'static str, Regex, &'static str)>,
+    url_userinfo: Regex,
+    temp_path: Regex,
+    private_host: Regex,
+    email: Regex,
+    generic_user_path: Regex,
+    local_hostname: Regex,
+    external_id: Regex,
+}
+
+fn rules_error(message: String) -> StageError {
+    StageError::new(ErrorCode::HarnessInternalError, Phase::Report, message)
+}
+
+/// Compile a rule table (see [`default_rule_patterns`]). Every rule must be present and
+/// compile; otherwise this is an error naming the rule.
+pub fn compile_rules(patterns: &[(&str, String)]) -> Result<CompiledRules, StageError> {
+    let compile = |name: &str| -> Result<Regex, StageError> {
+        let (_, pattern) = patterns
+            .iter()
+            .find(|(candidate, _)| *candidate == name)
+            .ok_or_else(|| rules_error(format!("redaction rule '{name}' has no pattern")))?;
+        Regex::new(pattern).map_err(|error| {
+            rules_error(format!("redaction rule '{name}' does not compile: {error}"))
+        })
+    };
+    let mut line = Vec::with_capacity(LINE_RULES.len());
+    for (name, replacement) in LINE_RULES {
+        line.push((name, compile(name)?, replacement));
+    }
+    Ok(CompiledRules {
+        bearer_header: compile("bearer_header")?,
+        bearer_any: compile("bearer_any")?,
+        sk_secret: compile("sk_secret")?,
+        secret_kv: compile("secret_kv")?,
+        api_key: compile("api_key")?,
+        pending_value: compile("pending_value")?,
+        pending_bearer: compile("pending_bearer")?,
+        trailing_secret_key: compile("trailing_secret_key")?,
+        trailing_api_key: compile("trailing_api_key")?,
+        trailing_auth: compile("trailing_auth")?,
+        trailing_bearer: compile("trailing_bearer")?,
+        escape_break: compile("escape_break")?,
+        line,
+        url_userinfo: compile("url_userinfo")?,
+        temp_path: compile("temp_path")?,
+        private_host: compile("private_host")?,
+        email: compile("email")?,
+        generic_user_path: compile("generic_user_path")?,
+        local_hostname: compile("local_hostname")?,
+        external_id: compile("external_id")?,
     })
-    .as_ref()
 }
 
-fn pending_bearer_re() -> Option<&'static Regex> {
-    static RE: OnceLock<Option<Regex>> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^([^\S\n]*)[A-Za-z0-9._~+/=-]+").ok())
-        .as_ref()
-}
-
-fn trailing_secret_key_re() -> Option<&'static Regex> {
-    static RE: OnceLock<Option<Regex>> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r#"(?i)\b[A-Za-z0-9_-]*(?:password|passwd|secret|token|credentials?|private[ _-]?key)[A-Za-z0-9_-]*"?[^\S\n]*[:=]?[^\S\n]*$"#)
-            .ok()
-    })
-    .as_ref()
-}
-
-fn trailing_api_key_re() -> Option<&'static Regex> {
-    static RE: OnceLock<Option<Regex>> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(
-            r#"(?i)\b(?:x[-_]?api[-_]?keys?|api[ _-]?keys?|apikeys?)\b"?[^\S\n]*[:=]?[^\S\n]*$"#,
-        )
-        .ok()
-    })
-    .as_ref()
-}
-
-fn trailing_auth_re() -> Option<&'static Regex> {
-    static RE: OnceLock<Option<Regex>> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r#"(?i)\b(?:proxy-)?authorization"?[^\S\n]*[:=]?[^\S\n]*$"#).ok())
-        .as_ref()
-}
-
-fn escape_break_re() -> Option<&'static Regex> {
-    static RE: OnceLock<Option<Regex>> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\\[nrt]").ok()).as_ref()
+/// The process-wide compiled default rules (compiled on first use, then shared).
+pub fn default_rules() -> Result<Arc<CompiledRules>, StageError> {
+    static RULES: OnceLock<Result<Arc<CompiledRules>, String>> = OnceLock::new();
+    RULES
+        .get_or_init(|| {
+            compile_rules(&default_rule_patterns())
+                .map(Arc::new)
+                .map_err(|error| error.message.clone())
+        })
+        .clone()
+        .map_err(rules_error)
 }
 
 /// A YAML block-scalar header value (`|`, `>`, `|-`, `>+2`, ...).
@@ -181,129 +314,41 @@ fn opens_pem(line: &str) -> bool {
     })
 }
 
-fn trailing_bearer_re() -> Option<&'static Regex> {
-    static RE: OnceLock<Option<Regex>> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?i)\bbearer[^\S\n]*$").ok())
-        .as_ref()
+fn is_word_char(c: Option<char>) -> bool {
+    c.is_some_and(|c| c.is_alphanumeric() || c == '_')
 }
 
-/// Line-local rules of the redaction contract. Each pattern is confined to one line (no
-/// pattern contains `\n`), so per-line and whole-text scrubbing are identical.
-fn line_rules() -> &'static [(&'static str, Regex, &'static str)] {
-    static RULES: OnceLock<Vec<(&'static str, Regex, &'static str)>> = OnceLock::new();
-    RULES.get_or_init(|| {
-        const VALUE_NOT_BLOCK: &str = r#""[^"\n]*"|'[^'\n]*'|[^\s,;}\]"'|>][^\s,;}\]"']*|[|>][^\s,;}\]"']+"#;
-        // A bare `|` or `>` is a YAML block-scalar header, not a value (the carry handles it).
-        let env = format!(
-            r#"(?i)(\b(?:(?:[A-Za-z0-9]+[_-])*(?:pass|pwd|auth|credentials?)|(?:[A-Za-z0-9]+[_-])+key)"?[^\S\n]*[:=][^\S\n]*)(?:{VALUE_NOT_BLOCK})"#
-        );
-        let table: [(&'static str, String, &'static str); 8] = [
-            ("env_secret", env, "${1}<REDACTED>"),
-            (
-                "http_auth_scheme",
-                String::from(
-                    r"(?i)(\b(?:proxy-)?authorization[^\S\n]*[:=][^\S\n]*(?:basic|digest|negotiate|ntlm|token|aws4-hmac-sha256)[^\S\n]+)[^\n]+",
-                ),
-                "${1}<REDACTED>",
-            ),
-            (
-                "http_cookie",
-                String::from(r"(?i)(\b(?:set-)?cookie[^\S\n]*[:=][^\S\n]*)[^\n]+"),
-                "${1}<REDACTED>",
-            ),
-            (
-                "url_query_secret",
-                String::from(
-                    r"(?i)([?&;][A-Za-z0-9_.-]*(?:token|secret|password|passwd|api[_-]?key|signature|credential|sig|code|key)=)[^&\s#\x22']+",
-                ),
-                "${1}<REDACTED>",
-            ),
-            (
-                "jwt",
-                String::from(r"\beyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"),
-                "<REDACTED>",
-            ),
-            (
-                "vendor_token",
-                String::from(
-                    r"\b(?:gh[pousr]_[A-Za-z0-9]{6,}|github_pat_[A-Za-z0-9_]{10,}|glpat-[A-Za-z0-9_-]{6,}|xox[abprs]-[A-Za-z0-9-]{6,}|(?:AKIA|ASIA)[A-Z0-9]{12,})",
-                ),
-                "<REDACTED>",
-            ),
-            (
-                "shell_user_flag",
-                String::from(
-                    r#"((?:^|[^\S\n])(?:-u|--user)(?:[^\S\n]+|=)['"]?[^\s:'"]+:)[^\s'"]+"#,
-                ),
-                "${1}<REDACTED>",
-            ),
-            (
-                "shell_p_flag",
-                String::from(
-                    r#"(?i)((?:^|[\s$#%>+;&|"'`(/])(?:mysql\w*|mariadb\w*|psql|sshpass|mongo\w*|redis-cli|pg_\w+|(?:docker|podman|oras|helm[^\S\n]+registry)[^\S\n]+login)\b[^\n]*?[^\S\n]-p[^\S\n]*)[^\s-]\S*"#,
-                ),
-                "${1}<REDACTED>",
-            ),
-        ];
-        table
-            .into_iter()
-            .filter_map(|(name, pattern, replacement)| {
-                Regex::new(&pattern)
-                    .ok()
-                    .map(|regex| (name, regex, replacement))
-            })
-            .collect()
-    })
-}
-
-/// URL userinfo (`user:password` before the host): runs before the email rule, which would
-/// otherwise take the password and host for an address.
-fn url_userinfo_re() -> Option<&'static Regex> {
-    static RE: OnceLock<Option<Regex>> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?i)(\b[a-z][a-z0-9+.-]*://[^\s:/@]+:)[^\s@/]+(@)").ok())
-        .as_ref()
-}
-
-fn temp_path_re() -> Option<&'static Regex> {
-    static RE: OnceLock<Option<Regex>> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r#"(?:/private)?(?:/tmp/[^\s"',;)}\]]+|/var/folders/[^\s"',;)}\]]+)"#).ok()
-    })
-    .as_ref()
-}
-
-fn private_host_re() -> Option<&'static Regex> {
-    static RE: OnceLock<Option<Regex>> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r"(?i)\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}|169\.254\.\d{1,3}\.\d{1,3})\b").ok()
-    })
-    .as_ref()
-}
-
-fn email_re() -> Option<&'static Regex> {
-    static RE: OnceLock<Option<Regex>> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b").ok())
-        .as_ref()
-}
-
-fn generic_user_path_re() -> Option<&'static Regex> {
-    static RE: OnceLock<Option<Regex>> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"/(?:Users|home)/([A-Za-z0-9._-]+)").ok())
-        .as_ref()
-}
-
-fn local_hostname_re() -> Option<&'static Regex> {
-    static RE: OnceLock<Option<Regex>> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?i)\b[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.local\b").ok())
-        .as_ref()
-}
-
-fn external_id_re() -> Option<&'static Regex> {
-    static RE: OnceLock<Option<Regex>> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r"(?i)\b(?:sess|session|chat|conv|window|win)[-_][A-Za-z0-9._-]{3,}\b").ok()
-    })
-    .as_ref()
+/// Replace every `\b{word}\b` occurrence (ASCII case-insensitive, word boundaries as in
+/// regex) with `replacement`. A literal matcher: it cannot fail to build.
+fn replace_word(text: &str, word: &str, replacement: &str) -> (String, u64) {
+    let (Some(first), Some(last)) = (word.chars().next(), word.chars().next_back()) else {
+        return (text.to_owned(), 0);
+    };
+    let (hay, needle) = (text.as_bytes(), word.as_bytes());
+    let mut out = String::new();
+    let (mut copied, mut index, mut found) = (0, 0, 0u64);
+    while index + needle.len() <= hay.len() {
+        let end = index + needle.len();
+        if text.is_char_boundary(index)
+            && text.is_char_boundary(end)
+            && hay[index..end].eq_ignore_ascii_case(needle)
+            && is_word_char(text[..index].chars().next_back()) != is_word_char(Some(first))
+            && is_word_char(text[end..].chars().next()) != is_word_char(Some(last))
+        {
+            out.push_str(&text[copied..index]);
+            out.push_str(replacement);
+            found += 1;
+            index = end;
+            copied = end;
+        } else {
+            index += 1;
+        }
+    }
+    if found == 0 {
+        return (text.to_owned(), 0);
+    }
+    out.push_str(&text[copied..]);
+    (out, found)
 }
 
 fn sensitive_key(key: &str) -> bool {
@@ -356,17 +401,11 @@ fn normalize_identities(home_paths: Vec<String>, users: Vec<String>) -> (Vec<Str
     (homes, all_users)
 }
 
-fn build_user_res(users: &[String]) -> Vec<Regex> {
-    users
-        .iter()
-        .filter_map(|user| Regex::new(&format!(r"(?i)\b{}\b", regex::escape(user))).ok())
-        .collect()
-}
-
 /// Discover account names and home paths embedded in configured manifest values.
-pub fn extract_identities(value: &Value) -> (Vec<String>, Vec<String>) {
-    fn visit(text: &str, homes: &mut Vec<String>, users: &mut Vec<String>) {
-        if let Some(re) = generic_user_path_re() {
+pub fn extract_identities(value: &Value) -> Result<(Vec<String>, Vec<String>), StageError> {
+    let rules = default_rules()?;
+    fn visit(re: &Regex, text: &str, homes: &mut Vec<String>, users: &mut Vec<String>) {
+        {
             for caps in re.captures_iter(text) {
                 let matched = caps[0].to_owned();
                 let name = caps[1].to_owned();
@@ -380,17 +419,17 @@ pub fn extract_identities(value: &Value) -> (Vec<String>, Vec<String>) {
             }
         }
     }
-    fn walk(value: &Value, homes: &mut Vec<String>, users: &mut Vec<String>) {
+    fn walk(re: &Regex, value: &Value, homes: &mut Vec<String>, users: &mut Vec<String>) {
         match value {
-            Value::String(text) => visit(text, homes, users),
+            Value::String(text) => visit(re, text, homes, users),
             Value::Array(items) => {
                 for item in items {
-                    walk(item, homes, users);
+                    walk(re, item, homes, users);
                 }
             }
             Value::Object(object) => {
                 for item in object.values() {
-                    walk(item, homes, users);
+                    walk(re, item, homes, users);
                 }
             }
             _ => {}
@@ -398,12 +437,12 @@ pub fn extract_identities(value: &Value) -> (Vec<String>, Vec<String>) {
     }
     let mut homes = Vec::new();
     let mut users = Vec::new();
-    walk(value, &mut homes, &mut users);
+    walk(&rules.generic_user_path, value, &mut homes, &mut users);
     homes.sort();
     homes.dedup();
     users.sort();
     users.dedup();
-    (homes, users)
+    Ok((homes, users))
 }
 
 fn bump(counts: &mut BTreeMap<String, u64>, rule: &str, by: u64) {
@@ -435,6 +474,7 @@ fn split_eol(raw: &str) -> (&str, &str) {
 
 /// Apply the key/value secret rules line by line, threading `carry` between lines.
 fn scrub_secret_lines(
+    rules: &CompiledRules,
     text: &str,
     carry: &mut ScrubCarry,
     counts: &mut BTreeMap<String, u64>,
@@ -445,7 +485,7 @@ fn scrub_secret_lines(
         if carry.col == 0 {
             carry.line_indent = None;
         }
-        scrub_physical_line(body, carry, counts, &mut out);
+        scrub_physical_line(rules, body, carry, counts, &mut out);
         out.push_str(eol);
         carry.col = if raw.ends_with('\n') {
             0
@@ -460,15 +500,17 @@ fn scrub_secret_lines(
 /// breaks for separators and continuations, so the line is scrubbed segment by segment with
 /// one carry.
 fn scrub_physical_line(
+    rules: &CompiledRules,
     body: &str,
     carry: &mut ScrubCarry,
     counts: &mut BTreeMap<String, u64>,
     out: &mut String,
 ) {
-    let Some(escapes) = escape_break_re().filter(|re| re.is_match(body)) else {
-        scrub_secret_line(body, carry, counts, out);
+    let escapes = &rules.escape_break;
+    if !escapes.is_match(body) {
+        scrub_secret_line(rules, body, carry, counts, out);
         return;
-    };
+    }
     let mut last = 0;
     let mut first = true;
     for found in escapes.find_iter(body) {
@@ -477,16 +519,17 @@ fn scrub_physical_line(
             carry.line_indent = None;
         }
         first = false;
-        scrub_secret_line(&body[last..found.start()], carry, counts, out);
+        scrub_secret_line(rules, &body[last..found.start()], carry, counts, out);
         out.push_str(found.as_str());
         last = found.end();
     }
     carry.col = 0;
     carry.line_indent = None;
-    scrub_secret_line(&body[last..], carry, counts, out);
+    scrub_secret_line(rules, &body[last..], carry, counts, out);
 }
 
 fn scrub_secret_line(
+    rules: &CompiledRules,
     body: &str,
     carry: &mut ScrubCarry,
     counts: &mut BTreeMap<String, u64>,
@@ -560,30 +603,24 @@ fn scrub_secret_line(
     }
     let mut line = rest.to_owned();
     let mut forced_pending = None;
-    for (name, regex, replacement) in line_rules() {
+    for (name, regex, replacement) in &rules.line {
         if regex.is_match(&line) {
             bump(counts, name, regex.find_iter(&line).count() as u64);
             line = regex.replace_all(&line, *replacement).into_owned();
         }
     }
-    let simple: [(&str, Option<&Regex>, &str); 3] = [
-        ("bearer_header", bearer_header_re(), "${1}<REDACTED>"),
-        ("bearer", bearer_any_re(), "Bearer <REDACTED>"),
-        ("sk_key", sk_secret_re(), "<REDACTED>"),
+    let simple: [(&str, &Regex, &str); 3] = [
+        ("bearer_header", &rules.bearer_header, "${1}<REDACTED>"),
+        ("bearer", &rules.bearer_any, "Bearer <REDACTED>"),
+        ("sk_key", &rules.sk_secret, "<REDACTED>"),
     ];
     for (name, regex, replacement) in simple {
-        let Some(regex) = regex else {
-            continue;
-        };
         if regex.is_match(&line) {
             bump(counts, name, regex.find_iter(&line).count() as u64);
             line = regex.replace_all(&line, replacement).into_owned();
         }
     }
-    for (name, regex) in [("secret_kv", secret_kv_re()), ("api_key", api_key_re())] {
-        let Some(regex) = regex else {
-            continue;
-        };
+    for (name, regex) in [("secret_kv", &rules.secret_kv), ("api_key", &rules.api_key)] {
         if !regex.is_match(&line) {
             continue;
         }
@@ -640,7 +677,7 @@ fn scrub_secret_line(
     let mut unsatisfied = None;
     if let Some(kind) = pending_kind {
         if carry.open_quote.is_none() {
-            let (applied, satisfied) = apply_pending(kind, &line, indent, carry, counts);
+            let (applied, satisfied) = apply_pending(rules, kind, &line, indent, carry, counts);
             line = applied;
             if !satisfied {
                 unsatisfied = Some(kind);
@@ -657,13 +694,13 @@ fn scrub_secret_line(
         carry.pending = None;
         return;
     }
-    carry.pending = if trailing_secret_key_re().is_some_and(|re| re.is_match(&line)) {
+    carry.pending = if rules.trailing_secret_key.is_match(&line) {
         Some(PendingKey::Secret)
-    } else if trailing_api_key_re().is_some_and(|re| re.is_match(&line)) {
+    } else if rules.trailing_api_key.is_match(&line) {
         Some(PendingKey::ApiKey)
-    } else if trailing_bearer_re().is_some_and(|re| re.is_match(&line)) {
+    } else if rules.trailing_bearer.is_match(&line) {
         Some(PendingKey::Bearer)
-    } else if trailing_auth_re().is_some_and(|re| re.is_match(&line)) {
+    } else if rules.trailing_auth.is_match(&line) {
         Some(PendingKey::Auth)
     } else {
         forced_pending.or(unsatisfied)
@@ -675,6 +712,7 @@ fn scrub_secret_line(
 /// redacted. Returns the rewritten line and whether a value was found (or the line was
 /// already redacted by its own rules).
 fn apply_pending(
+    rules: &CompiledRules,
     kind: PendingKey,
     line: &str,
     indent: usize,
@@ -682,9 +720,9 @@ fn apply_pending(
     counts: &mut BTreeMap<String, u64>,
 ) -> (String, bool) {
     let re = if matches!(kind, PendingKey::Bearer | PendingKey::Auth) {
-        pending_bearer_re()
+        &rules.pending_bearer
     } else {
-        pending_value_re()
+        &rules.pending_value
     };
     let mut out = String::with_capacity(line.len());
     let mut rest = line;
@@ -701,7 +739,7 @@ fn apply_pending(
             out.push_str(rest);
             return (out, true);
         }
-        let Some(caps) = re.and_then(|re| re.captures(rest)) else {
+        let Some(caps) = re.captures(rest) else {
             out.push_str(rest);
             return (out, false);
         };
@@ -757,15 +795,25 @@ fn apply_pending(
 }
 
 impl Redactor {
-    pub fn new(home_paths: Vec<String>, users: Vec<String>) -> Self {
+    /// Build a redactor over the process-wide compiled rules. Fails (never weakens) when a
+    /// rule pattern does not compile.
+    pub fn new(home_paths: Vec<String>, users: Vec<String>) -> Result<Self, StageError> {
+        Ok(Self::with_rules(default_rules()?, home_paths, users))
+    }
+
+    /// Build a redactor over an explicit compiled rule set (see [`compile_rules`]).
+    pub fn with_rules(
+        rules: Arc<CompiledRules>,
+        home_paths: Vec<String>,
+        users: Vec<String>,
+    ) -> Self {
         let (homes, users) = normalize_identities(home_paths, users);
-        let user_res = build_user_res(&users);
         Self {
             home_paths: homes,
             users,
-            user_res,
-            host_res: Vec::new(),
+            hosts: Vec::new(),
             known_secrets: Vec::new(),
+            rules,
         }
     }
 
@@ -778,11 +826,10 @@ impl Redactor {
         let (homes, all_users) = normalize_identities(homes, all_users);
         self.home_paths = homes;
         self.users = all_users;
-        self.user_res = build_user_res(&self.users);
         self
     }
 
-    pub fn for_single_user(console_user: &str, home_dir: &str) -> Self {
+    pub fn for_single_user(console_user: &str, home_dir: &str) -> Result<Self, StageError> {
         let mut homes = Vec::new();
         if !home_dir.trim().is_empty() {
             homes.push(home_dir.trim().to_owned());
@@ -805,10 +852,7 @@ impl Redactor {
             .collect();
         hosts.sort();
         hosts.dedup();
-        self.host_res = hosts
-            .into_iter()
-            .filter_map(|host| Regex::new(&format!(r"(?i)\b{}\b", regex::escape(&host))).ok())
-            .collect();
+        self.hosts = hosts;
         self
     }
 
@@ -885,15 +929,12 @@ impl Redactor {
         (out, changed)
     }
 
-    fn extra_user_res_for_value(&self, value: &Value) -> Vec<Regex> {
+    fn extra_users_for_value(&self, value: &Value) -> Vec<String> {
         let mut names = Vec::new();
-        collect_generic_usernames(value, &mut names);
+        collect_generic_usernames(&self.rules.generic_user_path, value, &mut names);
         names.sort();
         names.dedup();
         names
-            .into_iter()
-            .filter_map(|name| Regex::new(&format!(r"(?i)\b{}\b", regex::escape(&name))).ok())
-            .collect()
     }
 
     /// Scrub one block of a larger text. Blocks must be cut at line boundaries or at token
@@ -912,7 +953,7 @@ impl Redactor {
     fn scrub_str_counted_with_extra(
         &self,
         text: &str,
-        extra_users: &[Regex],
+        extra_users: &[String],
     ) -> (String, BTreeMap<String, u64>) {
         self.scrub_inner(text, extra_users, None)
     }
@@ -920,7 +961,7 @@ impl Redactor {
     fn scrub_inner(
         &self,
         text: &str,
-        extra_users: &[Regex],
+        extra_users: &[String],
         carried: Option<&mut ScrubCarry>,
     ) -> (String, BTreeMap<String, u64>) {
         let mut local = ScrubCarry::default();
@@ -941,8 +982,10 @@ impl Redactor {
                 *counts.entry(String::from("home_path")).or_insert(0) += occurrences;
             }
         }
+        let rules = &*self.rules;
         let mut discovered_users = Vec::new();
-        if let Some(path_re) = generic_user_path_re() {
+        {
+            let path_re = &rules.generic_user_path;
             let replaced = path_re.replace_all(&out, |caps: &regex::Captures| {
                 let path = &caps[0];
                 let name = &caps[1];
@@ -964,15 +1007,14 @@ impl Redactor {
         carry.names.extend(discovered_users.iter().cloned());
         discovered_users = carry.names.iter().cloned().collect();
         for name in discovered_users {
-            if let Ok(re) = Regex::new(&format!(r"(?i)\b{}\b", regex::escape(&name))) {
-                if re.is_match(&out) {
-                    let found = re.find_iter(&out).count() as u64;
-                    out = re.replace_all(&out, "<USER>").into_owned();
-                    *counts.entry(String::from("user")).or_insert(0) += found;
-                }
+            let (replaced, found) = replace_word(&out, &name, "<USER>");
+            if found > 0 {
+                out = replaced;
+                *counts.entry(String::from("user")).or_insert(0) += found;
             }
         }
-        if let Some(userinfo) = url_userinfo_re() {
+        {
+            let userinfo = &rules.url_userinfo;
             if userinfo.is_match(&out) {
                 let occurrences = userinfo.find_iter(&out).count() as u64;
                 out = userinfo
@@ -981,56 +1023,61 @@ impl Redactor {
                 *counts.entry(String::from("url_userinfo")).or_insert(0) += occurrences;
             }
         }
-        if let Some(temp) = temp_path_re() {
+        {
+            let temp = &rules.temp_path;
             if temp.is_match(&out) {
                 let occurrences = temp.find_iter(&out).count() as u64;
                 out = temp.replace_all(&out, "<TMP>").into_owned();
                 *counts.entry(String::from("temp_path")).or_insert(0) += occurrences;
             }
         }
-        if let Some(host) = private_host_re() {
+        {
+            let host = &rules.private_host;
             if host.is_match(&out) {
                 let occurrences = host.find_iter(&out).count() as u64;
                 out = host.replace_all(&out, "<STAGE_HOST>").into_owned();
                 *counts.entry(String::from("host_address")).or_insert(0) += occurrences;
             }
         }
-        if let Some(email) = email_re() {
+        {
+            let email = &rules.email;
             if email.is_match(&out) {
                 let occurrences = email.find_iter(&out).count() as u64;
                 out = email.replace_all(&out, "<STAGE_HOST>").into_owned();
                 *counts.entry(String::from("email")).or_insert(0) += occurrences;
             }
         }
-        for host_re in &self.host_res {
+        for host in &self.hosts {
+            let (replaced, found) = replace_word(&out, host, "<STAGE_HOST>");
+            if found > 0 {
+                out = replaced;
+                *counts.entry(String::from("hostname")).or_insert(0) += found;
+            }
+        }
+        {
+            let host_re = &rules.local_hostname;
             if host_re.is_match(&out) {
                 let occurrences = host_re.find_iter(&out).count() as u64;
                 out = host_re.replace_all(&out, "<STAGE_HOST>").into_owned();
                 *counts.entry(String::from("hostname")).or_insert(0) += occurrences;
             }
         }
-        if let Some(host_re) = local_hostname_re() {
-            if host_re.is_match(&out) {
-                let occurrences = host_re.find_iter(&out).count() as u64;
-                out = host_re.replace_all(&out, "<STAGE_HOST>").into_owned();
-                *counts.entry(String::from("hostname")).or_insert(0) += occurrences;
-            }
-        }
-        if let Some(id_re) = external_id_re() {
+        {
+            let id_re = &rules.external_id;
             if id_re.is_match(&out) {
                 let occurrences = id_re.find_iter(&out).count() as u64;
                 out = id_re.replace_all(&out, "<ID>").into_owned();
                 *counts.entry(String::from("external_id")).or_insert(0) += occurrences;
             }
         }
-        for user in self.user_res.iter().chain(extra_users.iter()) {
-            if user.is_match(&out) {
-                let occurrences = user.find_iter(&out).count() as u64;
-                out = user.replace_all(&out, "<USER>").into_owned();
-                *counts.entry(String::from("user")).or_insert(0) += occurrences;
+        for user in self.users.iter().chain(extra_users.iter()) {
+            let (replaced, found) = replace_word(&out, user, "<USER>");
+            if found > 0 {
+                out = replaced;
+                *counts.entry(String::from("user")).or_insert(0) += found;
             }
         }
-        let out = scrub_secret_lines(&out, carry, &mut counts);
+        let out = scrub_secret_lines(rules, &out, carry, &mut counts);
         (out, counts)
     }
 
@@ -1039,7 +1086,7 @@ impl Redactor {
     }
 
     fn scrub_value_counted(&self, value: &Value) -> (Value, BTreeMap<String, u64>) {
-        let extra_users = self.extra_user_res_for_value(value);
+        let extra_users = self.extra_users_for_value(value);
         self.scrub_value_counted_with_extra(value, &extra_users)
     }
 
@@ -1069,7 +1116,7 @@ impl Redactor {
     fn scrub_value_counted_with_extra(
         &self,
         value: &Value,
-        extra_users: &[Regex],
+        extra_users: &[String],
     ) -> (Value, BTreeMap<String, u64>) {
         let mut counts = BTreeMap::new();
         let result = match value {
@@ -1108,11 +1155,11 @@ impl Redactor {
     }
 
     pub fn scrub_text_values(&self, value: &Value) -> Value {
-        let extra_users = self.extra_user_res_for_value(value);
+        let extra_users = self.extra_users_for_value(value);
         self.scrub_text_values_with_extra(value, &extra_users)
     }
 
-    fn scrub_text_values_with_extra(&self, value: &Value, extra_users: &[Regex]) -> Value {
+    fn scrub_text_values_with_extra(&self, value: &Value, extra_users: &[String]) -> Value {
         match value {
             Value::String(text) => {
                 Value::String(self.scrub_str_counted_with_extra(text, extra_users).0)
@@ -1155,27 +1202,25 @@ impl Redactor {
     }
 }
 
-fn collect_generic_usernames(value: &Value, out: &mut Vec<String>) {
+fn collect_generic_usernames(re: &Regex, value: &Value, out: &mut Vec<String>) {
     match value {
         Value::String(text) => {
-            if let Some(re) = generic_user_path_re() {
-                for caps in re.captures_iter(text) {
-                    let path = &caps[0];
-                    let name = &caps[1];
-                    if !(name == "Shared" && path.starts_with("/Users/")) && !name.is_empty() {
-                        out.push(name.to_owned());
-                    }
+            for caps in re.captures_iter(text) {
+                let path = &caps[0];
+                let name = &caps[1];
+                if !(name == "Shared" && path.starts_with("/Users/")) && !name.is_empty() {
+                    out.push(name.to_owned());
                 }
             }
         }
         Value::Array(items) => {
             for item in items {
-                collect_generic_usernames(item, out);
+                collect_generic_usernames(re, item, out);
             }
         }
         Value::Object(object) => {
             for item in object.values() {
-                collect_generic_usernames(item, out);
+                collect_generic_usernames(re, item, out);
             }
         }
         _ => {}
@@ -1234,6 +1279,7 @@ mod tests {
             "window": window_id,
         });
         let redactor = Redactor::for_single_user("current-user", "/tmp/current-home")
+            .expect("redactor")
             .with_hostnames(vec![host.clone()]);
         let scrubbed = redactor.scrub_value(&input);
         let text = serde_json::to_string(&scrubbed).expect("serialize");
@@ -1270,7 +1316,8 @@ mod tests {
             "bare_slash_home_account": format!("reported by {slash_home_user}"),
             "bare_url_home_account": format!("reported by {url_home_user}"),
         });
-        let redactor = Redactor::for_single_user("current-user", "/tmp/current-home");
+        let redactor =
+            Redactor::for_single_user("current-user", "/tmp/current-home").expect("redactor");
         let (scrubbed, report) = redactor.scrub_with_report(&input, 7);
         let text = serde_json::to_string(&scrubbed).expect("serialize");
         for forbidden in [
@@ -1311,6 +1358,7 @@ mod tests {
             .collect::<Vec<_>>()
             .join(".");
         let redactor = Redactor::for_single_user(&user, &home)
+            .expect("redactor")
             .with_known_secrets(&[String::from("sup3r-known-value")]);
         let input = json!({
             "path": format!("{home}/dev/file.txt"),
@@ -1360,6 +1408,7 @@ mod tests {
     #[test]
     fn redactor_handles_nested_sensitive_values_and_configured_identities() {
         let redactor = Redactor::for_single_user("local-user", "/tmp/local-home")
+            .expect("redactor")
             .with_accounts(
                 vec![format!("/{}/{}", "Users", "fixture-account")],
                 vec![
@@ -1419,7 +1468,7 @@ mod tests {
             "environment": {"fixture_home": format!("{}/fixtures", foreign_fixture_path)},
             "profiles": {"default": {"env": {"HOME": format!("/{}/{}", "home", "stage-account")}}}
         });
-        let (homes, users) = extract_identities(&identities);
+        let (homes, users) = extract_identities(&identities).expect("redactor");
         assert!(homes.iter().any(|home| home == &foreign_fixture_path));
         assert!(users.iter().any(|user| user == "fixture-account"));
         assert!(users.iter().any(|user| user == "stage-account"));

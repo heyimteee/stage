@@ -17,7 +17,7 @@ use std::path::Path;
 use std::time::Duration;
 
 fn redactor_fixture() -> stage_core::redact::Redactor {
-    stage_core::redact::Redactor::for_single_user("stage-test", "/tmp/stage-test-home")
+    stage_core::redact::Redactor::for_single_user("stage-test", "/tmp/stage-test-home").unwrap()
 }
 
 fn temp_root(_name: &str) -> stage_test_support::ShortTempRoot {

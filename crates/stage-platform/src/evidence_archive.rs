@@ -3063,6 +3063,7 @@ mod stream_redaction_tests {
 
     fn redactor() -> Redactor {
         crate::config::neutral_redactor()
+            .expect("redactor")
             .with_accounts(
                 vec![String::from("/tmp/local-home")],
                 vec![String::from("local-user")],
@@ -3212,7 +3213,7 @@ mod stream_redaction_tests {
     /// needle does.
     #[test]
     fn redaction_corpus_matrix_covers_every_case_at_every_stream_cut_offset() {
-        let redactor = corpus::corpus_redactor();
+        let redactor = corpus::corpus_redactor().expect("corpus redactor");
         let cases: Vec<(&str, &str, &[&str], bool)> = corpus::LEAK_CASES
             .iter()
             .map(|(name, input, needles)| (*name, *input, *needles, true))
@@ -3337,6 +3338,7 @@ mod stream_redaction_tests {
         let long = "long secret with spaces";
         let short = "aa bb cc";
         let redactor = crate::config::neutral_redactor()
+            .expect("redactor")
             .with_known_secrets(&[long.to_owned(), short.to_owned()]);
         let mut state = StreamTextRedactor::new(&redactor, None, STREAM_MAX_PENDING_BYTES_DEFAULT);
         let cut = 40;

@@ -85,6 +85,7 @@ fn start_mcp_with(_name: &str, configure: impl FnOnce(&Path, &mut DaemonConfig))
                 "fixture-account",
                 "/tmp/stage-fixture-home",
             )
+            .unwrap()
             .with_known_secrets(&[String::from("zebra-quartz-7788")]),
         ),
         ..DaemonConfig::default()
@@ -499,6 +500,7 @@ fn mcp_structured_content_redacts_configured_account_secret_and_paths() {
     let mut h = start_mcp_with("redaction", |root, config| {
         config.redactor = Some(
             Redactor::for_single_user("local-user", &root.to_string_lossy())
+                .unwrap()
                 .with_accounts(
                     vec![format!("/{}/{}", "Users", "fixture-account")],
                     vec![String::from("fixture-account")],

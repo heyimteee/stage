@@ -10,7 +10,7 @@
 //     }
 //     #[test]
 //     fn redaction_corpus_matrix_covers_every_case_at_every_stream_cut_offset() {
-//         let redactor = corpus::corpus_redactor();
+//         let redactor = corpus::corpus_redactor().expect("corpus redactor");
 //         let mut failures = Vec::new();
 //         let all = corpus::LEAK_CASES.iter().map(|(n, i, s)| (n, i, s, true))
 //             .chain(corpus::KEEP_CASES.iter().map(|(n, i, s)| (n, i, s, false)));
@@ -38,11 +38,13 @@
 use stage_core::redact::{Redactor, ScrubCarry};
 
 /// Redactor every corpus case runs through.
-pub fn corpus_redactor() -> Redactor {
-    Redactor::for_single_user("stage-user", "/tmp/stage-home").with_known_secrets(&[
-        String::from("Kn0wn-Secr3t-Value"),
-        String::from("line one\nline two secret"),
-    ])
+pub fn corpus_redactor() -> Result<Redactor, stage_core::error::StageError> {
+    Ok(
+        Redactor::for_single_user("stage-user", "/tmp/stage-home")?.with_known_secrets(&[
+            String::from("Kn0wn-Secr3t-Value"),
+            String::from("line one\nline two secret"),
+        ]),
+    )
 }
 
 /// (name, input, secret substrings that must be absent from every output)
@@ -399,8 +401,9 @@ fn newline_cuts(input: &str) -> Vec<usize> {
 }
 
 #[test]
-fn redaction_corpus_matrix_covers_every_case_at_every_newline_cut() {
-    let redactor = corpus_redactor();
+fn redaction_corpus_matrix_covers_every_case_at_every_newline_cut(
+) -> Result<(), stage_core::error::StageError> {
+    let redactor = corpus_redactor()?;
     let mut failures = Vec::new();
     let cases = LEAK_CASES
         .iter()
@@ -449,4 +452,5 @@ fn redaction_corpus_matrix_covers_every_case_at_every_newline_cut() {
         failures.len(),
         failures.join("\n")
     );
+    Ok(())
 }

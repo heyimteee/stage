@@ -11,7 +11,7 @@ mod tests {
     use std::path::Path;
 
     fn redactor() -> Redactor {
-        Redactor::for_single_user("alice", "/Users/alice")
+        Redactor::for_single_user("alice", "/Users/alice").expect("redactor")
     }
 
     use serde_json::json;
@@ -192,6 +192,7 @@ mod tests {
         )
         .expect("write");
         let configured = Redactor::for_single_user("alice", "/Users/alice")
+            .expect("redactor")
             .with_accounts(Vec::new(), vec![String::from("glance-stage")])
             .with_hostnames(vec![String::from("build-host-9")])
             .with_known_secrets(&[String::from("zebra-quartz-7788")]);

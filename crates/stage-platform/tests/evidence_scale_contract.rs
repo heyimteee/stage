@@ -100,7 +100,7 @@ mod tests {
             run_id,
             ModeId::Twin,
             &run,
-            &Redactor::for_single_user("local-user", "/tmp/local-home"),
+            &Redactor::for_single_user("local-user", "/tmp/local-home").expect("redactor"),
         )
         .unwrap();
         let provenance = Provenance::new(run_id, "0.1.0", "sha256:manifest", None, None);

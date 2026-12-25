@@ -40,7 +40,7 @@ fn create_private_dir_all(path: impl AsRef<Path>) {
 }
 
 fn redactor_fixture() -> stage_core::redact::Redactor {
-    stage_core::redact::Redactor::for_single_user("stage-test", "/tmp/stage-test-home")
+    stage_core::redact::Redactor::for_single_user("stage-test", "/tmp/stage-test-home").unwrap()
 }
 
 fn temp_root(_name: &str) -> stage_test_support::ShortTempRoot {
@@ -3976,7 +3976,7 @@ fn seed_matrix_bundle(roots: &EngineRoots, now: u64) -> String {
         &run_id,
         ModeId::Twin,
         &run,
-        &Redactor::for_single_user("local-user", "/tmp/local-home"),
+        &Redactor::for_single_user("local-user", "/tmp/local-home").unwrap(),
     )
     .unwrap();
     let provenance = Provenance::new(
@@ -4141,7 +4141,8 @@ fn matrix_fixture_tracked(
         if scenario == MatrixScenario::EvidenceImport {
             let options = stage_platform::evidence_archive::ExportOptions::default();
             let redactor =
-                stage_core::redact::Redactor::for_single_user("local-user", "/tmp/local-home");
+                stage_core::redact::Redactor::for_single_user("local-user", "/tmp/local-home")
+                    .unwrap();
             stage_platform::evidence_archive::write_export_file(
                 &fixture.roots.evidence_root,
                 &seeded,
@@ -4358,7 +4359,8 @@ fn matrix_run_evidence_op(
         MatrixScenario::EvidenceExport => {
             let options = stage_platform::evidence_archive::ExportOptions::default();
             let redactor =
-                stage_core::redact::Redactor::for_single_user("local-user", "/tmp/local-home");
+                stage_core::redact::Redactor::for_single_user("local-user", "/tmp/local-home")
+                    .unwrap();
             stage_platform::evidence_archive::write_export_file(
                 root,
                 "run-20261220T164100Z-a1b2c3d4",
@@ -4370,7 +4372,8 @@ fn matrix_run_evidence_op(
         }
         MatrixScenario::EvidenceImport => {
             let redactor =
-                stage_core::redact::Redactor::for_single_user("local-user", "/tmp/local-home");
+                stage_core::redact::Redactor::for_single_user("local-user", "/tmp/local-home")
+                    .unwrap();
             stage_platform::evidence_archive::import_evidence_archive(
                 root,
                 &root.join("source-export.tar.gz"),
@@ -4397,7 +4400,8 @@ fn matrix_run_evidence_op(
             )?;
             let report = serde_json::json!({"schema_version": 2, "kind": "doctor", "checks": []});
             let redactor =
-                stage_core::redact::Redactor::for_single_user("local-user", "/tmp/local-home");
+                stage_core::redact::Redactor::for_single_user("local-user", "/tmp/local-home")
+                    .unwrap();
             let (entries, _) = stage_platform::evidence_ops::doctor_bundle_entries(
                 &report,
                 &redactor,
@@ -6788,6 +6792,7 @@ tests:
     assert_eq!(provenance["invocation"]["correlation_id"], expected);
     let export_path = root.join("corr-export.tar.gz");
     let export_redactor = Redactor::for_single_user("local-user", "/tmp/local-home")
+        .unwrap()
         .with_accounts(
             vec![format!("/{}/{}", "Users", "fixture-account")],
             vec![String::from("fixture-account")],

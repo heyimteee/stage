@@ -159,12 +159,15 @@ fn main() -> ExitCode {
     match run(cli) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            let redactor = stage_platform::config::neutral_redactor();
-            eprintln!(
-                "staged: {}: {}",
-                error.code,
-                redactor.scrub_str(&error.message)
-            );
+            // Without a working redactor only the code is printed (fail closed).
+            match stage_platform::config::neutral_redactor() {
+                Ok(redactor) => eprintln!(
+                    "staged: {}: {}",
+                    error.code,
+                    redactor.scrub_str(&error.message)
+                ),
+                Err(_) => eprintln!("staged: {}", error.code),
+            }
             ExitCode::from(error.code.exit())
         }
     }

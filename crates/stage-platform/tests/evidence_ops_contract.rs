@@ -76,6 +76,7 @@ mod tests {
 
     fn redactor_fixture() -> stage_core::redact::Redactor {
         stage_core::redact::Redactor::for_single_user("stage-test", "/tmp/stage-test-home")
+            .expect("redactor")
     }
 
     fn temp_root(_name: &str) -> TempRoot {
@@ -169,7 +170,7 @@ mod tests {
             run_id,
             ModeId::Twin,
             &run,
-            &Redactor::for_single_user("local-user", "/tmp/local-home"),
+            &Redactor::for_single_user("local-user", "/tmp/local-home").expect("redactor"),
         )
         .unwrap();
         let metadata = mode_metadata(run_id);
@@ -658,7 +659,7 @@ mod tests {
             run_id,
             ModeId::Twin,
             &run,
-            &Redactor::for_single_user("local-user", "/tmp/local-home"),
+            &Redactor::for_single_user("local-user", "/tmp/local-home").expect("redactor"),
         )
         .unwrap();
         let bad = MeasurementRecord {
@@ -1037,6 +1038,7 @@ mod tests {
         let run_id = "run-20261220T100000Z-44444444";
         let path = build_bundle(&root, run_id, 1_790_000_000, true);
         let redactor = Redactor::for_single_user("local-user", "/tmp/local-home")
+            .expect("redactor")
             .with_hostnames(vec![String::from("build-host-01")])
             .with_known_secrets(&[String::from("sk-canary-0123456789")]);
 
@@ -1320,6 +1322,7 @@ mod tests {
             vec![String::from("/tmp/local-home")],
             vec![String::from("local-user"), String::from("alice")],
         )
+        .expect("redactor")
         .with_known_secrets(&[String::from("sk-canary-0123456789")]);
         let options = ExportOptions {
             include_logs: true,
@@ -1436,7 +1439,8 @@ mod tests {
         let target = temp_root("import-invalid-target");
         let run_id = "run-20261220T120000Z-66666666";
         let _path = build_bundle(&root, run_id, 1_790_008_000, false);
-        let redactor = Redactor::for_single_user("local-user", "/tmp/local-home");
+        let redactor =
+            Redactor::for_single_user("local-user", "/tmp/local-home").expect("redactor");
         let out = root.join("valid.tar.gz");
         write_export_file(
             &root,
@@ -1590,6 +1594,7 @@ mod tests {
         let target = temp_root("stream-import");
         let run_id = "run-20261220T170000Z-a1b2c3d4";
         let redactor = Redactor::for_single_user("local-user", "/tmp/local-home")
+            .expect("redactor")
             .with_known_secrets(&[String::from(SECRET)]);
         // A single line larger than the streaming chunk window, with tokens placed across
         // likely chunk/carry boundaries.
@@ -1744,7 +1749,8 @@ mod tests {
         let target = temp_root("import-seal-fail-target");
         let run_id = "run-20261220T120000Z-77777777";
         let _path = build_bundle(&root, run_id, 1_790_009_000, false);
-        let redactor = Redactor::for_single_user("local-user", "/tmp/local-home");
+        let redactor =
+            Redactor::for_single_user("local-user", "/tmp/local-home").expect("redactor");
         let out = root.join("valid.tar.gz");
         write_export_file(
             &root,
@@ -1790,7 +1796,8 @@ mod tests {
         let root = temp_root("export-hash-src");
         let run_id = "run-20261220T120000Z-88888888";
         let bundle = build_bundle(&root, run_id, 1_790_010_000, false);
-        let redactor = Redactor::for_single_user("local-user", "/tmp/local-home");
+        let redactor =
+            Redactor::for_single_user("local-user", "/tmp/local-home").expect("redactor");
         let options = ExportOptions {
             include_logs: true,
             ..ExportOptions::default()

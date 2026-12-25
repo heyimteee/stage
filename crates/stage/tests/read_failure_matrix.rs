@@ -166,6 +166,7 @@ tests:
 
     fn redactor_fixture() -> stage_core::redact::Redactor {
         stage_core::redact::Redactor::for_single_user("stage-test", "/tmp/stage-test-home")
+            .expect("redactor")
     }
 
     fn factory() -> PlatformFactory {
@@ -613,10 +614,13 @@ tests:
 
         // Valid daemon state + logs + health/metrics.
         let daemon_config = DaemonConfig {
-            redactor: Some(stage_core::redact::Redactor::for_single_user(
-                "console-user",
-                "/tmp/stage-console-home",
-            )),
+            redactor: Some(
+                stage_core::redact::Redactor::for_single_user(
+                    "console-user",
+                    "/tmp/stage-console-home",
+                )
+                .expect("redactor"),
+            ),
             ..DaemonConfig::default()
         };
         let daemon =

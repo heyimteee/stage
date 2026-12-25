@@ -54,10 +54,7 @@ fn create_private_dir(path: &Path) {
 
 fn test_daemon_config() -> DaemonConfig {
     DaemonConfig {
-        redactor: Some(Redactor::for_single_user(
-            "stage-test",
-            "/tmp/stage-test-home",
-        )),
+        redactor: Some(Redactor::for_single_user("stage-test", "/tmp/stage-test-home").unwrap()),
         ..DaemonConfig::default()
     }
 }
@@ -2869,6 +2866,7 @@ fn health_doctor_responses_and_persisted_health_are_redacted_at_api_boundary() {
     let root = root_guard.path().to_path_buf();
     let roots = EngineRoots::under(&root);
     let redactor = Redactor::for_single_user("local-user", &root.to_string_lossy())
+        .unwrap()
         .with_accounts(
             vec![format!("/Users/{}", "fixture-account")],
             vec![String::from("fixture-account")],

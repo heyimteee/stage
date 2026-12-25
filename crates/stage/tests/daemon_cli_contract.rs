@@ -68,10 +68,13 @@ fn start(_name: &str) -> CliHarness {
     .unwrap();
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let config = DaemonConfig {
-        redactor: Some(stage_core::redact::Redactor::for_single_user(
-            "console-user",
-            "/tmp/stage-console-home",
-        )),
+        redactor: Some(
+            stage_core::redact::Redactor::for_single_user(
+                "console-user",
+                "/tmp/stage-console-home",
+            )
+            .unwrap(),
+        ),
         ..DaemonConfig::default()
     };
     let daemon = Daemon::new(roots, factory(), clock, config).unwrap();

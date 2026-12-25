@@ -593,7 +593,7 @@ fn build_redactor(
             format!("cannot inspect Stagefile identities for redaction: {source}"),
         )
     })?;
-    let (fixture_homes, fixture_users) = stage_core::redact::extract_identities(&manifest_value);
+    let (fixture_homes, fixture_users) = stage_core::redact::extract_identities(&manifest_value)?;
     homes.extend(fixture_homes);
     if let Some(fixture_home) = &loaded.manifest.environment.fixture_home {
         if !fixture_home.trim().is_empty() {
@@ -609,7 +609,7 @@ fn build_redactor(
     let known: Vec<String> = secrets.values().cloned().collect();
     let base = match base {
         Some(redactor) => redactor.clone(),
-        None => stage_platform::config::neutral_redactor(),
+        None => stage_platform::config::neutral_redactor()?,
     };
     Ok(
         stage_platform::config::redactor_with_manifest(base, &loaded.manifest, &loaded.root)?

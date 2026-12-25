@@ -595,12 +595,15 @@ fn main() -> ExitCode {
             {
                 Ok(loaded) => loaded,
                 Err(error) => {
-                    let neutral = stage_platform::config::neutral_redactor();
-                    eprintln!(
-                        "stage-mcp: {}: {}",
-                        error.code,
-                        neutral.scrub_str(&error.message)
-                    );
+                    // Without a working redactor only the code is printed (fail closed).
+                    match stage_platform::config::neutral_redactor() {
+                        Ok(neutral) => eprintln!(
+                            "stage-mcp: {}: {}",
+                            error.code,
+                            neutral.scrub_str(&error.message)
+                        ),
+                        Err(_) => eprintln!("stage-mcp: {}", error.code),
+                    }
                     return ExitCode::from(error.code.exit());
                 }
             };
@@ -665,7 +668,7 @@ mod tests {
             socket_path: socket.clone(),
             owner: String::from("mcp:test"),
             page_size: DEFAULT_TOOL_PAGE_SIZE,
-            redactor: stage_platform::config::neutral_redactor(),
+            redactor: stage_platform::config::neutral_redactor().expect("redactor"),
         };
         let response = server_side.call_daemon("modes.list", json!({}), None, None);
         set_expected_uid_override(None);
