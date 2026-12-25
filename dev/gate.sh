@@ -51,6 +51,10 @@ else
   fi
   sha=$(git -C "$wt" rev-parse HEAD)
   target_default=$wt/target target_feature=$wt/target-feature logs=$wt/target/gate-logs
+  # In-place build dirs must be ignored, or the next run sees an untracked tree.
+  for dir in target target-feature; do
+    git -C "$wt" check-ignore -q "$dir/" || { echo "REFUSED: $dir/ is not git-ignored (expected /target* in .gitignore)"; exit 2; }
+  done
 fi
 cd "$wt" || exit 2
 mkdir -p "$logs" || exit 2
@@ -107,6 +111,8 @@ graph "staged default: injection features" 0 injection -p staged -e features
 graph "staged fake-backend: injection features" 0 injection -p staged --features fake-backend -e features
 graph "staged prod graph: stage-test-support" 0 stage-test-support -p staged -e normal
 graph "staged prod graph: sanity (staged present)" 1 '^staged ' -p staged -e normal
+tracked_build=$(git ls-files -- ':(glob)target*/**' | head -3)
+if [ -n "$tracked_build" ]; then bad "build output is tracked: $tracked_build"; else echo "tracked build output: none"; fi
 allows=$(git grep -c -E '#!?\[allow\(' -- 'crates/*.rs' | awk -F: '{s += $NF} END {print s + 0}')
 echo "allow attributes: $allows"
 [ "$allows" = 0 ] || bad "allow attributes"
