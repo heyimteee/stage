@@ -23,7 +23,6 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-directories: target-feature
-      - run: rustup target add aarch64-apple-darwin
       # The same gate implementers and the lead run locally (dev/gate.sh).
       - run: bash dev/gate.sh --test-timeout 10
       - if: always()
