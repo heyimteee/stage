@@ -1,5 +1,4 @@
 //! Durable v2 NDJSON event stream with monotonic cursors, replay, retention and bounded subscriptions.
-#![allow(clippy::result_large_err)]
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -68,7 +67,6 @@ pub struct EventV2 {
 }
 
 impl EventV2 {
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         ts_unix: u64,
         seq: u64,
@@ -363,7 +361,7 @@ fn event_log_error(context: &str, message: impl Into<String>) -> StageError {
 }
 
 fn map_store_error(context: &str, error: StageError) -> StageError {
-    event_log_error(context, error.message)
+    event_log_error(context, error.message.clone())
 }
 
 pub struct Subscription {
@@ -376,7 +374,7 @@ pub struct Subscription {
 }
 
 pub enum SubscriptionNext {
-    Event(EventV2),
+    Event(Box<EventV2>),
     Overflow(StageError),
     Closed,
     Timeout,
@@ -405,6 +403,20 @@ impl Subscription {
         self.retained_from_seq
     }
 
+    /// Return the cursor-expired error if the bounded queue is already known to have overflowed.
+    pub fn overflow_error(&self) -> Option<StageError> {
+        let (lock, _) = &*self.queue;
+        let guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.overflowed {
+            Some(
+                self.log
+                    .cursor_expired_error(self.last_seq, self.retained_from_seq),
+            )
+        } else {
+            None
+        }
+    }
+
     pub fn next(&mut self, timeout: Duration) -> SubscriptionNext {
         let deadline = Instant::now() + timeout;
         let (lock, condition) = &*self.queue;
@@ -424,7 +436,7 @@ impl Subscription {
                     continue;
                 }
                 self.last_seq = event.seq;
-                return SubscriptionNext::Event(event);
+                return SubscriptionNext::Event(Box::new(event));
             }
             let now = Instant::now();
             if now >= deadline {
@@ -779,7 +791,7 @@ impl EventLog {
                     "validate event segment",
                     format!("{name}: {}", error.message),
                 );
-                wrapped.details = error.details;
+                wrapped.details = error.details.clone();
                 wrapped
             })?;
             if first_seq == 0 {

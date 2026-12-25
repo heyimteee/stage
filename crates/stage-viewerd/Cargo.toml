@@ -22,4 +22,5 @@ serde_json = "1"
 clap = { version = "4", features = ["derive"] }
 
 [dev-dependencies]
+stage-test-support = { path = "../stage-test-support" }
 stage-platform = { path = "../stage-platform", features = ["test-hooks"] }

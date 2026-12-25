@@ -140,6 +140,10 @@ impl DaemonClient {
                 path.display()
             ))
         })?;
+        let expected_uid =
+            crate::unix::current_uid().map_err(|error| Error::Stage(Box::new(error)))?;
+        crate::unix::verify_peer_uid(&stream, expected_uid, path)
+            .map_err(|error| Error::Stage(Box::new(error)))?;
         stream
             .set_read_timeout(Some(timeout))
             .map_err(|error| map_io("daemon set_read_timeout", error))?;
@@ -479,17 +483,13 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::thread;
 
+    fn short_temp_root(_prefix: &str) -> stage_test_support::ShortTempRoot {
+        stage_test_support::short_temp_root().expect("short temp root")
+    }
+
     #[test]
     fn daemon_client_round_trips_typed_calls_over_a_real_unix_socket() {
-        let root = std::env::temp_dir().join(format!(
-            "stage-rpc-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|duration| duration.as_nanos())
-                .unwrap_or(0)
-        ));
-        std::fs::create_dir_all(&root).expect("temp dir");
+        let root = short_temp_root("rpc");
         let socket = root.join("daemon.sock");
         let listener = UnixListener::bind(&socket).expect("bind");
         let seen: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
@@ -701,15 +701,7 @@ mod tests {
 
     #[test]
     fn daemon_client_maps_refused_error_code_to_error_refused() {
-        let root = std::env::temp_dir().join(format!(
-            "stage-rpc-refused-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|duration| duration.as_nanos())
-                .unwrap_or(0)
-        ));
-        std::fs::create_dir_all(&root).expect("temp dir");
+        let root = short_temp_root("rpc-refused");
         let socket = root.join("daemon.sock");
         let listener = UnixListener::bind(&socket).expect("bind");
         let server = thread::spawn(move || {

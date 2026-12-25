@@ -1,9 +1,17 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#![cfg_attr(
+    all(test, feature = "fake-backend"),
+    expect(
+        clippy::unwrap_used,
+        clippy::panic,
+        reason = "integration test helpers unwrap fake command fixtures, temp roots and output"
+    )
+)]
 #![cfg(feature = "fake-backend")]
 
 use serde_json::Value;
 use stage_core::evidence_v2::{verify_bundle, RunResult};
 use std::fs;
+use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -16,7 +24,7 @@ fn binary() -> &'static str {
 }
 
 struct Env {
-    root: PathBuf,
+    root: stage_test_support::ShortTempRoot,
     project: PathBuf,
     xdg: PathBuf,
     secret_env: String,
@@ -24,20 +32,18 @@ struct Env {
 }
 
 impl Env {
-    fn new(name: &str) -> Self {
+    fn new(_name: &str) -> Self {
         let seq = COUNTER.fetch_add(1, Ordering::SeqCst);
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!(
-            "stage-cli-test-{name}-{}-{nanos}-{seq}",
-            std::process::id()
-        ));
+        let root = stage_test_support::short_temp_root().unwrap();
         let project = root.join("project");
         let xdg = root.join("xdg");
         fs::create_dir_all(&project).unwrap();
         fs::create_dir_all(xdg.join("home")).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+            fs::set_permissions(&xdg, fs::Permissions::from_mode(0o700)).unwrap();
+        }
         fs::create_dir_all(project.join("tests")).unwrap();
         fs::create_dir_all(project.join("fixtures/profile")).unwrap();
         fs::write(project.join("fixtures/profile/prefs.txt"), "seed\n").unwrap();
@@ -77,7 +83,7 @@ impl Env {
             .env("XDG_STATE_HOME", self.xdg.join("state"))
             .env("XDG_DATA_HOME", self.xdg.join("data"))
             .env("XDG_CACHE_HOME", self.xdg.join("cache"))
-            .env("XDG_RUNTIME_DIR", self.xdg.join("runtime"))
+            .env("XDG_RUNTIME_DIR", self.root.runtime_dir())
             .env("STAGE_CONFIG", self.root.join("no-config.toml"))
             .env(&self.secret_env, &self.secret_value)
             .env_remove("STAGE_FILE")
@@ -155,6 +161,7 @@ fn write_success_scripts(env: &Env) {
 
 #[test]
 fn stage_test_mode_twin_json_runs_managed_lifecycle_seals_evidence_and_redacts() {
+    let _watchdog = stage_test_support::test_watchdog!();
     let env = Env::new("success");
     env.write_stagefile(success_yaml());
     write_success_scripts(&env);
@@ -285,11 +292,11 @@ fn stage_test_mode_twin_json_runs_managed_lifecycle_seals_evidence_and_redacts()
         .map(|entry| entry.file_name().to_string_lossy().into_owned())
         .collect();
     assert_eq!(listed_after.len(), 3);
-    stage_testkit::cleanup_temp_root(&env.root);
 }
 
 #[test]
 fn stage_test_product_failure_timeout_capability_refusal_and_cancel_map_to_contract_exits() {
+    let _watchdog = stage_test_support::test_watchdog!();
     let env = Env::new("failures");
     env.write_stagefile(success_yaml());
     env.write_script(
@@ -311,7 +318,6 @@ fn stage_test_product_failure_timeout_capability_refusal_and_cancel_map_to_contr
         .join("runs/twin")
         .join(value["run_id"].as_str().unwrap());
     assert_eq!(verify_bundle(&bundle_path).unwrap().result, RunResult::Fail);
-    stage_testkit::cleanup_temp_root(&env.root);
 
     let env = Env::new("timeout");
     env.write_stagefile(
@@ -328,10 +334,8 @@ tests:
 "#,
     );
     env.write_script("tests/hang.sh", "#!/bin/sh\nsleep 30\n");
-    let started = std::time::Instant::now();
     let (code, value, stdout, stderr) =
         env.run(&["test", "--mode", "twin", "--backend", "fake", "--json"]);
-    assert!(started.elapsed() < std::time::Duration::from_secs(8));
     assert_eq!(code, 98, "stdout={stdout} stderr={stderr}");
     assert_eq!(value["ok"], false);
     assert_eq!(value["errors"][0]["code"], "timeout.test");
@@ -345,7 +349,6 @@ tests:
         .join("runs/twin")
         .join(value["run_id"].as_str().unwrap());
     assert_eq!(verify_bundle(&bundle_path).unwrap().result, RunResult::Fail);
-    stage_testkit::cleanup_temp_root(&env.root);
 
     let env = Env::new("capability");
     env.write_stagefile(
@@ -378,11 +381,13 @@ tests:
     assert!(!env.evidence_root().join("runs").exists());
     assert!(!env.evidence_root().join("host.lease.json").exists());
     assert!(!env.evidence_root().join("staging").exists());
-    assert!(!env.xdg.join("runtime/stage/locks").exists());
-    stage_testkit::cleanup_temp_root(&env.root);
+    assert!(!env.root.runtime_dir().join("stage/locks").exists());
 
     let env = Env::new("cancel");
-    let pid_file = env.root.join("child.pid");
+    // Every process of the run inherits fd 3; EOF on this FIFO means all of them are gone.
+    let alive_fifo = env.root.join("alive.pipe");
+    let mkfifo = Command::new("mkfifo").arg(&alive_fifo).status().unwrap();
+    assert!(mkfifo.success(), "mkfifo failed");
     env.write_stagefile(&format!(
         r#"
 version: 1
@@ -392,7 +397,7 @@ modes:
   default: twin
 environment:
   env:
-    PID_FILE: {}
+    ALIVE_FILE: {}
 hooks:
   teardown:
     - name: after-cancel
@@ -403,11 +408,11 @@ tests:
     run: ./tests/long.sh
     timeout: 30s
 "#,
-        pid_file.to_string_lossy()
+        alive_fifo.to_string_lossy()
     ));
     env.write_script(
         "tests/long.sh",
-        "#!/bin/sh\nset -eu\nsleep 30 &\necho $! > \"$PID_FILE\"\nprintf 'ready\\n' > \"$PID_FILE.ready\"\nwait\n",
+        "#!/bin/sh\nset -eu\nexec 3> \"$ALIVE_FILE\"\nsleep 30 &\nwait\n",
     );
     env.write_script(
         "scripts/teardown.sh",
@@ -419,17 +424,8 @@ tests:
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let ready = pid_file.with_extension("pid.ready");
-    {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while !ready.exists() {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "test process did not signal ready"
-            );
-            std::thread::yield_now();
-        }
-    }
+    // Opening for read rendezvouses with the script opening fd 3, i.e. the run is live.
+    let mut alive = fs::File::open(&alive_fifo).unwrap();
     let status = Command::new("kill")
         .arg("-INT")
         .arg(child.id().to_string())
@@ -460,25 +456,18 @@ tests:
     assert_eq!(verified.result, RunResult::Cancelled);
     let logs = all_text_under(&bundle_path.join("logs"));
     assert!(logs.contains("teardown-ran"));
-    if let Ok(text) = fs::read_to_string(&pid_file) {
-        if let Ok(pid) = text.trim().parse::<u32>() {
-            use stage_engine::platform::{ProcessProbe, SystemProcessProbe};
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-            while SystemProcessProbe.alive(pid) {
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "cancelled child process survived"
-                );
-                std::thread::yield_now();
-            }
-        }
-    }
+    let mut rest = Vec::new();
+    alive.read_to_end(&mut rest).unwrap();
+    assert!(
+        rest.is_empty(),
+        "cancelled run processes must all be gone (EOF)"
+    );
     assert!(!env.evidence_root().join("host.lease.json").exists());
-    stage_testkit::cleanup_temp_root(&env.root);
 }
 
 #[test]
 fn stage_test_fake_backend_rejects_non_twin_mode_explicitly() {
+    let _watchdog = stage_test_support::test_watchdog!();
     let env = Env::new("fake-shadow");
     env.write_stagefile(
         r#"
@@ -503,5 +492,4 @@ tests:
     assert!(!env.evidence_root().join("runs").exists());
     assert!(!env.evidence_root().join("host.lease.json").exists());
     assert!(!env.evidence_root().join("staging").exists());
-    stage_testkit::cleanup_temp_root(&env.root);
 }

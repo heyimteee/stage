@@ -323,6 +323,12 @@ impl<'a> OpFinalizer<'a> {
     }
 }
 
+struct ViewerTaint<'a> {
+    code: ErrorCode,
+    taint: &'a str,
+    message: &'a str,
+}
+
 #[derive(Clone)]
 pub struct Engine {
     roots: EngineRoots,
@@ -332,8 +338,6 @@ pub struct Engine {
     journal_limits: JournalLimits,
     #[cfg(any(test, feature = "fault-injection"))]
     durable_write_hook: Option<DurableWriteHook>,
-    #[cfg(any(test, feature = "fault-injection"))]
-    simulate_unconsumed_finalizer: bool,
     viewer_reattach_grace_ms: u64,
 }
 
@@ -617,7 +621,10 @@ impl EvidenceSink<'_> {
         self.errors.borrow_mut().drain(..).collect()
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "evidence sink emit carries event identity, outcome and payload fields"
+    )]
     fn emit(
         &self,
         event_type: &str,
@@ -679,7 +686,6 @@ fn test_capability_results(
         .collect()
 }
 
-#[allow(clippy::result_large_err)]
 fn skipped_test_result(
     test: &PlanTest,
     status: TestStatus,
@@ -778,7 +784,10 @@ fn map_cleanup_step_error(step: &str, fallback: ErrorCode, err: StageError) -> S
     mapped
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "run envelope assembly mirrors the ErrorEnvelope failure and success fields"
+)]
 fn build_run_envelope(
     ctx: RunContext,
     work_result: RunResult,
@@ -832,25 +841,60 @@ fn build_run_envelope(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_outcome_documents(
-    run_id: &str,
+struct SupervisedRunInput<'a> {
+    writer: &'a BundleWriter,
+    redactor: &'a Redactor,
+    paths: &'a RunPaths,
+    cwd: &'a Path,
+    argv: &'a [String],
+    env: &'a BTreeMap<String, String>,
+    timeout_ms: u64,
+    cancel: &'a dyn Fn() -> bool,
+    log_kind: &'a str,
+    log_name: &'a str,
+    op_id: &'a str,
+    stage: &'a str,
+    run_id: &'a str,
+}
+
+struct OutcomeDocumentsInput<'a> {
+    run_id: &'a str,
     mode: ModeId,
-    run_ctx: &RunContext,
-    run_record: &RunRecord,
+    run_ctx: &'a RunContext,
+    run_record: &'a RunRecord,
     work_result: RunResult,
     sorted_errors: Vec<StageError>,
     sorted_warnings: Vec<StageError>,
-    cleanup_report: &CleanupReport,
-    partial_state: &PartialState,
+    cleanup_report: &'a CleanupReport,
+    partial_state: &'a PartialState,
     checks: Vec<stage_core::evidence_v2::CheckRecord>,
-    test_results: &[TestResult],
-    degraded: &[String],
-    mode_metadata: &ModeMetadata,
+    test_results: &'a [TestResult],
+    degraded: &'a [String],
+    mode_metadata: &'a ModeMetadata,
     bundle_path: Option<PathBuf>,
     evidence_bundle_id: Option<String>,
-    backend: &BackendIdentity,
-) -> RunOutcome {
+    backend: &'a BackendIdentity,
+}
+
+fn build_outcome_documents(input: OutcomeDocumentsInput<'_>) -> RunOutcome {
+    let OutcomeDocumentsInput {
+        run_id,
+        mode,
+        run_ctx,
+        run_record,
+        work_result,
+        sorted_errors,
+        sorted_warnings,
+        cleanup_report,
+        partial_state,
+        checks,
+        test_results,
+        degraded,
+        mode_metadata,
+        bundle_path,
+        evidence_bundle_id,
+        backend,
+    } = input;
     let evidence = EvidenceRef {
         bundle_id: evidence_bundle_id.clone(),
         redacted: true,
@@ -1022,6 +1066,47 @@ fn merge_release_errors(primary: StageError, release_err: Option<StageError>) ->
     }
 }
 
+fn write_evidence_atomic(path: &Path, bytes: &[u8]) -> Result<(), StageError> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            stage_platform::store::ensure_private_dir(parent)?;
+        }
+    }
+    stage_core::evidence_v2::write_atomic(path, bytes)
+}
+
+fn write_bundle_text(writer: &BundleWriter, relative: &str, text: &str) -> Result<(), StageError> {
+    let path = writer.staging_dir().join(relative);
+    if let Some(parent) = path.parent() {
+        stage_platform::store::ensure_private_dir(parent)?;
+    }
+    writer.write_text(relative, text)
+}
+
+fn prepare_bundle_writer(
+    evidence_root: &Path,
+    run_id: &str,
+    mode: ModeId,
+    run_record: &RunRecord,
+) -> Result<BundleWriter, StageError> {
+    let staging = stage_core::evidence_v2::staging_path(evidence_root, run_id);
+    if staging.exists() {
+        return Err(StageError::new(
+            ErrorCode::HostEvidenceWriteFailed,
+            Phase::Report,
+            format!("staging directory already exists for {run_id}"),
+        ));
+    }
+    for dir in [
+        &staging,
+        &staging.join("artifacts"),
+        &staging.join("screenshots"),
+    ] {
+        stage_platform::store::ensure_private_dir(dir)?;
+    }
+    BundleWriter::create(evidence_root, run_id, mode, run_record)
+}
+
 impl Engine {
     pub fn new(roots: EngineRoots, platform: PlatformBundle) -> Self {
         Self {
@@ -1032,8 +1117,6 @@ impl Engine {
             journal_limits: JournalLimits::default(),
             #[cfg(any(test, feature = "fault-injection"))]
             durable_write_hook: None,
-            #[cfg(any(test, feature = "fault-injection"))]
-            simulate_unconsumed_finalizer: false,
             viewer_reattach_grace_ms: 5_000,
         }
     }
@@ -1051,8 +1134,6 @@ impl Engine {
             journal_limits: JournalLimits::default(),
             #[cfg(any(test, feature = "fault-injection"))]
             durable_write_hook: None,
-            #[cfg(any(test, feature = "fault-injection"))]
-            simulate_unconsumed_finalizer: false,
             viewer_reattach_grace_ms: 5_000,
         }
     }
@@ -1073,8 +1154,6 @@ impl Engine {
             journal_limits: JournalLimits::default(),
             #[cfg(any(test, feature = "fault-injection"))]
             durable_write_hook: None,
-            #[cfg(any(test, feature = "fault-injection"))]
-            simulate_unconsumed_finalizer: false,
             viewer_reattach_grace_ms: 5_000,
         }
     }
@@ -1101,12 +1180,6 @@ impl Engine {
     #[cfg(any(test, feature = "fault-injection"))]
     pub fn with_durable_write_hook(mut self, hook: DurableWriteHook) -> Self {
         self.durable_write_hook = Some(hook);
-        self
-    }
-
-    #[cfg(any(test, feature = "fault-injection"))]
-    pub fn with_simulated_unconsumed_finalizer(mut self) -> Self {
-        self.simulate_unconsumed_finalizer = true;
         self
     }
 
@@ -1185,10 +1258,6 @@ impl Engine {
         original
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "taint transition needs journal, store, runtime, op id, clock and error context"
-    )]
     fn taint_runtime_locked(
         &self,
         journal: &Journal,
@@ -1196,18 +1265,16 @@ impl Engine {
         runtime: &mut StageRuntime,
         op_id: &str,
         now_unix: u64,
-        code: ErrorCode,
-        taint: &str,
-        message: &str,
+        fault: ViewerTaint<'_>,
     ) -> Result<(), StageError> {
         let payload = TransitionPayload {
             last_error: Some(RuntimeError {
-                code,
+                code: fault.code,
                 step: String::from("viewer"),
-                message: message.to_owned(),
+                message: fault.message.to_owned(),
                 retryable: false,
             }),
-            session_taint: Some(taint.to_owned()),
+            session_taint: Some(fault.taint.to_owned()),
             ..TransitionPayload::default()
         };
         self.lifecycle_transition(
@@ -1241,7 +1308,7 @@ impl Engine {
         let lease_owner = format!("{stage}:{op_id}");
         let (host_lease, stage_lock, workspace_lock) =
             self.lifecycle_acquire(stage, &op_id, &lease_owner, 60, now_unix)?;
-        let mut runtime = match self.load_runtime(&journal, &store, stage, now_unix, true) {
+        let mut runtime = match self.load_runtime_for_recovery(&journal, &store, stage, now_unix) {
             Ok(runtime) => runtime,
             Err(error) => {
                 let release = Self::lifecycle_release(
@@ -1262,9 +1329,11 @@ impl Engine {
                 &mut runtime,
                 &op_id,
                 now_unix,
-                Self::viewer_fault_error_code(code),
-                &taint,
-                message,
+                ViewerTaint {
+                    code: Self::viewer_fault_error_code(code),
+                    taint: &taint,
+                    message,
+                },
             )
         } else {
             Ok(())
@@ -1295,7 +1364,7 @@ impl Engine {
     ) -> Result<Option<ViewerRecovery>, StageError> {
         let runtime_path = self.roots.stage_runtime_path(stage)?;
         let store = RuntimeStore::new(runtime_path);
-        let mut runtime = self.load_runtime(journal, &store, stage, now_unix, true)?;
+        let mut runtime = self.load_runtime_for_recovery(journal, &store, stage, now_unix)?;
         if !matches!(runtime.state, StageState::Ready | StageState::Running) {
             return Ok(None);
         }
@@ -1320,9 +1389,11 @@ impl Engine {
                 &mut runtime,
                 &op_id,
                 now_unix,
-                ErrorCode::ViewerDropped,
-                "viewer.dropped",
-                &message,
+                ViewerTaint {
+                    code: ErrorCode::ViewerDropped,
+                    taint: "viewer.dropped",
+                    message: &message,
+                },
             ) {
                 record_durable_error(errors, "recovery_viewer_taint", err)?;
                 return Ok(Some(ViewerRecovery {
@@ -1364,9 +1435,11 @@ impl Engine {
                     &mut runtime,
                     &op_id,
                     now_unix,
-                    ErrorCode::ViewerDropped,
-                    "viewer.dropped",
-                    &message,
+                    ViewerTaint {
+                        code: ErrorCode::ViewerDropped,
+                        taint: "viewer.dropped",
+                        message: &message,
+                    },
                 ) {
                     record_durable_error(errors, "recovery_viewer_taint", err)?;
                 }
@@ -1391,9 +1464,11 @@ impl Engine {
                     &mut runtime,
                     &op_id,
                     now_unix,
-                    code,
-                    &taint,
-                    &error.message,
+                    ViewerTaint {
+                        code,
+                        taint: &taint,
+                        message: &error.message,
+                    },
                 ) {
                     record_durable_error(errors, "recovery_viewer_taint", err)?;
                 }
@@ -1401,10 +1476,32 @@ impl Engine {
                     stage: stage.to_owned(),
                     generation: viewer.generation,
                     action: String::from("tainted"),
-                    detail: error.message,
+                    detail: error.message.clone(),
                     tainted: Some(taint),
                 }))
             }
+        }
+    }
+
+    fn load_runtime_for_recovery(
+        &self,
+        journal: &Journal,
+        store: &RuntimeStore,
+        stage: &str,
+        now: u64,
+    ) -> Result<StageRuntime, StageError> {
+        match journal.replay_stage(stage, now)? {
+            Some(runtime) => {
+                let stale_view = match store.load(stage, now) {
+                    Ok(view) => view != runtime,
+                    Err(_) => true,
+                };
+                if stale_view {
+                    handle_derived_view_result("runtime.view.save", store.save(&runtime))?;
+                }
+                Ok(runtime)
+            }
+            None => store.load(stage, now),
         }
     }
 
@@ -1896,7 +1993,6 @@ impl Engine {
         Err(error)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn precheck_locked(
         &self,
         request: &TestRunRequest,
@@ -2068,7 +2164,10 @@ impl Engine {
         result
     }
 
-    #[allow(clippy::too_many_lines)]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "accepted run body keeps journal, evidence and cleanup sequencing in one linear flow"
+    )]
     fn execute_accepted_body(
         &self,
         accepted: AcceptedRun<'_>,
@@ -2108,14 +2207,6 @@ impl Engine {
             .filter(|test| selected.iter().any(|name| name == &test.name))
             .cloned()
             .collect();
-        #[cfg(any(test, feature = "fault-injection"))]
-        if self.simulate_unconsumed_finalizer {
-            return Err(error(
-                ErrorCode::HarnessInternalError,
-                Phase::Report,
-                "simulated early return before terminal outcome",
-            ));
-        }
         let run_name = if selected_plan_tests.len() == 1 {
             selected_plan_tests[0].name.clone()
         } else {
@@ -2134,7 +2225,7 @@ impl Engine {
             .with_times(Some(started_unix), None);
 
         let writer =
-            match BundleWriter::create(&self.roots.evidence_root, &run_id, mode, &run_record) {
+            match prepare_bundle_writer(&self.roots.evidence_root, &run_id, mode, &run_record) {
                 Ok(writer) => writer,
                 Err(mut err) => {
                     if abort_on_durable_write(&err) {
@@ -2618,21 +2709,21 @@ impl Engine {
                 let mut argv = vec![exe.to_string_lossy().into_owned()];
                 argv.extend(hook.args.clone());
                 let log_name = format!("setup-{index}-{}", sanitize_log_name(&hook.name));
-                match self.run_supervised(
-                    &writer,
-                    &redactor,
-                    &paths,
-                    &paths.workspace,
-                    &argv,
-                    &env,
-                    hook.timeout_ms,
-                    &cancel,
-                    "hooks",
-                    &log_name,
-                    &op_id,
-                    &stage,
-                    &run_id,
-                ) {
+                match self.run_supervised(SupervisedRunInput {
+                    writer: &writer,
+                    redactor: &redactor,
+                    paths: &paths,
+                    cwd: &paths.workspace,
+                    argv: &argv,
+                    env: &env,
+                    timeout_ms: hook.timeout_ms,
+                    cancel: &cancel,
+                    log_kind: "hooks",
+                    log_name: &log_name,
+                    op_id: &op_id,
+                    stage: &stage,
+                    run_id: &run_id,
+                }) {
                     Ok(supervised) => {
                         warnings.extend(supervised.warnings.clone());
                         if supervised.result.cancelled || cancel() {
@@ -2847,21 +2938,21 @@ impl Engine {
                         argv.extend(test.args.clone());
                         let log_name =
                             format!("{}-attempt-{attempt_no}", sanitize_log_name(&test.name));
-                        match self.run_supervised(
-                            &writer,
-                            &redactor,
-                            &paths,
-                            &paths.workspace,
-                            &argv,
-                            &env,
-                            test.timeout_ms,
-                            &cancel,
-                            "tests",
-                            &log_name,
-                            &op_id,
-                            &stage,
-                            &run_id,
-                        ) {
+                        match self.run_supervised(SupervisedRunInput {
+                            writer: &writer,
+                            redactor: &redactor,
+                            paths: &paths,
+                            cwd: &paths.workspace,
+                            argv: &argv,
+                            env: &env,
+                            timeout_ms: test.timeout_ms,
+                            cancel: &cancel,
+                            log_kind: "tests",
+                            log_name: &log_name,
+                            op_id: &op_id,
+                            stage: &stage,
+                            run_id: &run_id,
+                        }) {
                             Ok(supervised) => {
                                 warnings.extend(supervised.warnings.clone());
                                 log_refs_all.extend(supervised.log_refs.clone());
@@ -3155,21 +3246,21 @@ impl Engine {
                 let log_name = format!("teardown-{index}-{}", sanitize_log_name(&hook.name));
                 let never_cancel = || false;
                 let step_name = format!("teardown:{}", hook.name);
-                let result = self.run_supervised(
-                    &writer,
-                    &redactor,
-                    &paths,
-                    &paths.workspace,
-                    &argv,
-                    &env,
-                    hook.timeout_ms,
-                    &never_cancel,
-                    "hooks",
-                    &log_name,
-                    &op_id,
-                    &stage,
-                    &run_id,
-                );
+                let result = self.run_supervised(SupervisedRunInput {
+                    writer: &writer,
+                    redactor: &redactor,
+                    paths: &paths,
+                    cwd: &paths.workspace,
+                    argv: &argv,
+                    env: &env,
+                    timeout_ms: hook.timeout_ms,
+                    cancel: &never_cancel,
+                    log_kind: "hooks",
+                    log_name: &log_name,
+                    op_id: &op_id,
+                    stage: &stage,
+                    run_id: &run_id,
+                });
                 match result {
                     Ok(supervised) => {
                         warnings.extend(supervised.warnings.clone());
@@ -3344,7 +3435,7 @@ impl Engine {
                             cleanup_errors.push(cleanup_step_error(
                                 step_name,
                                 ErrorCode::CleanupJobStopFailed,
-                                err.message,
+                                err.message.clone(),
                             ));
                         }
                     }
@@ -3399,7 +3490,8 @@ impl Engine {
                             failure = Some((ErrorCode::CleanupLabelRestoreFailed, result.detail));
                         }
                         Err(err) => {
-                            failure = Some((ErrorCode::CleanupLabelRestoreFailed, err.message));
+                            failure =
+                                Some((ErrorCode::CleanupLabelRestoreFailed, err.message.clone()));
                         }
                     }
                     let verified = match self.platform.helper.invoke(&HelperRequest {
@@ -3410,7 +3502,10 @@ impl Engine {
                         Ok(result) => result.ok,
                         Err(err) => {
                             if failure.is_none() {
-                                failure = Some((ErrorCode::CleanupLabelRestoreFailed, err.message));
+                                failure = Some((
+                                    ErrorCode::CleanupLabelRestoreFailed,
+                                    err.message.clone(),
+                                ));
                             }
                             false
                         }
@@ -3436,14 +3531,15 @@ impl Engine {
                     match self.platform.mode.teardown(&ctx, session.as_ref()) {
                         Ok(_) => {}
                         Err(err) => {
-                            failure = Some((ErrorCode::CleanupLogoutFailed, err.message));
+                            failure = Some((ErrorCode::CleanupLogoutFailed, err.message.clone()));
                         }
                     }
                     let absent = match self.platform.session.verify_absent(&ctx) {
                         Ok(absent) => absent,
                         Err(err) => {
                             if failure.is_none() {
-                                failure = Some((ErrorCode::CleanupLogoutFailed, err.message));
+                                failure =
+                                    Some((ErrorCode::CleanupLogoutFailed, err.message.clone()));
                             }
                             false
                         }
@@ -3514,7 +3610,7 @@ impl Engine {
                             cleanup_errors.push(cleanup_step_error(
                                 step_name,
                                 ErrorCode::CleanupJobStopFailed,
-                                err.message,
+                                err.message.clone(),
                             ));
                         }
                     }
@@ -3573,7 +3669,8 @@ impl Engine {
                             }
                         }
                         Err(err) => {
-                            failure = Some((ErrorCode::CleanupVerificationFailed, err.message));
+                            failure =
+                                Some((ErrorCode::CleanupVerificationFailed, err.message.clone()));
                         }
                     }
                     if residual.session_present != Some(false)
@@ -3612,7 +3709,7 @@ impl Engine {
                         cleanup_errors.push(cleanup_step_error(
                             step_name,
                             ErrorCode::CleanupLeaseReleaseFailed,
-                            err.message,
+                            err.message.clone(),
                         ));
                     }
                     if let Err(err) = stage_lock.release(&lease_owner, &op_id) {
@@ -3628,7 +3725,7 @@ impl Engine {
                         cleanup_errors.push(cleanup_step_error(
                             step_name,
                             ErrorCode::CleanupLeaseReleaseFailed,
-                            err.message,
+                            err.message.clone(),
                         ));
                     }
                     let release_verdict =
@@ -3657,7 +3754,7 @@ impl Engine {
                                 cleanup_errors.push(cleanup_step_error(
                                     step_name,
                                     ErrorCode::CleanupLeaseReleaseFailed,
-                                    err.message,
+                                    err.message.clone(),
                                 ));
                             }
                         }
@@ -3784,9 +3881,7 @@ impl Engine {
                 Ok(text) => text,
                 Err(err) => String::from("<marker serialization failed>") + &err.to_string(),
             };
-            if let Err(err) =
-                stage_core::evidence_v2::write_atomic(&marker_path, marker_text.as_bytes())
-            {
+            if let Err(err) = write_evidence_atomic(&marker_path, marker_text.as_bytes()) {
                 if abort_on_durable_write(&err) {
                     return Err(err);
                 }
@@ -3948,24 +4043,24 @@ impl Engine {
             .join("runs")
             .join(mode.as_str())
             .join(&run_id);
-        let mut outcome = build_outcome_documents(
-            &run_id,
+        let mut outcome = build_outcome_documents(OutcomeDocumentsInput {
+            run_id: &run_id,
             mode,
-            &run_ctx,
-            &run_record,
+            run_ctx: &run_ctx,
+            run_record: &run_record,
             work_result,
-            sorted_errors.clone(),
-            sorted_warnings.clone(),
-            &cleanup_report,
-            &partial_state,
+            sorted_errors: sorted_errors.clone(),
+            sorted_warnings: sorted_warnings.clone(),
+            cleanup_report: &cleanup_report,
+            partial_state: &partial_state,
             checks,
-            &test_results,
-            &degraded,
-            &mode_metadata,
-            Some(expected_bundle_path.clone()),
-            Some(run_id.clone()),
-            &self.platform.info.backend(),
-        );
+            test_results: &test_results,
+            degraded: &degraded,
+            mode_metadata: &mode_metadata,
+            bundle_path: Some(expected_bundle_path.clone()),
+            evidence_bundle_id: Some(run_id.clone()),
+            backend: &self.platform.info.backend(),
+        });
         let rc = i32::from(outcome.envelope.exit_code());
         sink.emit(
             "run.finalized",
@@ -3988,24 +4083,24 @@ impl Engine {
             items.extend(final_event_errors);
             sorted_errors = sort_errors(&redactor, items);
             work_result = derive_work_result(cancelled, &sorted_errors, &test_results);
-            outcome = build_outcome_documents(
-                &run_id,
+            outcome = build_outcome_documents(OutcomeDocumentsInput {
+                run_id: &run_id,
                 mode,
-                &run_ctx,
-                &run_record,
+                run_ctx: &run_ctx,
+                run_record: &run_record,
                 work_result,
-                sorted_errors.clone(),
-                sorted_warnings.clone(),
-                &cleanup_report,
-                &partial_state,
-                outcome.verdict.checks.clone(),
-                &test_results,
-                &degraded,
-                &mode_metadata,
-                Some(expected_bundle_path.clone()),
-                Some(run_id.clone()),
-                &self.platform.info.backend(),
-            );
+                sorted_errors: sorted_errors.clone(),
+                sorted_warnings: sorted_warnings.clone(),
+                cleanup_report: &cleanup_report,
+                partial_state: &partial_state,
+                checks: outcome.verdict.checks.clone(),
+                test_results: &test_results,
+                degraded: &degraded,
+                mode_metadata: &mode_metadata,
+                bundle_path: Some(expected_bundle_path.clone()),
+                evidence_bundle_id: Some(run_id.clone()),
+                backend: &self.platform.info.backend(),
+            });
         }
         let pending_result = serde_json::to_value(&outcome)
             .map_err(|err| {
@@ -4039,24 +4134,24 @@ impl Engine {
                 items.push(err);
                 sorted_errors = sort_errors(&redactor, items);
                 work_result = derive_work_result(cancelled, &sorted_errors, &test_results);
-                outcome = build_outcome_documents(
-                    &run_id,
+                outcome = build_outcome_documents(OutcomeDocumentsInput {
+                    run_id: &run_id,
                     mode,
-                    &run_ctx,
-                    &run_record,
+                    run_ctx: &run_ctx,
+                    run_record: &run_record,
                     work_result,
-                    sorted_errors.clone(),
-                    sorted_warnings.clone(),
-                    &cleanup_report,
-                    &partial_state,
-                    outcome.verdict.checks.clone(),
-                    &test_results,
-                    &degraded,
-                    &mode_metadata,
-                    Some(expected_bundle_path.clone()),
-                    Some(run_id.clone()),
-                    &self.platform.info.backend(),
-                );
+                    sorted_errors: sorted_errors.clone(),
+                    sorted_warnings: sorted_warnings.clone(),
+                    cleanup_report: &cleanup_report,
+                    partial_state: &partial_state,
+                    checks: outcome.verdict.checks.clone(),
+                    test_results: &test_results,
+                    degraded: &degraded,
+                    mode_metadata: &mode_metadata,
+                    bundle_path: Some(expected_bundle_path.clone()),
+                    evidence_bundle_id: Some(run_id.clone()),
+                    backend: &self.platform.info.backend(),
+                });
                 false
             }
         };
@@ -4064,13 +4159,18 @@ impl Engine {
             .clone()
             .with_state(RunState::Completed)
             .with_times(Some(started_unix), Some(ended_unix));
-        let sealed = writer.seal(
-            &final_run,
-            &outcome.verdict,
-            &provenance,
-            &fingerprint,
-            &CleanupRecord::new(&run_id, cleanup_report.clone()),
-        );
+        let sealed = stage_platform::store::ensure_private_dir(
+            &self.roots.evidence_root.join("runs").join(mode.as_str()),
+        )
+        .and_then(|()| {
+            writer.seal(
+                &final_run,
+                &outcome.verdict,
+                &provenance,
+                &fingerprint,
+                &CleanupRecord::new(&run_id, cleanup_report.clone()),
+            )
+        });
         match sealed {
             Ok(sealed) => {
                 outcome.bundle_path = Some(sealed.path);
@@ -4097,24 +4197,24 @@ impl Engine {
                 items.push(seal_err);
                 sorted_errors = sort_errors(&redactor, items);
                 work_result = derive_work_result(cancelled, &sorted_errors, &test_results);
-                outcome = build_outcome_documents(
-                    &run_id,
+                outcome = build_outcome_documents(OutcomeDocumentsInput {
+                    run_id: &run_id,
                     mode,
-                    &run_ctx,
-                    &run_record,
+                    run_ctx: &run_ctx,
+                    run_record: &run_record,
                     work_result,
-                    sorted_errors.clone(),
-                    sorted_warnings.clone(),
-                    &cleanup_report,
-                    &partial_state,
-                    outcome.verdict.checks.clone(),
-                    &test_results,
-                    &degraded,
-                    &mode_metadata,
-                    None,
-                    None,
-                    &self.platform.info.backend(),
-                );
+                    sorted_errors: sorted_errors.clone(),
+                    sorted_warnings: sorted_warnings.clone(),
+                    cleanup_report: &cleanup_report,
+                    partial_state: &partial_state,
+                    checks: outcome.verdict.checks.clone(),
+                    test_results: &test_results,
+                    degraded: &degraded,
+                    mode_metadata: &mode_metadata,
+                    bundle_path: None,
+                    evidence_bundle_id: None,
+                    backend: &self.platform.info.backend(),
+                });
                 if let Err(err) = finalizer.commit_outcome(
                     &outcome,
                     "failed",
@@ -4126,47 +4226,46 @@ impl Engine {
                     items.push(durable_write_error("journal_outcome_committed", err));
                     sorted_errors = sort_errors(&redactor, items);
                     work_result = derive_work_result(cancelled, &sorted_errors, &test_results);
-                    outcome = build_outcome_documents(
-                        &run_id,
+                    outcome = build_outcome_documents(OutcomeDocumentsInput {
+                        run_id: &run_id,
                         mode,
-                        &run_ctx,
-                        &run_record,
+                        run_ctx: &run_ctx,
+                        run_record: &run_record,
                         work_result,
-                        sorted_errors.clone(),
-                        sorted_warnings.clone(),
-                        &cleanup_report,
-                        &partial_state,
-                        outcome.verdict.checks.clone(),
-                        &test_results,
-                        &degraded,
-                        &mode_metadata,
-                        None,
-                        None,
-                        &self.platform.info.backend(),
-                    );
+                        sorted_errors: sorted_errors.clone(),
+                        sorted_warnings: sorted_warnings.clone(),
+                        cleanup_report: &cleanup_report,
+                        partial_state: &partial_state,
+                        checks: outcome.verdict.checks.clone(),
+                        test_results: &test_results,
+                        degraded: &degraded,
+                        mode_metadata: &mode_metadata,
+                        bundle_path: None,
+                        evidence_bundle_id: None,
+                        backend: &self.platform.info.backend(),
+                    });
                 }
             }
         }
         Ok(outcome)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn run_supervised(
-        &self,
-        writer: &BundleWriter,
-        redactor: &Redactor,
-        paths: &RunPaths,
-        cwd: &Path,
-        argv: &[String],
-        env: &BTreeMap<String, String>,
-        timeout_ms: u64,
-        cancel: &dyn Fn() -> bool,
-        log_kind: &str,
-        log_name: &str,
-        op_id: &str,
-        stage: &str,
-        run_id: &str,
-    ) -> Result<SupervisedRun, StageError> {
+    fn run_supervised(&self, input: SupervisedRunInput<'_>) -> Result<SupervisedRun, StageError> {
+        let SupervisedRunInput {
+            writer,
+            redactor,
+            paths,
+            cwd,
+            argv,
+            env,
+            timeout_ms,
+            cancel,
+            log_kind,
+            log_name,
+            op_id,
+            stage,
+            run_id,
+        } = input;
         let stdout_path = paths
             .tmp
             .join("logs")
@@ -4201,8 +4300,8 @@ impl Engine {
         let stderr_bytes = read_capture_file(&stderr_path, max_capture)?;
         let stdout_text = redactor.scrub_str(&String::from_utf8_lossy(&stdout_bytes));
         let stderr_text = redactor.scrub_str(&String::from_utf8_lossy(&stderr_bytes));
-        writer.write_text(&stdout_rel, &stdout_text)?;
-        writer.write_text(&stderr_rel, &stderr_text)?;
+        write_bundle_text(writer, &stdout_rel, &stdout_text)?;
+        write_bundle_text(writer, &stderr_rel, &stderr_text)?;
         let mut warnings = Vec::new();
         if result.stdout_truncated || result.stderr_truncated {
             warnings.push(
@@ -4229,7 +4328,10 @@ impl Engine {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "artifact collection needs test context, writer, sink and mutable budget state"
+    )]
     fn collect_declared_artifacts(
         &self,
         test: &PlanTest,
@@ -4385,7 +4487,10 @@ impl Engine {
         Ok(records)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "capture execution needs selector context, viewer, writer, sink and operation context"
+    )]
     fn run_captures(
         &self,
         selectors: &[CaptureSelector],
@@ -4679,10 +4784,9 @@ impl Engine {
                             });
                             match serde_json::to_string_pretty(&value) {
                                 Ok(text) => {
-                                    if let Err(err) = stage_core::evidence_v2::write_atomic(
-                                        &marker,
-                                        text.as_bytes(),
-                                    ) {
+                                    if let Err(err) =
+                                        write_evidence_atomic(&marker, text.as_bytes())
+                                    {
                                         record_durable_error(
                                             &mut repair_errors,
                                             "terminal_repair_marker",
@@ -4711,7 +4815,7 @@ impl Engine {
                 match self.roots.stage_runtime_path(stage) {
                     Ok(runtime_path) => {
                         let store = RuntimeStore::new(runtime_path);
-                        match self.load_runtime(&journal, &store, stage, now_unix, true) {
+                        match self.load_runtime_for_recovery(&journal, &store, stage, now_unix) {
                             Ok(runtime) => {
                                 if matches!(
                                     runtime.state,
@@ -4757,11 +4861,10 @@ impl Engine {
                                                     "terminal_repair_transition",
                                                     err,
                                                 )?;
-                                            } else if let Err(err) = store.save(&next) {
-                                                record_durable_error(
-                                                    &mut repair_errors,
-                                                    "terminal_repair_runtime_save",
-                                                    err,
+                                            } else {
+                                                handle_derived_view_result(
+                                                    "runtime.view.save",
+                                                    store.save(&next),
                                                 )?;
                                             }
                                         }
@@ -4923,13 +5026,16 @@ impl Engine {
         {
             let runtime_path = self.roots.stage_runtime_path(stage)?;
             let store = RuntimeStore::new(runtime_path);
-            self.load_runtime(&journal, &store, stage, now_unix, true)?;
+            self.load_runtime_for_recovery(&journal, &store, stage, now_unix)?;
         }
-        idempotency_ledger.materialize_from_journal(&journal)?;
+        let idempotency_result = idempotency_ledger.materialize_from_journal(&journal);
+        handle_derived_view_result("idempotency.view.materialize", idempotency_result)?;
+        let prepare_recovered_dir = |path: &Path| stage_platform::store::ensure_private_dir(path);
         let recovered_staging = stage_core::evidence_v2::recover_staging(
             &self.roots.evidence_root,
             now_unix,
             stale_staging_secs,
+            &prepare_recovered_dir,
         )?;
         let mut recovered_operations = Vec::new();
         for op in pending {
@@ -4987,7 +5093,7 @@ impl Engine {
         }
         let runtime_path = self.roots.stage_runtime_path(&op.stage)?;
         let store = RuntimeStore::new(runtime_path);
-        let mut runtime = self.load_runtime(journal, &store, &op.stage, now_unix, true)?;
+        let mut runtime = self.load_runtime_for_recovery(journal, &store, &op.stage, now_unix)?;
         let from_state = runtime.state;
         let run_root = self.roots.run_root(&op.run_id)?;
         let ctx = OpContext::new(&op.op_id, &op.run_id, &op.stage, op.mode, run_root);
@@ -5108,12 +5214,10 @@ impl Engine {
                                             });
                                             match serde_json::to_string_pretty(&marker_value) {
                                                 Ok(text) => {
-                                                    if let Err(err) =
-                                                        stage_core::evidence_v2::write_atomic(
-                                                            &marker,
-                                                            text.as_bytes(),
-                                                        )
-                                                    {
+                                                    if let Err(err) = write_evidence_atomic(
+                                                        &marker,
+                                                        text.as_bytes(),
+                                                    ) {
                                                         record_durable_error(
                                                             &mut errors,
                                                             "recovery_marker",
@@ -5197,9 +5301,7 @@ impl Engine {
                                     )?,
                                 }
                             }
-                            if let Err(err) = store.save(&runtime) {
-                                record_durable_error(&mut errors, "recovery_runtime_save", err)?;
-                            }
+                            handle_derived_view_result("runtime.view.save", store.save(&runtime))?;
                             let mut actions = vec![String::from("commit_pending_outcome")];
                             if !cleanup_verified {
                                 actions.push(String::from("cleanup_unverified"));
@@ -5270,7 +5372,7 @@ impl Engine {
                 ),
             )?;
             *runtime = snapshot.clone();
-            store.save(&snapshot)?;
+            handle_derived_view_result("runtime.view.save", store.save(&snapshot))?;
             Ok(())
         };
         if from_state != stage_core::lifecycle::StageState::Stopping
@@ -5505,14 +5607,12 @@ impl Engine {
                 }
             };
             if let (Some(marker_path), false) = (marker_path, marker_text.is_empty()) {
-                if let Err(err) =
-                    stage_core::evidence_v2::write_atomic(&marker_path, marker_text.as_bytes())
-                {
+                if let Err(err) = write_evidence_atomic(&marker_path, marker_text.as_bytes()) {
                     record_durable_error(&mut errors, "recovery_marker", err)?;
                 }
             }
         }
-        if let Err(err) = self.load_runtime(journal, &store, &op.stage, now_unix, true) {
+        if let Err(err) = self.load_runtime_for_recovery(journal, &store, &op.stage, now_unix) {
             record_durable_error(&mut errors, "recovery_runtime_save", err)?;
         }
         Ok(Some(RecoveredOperation {
@@ -5866,7 +5966,10 @@ pub struct LifecycleOutcome {
 }
 
 impl Engine {
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "lifecycle transition takes journal, runtime view, event and payload as separate inputs"
+    )]
     fn lifecycle_transition(
         &self,
         journal: &Journal,
@@ -5958,7 +6061,6 @@ impl Engine {
         }
     }
 
-    #[allow(clippy::too_many_lines)]
     fn lifecycle_acquire(
         &self,
         stage: &str,
@@ -6083,7 +6185,10 @@ impl Engine {
     }
 
     /// Explicit `stages.up`: acquire and verify a session and viewer, leaving the stage ready.
-    #[allow(clippy::too_many_lines)]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "lifecycle up sequences precheck, journal transitions, backend work and cleanup"
+    )]
     pub fn lifecycle_up(&self, request: &LifecycleRequest) -> Result<LifecycleOutcome, StageError> {
         self.ensure_local_roots()?;
         if let Some(outcome) = self.replay_scoped_outcome::<LifecycleOutcome>(
@@ -6538,7 +6643,10 @@ impl Engine {
     }
 
     /// Explicit `stages.down`: ordered cleanup, residual verification and release.
-    #[allow(clippy::too_many_lines)]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "lifecycle down sequences teardown verification, journal transitions and cleanup"
+    )]
     pub fn lifecycle_down(
         &self,
         request: &LifecycleRequest,
@@ -7391,7 +7499,10 @@ pub struct LowLevelRunOutcome {
 }
 
 impl Engine {
-    #[allow(clippy::too_many_lines)]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "low-level run sequences precheck, execution, evidence sealing and cleanup"
+    )]
     pub fn low_level_run(
         &self,
         request: &LowLevelRunRequest,

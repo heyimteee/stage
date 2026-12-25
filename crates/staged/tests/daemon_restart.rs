@@ -1,26 +1,24 @@
+#![cfg_attr(
+    all(test, feature = "fake-backend"),
+    expect(
+        clippy::unwrap_used,
+        clippy::panic,
+        reason = "integration test helpers unwrap daemon restart fixtures, pipes and sockets"
+    )
+)]
 #![cfg(feature = "fake-backend")]
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-#![allow(clippy::result_large_err)]
 
 use serde_json::{json, Value};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
+use std::time::Duration;
 
-fn temp_root(name: &str) -> PathBuf {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let root = std::env::temp_dir().join(format!(
-        "stage-restart-{name}-{}-{nanos}",
-        std::process::id()
-    ));
-    fs::create_dir_all(&root).unwrap();
-    root
+fn temp_root(_name: &str) -> stage_test_support::ShortTempRoot {
+    stage_test_support::short_temp_root().unwrap()
 }
 
 fn spawn_staged(root: &Path, socket: &Path) -> Child {
@@ -60,10 +58,20 @@ fn read_line(reader: &mut BufReader<UnixStream>) -> Value {
     serde_json::from_str(line.trim()).unwrap()
 }
 
+fn connect(socket: &Path) -> (UnixStream, BufReader<UnixStream>) {
+    let stream = UnixStream::connect(socket).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(20)))
+        .unwrap();
+    stream
+        .set_write_timeout(Some(Duration::from_secs(20)))
+        .unwrap();
+    let reader = BufReader::new(stream.try_clone().unwrap());
+    (stream, reader)
+}
+
 fn call(socket: &Path, request: Value) -> Value {
-    let mut stream = UnixStream::connect(socket).unwrap();
-    let reader_stream = stream.try_clone().unwrap();
-    let mut reader = BufReader::new(reader_stream);
+    let (mut stream, mut reader) = connect(socket);
     send(
         &mut stream,
         &json!({"op": "hello", "protocol": 2, "client": {"name": "restart-test"}}),
@@ -75,6 +83,7 @@ fn call(socket: &Path, request: Value) -> Value {
 
 #[test]
 fn kill_9_restart_reconciles_persisted_run_without_duplicate_side_effects() {
+    let watchdog = stage_test_support::test_watchdog!();
     let root = temp_root("kill9");
     let socket = root.join("runtime/control.sock");
     let project = root.join("project");
@@ -83,13 +92,20 @@ fn kill_9_restart_reconciles_persisted_run_without_duplicate_side_effects() {
     fs::write(project.join("fixtures/profile/prefs.txt"), "seed\n").unwrap();
     let counter = root.join("counter.txt");
     let started = root.join("started.pipe");
-    let mkfifo = Command::new("mkfifo").arg(&started).status().unwrap();
+    let release = root.join("release.pipe");
+    let finished = root.join("finished.pipe");
+    let mkfifo = Command::new("mkfifo")
+        .arg(&started)
+        .arg(&release)
+        .arg(&finished)
+        .status()
+        .unwrap();
     assert!(mkfifo.success(), "mkfifo failed");
     let pid_file = root.join("pid.txt");
     let script = project.join("tests/slow.sh");
     fs::write(
         &script,
-        "#!/bin/sh\nset -eu\necho $$ > \"$PID_FILE\"\necho start >> \"$COUNTER_FILE\"\necho started > \"$MARKER_FILE\"\nsleep 5\necho done >> \"$COUNTER_FILE\"\n",
+        "#!/bin/sh\nset -eu\necho $$ > \"$PID_FILE\"\necho start >> \"$COUNTER_FILE\"\necho started > \"$MARKER_FILE\"\nIFS= read -r _line < \"$RELEASE_FILE\"\necho done >> \"$COUNTER_FILE\"\necho done > \"$FINISHED_FILE\"\n",
     )
     .unwrap();
     fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
@@ -109,6 +125,8 @@ environment:
     COUNTER_FILE: {}
     MARKER_FILE: {}
     PID_FILE: {}
+    RELEASE_FILE: {}
+    FINISHED_FILE: {}
 tests:
   - name: slow
     run: ./tests/slow.sh
@@ -116,12 +134,19 @@ tests:
 "#,
         counter.to_string_lossy(),
         started.to_string_lossy(),
-        pid_file.to_string_lossy()
+        pid_file.to_string_lossy(),
+        release.to_string_lossy(),
+        finished.to_string_lossy()
     );
     let stagefile = project.join("Stagefile.yaml");
     fs::write(&stagefile, yaml).unwrap();
 
+    // The test owns both ends of the release/finished pipes (O_RDWR never blocks), so it can
+    // signal and observe the script without ever depending on a peer being alive.
+    let mut release_pipe = open_fifo_rdwr(&release);
+    let mut finished_pipe = open_fifo_rdwr(&finished);
     let mut child = spawn_staged(&root, &socket);
+    watchdog.track_child(child.id());
     let detached = call(
         &socket,
         json!({
@@ -154,10 +179,13 @@ tests:
     let mut started_line = String::new();
     pipe.read_to_string(&mut started_line).unwrap();
     assert_eq!(started_line.trim(), "started");
+    let mut orphan = OrphanScriptGuard::new(&pid_file);
+    watchdog.track_child(orphan.pid);
     child.kill().unwrap();
     let _ignored = child.wait();
 
     let mut child2 = spawn_staged(&root, &socket);
+    watchdog.track_child(child2.id());
     let events = call(
         &socket,
         json!({"op": "events.list", "id": "events", "params": {}}),
@@ -266,10 +294,87 @@ tests:
         !text.contains("done"),
         "orphaned script completed after restart: {text:?}"
     );
+    // Spec (area 04 §4.9): daemon death does not reap the child's process group and reconcile
+    // never re-executes it. Whether the orphan is still alive is OS-dependent, so the test
+    // pins both branches identically on every platform: alive => release and observe a single
+    // completion; gone => `kill -0` reports ESRCH-equivalent failure.
+    if orphan.is_alive() {
+        release_pipe.write_all(b"release\n").unwrap();
+        let mut done = String::new();
+        BufReader::new(&mut finished_pipe)
+            .read_line(&mut done)
+            .unwrap();
+        assert_eq!(
+            done.trim(),
+            "done",
+            "orphan must signal completion once released"
+        );
+        let after = fs::read_to_string(&counter).unwrap_or_default();
+        assert_eq!(
+            after.lines().filter(|line| *line == "start").count(),
+            1,
+            "released orphan must not cause a second start: {after:?}"
+        );
+        assert_eq!(
+            after.lines().filter(|line| *line == "done").count(),
+            1,
+            "released orphan must complete exactly once: {after:?}"
+        );
+    } else {
+        assert!(
+            !orphan.is_alive(),
+            "orphan pid {} must stay gone once observed gone",
+            orphan.pid
+        );
+    }
+    orphan.settled = true;
     let _ignored = child2.kill();
     let _ignored = child2.wait();
-    let _ignored = fs::set_permissions(&root, fs::Permissions::from_mode(0o700));
-    stage_testkit::cleanup_temp_root(&root);
+    let _ignored = fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700));
+}
+
+fn open_fifo_rdwr(path: &Path) -> fs::File {
+    fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .unwrap()
+}
+
+struct OrphanScriptGuard {
+    pid: u32,
+    settled: bool,
+}
+
+impl OrphanScriptGuard {
+    fn new(pid_file: &Path) -> Self {
+        let text = fs::read_to_string(pid_file).unwrap();
+        Self {
+            pid: text.trim().parse().unwrap(),
+            settled: false,
+        }
+    }
+
+    fn is_alive(&self) -> bool {
+        Command::new("kill")
+            .args(["-0", &self.pid.to_string()])
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    }
+}
+
+impl Drop for OrphanScriptGuard {
+    fn drop(&mut self) {
+        if !self.settled {
+            drop(
+                Command::new("kill")
+                    .args(["-KILL", &self.pid.to_string()])
+                    .stderr(Stdio::null())
+                    .status(),
+            );
+        }
+    }
 }
 
 #[test]

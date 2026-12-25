@@ -1268,9 +1268,8 @@ pub fn execute_channel_op(
     execute_channel_op_inner(host, op, plan, state_dir, now_unix, &SystemHomeResetFs)
 }
 
-/// Test-only executor entry point that injects a fake filesystem seam; the same action loop,
-/// ordering and validation run as production.
-#[cfg(feature = "test-seams")]
+/// Executor entry point with an injected filesystem dependency; the same action loop, ordering
+/// and validation run as production.
 pub fn execute_channel_op_with_fs(
     host: &dyn HelperHost,
     op: &HelperOp,
@@ -1294,10 +1293,6 @@ fn core_error_response(error: stage_core::Error) -> HelperChannelResponse {
     HelperChannelResponse::failure(code, message)
 }
 
-#[expect(
-    clippy::result_large_err,
-    reason = "channel failure response carries plan details"
-)]
 fn preview_for_channel(
     op: &HelperOp,
     config: &HelperConfig,
@@ -1735,7 +1730,7 @@ pub fn serve_channel(config: &HelperConfig, host: &dyn HelperHost) -> Result<()>
             Err(error) => {
                 if let Err(write_error) = write_channel_response(
                     &stream,
-                    &HelperChannelResponse::failure(error.code, error.message),
+                    &HelperChannelResponse::failure(error.code, error.message.clone()),
                 ) {
                     eprintln!("stage-helper: write peer error failed: {write_error}");
                 }

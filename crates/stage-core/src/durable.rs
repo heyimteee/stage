@@ -41,7 +41,6 @@ pub fn tag_error(
 }
 
 /// Attach the explicit durable boundary/class to a primitive result.
-#[allow(clippy::result_large_err)]
 pub fn tag<T>(
     boundary: &str,
     class: DurableWriteClass,
@@ -54,7 +53,6 @@ pub fn tag<T>(
 /// produces a real `std::io::Error` (ENOSPC/`StorageFull`) that primitives map
 /// through the exact same error mapping as real I/O failures.
 #[cfg(any(test, feature = "fault-injection"))]
-#[allow(clippy::result_large_err)]
 pub fn observe(boundary: &str, class: DurableWriteClass) -> std::io::Result<()> {
     seam::observe(boundary, class);
     if seam::take_failure(boundary) {

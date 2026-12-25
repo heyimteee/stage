@@ -1,5 +1,3 @@
-#![allow(clippy::result_large_err)]
-
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
 

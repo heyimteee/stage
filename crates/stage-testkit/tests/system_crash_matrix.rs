@@ -1,5 +1,10 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-#![allow(clippy::result_large_err)]
+#![cfg_attr(
+    test,
+    expect(
+        clippy::unwrap_used,
+        reason = "integration test temp-root helper unwraps system clock and directory creation"
+    )
+)]
 
 use serde_json::json;
 use stage_core::api::IdempotencyScope;
@@ -14,63 +19,38 @@ use stage_platform::approvals::{self, ApprovalRecord};
 use stage_platform::events_v2::{EventFilter, EventLog, EventLogConfig, EventV2};
 use stage_testkit::FakePlatform;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-fn temp_root(name: &str) -> PathBuf {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let root = std::env::temp_dir().join(format!(
-        "stage-system-crash-{name}-{}-{nanos}",
-        std::process::id()
-    ));
-    fs::create_dir_all(&root).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
-        for sub in ["state", "runtime", "evidence", "runs"] {
-            let dir = root.join(sub);
-            fs::create_dir_all(&dir).unwrap();
-            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
-        }
-    }
-    root
+fn temp_root(_name: &str) -> stage_test_support::ShortTempRoot {
+    stage_test_support::short_temp_root().unwrap()
 }
 
 fn cleanup(root: &Path) {
     stage_testkit::cleanup_temp_root(root);
 }
 
-/// Parent-owned temp root for tests that inject a panic/crash; Drop restores write bits and
-/// removes the root after the crashed child unwinds, and `finish` asserts no leak.
+/// Parent-owned temp root for tests that inject a panic/crash; ShortTempRoot cleans up on
+/// unwind and `finish` asserts no leak.
 struct TempRootGuard {
-    path: PathBuf,
+    root: stage_test_support::ShortTempRoot,
 }
 
 impl TempRootGuard {
-    fn new(name: &str) -> Self {
+    fn new(_name: &str) -> Self {
         Self {
-            path: temp_root(name),
+            root: temp_root("crash"),
         }
     }
 
     fn path(&self) -> &Path {
-        &self.path
+        self.root.path()
     }
 
     fn finish(self) {
-        let path = self.path.clone();
-        cleanup(&path);
+        let path = self.root.path().to_path_buf();
+        drop(self.root);
         assert!(!path.exists(), "leaked temp root {}", path.display());
-    }
-}
-
-impl Drop for TempRootGuard {
-    fn drop(&mut self) {
-        cleanup(&self.path);
     }
 }
 

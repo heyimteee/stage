@@ -20,7 +20,6 @@ pub(crate) fn setup_runner() -> stage_macos::SystemProcessRunner {
     stage_macos::SystemProcessRunner::new(clock)
 }
 
-#[expect(clippy::result_large_err, reason = "stage error envelope is shared")]
 fn plan_value(plan: &stage_macos::SetupPlan) -> std::result::Result<Value, StageError> {
     serde_json::to_value(plan).map_err(|error| {
         setup_error(
@@ -36,7 +35,6 @@ fn default_home_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-#[expect(clippy::result_large_err, reason = "stage error envelope is shared")]
 fn setup_account_inputs(
     cli: &Cli,
     action: &SetupCmd,
@@ -164,7 +162,6 @@ fn output_error(step_id: &str, output: &stage_macos::CommandOutput) -> StageErro
     )
 }
 
-#[expect(clippy::result_large_err, reason = "shared Stage error envelope")]
 fn verify_absent_path(path: &Path, what: &str) -> std::result::Result<(), StageError> {
     match std::fs::symlink_metadata(path) {
         Ok(_) => Err(setup_error(
@@ -188,7 +185,6 @@ fn already_absent_output(output: &stage_macos::CommandOutput) -> bool {
         || combined.contains("Could not find specified service")
 }
 
-#[expect(clippy::result_large_err, reason = "shared Stage error envelope")]
 fn run_daemon_step(
     step: &stage_macos::SetupPlanStep,
     runner: &dyn ProcessRunner,
@@ -369,7 +365,6 @@ struct PriorDaemonConfig {
     loaded_before: bool,
 }
 
-#[expect(clippy::result_large_err, reason = "stage error envelope is shared")]
 fn capture_prior_daemon_config(
     label: &str,
     uid: u32,
@@ -538,7 +533,7 @@ fn rollback_daemon_setup(
                 errors.push(format!("remove launch agent plist: {}", error.message));
             }
             if let Err(error) = verify_absent_path(plist, "launch agent plist") {
-                errors.push(error.message);
+                errors.push(error.message.clone());
             }
         }
     }
@@ -547,7 +542,7 @@ fn rollback_daemon_setup(
             errors.push(format!("remove daemon socket: {}", error.message));
         }
         if let Err(error) = verify_absent_path(socket, "daemon socket") {
-            errors.push(error.message);
+            errors.push(error.message.clone());
         }
     }
     if prior.plist.is_none() {
@@ -567,7 +562,6 @@ fn rollback_daemon_setup(
     errors
 }
 
-#[expect(clippy::result_large_err, reason = "stage error envelope is shared")]
 fn execute_helper_plans(
     plan: &stage_macos::SetupPlan,
     helper_socket: &Path,
@@ -673,7 +667,6 @@ fn execute_helper_plans(
     Ok(results)
 }
 
-#[expect(clippy::result_large_err, reason = "stage error envelope is shared")]
 fn run_setup_action(cli: &Cli, action: &SetupCmd) -> std::result::Result<Value, StageError> {
     let dry_run = match action {
         SetupCmd::Daemon { plan, dry_run, .. } | SetupCmd::Account { plan, dry_run, .. } => {

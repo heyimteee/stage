@@ -5,7 +5,6 @@ use stage_core::mode::ModeId;
 
 use super::client::DaemonClient;
 use super::{daemon_errors, deterministic_ctx, failure_envelope, print_envelope, Cli};
-#[expect(clippy::result_large_err, reason = "stage error envelope is shared")]
 #[cfg(target_os = "macos")]
 fn selftest_machine_snapshot() -> std::result::Result<Value, StageError> {
     use stage_macos::ProcessRunner as _;
@@ -63,7 +62,6 @@ fn selftest_machine_snapshot() -> std::result::Result<Value, StageError> {
     }))
 }
 
-#[expect(clippy::result_large_err, reason = "shared Stage error envelope")]
 fn selftest_verify_provision(stage: &str) -> std::result::Result<Value, StageError> {
     #[cfg(target_os = "macos")]
     {
@@ -124,7 +122,6 @@ fn selftest_evidence_path() -> std::path::PathBuf {
     ))
 }
 
-#[expect(clippy::result_large_err, reason = "shared Stage error envelope")]
 fn selftest_persist_evidence(partial: &mut Value) -> std::result::Result<(), StageError> {
     let path = selftest_evidence_path();
     let body = if partial.is_null() {
@@ -184,7 +181,6 @@ fn selftest_failure(cli: &Cli, mode: &str, errors: Vec<StageError>, mut partial:
     print_envelope(cli, &envelope, |_| String::new())
 }
 
-#[expect(clippy::result_large_err, reason = "shared Stage error envelope")]
 fn selftest_preflight_clean(health: &Value) -> std::result::Result<Value, StageError> {
     let result = &health["result"];
     let status_ok = result["status"].as_str() == Some("ok");
@@ -339,17 +335,21 @@ pub(crate) fn run_selftest(
             Value::Null,
         );
     }
-    let Some(client) = DaemonClient::connect(cli.socket.as_deref(), cli.owner.as_deref()) else {
-        return selftest_failure(
-            cli,
-            mode_text,
-            vec![StageError::new(
-                ErrorCode::DaemonUnavailable,
-                Phase::Preflight,
-                "staged daemon is not reachable; start it before running selftest",
-            )],
-            Value::Null,
-        );
+    let client = match DaemonClient::connect(cli.socket.as_deref(), cli.owner.as_deref()) {
+        Ok(Some(client)) => client,
+        Ok(None) => {
+            return selftest_failure(
+                cli,
+                mode_text,
+                vec![StageError::new(
+                    ErrorCode::DaemonUnavailable,
+                    Phase::Preflight,
+                    "staged daemon is not reachable; start it before running selftest",
+                )],
+                Value::Null,
+            );
+        }
+        Err(error) => return selftest_failure(cli, mode_text, vec![error], Value::Null),
     };
     let health = client.call("daemon.health", json!({}));
     if health.get("ok").and_then(Value::as_bool) != Some(true) {

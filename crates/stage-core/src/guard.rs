@@ -18,7 +18,10 @@ struct Rule {
     why: &'static str,
 }
 
-#[allow(clippy::expect_used)]
+#[expect(
+    clippy::expect_used,
+    reason = "static guard regex patterns are compile-time constants covered by tests"
+)]
 fn rules(list: &[(&str, &'static str)]) -> Vec<Rule> {
     list.iter()
         .map(|(p, why)| Rule {

@@ -88,28 +88,14 @@ impl Clock for TestClock {
 }
 
 struct TempRoot {
-    path: PathBuf,
+    root: stage_test_support::ShortTempRoot,
 }
 
-static TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
-
 impl TempRoot {
-    fn new(name: &str) -> Self {
-        let before = std::time::Instant::now();
-        // Keep paths short (Unix socket paths must stay < 104 bytes on macOS) and real:
-        // use /tmp directly where available, canonicalized to /private/tmp on macOS.
-        let base = if Path::new("/tmp").is_dir() {
-            std::fs::canonicalize("/tmp").unwrap_or_else(|_| PathBuf::from("/tmp"))
-        } else {
-            std::env::temp_dir()
-        };
-        let counter = TEMP_COUNTER.fetch_add(1, Ordering::SeqCst);
-        let short = &name.chars().take(10).collect::<String>();
-        let path = base.join(format!("stm-{short}-{}-{counter}", std::process::id()));
-        std::fs::create_dir_all(&path).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let _ = before;
-        Self { path }
+    fn new(_name: &str) -> Self {
+        Self {
+            root: stage_test_support::short_temp_root().expect("short temp root"),
+        }
     }
 }
 
@@ -117,42 +103,21 @@ impl std::ops::Deref for TempRoot {
     type Target = Path;
 
     fn deref(&self) -> &Self::Target {
-        &self.path
-    }
-}
-
-impl Drop for TempRoot {
-    fn drop(&mut self) {
-        #[cfg(unix)]
-        {
-            fn make_writable(path: &Path) {
-                use std::os::unix::fs::PermissionsExt;
-                if let Ok(metadata) = std::fs::symlink_metadata(path) {
-                    if metadata.is_dir() {
-                        let _ignored =
-                            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
-                        if let Ok(entries) = std::fs::read_dir(path) {
-                            for entry in entries.flatten() {
-                                make_writable(&entry.path());
-                            }
-                        }
-                    }
-                }
-            }
-            make_writable(&self.path);
-        }
-        #[expect(
-            clippy::let_underscore_must_use,
-            reason = "test cleanup of the temporary directory is best-effort"
-        )]
-        let _ = std::fs::remove_dir_all(&self.path);
-        if self.path.exists() && !std::thread::panicking() {
-            panic!("leaked temp root {}", self.path.display());
-        }
+        self.root.path()
     }
 }
 
 const SIP_FULL: &str = "System Integrity Protection status: enabled.\n\nConfiguration:\n\tApple Internal: enabled\n\tKext Signing: enabled\n\tFilesystem Protections: enabled\n\tDebugging Restrictions: enabled\n\tDTrace Restrictions: enabled\n\tNVRAM Protections: enabled\n";
+
+fn accept_with_read_timeout(
+    listener: &std::os::unix::net::UnixListener,
+) -> std::os::unix::net::UnixStream {
+    let (stream, _) = listener.accept().expect("accept socket");
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+        .expect("set read timeout");
+    stream
+}
 
 fn fixture_runner(panel: &str, id_output: &str, console_uid: &str) -> FakeRunner {
     FakeRunner::new()
@@ -509,10 +474,7 @@ fn helper_client_uses_root_channel_and_maps_refusal_console_and_receipt_errors()
         let holder = Arc::new(std::sync::Mutex::new(None));
         let holder_thread = holder.clone();
         let handle = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            stream
-                .set_read_timeout(Some(std::time::Duration::from_secs(3)))
-                .unwrap();
+            let mut stream = accept_with_read_timeout(&listener);
             let mut line = String::new();
             BufReader::new(stream.try_clone().unwrap())
                 .read_line(&mut line)
@@ -1002,10 +964,7 @@ fn stage_logout_uses_scoped_helper_channel_and_never_osascript() {
     };
     let logged_out_channel = logged_out.clone();
     let channel = std::thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        stream
-            .set_read_timeout(Some(std::time::Duration::from_secs(3)))
-            .unwrap();
+        let mut stream = accept_with_read_timeout(&listener);
         let mut line = String::new();
         BufReader::new(stream.try_clone().unwrap())
             .read_line(&mut line)

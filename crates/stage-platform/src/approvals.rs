@@ -1,5 +1,4 @@
 //! Durable approval queue storage with WAL, validated snapshots and bounded startup replay.
-#![allow(clippy::result_large_err)]
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};

@@ -1,11 +1,17 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#![cfg_attr(
+    test,
+    expect(
+        clippy::unwrap_used,
+        reason = "integration test helpers unwrap lock fixtures and temp roots"
+    )
+)]
 
 use serde_json::Value;
 use stage_core::error::{ErrorClass, ErrorCode};
 use stage_engine::locks::{HostLease, LockHolder, StageLock};
 use stage_engine::platform::ProcessProbe;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Mutex;
 
 #[derive(Default)]
@@ -25,15 +31,14 @@ impl ProcessProbe for Probe {
     }
 }
 
-fn temp_root(name: &str) -> PathBuf {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let root =
-        std::env::temp_dir().join(format!("stage-locks-{name}-{}-{nanos}", std::process::id()));
-    fs::create_dir_all(&root).unwrap();
-    root
+fn temp_root(_name: &str) -> stage_test_support::ShortTempRoot {
+    stage_test_support::short_temp_root().unwrap()
+}
+
+fn create_private_dir(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::create_dir_all(path).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
 }
 
 fn cleanup(root: &Path) {
@@ -250,7 +255,7 @@ fn corrupt_or_torn_lock_metadata_never_wedges_acquire() {
     lease.release("alpha:op-1", "op-1").unwrap();
 
     let lock = StageLock::new(&root, "demo").unwrap();
-    fs::create_dir_all(lock.path().parent().unwrap()).unwrap();
+    create_private_dir(lock.path().parent().unwrap());
     fs::write(lock.path(), "{\"schema_version\":1,").unwrap();
     let holder = lock
         .acquire("op-1", "op-1", 4242, 100, &probe)
@@ -317,7 +322,7 @@ fn concurrent_host_lease_and_stage_lock_acquire_have_single_winner() {
     assert_eq!(conflicts, contenders - 1, "{results:?}");
     assert!(!host_path.exists());
 
-    let stage_root = root.clone();
+    let stage_root = root.to_path_buf();
     let barrier = Arc::new(Barrier::new(contenders));
     let release = Arc::new(Barrier::new(2));
     let (sender, receiver) = std::sync::mpsc::channel();
@@ -543,7 +548,7 @@ fn live_flock_without_metadata_is_reported_as_conflict_not_transient() {
     let _ignored = claim_file.unlock();
 
     let lock = StageLock::new(&root, "demo").unwrap();
-    fs::create_dir_all(lock.path().parent().unwrap()).unwrap();
+    create_private_dir(lock.path().parent().unwrap());
     let held = OpenOptions::new()
         .read(true)
         .write(true)

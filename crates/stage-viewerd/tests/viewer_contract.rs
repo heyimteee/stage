@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -59,24 +59,14 @@ impl ViewerTransport for FakeTransport {
 }
 
 struct TempRoot {
-    path: PathBuf,
+    root: stage_test_support::ShortTempRoot,
 }
 
-static TEMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-
 impl TempRoot {
-    fn new(name: &str) -> Self {
-        let base = if Path::new("/tmp").is_dir() {
-            std::fs::canonicalize("/tmp").unwrap_or_else(|_| PathBuf::from("/tmp"))
-        } else {
-            std::env::temp_dir()
-        };
-        let counter = TEMP_COUNTER.fetch_add(1, Ordering::SeqCst);
-        let short = &name.chars().take(8).collect::<String>();
-        let path = base.join(format!("vwr-{short}-{}-{counter}", std::process::id()));
-        std::fs::create_dir_all(&path).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        Self { path }
+    fn new(_name: &str) -> Self {
+        Self {
+            root: stage_test_support::short_temp_root().expect("short temp root"),
+        }
     }
 }
 
@@ -84,39 +74,19 @@ impl std::ops::Deref for TempRoot {
     type Target = Path;
 
     fn deref(&self) -> &Self::Target {
-        &self.path
+        self.root.path()
     }
 }
 
-impl Drop for TempRoot {
-    fn drop(&mut self) {
-        #[cfg(unix)]
-        {
-            fn make_writable(path: &Path) {
-                use std::os::unix::fs::PermissionsExt;
-                if let Ok(metadata) = std::fs::symlink_metadata(path) {
-                    if metadata.is_dir() {
-                        let _ignored =
-                            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
-                        if let Ok(entries) = std::fs::read_dir(path) {
-                            for entry in entries.flatten() {
-                                make_writable(&entry.path());
-                            }
-                        }
-                    }
-                }
-            }
-            make_writable(&self.path);
-        }
-        #[expect(
-            clippy::let_underscore_must_use,
-            reason = "test cleanup of the temporary directory is best-effort"
-        )]
-        let _ = std::fs::remove_dir_all(&self.path);
-        if self.path.exists() && !std::thread::panicking() {
-            panic!("leaked temp root {}", self.path.display());
-        }
-    }
+fn connect_with_read_timeout(
+    path: &std::path::Path,
+    timeout: std::time::Duration,
+) -> std::os::unix::net::UnixStream {
+    let stream = std::os::unix::net::UnixStream::connect(path).expect("connect viewer");
+    stream
+        .set_read_timeout(Some(timeout))
+        .expect("set read timeout");
+    stream
 }
 
 fn start_viewer(
@@ -318,7 +288,6 @@ fn viewer_refuses_existing_live_socket_and_unsafe_paths() {
 #[test]
 fn viewer_serves_concurrent_clients_and_enforces_connection_limit() {
     use std::io::{BufRead, BufReader, Write};
-    use std::os::unix::net::UnixStream;
     use std::time::{Duration, Instant};
 
     let root = TempRoot::new("concurrent");
@@ -326,10 +295,7 @@ fn viewer_serves_concurrent_clients_and_enforces_connection_limit() {
     let socket = running.socket_path().to_path_buf();
     let mut held = Vec::new();
     for _ in 0..8 {
-        let mut stream = UnixStream::connect(&socket).unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
+        let mut stream = connect_with_read_timeout(&socket, Duration::from_secs(2));
         stream.write_all(b"{\"op\":\"status\"}\n").unwrap();
         let mut line = String::new();
         BufReader::new(stream.try_clone().unwrap())
@@ -341,10 +307,7 @@ fn viewer_serves_concurrent_clients_and_enforces_connection_limit() {
         );
         held.push(stream);
     }
-    let mut ninth = UnixStream::connect(&socket).unwrap();
-    ninth
-        .set_read_timeout(Some(Duration::from_secs(2)))
-        .unwrap();
+    let mut ninth = connect_with_read_timeout(&socket, Duration::from_secs(2));
     if ninth.write_all(b"{\"op\":\"status\"}\n").is_ok() {
         let mut line = String::new();
         let read = BufReader::new(ninth.try_clone().unwrap())
@@ -374,7 +337,7 @@ fn viewer_serves_concurrent_clients_and_enforces_connection_limit() {
                     "viewer did not recover after clients disconnected: {}",
                     error.message
                 );
-                std::thread::yield_now();
+                std::thread::sleep(Duration::from_millis(5));
             }
         }
     }
@@ -383,7 +346,7 @@ fn viewer_serves_concurrent_clients_and_enforces_connection_limit() {
         match client.shutdown() {
             Ok(()) => break,
             Err(error) if error.code == ErrorCode::DaemonBusy && Instant::now() < deadline => {
-                std::thread::yield_now();
+                std::thread::sleep(Duration::from_millis(5));
             }
             Err(error) => panic!("viewer shutdown failed: {}", error.message),
         }
@@ -395,15 +358,11 @@ fn viewer_serves_concurrent_clients_and_enforces_connection_limit() {
 #[test]
 fn viewer_rejects_oversize_control_frame_before_allocating_unbounded_input() {
     use std::io::{BufRead, BufReader, Write};
-    use std::os::unix::net::UnixStream;
 
     let root = TempRoot::new("oversize");
     let (running, _client, _alive, _inputs) = start_viewer(&root, false, 11);
     let socket = running.socket_path().to_path_buf();
-    let mut stream = UnixStream::connect(&socket).unwrap();
-    stream
-        .set_read_timeout(Some(std::time::Duration::from_secs(3)))
-        .unwrap();
+    let mut stream = connect_with_read_timeout(&socket, std::time::Duration::from_secs(3));
     let mut payload = vec![b'x'; 70 * 1024];
     payload.push(b'\n');
     if stream.write_all(&payload).is_ok() {

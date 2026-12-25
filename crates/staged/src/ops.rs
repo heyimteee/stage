@@ -1,5 +1,7 @@
-#![allow(clippy::result_large_err)]
-#![allow(clippy::too_many_lines)]
+#![expect(
+    clippy::too_many_lines,
+    reason = "daemon operation handlers keep each protocol flow contiguous for auditability"
+)]
 
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -36,7 +38,7 @@ use stage_platform::store;
 
 use crate::daemon::{
     run_meta_for, stamp_envelope_backend, ApprovalRecord, DaemonInner, DaemonResponse,
-    PendingRecovery,
+    PendingRecovery, RunMetaInput,
 };
 use crate::runs::{finished_from_error, finished_from_outcome, FinishedRun, RunHandle};
 
@@ -876,7 +878,10 @@ fn next_op_id(inner: &DaemonInner, prefix: &str) -> String {
     format!("op-{}-{}-{seq}", prefix, inner.now())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "stage event emission mirrors EventV2 stage event fields"
+)]
 fn emit_stage_event(
     inner: &DaemonInner,
     request: &RpcRequest,
@@ -902,7 +907,10 @@ fn emit_stage_event(
     inner.emit_event(event)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "run event emission mirrors EventV2 run event fields"
+)]
 fn emit_run_event(
     inner: &DaemonInner,
     request: &RpcRequest,
@@ -1744,7 +1752,7 @@ fn handle_doctor(
             "lease.state",
             "runtime",
             ErrorCode::HostIoError,
-            error.message,
+            error.message.clone(),
             "inspect lease files and recover the daemon",
         )),
     }
@@ -1796,7 +1804,7 @@ fn handle_doctor(
             "events.parse",
             "events",
             error.code,
-            error.message,
+            error.message.clone(),
             "inspect event log state and recover",
         )),
     }
@@ -1823,7 +1831,7 @@ fn handle_doctor(
             "evidence.inventory",
             "evidence",
             error.code,
-            error.message,
+            error.message.clone(),
             "inspect evidence root permissions",
         )),
     }
@@ -1899,7 +1907,7 @@ fn handle_doctor(
             "recovery.state",
             "runtime",
             error.code,
-            error.message,
+            error.message.clone(),
             "inspect journal state and restore write access before retrying",
         )),
     }
@@ -2818,7 +2826,10 @@ fn resolve_run_timeout(inner: &DaemonInner, params: &Value) -> Result<Option<u64
 
 type RunExecutor = Box<dyn FnOnce(&Arc<RunHandle>) -> Result<FinishedRun, StageError> + Send>;
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "single-run admission carries request, run identity, selection, executor and wait policy"
+)]
 fn spawn_single_run(
     inner: &Arc<DaemonInner>,
     request: &RpcRequest,
@@ -2835,17 +2846,17 @@ fn spawn_single_run(
     let run_id = next_run_id(inner, &format!("{operation}-{}", stage));
     let now_ms = inner.clock.now_unix_ms();
     let deadline_ms = deadline_override.or_else(|| timeout_ms.map(|ms| now_ms.saturating_add(ms)));
-    let meta = run_meta_for(
-        &run_id,
+    let meta = run_meta_for(RunMetaInput {
+        run_id: &run_id,
         operation,
-        &stage,
-        Some(mode),
-        vec![mode],
-        &owner,
-        inner.now(),
+        stage: &stage,
+        mode: Some(mode),
+        modes: vec![mode],
+        owner: &owner,
+        started_at_unix: inner.now(),
         timeout_ms,
-        selection.clone(),
-    );
+        selection: selection.clone(),
+    });
     let handle = Arc::new(RunHandle::new(meta, deadline_ms, inner.clock.clone()));
     let pre_event = emit_run_event(
         inner,
@@ -3218,7 +3229,10 @@ fn handle_tests_run(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "matrix-run admission carries stagefile plan, modes, selection, owner and wait policy"
+)]
 fn spawn_matrix_run(
     inner: &Arc<DaemonInner>,
     request: &RpcRequest,
@@ -3239,17 +3253,17 @@ fn spawn_matrix_run(
         .collect();
     let now_ms = inner.clock.now_unix_ms();
     let deadline_ms = timeout_ms.map(|ms| now_ms.saturating_add(ms));
-    let meta = run_meta_for(
-        &parent_id,
-        "tests.run",
-        &stage,
-        None,
-        modes.clone(),
-        &owner,
-        inner.now(),
+    let meta = run_meta_for(RunMetaInput {
+        run_id: &parent_id,
+        operation: "tests.run",
+        stage: &stage,
+        mode: None,
+        modes: modes.clone(),
+        owner: &owner,
+        started_at_unix: inner.now(),
         timeout_ms,
-        selection.clone(),
-    );
+        selection: selection.clone(),
+    });
     let handle = Arc::new(RunHandle::new(
         meta.clone(),
         deadline_ms,
@@ -4640,7 +4654,7 @@ fn handle_input(
                 })?
         }
     };
-    let now = Instant::now();
+    let now_ms = inner.clock.monotonic_ms();
     {
         let max = inner.config.limits.max_input_ops_per_sec as usize;
         let mut times = inner
@@ -4648,7 +4662,7 @@ fn handle_input(
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         while let Some(front) = times.front() {
-            if now.duration_since(*front) >= Duration::from_secs(1) {
+            if now_ms.saturating_sub(*front) >= 1000 {
                 times.pop_front();
             } else {
                 break;
@@ -4657,11 +4671,7 @@ fn handle_input(
         if times.len() >= max.max(1) {
             let retry_after_ms = times
                 .front()
-                .map(|front| {
-                    1000u64
-                        .saturating_sub(now.duration_since(*front).as_millis() as u64)
-                        .max(1)
-                })
+                .map(|front| 1000u64.saturating_sub(now_ms.saturating_sub(*front)).max(1))
                 .unwrap_or(1000);
             let mut error = request_error(
                 ErrorCode::DaemonRateLimited,
@@ -4678,7 +4688,7 @@ fn handle_input(
             });
             return Err(error);
         }
-        times.push_back(now);
+        times.push_back(now_ms);
     }
     let (mode, engine) = engine_for_runtime(inner, &stage)?;
     let runtime = engine.lifecycle_status(&stage)?;
@@ -4799,17 +4809,18 @@ pub fn serve_subscription(inner: &Arc<DaemonInner>, stream: &mut UnixStream, req
         .and_then(Value::as_u64)
         .unwrap_or(inner.config.limits.max_wait_ms)
         .min(inner.config.limits.max_wait_ms);
-    let deadline = Instant::now() + Duration::from_millis(wait_ms);
+    let deadline_ms = inner.clock.monotonic_ms().saturating_add(wait_ms);
+    let stall_ms = inner.config.limits.subscriber_write_stall_ms;
     if let Err(reason) = api::validate_params(descriptor, &request.params) {
         let mut error = request_error(ErrorCode::RequestInvalid, reason);
         error.details = json!({"operation": "events.subscribe"});
-        send_subscription_error(inner, stream, request, error, deadline);
+        send_subscription_error(inner, stream, request, error, stall_ms);
         return;
     }
     let filter = match parse_event_filter_params(&request.params) {
         Ok(filter) => filter,
         Err(error) => {
-            send_subscription_error(inner, stream, request, error, deadline);
+            send_subscription_error(inner, stream, request, error, stall_ms);
             return;
         }
     };
@@ -4822,14 +4833,14 @@ pub fn serve_subscription(inner: &Arc<DaemonInner>, stream: &mut UnixStream, req
         );
         error = error.with_conditional_retry(1, Vec::new(), "close another subscription and retry");
         error.details = json!({"retry_after_ms": 1000, "limit": max_subs});
-        send_subscription_error(inner, stream, request, error, deadline);
+        send_subscription_error(inner, stream, request, error, stall_ms);
         return;
     }
     let since = request.params.get("since_seq").and_then(Value::as_u64);
     let mut subscription = match inner.events.subscribe(since, filter.clone()) {
         Ok(subscription) => subscription,
         Err(error) => {
-            send_subscription_error(inner, stream, request, error, deadline);
+            send_subscription_error(inner, stream, request, error, stall_ms);
             return;
         }
     };
@@ -4837,7 +4848,11 @@ pub fn serve_subscription(inner: &Arc<DaemonInner>, stream: &mut UnixStream, req
     struct SubscriptionGuard<'a>(&'a Arc<DaemonInner>);
     impl Drop for SubscriptionGuard<'_> {
         fn drop(&mut self) {
+            let (lock, cond) = &self.0.subscriptions_changed;
+            let guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             self.0.subscriptions.fetch_sub(1, Ordering::SeqCst);
+            drop(guard);
+            cond.notify_all();
         }
     }
     let _guard = SubscriptionGuard(inner);
@@ -4846,17 +4861,18 @@ pub fn serve_subscription(inner: &Arc<DaemonInner>, stream: &mut UnixStream, req
         .get("heartbeat_ms")
         .and_then(Value::as_u64)
         .unwrap_or(inner.config.limits.heartbeat_interval_ms);
-    if !write_frame_until(stream, &subscription.ack_value(), deadline) {
+    let ack = subscription.ack_value();
+    if !write_subscriber_frame(inner, stream, &ack, stall_ms) {
         return;
     }
     let mut last_sent = subscription.last_seq();
     loop {
-        if Instant::now() >= deadline {
-            let _ = write_frame_until(
-                stream,
-                &json!({"type": "end", "next_seq": last_sent}),
-                Instant::now() + Duration::from_millis(1),
-            );
+        if let Some(error) = subscription.overflow_error() {
+            send_subscription_error(inner, stream, request, error, stall_ms);
+            return;
+        }
+        if inner.clock.monotonic_ms() >= deadline_ms {
+            send_subscription_end(inner, stream, last_sent, stall_ms);
             return;
         }
         let page = match inner.events.read_after(
@@ -4867,7 +4883,7 @@ pub fn serve_subscription(inner: &Arc<DaemonInner>, stream: &mut UnixStream, req
         ) {
             Ok(page) => page,
             Err(error) => {
-                send_subscription_error(inner, stream, request, error, deadline);
+                send_subscription_error(inner, stream, request, error, stall_ms);
                 return;
             }
         };
@@ -4875,15 +4891,15 @@ pub fn serve_subscription(inner: &Arc<DaemonInner>, stream: &mut UnixStream, req
             if event.seq <= last_sent {
                 continue;
             }
-            if Instant::now() >= deadline {
-                let _ = write_frame_until(
-                    stream,
-                    &json!({"type": "end", "next_seq": last_sent}),
-                    Instant::now() + Duration::from_millis(1),
-                );
+            if let Some(error) = subscription.overflow_error() {
+                send_subscription_error(inner, stream, request, error, stall_ms);
                 return;
             }
-            if !write_event_frame_until(stream, event, deadline) {
+            if inner.clock.monotonic_ms() >= deadline_ms {
+                send_subscription_end(inner, stream, last_sent, stall_ms);
+                return;
+            }
+            if !write_event_frame(inner, stream, event, stall_ms) {
                 return;
             }
             last_sent = event.seq;
@@ -4894,96 +4910,218 @@ pub fn serve_subscription(inner: &Arc<DaemonInner>, stream: &mut UnixStream, req
         }
     }
     loop {
-        let now = Instant::now();
-        if now >= deadline {
-            let _ = write_frame_until(
-                stream,
-                &json!({"type": "end", "next_seq": last_sent}),
-                Instant::now() + Duration::from_millis(1),
-            );
+        if let Some(error) = subscription.overflow_error() {
+            send_subscription_error(inner, stream, request, error, stall_ms);
             return;
         }
-        let remaining = deadline.saturating_duration_since(now);
-        let slice = if heartbeat_ms > 0 {
-            remaining.min(Duration::from_millis(heartbeat_ms))
+        let now_ms = inner.clock.monotonic_ms();
+        if now_ms >= deadline_ms {
+            send_subscription_end(inner, stream, last_sent, stall_ms);
+            return;
+        }
+        let remaining_ms = deadline_ms.saturating_sub(now_ms);
+        let slice_ms = if heartbeat_ms > 0 {
+            remaining_ms.min(heartbeat_ms)
         } else {
-            remaining
+            remaining_ms
         };
-        match subscription.next(slice) {
+        match subscription.next(Duration::from_millis(slice_ms)) {
             SubscriptionNext::Event(event) => {
-                if event.seq > last_sent && !write_event_frame_until(stream, &event, deadline) {
-                    return;
-                }
                 if event.seq > last_sent {
+                    if let Some(error) = subscription.overflow_error() {
+                        send_subscription_error(inner, stream, request, error, stall_ms);
+                        return;
+                    }
+                    if !write_event_frame(inner, stream, &event, stall_ms) {
+                        return;
+                    }
                     last_sent = event.seq;
                 }
             }
             SubscriptionNext::Timeout => {
-                if Instant::now() >= deadline {
-                    let _ = write_frame_until(
-                        stream,
-                        &json!({"type": "end", "next_seq": last_sent}),
-                        Instant::now() + Duration::from_millis(1),
-                    );
+                if let Some(error) = subscription.overflow_error() {
+                    send_subscription_error(inner, stream, request, error, stall_ms);
                     return;
                 }
-                if !write_frame_until(
-                    stream,
-                    &json!({
-                        "type": "heartbeat",
-                        "next_seq": last_sent,
-                        "ts_unix": inner.now(),
-                    }),
-                    deadline,
-                ) {
+                if inner.clock.monotonic_ms() >= deadline_ms {
+                    send_subscription_end(inner, stream, last_sent, stall_ms);
+                    return;
+                }
+                let heartbeat = json!({
+                    "type": "heartbeat",
+                    "next_seq": last_sent,
+                    "ts_unix": inner.now(),
+                });
+                if !write_subscriber_frame(inner, stream, &heartbeat, stall_ms) {
                     return;
                 }
             }
             SubscriptionNext::Overflow(error) => {
-                send_subscription_error(inner, stream, request, error, deadline);
+                send_subscription_error(inner, stream, request, error, stall_ms);
                 return;
             }
             SubscriptionNext::Closed => {
-                let _ = write_frame_until(
-                    stream,
-                    &json!({"type": "end", "next_seq": last_sent}),
-                    deadline,
-                );
+                send_subscription_end(inner, stream, last_sent, stall_ms);
                 return;
             }
         }
     }
 }
 
-fn write_frame_until(stream: &mut UnixStream, frame: &Value, deadline: Instant) -> bool {
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    let timeout = if remaining.is_zero() {
-        Duration::from_millis(1)
-    } else {
-        remaining
-    };
-    if stream.set_write_timeout(Some(timeout)).is_err() {
-        return false;
-    }
-    let Ok(text) = serde_json::to_string(frame) else {
-        return false;
-    };
-    if stream.write_all(text.as_bytes()).is_err() {
-        return false;
-    }
-    if stream.write_all(b"\n").is_err() {
-        return false;
-    }
-    stream.flush().is_ok()
+#[derive(Debug)]
+pub(crate) enum FrameWriteFailure {
+    Stalled,
+    Io(std::io::Error),
 }
 
-fn write_event_frame_until(stream: &mut UnixStream, event: &EventV2, deadline: Instant) -> bool {
-    let value = serde_json::to_value(event).unwrap_or(Value::Null);
-    write_frame_until(
-        stream,
-        &json!({"type": "event", "seq": event.seq, "event": value}),
-        deadline,
+/// Write one complete JSON-lines frame using a progress stall bound, measured per write instead
+/// of a total deadline. Serialization happens before touching the socket.
+pub(crate) fn write_frame_stalled(
+    stream: &mut UnixStream,
+    frame: &Value,
+    stall: Duration,
+) -> Result<(), FrameWriteFailure> {
+    let mut text = serde_json::to_string(frame)
+        .map_err(|error| FrameWriteFailure::Io(std::io::Error::other(error)))?;
+    text.push('\n');
+    let stall = if stall.is_zero() {
+        Duration::from_millis(1)
+    } else {
+        stall
+    };
+    stream
+        .set_write_timeout(Some(stall))
+        .map_err(FrameWriteFailure::Io)?;
+    let bytes = text.as_bytes();
+    let mut offset = 0usize;
+    while offset < bytes.len() {
+        match stream.write(&bytes[offset..]) {
+            Ok(0) => {
+                return Err(FrameWriteFailure::Io(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "failed to write complete frame",
+                )))
+            }
+            Ok(count) => offset += count,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                ) =>
+            {
+                return Err(FrameWriteFailure::Stalled)
+            }
+            Err(error) => return Err(FrameWriteFailure::Io(error)),
+        }
+    }
+    if let Err(error) = stream.flush() {
+        return if matches!(
+            error.kind(),
+            std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+        ) {
+            Err(FrameWriteFailure::Stalled)
+        } else {
+            Err(FrameWriteFailure::Io(error))
+        };
+    }
+    Ok(())
+}
+
+pub(crate) fn record_frame_stall(
+    inner: &DaemonInner,
+    stall_ms: u64,
+    event_type: &str,
+    operation: &str,
+) {
+    eprintln!(
+        "staged: closing stalled {operation} connection after {stall_ms}ms without write progress"
+    );
+    let event = EventV2::new(
+        inner.now(),
+        0,
+        event_type,
+        EventCategoryV2::System,
+        format!("closed {operation} connection after {stall_ms}ms without write progress"),
     )
+    .with_ok(false)
+    .with_action(Some(String::from("write_stalled")))
+    .with_data(json!({
+        "operation": operation,
+        "stall_ms": stall_ms,
+    }));
+    if let Err(error) = inner.emit_event(event) {
+        eprintln!(
+            "staged: failed to record frame stall event for {operation}: {}",
+            error.message
+        );
+    }
+}
+
+fn write_subscriber_frame(
+    inner: &DaemonInner,
+    stream: &mut UnixStream,
+    frame: &Value,
+    stall_ms: u64,
+) -> bool {
+    match write_frame_stalled(stream, frame, Duration::from_millis(stall_ms)) {
+        Ok(()) => true,
+        Err(FrameWriteFailure::Stalled) => {
+            record_frame_stall(
+                inner,
+                stall_ms,
+                "daemon.subscriber_write_stalled",
+                "events.subscribe",
+            );
+            false
+        }
+        Err(FrameWriteFailure::Io(error)) => {
+            stage_core::error::best_effort::<(), String>(
+                Err(format!("daemon subscriber frame write: {error}")),
+                "daemon.subscriber_frame_write",
+            );
+            false
+        }
+    }
+}
+
+fn write_terminal_frame_best_effort(
+    inner: &DaemonInner,
+    stream: &mut UnixStream,
+    frame: &Value,
+    stall_ms: u64,
+) {
+    let result = write_frame_stalled(stream, frame, Duration::from_millis(stall_ms));
+    if matches!(&result, Err(FrameWriteFailure::Stalled)) {
+        record_frame_stall(
+            inner,
+            stall_ms,
+            "daemon.subscriber_write_stalled",
+            "events.subscribe",
+        );
+    }
+    stage_core::error::best_effort(result, "daemon.terminal_frame_write");
+}
+
+fn write_event_frame(
+    inner: &DaemonInner,
+    stream: &mut UnixStream,
+    event: &EventV2,
+    stall_ms: u64,
+) -> bool {
+    let value = serde_json::to_value(event).unwrap_or(Value::Null);
+    let frame = json!({"type": "event", "seq": event.seq, "event": value});
+    write_subscriber_frame(inner, stream, &frame, stall_ms)
+}
+
+fn send_subscription_end(
+    inner: &DaemonInner,
+    stream: &mut UnixStream,
+    last_sent: u64,
+    stall_ms: u64,
+) {
+    let frame = json!({"type": "end", "next_seq": last_sent});
+    write_terminal_frame_best_effort(inner, stream, &frame, stall_ms);
 }
 
 fn send_subscription_error(
@@ -4991,7 +5129,7 @@ fn send_subscription_error(
     stream: &mut UnixStream,
     request: &RpcRequest,
     error: StageError,
-    deadline: Instant,
+    stall_ms: u64,
 ) {
     let mut envelope: ErrorEnvelope = inner.failure_envelope(
         "events.subscribe",
@@ -5016,7 +5154,7 @@ fn send_subscription_error(
             object.insert(String::from("retry_after_ms"), retry);
         }
     }
-    let _ = write_frame_until(stream, &frame, deadline);
+    write_terminal_frame_best_effort(inner, stream, &frame, stall_ms);
 }
 
 fn handle_evidence_list(
@@ -5369,7 +5507,6 @@ fn handle_approvals_request(
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
     use stage_core::evidence_v2::BackendIdentity;

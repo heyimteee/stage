@@ -1,8 +1,9 @@
 #![forbid(unsafe_code)]
-#![allow(clippy::result_large_err)]
 
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use stage_core::error::{ErrorCode, Phase, RunContext, StageError};
@@ -338,12 +339,14 @@ impl ViewerDriver for FakeViewer {
             })
         })?;
         let driver_dir = ctx.run_root.join("driver");
-        fs::create_dir_all(&driver_dir).map_err(|error| {
-            fake_error(
+        stage_platform::store::ensure_private_dir(&driver_dir).map_err(|error| {
+            let mut mapped = fake_error(
                 ErrorCode::HostIoError,
                 Phase::Viewer,
-                format!("create fake driver directory: {error}"),
-            )
+                format!("create fake driver directory: {}", error.message),
+            );
+            mapped.durable_write = error.durable_write.clone();
+            mapped
         })?;
         let token_path = driver_dir.join("token");
         fs::write(&token_path, "fake-driver-token\n").map_err(|error| {
@@ -1182,4 +1185,42 @@ pub fn cleanup_temp_root(root: &std::path::Path) {
     }
     make_writable(root);
     stage_core::error::best_effort(std::fs::remove_dir_all(root), "testkit.cleanup_remove_root");
+}
+
+/// RAII test-root owner that removes the root on drop and optionally tracks leaks.
+pub struct TempRootGuard {
+    path: PathBuf,
+    tracker: Option<Arc<AtomicUsize>>,
+}
+
+impl TempRootGuard {
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self {
+            path: path.into(),
+            tracker: None,
+        }
+    }
+
+    pub fn tracked(path: impl Into<PathBuf>, tracker: Arc<AtomicUsize>) -> Self {
+        tracker.fetch_add(1, Ordering::SeqCst);
+        Self {
+            path: path.into(),
+            tracker: Some(tracker),
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempRootGuard {
+    fn drop(&mut self) {
+        cleanup_temp_root(&self.path);
+        if !self.path.exists() {
+            if let Some(tracker) = &self.tracker {
+                tracker.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+    }
 }

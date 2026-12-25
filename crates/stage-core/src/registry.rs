@@ -101,11 +101,6 @@ fn read_stages(path: &Path) -> Result<Vec<StageRecord>> {
 }
 
 fn write_stages(path: &Path, stages: &[StageRecord]) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-        }
-    }
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_nanos())

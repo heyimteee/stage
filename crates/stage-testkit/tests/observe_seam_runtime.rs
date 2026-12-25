@@ -1,25 +1,20 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-#![allow(clippy::result_large_err)]
+#![cfg_attr(
+    test,
+    expect(
+        clippy::unwrap_used,
+        reason = "integration test helpers unwrap observation fixtures and temp roots"
+    )
+)]
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use stage_core::durable;
 use stage_platform::{store, unix};
 
-fn temp_root(name: &str) -> PathBuf {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let root = std::env::temp_dir().join(format!(
-        "stage-observe-seam-{name}-{}-{nanos}",
-        std::process::id()
-    ));
-    fs::create_dir_all(&root).unwrap();
-    root
+fn temp_root(_name: &str) -> stage_test_support::ShortTempRoot {
+    stage_test_support::short_temp_root().unwrap()
 }
 
 fn boundaries<T>(body: impl FnOnce() -> T) -> (T, Vec<String>) {
@@ -53,7 +48,10 @@ fn every_public_durable_primitive_observes_once_per_successful_write() {
     fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
     let parent = root.join("existing");
     fs::create_dir_all(&parent).unwrap();
-    fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+    }
 
     let new_dir = root.join("new-private");
     let (_, observed) = boundaries(|| store::ensure_private_dir(&new_dir).unwrap());

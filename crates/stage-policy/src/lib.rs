@@ -146,6 +146,12 @@ pub const RULES: &[Rule] = &[
         matcher: rule_durable_writes,
     },
     Rule {
+        id: "private-dir-creation",
+        description: "product src may create directories only through the store private-dir primitive",
+        include_policy_crate: false,
+        matcher: rule_private_dir_creation,
+    },
+    Rule {
         id: "simulated-production",
         description: "production crates must not construct simulated observations",
         include_policy_crate: false,
@@ -182,6 +188,30 @@ pub const RULES: &[Rule] = &[
         matcher: rule_durable_seam_state,
     },
     Rule {
+        id: "test-socket-timeouts",
+        description: "tests configure socket timeouts only in connect/accept helpers before any request or read",
+        include_policy_crate: false,
+        matcher: rule_test_socket_timeouts,
+    },
+    Rule {
+        id: "test-sleep-sync",
+        description: "tests must not use recv_timeout/recv_deadline waits or yield_now/spin_loop busy-spins as disguised sleeps",
+        include_policy_crate: false,
+        matcher: rule_test_sleep_sync,
+    },
+    Rule {
+        id: "test-subscription-clock",
+        description: "wait_ms/heartbeat_ms JSON literals below 2000 ms are only allowed in tests using the manual-clock harness",
+        include_policy_crate: false,
+        matcher: rule_test_subscription_clock,
+    },
+    Rule {
+        id: "test-runtime-dir",
+        description: "test code sets XDG_RUNTIME_DIR only from the shared short runtime-root helper output",
+        include_policy_crate: false,
+        matcher: rule_test_runtime_dir,
+    },
+    Rule {
         id: "workspace-lints",
         description: "every workspace crate uses [lints] workspace = true",
         include_policy_crate: true,
@@ -204,6 +234,12 @@ pub const RULES: &[Rule] = &[
         description: "product source must not expose pub fn ...for_tests or #[doc(hidden)] trust/verification bypass seams",
         include_policy_crate: false,
         matcher: rule_production_test_seams,
+    },
+    Rule {
+        id: "expect-ratchet",
+        description: "lint expectation attributes are ratchet-only and must not grow",
+        include_policy_crate: true,
+        matcher: rule_expect_ratchet,
     },
 ];
 
@@ -384,6 +420,7 @@ static RE_OS_SYSTEM: OnceLock<Option<Regex>> = OnceLock::new();
 static RE_FORMAT: OnceLock<Option<Regex>> = OnceLock::new();
 static RE_BUNDLE: OnceLock<Option<Regex>> = OnceLock::new();
 static RE_GLANCE: OnceLock<Option<Regex>> = OnceLock::new();
+static RE_WAIT_LITERAL: OnceLock<Option<Regex>> = OnceLock::new();
 
 pub fn match_email(text: &str) -> Vec<String> {
     let Some(re) = static_regex(&RE_EMAIL, r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
@@ -742,6 +779,18 @@ fn parse_string_literal(text: &str, mut index: usize) -> Option<String> {
     None
 }
 
+/// A leading command word only counts as shell when it is used like a command: the literal is
+/// a bare command, spans lines or chains commands, or its next token is a flag, placeholder,
+/// path, variable or quote. Prose such as "set permissions on {path}" is not a script.
+fn has_shell_operand(trimmed: &str, first: &str) -> bool {
+    let rest = &trimmed[first.len()..];
+    if rest.is_empty() || rest.starts_with([';', '|', '&']) || trimmed.contains(['\n', ';']) {
+        return true;
+    }
+    let operand = rest.trim_start();
+    operand.is_empty() || operand.starts_with(['-', '{', '/', '$', '"', '\'', '~', '.'])
+}
+
 fn is_remote_script_literal(literal: &str) -> bool {
     const STRONG: &[&str] = &[
         "$HOME",
@@ -793,7 +842,7 @@ fn is_remote_script_literal(literal: &str) -> bool {
         "python",
         "python3",
     ];
-    COMMANDS.contains(&first)
+    (COMMANDS.contains(&first) && has_shell_operand(trimmed, first))
         || (first == "export" && literal.contains('='))
         || first.starts_with("STAGE_UID=")
         || (first.starts_with("P=") || first.starts_with("g=") || first.starts_with("t="))
@@ -1673,6 +1722,7 @@ fn rule_durable_writes(_repo: &Repo, file: &RepoFile) -> Vec<String> {
     if !file.path.starts_with("crates/")
         || !file.path.contains("/src/")
         || file.path.starts_with("crates/stage-testkit/")
+        || file.path.starts_with("crates/stage-test-support/")
     {
         return Vec::new();
     }
@@ -1680,18 +1730,15 @@ fn rule_durable_writes(_repo: &Repo, file: &RepoFile) -> Vec<String> {
         Ok(parsed) => parsed,
         Err(_) => return vec![String::from("parse-error")],
     };
-    let mut aliases = BTreeMap::new();
-    let mut glob_imports = BTreeSet::new();
+    let mut scope = AliasScope::default();
     for item in &parsed.items {
         if let syn::Item::Use(item_use) = item {
-            collect_use_aliases("", &item_use.tree, &mut aliases);
-            collect_use_globs("", &item_use.tree, &mut glob_imports);
+            scope.record_use_tree(&item_use.tree);
         }
     }
     let primitives = declared_durable_primitives(&parsed);
     let mut visitor = DurableWriteVisitor {
-        aliases,
-        glob_imports,
+        scopes: vec![scope],
         file_path: file.path.clone(),
         primitives,
         function: Vec::new(),
@@ -1762,6 +1809,113 @@ fn collect_use_aliases(prefix: &str, tree: &syn::UseTree, out: &mut BTreeMap<Str
             }
         }
     }
+}
+
+#[derive(Default, Clone)]
+struct AliasScope {
+    aliases: BTreeMap<String, String>,
+    glob_imports: BTreeSet<String>,
+}
+
+impl AliasScope {
+    fn record_use_tree(&mut self, tree: &syn::UseTree) {
+        collect_use_aliases("", tree, &mut self.aliases);
+        collect_use_globs("", tree, &mut self.glob_imports);
+    }
+}
+
+/// Resolve a path through lexical `use` aliases (outer-to-inner scopes) and the glob imports
+/// understood by the policy rules. Shared by durable-writes and private-dir-creation.
+fn resolve_scoped_path(scopes: &[AliasScope], path: &syn::Path) -> Vec<String> {
+    let mut parts: Vec<String> = path
+        .segments
+        .iter()
+        .map(|segment| segment.ident.to_string())
+        .collect();
+    for _ in 0..8 {
+        let Some(first) = parts.first().cloned() else {
+            break;
+        };
+        let Some(full) = scopes
+            .iter()
+            .rev()
+            .find_map(|scope| scope.aliases.get(&first))
+        else {
+            break;
+        };
+        let mut next: Vec<String> = full.split("::").map(str::to_owned).collect();
+        next.extend(parts.iter().skip(1).cloned());
+        if next == parts {
+            break;
+        }
+        parts = next;
+    }
+    let Some(first) = parts.first().cloned() else {
+        return parts;
+    };
+    if parts.len() == 1 {
+        if let Some(prefix) = scopes
+            .iter()
+            .rev()
+            .flat_map(|scope| {
+                scope.glob_imports.iter().filter(|prefix| {
+                    matches!(
+                        prefix.as_str(),
+                        "std::fs"
+                            | "std::fs::File"
+                            | "std::fs::OpenOptions"
+                            | "tokio::fs"
+                            | "std::io"
+                    )
+                })
+            })
+            .next()
+        {
+            return format!("{prefix}::{first}")
+                .split("::")
+                .map(str::to_owned)
+                .collect();
+        }
+    } else if scopes
+        .iter()
+        .rev()
+        .any(|scope| scope.glob_imports.contains("std::fs"))
+        && matches!(
+            first.as_str(),
+            "File"
+                | "OpenOptions"
+                | "write"
+                | "create"
+                | "rename"
+                | "remove_file"
+                | "remove_dir"
+                | "remove_dir_all"
+                | "copy"
+                | "hard_link"
+                | "symlink"
+                | "set_permissions"
+                | "create_dir"
+                | "create_dir_all"
+        )
+    {
+        let rest = parts.join("::");
+        parts = format!("std::fs::{rest}")
+            .split("::")
+            .map(str::to_owned)
+            .collect();
+    } else if scopes
+        .iter()
+        .rev()
+        .any(|scope| scope.glob_imports.contains("std::io"))
+        && first == "Write"
+    {
+        let rest = parts.join("::");
+        parts = format!("std::io::{rest}")
+            .split("::")
+            .map(str::to_owned)
+            .collect();
+    }
+    parts
 }
 
 pub fn durable_primitives(repo: &Repo) -> BTreeSet<(String, String)> {
@@ -1879,8 +2033,7 @@ pub fn durable_primitive_functions(parsed: &syn::File) -> BTreeSet<String> {
 }
 
 struct DurableWriteVisitor {
-    aliases: BTreeMap<String, String>,
-    glob_imports: BTreeSet<String>,
+    scopes: Vec<AliasScope>,
     file_path: String,
     primitives: BTreeSet<String>,
     function: Vec<String>,
@@ -1891,71 +2044,7 @@ struct DurableWriteVisitor {
 
 impl DurableWriteVisitor {
     fn resolve(&self, path: &syn::Path) -> String {
-        let mut parts: Vec<String> = path
-            .segments
-            .iter()
-            .map(|segment| segment.ident.to_string())
-            .collect();
-        if let Some(first) = parts.first() {
-            if let Some(full) = self.aliases.get(first) {
-                let rest = parts[1..].join("::");
-                parts = if rest.is_empty() {
-                    full.split("::").map(str::to_owned).collect()
-                } else {
-                    format!("{full}::{rest}")
-                        .split("::")
-                        .map(str::to_owned)
-                        .collect()
-                };
-            } else if parts.len() == 1 {
-                if let Some(prefix) = self.glob_imports.iter().find(|prefix| {
-                    matches!(
-                        prefix.as_str(),
-                        "std::fs"
-                            | "std::fs::File"
-                            | "std::fs::OpenOptions"
-                            | "tokio::fs"
-                            | "std::io"
-                    )
-                }) {
-                    parts = format!("{prefix}::{first}")
-                        .split("::")
-                        .map(str::to_owned)
-                        .collect();
-                }
-            } else if self.glob_imports.contains("std::fs")
-                && matches!(
-                    first.as_str(),
-                    "File"
-                        | "OpenOptions"
-                        | "write"
-                        | "create"
-                        | "rename"
-                        | "remove_file"
-                        | "remove_dir"
-                        | "remove_dir_all"
-                        | "copy"
-                        | "hard_link"
-                        | "symlink"
-                        | "set_permissions"
-                        | "create_dir"
-                        | "create_dir_all"
-                )
-            {
-                let rest = parts.join("::");
-                parts = format!("std::fs::{rest}")
-                    .split("::")
-                    .map(str::to_owned)
-                    .collect();
-            } else if self.glob_imports.contains("std::io") && first == "Write" {
-                let rest = parts.join("::");
-                parts = format!("std::io::{rest}")
-                    .split("::")
-                    .map(str::to_owned)
-                    .collect();
-            }
-        }
-        parts.join("::")
+        resolve_scoped_path(&self.scopes, path).join("::")
     }
 
     fn record(&mut self, pattern: &str) {
@@ -2115,8 +2204,9 @@ impl DurableWriteVisitor {
 
 impl<'ast> syn::visit::Visit<'ast> for DurableWriteVisitor {
     fn visit_item_use(&mut self, node: &'ast syn::ItemUse) {
-        collect_use_aliases("", &node.tree, &mut self.aliases);
-        collect_use_globs("", &node.tree, &mut self.glob_imports);
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.record_use_tree(&node.tree);
+        }
         syn::visit::visit_item_use(self, node);
     }
 
@@ -2386,6 +2476,272 @@ fn rule_simulated_backend_claims(_repo: &Repo, file: &RepoFile) -> Vec<String> {
     };
     syn::visit::Visit::visit_file(&mut finder, &parsed);
     findings.into_iter().collect()
+}
+
+fn rule_private_dir_creation(_repo: &Repo, file: &RepoFile) -> Vec<String> {
+    if !file.path.starts_with("crates/")
+        || !file.path.contains("/src/")
+        || file.path == "crates/stage-platform/src/store.rs"
+        || file.path.starts_with("crates/stage-test-support/")
+    {
+        return Vec::new();
+    }
+    let Ok(parsed) = syn::parse_file(&file.text) else {
+        return vec![String::from("parse-error")];
+    };
+    fn cfg_meta_is_test_only(attr: &syn::Attribute) -> bool {
+        if !attr.path().is_ident("cfg") {
+            return false;
+        }
+        fn requires_test_only(meta: &syn::Meta) -> bool {
+            match meta {
+                syn::Meta::Path(path) => path.is_ident("test"),
+                syn::Meta::NameValue(name_value) if name_value.path.is_ident("feature") => {
+                    matches!(
+                        &name_value.value,
+                        syn::Expr::Lit(syn::ExprLit {
+                            lit: syn::Lit::Str(text),
+                            ..
+                        }) if text.value() == "fault-injection"
+                    )
+                }
+                syn::Meta::List(list) if list.path.is_ident("any") => list
+                    .parse_args_with(
+                        syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+                    )
+                    .map(|metas| !metas.is_empty() && metas.iter().all(requires_test_only))
+                    .unwrap_or(false),
+                syn::Meta::List(list) if list.path.is_ident("all") => list
+                    .parse_args_with(
+                        syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+                    )
+                    .map(|metas| metas.iter().any(requires_test_only))
+                    .unwrap_or(false),
+                _ => false,
+            }
+        }
+        attr.parse_args::<syn::Meta>()
+            .map(|meta| requires_test_only(&meta))
+            .unwrap_or(false)
+    }
+    fn attrs_are_test_only(attrs: &[syn::Attribute]) -> bool {
+        attrs
+            .iter()
+            .any(|attr| attr.path().is_ident("test") || cfg_meta_is_test_only(attr))
+    }
+    fn type_path(ty: &syn::Type) -> Option<&syn::Path> {
+        match ty {
+            syn::Type::Path(path) => Some(&path.path),
+            syn::Type::Reference(reference) => type_path(&reference.elem),
+            syn::Type::Group(group) => type_path(&group.elem),
+            syn::Type::Paren(paren) => type_path(&paren.elem),
+            _ => None,
+        }
+    }
+    fn scan_macro_tokens(tokens: proc_macro2::TokenStream, findings: &mut BTreeSet<String>) {
+        for token in tokens {
+            match token {
+                proc_macro2::TokenTree::Ident(ident) => {
+                    let text = ident.to_string();
+                    if text == "DirBuilder" {
+                        findings.insert(String::from("DirBuilder"));
+                    }
+                    if matches!(text.as_str(), "create_dir" | "create_dir_all")
+                        || text.starts_with("mkdir")
+                    {
+                        findings.insert(format!("dir-creation:{text}"));
+                    }
+                }
+                proc_macro2::TokenTree::Group(group) => {
+                    scan_macro_tokens(group.stream(), findings);
+                }
+                _ => {}
+            }
+        }
+    }
+    struct Visitor {
+        scopes: Vec<AliasScope>,
+        findings: BTreeSet<String>,
+    }
+    impl Visitor {
+        fn push_scope(&mut self) {
+            self.scopes.push(AliasScope::default());
+        }
+        fn pop_scope(&mut self) {
+            self.scopes.pop();
+        }
+        fn record_use(&mut self, tree: &syn::UseTree) {
+            if let Some(scope) = self.scopes.last_mut() {
+                scope.record_use_tree(tree);
+            }
+        }
+        fn record_type_alias(&mut self, item: &syn::ItemType) {
+            let Some(path) = type_path(&item.ty) else {
+                return;
+            };
+            let resolved = resolve_scoped_path(&self.scopes, path).join("::");
+            if let Some(scope) = self.scopes.last_mut() {
+                scope.aliases.insert(item.ident.to_string(), resolved);
+            }
+        }
+        fn collect_scope_items(&mut self, items: &[syn::Item]) {
+            let items: Vec<&syn::Item> = items
+                .iter()
+                .filter(|item| match item {
+                    syn::Item::Use(item_use) => !attrs_are_test_only(&item_use.attrs),
+                    syn::Item::Type(item_type) => !attrs_are_test_only(&item_type.attrs),
+                    _ => false,
+                })
+                .collect();
+            for item in &items {
+                if let syn::Item::Use(item_use) = item {
+                    self.record_use(&item_use.tree);
+                }
+            }
+            for item in &items {
+                if let syn::Item::Type(item_type) = item {
+                    self.record_type_alias(item_type);
+                }
+            }
+        }
+        fn collect_block_items(&mut self, block: &syn::Block) {
+            let items: Vec<&syn::Item> = block
+                .stmts
+                .iter()
+                .filter_map(|statement| match statement {
+                    syn::Stmt::Item(item) => Some(item),
+                    _ => None,
+                })
+                .filter(|item| match item {
+                    syn::Item::Use(item_use) => !attrs_are_test_only(&item_use.attrs),
+                    syn::Item::Type(item_type) => !attrs_are_test_only(&item_type.attrs),
+                    _ => false,
+                })
+                .collect();
+            for item in &items {
+                if let syn::Item::Use(item_use) = item {
+                    self.record_use(&item_use.tree);
+                }
+            }
+            for item in &items {
+                if let syn::Item::Type(item_type) = item {
+                    self.record_type_alias(item_type);
+                }
+            }
+        }
+        fn record_path(&mut self, path: &syn::Path) {
+            let segments = resolve_scoped_path(&self.scopes, path);
+            if segments.iter().any(|segment| segment == "DirBuilder") {
+                self.findings.insert(String::from("DirBuilder"));
+            }
+            if let Some(last) = segments.last() {
+                if matches!(last.as_str(), "create_dir" | "create_dir_all")
+                    || last.starts_with("mkdir")
+                {
+                    self.findings.insert(format!("dir-creation:{last}"));
+                }
+            }
+        }
+    }
+    impl<'ast> syn::visit::Visit<'ast> for Visitor {
+        fn visit_file(&mut self, node: &'ast syn::File) {
+            self.push_scope();
+            self.collect_scope_items(&node.items);
+            syn::visit::visit_file(self, node);
+            self.pop_scope();
+        }
+        fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
+            if attrs_are_test_only(&node.attrs) {
+                return;
+            }
+            self.push_scope();
+            if let Some((_, items)) = &node.content {
+                self.collect_scope_items(items);
+            }
+            syn::visit::visit_item_mod(self, node);
+            self.pop_scope();
+        }
+        fn visit_block(&mut self, node: &'ast syn::Block) {
+            self.push_scope();
+            self.collect_block_items(node);
+            syn::visit::visit_block(self, node);
+            self.pop_scope();
+        }
+        fn visit_item_fn(&mut self, node: &'ast syn::ItemFn) {
+            if attrs_are_test_only(&node.attrs) {
+                return;
+            }
+            syn::visit::visit_item_fn(self, node);
+        }
+        fn visit_impl_item_fn(&mut self, node: &'ast syn::ImplItemFn) {
+            if attrs_are_test_only(&node.attrs) {
+                return;
+            }
+            syn::visit::visit_impl_item_fn(self, node);
+        }
+        fn visit_trait_item_fn(&mut self, node: &'ast syn::TraitItemFn) {
+            if attrs_are_test_only(&node.attrs) {
+                return;
+            }
+            syn::visit::visit_trait_item_fn(self, node);
+        }
+        fn visit_item_use(&mut self, node: &'ast syn::ItemUse) {
+            if attrs_are_test_only(&node.attrs) {
+                return;
+            }
+            self.record_use(&node.tree);
+            syn::visit::visit_item_use(self, node);
+        }
+        fn visit_item_type(&mut self, node: &'ast syn::ItemType) {
+            if attrs_are_test_only(&node.attrs) {
+                return;
+            }
+            self.record_type_alias(node);
+            syn::visit::visit_item_type(self, node);
+        }
+        fn visit_item_const(&mut self, node: &'ast syn::ItemConst) {
+            if attrs_are_test_only(&node.attrs) {
+                return;
+            }
+            syn::visit::visit_item_const(self, node);
+        }
+        fn visit_item_static(&mut self, node: &'ast syn::ItemStatic) {
+            if attrs_are_test_only(&node.attrs) {
+                return;
+            }
+            syn::visit::visit_item_static(self, node);
+        }
+        fn visit_path(&mut self, node: &'ast syn::Path) {
+            self.record_path(node);
+            syn::visit::visit_path(self, node);
+        }
+        fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
+            let method = node.method.to_string();
+            if matches!(method.as_str(), "create_dir" | "create_dir_all")
+                || method.starts_with("mkdir")
+            {
+                self.findings.insert(format!("dir-creation:{method}"));
+            }
+            syn::visit::visit_expr_method_call(self, node);
+        }
+        fn visit_macro(&mut self, node: &'ast syn::Macro) {
+            scan_macro_tokens(node.tokens.clone(), &mut self.findings);
+            syn::visit::visit_macro(self, node);
+        }
+        fn visit_item_macro(&mut self, node: &'ast syn::ItemMacro) {
+            if attrs_are_test_only(&node.attrs) {
+                return;
+            }
+            scan_macro_tokens(node.mac.tokens.clone(), &mut self.findings);
+            syn::visit::visit_item_macro(self, node);
+        }
+    }
+    let mut visitor = Visitor {
+        scopes: Vec::new(),
+        findings: BTreeSet::new(),
+    };
+    syn::visit::Visit::visit_file(&mut visitor, &parsed);
+    visitor.findings.into_iter().collect()
 }
 
 fn rule_simulated_production(_repo: &Repo, file: &RepoFile) -> Vec<String> {
@@ -2816,11 +3172,36 @@ fn rule_durable_seam_state(_repo: &Repo, file: &RepoFile) -> Vec<String> {
         if !attr.path().is_ident("cfg") {
             return false;
         }
-        let syn::Meta::List(list) = &attr.meta else {
-            return false;
-        };
-        let tokens = list.tokens.to_string();
-        tokens.contains("fault-injection") || (tokens.contains("test") && !tokens.contains("not"))
+        fn requires_test_only(meta: &syn::Meta) -> bool {
+            match meta {
+                syn::Meta::Path(path) => path.is_ident("test"),
+                syn::Meta::NameValue(name_value) if name_value.path.is_ident("feature") => {
+                    matches!(
+                        &name_value.value,
+                        syn::Expr::Lit(syn::ExprLit {
+                            lit: syn::Lit::Str(text),
+                            ..
+                        }) if text.value() == "fault-injection"
+                    )
+                }
+                syn::Meta::List(list) if list.path.is_ident("any") => list
+                    .parse_args_with(
+                        syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+                    )
+                    .map(|metas| !metas.is_empty() && metas.iter().all(requires_test_only))
+                    .unwrap_or(false),
+                syn::Meta::List(list) if list.path.is_ident("all") => list
+                    .parse_args_with(
+                        syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+                    )
+                    .map(|metas| metas.iter().any(requires_test_only))
+                    .unwrap_or(false),
+                _ => false,
+            }
+        }
+        attr.parse_args::<syn::Meta>()
+            .map(|meta| requires_test_only(&meta))
+            .unwrap_or(false)
     }
     fn attrs_are_test_only(attrs: &[syn::Attribute]) -> bool {
         attrs.iter().any(cfg_meta_is_test_only)
@@ -2878,6 +3259,37 @@ fn rule_durable_seam_state(_repo: &Repo, file: &RepoFile) -> Vec<String> {
     };
     if file.path == "crates/stage-core/src/durable.rs" {
         let mut findings = BTreeSet::new();
+        struct BodyRefs<'a> {
+            findings: &'a mut BTreeSet<String>,
+        }
+        impl<'ast> syn::visit::Visit<'ast> for BodyRefs<'_> {
+            fn visit_path(&mut self, node: &'ast syn::Path) {
+                let segments: Vec<String> = node
+                    .segments
+                    .iter()
+                    .map(|segment| segment.ident.to_string())
+                    .collect();
+                if segments.iter().any(|segment| segment == "seam") {
+                    self.findings
+                        .insert(String::from("durable-seam-state:seam"));
+                }
+                if let Some(last) = segments.last() {
+                    if is_seam_name(last) {
+                        self.findings.insert(format!("durable-seam-state:{last}"));
+                    }
+                    if last.starts_with("take_")
+                        && (segments.iter().any(|segment| segment == "durable")
+                            || matches!(
+                                last.as_str(),
+                                "take_failure" | "take_unconsumed_finalizer_allowed"
+                            ))
+                    {
+                        self.findings.insert(format!("durable-seam-state:{last}"));
+                    }
+                }
+                syn::visit::visit_path(self, node);
+            }
+        }
         fn inspect_items(
             items: &[syn::Item],
             test_only_scope: bool,
@@ -2896,7 +3308,16 @@ fn rule_durable_seam_state(_repo: &Repo, file: &RepoFile) -> Vec<String> {
                     }
                     syn::Item::Fn(function) => {
                         let test_only = test_only_scope || attrs_are_test_only(&function.attrs);
-                        if test_only || !is_public(&function.vis) {
+                        if test_only {
+                            continue;
+                        }
+                        {
+                            let mut refs = BodyRefs {
+                                findings: &mut *findings,
+                            };
+                            syn::visit::Visit::visit_block(&mut refs, &function.block);
+                        }
+                        if !is_public(&function.vis) {
                             continue;
                         }
                         let name = function.sig.ident.to_string();
@@ -2910,6 +3331,69 @@ fn rule_durable_seam_state(_repo: &Repo, file: &RepoFile) -> Vec<String> {
                             || returns_state
                         {
                             findings.insert(format!("durable-seam-api:{name}"));
+                        }
+                    }
+                    syn::Item::Impl(item_impl) => {
+                        if test_only_scope || attrs_are_test_only(&item_impl.attrs) {
+                            continue;
+                        }
+                        for impl_item in &item_impl.items {
+                            if let syn::ImplItem::Fn(method) = impl_item {
+                                if attrs_are_test_only(&method.attrs) {
+                                    continue;
+                                }
+                                {
+                                    let mut refs = BodyRefs {
+                                        findings: &mut *findings,
+                                    };
+                                    syn::visit::Visit::visit_block(&mut refs, &method.block);
+                                }
+                                if !is_public(&method.vis) {
+                                    continue;
+                                }
+                                let name = method.sig.ident.to_string();
+                                let returns_state = match &method.sig.output {
+                                    syn::ReturnType::Default => false,
+                                    syn::ReturnType::Type(_, ty) => type_mentions_seam_state(ty),
+                                };
+                                if is_seam_name(&name)
+                                    || name.starts_with("take_")
+                                    || name.contains("seam")
+                                    || returns_state
+                                {
+                                    findings.insert(format!("durable-seam-api:{name}"));
+                                }
+                            }
+                        }
+                    }
+                    syn::Item::Trait(item_trait) => {
+                        if test_only_scope || attrs_are_test_only(&item_trait.attrs) {
+                            continue;
+                        }
+                        for trait_item in &item_trait.items {
+                            if let syn::TraitItem::Fn(method) = trait_item {
+                                if attrs_are_test_only(&method.attrs) {
+                                    continue;
+                                }
+                                if let Some(block) = &method.default {
+                                    let mut refs = BodyRefs {
+                                        findings: &mut *findings,
+                                    };
+                                    syn::visit::Visit::visit_block(&mut refs, block);
+                                }
+                                let name = method.sig.ident.to_string();
+                                let returns_state = match &method.sig.output {
+                                    syn::ReturnType::Default => false,
+                                    syn::ReturnType::Type(_, ty) => type_mentions_seam_state(ty),
+                                };
+                                if is_seam_name(&name)
+                                    || name.starts_with("take_")
+                                    || name.contains("seam")
+                                    || returns_state
+                                {
+                                    findings.insert(format!("durable-seam-api:{name}"));
+                                }
+                            }
                         }
                     }
                     syn::Item::Use(item_use) => {
@@ -3004,8 +3488,491 @@ fn rule_durable_seam_state(_repo: &Repo, file: &RepoFile) -> Vec<String> {
     finder.findings.into_iter().collect()
 }
 
+fn test_file_scope(path: &str) -> Option<bool> {
+    if !path.starts_with("crates/") || !path.ends_with(".rs") {
+        return None;
+    }
+    let mut parts = path.split('/');
+    let _ = parts.next();
+    let _ = parts.next();
+    match parts.next() {
+        Some("tests") => Some(true),
+        Some("src") => Some(false),
+        _ => None,
+    }
+}
+
+fn meta_marks_test(meta: &syn::Meta) -> bool {
+    match meta {
+        syn::Meta::Path(path) => path.is_ident("test"),
+        syn::Meta::List(list) if list.path.is_ident("any") || list.path.is_ident("all") => list
+            .parse_args_with(
+                syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+            )
+            .map(|metas| metas.iter().any(meta_marks_test))
+            .unwrap_or(false),
+        _ => false,
+    }
+}
+
+fn attrs_mark_test(attrs: &[syn::Attribute]) -> bool {
+    attrs.iter().any(|attr| {
+        if attr.path().is_ident("test") {
+            return true;
+        }
+        if attr.path().is_ident("cfg") {
+            return attr
+                .parse_args::<syn::Meta>()
+                .map(|meta| meta_marks_test(&meta))
+                .unwrap_or(false);
+        }
+        false
+    })
+}
+
+fn shared_socket_helper(name: &str) -> bool {
+    matches!(name, "connect" | "accept")
+        || name.starts_with("connect_")
+        || name.starts_with("accept_")
+}
+
+fn no_test_helper(_name: &str) -> bool {
+    false
+}
+
+fn find_test_method_calls(
+    file: &RepoFile,
+    methods: &[&str],
+    allowed_helper: fn(&str) -> bool,
+) -> Vec<String> {
+    let Some(integration) = test_file_scope(&file.path) else {
+        return Vec::new();
+    };
+    if !methods.iter().any(|name| file.text.contains(name)) {
+        return Vec::new();
+    }
+    let Ok(parsed) = syn::parse_file(&file.text) else {
+        return vec![String::from("parse-error")];
+    };
+    struct Finder<'a> {
+        methods: &'a [&'a str],
+        findings: &'a mut BTreeSet<String>,
+    }
+    impl<'ast> syn::visit::Visit<'ast> for Finder<'_> {
+        fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
+            let name = node.method.to_string();
+            if self.methods.contains(&name.as_str()) {
+                self.findings.insert(name);
+            }
+            syn::visit::visit_expr_method_call(self, node);
+        }
+        fn visit_expr_call(&mut self, node: &'ast syn::ExprCall) {
+            if let syn::Expr::Path(path) = node.func.as_ref() {
+                if let Some(last) = path.path.segments.last() {
+                    let name = last.ident.to_string();
+                    if self.methods.contains(&name.as_str()) {
+                        self.findings.insert(name);
+                    }
+                }
+            }
+            syn::visit::visit_expr_call(self, node);
+        }
+    }
+    fn inspect_block(block: &syn::Block, methods: &[&str], findings: &mut BTreeSet<String>) {
+        let mut finder = Finder { methods, findings };
+        syn::visit::Visit::visit_block(&mut finder, block);
+    }
+    fn inspect_items(
+        items: &[syn::Item],
+        test_scope: bool,
+        methods: &[&str],
+        allowed_helper: fn(&str) -> bool,
+        findings: &mut BTreeSet<String>,
+    ) {
+        for item in items {
+            match item {
+                syn::Item::Mod(module) => {
+                    let child_test = test_scope || attrs_mark_test(&module.attrs);
+                    if let Some((_, items)) = &module.content {
+                        inspect_items(items, child_test, methods, allowed_helper, findings);
+                    }
+                }
+                syn::Item::Fn(function) => {
+                    let in_test = test_scope || attrs_mark_test(&function.attrs);
+                    let name = function.sig.ident.to_string();
+                    if in_test && !allowed_helper(&name) {
+                        inspect_block(&function.block, methods, findings);
+                    }
+                }
+                syn::Item::Impl(item_impl) => {
+                    let impl_test = test_scope || attrs_mark_test(&item_impl.attrs);
+                    for impl_item in &item_impl.items {
+                        if let syn::ImplItem::Fn(method) = impl_item {
+                            let in_test = impl_test || attrs_mark_test(&method.attrs);
+                            let name = method.sig.ident.to_string();
+                            if in_test && !allowed_helper(&name) {
+                                inspect_block(&method.block, methods, findings);
+                            }
+                        }
+                    }
+                }
+                syn::Item::Trait(item_trait) => {
+                    let trait_test = test_scope || attrs_mark_test(&item_trait.attrs);
+                    for trait_item in &item_trait.items {
+                        if let syn::TraitItem::Fn(method) = trait_item {
+                            let in_test = trait_test || attrs_mark_test(&method.attrs);
+                            let name = method.sig.ident.to_string();
+                            if in_test && !allowed_helper(&name) {
+                                if let Some(block) = &method.default {
+                                    inspect_block(block, methods, findings);
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut findings = BTreeSet::new();
+    inspect_items(
+        &parsed.items,
+        integration,
+        methods,
+        allowed_helper,
+        &mut findings,
+    );
+    findings.into_iter().collect()
+}
+
+fn rule_test_socket_timeouts(_repo: &Repo, file: &RepoFile) -> Vec<String> {
+    find_test_method_calls(
+        file,
+        &["set_read_timeout", "set_write_timeout"],
+        shared_socket_helper,
+    )
+}
+
+fn rule_test_sleep_sync(_repo: &Repo, file: &RepoFile) -> Vec<String> {
+    find_test_method_calls(
+        file,
+        &["recv_timeout", "recv_deadline", "yield_now", "spin_loop"],
+        no_test_helper,
+    )
+}
+
+fn runtime_helper_output(expr: &syn::Expr) -> bool {
+    match expr {
+        syn::Expr::MethodCall(call) => call.method == "runtime_dir",
+        syn::Expr::Call(call) => {
+            let syn::Expr::Path(path) = call.func.as_ref() else {
+                return false;
+            };
+            path.path
+                .segments
+                .last()
+                .is_some_and(|segment| matches!(segment.ident.to_string().as_str(), "runtime_dir"))
+        }
+        syn::Expr::Reference(reference) => runtime_helper_output(&reference.expr),
+        syn::Expr::Group(group) => runtime_helper_output(&group.expr),
+        syn::Expr::Paren(paren) => runtime_helper_output(&paren.expr),
+        syn::Expr::Try(try_expr) => runtime_helper_output(&try_expr.expr),
+        _ => false,
+    }
+}
+
+fn runtime_dir_literal(expr: &syn::Expr) -> bool {
+    match expr {
+        syn::Expr::Lit(syn::ExprLit {
+            lit: syn::Lit::Str(text),
+            ..
+        }) => text.value() == "XDG_RUNTIME_DIR",
+        syn::Expr::Reference(reference) => runtime_dir_literal(&reference.expr),
+        syn::Expr::Group(group) => runtime_dir_literal(&group.expr),
+        syn::Expr::Paren(paren) => runtime_dir_literal(&paren.expr),
+        _ => false,
+    }
+}
+
+fn block_uses_manual_clock(block: &syn::Block) -> bool {
+    struct Finder {
+        found: bool,
+    }
+    impl<'ast> syn::visit::Visit<'ast> for Finder {
+        fn visit_expr_call(&mut self, node: &'ast syn::ExprCall) {
+            if let syn::Expr::Path(path) = node.func.as_ref() {
+                if path
+                    .path
+                    .segments
+                    .last()
+                    .is_some_and(|segment| segment.ident.to_string().contains("manual_clock"))
+                {
+                    self.found = true;
+                }
+            }
+            syn::visit::visit_expr_call(self, node);
+        }
+        fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
+            if node.method.to_string().contains("manual_clock") {
+                self.found = true;
+            }
+            syn::visit::visit_expr_method_call(self, node);
+        }
+    }
+    let mut finder = Finder { found: false };
+    syn::visit::Visit::visit_block(&mut finder, block);
+    finder.found
+}
+
+fn low_wait_json_literals(block: &syn::Block) -> BTreeSet<String> {
+    const MIN_REAL_WAIT_MS: u64 = 2000;
+    struct Finder {
+        findings: BTreeSet<String>,
+    }
+    impl<'ast> syn::visit::Visit<'ast> for Finder {
+        fn visit_expr_macro(&mut self, node: &'ast syn::ExprMacro) {
+            if node
+                .mac
+                .path
+                .segments
+                .last()
+                .is_some_and(|segment| segment.ident == "json")
+            {
+                let text = node.mac.tokens.to_string();
+                if let Some(re) = static_regex(
+                    &RE_WAIT_LITERAL,
+                    r#""(wait_ms|heartbeat_ms)"\s*:\s*([0-9][0-9_]*)"#,
+                ) {
+                    for captures in re.captures_iter(&text) {
+                        let key = &captures[1];
+                        let raw = captures[2].replace('_', "");
+                        if raw
+                            .parse::<u64>()
+                            .is_ok_and(|value| value < MIN_REAL_WAIT_MS)
+                        {
+                            self.findings.insert(format!("{key}<{MIN_REAL_WAIT_MS}"));
+                        }
+                    }
+                }
+            }
+            syn::visit::visit_expr_macro(self, node);
+        }
+    }
+    let mut finder = Finder {
+        findings: BTreeSet::new(),
+    };
+    syn::visit::Visit::visit_block(&mut finder, block);
+    finder.findings
+}
+
+fn rule_test_subscription_clock(_repo: &Repo, file: &RepoFile) -> Vec<String> {
+    let Some(integration) = test_file_scope(&file.path) else {
+        return Vec::new();
+    };
+    if !file.text.contains("wait_ms") && !file.text.contains("heartbeat_ms") {
+        return Vec::new();
+    }
+    let Ok(parsed) = syn::parse_file(&file.text) else {
+        return vec![String::from("parse-error")];
+    };
+    fn inspect_block(block: &syn::Block, findings: &mut BTreeSet<String>) {
+        let literals = low_wait_json_literals(block);
+        if !literals.is_empty() && !block_uses_manual_clock(block) {
+            findings.extend(literals);
+        }
+    }
+    fn inspect_items(items: &[syn::Item], test_scope: bool, findings: &mut BTreeSet<String>) {
+        for item in items {
+            match item {
+                syn::Item::Mod(module) => {
+                    let child_test = test_scope || attrs_mark_test(&module.attrs);
+                    if let Some((_, items)) = &module.content {
+                        inspect_items(items, child_test, findings);
+                    }
+                }
+                syn::Item::Fn(function) => {
+                    let in_test = test_scope || attrs_mark_test(&function.attrs);
+                    if in_test {
+                        inspect_block(&function.block, findings);
+                    }
+                }
+                syn::Item::Impl(item_impl) => {
+                    let impl_test = test_scope || attrs_mark_test(&item_impl.attrs);
+                    for impl_item in &item_impl.items {
+                        if let syn::ImplItem::Fn(method) = impl_item {
+                            let in_test = impl_test || attrs_mark_test(&method.attrs);
+                            if in_test {
+                                inspect_block(&method.block, findings);
+                            }
+                        }
+                    }
+                }
+                syn::Item::Trait(item_trait) => {
+                    let trait_test = test_scope || attrs_mark_test(&item_trait.attrs);
+                    for trait_item in &item_trait.items {
+                        if let syn::TraitItem::Fn(method) = trait_item {
+                            let in_test = trait_test || attrs_mark_test(&method.attrs);
+                            if in_test {
+                                if let Some(block) = &method.default {
+                                    inspect_block(block, findings);
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut findings = BTreeSet::new();
+    inspect_items(&parsed.items, integration, &mut findings);
+    findings.into_iter().collect()
+}
+
+fn rule_test_runtime_dir(_repo: &Repo, file: &RepoFile) -> Vec<String> {
+    let Some(integration) = test_file_scope(&file.path) else {
+        return Vec::new();
+    };
+    if !file.text.contains("XDG_RUNTIME_DIR") {
+        return Vec::new();
+    }
+    let Ok(parsed) = syn::parse_file(&file.text) else {
+        return vec![String::from("parse-error")];
+    };
+    struct Finder<'a> {
+        findings: &'a mut BTreeSet<String>,
+    }
+    impl<'ast> syn::visit::Visit<'ast> for Finder<'_> {
+        fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
+            if node.method == "env"
+                && node.args.len() >= 2
+                && runtime_dir_literal(&node.args[0])
+                && !runtime_helper_output(&node.args[1])
+            {
+                self.findings.insert(String::from("env:XDG_RUNTIME_DIR"));
+            }
+            syn::visit::visit_expr_method_call(self, node);
+        }
+        fn visit_expr_call(&mut self, node: &'ast syn::ExprCall) {
+            if let syn::Expr::Path(path) = node.func.as_ref() {
+                if path
+                    .path
+                    .segments
+                    .last()
+                    .is_some_and(|segment| segment.ident == "set_var")
+                    && node.args.len() >= 2
+                    && runtime_dir_literal(&node.args[0])
+                {
+                    self.findings
+                        .insert(String::from("set_var:XDG_RUNTIME_DIR"));
+                }
+            }
+            syn::visit::visit_expr_call(self, node);
+        }
+    }
+    fn inspect_items(items: &[syn::Item], test_scope: bool, findings: &mut BTreeSet<String>) {
+        for item in items {
+            match item {
+                syn::Item::Mod(module) => {
+                    let child_test = test_scope || attrs_mark_test(&module.attrs);
+                    if let Some((_, items)) = &module.content {
+                        inspect_items(items, child_test, findings);
+                    }
+                }
+                syn::Item::Fn(function) => {
+                    let in_test = test_scope || attrs_mark_test(&function.attrs);
+                    if in_test {
+                        let mut finder = Finder { findings };
+                        syn::visit::Visit::visit_block(&mut finder, &function.block);
+                    }
+                }
+                syn::Item::Impl(item_impl) => {
+                    let impl_test = test_scope || attrs_mark_test(&item_impl.attrs);
+                    for impl_item in &item_impl.items {
+                        if let syn::ImplItem::Fn(method) = impl_item {
+                            let in_test = impl_test || attrs_mark_test(&method.attrs);
+                            if in_test {
+                                let mut finder = Finder { findings };
+                                syn::visit::Visit::visit_block(&mut finder, &method.block);
+                            }
+                        }
+                    }
+                }
+                syn::Item::Trait(item_trait) => {
+                    let trait_test = test_scope || attrs_mark_test(&item_trait.attrs);
+                    for trait_item in &item_trait.items {
+                        if let syn::TraitItem::Fn(method) = trait_item {
+                            let in_test = trait_test || attrs_mark_test(&method.attrs);
+                            if in_test {
+                                if let Some(block) = &method.default {
+                                    let mut finder = Finder { findings };
+                                    syn::visit::Visit::visit_block(&mut finder, block);
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut findings = BTreeSet::new();
+    inspect_items(&parsed.items, integration, &mut findings);
+    findings.into_iter().collect()
+}
+
 fn rule_workspace_lints(_repo: &Repo, file: &RepoFile) -> Vec<String> {
     match_workspace_lints(&file.path, &file.text)
+}
+
+fn rule_expect_ratchet(_repo: &Repo, file: &RepoFile) -> Vec<String> {
+    if !file.path.starts_with("crates/") || !file.path.ends_with(".rs") {
+        return Vec::new();
+    }
+    let Ok(parsed) = syn::parse_file(&file.text) else {
+        return vec![String::from("parse-error")];
+    };
+    fn count_meta(meta: &syn::Meta, count: &mut usize) {
+        if meta.path().is_ident("expect") {
+            *count += 1;
+        } else if meta.path().is_ident("cfg_attr") {
+            if let syn::Meta::List(list) = meta {
+                if let Ok(metas) = list.parse_args_with(
+                    syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+                ) {
+                    for nested in metas.into_iter().skip(1) {
+                        count_meta(&nested, count);
+                    }
+                }
+            }
+        }
+    }
+    struct Counter {
+        count: usize,
+    }
+    impl Counter {
+        fn count_attr(&mut self, attr: &syn::Attribute) {
+            if attr.path().is_ident("expect") {
+                self.count += 1;
+            } else if attr.path().is_ident("cfg_attr") {
+                if let Ok(metas) = attr.parse_args_with(
+                    syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+                ) {
+                    for meta in metas.into_iter().skip(1) {
+                        count_meta(&meta, &mut self.count);
+                    }
+                }
+            }
+        }
+    }
+    impl<'ast> syn::visit::Visit<'ast> for Counter {
+        fn visit_attribute(&mut self, attr: &'ast syn::Attribute) {
+            self.count_attr(attr);
+        }
+    }
+    let mut counter = Counter { count: 0 };
+    syn::visit::Visit::visit_file(&mut counter, &parsed);
+    vec![String::from("expect-attribute"); counter.count]
 }
 
 #[cfg(test)]
@@ -3226,6 +4193,30 @@ mod tests {
             vec!["format!-remote-script"]
         );
         assert!(match_shell_construction("a.rs", "format!(\"hello {name}\")").is_empty());
+        for prose in [
+            "format!(\"set permissions on short test root {}: {error}\", p)",
+            "format!(\"cat names must be unique: {name}\")",
+            "format!(\"date of last run was {ts}\")",
+        ] {
+            assert!(
+                match_shell_construction("a.rs", prose).is_empty(),
+                "{prose}"
+            );
+        }
+        for script in [
+            "format!(\"mkdir -p {dir}\")",
+            "format!(\"chmod {mode} {path}\")",
+            "format!(\"cat /etc/{name}\")",
+            "format!(\"rm\")",
+            "format!(\"echo $X\")",
+            "format!(\"launchctl print-disabled user/{uid}\\n\")",
+        ] {
+            assert_eq!(
+                match_shell_construction("a.rs", script),
+                vec!["format!-remote-script"],
+                "{script}"
+            );
+        }
         assert!(match_shell_construction("a.rs", "format!(\"{}/jobs\", root)").is_empty());
         assert!(match_shell_construction("a.rs", "format!(\"{}/{}/{}\", a, b, c)").is_empty());
         assert_eq!(
@@ -3577,6 +4568,63 @@ mod durable_policy_tests {
             ),
         };
         assert!(rule_durable_seam_state(&repo, &gated).is_empty());
+        let negated = RepoFile {
+            path: String::from("crates/stage-core/src/durable.rs"),
+            text: String::from(
+                "#[cfg(not(any(test, feature = \"fault-injection\")))]\npub fn failure_armed() -> bool { false }",
+            ),
+        };
+        let findings = rule_durable_seam_state(&repo, &negated);
+        assert!(
+            findings.contains(&String::from("durable-seam-api:failure_armed")),
+            "negated cfg must not count as test-only: {findings:?}"
+        );
+        let helper = RepoFile {
+            path: String::from("crates/stage-core/src/durable.rs"),
+            text: String::from("fn helper() -> bool { seam::failure_armed() }"),
+        };
+        let findings = rule_durable_seam_state(&repo, &helper);
+        assert!(findings.contains(&String::from("durable-seam-state:seam")));
+        assert!(findings.contains(&String::from("durable-seam-state:failure_armed")));
+        let negated_helper = RepoFile {
+            path: String::from("crates/stage-core/src/durable.rs"),
+            text: String::from(
+                "#[cfg(not(any(test, feature = \"fault-injection\")))]\nfn helper() -> bool { seam::failure_armed() }",
+            ),
+        };
+        let findings = rule_durable_seam_state(&repo, &negated_helper);
+        assert!(findings.contains(&String::from("durable-seam-state:failure_armed")));
+        let gated_helper = RepoFile {
+            path: String::from("crates/stage-core/src/durable.rs"),
+            text: String::from(
+                "#[cfg(any(test, feature = \"fault-injection\"))]\nfn helper() -> bool { seam::failure_armed() }",
+            ),
+        };
+        assert!(
+            rule_durable_seam_state(&repo, &gated_helper).is_empty(),
+            "gated private helper must stay allowed"
+        );
+        let impl_helper = RepoFile {
+            path: String::from("crates/stage-core/src/durable.rs"),
+            text: String::from(
+                "struct Wrapper; impl Wrapper { fn helper() -> bool { seam::failure_armed() } }",
+            ),
+        };
+        let findings = rule_durable_seam_state(&repo, &impl_helper);
+        assert!(findings.contains(&String::from("durable-seam-state:failure_armed")));
+        let trait_helper = RepoFile {
+            path: String::from("crates/stage-core/src/durable.rs"),
+            text: String::from("trait Helper { fn helper() -> bool { seam::failure_armed() } }"),
+        };
+        let findings = rule_durable_seam_state(&repo, &trait_helper);
+        assert!(findings.contains(&String::from("durable-seam-state:failure_armed")));
+        let gated_impl = RepoFile {
+            path: String::from("crates/stage-core/src/durable.rs"),
+            text: String::from(
+                "struct Wrapper; #[cfg(any(test, feature = \"fault-injection\"))] impl Wrapper { fn helper() -> bool { seam::failure_armed() } }",
+            ),
+        };
+        assert!(rule_durable_seam_state(&repo, &gated_impl).is_empty());
     }
 
     #[test]
@@ -3605,6 +4653,40 @@ mod durable_policy_tests {
             text: String::from("fn real(){ let _ = ObservationSource::HostProbe; }"),
         };
         assert!(rule_simulated_backend_claims(&repo, &real).is_empty());
+    }
+
+    #[test]
+    fn expect_ratchet_counts_expect_attributes_but_not_method_calls() {
+        let repo = Repo {
+            files: Vec::new(),
+            paths: BTreeSet::new(),
+        };
+        let file = RepoFile {
+            path: String::from("crates/stage-engine/src/engine.rs"),
+            text: String::from(
+                "#![expect(clippy::expect_used, reason = \"fixture crate\")]\n#[expect(clippy::unwrap_used, reason = \"fixture\")]\nfn one() {}\n#[cfg_attr(test, expect(clippy::panic, reason = \"fixture cfg\"))]\n#[cfg_attr(test, cfg_attr(unix, expect(clippy::panic, reason = \"nested cfg\")))]\nfn two() { let _ = Some(1).expect(\"method call\"); }\n",
+            ),
+        };
+        let findings = rule_expect_ratchet(&repo, &file);
+        assert_eq!(findings.len(), 4);
+        assert!(findings.iter().all(|item| item == "expect-attribute"));
+        let nested = RepoFile {
+            path: String::from("crates/stage-engine/src/engine.rs"),
+            text: String::from(
+                "#[cfg_attr(test, cfg_attr(unix, expect(clippy::panic, reason = \"nested\")))]\nfn nested() {}\n",
+            ),
+        };
+        assert_eq!(rule_expect_ratchet(&repo, &nested).len(), 1);
+        let method_only = RepoFile {
+            path: String::from("crates/stage-engine/src/engine.rs"),
+            text: String::from("fn x() { let _ = Some(1).expect(\"method call\"); }"),
+        };
+        assert!(rule_expect_ratchet(&repo, &method_only).is_empty());
+        let non_rust = RepoFile {
+            path: String::from("docs/example.md"),
+            text: String::from("#[expect(clippy::unwrap_used, reason = \"docs\")]"),
+        };
+        assert!(rule_expect_ratchet(&repo, &non_rust).is_empty());
     }
 }
 
@@ -3657,6 +4739,348 @@ mod durable_policy_tests2 {
         );
         assert!(!opts.contains(&String::from("File::write")), "{opts:?}");
         assert!(findings("fn x(){ use std::io::Write as W; let mut f = std::fs::File::create(\"a\").unwrap(); W::write_all(&mut f, b\"x\").unwrap(); }").contains(&String::from("std::io::Write::write_all")));
+    }
+}
+
+#[cfg(test)]
+mod private_dir_policy_tests {
+    use super::*;
+
+    fn findings(path: &str, source: &str) -> Vec<String> {
+        let repo = Repo {
+            files: Vec::new(),
+            paths: BTreeSet::new(),
+        };
+        let file = RepoFile {
+            path: path.to_owned(),
+            text: source.to_owned(),
+        };
+        rule_private_dir_creation(&repo, &file)
+    }
+
+    #[test]
+    fn private_dir_rule_rejects_raw_directory_creation_variants() {
+        let cases = [
+            "fn x(){ std::fs::create_dir_all(\"a\").unwrap(); }",
+            "use std::fs; fn x(){ fs::create_dir(\"a\").unwrap(); }",
+            "use std::fs as f; fn x(){ f::create_dir_all(\"a\").unwrap(); }",
+            "fn x(){ let _ = std::fs::DirBuilder::new(); }",
+            "use std::fs::DirBuilder as DB; fn x(){ let _ = DB::new(); }",
+            "mod m { use std::fs as f; fn x(){ f::create_dir_all(\"a\").unwrap(); } }",
+            "fn x(){ use std::fs as f; f::create_dir_all(\"a\").unwrap(); }",
+            "fn x(){ use std::fs::DirBuilder as DB; let _ = DB::new(); }",
+            "type B = std::fs::DirBuilder; fn x(){ let _ = B::new(); }",
+            "fn x(){ type B = std::fs::DirBuilder; let _ = B::new(); }",
+            "use std::fs::DirBuilder as D; type B = D; fn x(){ let _ = B::new(); }",
+            "macro_rules! m { () => { std::fs::create_dir_all(\"a\") } }",
+            "macro_rules! b { () => { std::fs::DirBuilder::new() } }",
+            "m!(std::fs::create_dir_all(\"a\"));",
+            "fn x(){ nix::sys::stat::mkdirat(&d, name, mode); }",
+            "use nix::sys::stat::mkdirat as md; fn x(){ md(&d, name, mode); }",
+        ];
+        for case in cases {
+            assert!(
+                !findings("crates/stage-engine/src/engine.rs", case).is_empty(),
+                "red fixture must be rejected: {case}"
+            );
+        }
+    }
+
+    #[test]
+    fn private_dir_rule_allows_store_primitive_callers_and_test_only_code() {
+        assert!(findings(
+            "crates/stage-engine/src/engine.rs",
+            "fn x(){ stage_platform::store::ensure_private_dir(path).unwrap(); }"
+        )
+        .is_empty());
+        assert!(findings(
+            "crates/stage-engine/src/engine.rs",
+            "#[cfg(test)] mod tests { fn helper(){ std::fs::create_dir_all(\"a\").unwrap(); } }"
+        )
+        .is_empty());
+        assert!(findings(
+            "crates/stage-platform/src/store.rs",
+            "fn x(){ std::fs::create_dir_all(\"a\").unwrap(); }"
+        )
+        .is_empty());
+    }
+}
+
+#[cfg(test)]
+mod test_hygiene_policy_tests {
+    use super::*;
+
+    fn repo() -> Repo {
+        Repo {
+            files: Vec::new(),
+            paths: BTreeSet::new(),
+        }
+    }
+
+    #[test]
+    fn test_socket_timeout_rule_rejects_late_timeouts_and_allows_shared_helpers() {
+        let repo = repo();
+        let late = RepoFile {
+            path: String::from("crates/foo/tests/contract.rs"),
+            text: String::from(
+                "fn late(stream: &UnixStream) { stream.set_read_timeout(Some(Duration::from_secs(1))).unwrap(); }",
+            ),
+        };
+        assert_eq!(
+            rule_test_socket_timeouts(&repo, &late),
+            vec![String::from("set_read_timeout")],
+            "integration test calls outside connect/accept helpers must be flagged"
+        );
+        let late_module = RepoFile {
+            path: String::from("crates/foo/src/main.rs"),
+            text: String::from(
+                "#[cfg(test)] mod tests { fn late(s: &UnixStream) { s.set_write_timeout(Some(Duration::from_secs(1))).unwrap(); } }",
+            ),
+        };
+        assert_eq!(
+            rule_test_socket_timeouts(&repo, &late_module),
+            vec![String::from("set_write_timeout")],
+            "test module calls outside shared helpers must be flagged"
+        );
+        let late_test_fn = RepoFile {
+            path: String::from("crates/foo/src/main.rs"),
+            text: String::from(
+                "#[test] fn late(s: &UnixStream) { s.set_read_timeout(None).unwrap(); }",
+            ),
+        };
+        assert_eq!(
+            rule_test_socket_timeouts(&repo, &late_test_fn),
+            vec![String::from("set_read_timeout")],
+            "#[test] calls outside shared helpers must be flagged"
+        );
+        let helper = RepoFile {
+            path: String::from("crates/foo/tests/contract.rs"),
+            text: String::from(
+                "fn connect(p: &Path) -> UnixStream { let stream = UnixStream::connect(p).unwrap(); stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap(); stream.set_write_timeout(Some(Duration::from_secs(5))).unwrap(); stream }",
+            ),
+        };
+        assert!(
+            rule_test_socket_timeouts(&repo, &helper).is_empty(),
+            "connect helper is the shared timeout setup point"
+        );
+        let accept = RepoFile {
+            path: String::from("crates/foo/tests/contract.rs"),
+            text: String::from(
+                "fn accept_with_timeouts(l: &UnixListener) -> Option<UnixStream> { let (s, _) = l.accept().ok()?; s.set_read_timeout(Some(Duration::from_secs(5))).ok()?; s.set_write_timeout(Some(Duration::from_secs(5))).ok()?; Some(s) }",
+            ),
+        };
+        assert!(
+            rule_test_socket_timeouts(&repo, &accept).is_empty(),
+            "accept helper is the shared timeout setup point"
+        );
+        let production = RepoFile {
+            path: String::from("crates/foo/src/client.rs"),
+            text: String::from(
+                "fn call(s: &UnixStream) { s.set_read_timeout(Some(Duration::from_secs(5))).unwrap(); }",
+            ),
+        };
+        assert!(
+            rule_test_socket_timeouts(&repo, &production).is_empty(),
+            "production socket setup is outside the test policy"
+        );
+    }
+
+    #[test]
+    fn test_sleep_sync_rule_rejects_disguised_channel_waits() {
+        let repo = repo();
+        let late = RepoFile {
+            path: String::from("crates/foo/tests/contract.rs"),
+            text: String::from(
+                "fn wait(receiver: Receiver<()>) { let _ = receiver.recv_timeout(Duration::from_millis(400)); }",
+            ),
+        };
+        assert_eq!(
+            rule_test_sleep_sync(&repo, &late),
+            vec![String::from("recv_timeout")],
+            "recv_timeout on a test channel must be flagged as a disguised sleep"
+        );
+        let spin = RepoFile {
+            path: String::from("crates/foo/tests/contract.rs"),
+            text: String::from(
+                "fn wait(path: &Path) { while !path.exists() { std::thread::yield_now(); std::hint::spin_loop(); } }",
+            ),
+        };
+        assert_eq!(
+            rule_test_sleep_sync(&repo, &spin),
+            vec![String::from("spin_loop"), String::from("yield_now")],
+            "yield_now/spin_loop busy-spin polling in tests must be flagged"
+        );
+        let module = RepoFile {
+            path: String::from("crates/foo/src/lib.rs"),
+            text: String::from(
+                "#[cfg(test)] mod tests { fn wait(rx: Receiver<()>) { let _ = rx.recv_deadline(Instant::now()); } }",
+            ),
+        };
+        assert_eq!(
+            rule_test_sleep_sync(&repo, &module),
+            vec![String::from("recv_deadline")],
+            "recv_deadline in a test module must be flagged"
+        );
+        let blocking = RepoFile {
+            path: String::from("crates/foo/tests/contract.rs"),
+            text: String::from("fn wait(receiver: Receiver<()>) { let _ = receiver.recv(); }"),
+        };
+        assert!(
+            rule_test_sleep_sync(&repo, &blocking).is_empty(),
+            "blocking channel synchronization on an observable sender is allowed"
+        );
+        let production = RepoFile {
+            path: String::from("crates/foo/src/lib.rs"),
+            text: String::from(
+                "fn wait(rx: &Receiver<()>) { let _ = rx.recv_timeout(Duration::from_millis(400)); }",
+            ),
+        };
+        assert!(
+            rule_test_sleep_sync(&repo, &production).is_empty(),
+            "production code is outside the test policy"
+        );
+    }
+}
+
+#[cfg(test)]
+mod test_runtime_dir_policy_tests {
+    use super::*;
+
+    fn repo() -> Repo {
+        Repo {
+            files: Vec::new(),
+            paths: BTreeSet::new(),
+        }
+    }
+
+    #[test]
+    fn test_runtime_dir_rule_rejects_derived_or_literal_paths_and_allows_helper_output() {
+        let repo = repo();
+        let derived = RepoFile {
+            path: String::from("crates/foo/tests/cli.rs"),
+            text: String::from(
+                "fn run(root: &Path) { Command::new(\"stage\").env(\"XDG_RUNTIME_DIR\", root.join(\"run\")); }",
+            ),
+        };
+        assert_eq!(
+            rule_test_runtime_dir(&repo, &derived),
+            vec![String::from("env:XDG_RUNTIME_DIR")],
+            "derived XDG_RUNTIME_DIR must be rejected"
+        );
+        let literal = RepoFile {
+            path: String::from("crates/foo/src/main.rs"),
+            text: String::from(
+                "#[cfg(test)] mod tests { fn run() { Command::new(\"stage\").env(\"XDG_RUNTIME_DIR\", \"/tmp/x\"); } }",
+            ),
+        };
+        assert_eq!(
+            rule_test_runtime_dir(&repo, &literal),
+            vec![String::from("env:XDG_RUNTIME_DIR")],
+            "literal XDG_RUNTIME_DIR in a test module must be rejected"
+        );
+        let set_var = RepoFile {
+            path: String::from("crates/foo/tests/cli.rs"),
+            text: String::from(
+                "fn run(root: &Path) { std::env::set_var(\"XDG_RUNTIME_DIR\", root); }",
+            ),
+        };
+        assert_eq!(
+            rule_test_runtime_dir(&repo, &set_var),
+            vec![String::from("set_var:XDG_RUNTIME_DIR")],
+            "set_var XDG_RUNTIME_DIR must be rejected"
+        );
+        let helper = RepoFile {
+            path: String::from("crates/foo/tests/cli.rs"),
+            text: String::from(
+                "fn run(root: &ShortTempRoot) { Command::new(\"stage\").env(\"XDG_RUNTIME_DIR\", root.runtime_dir()); }",
+            ),
+        };
+        assert!(
+            rule_test_runtime_dir(&repo, &helper).is_empty(),
+            "helper runtime_dir output is the allowed source"
+        );
+        let production = RepoFile {
+            path: String::from("crates/foo/src/main.rs"),
+            text: String::from(
+                "fn run(root: &Path) { Command::new(\"stage\").env(\"XDG_RUNTIME_DIR\", root.join(\"run\")); }",
+            ),
+        };
+        assert!(
+            rule_test_runtime_dir(&repo, &production).is_empty(),
+            "production code is outside the test policy"
+        );
+    }
+}
+
+#[cfg(test)]
+mod test_subscription_clock_policy_tests {
+    use super::*;
+
+    fn repo() -> Repo {
+        Repo {
+            files: Vec::new(),
+            paths: BTreeSet::new(),
+        }
+    }
+
+    #[test]
+    fn subscription_clock_rule_requires_manual_clock_below_threshold() {
+        let repo = repo();
+        let real = RepoFile {
+            path: String::from("crates/foo/tests/contract.rs"),
+            text: String::from(
+                "fn real_test() { let _request = json!({\"op\":\"events.subscribe\",\"params\":{\"wait_ms\":150,\"heartbeat_ms\":40}}); }",
+            ),
+        };
+        assert_eq!(
+            rule_test_subscription_clock(&repo, &real),
+            vec![
+                String::from("heartbeat_ms<2000"),
+                String::from("wait_ms<2000"),
+            ],
+            "short real-clock wait/heartbeat literals must be rejected"
+        );
+        let module = RepoFile {
+            path: String::from("crates/foo/src/main.rs"),
+            text: String::from(
+                "#[cfg(test)] mod tests { #[test] fn real() { let _ = serde_json::json!({\"params\":{\"wait_ms\": 100}}); } }",
+            ),
+        };
+        assert_eq!(
+            rule_test_subscription_clock(&repo, &module),
+            vec![String::from("wait_ms<2000")],
+            "test module short wait literal without manual clock must be rejected"
+        );
+        let manual = RepoFile {
+            path: String::from("crates/foo/tests/contract.rs"),
+            text: String::from(
+                "fn manual_test() { let (_h, _clock) = start_harness_with_manual_clock(\"x\"); let _ = json!({\"params\":{\"wait_ms\":150,\"heartbeat_ms\":40}}); }",
+            ),
+        };
+        assert!(
+            rule_test_subscription_clock(&repo, &manual).is_empty(),
+            "manual-clock harness allows short wait/heartbeat literals"
+        );
+        let high = RepoFile {
+            path: String::from("crates/foo/tests/contract.rs"),
+            text: String::from(
+                "fn long_test() { let _ = json!({\"params\":{\"wait_ms\":2000,\"heartbeat_ms\":2000}}); }",
+            ),
+        };
+        assert!(
+            rule_test_subscription_clock(&repo, &high).is_empty(),
+            "threshold values are not flagged for real-clock tests"
+        );
+        let production = RepoFile {
+            path: String::from("crates/foo/src/main.rs"),
+            text: String::from(
+                "fn production() { let _ = json!({\"params\":{\"wait_ms\":150}}); }",
+            ),
+        };
+        assert!(
+            rule_test_subscription_clock(&repo, &production).is_empty(),
+            "production code is outside the test policy"
+        );
     }
 }
 

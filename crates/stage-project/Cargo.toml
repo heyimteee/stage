@@ -13,3 +13,6 @@ sha2 = "0.10"
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+stage-test-support = { path = "../stage-test-support" }

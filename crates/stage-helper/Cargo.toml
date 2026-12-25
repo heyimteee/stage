@@ -13,10 +13,6 @@ workspace = true
 name = "stage-helper"
 path = "src/main.rs"
 
-[features]
-default = []
-test-seams = []
-
 [dependencies]
 stage-core = { path = "../stage-core" }
 stage-macos = { path = "../stage-macos" }
@@ -27,4 +23,4 @@ clap = { version = "4", features = ["derive"] }
 anyhow = "1"
 
 [dev-dependencies]
-stage-helper = { path = ".", features = ["test-seams"] }
+stage-test-support = { path = "../stage-test-support" }

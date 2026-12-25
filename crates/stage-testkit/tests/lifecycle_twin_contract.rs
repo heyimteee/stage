@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 #![allow(clippy::result_large_err)]
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use stage_core::error::ErrorCode;
 use stage_core::lifecycle::StageState;
@@ -12,31 +12,14 @@ use stage_engine::roots::EngineRoots;
 use stage_testkit::{FakeClock, FakeFaults, FakePlatform};
 
 struct TempRoot {
-    path: PathBuf,
+    root: stage_test_support::ShortTempRoot,
 }
 
 impl TempRoot {
-    fn new(name: &str) -> Self {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!(
-            "stage-lifecycle-{name}-{}-{nanos}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&path).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
-            for sub in ["state", "runtime", "evidence", "runs"] {
-                let dir = path.join(sub);
-                std::fs::create_dir_all(&dir).unwrap();
-                std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-            }
+    fn new(_name: &str) -> Self {
+        Self {
+            root: stage_test_support::short_temp_root().expect("short temp root"),
         }
-        Self { path }
     }
 }
 
@@ -44,38 +27,7 @@ impl std::ops::Deref for TempRoot {
     type Target = Path;
 
     fn deref(&self) -> &Self::Target {
-        &self.path
-    }
-}
-
-impl Drop for TempRoot {
-    fn drop(&mut self) {
-        #[cfg(unix)]
-        {
-            fn make_writable(path: &Path) {
-                use std::os::unix::fs::PermissionsExt;
-                if let Ok(metadata) = std::fs::symlink_metadata(path) {
-                    if metadata.is_dir() {
-                        let _ignored =
-                            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
-                        if let Ok(entries) = std::fs::read_dir(path) {
-                            for entry in entries.flatten() {
-                                make_writable(&entry.path());
-                            }
-                        }
-                    }
-                }
-            }
-            make_writable(&self.path);
-        }
-        #[expect(
-            clippy::let_underscore_must_use,
-            reason = "test cleanup of the temporary directory is best-effort"
-        )]
-        let _ = std::fs::remove_dir_all(&self.path);
-        if self.path.exists() && !std::thread::panicking() {
-            panic!("leaked temp root {}", self.path.display());
-        }
+        self.root.path()
     }
 }
 

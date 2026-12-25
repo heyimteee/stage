@@ -621,7 +621,6 @@ pub fn approve_digest_in_state_dir(
     }))
 }
 
-#[expect(clippy::result_large_err, reason = "shared Stage error envelope")]
 pub fn confirm_approval_with_io(
     request: &stage_core::helper::HelperApprovalRequest,
     reader: &mut dyn std::io::BufRead,
@@ -1019,7 +1018,7 @@ pub fn execute_install(
                     Phase::Cleanup,
                     format!(
                         "{}; rollback incomplete: {}",
-                        error.message,
+                        error.message.clone(),
                         rollback_errors.join("; ")
                     ),
                 );
@@ -1584,7 +1583,7 @@ pub fn installer_trust_doctor_check(layout_path: Option<&Path>) -> stage_core::d
                 "installer.trust",
                 "security",
                 error.code,
-                error.message,
+                error.message.clone(),
                 "Re-run the passworded bootstrap command with the signed installer and packaged layout.",
             ),
         },

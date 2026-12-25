@@ -1,5 +1,10 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-#![allow(clippy::result_large_err)]
+#![cfg_attr(
+    test,
+    expect(
+        clippy::unwrap_used,
+        reason = "integration test helpers unwrap MCP fixture transport and temp roots"
+    )
+)]
 
 use serde_json::{json, Value};
 use stage_core::mode::ModeId;
@@ -16,6 +21,7 @@ use std::sync::Arc;
 
 struct McpHarness {
     root: PathBuf,
+    _root_guard: stage_test_support::ShortTempRoot,
     child: Child,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
@@ -29,7 +35,6 @@ impl Drop for McpHarness {
         if let Some(daemon) = self.daemon.take() {
             daemon.stop();
         }
-        stage_testkit::cleanup_temp_root(&self.root);
     }
 }
 
@@ -52,14 +57,9 @@ fn factory() -> staged::daemon::PlatformFactory {
     })
 }
 
-fn start_mcp(name: &str) -> McpHarness {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let root =
-        std::env::temp_dir().join(format!("stage-mcp-{name}-{}-{nanos}", std::process::id()));
-    fs::create_dir_all(&root).unwrap();
+fn start_mcp(_name: &str) -> McpHarness {
+    let root_guard = stage_test_support::short_temp_root().unwrap();
+    let root = root_guard.path().to_path_buf();
     let roots = EngineRoots::under(&root);
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let daemon = Daemon::new(roots, factory(), clock, DaemonConfig::default()).unwrap();
@@ -77,6 +77,7 @@ fn start_mcp(name: &str) -> McpHarness {
     let stdout = BufReader::new(child.stdout.take().unwrap());
     McpHarness {
         root,
+        _root_guard: root_guard,
         child,
         stdin,
         stdout,
@@ -176,6 +177,7 @@ tests:
 
 #[test]
 fn mcp_stdio_initialize_tools_pagination_schemas_annotations_and_exclusions() {
+    let _watchdog = stage_test_support::test_watchdog!();
     let mut h = start_mcp("conformance");
     let init = h.request(
         1,
@@ -305,6 +307,7 @@ fn mcp_stdio_initialize_tools_pagination_schemas_annotations_and_exclusions() {
 
 #[test]
 fn mcp_tools_call_shared_envelopes_managed_run_and_structured_errors() {
+    let _watchdog = stage_test_support::test_watchdog!();
     let mut h = start_mcp("tools");
     h.request(
         1,

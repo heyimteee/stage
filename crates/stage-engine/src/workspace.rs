@@ -85,20 +85,6 @@ fn is_excluded(relative: &str, file_name: &str, set: &GlobSet) -> bool {
     relative.split('/').any(|component| set.is_match(component))
 }
 
-fn create_private_run_dir(path: &Path) -> Result<(), StageError> {
-    let mut builder = fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    builder
-        .create(path)
-        .map_err(|error| workspace_error(format!("create private run directory: {error}")))?;
-    Ok(())
-}
-
 fn canonical_or_lexical(path: &Path) -> PathBuf {
     fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
@@ -168,9 +154,7 @@ fn copy_tree(
             }
         } else if metadata.is_file() {
             if let Some(parent) = target.parent() {
-                fs::create_dir_all(parent).map_err(|error| {
-                    workspace_error(format!("create workspace parent directory: {error}"))
-                })?;
+                stage_platform::store::ensure_private_dir(parent)?;
             }
             fs::copy(&path, &target)
                 .map_err(|error| workspace_error(format!("copy workspace file: {error}")))?;
@@ -213,7 +197,7 @@ pub fn prepare_workspace(
         &paths.driver,
         &paths.meta,
     ] {
-        create_private_run_dir(dir)?;
+        stage_platform::store::ensure_private_dir(dir)?;
     }
     let manifest = &loaded.manifest;
     let excludes = build_exclude_set(&manifest.workspace.exclude)?;
@@ -296,7 +280,7 @@ pub fn reseed_fixture_home(loaded: &LoadedStagefile, paths: &RunPaths) -> Result
             workspace_error(format!("clear run fixture home before reset: {error}"))
         })?;
     }
-    create_private_run_dir(&paths.home)?;
+    stage_platform::store::ensure_private_dir(&paths.home)?;
     let Some(fixture_home) = &loaded.manifest.environment.fixture_home else {
         return Ok(());
     };

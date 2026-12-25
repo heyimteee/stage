@@ -23,6 +23,7 @@ serde_json = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 
 [dev-dependencies]
+stage-test-support = { path = "../stage-test-support" }
 stage-macos = { path = ".", features = ["test-seams"] }
 stage-platform = { path = "../stage-platform", features = ["test-hooks"] }
 stage-rfb = { path = "../stage-rfb" }

@@ -52,11 +52,6 @@ pub fn status(path: &Path, now_unix: u64) -> Result<Option<(Lease, LeaseState)>>
 }
 
 fn write_atomic(path: &Path, lease: &Lease) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-        }
-    }
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_nanos())

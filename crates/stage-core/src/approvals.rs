@@ -140,11 +140,6 @@ fn read_requests(path: &Path) -> Result<Vec<ApprovalRequest>> {
 }
 
 fn write_requests(path: &Path, requests: &[ApprovalRequest]) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-        }
-    }
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_nanos())
@@ -171,7 +166,10 @@ fn write_requests(path: &Path, requests: &[ApprovalRequest]) -> Result<()> {
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "approval request creation mirrors the persisted approval request fields"
+)]
 pub fn create_request(
     path: &Path,
     stage: &str,

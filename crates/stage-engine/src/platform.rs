@@ -181,6 +181,9 @@ pub trait Clock: Send + Sync {
     fn now_unix(&self) -> u64;
     fn now_unix_ms(&self) -> u64;
     fn sleep_ms(&self, ms: u64);
+    fn monotonic_ms(&self) -> u64 {
+        self.now_unix_ms()
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -207,6 +210,14 @@ impl Clock for SystemClock {
     )]
     fn sleep_ms(&self, ms: u64) {
         std::thread::sleep(std::time::Duration::from_millis(ms));
+    }
+
+    fn monotonic_ms(&self) -> u64 {
+        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        START
+            .get_or_init(std::time::Instant::now)
+            .elapsed()
+            .as_millis() as u64
     }
 }
 

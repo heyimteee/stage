@@ -108,7 +108,10 @@ fn last_seq(path: &Path) -> Result<u64> {
 
 /// Append one event with `seq = last_seq + 1` as a single JSON line, creating parent directories
 /// when needed. Missing files start at seq 1.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "append_event mirrors the persisted StageEvent fields in one call"
+)]
 pub fn append_event(
     path: &Path,
     category: EventCategory,
@@ -132,11 +135,6 @@ pub fn append_event(
         ok,
         detail,
     };
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-        }
-    }
     let line = serde_json::to_string(&event)
         .map_err(|error| Error::Config(format!("event json: {error}")))?;
     let mut file = std::fs::OpenOptions::new()
@@ -218,6 +216,7 @@ mod tests {
                 .map(|duration| duration.as_nanos())
                 .unwrap_or(0)
         ));
+        std::fs::create_dir_all(&root).expect("event fixture root");
         root.join("events.jsonl")
     }
 
@@ -266,7 +265,7 @@ mod tests {
     }
 
     #[test]
-    fn append_computes_monotonic_seq_creates_parents_and_appends_jsonl() {
+    fn append_computes_monotonic_seq_and_appends_jsonl() {
         let path = temp_path("append");
         assert!(read_events(&path, None, None, None, None)
             .expect("missing")

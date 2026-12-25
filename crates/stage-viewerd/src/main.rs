@@ -60,7 +60,6 @@ fn now_unix() -> u64 {
         .unwrap_or(0)
 }
 
-#[expect(clippy::result_large_err, reason = "stage error envelope is shared")]
 fn run(cli: Cli) -> Result<(), stage_core::error::StageError> {
     let euid = stage_platform::unix::current_uid().map_err(|error| {
         stage_core::error::StageError::new(

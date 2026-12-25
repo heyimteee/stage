@@ -1,4 +1,10 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#![cfg_attr(
+    test,
+    expect(
+        clippy::expect_used,
+        reason = "integration test helpers expect fixture files and command output"
+    )
+)]
 
 use serde_json::Value;
 use std::os::unix::fs::PermissionsExt;
@@ -32,18 +38,8 @@ fn now_secs() -> u64 {
 
 static SHORT_COUNTER: AtomicU64 = AtomicU64::new(1);
 
-fn short_root(tag: &str) -> PathBuf {
-    let base = if Path::new("/tmp").is_dir() {
-        PathBuf::from("/tmp")
-    } else {
-        std::env::temp_dir()
-    };
-    let counter = SHORT_COUNTER.fetch_add(1, Ordering::SeqCst);
-    let root = base.join(format!("sth-{tag}-{}-{counter}", std::process::id()));
-    std::fs::create_dir_all(&root).expect("short temp dir");
-    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755))
-        .expect("socket parent permissions");
-    root
+fn temp_root(_name: &str) -> stage_test_support::ShortTempRoot {
+    stage_test_support::short_temp_root().expect("short temp root")
 }
 
 fn cleanup(root: &Path) {
@@ -198,7 +194,10 @@ fn dry_run_remove_account_and_tcc_plan_without_caller_approvals_path() {
     assert!(flat
         .iter()
         .any(|token| token.starts_with("/Users/") && token.ends_with("TCC.db")));
-    assert_eq!(value["privileges"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        value["privileges"].as_array().expect("test fixture").len(),
+        1
+    );
 }
 
 #[test]
@@ -233,7 +232,10 @@ fn execute_on_linux_exits_97_and_caller_approval_flags_are_gone() {
         ],
         vec!["--json", "--approval-id", "apr-1", "verify-account"],
     ] {
-        let output = Command::new(binary()).args(&removed).output().unwrap();
+        let output = Command::new(binary())
+            .args(&removed)
+            .output()
+            .expect("test fixture");
         assert_eq!(
             output.status.code(),
             Some(2),
@@ -335,13 +337,13 @@ fn refuses_reserved_account_protected_tcc_console_overrides_and_protected_labels
 
 #[test]
 fn plan_alias_renders_verify_and_baseline_ops_shell_free_with_details() {
-    let root = short_root("plan-alias");
+    let root = temp_root("plan-alias");
     let state_dir = root.join("state");
     stage_platform::store::create_private_dir_checked(
         &state_dir,
-        stage_platform::unix::current_uid().unwrap(),
+        stage_platform::unix::current_uid().expect("test fixture"),
     )
-    .unwrap();
+    .expect("test fixture");
     let baseline = stage_core::helper::HelperBaselineRecord {
         schema_version: 1,
         uid: 502,
@@ -350,9 +352,9 @@ fn plan_alias_renders_verify_and_baseline_ops_shell_free_with_details() {
     };
     std::fs::write(
         state_dir.join("baseline-502.json"),
-        serde_json::to_string_pretty(&baseline).unwrap(),
+        serde_json::to_string_pretty(&baseline).expect("test fixture"),
     )
-    .unwrap();
+    .expect("test fixture");
     for (op, args, expected_op) in [
         (
             "verify-account",
@@ -403,7 +405,13 @@ fn plan_alias_renders_verify_and_baseline_ops_shell_free_with_details() {
         assert!(value["files"].is_array(), "{op}");
         assert!(value["launchd_labels"].is_array(), "{op}");
         assert!(value["privileges"].is_array(), "{op}");
-        assert!(!value["privileges"].as_array().unwrap().is_empty(), "{op}");
+        assert!(
+            !value["privileges"]
+                .as_array()
+                .expect("test fixture")
+                .is_empty(),
+            "{op}"
+        );
     }
     if !cfg!(target_os = "macos") {
         let output = Command::new(binary())
@@ -442,13 +450,13 @@ fn every_planned_helper_argv_round_trips_through_real_helper_parser() {
     };
 
     let now = now_secs();
-    let restore_root = short_root("roundtrip-baseline");
+    let restore_root = temp_root("roundtrip-baseline");
     let restore_state = restore_root.join("state");
     stage_platform::store::create_private_dir_checked(
         &restore_state,
-        stage_platform::unix::current_uid().unwrap(),
+        stage_platform::unix::current_uid().expect("test fixture"),
     )
-    .unwrap();
+    .expect("test fixture");
     let baseline = HelperBaselineRecord {
         schema_version: 1,
         uid: 502,
@@ -457,9 +465,9 @@ fn every_planned_helper_argv_round_trips_through_real_helper_parser() {
     };
     std::fs::write(
         restore_state.join("baseline-502.json"),
-        serde_json::to_string_pretty(&baseline).unwrap(),
+        serde_json::to_string_pretty(&baseline).expect("test fixture"),
     )
-    .unwrap();
+    .expect("test fixture");
     let account = String::from("smoke");
     let ops = vec![
         HelperOp::CreateStageAccount {
@@ -597,12 +605,15 @@ impl FakeHomeResetFs {
         let old_home = format!("/{}/{}", "Users", "stageaccount");
         for arg in args {
             if arg.starts_with(&format!("{old_home}/")) {
-                self.planted_touched.lock().unwrap().push(arg.clone());
+                self.planted_touched
+                    .lock()
+                    .expect("test fixture")
+                    .push(arg.clone());
             }
         }
         self.events
             .lock()
-            .unwrap()
+            .expect("test fixture")
             .push(format!("fs:{} {}", verb, args.join(" ")));
     }
 }
@@ -773,19 +784,19 @@ impl FakeHost {
     fn override_command(&self, program: &str, flag: &str, output: CommandOutput) {
         self.overrides
             .lock()
-            .unwrap()
+            .expect("test fixture")
             .insert(format!("{program} {flag}"), output);
     }
 
     fn add_account(&self, name: &str, uid: u32, admin: bool) {
         self.accounts
             .lock()
-            .unwrap()
+            .expect("test fixture")
             .insert(name.to_owned(), (uid, admin));
     }
 
     fn commands(&self) -> Vec<Vec<String>> {
-        self.commands.lock().unwrap().clone()
+        self.commands.lock().expect("test fixture").clone()
     }
 }
 
@@ -811,18 +822,21 @@ impl HelperHost for FakeHost {
     }
 
     fn run(&self, argv: &[String], _timeout_ms: u64) -> anyhow::Result<CommandOutput> {
-        self.commands.lock().unwrap().push(argv.to_vec());
+        self.commands
+            .lock()
+            .expect("test fixture")
+            .push(argv.to_vec());
         if let Some(events) = &self.events {
             events
                 .lock()
-                .unwrap()
+                .expect("test fixture")
                 .push(format!("run:{}", argv.join(" ")));
         }
         let program = argv.first().map(String::as_str).unwrap_or("");
         let matched_override = self
             .overrides
             .lock()
-            .unwrap()
+            .expect("test fixture")
             .iter()
             .find_map(|(key, output)| {
                 let mut parts = key.split_whitespace();
@@ -839,7 +853,7 @@ impl HelperHost for FakeHost {
         if program == "/usr/bin/id" {
             let flag = argv.get(1).map(String::as_str).unwrap_or("");
             let value = argv.get(2).cloned().unwrap_or_default();
-            let accounts = self.accounts.lock().unwrap();
+            let accounts = self.accounts.lock().expect("test fixture");
             match flag {
                 "-u" => match accounts.get(&value) {
                     Some((uid, _)) => return Ok(CommandOutput::succeed(format!("{uid}\n"))),
@@ -891,10 +905,13 @@ impl HelperHost for FakeHost {
                     .and_then(|index| argv.get(index + 1))
                     .and_then(|value| value.parse::<u32>().ok())
                     .unwrap_or(0);
-                self.accounts.lock().unwrap().insert(account, (uid, false));
+                self.accounts
+                    .lock()
+                    .expect("test fixture")
+                    .insert(account, (uid, false));
             } else if delete {
                 let account = argv.get(2).cloned().unwrap_or_default();
-                self.accounts.lock().unwrap().remove(&account);
+                self.accounts.lock().expect("test fixture").remove(&account);
             }
             return Ok(CommandOutput::succeed(""));
         }
@@ -904,7 +921,7 @@ impl HelperHost for FakeHost {
                 .position(|arg| arg == "-a")
                 .and_then(|index| argv.get(index + 1))
             {
-                if let Some(entry) = self.accounts.lock().unwrap().get_mut(account) {
+                if let Some(entry) = self.accounts.lock().expect("test fixture").get_mut(account) {
                     entry.1 = true;
                 }
             }
@@ -921,7 +938,7 @@ impl HelperHost for FakeHost {
                 let text = self
                     .disabled
                     .lock()
-                    .unwrap()
+                    .expect("test fixture")
                     .get(&uid)
                     .cloned()
                     .unwrap_or_else(|| String::from("disabled services = {\n}\n"));
@@ -939,7 +956,7 @@ impl HelperHost for FakeHost {
         if program == "/usr/bin/dscl" {
             if argv.iter().any(|arg| arg == "-list") {
                 let mut lines = String::new();
-                for (name, (uid, _)) in self.accounts.lock().unwrap().iter() {
+                for (name, (uid, _)) in self.accounts.lock().expect("test fixture").iter() {
                     lines.push_str(&format!("{name} {uid}\n"));
                 }
                 return Ok(CommandOutput::succeed(lines));
@@ -947,7 +964,7 @@ impl HelperHost for FakeHost {
             if argv.iter().any(|arg| arg == "UniqueID") {
                 if let Some(path) = argv.iter().find(|arg| arg.starts_with("/Users/")) {
                     let name = path.trim_start_matches("/Users/");
-                    if let Some((uid, _)) = self.accounts.lock().unwrap().get(name) {
+                    if let Some((uid, _)) = self.accounts.lock().expect("test fixture").get(name) {
                         return Ok(CommandOutput::succeed(format!("UniqueID: {uid}\n")));
                     }
                 }
@@ -957,7 +974,7 @@ impl HelperHost for FakeHost {
                 let members = self
                     .accounts
                     .lock()
-                    .unwrap()
+                    .expect("test fixture")
                     .iter()
                     .filter(|(_, (_, admin))| *admin)
                     .map(|(name, _)| name.clone())
@@ -971,7 +988,11 @@ impl HelperHost for FakeHost {
         }
         if program == "/usr/bin/find" {
             let name = argv.last().cloned().unwrap_or_default();
-            let exists = self.accounts.lock().unwrap().contains_key(&name);
+            let exists = self
+                .accounts
+                .lock()
+                .expect("test fixture")
+                .contains_key(&name);
             return Ok(CommandOutput::succeed(if exists {
                 format!("/Users/{name}\n")
             } else {
@@ -988,11 +1009,14 @@ impl HelperHost for FakeHost {
         uid: u32,
         gid: u32,
     ) -> anyhow::Result<CommandOutput> {
-        self.commands.lock().unwrap().push(argv.to_vec());
+        self.commands
+            .lock()
+            .expect("test fixture")
+            .push(argv.to_vec());
         if let Some(events) = &self.events {
             events
                 .lock()
-                .unwrap()
+                .expect("test fixture")
                 .push(format!("run-as-uid:{uid}:{gid}:{}", argv.join(" ")));
         }
         Ok(CommandOutput::succeed(""))
@@ -1008,7 +1032,7 @@ fn request(action: HelperChannelAction) -> HelperChannelRequest {
 
 #[test]
 fn channel_binds_account_targets_and_rechecks_directory_identity() {
-    let root = short_root("bind");
+    let root = temp_root("bind");
     let config = test_config(&root);
     let host = FakeHost::new(true, 0);
     host.add_account("stageaccount", 502, false);
@@ -1130,7 +1154,7 @@ fn channel_binds_account_targets_and_rechecks_directory_identity() {
 
 #[test]
 fn channel_never_approves_and_executes_only_with_bound_single_use_approval() {
-    let root = short_root("approval");
+    let root = temp_root("approval");
     let config = test_config(&root);
     let host = FakeHost::new(true, 0);
     host.add_account("stageaccount", 502, false);
@@ -1147,7 +1171,8 @@ fn channel_never_approves_and_executes_only_with_bound_single_use_approval() {
         uid: 502,
     };
     let expected_op_digest = helper_op_binding_digest(&remove).expect("digest");
-    let preview = stage_core::helper::preview_helper_op(remove.clone(), 1_000, None).unwrap();
+    let preview =
+        stage_core::helper::preview_helper_op(remove.clone(), 1_000, None).expect("test fixture");
     let digest = helper_approval_digest(&remove, &preview.details).expect("digest");
     let plan = handle_channel_request(
         request(HelperChannelAction::Plan { op: remove.clone() }),
@@ -1159,7 +1184,8 @@ fn channel_never_approves_and_executes_only_with_bound_single_use_approval() {
     assert_eq!(plan.approval_digest.as_deref(), Some(digest.as_str()));
     let pending_store_path = config.state_dir.join("helper-approvals.json");
     let pending_store: HelperApprovalStore =
-        serde_json::from_str(&std::fs::read_to_string(&pending_store_path).unwrap()).unwrap();
+        serde_json::from_str(&std::fs::read_to_string(&pending_store_path).expect("test fixture"))
+            .expect("test fixture");
     assert_eq!(pending_store.pending.len(), 1);
     let pending = &pending_store.pending[0];
     assert_eq!(pending.digest, digest);
@@ -1209,12 +1235,11 @@ fn channel_never_approves_and_executes_only_with_bound_single_use_approval() {
         .all(|argv| argv.first().map(String::as_str) == Some("/usr/bin/id")));
 
     // Write a root-store approval bound to digest + policy, then execute.
-    std::fs::create_dir_all(&config.state_dir).unwrap();
+    std::fs::create_dir_all(&config.state_dir).expect("test fixture");
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&config.state_dir, std::fs::Permissions::from_mode(0o700))
-            .unwrap();
+            .expect("test fixture");
     }
     let store_path = config.state_dir.join("helper-approvals.json");
     let mut store = HelperApprovalStore {
@@ -1231,7 +1256,11 @@ fn channel_never_approves_and_executes_only_with_bound_single_use_approval() {
         }],
         pending: Vec::new(),
     };
-    std::fs::write(&store_path, serde_json::to_string_pretty(&store).unwrap()).unwrap();
+    std::fs::write(
+        &store_path,
+        serde_json::to_string_pretty(&store).expect("test fixture"),
+    )
+    .expect("test fixture");
     let executed = handle_channel_request(
         request(HelperChannelAction::Execute { op: remove.clone() }),
         &config,
@@ -1242,9 +1271,14 @@ fn channel_never_approves_and_executes_only_with_bound_single_use_approval() {
     let receipt = executed.receipt.as_ref().expect("receipt");
     assert!(receipt.executed && receipt.verified);
     assert_eq!(receipt.op_digest, expected_op_digest);
-    assert!(!host.accounts.lock().unwrap().contains_key("stageaccount"));
+    assert!(!host
+        .accounts
+        .lock()
+        .expect("test fixture")
+        .contains_key("stageaccount"));
     let persisted: HelperApprovalStore =
-        serde_json::from_str(&std::fs::read_to_string(&store_path).unwrap()).unwrap();
+        serde_json::from_str(&std::fs::read_to_string(&store_path).expect("test fixture"))
+            .expect("test fixture");
     assert!(persisted.records[0].used_at_unix.is_some());
 
     // Single-use: replay is refused.
@@ -1265,10 +1299,14 @@ fn channel_never_approves_and_executes_only_with_bound_single_use_approval() {
         uid: 503,
     };
     let other_preview =
-        stage_core::helper::preview_helper_op(other_op.clone(), 1_000, None).unwrap();
+        stage_core::helper::preview_helper_op(other_op.clone(), 1_000, None).expect("test fixture");
     store.records[0].op_digest =
         helper_approval_digest(&other_op, &other_preview.details).expect("digest");
-    std::fs::write(&store_path, serde_json::to_string_pretty(&store).unwrap()).unwrap();
+    std::fs::write(
+        &store_path,
+        serde_json::to_string_pretty(&store).expect("test fixture"),
+    )
+    .expect("test fixture");
     let mismatch = handle_channel_request(
         request(HelperChannelAction::Execute {
             op: HelperOp::RemoveStageAccount {
@@ -1300,7 +1338,7 @@ fn channel_never_approves_and_executes_only_with_bound_single_use_approval() {
 
 #[test]
 fn channel_create_admin_grant_requires_approval_root_and_verifies_admin() {
-    let root = short_root("admin");
+    let root = temp_root("admin");
     let config = test_config(&root);
     let host = FakeHost::new(true, 0);
     let create_admin = HelperOp::CreateStageAccount {
@@ -1320,16 +1358,16 @@ fn channel_create_admin_grant_requires_approval_root_and_verifies_admin() {
     assert!(!refused.ok);
     assert_eq!(refused.code.as_deref(), Some("policy.approval_required"));
 
-    std::fs::create_dir_all(&config.state_dir).unwrap();
+    std::fs::create_dir_all(&config.state_dir).expect("test fixture");
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&config.state_dir, std::fs::Permissions::from_mode(0o700))
-            .unwrap();
+            .expect("test fixture");
     }
     let store_path = config.state_dir.join("helper-approvals.json");
     let create_admin_preview =
-        stage_core::helper::preview_helper_op(create_admin.clone(), 1_000, None).unwrap();
+        stage_core::helper::preview_helper_op(create_admin.clone(), 1_000, None)
+            .expect("test fixture");
     let store = HelperApprovalStore {
         schema_version: 1,
         records: vec![HelperApprovalRecord {
@@ -1345,7 +1383,11 @@ fn channel_create_admin_grant_requires_approval_root_and_verifies_admin() {
         }],
         pending: Vec::new(),
     };
-    std::fs::write(&store_path, serde_json::to_string_pretty(&store).unwrap()).unwrap();
+    std::fs::write(
+        &store_path,
+        serde_json::to_string_pretty(&store).expect("test fixture"),
+    )
+    .expect("test fixture");
 
     // Non-root euid cannot run mutating operations even with an approval record.
     let non_root = FakeHost::new(true, 501);
@@ -1362,7 +1404,7 @@ fn channel_create_admin_grant_requires_approval_root_and_verifies_admin() {
         refused_root.code.as_deref(),
         Some("policy.helper_op_unapproved")
     );
-    assert!(non_root.accounts.lock().unwrap().is_empty());
+    assert!(non_root.accounts.lock().expect("test fixture").is_empty());
 
     // Approved admin create grants admin (approved admin grant) and is verified.
     let created = handle_channel_request(
@@ -1373,7 +1415,11 @@ fn channel_create_admin_grant_requires_approval_root_and_verifies_admin() {
     );
     assert!(created.ok, "{created:?}");
     assert_eq!(
-        host.accounts.lock().unwrap().get("stageaccount").copied(),
+        host.accounts
+            .lock()
+            .expect("test fixture")
+            .get("stageaccount")
+            .copied(),
         Some((502, true))
     );
 
@@ -1404,7 +1450,7 @@ fn channel_create_admin_grant_requires_approval_root_and_verifies_admin() {
 
 #[test]
 fn channel_absence_operation_round_trips_without_side_effects() {
-    let root = short_root("absent");
+    let root = temp_root("absent");
     let config = test_config(&root);
     let host = FakeHost::new(true, 501);
     host.add_account("consoleowner", 501, false);
@@ -1430,7 +1476,7 @@ fn channel_absence_operation_round_trips_without_side_effects() {
 
 #[test]
 fn channel_absence_verification_pre_observes_configured_account_and_bound_uid() {
-    let root = short_root("absentbind");
+    let root = temp_root("absentbind");
     let config = test_config(&root);
     let host = FakeHost::new(true, 0);
     host.add_account("consoleowner", 501, false);
@@ -1472,7 +1518,7 @@ fn channel_absence_verification_pre_observes_configured_account_and_bound_uid() 
 
 #[test]
 fn helper_channel_plan_and_execute_updates_flock_the_approval_store() {
-    let root = short_root("approval-lock");
+    let root = temp_root("approval-lock");
     let config = test_config(&root);
     let host = FakeHost::new(true, 0);
     host.add_account("stageaccount", 502, false);
@@ -1482,44 +1528,43 @@ fn helper_channel_plan_and_execute_updates_flock_the_approval_store() {
     };
     let lock_path = stage_core::helper::helper_approval_lock_path(&config.state_dir);
     if let Some(parent) = lock_path.parent() {
-        stage_platform::store::create_private_dir_checked(parent, 1000).unwrap();
+        stage_platform::store::create_private_dir_checked(parent, 1000).expect("test fixture");
     }
-    let held = stage_platform::store::lock_exclusive(&lock_path).unwrap();
+    let held = stage_platform::store::lock_exclusive(&lock_path).expect("test fixture");
     let config_thread = config.clone();
     let (started_tx, started_rx) = std::sync::mpsc::channel();
     let (result_tx, result_rx) = std::sync::mpsc::channel();
     let handle = std::thread::spawn(move || {
         let host = FakeHost::new(true, 0);
         host.add_account("stageaccount", 502, false);
-        started_tx.send(()).unwrap();
+        started_tx.send(()).expect("test fixture");
         let result = handle_channel_request(
             request(HelperChannelAction::Plan { op }),
             &config_thread,
             &host,
             1000,
         );
-        result_tx.send(result).unwrap();
+        result_tx.send(result).expect("test fixture");
     });
-    started_rx.recv().unwrap();
+    started_rx.recv().expect("test fixture");
     assert!(
-        result_rx
-            .recv_timeout(std::time::Duration::from_millis(100))
-            .is_err(),
+        matches!(
+            result_rx.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        ),
         "approval store update must block while the store flock is held"
     );
     drop(held);
-    let response = result_rx
-        .recv_timeout(std::time::Duration::from_secs(2))
-        .expect("plan completes after lock release");
+    let response = result_rx.recv().expect("plan completes after lock release");
     assert!(response.ok, "{response:?}");
-    handle.join().unwrap();
+    handle.join().expect("test fixture");
     let store: HelperApprovalStore = serde_json::from_str(
         &std::fs::read_to_string(stage_core::helper::helper_approval_store_path(
             &config.state_dir,
         ))
-        .unwrap(),
+        .expect("test fixture"),
     )
-    .unwrap();
+    .expect("test fixture");
     assert_eq!(store.pending.len(), 1);
     assert!(lock_path.exists(), "approval lock file is never unlinked");
     cleanup(&root);
@@ -1539,7 +1584,7 @@ fn helper_tool_output_parsers_reject_empty_malformed_and_truncated_outputs() {
             "disabled services = {\n\t\"com.example.x\" => maybe\n}\n",
         ),
     ] {
-        let root = short_root("parse");
+        let root = temp_root("parse");
         let config = test_config(&root);
         let host = FakeHost::new(true, 0);
         host.add_account("stageaccount", 502, false);
@@ -1568,7 +1613,7 @@ fn helper_tool_output_parsers_reject_empty_malformed_and_truncated_outputs() {
         cleanup(&root);
     }
     for (name, groups) in [("empty", ""), ("malformed", "staff bad/group\n")] {
-        let root = short_root("idparse");
+        let root = temp_root("idparse");
         let config = test_config(&root);
         let host = FakeHost::new(true, 0);
         host.add_account("stageaccount", 502, false);
@@ -1589,7 +1634,7 @@ fn helper_tool_output_parsers_reject_empty_malformed_and_truncated_outputs() {
         cleanup(&root);
     }
     for (name, payload) in [("empty", ""), ("truncated", "not-a-uid /bin/x\n")] {
-        let root = short_root("psparse");
+        let root = temp_root("psparse");
         let config = test_config(&root);
         let host = FakeHost::new(true, 0);
         host.add_account("stageaccount", 502, false);
@@ -1610,7 +1655,7 @@ fn helper_tool_output_parsers_reject_empty_malformed_and_truncated_outputs() {
         cleanup(&root);
     }
     for (name, payload) in [("empty", ""), ("malformed", "bad record line\n")] {
-        let root = short_root("dsclparse");
+        let root = temp_root("dsclparse");
         let config = test_config(&root);
         let host = FakeHost::new(true, 0);
         host.add_account("consoleowner", 501, false);
@@ -1635,18 +1680,17 @@ fn helper_tool_output_parsers_reject_empty_malformed_and_truncated_outputs() {
 #[test]
 fn bounded_channel_reads_reject_oversize_and_socket_is_owner_only() {
     use std::io::Write;
-    use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::UnixStream;
 
-    let root = short_root("bounded");
-    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let uid = stage_platform::unix::current_uid().unwrap();
+    let root = temp_root("bounded");
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).expect("test fixture");
+    let uid = stage_platform::unix::current_uid().expect("test fixture");
     let socket = root.join("h.sock");
     let listener = bind_helper_socket(&socket, uid, uid).expect("bind helper socket");
-    let metadata = std::fs::symlink_metadata(&socket).unwrap();
+    let metadata = std::fs::symlink_metadata(&socket).expect("test fixture");
     assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
     let leftovers: Vec<_> = std::fs::read_dir(&root)
-        .unwrap()
+        .expect("test fixture")
         .filter_map(Result::ok)
         .filter(|entry| entry.file_name() != "h.sock")
         .map(|entry| entry.file_name())
@@ -1657,11 +1701,11 @@ fn bounded_channel_reads_reject_oversize_and_socket_is_owner_only() {
     );
     let _ = listener;
 
-    let (mut writer, reader) = UnixStream::pair().unwrap();
+    let (mut writer, reader) = UnixStream::pair().expect("test fixture");
     let oversize = vec![b'x'; stage_helper::MAX_CHANNEL_LINE_BYTES + 64];
-    writer.write_all(&oversize).unwrap();
-    writer.write_all(b"\n").unwrap();
-    writer.flush().unwrap();
+    writer.write_all(&oversize).expect("test fixture");
+    writer.write_all(b"\n").expect("test fixture");
+    writer.flush().expect("test fixture");
     let error = read_channel_request_bounded(&reader).unwrap_err();
     assert!(format!("{error:#}").contains("size limit"));
     cleanup(&root);
@@ -1746,7 +1790,7 @@ fn every_op_rendered_actions_equal_executor_commands_and_approval_render() {
             bundle_id: String::from("com.example.app"),
         },
     ];
-    let root = short_root("actions-match");
+    let root = temp_root("actions-match");
     for (index, op) in ops.into_iter().enumerate() {
         let baseline_record =
             matches!(op, HelperOp::RestoreBaseline { .. }).then(|| HelperBaselineRecord {
@@ -1808,9 +1852,9 @@ fn every_op_rendered_actions_equal_executor_commands_and_approval_render() {
         std::fs::remove_dir_all(&state_dir_placeholder).ok();
         stage_platform::store::create_private_dir_checked(
             &state_dir,
-            stage_platform::unix::current_uid().unwrap(),
+            stage_platform::unix::current_uid().expect("test fixture"),
         )
-        .unwrap();
+        .expect("test fixture");
         let host = FakeHost::new(true, 0);
         host.add_account("consoleowner", 501, false);
         if matches!(op, HelperOp::VerifyStageAccount { .. }) {
@@ -1834,16 +1878,16 @@ fn every_op_rendered_actions_equal_executor_commands_and_approval_render() {
             };
             std::fs::write(
                 state_dir.join(format!("baseline-{uid}.json")),
-                serde_json::to_string_pretty(&record).unwrap(),
+                serde_json::to_string_pretty(&record).expect("test fixture"),
             )
-            .unwrap();
+            .expect("test fixture");
         }
         let fake_fs = FakeHomeResetFs::default();
         stage_helper::execute_channel_op_with_fs(&host, &op, &plan, &state_dir, now, &fake_fs)
             .unwrap_or_else(|error| panic!("execute {op:?}: {error:#}"));
         let executed = host.commands();
         if matches!(op, HelperOp::ResetHomeFromGolden { .. }) {
-            let fs_events = fake_fs.events.lock().unwrap().clone();
+            let fs_events = fake_fs.events.lock().expect("test fixture").clone();
             assert!(
                 fs_events.iter().any(|event| event.starts_with("fs:rename")),
                 "{fs_events:?}"
@@ -1855,7 +1899,11 @@ fn every_op_rendered_actions_equal_executor_commands_and_approval_render() {
                 "{executed:?}"
             );
             assert!(
-                fake_fs.planted_touched.lock().unwrap().is_empty(),
+                fake_fs
+                    .planted_touched
+                    .lock()
+                    .expect("test fixture")
+                    .is_empty(),
                 "home reset touched planted old-home paths"
             );
         } else {
@@ -1901,7 +1949,7 @@ fn every_op_rendered_actions_equal_executor_commands_and_approval_render() {
 fn restore_baseline_actions_are_concrete_from_snapshot_and_executor_uses_only_them() {
     use stage_core::helper::{helper_actions_with_context, HelperBaselineRecord};
 
-    let root = short_root("restore-concrete");
+    let root = temp_root("restore-concrete");
     let config = test_config(&root);
     let uid = 502u32;
     let now = 1_000u64;
@@ -1917,14 +1965,14 @@ fn restore_baseline_actions_are_concrete_from_snapshot_and_executor_uses_only_th
     let state_dir = config.state_dir.clone();
     stage_platform::store::create_private_dir_checked(
         &state_dir,
-        stage_platform::unix::current_uid().unwrap(),
+        stage_platform::unix::current_uid().expect("test fixture"),
     )
-    .unwrap();
+    .expect("test fixture");
     std::fs::write(
         state_dir.join(format!("baseline-{uid}.json")),
-        serde_json::to_string_pretty(&baseline).unwrap(),
+        serde_json::to_string_pretty(&baseline).expect("test fixture"),
     )
-    .unwrap();
+    .expect("test fixture");
     let op = HelperOp::RestoreBaseline {
         account: String::from("stageaccount"),
         uid,
@@ -1984,7 +2032,7 @@ fn restore_baseline_actions_are_concrete_from_snapshot_and_executor_uses_only_th
         "{rendered}"
     );
 
-    host.commands.lock().unwrap().clear();
+    host.commands.lock().expect("test fixture").clear();
     host.override_command(
         "/bin/launchctl",
         "print-disabled",
@@ -2035,7 +2083,8 @@ fn changed_action_builder_output_refuses_existing_approval() {
         full_name: String::from("Stage Account"),
         admin: true,
     };
-    let plan = stage_core::helper::preview_helper_op(op.clone(), 1_000, None).unwrap();
+    let plan =
+        stage_core::helper::preview_helper_op(op.clone(), 1_000, None).expect("test fixture");
     let request =
         stage_core::helper::HelperApprovalRequest::from_plan(&op, &plan, 1_000).expect("pending");
     let mut store = HelperApprovalStore {
@@ -2068,7 +2117,7 @@ fn changed_action_builder_output_refuses_existing_approval() {
 
 #[test]
 fn helper_plan_and_execute_work_over_inprocess_channel_without_spawning_server() {
-    let root = short_root("inproc");
+    let root = temp_root("inproc");
     let config = test_config(&root);
     let host = FakeHost::new(true, 0);
     host.add_account("stageaccount", 502, false);
@@ -2094,13 +2143,13 @@ fn helper_plan_and_execute_work_over_inprocess_channel_without_spawning_server()
 fn home_reset_executor_runs_exact_canonical_order_and_never_touches_planted_old_home_entries() {
     use stage_core::helper::{preview_helper_op_with_context, HelperOp, HELPER_INTERNAL_PROGRAM};
 
-    let root = short_root("reset-order");
+    let root = temp_root("reset-order");
     let state_dir = root.join("state");
     stage_platform::store::create_private_dir_checked(
         &state_dir,
-        stage_platform::unix::current_uid().unwrap(),
+        stage_platform::unix::current_uid().expect("test fixture"),
     )
-    .unwrap();
+    .expect("test fixture");
     let op = HelperOp::ResetHomeFromGolden {
         account: String::from("stageaccount"),
         uid: 502,
@@ -2119,7 +2168,7 @@ fn home_reset_executor_runs_exact_canonical_order_and_never_touches_planted_old_
     stage_helper::execute_channel_op_with_fs(&host, &op, &plan, &state_dir, 1_000, &fs)
         .expect("execute reset");
     assert!(
-        fs.planted_touched.lock().unwrap().is_empty(),
+        fs.planted_touched.lock().expect("test fixture").is_empty(),
         "chown/chmod/ditto/delete must never target planted old-home entries"
     );
     let expected: Vec<String> = plan
@@ -2139,7 +2188,7 @@ fn home_reset_executor_runs_exact_canonical_order_and_never_touches_planted_old_
         })
         .collect();
     // Fake chown logs the resolved gid, so compare every step except the gid value in order.
-    let actual = events.lock().unwrap().clone();
+    let actual = events.lock().expect("test fixture").clone();
     let old_home = format!("/{}/{}", "Users", "stageaccount");
     assert_eq!(actual.len(), expected.len(), "{actual:?}\n{expected:?}");
     for (got, want) in actual.iter().zip(expected.iter()) {
@@ -2191,7 +2240,7 @@ fn home_reset_executor_runs_exact_canonical_order_and_never_touches_planted_old_
 
 #[test]
 fn seed_tcc_executor_drops_to_stage_uid_and_rejects_root_inner_program() {
-    let root = short_root("tcc-uid");
+    let root = temp_root("tcc-uid");
     let config = test_config(&root);
     let op = stage_core::helper::HelperOp::SeedTccApproval {
         account: String::from("stageaccount"),
@@ -2236,9 +2285,9 @@ fn seed_tcc_executor_drops_to_stage_uid_and_rejects_root_inner_program() {
         let state_dir = config.state_dir.clone();
         stage_platform::store::create_private_dir_checked(
             &state_dir,
-            stage_platform::unix::current_uid().unwrap(),
+            stage_platform::unix::current_uid().expect("test fixture"),
         )
-        .unwrap();
+        .expect("test fixture");
         let mut store = stage_core::helper::HelperApprovalStore::default();
         store
             .records
@@ -2254,9 +2303,9 @@ fn seed_tcc_executor_drops_to_stage_uid_and_rejects_root_inner_program() {
             });
         std::fs::write(
             config.state_dir.join("helper-approvals.json"),
-            serde_json::to_string_pretty(&store).unwrap(),
+            serde_json::to_string_pretty(&store).expect("test fixture"),
         )
-        .unwrap();
+        .expect("test fixture");
         handle_channel_request(
             request(HelperChannelAction::Execute { op: op.clone() }),
             &config,
@@ -2265,7 +2314,7 @@ fn seed_tcc_executor_drops_to_stage_uid_and_rejects_root_inner_program() {
         )
     };
     assert!(response.ok, "{response:?}");
-    let recorded = events.lock().unwrap().clone();
+    let recorded = events.lock().expect("test fixture").clone();
     assert!(
         recorded.iter().any(|event| event.starts_with("run-as-uid:502:")
             && event.contains("/usr/bin/sqlite3")),
@@ -2298,7 +2347,7 @@ fn restore_baseline_plan_observes_current_disabled_and_enables_post_snapshot_lab
         helper_actions_with_context, helper_approval_digest, HelperBaselineRecord, HelperOp,
     };
 
-    let root = short_root("restore-observed");
+    let root = temp_root("restore-observed");
     let config = test_config(&root);
     let uid = 502u32;
     let baseline = HelperBaselineRecord {
@@ -2309,14 +2358,14 @@ fn restore_baseline_plan_observes_current_disabled_and_enables_post_snapshot_lab
     };
     stage_platform::store::create_private_dir_checked(
         &config.state_dir,
-        stage_platform::unix::current_uid().unwrap(),
+        stage_platform::unix::current_uid().expect("test fixture"),
     )
-    .unwrap();
+    .expect("test fixture");
     std::fs::write(
         config.state_dir.join(format!("baseline-{uid}.json")),
-        serde_json::to_string_pretty(&baseline).unwrap(),
+        serde_json::to_string_pretty(&baseline).expect("test fixture"),
     )
-    .unwrap();
+    .expect("test fixture");
     let host = FakeHost::new(true, 0);
     host.add_account("stageaccount", uid, false);
     host.add_account("consoleowner", 501, false);
@@ -2414,14 +2463,14 @@ fn restore_baseline_plan_observes_current_disabled_and_enables_post_snapshot_lab
 #[test]
 fn restore_baseline_plan_refuses_malformed_print_disabled_observation() {
     use stage_core::helper::{HelperBaselineRecord, HelperOp};
-    let root = short_root("restore-malformed");
+    let root = temp_root("restore-malformed");
     let config = test_config(&root);
     let uid = 502u32;
     stage_platform::store::create_private_dir_checked(
         &config.state_dir,
-        stage_platform::unix::current_uid().unwrap(),
+        stage_platform::unix::current_uid().expect("test fixture"),
     )
-    .unwrap();
+    .expect("test fixture");
     let baseline = HelperBaselineRecord {
         schema_version: 1,
         uid,
@@ -2430,9 +2479,9 @@ fn restore_baseline_plan_refuses_malformed_print_disabled_observation() {
     };
     std::fs::write(
         config.state_dir.join(format!("baseline-{uid}.json")),
-        serde_json::to_string_pretty(&baseline).unwrap(),
+        serde_json::to_string_pretty(&baseline).expect("test fixture"),
     )
-    .unwrap();
+    .expect("test fixture");
     let host = FakeHost::new(true, 0);
     host.add_account("stageaccount", uid, false);
     host.override_command(
@@ -2510,7 +2559,7 @@ impl HelperHost for SimResetHost {
     }
 
     fn run(&self, argv: &[String], _timeout_ms: u64) -> anyhow::Result<CommandOutput> {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock().expect("test fixture");
         match argv.first().map(String::as_str) {
             Some("/bin/ps") => {
                 state.record()?;
@@ -2545,11 +2594,11 @@ struct SimResetFs {
 
 impl stage_helper::HomeResetFs for SimResetFs {
     fn ensure_private_dir(&self, _path: &Path, _owner_uid: u32) -> anyhow::Result<()> {
-        self.state.lock().unwrap().record()
+        self.state.lock().expect("test fixture").record()
     }
 
     fn create_fresh_private_dir(&self, path: &Path, _owner_uid: u32) -> anyhow::Result<()> {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock().expect("test fixture");
         if path == state.quarantine_dir {
             if state.quarantine_dir_exists {
                 return Err(anyhow::anyhow!("quarantine dir already exists"));
@@ -2571,7 +2620,7 @@ impl stage_helper::HomeResetFs for SimResetFs {
     }
 
     fn rename_path(&self, src: &Path, dst: &Path) -> anyhow::Result<()> {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock().expect("test fixture");
         if src == state.home && dst == state.quarantine_home {
             if !state.home_exists || !state.quarantine_dir_exists {
                 return Err(anyhow::anyhow!("cannot quarantine missing home"));
@@ -2607,11 +2656,11 @@ impl stage_helper::HomeResetFs for SimResetFs {
     }
 
     fn verify_root_trusted_dir(&self, _path: &Path) -> anyhow::Result<()> {
-        self.state.lock().unwrap().record()
+        self.state.lock().expect("test fixture").record()
     }
 
     fn chown_tree_no_follow(&self, path: &Path, _uid: u32, _gid: u32) -> anyhow::Result<()> {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock().expect("test fixture");
         if path != state.staging_dir || !state.staging_dir_exists || !state.staging_populated {
             return Err(anyhow::anyhow!("chown outside populated staging"));
         }
@@ -2620,7 +2669,7 @@ impl stage_helper::HomeResetFs for SimResetFs {
     }
 
     fn chmod_dir_no_follow(&self, path: &Path, _mode: u32) -> anyhow::Result<()> {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock().expect("test fixture");
         if path != state.staging_dir || !state.staging_dir_exists || !state.staging_owned {
             return Err(anyhow::anyhow!("chmod before staging ownership"));
         }
@@ -2629,7 +2678,7 @@ impl stage_helper::HomeResetFs for SimResetFs {
     }
 
     fn remove_tree_no_follow(&self, path: &Path) -> anyhow::Result<()> {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock().expect("test fixture");
         if path != state.quarantine_dir || !state.quarantine_dir_exists {
             return Err(anyhow::anyhow!("final remove of missing quarantine"));
         }
@@ -2639,7 +2688,7 @@ impl stage_helper::HomeResetFs for SimResetFs {
     }
 
     fn remove_tree_if_exists_no_follow(&self, path: &Path) -> anyhow::Result<()> {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock().expect("test fixture");
         if path == state.staging_dir {
             state.staging_dir_exists = false;
             state.staging_populated = false;
@@ -2658,7 +2707,7 @@ impl stage_helper::HomeResetFs for SimResetFs {
     }
 
     fn restore_quarantined_home(&self, home: &Path, quarantine_home: &Path) -> anyhow::Result<()> {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock().expect("test fixture");
         if home != state.home || quarantine_home != state.quarantine_home {
             return Err(anyhow::anyhow!("unexpected recovery paths"));
         }
@@ -2676,7 +2725,7 @@ impl stage_helper::HomeResetFs for SimResetFs {
         {
             return Err(anyhow::anyhow!("unexpected same-device paths"));
         }
-        self.state.lock().unwrap().record()
+        self.state.lock().expect("test fixture").record()
     }
 }
 
@@ -2685,13 +2734,13 @@ fn home_reset_recovers_after_a_crash_after_every_planned_step() {
     use stage_core::helper::{preview_helper_op_with_context, HelperOp, HELPER_INTERNAL_PROGRAM};
     use std::sync::Arc;
 
-    let root = short_root("reset-crash");
+    let root = temp_root("reset-crash");
     let state_dir = root.join("state");
     stage_platform::store::create_private_dir_checked(
         &state_dir,
-        stage_platform::unix::current_uid().unwrap(),
+        stage_platform::unix::current_uid().expect("test fixture"),
     )
-    .unwrap();
+    .expect("test fixture");
     let op = HelperOp::ResetHomeFromGolden {
         account: String::from("stageaccount"),
         uid: 502,
@@ -2765,7 +2814,7 @@ fn home_reset_recovers_after_a_crash_after_every_planned_step() {
             "injected crash after step {fail_after} did not fail"
         );
         {
-            let mut guard = state.lock().unwrap();
+            let mut guard = state.lock().expect("test fixture");
             guard.steps = 0;
             guard.fail_after = None;
         }
@@ -2773,7 +2822,7 @@ fn home_reset_recovers_after_a_crash_after_every_planned_step() {
             .unwrap_or_else(|error| {
                 panic!("rerun after crash at step {fail_after} failed: {error:#}")
             });
-        let final_state = state.lock().unwrap().clone();
+        let final_state = state.lock().expect("test fixture").clone();
         assert!(
             final_state.home_exists && final_state.home_fresh,
             "crash at {fail_after}: missing fresh home: home_exists={} home_fresh={}",

@@ -145,11 +145,6 @@ pub fn build_export_bundle_with_identity(
 
 /// Atomically write an export bundle as pretty JSON (temp file + rename).
 pub fn write_export_bundle(path: &Path, bundle: &Value) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-        }
-    }
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_nanos())
@@ -218,17 +213,8 @@ mod tests {
         }
     }
 
-    fn temp_root(name: &str) -> PathBuf {
-        let root = std::env::temp_dir().join(format!(
-            "stage-export-{name}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|duration| duration.as_nanos())
-                .unwrap_or(0)
-        ));
-        std::fs::create_dir_all(&root).expect("temp dir");
-        root
+    fn temp_root(_name: &str) -> stage_test_support::ShortTempRoot {
+        stage_test_support::short_temp_root().expect("short temp root")
     }
 
     #[test]
@@ -399,11 +385,6 @@ mod tests {
         assert!(text.contains("<HOME>"));
         assert!(text.contains("<REDACTED>"));
         assert!(text.contains("<USER>"));
-        #[expect(
-            clippy::let_underscore_must_use,
-            reason = "test cleanup of the temporary directory is best-effort and has no error channel"
-        )]
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -446,11 +427,6 @@ mod tests {
         assert!(text.contains("<USER>"));
         assert!(text.contains("<HOME>"));
         assert!(text.contains("<REDACTED>"));
-        #[expect(
-            clippy::let_underscore_must_use,
-            reason = "test cleanup of the temporary directory is best-effort and has no error channel"
-        )]
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -511,11 +487,6 @@ mod tests {
         assert!(!text.contains("consoleowner"), "{text}");
         assert!(!text.contains("stageaccount"), "{text}");
         assert!(!text.contains(&users_home), "{text}");
-        #[expect(
-            clippy::let_underscore_must_use,
-            reason = "test cleanup of the temporary directory is best-effort and has no error channel"
-        )]
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -564,12 +535,6 @@ mod tests {
         let text = serde_json::to_string(&bundle).unwrap();
         assert!(!text.contains("configured-value-no-newline"), "{text}");
         assert!(text.contains("<REDACTED>"), "{text}");
-
-        #[expect(
-            clippy::let_underscore_must_use,
-            reason = "test cleanup of the temporary directory is best-effort and has no error channel"
-        )]
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -611,11 +576,6 @@ mod tests {
             error.to_string().contains("absolute"),
             "relative path error should explain requirement: {error}"
         );
-        #[expect(
-            clippy::let_underscore_must_use,
-            reason = "test cleanup of the temporary directory is best-effort and has no error channel"
-        )]
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -632,6 +592,7 @@ mod tests {
         let bundle = build_export_bundle(&cfg, "20261219-100000-demo", 50, 42).expect("bundle");
         assert_eq!(bundle["recent_events"], json!([]));
         let out = root.join("export/out.json");
+        std::fs::create_dir_all(out.parent().expect("export parent")).expect("export dir");
         write_export_bundle(&out, &bundle).expect("write export");
         let parsed: Value =
             serde_json::from_str(&std::fs::read_to_string(&out).expect("read")).expect("json");
@@ -643,10 +604,5 @@ mod tests {
             .collect();
         assert_eq!(entries, vec!["out.json"], "no temp file remains");
         assert!(build_export_bundle(&cfg, "missing-artifact", 1, 42).is_err());
-        #[expect(
-            clippy::let_underscore_must_use,
-            reason = "test cleanup of the temporary directory is best-effort and has no error channel"
-        )]
-        let _ = std::fs::remove_dir_all(&root);
     }
 }

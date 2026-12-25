@@ -1,5 +1,3 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
 use stage_core::mode::{observe, HostFacts, ModeId, ProbeState, SipPosture};
 use stage_core::observe::{Observation, ObservationPolicy, ObservationSource};
 

@@ -30,5 +30,6 @@ serde_json = "1"
 clap = { version = "4", features = ["derive"] }
 
 [dev-dependencies]
+stage-test-support = { path = "../stage-test-support" }
 stage-testkit = { path = "../stage-testkit" }
 stage-project = { path = "../stage-project" }

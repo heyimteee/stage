@@ -12,7 +12,7 @@ use std::path::{Component, Path, PathBuf};
 use nix::dir::Dir;
 use nix::errno::Errno;
 use nix::fcntl::{open, openat, renameat, AtFlags, OFlag, AT_FDCWD};
-use nix::sys::stat::{fchmod, fstat, fstatat, mkdirat, Mode, SFlag};
+use nix::sys::stat::{fchmod, fstat, fstatat, Mode, SFlag};
 use nix::unistd::{fchownat, unlinkat, Gid, Uid, UnlinkatFlags};
 
 use stage_core::error::{ErrorCode, Phase, StageError};
@@ -113,21 +113,37 @@ fn open_parent_private(path: &Path, owner_uid: u32) -> Result<(OwnedFd, PathBuf)
 /// Ensure a child directory exists as a real 0700 directory owned by `owner_uid`.
 pub fn ensure_private_dir(path: &Path, owner_uid: u32) -> Result<(), StageError> {
     let (parent_fd, name) = open_parent_private(path, owner_uid)?;
-    match mkdirat(&parent_fd, &name, Mode::from_bits_truncate(0o700)) {
-        Ok(()) => {}
-        Err(Errno::EEXIST) => {}
-        Err(error) => return Err(fs_error("create private directory", error)),
-    }
+    crate::store::create_private_dir_checked(path, owner_uid).map_err(|error| {
+        fs_error(
+            format!("ensure private directory {}", path.display()),
+            error.message.clone(),
+        )
+    })?;
     verify_private_child(&parent_fd, &name, owner_uid, path)
 }
 
 /// Create a fresh empty 0700 directory owned by `owner_uid`; refuse an existing path.
 pub fn create_fresh_private_dir(path: &Path, owner_uid: u32) -> Result<(), StageError> {
     let (parent_fd, name) = open_parent_private(path, owner_uid)?;
-    mkdirat(&parent_fd, &name, Mode::from_bits_truncate(0o700)).map_err(|error| {
+    match fstatat(&parent_fd, &name, AtFlags::AT_SYMLINK_NOFOLLOW) {
+        Ok(_) => {
+            return Err(poly_error(
+                "create fresh private directory",
+                format!("'{}' already exists", path.display()),
+            ))
+        }
+        Err(Errno::ENOENT) => {}
+        Err(error) => {
+            return Err(fs_error(
+                format!("stat fresh private directory {}", path.display()),
+                error,
+            ))
+        }
+    }
+    crate::store::create_private_dir_checked(path, owner_uid).map_err(|error| {
         fs_error(
             format!("create fresh private directory {}", path.display()),
-            error,
+            error.message.clone(),
         )
     })?;
     verify_private_child(&parent_fd, &name, owner_uid, path)

@@ -145,7 +145,6 @@ fn render_status_human(report: &stage_install::StatusReport) {
     );
 }
 
-#[expect(clippy::result_large_err, reason = "shared Stage error envelope")]
 fn resolve_config(cli: &Cli, current_exe: &Path) -> Result<(InstallConfig, bool), StageError> {
     if let Some(path) = &cli.config {
         let config = InstallConfig::load(path)?;
@@ -173,7 +172,6 @@ fn resolve_config(cli: &Cli, current_exe: &Path) -> Result<(InstallConfig, bool)
     Ok((config, false))
 }
 
-#[expect(clippy::result_large_err, reason = "shared Stage error envelope")]
 fn verify_explicit_config_path(cli: &Cli, config: &InstallConfig) -> Result<(), StageError> {
     let Some(path) = &cli.config else {
         return Ok(());
@@ -192,7 +190,6 @@ fn verify_explicit_config_path(cli: &Cli, config: &InstallConfig) -> Result<(), 
     Ok(())
 }
 
-#[expect(clippy::result_large_err, reason = "shared Stage error envelope")]
 fn run_approve(
     cli: &Cli,
     config: &InstallConfig,
@@ -272,7 +269,6 @@ fn run_approve(
     )
 }
 
-#[expect(clippy::result_large_err, reason = "shared Stage error envelope")]
 fn run(cli: &Cli) -> Result<Value, StageError> {
     let current_exe = std::env::current_exe().map_err(|error| {
         StageError::new(
@@ -390,7 +386,6 @@ fn run(cli: &Cli) -> Result<Value, StageError> {
     }
 }
 
-#[expect(clippy::result_large_err, reason = "shared Stage error envelope")]
 fn plan_preflight_plan(
     config: &InstallConfig,
     current_exe: &Path,

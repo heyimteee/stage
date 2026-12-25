@@ -568,12 +568,12 @@ impl MacViewerDriver {
                 let mut cleanup_errors = Vec::new();
                 for (path, what) in [(&socket, "socket"), (&metadata, "metadata")] {
                     if let Err(cleanup) = self.remove_artifact(path, what) {
-                        cleanup_errors.push(cleanup.message);
+                        cleanup_errors.push(cleanup.message.clone());
                     }
                 }
                 if cleanup_errors.is_empty() {
                     if let Err(cleanup) = self.verify_artifacts_absent(&socket, &metadata) {
-                        cleanup_errors.push(cleanup.message);
+                        cleanup_errors.push(cleanup.message.clone());
                     }
                 }
                 let mut details = serde_json::json!({

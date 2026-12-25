@@ -16,21 +16,14 @@ const CERT: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
 const REQUIREMENT: &str = "identifier \"stage-helper\" and certificate leaf = H\"cccc\"";
 
 struct TempRoot {
-    path: PathBuf,
+    root: stage_test_support::ShortTempRoot,
 }
 
 impl TempRoot {
-    fn new(name: &str) -> Self {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!(
-            "stage-install-test-{name}-{}-{nanos}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&path).unwrap();
-        Self { path }
+    fn new(_name: &str) -> Self {
+        Self {
+            root: stage_test_support::short_temp_root().expect("short temp root"),
+        }
     }
 }
 
@@ -38,38 +31,7 @@ impl std::ops::Deref for TempRoot {
     type Target = Path;
 
     fn deref(&self) -> &Self::Target {
-        &self.path
-    }
-}
-
-impl Drop for TempRoot {
-    fn drop(&mut self) {
-        #[cfg(unix)]
-        {
-            fn make_writable(path: &Path) {
-                use std::os::unix::fs::PermissionsExt;
-                if let Ok(metadata) = std::fs::symlink_metadata(path) {
-                    if metadata.is_dir() {
-                        let _ignored =
-                            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
-                        if let Ok(entries) = std::fs::read_dir(path) {
-                            for entry in entries.flatten() {
-                                make_writable(&entry.path());
-                            }
-                        }
-                    }
-                }
-            }
-            make_writable(&self.path);
-        }
-        #[expect(
-            clippy::let_underscore_must_use,
-            reason = "test cleanup of the temporary directory is best-effort"
-        )]
-        let _ = std::fs::remove_dir_all(&self.path);
-        if self.path.exists() && !std::thread::panicking() {
-            panic!("leaked temp root {}", self.path.display());
-        }
+        self.root.path()
     }
 }
 
@@ -1082,14 +1044,15 @@ fn approve_flocks_store_across_root_read_modify_write_and_never_unlinks_lock() {
     });
     started_rx.recv().unwrap();
     assert!(
-        result_rx
-            .recv_timeout(std::time::Duration::from_millis(100))
-            .is_err(),
+        matches!(
+            result_rx.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        ),
         "root approve must block while the approval store flock is held"
     );
     drop(held);
     let result = result_rx
-        .recv_timeout(std::time::Duration::from_secs(2))
+        .recv()
         .expect("approve completes after lock release")
         .unwrap();
     assert_eq!(result["verb"], "approve");

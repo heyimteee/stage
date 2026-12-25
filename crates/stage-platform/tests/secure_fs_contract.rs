@@ -20,11 +20,9 @@ fn temp_root(name: &str) -> PathBuf {
 }
 
 fn cleanup(root: &Path) {
-    #[expect(
-        clippy::let_underscore_must_use,
-        reason = "test cleanup is best effort"
-    )]
-    let _ = std::fs::remove_dir_all(root);
+    if let Err(error) = std::fs::remove_dir_all(root) {
+        eprintln!("test cleanup failed for {}: {error}", root.display());
+    }
 }
 
 #[test]
@@ -44,7 +42,7 @@ fn private_dirs_reject_existing_fresh_paths_and_symlinked_components() {
     secure_fs::create_fresh_private_dir(&fresh, uid).expect("create fresh");
     let error =
         secure_fs::create_fresh_private_dir(&fresh, uid).expect_err("fresh refuses existing");
-    assert!(error.message.contains("File exists"), "{error:?}");
+    assert!(error.message.contains("already exists"), "{error:?}");
 
     let link = root.join("linked-state");
     symlink(&state, &link).expect("symlink dir");
