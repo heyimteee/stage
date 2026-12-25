@@ -26,9 +26,16 @@ pub fn default_path() -> PathBuf {
 pub fn load(path: Option<&Path>) -> Result<Config> {
     let path = path.map(Path::to_path_buf).unwrap_or_else(default_path);
     // A file that cannot be read is an I/O failure, not a configuration (TOML) problem.
+    // A named file that does not exist is a config problem about the path; any other failure
+    // to read it is an I/O failure. Neither is a TOML problem.
     let text = std::fs::read_to_string(&path).map_err(|e| {
+        let code = if e.kind() == std::io::ErrorKind::NotFound {
+            ErrorCode::ConfigNotInitialized
+        } else {
+            ErrorCode::HostIoError
+        };
         Error::Stage(Box::new(StageError::new(
-            ErrorCode::HostIoError,
+            code,
             Phase::Parse,
             format!("read stage config {}: {e}", path.display()),
         )))

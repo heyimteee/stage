@@ -19,7 +19,8 @@ use crate::error::{ErrorCode, Phase, StageError};
 /// login`, `crane auth login`); a client word may also follow `=`, `:`, `[`, `{` or `,`.
 /// Version 7: a temp path keeps its suffix below the temp root's first component
 /// (`<TMP>/xdg/state/…`) and never swallows the message's `:` separator.
-pub const REDACTION_RULES_VERSION: u32 = 7;
+/// Version 8: `/var/folders` paths at or above the per-user temp dir are redacted whole.
+pub const REDACTION_RULES_VERSION: u32 = 8;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RedactionReport {
@@ -171,11 +172,12 @@ pub fn default_rule_patterns() -> Vec<(&'static str, String)> {
             r"(?i)(\b[a-z][a-z0-9+.-]*://(?-i:[^\s:/@])+:)(?-i:[^\s@/])+(@)",
         ),
         // The temp root plus its first component (the per-run or per-user directory) become
-        // `<TMP>`; the rest of the path stays so an error names its file. A trailing `:` is the
+        // `<TMP>`; a shallower `/var/folders` path (the per-user temp dir itself) is redacted
+        // whole; the rest of the path stays so an error names its file. A trailing `:` is the
         // message's separator, not part of the path.
         (
             "temp_path",
-            r#"(?:/private)?(?:/tmp|/var/folders/[^/\s"',;)}\]:]+/[^/\s"',;)}\]:]+/[^/\s"',;)}\]:]+)/[^/\s"',;)}\]:]+(?::[^/\s"',;)}\]:]+)*"#,
+            r#"(?:/private)?(?:/tmp/[^/\s"',;)}\]:]+(?::[^/\s"',;)}\]:]+)*|/var/folders(?:/[^/\s"',;)}\]:]+){1,3}(?:/[^/\s"',;)}\]:]+(?::[^/\s"',;)}\]:]+)*)?)"#,
         ),
         (
             "private_host",
