@@ -1106,7 +1106,7 @@ pub fn parse_helper_op_args(args: &[String]) -> std::result::Result<HelperOp, St
             let allow = take(&["allow-localhost-only", "allow_localhost_only"])?
                 .map(|value| parse_bool_flag(&value))
                 .transpose()?
-                .unwrap_or(false);
+                .unwrap_or(true);
             HelperOp::ApplyFirewallRules {
                 uid,
                 allow_localhost_only: allow,
@@ -2813,6 +2813,38 @@ mod tests {
                 assert!(plan.argv.windows(2).any(|w| w == ["--bundle-id", bundle]));
             }
         }
+    }
+
+    #[test]
+    fn helper_parse_firewall_defaults_to_closed_localhost_only() {
+        let defaulted = parse_helper_op_args(&[
+            String::from("apply-firewall-rules"),
+            String::from("--uid"),
+            String::from("502"),
+        ])
+        .expect("omitted allow-localhost-only must parse fail-closed");
+        assert_eq!(
+            defaulted,
+            HelperOp::ApplyFirewallRules {
+                uid: 502,
+                allow_localhost_only: true,
+            }
+        );
+        let explicit_open = parse_helper_op_args(&[
+            String::from("apply-firewall-rules"),
+            String::from("--uid"),
+            String::from("502"),
+            String::from("--allow-localhost-only"),
+            String::from("false"),
+        ])
+        .expect("explicit false remains expressible");
+        assert_eq!(
+            explicit_open,
+            HelperOp::ApplyFirewallRules {
+                uid: 502,
+                allow_localhost_only: false,
+            }
+        );
     }
 
     #[test]
