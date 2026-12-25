@@ -96,6 +96,23 @@ pub fn load_redactor(path: Option<&Path>) -> std::result::Result<Redactor, Stage
     redactor_for_config(&cfg)
 }
 
+/// Like [`load_with_redactor`], but a fresh install (no `--config`, and no file at the default
+/// location) yields `None`: read-only commands run without a configured stage. An explicit
+/// `--config` that is missing, and any config that exists but cannot be read or parsed, are
+/// still errors.
+pub fn load_optional_with_redactor(
+    path: Option<&Path>,
+) -> std::result::Result<Option<(Config, Redactor)>, StageError> {
+    if path.is_none() {
+        match std::fs::symlink_metadata(default_path()) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => {}
+        }
+    }
+    load_with_redactor(path).map(Some)
+}
+
 /// Load config and its one configured redactor together at process start.
 pub fn load_with_redactor(
     path: Option<&Path>,

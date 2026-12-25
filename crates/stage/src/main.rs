@@ -855,8 +855,14 @@ enum InitFailure {
 }
 
 fn init_cli_process(cli: &Cli) -> std::result::Result<(), InitFailure> {
-    let (cfg, mut redactor) = stage_platform::config::load_with_redactor(cli.config.as_deref())
+    let loaded = stage_platform::config::load_optional_with_redactor(cli.config.as_deref())
         .map_err(|e| InitFailure::Config(Box::new(e)))?;
+    // Fresh install: no configured identities yet, so only generic rules (and any Stagefile
+    // identities below) apply; commands that need a stage config report that themselves.
+    let (cfg, mut redactor) = match loaded {
+        Some((cfg, redactor)) => (Some(cfg), redactor),
+        None => (None, stage_platform::config::neutral_redactor()),
+    };
     // Commands that consume the Stagefile report its failure in their own result shape; every
     // other command fails here rather than silently running with a weaker redactor.
     let owns_manifest = matches!(
@@ -894,7 +900,9 @@ fn init_cli_process(cli: &Cli) -> std::result::Result<(), InitFailure> {
             Err(error) => return Err(InitFailure::Stagefile(error)),
         },
     }
-    CLI_CONFIG.get_or_init(|| cfg);
+    if let Some(cfg) = cfg {
+        CLI_CONFIG.get_or_init(|| cfg);
+    }
     CLI_REDACTOR.get_or_init(|| redactor);
     Ok(())
 }
@@ -2563,11 +2571,24 @@ mod peer_tests {
                 .unwrap()
                 .extend_from_slice(&buffer[..read]);
         });
+        // The test owns its config: it never reads the developer's HOME or STAGE_CONFIG.
+        let config = root.join("stage.toml");
+        std::fs::write(
+            &config,
+            format!(
+                "[mac]\nssh_host = \"lab-host\"\nvnc_host = \"192.0.2.10\"\nvnc_port = 5900\nconsole_user = \"console-user\"\nlab_dir = \"dev/stage-lab\"\n[stage]\nname = \"demo\"\naccount = \"stage-user\"\nuid = 502\nsecret_file = \"{secret}\"\nshared = \"/Users/Shared/demo-lab\"\nevidence = \"{evidence}\"\n[shadow]\nenabled = false\n",
+                secret = root.join("secret").display(),
+                evidence = root.join("evidence").display(),
+            ),
+        )
+        .unwrap();
         let expected = stage_platform::unix::current_uid().unwrap().wrapping_add(1);
         client::set_expected_uid_override(Some(expected));
         let cli = Cli::try_parse_from([
             "stage",
             "--json",
+            "--config",
+            config.to_str().unwrap(),
             "--socket",
             socket.to_str().unwrap(),
             "modes",

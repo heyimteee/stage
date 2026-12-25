@@ -1715,3 +1715,23 @@ fn broken_stagefile_fails_commands_that_do_not_own_the_manifest() {
     assert!(code_text.starts_with("config."), "{stdout}");
     cleanup(&root);
 }
+
+#[test]
+fn read_only_commands_work_on_a_fresh_install_without_any_config() {
+    let root = stage_test_support::short_temp_root().expect("short temp root");
+    let output = Command::new(binary())
+        .args(["--json", "modes"])
+        .current_dir(&root)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", &root)
+        .env("XDG_RUNTIME_DIR", root.runtime_dir())
+        .output()
+        .expect("run stage");
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    let json: Value = serde_json::from_str(stdout.trim())
+        .unwrap_or_else(|error| panic!("stdout is not JSON ({error}): {stdout}\nstderr: {stderr}"));
+    assert_eq!(output.status.code(), Some(0), "{json}\n{stderr}");
+    assert_eq!(json["ok"], true, "{json}");
+}
