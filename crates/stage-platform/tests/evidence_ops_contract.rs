@@ -733,7 +733,14 @@ mod tests {
         .unwrap();
         // Leftover trash from a simulated crash gets cleaned only on apply.
         let trash = root.join(".trash");
-        fs::create_dir_all(trash.join("leftover-run")).unwrap();
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(trash.join("leftover-run"))
+                .unwrap();
+        }
         fs::write(trash.join("leftover-run/file"), b"left").unwrap();
 
         let options = PruneOptions {
@@ -1863,7 +1870,14 @@ mod tests {
             staging.join("logs/tests"),
             root.join("runs").join(mode.as_str()),
         ] {
-            std::fs::create_dir_all(&dir).map_err(|error| {
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                std::fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(&dir)
+            }
+            .map_err(|error| {
                 stage_core::error::StageError::new(
                     stage_core::error::ErrorCode::HostEvidenceWriteFailed,
                     stage_core::error::Phase::Report,

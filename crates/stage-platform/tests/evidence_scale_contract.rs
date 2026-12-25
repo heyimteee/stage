@@ -262,7 +262,14 @@ mod tests {
             staging.join("logs/tests"),
             root.join("runs").join(mode.as_str()),
         ] {
-            std::fs::create_dir_all(&dir).map_err(|error| {
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                std::fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(&dir)
+            }
+            .map_err(|error| {
                 stage_core::error::StageError::new(
                     stage_core::error::ErrorCode::HostEvidenceWriteFailed,
                     stage_core::error::Phase::Report,

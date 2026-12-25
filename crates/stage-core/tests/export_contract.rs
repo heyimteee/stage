@@ -162,6 +162,7 @@ mod tests {
             build_export_bundle(&cfg, "20261219-100000-demo", 50, 42, &redactor()).expect("bundle");
         assert_eq!(bundle["recent_events"], json!([]));
         let out = root.join("export/out.json");
+        std::fs::create_dir_all(out.parent().expect("export parent")).expect("export dir");
         write_export_bundle(&out, &bundle).expect("write export");
         let parsed: Value =
             serde_json::from_str(&std::fs::read_to_string(&out).expect("read")).expect("json");

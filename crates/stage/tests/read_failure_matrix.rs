@@ -38,6 +38,7 @@ mod tests {
             fs::create_dir_all(&project).unwrap();
             fs::create_dir_all(&work).unwrap();
             fs::create_dir_all(xdg.join("home")).unwrap();
+            fs::set_permissions(&xdg, fs::Permissions::from_mode(0o700)).unwrap();
             fs::create_dir_all(project.join("tests")).unwrap();
             fs::create_dir_all(project.join("fixtures/profile")).unwrap();
             fs::write(project.join("fixtures/profile/prefs.txt"), "seed\n").unwrap();

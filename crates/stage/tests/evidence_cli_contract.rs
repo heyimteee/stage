@@ -30,6 +30,7 @@ mod tests {
             let xdg = root.join("xdg");
             fs::create_dir_all(&project).unwrap();
             fs::create_dir_all(xdg.join("home")).unwrap();
+            fs::set_permissions(&xdg, fs::Permissions::from_mode(0o700)).unwrap();
             fs::create_dir_all(root.join("config")).unwrap();
             fs::write(
             root.join("config/stage.toml"),
