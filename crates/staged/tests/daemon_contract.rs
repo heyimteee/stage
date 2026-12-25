@@ -194,7 +194,7 @@ fn start_harness_with_manual_clock(
     let roots = EngineRoots::under(&root);
     let manual = Arc::new(ManualClock::new(1_700_000_000));
     let clock: Arc<dyn Clock> = manual.clone();
-    let mut config = DaemonConfig::default();
+    let mut config = test_daemon_config();
     configure(&mut config);
     let (factory, platforms) = factory_for_modes_with_clock(modes, clock.clone());
     let daemon = Daemon::new(roots.clone(), factory, clock, config).unwrap();
@@ -320,7 +320,7 @@ fn daemon_start_rejects_overlong_socket_path_up_front() {
     let roots = EngineRoots::under(root.path());
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let (factory, _platforms) = factory_for_modes(&[ModeId::Twin]);
-    let daemon = Daemon::new(roots, factory, clock, DaemonConfig::default()).unwrap();
+    let daemon = Daemon::new(roots, factory, clock, test_daemon_config()).unwrap();
     let long_parent = root.join("x".repeat(120));
     let long_socket = long_parent.join("control.sock");
     let error = daemon
@@ -1459,7 +1459,7 @@ fn subscriber_write_stall_limit_is_validated() {
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let (factory, _platforms) = factory_for_modes(&[ModeId::Twin]);
     for stall_ms in [0, stage_core::api::MAX_SUBSCRIBER_WRITE_STALL_MS + 1] {
-        let mut config = DaemonConfig::default();
+        let mut config = test_daemon_config();
         config.limits.subscriber_write_stall_ms = stall_ms;
         let error = Daemon::new(roots.clone(), factory.clone(), clock.clone(), config)
             .err()
@@ -1623,7 +1623,9 @@ fn provenance_backend_identity_and_health_degrade_are_observable() {
         json!({"op": "daemon.health", "id": "health-degraded", "params": {}}),
     );
     assert_eq!(degraded["ok"], true, "{degraded}");
-    assert_eq!(degraded["result"]["status"], "degraded", "{degraded}");
+    // An unreadable lease is a failed check, and a snapshot with a failed check is never
+    // reported as ok or merely degraded.
+    assert_eq!(degraded["result"]["status"], "unhealthy", "{degraded}");
     assert_eq!(degraded["result"]["lease_status"], "error");
     fs::remove_dir_all(&claim_path).unwrap();
     fs::remove_file(&lease_path).unwrap();
@@ -2020,7 +2022,7 @@ fn socket_bind_revalidates_parent_chain_and_leaves_stale_socket_untouched() {
         roots.clone(),
         factory.clone(),
         clock.clone(),
-        DaemonConfig::default(),
+        test_daemon_config(),
     )
     .unwrap();
     let err = daemon
@@ -2046,7 +2048,7 @@ fn socket_bind_revalidates_parent_chain_and_leaves_stale_socket_untouched() {
     create_private_dir(&fresh_roots.runtime_root);
     fs::set_permissions(&fresh_roots.runtime_root, fs::Permissions::from_mode(0o775)).unwrap();
     let fresh_socket = fresh_roots.runtime_root.join("control.sock");
-    let daemon = Daemon::new(fresh_roots, factory, clock, DaemonConfig::default()).unwrap();
+    let daemon = Daemon::new(fresh_roots, factory, clock, test_daemon_config()).unwrap();
     let err = daemon
         .start(Some(fresh_socket.clone()))
         .err()
@@ -2817,7 +2819,7 @@ fn health_does_not_claim_ok_when_runtime_locks_are_unreadable() {
     let _watchdog = stage_test_support::test_watchdog!();
     let h = start_harness("health-runtime-lock-unreadable");
     let locks = h.roots.runtime_root.join("locks");
-    fs::create_dir_all(&locks).unwrap();
+    private_dirs(&locks).unwrap();
     let lock_path = locks.join("stage-demo.lock");
     fs::write(
         &lock_path,
@@ -2890,7 +2892,7 @@ fn health_doctor_responses_and_persisted_health_are_redacted_at_api_boundary() {
         _root_guard: root_guard,
     };
     let stages = h.roots.state_root.join("stages");
-    fs::create_dir_all(&stages).unwrap();
+    private_dirs(&stages).unwrap();
     fs::write(
         stages.join("demo.json"),
         serde_json::to_string(&json!({
@@ -2918,7 +2920,7 @@ fn health_doctor_responses_and_persisted_health_are_redacted_at_api_boundary() {
     .unwrap();
     let lease_path = roots.host_lease_path();
     if let Some(parent) = lease_path.parent() {
-        fs::create_dir_all(parent).unwrap();
+        private_dirs(parent).unwrap();
     }
     fs::write(
         &lease_path,
@@ -2937,7 +2939,7 @@ fn health_doctor_responses_and_persisted_health_are_redacted_at_api_boundary() {
     )
     .unwrap();
     let locks = h.roots.runtime_root.join("locks");
-    fs::create_dir_all(&locks).unwrap();
+    private_dirs(&locks).unwrap();
     fs::write(
         locks.join("stage-fixture-account-zebra-quartz-7788.lock"),
         serde_json::to_string(&json!({
@@ -3043,7 +3045,7 @@ fn health_cadence_is_o1_for_evidence_and_rescans_only_on_the_slow_interval() {
     let _watchdog = stage_test_support::test_watchdog!();
     let (h, fake) = start_manual_cadence_harness_with("hscale", |roots| {
         let scratch = roots.evidence_root.join("scratch");
-        fs::create_dir_all(&scratch).unwrap();
+        private_dirs(&scratch).unwrap();
         for index in 0..1000u32 {
             fs::write(scratch.join(format!("item-{index:04}")), b"x").unwrap();
         }
@@ -3079,7 +3081,7 @@ fn health_cadence_observes_in_place_runtime_lock_chmod_as_unhealthy() {
     let (h, _fake) = start_manual_cadence_harness("health-lock-chmod");
     let inner = h.inner();
     let locks = h.roots.runtime_root.join("locks");
-    fs::create_dir_all(&locks).unwrap();
+    private_dirs(&locks).unwrap();
     let lock_path = locks.join("stage-chmod.lock");
     fs::write(
         &lock_path,
@@ -3119,7 +3121,7 @@ fn health_refresh_failure_persists_unhealthy_record_with_reason() {
     inner.health_cadence_tick().unwrap();
     assert_eq!(read_health(&h)["status"], "ok");
     let stages = h.roots.state_root.join("stages");
-    fs::create_dir_all(&stages).unwrap();
+    private_dirs(&stages).unwrap();
     fs::write(stages.join("demo.json"), "not valid json").unwrap();
     let error = inner.health_cadence_tick().unwrap_err();
     let unhealthy = read_health(&h);
@@ -3204,6 +3206,14 @@ fn invalid_health_intervals_are_rejected() {
     assert_eq!(error.code, stage_core::error::ErrorCode::ConfigUsageInvalid);
 }
 
+fn private_dirs(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)
+}
+
 fn inventory_of(h: &Harness) -> staged::daemon::EvidenceInventory {
     serde_json::from_str(
         &fs::read_to_string(h.roots.state_root.join("evidence-inventory.json")).unwrap(),
@@ -3234,7 +3244,7 @@ fn inventory_deltas_do_not_rescan_and_cost_is_independent_of_bundle_count() {
             let dir = roots
                 .evidence_root
                 .join(format!("runs/twin/bulk-{index:05}"));
-            fs::create_dir_all(&dir).unwrap();
+            private_dirs(&dir).unwrap();
         }
     });
     let inner = h.inner();
@@ -3243,7 +3253,7 @@ fn inventory_deltas_do_not_rescan_and_cost_is_independent_of_bundle_count() {
     let scans = inner.evidence_scan_count.load(Ordering::SeqCst);
     // One new bundle, one pin-file write and one export-sized file: three tracked deltas.
     let bundle = h.roots.evidence_root.join("runs/twin/bulk-new");
-    fs::create_dir_all(&bundle).unwrap();
+    private_dirs(&bundle).unwrap();
     fs::write(bundle.join("run.json"), b"{}").unwrap();
     inner.note_bundle_dir(&bundle);
     let pins = h.roots.evidence_root.join("pins.json");
@@ -3285,7 +3295,7 @@ fn untracked_mutation_marks_dirty_and_exactly_one_serialized_rescan_clears_it() 
 fn persisted_inventory_is_loaded_on_restart_only_when_it_still_matches() {
     let _watchdog = stage_test_support::test_watchdog!();
     let (mut h, fake) = start_manual_cadence_harness_with("inv-restart", |roots| {
-        fs::create_dir_all(roots.evidence_root.join("runs/twin/placeholder")).unwrap();
+        private_dirs(&roots.evidence_root.join("runs/twin/placeholder")).unwrap();
     });
     let first = inventory_of(&h);
     assert_eq!(first.bundles, 1);
@@ -3299,7 +3309,7 @@ fn persisted_inventory_is_loaded_on_restart_only_when_it_still_matches() {
     assert_eq!(inventory_of(&h).bundles, 1);
     // The tree changed behind the daemon's back: the counts disagree, so rescan.
     h.running.take().unwrap().stop();
-    fs::create_dir_all(h.roots.evidence_root.join("runs/twin/sneaked-in")).unwrap();
+    private_dirs(&h.roots.evidence_root.join("runs/twin/sneaked-in")).unwrap();
     // restart() stops `running`, so put a stopped daemon's slot back first.
     let config = DaemonConfig {
         health_refresh_ms: 60_000,

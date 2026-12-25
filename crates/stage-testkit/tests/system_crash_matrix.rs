@@ -499,7 +499,14 @@ fn crash_matrix_covers_prune_tombstone_before_delete() {
     let evidence = root.join("evidence");
     let old_id = "20200101-000000-old";
     let candidate = evidence.join("runs").join(old_id);
-    fs::create_dir_all(&candidate).unwrap();
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&candidate)
+            .unwrap();
+    }
     fs::write(
         candidate.join("verdict.json"),
         r#"{"rc":0,"created_at":"2020-01-01T00:00:00Z"}"#,

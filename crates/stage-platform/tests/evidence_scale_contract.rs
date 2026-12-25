@@ -3,8 +3,8 @@ mod tests {
     use serde_json::Value;
     use stage_core::error::{CleanupReport, PartialState};
     use stage_core::evidence_v2::{
-        BundleWriter, CleanupRecord, EvidenceFingerprint, FingerprintExtensions, Provenance,
-        RunRecord, RunResult, Selection, Verdict,
+        CleanupRecord, EvidenceFingerprint, FingerprintExtensions, Provenance, RunRecord,
+        RunResult, Selection, Verdict,
     };
     use stage_core::mode::{
         BuiltinModeContract, EnvironmentMetadata, HostFacts, ModeContract, ModeFacts, ModeId,
@@ -95,7 +95,7 @@ mod tests {
             1_790_000_000,
             Selection::default(),
         );
-        let writer = BundleWriter::create(
+        let writer = create_bundle_writer(
             root,
             run_id,
             ModeId::Twin,
@@ -243,5 +243,33 @@ mod tests {
             "{error:?}"
         );
         // cleanup template writable files before Drop
+    }
+
+    /// Prepares the staging layout the engine prepares before it creates a bundle writer.
+    fn create_bundle_writer(
+        root: &std::path::Path,
+        run_id: &str,
+        mode: stage_core::mode::ModeId,
+        run: &stage_core::evidence_v2::RunRecord,
+        redactor: &stage_core::redact::Redactor,
+    ) -> Result<stage_core::evidence_v2::BundleWriter, stage_core::error::StageError> {
+        let staging = stage_core::evidence_v2::staging_path(root, run_id);
+        for dir in [
+            staging.clone(),
+            staging.join("artifacts"),
+            staging.join("screenshots"),
+            staging.join("logs"),
+            staging.join("logs/tests"),
+            root.join("runs").join(mode.as_str()),
+        ] {
+            std::fs::create_dir_all(&dir).map_err(|error| {
+                stage_core::error::StageError::new(
+                    stage_core::error::ErrorCode::HostEvidenceWriteFailed,
+                    stage_core::error::Phase::Report,
+                    format!("prepare {}: {error}", dir.display()),
+                )
+            })?;
+        }
+        stage_core::evidence_v2::BundleWriter::create(root, run_id, mode, run, redactor)
     }
 }

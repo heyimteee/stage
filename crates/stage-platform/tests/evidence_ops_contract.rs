@@ -6,10 +6,9 @@ mod tests {
     };
     use stage_core::evidence_v2::{
         format_timestamp, verify_bundle, ArtifactPrivacy, ArtifactWriteOptions, BackendIdentity,
-        BundleWriter, CaptureDecision, CaptureStatus, CleanupRecord, EventCategoryV2,
-        EvidenceFingerprint, FingerprintExtensions, MeasurementRecord, MeasurementScope,
-        MeasurementWindow, Provenance, RunEvent, RunRecord, RunResult, Selection, TestResult,
-        TestStatus, Verdict,
+        CaptureDecision, CaptureStatus, CleanupRecord, EventCategoryV2, EvidenceFingerprint,
+        FingerprintExtensions, MeasurementRecord, MeasurementScope, MeasurementWindow, Provenance,
+        RunEvent, RunRecord, RunResult, Selection, TestResult, TestStatus, Verdict,
     };
     use stage_core::mode::{
         BuiltinModeContract, EnvironmentMetadata, HostFacts, ModeContract, ModeFacts, ModeId,
@@ -30,21 +29,23 @@ mod tests {
     use std::cell::Cell;
     use std::fs;
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicU64, Ordering};
 
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
     thread_local! {
         static LIVE_ROOTS: Cell<u64> = const { Cell::new(0) };
     }
 
     struct TempRoot {
         path: PathBuf,
+        _guard: stage_test_support::ShortTempRoot,
     }
 
     impl TempRoot {
-        fn new(path: PathBuf) -> Self {
+        fn new(guard: stage_test_support::ShortTempRoot) -> Self {
             LIVE_ROOTS.with(|count| count.set(count.get() + 1));
-            Self { path }
+            Self {
+                path: guard.path().to_path_buf(),
+                _guard: guard,
+            }
         }
 
         fn check_no_leaks() {
@@ -69,9 +70,6 @@ mod tests {
 
     impl Drop for TempRoot {
         fn drop(&mut self) {
-            if self.path.exists() {
-                cleanup(&self.path);
-            }
             LIVE_ROOTS.with(|count| count.set(count.get().saturating_sub(1)));
         }
     }
@@ -80,12 +78,8 @@ mod tests {
         stage_core::redact::Redactor::for_single_user("stage-test", "/tmp/stage-test-home")
     }
 
-    fn temp_root(name: &str) -> TempRoot {
-        let seq = COUNTER.fetch_add(1, Ordering::SeqCst);
-        let root =
-            std::env::temp_dir().join(format!("stage-evo-{name}-{}-{seq}", std::process::id()));
-        fs::create_dir_all(&root).unwrap();
-        TempRoot::new(root)
+    fn temp_root(_name: &str) -> TempRoot {
+        TempRoot::new(stage_test_support::short_temp_root().unwrap())
     }
 
     fn make_writable_tree(path: &Path) {
@@ -170,7 +164,7 @@ mod tests {
             profile: Some(String::from("default")),
         };
         let run = RunRecord::new(run_id, "demo", "smoke", ModeId::Twin, created, selection);
-        let writer = BundleWriter::create(
+        let writer = create_bundle_writer(
             root,
             run_id,
             ModeId::Twin,
@@ -659,7 +653,7 @@ mod tests {
             1_790_000_000,
             selection,
         );
-        let writer = BundleWriter::create(
+        let writer = create_bundle_writer(
             &root,
             run_id,
             ModeId::Twin,
@@ -1518,7 +1512,7 @@ mod tests {
             1_790_000_000,
             selection,
         );
-        let writer = BundleWriter::create(root, run_id, ModeId::Twin, &run, redactor).unwrap();
+        let writer = create_bundle_writer(root, run_id, ModeId::Twin, &run, redactor).unwrap();
         let metadata = mode_metadata(run_id);
         let provenance = Provenance::new(
             run_id,
@@ -1850,5 +1844,33 @@ mod tests {
         assert!(stage_platform::evidence_ops::read_ndjson_tail(&huge_line, 1).is_err());
         drop(root);
         TempRoot::check_no_leaks();
+    }
+
+    /// Prepares the staging layout the engine prepares before it creates a bundle writer.
+    fn create_bundle_writer(
+        root: &std::path::Path,
+        run_id: &str,
+        mode: stage_core::mode::ModeId,
+        run: &stage_core::evidence_v2::RunRecord,
+        redactor: &stage_core::redact::Redactor,
+    ) -> Result<stage_core::evidence_v2::BundleWriter, stage_core::error::StageError> {
+        let staging = stage_core::evidence_v2::staging_path(root, run_id);
+        for dir in [
+            staging.clone(),
+            staging.join("artifacts"),
+            staging.join("screenshots"),
+            staging.join("logs"),
+            staging.join("logs/tests"),
+            root.join("runs").join(mode.as_str()),
+        ] {
+            std::fs::create_dir_all(&dir).map_err(|error| {
+                stage_core::error::StageError::new(
+                    stage_core::error::ErrorCode::HostEvidenceWriteFailed,
+                    stage_core::error::Phase::Report,
+                    format!("prepare {}: {error}", dir.display()),
+                )
+            })?;
+        }
+        stage_core::evidence_v2::BundleWriter::create(root, run_id, mode, run, redactor)
     }
 }

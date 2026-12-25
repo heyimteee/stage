@@ -3944,9 +3944,9 @@ struct MatrixFixture {
 fn seed_matrix_bundle(roots: &EngineRoots, now: u64) -> String {
     use stage_core::error::{CleanupReport, CleanupStep, PartialState, ResidualState, RunContext};
     use stage_core::evidence_v2::{
-        format_timestamp, ArtifactPrivacy, ArtifactWriteOptions, BackendIdentity, BundleWriter,
-        CleanupRecord, EvidenceFingerprint, FingerprintExtensions, Provenance, RunRecord,
-        RunResult, RunState, Selection, Verdict,
+        format_timestamp, ArtifactPrivacy, ArtifactWriteOptions, BackendIdentity, CleanupRecord,
+        EvidenceFingerprint, FingerprintExtensions, Provenance, RunRecord, RunResult, RunState,
+        Selection, Verdict,
     };
     use stage_core::mode::{
         BuiltinModeContract, EnvironmentMetadata, HostFacts, ModeContract, ModeId, SipPosture,
@@ -3971,7 +3971,7 @@ fn seed_matrix_bundle(roots: &EngineRoots, now: u64) -> String {
     };
     let run = RunRecord::new(&run_id, "demo", "smoke", ModeId::Twin, now, selection)
         .with_state(RunState::Running);
-    let writer = BundleWriter::create(
+    let writer = create_bundle_writer(
         &roots.evidence_root,
         &run_id,
         ModeId::Twin,
@@ -6822,4 +6822,32 @@ tests:
         );
     }
     stage_testkit::cleanup_temp_root(&root);
+}
+
+/// Prepares the staging layout the engine prepares before it creates a bundle writer.
+fn create_bundle_writer(
+    root: &std::path::Path,
+    run_id: &str,
+    mode: stage_core::mode::ModeId,
+    run: &stage_core::evidence_v2::RunRecord,
+    redactor: &stage_core::redact::Redactor,
+) -> Result<stage_core::evidence_v2::BundleWriter, stage_core::error::StageError> {
+    let staging = stage_core::evidence_v2::staging_path(root, run_id);
+    for dir in [
+        staging.clone(),
+        staging.join("artifacts"),
+        staging.join("screenshots"),
+        staging.join("logs"),
+        staging.join("logs/tests"),
+        root.join("runs").join(mode.as_str()),
+    ] {
+        std::fs::create_dir_all(&dir).map_err(|error| {
+            stage_core::error::StageError::new(
+                stage_core::error::ErrorCode::HostEvidenceWriteFailed,
+                stage_core::error::Phase::Report,
+                format!("prepare {}: {error}", dir.display()),
+            )
+        })?;
+    }
+    stage_core::evidence_v2::BundleWriter::create(root, run_id, mode, run, redactor)
 }

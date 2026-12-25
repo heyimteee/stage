@@ -1665,7 +1665,7 @@ fn offline_doctor_inspects_runtime_locks_instead_of_trusting_fresh_ok_health() {
         ),
     )
     .expect("health");
-    let locks = root.join("run/stage/locks");
+    let locks = root.runtime_dir().join("stage/locks");
     fs::create_dir_all(&locks).expect("locks dir");
     fs::write(
         locks.join("stage-demo.lock"),

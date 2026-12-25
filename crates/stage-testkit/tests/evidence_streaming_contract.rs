@@ -1,9 +1,8 @@
 use serde_json::{json, Value};
 use stage_core::error::{CleanupReport, PartialState, RunContext};
 use stage_core::evidence_v2::{
-    verify_bundle, ArtifactPrivacy, ArtifactWriteOptions, BundleWriter, CleanupRecord,
-    EvidenceFingerprint, FingerprintExtensions, Provenance, RunRecord, RunResult, Selection,
-    Verdict,
+    verify_bundle, ArtifactPrivacy, ArtifactWriteOptions, CleanupRecord, EvidenceFingerprint,
+    FingerprintExtensions, Provenance, RunRecord, RunResult, Selection, Verdict,
 };
 use stage_core::mode::{
     BuiltinModeContract, EnvironmentMetadata, HostFacts, ModeContract, ModeFacts, ModeId,
@@ -143,7 +142,7 @@ fn export_and_import_stream_large_text_archive_with_bounded_peak_rss() {
     );
     let redactor = Redactor::for_single_user("local-user", "/tmp/local-home")
         .with_known_secrets(&[String::from(SECRET), String::from(SPACED_SECRET)]);
-    let writer = BundleWriter::create(root.path(), run_id, ModeId::Twin, &run, &redactor).unwrap();
+    let writer = create_bundle_writer(root.path(), run_id, ModeId::Twin, &run, &redactor).unwrap();
     let meta = metadata(run_id).unwrap();
     let provenance = Provenance::new(run_id, "0.1.0", "sha256:manifest", None, None);
     let fingerprint = EvidenceFingerprint::new(
@@ -264,4 +263,32 @@ fn export_and_import_stream_large_text_archive_with_bounded_peak_rss() {
         assert!(saw_redacted, "missing redaction marker in {relative}");
     }
     assert!(json!(bytes).is_u64());
+}
+
+/// Prepares the staging layout the engine prepares before it creates a bundle writer.
+fn create_bundle_writer(
+    root: &std::path::Path,
+    run_id: &str,
+    mode: stage_core::mode::ModeId,
+    run: &stage_core::evidence_v2::RunRecord,
+    redactor: &stage_core::redact::Redactor,
+) -> Result<stage_core::evidence_v2::BundleWriter, stage_core::error::StageError> {
+    let staging = stage_core::evidence_v2::staging_path(root, run_id);
+    for dir in [
+        staging.clone(),
+        staging.join("artifacts"),
+        staging.join("screenshots"),
+        staging.join("logs"),
+        staging.join("logs/tests"),
+        root.join("runs").join(mode.as_str()),
+    ] {
+        std::fs::create_dir_all(&dir).map_err(|error| {
+            stage_core::error::StageError::new(
+                stage_core::error::ErrorCode::HostEvidenceWriteFailed,
+                stage_core::error::Phase::Report,
+                format!("prepare {}: {error}", dir.display()),
+            )
+        })?;
+    }
+    stage_core::evidence_v2::BundleWriter::create(root, run_id, mode, run, redactor)
 }

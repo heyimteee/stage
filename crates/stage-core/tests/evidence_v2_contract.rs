@@ -42,6 +42,22 @@ fn ensure_test_dir(path: &Path) -> Result<(), StageError> {
 }
 
 fn create_writer(root: &Path, run_id: &str, mode: ModeId, run: &RunRecord) -> BundleWriter {
+    create_writer_with(
+        root,
+        run_id,
+        mode,
+        run,
+        &Redactor::for_single_user("local-user", "/tmp/local-home"),
+    )
+}
+
+fn create_writer_with(
+    root: &Path,
+    run_id: &str,
+    mode: ModeId,
+    run: &RunRecord,
+    redactor: &Redactor,
+) -> BundleWriter {
     let staging = root.join("staging").join(run_id);
     for dir in [
         staging.clone(),
@@ -53,14 +69,7 @@ fn create_writer(root: &Path, run_id: &str, mode: ModeId, run: &RunRecord) -> Bu
     ] {
         fs::create_dir_all(&dir).unwrap();
     }
-    BundleWriter::create(
-        root,
-        run_id,
-        mode,
-        run,
-        &Redactor::for_single_user("local-user", "/tmp/local-home"),
-    )
-    .unwrap()
+    BundleWriter::create(root, run_id, mode, run, redactor).unwrap()
 }
 
 fn make_writable_tree(path: &Path) {
@@ -261,7 +270,7 @@ fn configured_redactor_scrubs_event_provenance_and_run_correlation_at_writer_bou
         .with_known_secrets(std::slice::from_ref(&secret));
     let mut run = run_record(run_id, 1_790_000_010);
     run.correlation_id = Some(raw_correlation.clone());
-    let writer = BundleWriter::create(&root, run_id, ModeId::Twin, &run, &redactor).unwrap();
+    let writer = create_writer_with(&root, run_id, ModeId::Twin, &run, &redactor);
     let mut event = RunEvent::new(
         run_id,
         "demo",

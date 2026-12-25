@@ -107,7 +107,14 @@ mod tests {
     fn rotation_never_overwrites_colliding_archive_names() {
         let root = temp_root("collision");
         let logs = root.join("logs");
-        fs::create_dir_all(&logs).unwrap();
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&logs)
+                .unwrap();
+        }
         let colliding = logs.join("daemon.100-0001.ndjson");
         fs::write(&colliding, "{\"sentinel\":true}\n").unwrap();
         #[cfg(unix)]
