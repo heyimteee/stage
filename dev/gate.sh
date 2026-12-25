@@ -1,0 +1,140 @@
+#!/usr/bin/env bash
+# Stage gate: the one verification tool for implementers, the lead and CI.
+#
+#   dev/gate.sh                 gate the committed HEAD of the current worktree, in place
+#   dev/gate.sh --stress        ... plus 36 parallel stress runs (lead, before merging)
+#   dev/gate.sh --rev <rev>     gate <rev> in a throwaway detached worktree with its own build dirs
+#   dev/gate.sh --no-cross      skip the macOS cross-check (CI's native macOS job)
+#
+# Every check must positively run; anything that cannot be measured is a FAIL, never a zero.
+# The tree must be clean, so the verdict names exactly one commit. Tests run hermetically, like
+# CI: an empty HOME and no XDG dirs. In place, the default and fake-backend builds use separate
+# target dirs (target/, target-feature/) so neither overwrites the other's binaries.
+set -uo pipefail
+
+stress=0 cross=1 rev="" parallel=""
+while [ $# -gt 0 ]; do
+  case $1 in
+    --stress) stress=1 ;;
+    --no-cross) cross=0 ;;
+    --rev) rev=${2:?--rev needs a revision}; shift ;;
+    --parallel) parallel=${2:?--parallel needs a number}; shift ;;
+    -h | --help) sed -n '2,12p' "$0"; exit 0 ;;
+    *) echo "unknown argument: $1" >&2; exit 2 ;;
+  esac
+  shift
+done
+
+fails=0
+bad() { echo "FAIL: $*"; fails=$((fails + 1)); }
+command -v cargo >/dev/null || { echo "REFUSED: cargo not on PATH"; exit 2; }
+renice -n 19 $$ >/dev/null 2>&1 || true # children inherit the lowest CPU priority
+script_dir=$(cd "$(dirname "$0")" && pwd)
+export TMPDIR=${TMPDIR:-/tmp} CARGO_INCREMENTAL=0
+export CARGO_HOME=${CARGO_HOME:-$HOME/.cargo} RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}
+[ -d /proc ] && [ -f "$script_dir/target-guard.py" ] && { python3 -I "$script_dir/target-guard.py" >/dev/null || echo "note: guard reports busy dirs over budget"; }
+
+if [ -n "$rev" ]; then
+  repo=$(git -C "$script_dir/.." rev-parse --show-toplevel) || exit 2
+  sha=$(git -C "$repo" rev-parse --verify "$rev^{commit}") || exit 2
+  wt=$repo/.worktrees/gate-${sha:0:12}
+  build=$repo/.worktrees/gate-${sha:0:12}-target
+  git -C "$repo" worktree remove --force "$wt" 2>/dev/null
+  git -C "$repo" worktree add -q --detach "$wt" "$sha" || exit 2
+  target_default=$build/default target_feature=$build/feature logs=$repo/.worktrees/gate-${sha:0:12}-logs
+else
+  wt=$(git rev-parse --show-toplevel) || exit 2
+  if [ -n "$(git -C "$wt" status --porcelain)" ]; then
+    echo "REFUSED: $wt has uncommitted or untracked changes; commit first so the verdict names one commit"
+    git -C "$wt" status --short | head -10
+    exit 2
+  fi
+  sha=$(git -C "$wt" rev-parse HEAD)
+  target_default=$wt/target target_feature=$wt/target-feature logs=$wt/target/gate-logs
+fi
+cd "$wt" || exit 2
+mkdir -p "$logs" || exit 2
+echo "gate ${sha:0:12} in $wt"
+scrub_home=$(mktemp -d "$TMPDIR/gate-home-XXXXXX") || exit 2
+cleanup() {
+  rm -rf "$scrub_home"
+  if [ -n "$rev" ]; then cd / && git -C "$repo" worktree remove --force "$wt" && rm -rf "$build"; fi
+}
+trap cleanup EXIT
+
+F=(--features stage/fake-backend,staged/fake-backend)
+D() { CARGO_TARGET_DIR=$target_default cargo "$@"; }
+X() { CARGO_TARGET_DIR=$target_feature cargo "$@"; }
+hermetic() { env -u XDG_CONFIG_HOME -u XDG_STATE_HOME -u XDG_DATA_HOME -u XDG_CACHE_HOME -u XDG_RUNTIME_DIR HOME="$scrub_home" "$@"; }
+DT() { hermetic env CARGO_TARGET_DIR="$target_default" cargo "$@"; }
+XT() { hermetic env CARGO_TARGET_DIR="$target_feature" cargo "$@"; }
+
+step() { # <label> <log> <command...>: record ok/FAIL from the command's exit status
+  local label=$1 log=$2; shift 2
+  if "$@" >"$logs/$log" 2>&1; then echo "ok   $label"; else bad "$label"; grep -E '^(error|warning)|-->|panicked' "$logs/$log" | head -8; fi
+}
+step "fmt" fmt.txt cargo fmt --all --check
+step "clippy default" clippy-default.txt D clippy -q --workspace --all-targets -- -D warnings
+step "clippy fake-backend" clippy-feature.txt X clippy -q --workspace --all-targets "${F[@]}" -- -D warnings
+if [ "$cross" = 1 ]; then
+  # macOS compile check from Linux: catches cfg and type differences before CI does.
+  step "macos check default" mac-default.txt D check -q --workspace --all-targets --target aarch64-apple-darwin
+  step "macos check fake-backend" mac-feature.txt X check -q --workspace --all-targets --target aarch64-apple-darwin "${F[@]}"
+fi
+
+tests() { # <name> <runner> [cargo args]: full --no-fail-fast run, counts summed from the output
+  local name=$1 runner=$2 rc binaries passed failed; shift 2
+  $runner test -q --workspace --no-fail-fast "$@" >"$logs/test-$name.txt" 2>&1; rc=$?
+  read -r binaries passed failed < <(grep -E '^test result' "$logs/test-$name.txt" | awk '{p += $4; f += $6; n++} END {print n + 0, p + 0, f + 0}')
+  echo "tests $name: $passed passed, $failed failed in $binaries binaries (exit $rc)"
+  if [ "$rc" != 0 ] || [ "$binaries" = 0 ] || [ "$failed" != 0 ]; then
+    bad "tests $name"
+    grep -E 'panicked at|^    [A-Za-z0-9_:]+$|^error' "$logs/test-$name.txt" | head -10
+  fi
+}
+tests default DT
+tests fake-backend XT "${F[@]}"
+
+graph() { # <label> <expected count> <pattern> <cargo tree args...>
+  local label=$1 want=$2 pattern=$3 out got; shift 3
+  if ! out=$(D tree "$@" 2>&1); then bad "$label: cargo tree failed: $(tail -1 <<<"$out")"; return; fi
+  [ -n "$out" ] || { bad "$label: empty cargo tree"; return; }
+  got=$(grep -c -- "$pattern" <<<"$out")
+  echo "$label: $got"
+  [ "$got" = "$want" ] || bad "$label"
+}
+graph "staged default: injection features" 0 injection -p staged -e features
+graph "staged fake-backend: injection features" 0 injection -p staged --features fake-backend -e features
+graph "staged prod graph: stage-test-support" 0 stage-test-support -p staged -e normal
+graph "staged prod graph: sanity (staged present)" 1 '^staged ' -p staged -e normal
+allows=$(git grep -c -E '#!?\[allow\(' -- 'crates/*.rs' | awk -F: '{s += $NF} END {print s + 0}')
+echo "allow attributes: $allows"
+[ "$allows" = 0 ] || bad "allow attributes"
+
+if [ "$stress" = 1 ]; then
+  # Stress catches timing flakiness. Exhaustive matrices (*_matrix_covers_*) are deterministic,
+  # already ran above, and spawn parallel children, so stress skips them.
+  n=${parallel:-$(nproc)}
+  run_stress() { # <tag> <runner> [cargo args]
+    local tag=$1 runner=$2 i; shift 2
+    for i in $(seq 1 "$n"); do
+      ($runner test -q --workspace "$@" -- --skip matrix_covers >"$logs/stress-$tag-$i.txt" 2>&1; echo $? >"$logs/stress-$tag-$i.rc") &
+    done
+    wait
+  }
+  rm -f "$logs"/stress-*
+  for r in 1 2 3 4; do run_stress "d$r" DT; done
+  for r in 1 2; do run_stress "f$r" XT "${F[@]}"; done
+  for kind in d f; do
+    runs=$(ls "$logs"/stress-"$kind"*.rc 2>/dev/null | wc -l)
+    failing=$(grep -Lx 0 "$logs"/stress-"$kind"*.rc 2>/dev/null | wc -l)
+    echo "stress $kind: $failing/$runs failing"
+    [ "$runs" -gt 0 ] && [ "$failing" = 0 ] || bad "stress $kind"
+  done
+  cat "$logs"/stress-*.txt | grep -E '^    [A-Za-z0-9_:]+$|panicked at' | cut -c1-200 | sort | uniq -c | head
+fi
+
+leftover=$(find "$scrub_home" -mindepth 1 -maxdepth 2 | head -3)
+[ -z "$leftover" ] || echo "note: tests wrote into the hermetic HOME: $leftover"
+if [ "$fails" = 0 ]; then echo "GATE PASS ${sha:0:12}"; else echo "GATE FAIL ${sha:0:12} ($fails failing checks; logs in $logs)"; fi
+[ "$fails" = 0 ]
