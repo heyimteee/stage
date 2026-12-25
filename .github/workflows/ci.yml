@@ -25,7 +25,13 @@ jobs:
           cache-directories: target-feature
       - run: rustup target add aarch64-apple-darwin
       # The same gate implementers and the lead run locally (dev/gate.sh).
-      - run: bash dev/gate.sh
+      - run: bash dev/gate.sh --test-timeout 10
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gate-logs-linux
+          path: target/gate-logs
+          if-no-files-found: ignore
       - run: bash dev/test-target-guard.sh
 
   macos:
@@ -36,4 +42,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-directories: target-feature
-      - run: bash dev/gate.sh --no-cross
+      - run: bash dev/gate.sh --no-cross --test-timeout 25
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gate-logs-macos
+          path: target/gate-logs
+          if-no-files-found: ignore

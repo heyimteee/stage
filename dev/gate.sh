@@ -5,6 +5,8 @@
 #   dev/gate.sh --stress        ... plus 36 parallel stress runs (lead, before merging)
 #   dev/gate.sh --rev <rev>     gate <rev> in a throwaway detached worktree with its own build dirs
 #   dev/gate.sh --no-cross      skip the macOS cross-check (CI's native macOS job)
+#   --test-timeout <minutes>    deadline per full test run (default 20); a hang is a FAIL that
+#                               names the tests still running, instead of a silent job timeout
 #
 # Every check must positively run; anything that cannot be measured is a FAIL, never a zero.
 # The tree must be clean, so the verdict names exactly one commit. Tests run hermetically, like
@@ -12,14 +14,15 @@
 # target dirs (target/, target-feature/) so neither overwrites the other's binaries.
 set -uo pipefail
 
-stress=0 cross=1 rev="" parallel=""
+stress=0 cross=1 rev="" parallel="" test_timeout=20
 while [ $# -gt 0 ]; do
   case $1 in
     --stress) stress=1 ;;
     --no-cross) cross=0 ;;
     --rev) rev=${2:?--rev needs a revision}; shift ;;
     --parallel) parallel=${2:?--parallel needs a number}; shift ;;
-    -h | --help) sed -n '2,12p' "$0"; exit 0 ;;
+    --test-timeout) test_timeout=${2:?--test-timeout needs minutes}; shift ;;
+    -h | --help) sed -n '2,14p' "$0"; exit 0 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
   shift
@@ -87,14 +90,34 @@ if [ "$cross" = 1 ]; then
   step "macos check fake-backend" mac-feature.txt X check -q --workspace --all-targets --target aarch64-apple-darwin "${F[@]}"
 fi
 
+with_deadline() { # <seconds> <log> <command...>: run in its own process group; 124 on timeout
+  local limit=$1 log=$2 pid waited=0; shift 2
+  set -m; "$@" >"$log" 2>&1 & pid=$!; set +m
+  while kill -0 "$pid" 2>/dev/null; do
+    if [ "$waited" -ge "$limit" ]; then
+      kill -TERM -- "-$pid" 2>/dev/null; sleep 5; kill -KILL -- "-$pid" 2>/dev/null
+      wait "$pid" 2>/dev/null; return 124
+    fi
+    sleep 5; waited=$((waited + 5))
+  done
+  wait "$pid"
+}
 tests() { # <name> <runner> [cargo args]: full --no-fail-fast run, counts summed from the output
-  local name=$1 runner=$2 rc binaries passed failed; shift 2
-  $runner test -q --workspace --no-fail-fast "$@" >"$logs/test-$name.txt" 2>&1; rc=$?
+  local name=$1 runner=$2 rc binaries passed failed log; shift 2
+  log=$logs/test-$name.txt
+  # Not -q: the log keeps each binary's name and libtest's "running for over 60 seconds" notes.
+  with_deadline $((test_timeout * 60)) "$log" $runner test --workspace --no-fail-fast "$@"; rc=$?
+  if [ "$rc" = 124 ]; then
+    bad "tests $name: still running after ${test_timeout} min"
+    echo "  last binary: $(grep -E '^ +Running ' "$log" | tail -1 | sed -E 's/^ +//')"
+    grep -E 'has been running for over' "$log" | sed 's/^/  /' | tail -10
+    return
+  fi
   read -r binaries passed failed < <(grep -E '^test result' "$logs/test-$name.txt" | awk '{p += $4; f += $6; n++} END {print n + 0, p + 0, f + 0}')
   echo "tests $name: $passed passed, $failed failed in $binaries binaries (exit $rc)"
   if [ "$rc" != 0 ] || [ "$binaries" = 0 ] || [ "$failed" != 0 ]; then
     bad "tests $name"
-    grep -E 'panicked at|^    [A-Za-z0-9_:]+$|^error' "$logs/test-$name.txt" | head -10
+    grep -E 'panicked at|^    [A-Za-z0-9_:]+$|^error' "$log" | head -10
   fi
 }
 tests default DT
