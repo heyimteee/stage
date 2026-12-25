@@ -1567,7 +1567,11 @@ fn helper_channel_plan_and_execute_updates_flock_the_approval_store() {
     };
     let lock_path = stage_core::helper::helper_approval_lock_path(&config.state_dir);
     if let Some(parent) = lock_path.parent() {
-        stage_platform::store::create_private_dir_checked(parent, 1000).expect("test fixture");
+        stage_platform::store::create_private_dir_checked(
+            parent,
+            stage_platform::unix::current_uid().expect("test fixture"),
+        )
+        .expect("test fixture");
     }
     let held = stage_platform::store::lock_exclusive(&lock_path).expect("test fixture");
     let config_thread = config.clone();
