@@ -1296,7 +1296,10 @@ mod tests {
                 .1,
         )
         .unwrap();
-        assert_eq!(redaction_json["rules_version"], 1);
+        assert_eq!(
+            redaction_json["rules_version"],
+            stage_core::redact::REDACTION_RULES_VERSION
+        );
         assert!(redaction_json["counts_by_rule"].is_object());
 
         // Cleanup happens on drop even if an assertion panics.

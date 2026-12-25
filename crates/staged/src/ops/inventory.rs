@@ -351,7 +351,7 @@ mod tests {
     fn a_failed_persist_removes_the_stale_file_so_restart_rescans() {
         let root = stage_test_support::ShortTempRoot::new().unwrap();
         let path = root.path().join("evidence-inventory.json");
-        std::fs::write(&path, "{\"stale\":true}").unwrap();
+        stage_platform::store::write_derived_view(&path, b"{\"stale\":true}", 0o600).unwrap();
         let failing = |_: &Path, _: &[u8]| {
             Err(StageError::new(
                 ErrorCode::HostIoError,

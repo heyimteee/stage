@@ -3320,7 +3320,7 @@ fn health_does_not_report_ok_evidence_while_the_inventory_is_dirty() {
         "pass",
         "counts may be stale while a rescan is pending: {dirty}"
     );
-    assert_eq!(dirty["result"]["status"], "degraded", "{dirty}");
+    assert_eq!(evidence_check(&dirty)["status"], "warn", "{dirty}");
     inner.health_cadence_tick().unwrap();
     let rescanned = call(
         &h.socket,

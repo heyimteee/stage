@@ -330,7 +330,6 @@ fn health_snapshot_with_locks(
         || !pending_recovery.is_empty()
         || !stale_locks.is_empty()
         || events_failed
-        || inventory.dirty
         || (viewer_wanted && !viewer_connected)
     {
         "degraded"

@@ -179,11 +179,6 @@ pattern = "unwrap_or_zero"
 count = 1
 
 [[finding]]
-path = "crates/stage-platform/src/config.rs"
-pattern = "if_let_ok_without_else"
-count = 2
-
-[[finding]]
 path = "crates/stage-platform/src/daemon_log.rs"
 pattern = "unwrap_or_zero"
 count = 1
