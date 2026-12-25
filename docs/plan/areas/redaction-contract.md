@@ -56,6 +56,8 @@ commands, error codes, non-home paths and text that follows a closed secret.
 changed pattern, changed carry semantics). It never goes down. Import always re-runs the
 current rules, whatever the bundle's version. LEAK_CASES are never removed or weakened.
 A KEEP case may move to redacted only with a written reason in the PR.
+A change that makes a rule redact less (fixing over-redaction) must add LEAK cases for the
+neighbouring forms the narrowed rule still has to catch, in the same commit.
 
 ## Blocker bar for future reviews
 A merge blocker is (a) a secret value that survives on an input of a class in the table

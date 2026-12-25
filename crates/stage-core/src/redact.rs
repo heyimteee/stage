@@ -9,8 +9,11 @@ use std::sync::OnceLock;
 /// userinfo and signed queries, vendor tokens, JWTs, shell credential flags) and the
 /// block-structured carry rules (block scalars, PEM bodies, escaped line breaks).
 /// Version 4: `#…` values and block-scalar header tokens are redacted (keeping the key or
-/// block pending); `-p` counts as a password flag only after a leading command word.
-pub const REDACTION_RULES_VERSION: u32 = 4;
+/// block pending).
+/// Version 5: `-p` after a database client anywhere on the line (any case, after a prompt,
+/// trace marker, `sudo`, `exec`, `bash -c`, `RUN`) is a password flag again; `login` counts
+/// only as a registry subcommand (`docker|podman|oras|helm registry login`).
+pub const REDACTION_RULES_VERSION: u32 = 5;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RedactionReport {
@@ -237,7 +240,7 @@ fn line_rules() -> &'static [(&'static str, Regex, &'static str)] {
             (
                 "shell_p_flag",
                 String::from(
-                    r"^([^\S\n]*(?:\$[^\S\n]+)?(?:(?:sudo|docker)[^\S\n]+)*(?:mysql\w*|mariadb\w*|psql|sshpass|login|mongo\w*|redis-cli|pg_\w+)\b[^\n]*?[^\S\n]-p[^\S\n]*)[^\s-]\S*",
+                    r#"(?i)((?:^|[\s$#%>+;&|"'`(/])(?:mysql\w*|mariadb\w*|psql|sshpass|mongo\w*|redis-cli|pg_\w+|(?:docker|podman|oras|helm[^\S\n]+registry)[^\S\n]+login)\b[^\n]*?[^\S\n]-p[^\S\n]*)[^\s-]\S*"#,
                 ),
                 "${1}<REDACTED>",
             ),

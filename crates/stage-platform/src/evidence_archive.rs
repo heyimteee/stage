@@ -927,7 +927,12 @@ impl CutScan {
         if has(b"-----end") {
             self.in_pem = false;
         }
-        const COMMANDS: [&[u8]; 8] = [
+        // `docker|podman|oras|helm` precede `login`: the line must not be cut between them.
+        const COMMANDS: [&[u8]; 12] = [
+            b"docker",
+            b"podman",
+            b"oras",
+            b"helm",
             b"login",
             b"mysql",
             b"mariadb",
@@ -940,7 +945,8 @@ impl CutScan {
         if has(b"authorization")
             || has(b"cookie")
             || has(b"-----")
-            || COMMANDS.iter().any(|word| lower.starts_with(word))
+            // Contained, not prefixed: `"mysql`, `/usr/bin/mysql` (fewer cuts is always safe).
+            || COMMANDS.iter().any(|word| has(word))
         {
             self.no_cut = true;
         }
