@@ -3345,7 +3345,10 @@ fn a_dirty_inventory_is_rescanned_on_every_next_cadence_tick() {
             scans + 1,
             "round {round}: a dirty inventory must be rescanned by the very next tick"
         );
-        assert!(!inventory_of(&h).dirty, "round {round}: warn cannot persist");
+        assert!(
+            !inventory_of(&h).dirty,
+            "round {round}: warn cannot persist"
+        );
     }
 }
 
