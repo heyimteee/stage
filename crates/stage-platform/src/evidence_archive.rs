@@ -812,6 +812,13 @@ fn read_json_bounded(path: &Path, label: &str) -> Result<Vec<u8>, StageError> {
 struct CutScan {
     pos: usize,
     quote: Option<u8>,
+    /// A `#` token started on this line: its remainder is a comment, which a pending key must
+    /// not mistake for the value, so no in-line cut is offered until the line ends.
+    in_comment: bool,
+    keyish_before_comment: bool,
+    /// Inside a YAML list under a key: every `-` item on its own line is a value position.
+    list_active: bool,
+    line_first: bool,
     in_ws: bool,
     tok_start: Option<usize>,
     prev_keyish: bool,
@@ -839,27 +846,54 @@ fn token_is_keyish(token: &[u8]) -> bool {
 }
 
 impl CutScan {
+    /// A finished token decides whether the next one may be a value. A YAML list marker
+    /// (`-`) is transparent: `key:` / `- value` still has the key pending.
+    fn end_token(&mut self, token: &[u8]) {
+        if token != b"-" {
+            self.prev_keyish = token_is_keyish(token);
+        }
+    }
+
     fn advance(&mut self, pending: &[u8]) {
         while self.pos < pending.len() {
             let i = self.pos;
             let byte = pending[i];
             if byte == b'\n' {
                 if let Some(start) = self.tok_start.take() {
-                    self.prev_keyish = token_is_keyish(&pending[start..i]);
+                    self.end_token(&pending[start..i]);
                 }
-                // An open quoted value continues on the next line (the redactor carries it), so
-                // newline cuts stay safe but in-line cuts stay suppressed until it closes.
+                if self.in_comment {
+                    // A comment line is transparent to a pending key.
+                    self.prev_keyish = self.keyish_before_comment;
+                }
+                // The key state, like an open quoted value, continues on the next line (the
+                // redactor carries both): newline cuts stay safe, in-line cuts at a value
+                // start do not. A blank line keeps it.
                 self.in_ws = true;
-                self.prev_keyish = false;
+                self.in_comment = false;
+                self.line_first = true;
                 self.cuts.push_back(i + 1);
             } else if byte.is_ascii_whitespace() {
                 if let Some(start) = self.tok_start.take() {
-                    self.prev_keyish = token_is_keyish(&pending[start..i]);
+                    self.end_token(&pending[start..i]);
                 }
                 self.in_ws = true;
             } else {
                 if self.tok_start.is_none() {
-                    if self.in_ws && self.quote.is_none() && !self.prev_keyish {
+                    if self.line_first && !self.in_comment && byte != b'#' {
+                        if byte == b'-' && (self.list_active || self.prev_keyish) {
+                            self.list_active = true;
+                            self.prev_keyish = true;
+                        } else {
+                            self.list_active = false;
+                        }
+                    }
+                    self.line_first = false;
+                    if byte == b'#' && self.quote.is_none() && !self.in_comment {
+                        self.in_comment = true;
+                        self.keyish_before_comment = self.prev_keyish;
+                    }
+                    if self.in_ws && self.quote.is_none() && !self.prev_keyish && !self.in_comment {
                         self.cuts.push_back(i);
                     }
                     self.tok_start = Some(i);
@@ -2941,6 +2975,23 @@ mod stream_redaction_tests {
         ("# your password\npassword: hunter2\n", "hunter2"),
         ("tokens:\n  github: ghp_ABCDEF123456\n", "ghp_ABCDEF123456"),
         ("password:\n  - hunter2\n", "hunter2"),
+        (
+            "passwords:\n  - hunter1\n  - hunter2\n  - hunter3\n",
+            "hunter3",
+        ),
+        ("tokens:\n  - ghp_ONE111\n  - ghp_TWO222\n", "ghp_TWO222"),
+        (
+            "passwords:\n  - hunter1\n  - hunter2\nname: visible\n",
+            "hunter2",
+        ),
+        ("password: # set below\n  hunter2\n", "hunter2"),
+        ("password:\n  # set below\n  hunter2\n", "hunter2"),
+        ("password:\n  \"abc one\n  def two\" tail\n", "def two"),
+        ("passwords:\n  - \"abc one\n  def two\" tail\n", "def two"),
+        (
+            "passwords:\n  - hunter1\n  - \"abc one\n  def two\" tail\n",
+            "def two",
+        ),
         ("token=\"abc one\ndef two three\nghi four\" tail\n", "three"),
         ("secret: 'x y\nz w v\nq' tail\n", "w v"),
     ];
