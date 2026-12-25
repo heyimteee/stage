@@ -47,6 +47,14 @@ pub fn corpus_redactor() -> Redactor {
 
 /// (name, input, secret substrings that must be absent from every output)
 pub const LEAK_CASES: &[(&str, &str, &[&str])] = &[
+    // `-p` password flag forms the narrowed v4 rule missed (rules v5)
+    ("shell_p_docker_exec", "$ docker exec -it db mysql -uroot -pS3cretX\n", &["S3cretX"]),
+    ("shell_p_trace_prompt", "+ mysql -pTr4ceX appdb\n% MYSQL -pZshX\n", &["Tr4ceX", "ZshX"]),
+    ("shell_p_host_prompt", "deploy@buildbox:~$ mysql -pPr0mptX appdb\n", &["Pr0mptX"]),
+    ("shell_p_dockerfile_run", "RUN mysql -pRunPw1X appdb\n", &["RunPw1X"]),
+    ("shell_p_sudo_user", "sudo -u app mysql -pSud0X appdb\n", &["Sud0X"]),
+    ("shell_p_bash_c", "bash -c \"mysql -pBashCX appdb\"\n", &["BashCX"]),
+    ("shell_p_podman_login", "podman login -u deploy -p PodPw9X registry.example.com\n", &["PodPw9X"]),
     // Free-text key/value
     ("kv_colon", "password: hunter2\n", &["hunter2"]),
     ("kv_quoted_space", "PASSWORD='hun ter2' next\n", &["hun ter2"]),
