@@ -539,9 +539,9 @@ Bearer\n<token>` and quoted values spanning lines are redacted exactly as whole-
 does, and a streamed export equals whole-text redaction by construction. An unterminated quote
 keeps redacting to the end of the text (no cap).
 
-Known residual: when streaming, an account name discovered from a `/Users/<name>` path is
-redacted from that point on, so the bare name is not redacted in the text before its first path
-mention. A later follow-up may pre-scan the export for a bounded set of account names.
+The redaction guarantees, streaming rules and documented residuals (including the account-name
+residual) are fixed in [redaction-contract.md](redaction-contract.md); its executable form is
+`crates/stage-core/tests/redaction_corpus.rs`.
 
 ### 4.14 Retention, prune, pin, export and import
 
