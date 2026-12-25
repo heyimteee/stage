@@ -22,7 +22,7 @@ fn selftest_machine_snapshot() -> std::result::Result<Value, StageError> {
         Ok(output.stdout.trim().to_owned())
     };
     let console = stage_macos::probe_console_identity(&runner)
-        .map_err(|error| StageError::new(error.code, Phase::Preflight, error.message))?;
+        .map_err(|error| StageError::new(error.code, Phase::Preflight, error.message.clone()))?;
     let console_uid = console.uid;
     let console_account = console.account;
     let machine_model = run(&["/usr/sbin/sysctl", "-n", "hw.model"])?;

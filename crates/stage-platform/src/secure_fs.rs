@@ -20,6 +20,24 @@ use nix::unistd::{fchownat, unlinkat, Gid, Uid, UnlinkatFlags};
 
 use stage_core::error::{ErrorCode, Phase, StageError};
 
+/// Width-safe numeric conversion for platform-dependent stat/mode types (`mode_t` is `u16` on
+/// macOS and `u32` on Linux; `st_dev` is `i32` on macOS and `u64` on Linux).
+fn convert_width<T, U>(value: T, what: &str) -> Result<U, StageError>
+where
+    T: Copy + std::fmt::Display,
+    U: TryFrom<T>,
+{
+    U::try_from(value)
+        .map_err(|_| fs_error(format!("convert {what}"), format!("{value} out of range")))
+}
+
+fn mode_bits(mode: u32) -> Result<Mode, StageError> {
+    Ok(Mode::from_bits_truncate(convert_width::<
+        u32,
+        nix::libc::mode_t,
+    >(mode, "file mode")?))
+}
+
 fn fs_error(context: impl Into<String>, detail: impl std::fmt::Display) -> StageError {
     StageError::new(
         ErrorCode::HostIoError,
@@ -245,7 +263,7 @@ pub fn prepare_golden_home(
             error,
         )
     })?;
-    fchmod(&fd, Mode::from_bits_truncate(mode))
+    fchmod(&fd, mode_bits(mode)?)
         .map_err(|error| fs_error(format!("change golden home mode {}", home.display()), error))?;
     clear_fd_xattrs(&fd, home)?;
     set_golden_profile_xattr(&fd, home, profile_hash)?;
@@ -499,7 +517,7 @@ pub fn chown_tree_no_follow(root: &Path, uid: u32, gid: u32) -> Result<(), Stage
 /// Set the mode of exactly the top directory without following symlinks.
 pub fn chmod_dir_no_follow(path: &Path, mode: u32) -> Result<(), StageError> {
     let fd = open_dir_path_nofollow(path)?;
-    fchmod(&fd, Mode::from_bits_truncate(mode))
+    fchmod(&fd, mode_bits(mode)?)
         .map_err(|error| fs_error(format!("change mode of {}", path.display()), error))?;
     Ok(())
 }
@@ -612,7 +630,7 @@ pub fn verify_same_device(first: &Path, second: &Path) -> Result<(), StageError>
                 format!("'{}' must be a real directory", path.display()),
             ));
         }
-        Ok(stat.st_dev)
+        convert_width::<_, u64>(stat.st_dev, "device id")
     };
     let first_dev = device(first)?;
     let second_dev = device(second)?;
@@ -682,5 +700,9 @@ pub fn lstat_identity(path: &Path) -> Result<(u32, u32, bool), StageError> {
     let stat = nix::sys::stat::lstat(path)
         .map_err(|error| fs_error(format!("lstat {}", path.display()), error))?;
     let kind = SFlag::from_bits_truncate(stat.st_mode & SFlag::S_IFMT.bits());
-    Ok((stat.st_uid, stat.st_mode & 0o777, kind == SFlag::S_IFDIR))
+    Ok((
+        stat.st_uid,
+        convert_width::<_, u32>(stat.st_mode & 0o777, "file mode")?,
+        kind == SFlag::S_IFDIR,
+    ))
 }
