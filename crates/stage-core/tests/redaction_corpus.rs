@@ -58,6 +58,10 @@ pub const LEAK_CASES: &[(&str, &str, &[&str])] = &[
     ("kv_key_crlf", "secret =\r\nhunter2\r\n", &["hunter2"]),
     ("kv_comment_then_key", "# set your password\npassword: hunter2\n", &["hunter2"]),
     ("kv_comment_only_value", "password: # set below\n  hunter2\n", &["hunter2"]),
+    ("hash_value_env", "PASSWORD=#Xy9abc\n", &["Xy9abc"]),
+    ("hash_value_kv", "token: #abc123\n", &["abc123"]),
+    ("hash_value_next_line", "password:\n  #hunter2\n", &["hunter2"]),
+    ("block_header_token", "password: >5\n", &[">5"]),
     // Quoted values
     (
         "quoted_multiline_dq",
@@ -264,6 +268,11 @@ pub const LEAK_CASES: &[(&str, &str, &[&str])] = &[
 
 /// (name, input, text that must survive in every output)
 pub const KEEP_CASES: &[(&str, &str, &[&str])] = &[
+    (
+        "mkdir_p_after_login_word",
+        "Login items changed; run mkdir -p /opt/stage-cache\n",
+        &["/opt/stage-cache"],
+    ),
     (
         "remediation_csrutil",
         concat!(
