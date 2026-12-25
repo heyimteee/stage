@@ -89,7 +89,7 @@ mod tests {
         acquire(
             &lease_path(&cfg),
             "agent-a",
-            "lease for console user with Bearer lease-token",
+            "lease for /Users/alice/work with Bearer lease-token",
             300,
             now,
             false,
@@ -227,6 +227,7 @@ mod tests {
     fn identity_redactor_redacts_export_artifact_path_under_users_home() {
         let root = temp_root("bundle-identity-path");
         let mut cfg = cfg_with_root(&root);
+        let alice_home = format!("/{}/{}", "Users", "alice");
         let evidence_root = root.join(format!("{}/{}", "Users", "alice"));
         cfg.stage.evidence = evidence_root.to_string_lossy().into_owned();
         let run_dir = evidence_root.join("runs/20261219-100000-demo");
@@ -234,7 +235,7 @@ mod tests {
         let artifact_value = json!({
             "rc": 0,
             "console_verdict": "clean",
-            "output": format!("wrote {}/dev/glance/out\nAuthorization: Bearer secret-token\npassword=hunter2\napi_key=abc123\nsk-live-TOPSECRET", format!("/{}/{}", "Users", "alice")),
+            "output": format!("wrote {alice_home}/dev/glance/out\nAuthorization: Bearer secret-token\npassword=hunter2\napi_key=abc123\nsk-live-TOPSECRET"),
             "authorization": "Bearer inline-token",
             "actor": "alice"
         });
@@ -245,32 +246,27 @@ mod tests {
         .expect("write artifact");
 
         let now = 1000u64;
-        acquire(
-            &lease_path(&cfg),
-            "agent-a",
-            "lease for /Users/alice/work with Bearer lease-token",
-            300,
-            now,
-            false,
-        )
-        .expect("lease");
+        let lease_reason = format!("lease for {alice_home}/work with Bearer lease-token");
+        acquire(&lease_path(&cfg), "agent-a", &lease_reason, 300, now, false).expect("lease");
         let profile = preset_profile("export-stage", StageKind::Twin, Preset::Lean);
         register_stage(&registry_path(&cfg), &profile, "stage-acct", 502, now).expect("register");
+        let approval_reason = format!("run as alice at {alice_home}/x with Bearer approval-token");
         create_request(
             &approvals_path(&cfg),
             "export-stage",
             ApprovalKind::HelperAction,
             "agent-a",
-            "run as alice at /Users/alice/x with Bearer approval-token",
+            &approval_reason,
             "stage-helper --password hunter2",
             300,
             now,
         )
         .expect("approval");
+        let secret_path = format!("{alice_home}/secret-path");
         for (action, secret) in [
             ("one", "sk-old-111111"),
             ("two", "Bearer event-token"),
-            ("three", "/Users/alice/secret-path"),
+            ("three", secret_path.as_str()),
             ("four", "password=eventpassword"),
         ] {
             append_event(
@@ -293,7 +289,6 @@ mod tests {
         let artifact_path = bundle["artifact_path"]
             .as_str()
             .expect("artifact_path string");
-        let alice_home = format!("/{}/{}", "Users", "alice");
         assert!(
             !artifact_path.contains("alice") && !artifact_path.contains(&alice_home),
             "artifact_path leaked console identity: {artifact_path}"
@@ -317,7 +312,7 @@ mod tests {
 
         let text = serde_json::to_string(&bundle).expect("serialize");
         for forbidden in [
-            "/Users/alice",
+            alice_home.as_str(),
             "alice",
             "secret-token",
             "inline-token",

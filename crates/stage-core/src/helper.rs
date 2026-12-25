@@ -16,6 +16,28 @@ pub const GOLDEN_HOME_ROOT: &str = "/Library/Application Support/Stage/golden";
 /// Root-owned private helper directory on the same volume as `/Users`, holding home-reset
 /// quarantine and staging trees.
 pub const HELPER_HOME_RESET_ROOT: &str = "/Users/.stage-helper";
+
+/// macOS users root shared by helper path construction.
+pub const MACOS_USERS_ROOT: &str = "/Users";
+
+/// Directory-service record path (`/Users/<account>`) for a validated Stage account, for use
+/// with `dscl` record operations only.
+///
+/// The helper allowlist validates the account name (`valid_account`) before any action is
+/// planned. Directory-service record paths are kept distinct from filesystem home paths.
+pub fn stage_account_ds_record_path(account: &str) -> String {
+    format!("{MACOS_USERS_ROOT}/{account}")
+}
+
+/// Return the filesystem home directory for a validated Stage-provisioned account.
+///
+/// The helper operation allowlist validates the account name (`valid_account`) before any
+/// action is planned, and Stage provisions stage accounts directly under the macOS users root.
+/// Keeping path construction here avoids scattering formatted home paths across security-
+/// critical helper actions.
+pub fn stage_account_home(account: &str) -> std::path::PathBuf {
+    std::path::PathBuf::from(MACOS_USERS_ROOT).join(account)
+}
 const RESERVED_ACCOUNTS: [&str; 7] = [
     "root",
     "admin",
@@ -1452,7 +1474,8 @@ pub fn helper_actions_with_context(
             full_name,
             admin,
         } => {
-            let home = format!("/Users/{account}");
+            let home = stage_account_home(account).to_string_lossy().into_owned();
+            let ds_record = stage_account_ds_record_path(account);
             let uid_text = uid.to_string();
             details.commands.push(vec![
                 String::from("/usr/sbin/sysadminctl"),
@@ -1473,7 +1496,7 @@ pub fn helper_actions_with_context(
                 String::from("/usr/bin/dscl"),
                 String::from("."),
                 String::from("-create"),
-                home.clone(),
+                ds_record,
                 String::from("IsHidden"),
                 String::from("1"),
             ]);
@@ -1505,7 +1528,8 @@ pub fn helper_actions_with_context(
             }
         }
         HelperOp::RemoveStageAccount { account, .. } => {
-            let home = format!("/Users/{account}");
+            let home = stage_account_home(account).to_string_lossy().into_owned();
+            let ds_record = stage_account_ds_record_path(account);
             details.commands.push(vec![
                 String::from("/usr/sbin/sysadminctl"),
                 String::from("-deleteUser"),
@@ -1516,7 +1540,7 @@ pub fn helper_actions_with_context(
                 String::from("/usr/bin/dscl"),
                 String::from("."),
                 String::from("-delete"),
-                home.clone(),
+                ds_record,
             ]);
             details.users.push(account.clone());
             details.files.push(home);
@@ -1530,7 +1554,7 @@ pub fn helper_actions_with_context(
             profile_hash,
             prelogin_disable_labels,
         } => {
-            let home = format!("/Users/{account}");
+            let home = stage_account_home(account).to_string_lossy().into_owned();
             details.commands.push(vec![
                 String::from("/usr/bin/install"),
                 String::from("-d"),
@@ -1573,8 +1597,8 @@ pub fn helper_actions_with_context(
                     "invalid helper home-reset root '{HELPER_HOME_RESET_ROOT}'"
                 )]));
             }
-            let home_parent = String::from("/Users");
-            let home = format!("{home_parent}/{account}");
+            let home_parent = String::from(MACOS_USERS_ROOT);
+            let home = stage_account_home(account).to_string_lossy().into_owned();
             let golden = format!("{GOLDEN_HOME_ROOT}/{golden_home_tag}");
             let reset_root = String::from(HELPER_HOME_RESET_ROOT);
             let quarantine_root = format!("{reset_root}/quarantine");
@@ -1684,7 +1708,8 @@ pub fn helper_actions_with_context(
             ));
         }
         HelperOp::VerifyStageAccount { account, uid } => {
-            let home = format!("/Users/{account}");
+            let home = stage_account_home(account).to_string_lossy().into_owned();
+            let ds_record = stage_account_ds_record_path(account);
             if *uid >= 502 {
                 details.commands.push(vec![
                     String::from("/usr/bin/id"),
@@ -1695,7 +1720,7 @@ pub fn helper_actions_with_context(
                     String::from("/usr/bin/dscl"),
                     String::from("."),
                     String::from("-read"),
-                    home.clone(),
+                    ds_record,
                     String::from("UniqueID"),
                 ]);
                 details.commands.push(vec![
@@ -1717,19 +1742,21 @@ pub fn helper_actions_with_context(
                 String::from("/usr/bin/dscl"),
                 String::from("."),
                 String::from("-list"),
-                String::from("/Users"),
+                String::from(MACOS_USERS_ROOT),
                 String::from("UniqueID"),
             ]);
             details.commands.push(vec![
                 String::from("/usr/bin/find"),
-                String::from("/Users"),
+                String::from(MACOS_USERS_ROOT),
                 String::from("-maxdepth"),
                 String::from("1"),
                 String::from("-name"),
                 account.clone(),
             ]);
             details.users.push(account.clone());
-            details.files.push(format!("/Users/{account}"));
+            details
+                .files
+                .push(stage_account_home(account).to_string_lossy().into_owned());
             details
                 .privileges
                 .push(String::from("read-only absence probe"));
@@ -1739,7 +1766,7 @@ pub fn helper_actions_with_context(
             golden_home_tag,
             ..
         } => {
-            let home = format!("/Users/{account}");
+            let home = stage_account_home(account).to_string_lossy().into_owned();
             let golden = format!("/Library/Application Support/Stage/golden/{golden_home_tag}");
             details.commands.push(vec![
                 String::from("/bin/ls"),
@@ -1904,8 +1931,10 @@ pub fn helper_actions_with_context(
             service,
             bundle_id,
         } => {
-            let tcc_db =
-                format!("/Users/{account}/Library/Application Support/com.apple.TCC/TCC.db");
+            let tcc_db = stage_account_home(account)
+                .join("Library/Application Support/com.apple.TCC/TCC.db")
+                .to_string_lossy()
+                .into_owned();
             let sql = format!(
                 "INSERT OR REPLACE INTO access (service, client, client_type, auth_value, auth_reason, auth_version) VALUES ('{}', '{}', 0, 2, 2, 1)",
                 service.replace('\'', "''"),
@@ -2273,7 +2302,7 @@ mod tests {
         assert!(
             verify_argv
                 .windows(2)
-                .any(|pair| pair == ["--home-parent", "/Users"]),
+                .any(|pair| pair == ["--home-parent", MACOS_USERS_ROOT]),
             "{verify_argv:?}"
         );
         assert!(
