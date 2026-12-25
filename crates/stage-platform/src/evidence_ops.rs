@@ -2679,9 +2679,10 @@ fn audit_walk(
         Ok(meta) => meta,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
         Err(error) => {
-            audit
-                .unreadable
-                .push(format!("{}: {error}", path.display()));
+            audit.unreadable.push(format!(
+                "inspect evidence entry {}: {error}",
+                path.display()
+            ));
             return;
         }
     };
@@ -2700,15 +2701,17 @@ fn audit_walk(
         }
         if meta.is_dir() {
             if (mode & 0o500) != 0o500 {
-                audit
-                    .unreadable
-                    .push(format!("{} mode={mode:o}", path.display()));
+                audit.unreadable.push(format!(
+                    "evidence entry {} is not readable (permission mode {mode:03o})",
+                    path.display()
+                ));
                 return;
             }
         } else if meta.is_file() && (mode & 0o444) == 0 {
-            audit
-                .unreadable
-                .push(format!("{} mode={mode:o}", path.display()));
+            audit.unreadable.push(format!(
+                "evidence entry {} is not readable (permission mode {mode:03o})",
+                path.display()
+            ));
             return;
         }
     }
@@ -2723,19 +2726,21 @@ fn audit_walk(
                         Ok(entry) => {
                             audit_walk(root, &entry.path(), bundle_roots, in_sealed_bundle, audit)
                         }
-                        Err(error) => audit
-                            .unreadable
-                            .push(format!("{}: {error}", path.display())),
+                        Err(error) => audit.unreadable.push(format!(
+                            "read evidence directory {}: {error}",
+                            path.display()
+                        )),
                     }
                 }
             }
-            Err(error) => audit
-                .unreadable
-                .push(format!("{}: {error}", path.display())),
+            Err(error) => audit.unreadable.push(format!(
+                "read evidence directory {}: {error}",
+                path.display()
+            )),
         }
     } else if !meta.is_file() {
         audit.unreadable.push(format!(
-            "{}: not a regular file or directory",
+            "evidence entry {} is not a regular file or directory",
             path.display()
         ));
     }
@@ -2794,12 +2799,20 @@ pub fn evidence_top_level_problems(root: &Path) -> Vec<String> {
         match fs::symlink_metadata(&path) {
             Ok(meta) if meta.is_dir() => {
                 if let Err(error) = fs::read_dir(&path) {
-                    problems.push(format!("{}: {error}", path.display()));
+                    problems.push(format!(
+                        "read evidence directory {}: {error}",
+                        path.display()
+                    ));
                 }
             }
-            Ok(_) => problems.push(format!("{}: not a directory", path.display())),
+            Ok(_) => problems.push(format!(
+                "evidence path {} is not a directory",
+                path.display()
+            )),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => problems.push(format!("{}: {error}", path.display())),
+            Err(error) => {
+                problems.push(format!("inspect evidence path {}: {error}", path.display()))
+            }
         }
     }
     problems

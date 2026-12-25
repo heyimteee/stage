@@ -26,9 +26,17 @@ pub fn load_file_in_root(
     root: &Path,
     display_path: &str,
 ) -> Result<LoadedStagefile, StagefileError> {
+    // Missing is a not-found; any other failure to read the file is an I/O error.
+    let io_code = |error: &std::io::Error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            ErrorCode::ConfigManifestNotFound
+        } else {
+            ErrorCode::HostIoError
+        }
+    };
     let metadata = std::fs::metadata(path).map_err(|error| {
         StagefileError::single(
-            ErrorCode::ConfigManifestNotFound,
+            io_code(&error),
             "/",
             format!("cannot read Stagefile {}: {error}", path.display()),
         )
@@ -42,7 +50,7 @@ pub fn load_file_in_root(
     }
     let source = std::fs::read_to_string(path).map_err(|error| {
         StagefileError::single(
-            ErrorCode::ConfigManifestParseError,
+            io_code(&error),
             "/",
             format!("cannot read Stagefile {}: {error}", path.display()),
         )

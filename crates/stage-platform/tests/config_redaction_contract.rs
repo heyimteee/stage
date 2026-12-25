@@ -195,3 +195,28 @@ fn only_an_unnamed_missing_default_config_is_a_fresh_install() {
     fs::write(&broken_default, "not = [valid").unwrap();
     assert!(load_optional_from_sources(None, None, &broken_default).is_err());
 }
+
+/// An unreadable config file is an I/O error naming the operation and file, not invalid TOML.
+#[cfg(unix)]
+#[test]
+fn an_unreadable_config_is_an_io_error_not_invalid_toml() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = stage_test_support::ShortTempRoot::new().unwrap();
+    let path = root.path().join("stage.toml");
+    fs::write(&path, "[stage]\n").unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+    let result = stage_platform::config::load_with_redactor(Some(&path));
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    let error = result.err().unwrap();
+    assert_eq!(
+        error.code,
+        stage_core::error::ErrorCode::HostIoError,
+        "{}",
+        error.message
+    );
+    assert!(
+        error.message.starts_with("read stage config ") && error.message.contains("stage.toml"),
+        "{}",
+        error.message
+    );
+}

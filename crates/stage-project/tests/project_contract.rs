@@ -911,3 +911,27 @@ tests:
         .all(|e| e.code == ErrorCode::ConfigModeIncompatibleOption));
     cleanup(&root);
 }
+
+/// An unreadable Stagefile is an I/O error that names the operation and the file, with no
+/// document pointer (`(/)`) appended: there is no field to fix.
+#[cfg(unix)]
+#[test]
+fn an_unreadable_stagefile_is_an_io_error_naming_the_file() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = stage_test_support::ShortTempRoot::new().expect("temp root");
+    let path = root.path().join("Stagefile.yaml");
+    fs::write(&path, "version: 1\n").expect("write");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).expect("chmod");
+    let result = load_file(&path);
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("restore");
+    let error = result.expect_err("unreadable Stagefile must fail");
+    let first = error.errors.first().expect("one error");
+    assert_eq!(first.code, ErrorCode::HostIoError, "{}", first.message);
+    assert!(
+        first.message.starts_with("cannot read Stagefile ")
+            && first.message.contains("Stagefile.yaml: ")
+            && !first.message.ends_with("(/)"),
+        "{}",
+        first.message
+    );
+}

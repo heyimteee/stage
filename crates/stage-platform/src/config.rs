@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use stage_core::error::{from_legacy_error, StageError};
+use stage_core::error::{from_legacy_error, ErrorCode, Phase, StageError};
 use stage_core::redact::Redactor;
 use stage_core::stagefile::schema::{NormalizedManifest, SecretRef};
 use stage_core::{Config, Error, Result};
@@ -25,8 +25,14 @@ pub fn default_path() -> PathBuf {
 
 pub fn load(path: Option<&Path>) -> Result<Config> {
     let path = path.map(Path::to_path_buf).unwrap_or_else(default_path);
-    let text = std::fs::read_to_string(&path)
-        .map_err(|e| Error::Config(format!("{}: {e}", path.display())))?;
+    // A file that cannot be read is an I/O failure, not a configuration (TOML) problem.
+    let text = std::fs::read_to_string(&path).map_err(|e| {
+        Error::Stage(Box::new(StageError::new(
+            ErrorCode::HostIoError,
+            Phase::Parse,
+            format!("read stage config {}: {e}", path.display()),
+        )))
+    })?;
     let mut cfg: Config =
         toml::from_str(&text).map_err(|e| Error::Config(format!("{}: {e}", path.display())))?;
     cfg.stage.evidence = expand(&cfg.stage.evidence).to_string_lossy().into_owned();

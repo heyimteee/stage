@@ -1426,15 +1426,23 @@ impl DaemonInner {
         }
         let top_level =
             stage_platform::evidence_ops::evidence_top_level_problems(&self.roots.evidence_root);
-        if let Some(first) = inventory
+        // Invalid metadata and unreadable entries are different failures; each entry names its
+        // own operation and path.
+        let problem = inventory
             .invalid
             .first()
-            .or(inventory.unreadable.first())
-            .or(top_level.first())
-        {
+            .map(|first| format!("evidence bundle metadata is invalid: {first}"))
+            .or_else(|| {
+                inventory
+                    .unreadable
+                    .first()
+                    .or(top_level.first())
+                    .map(|first| format!("evidence tree is not readable: {first}"))
+            });
+        if let Some(message) = problem {
             return Err(daemon_error(
                 ErrorCode::HarnessEvidenceIntegrityFailed,
-                format!("evidence bundle metadata is unreadable or invalid: {first}"),
+                message,
             ));
         }
         let evidence_runs = inventory.bundles as u64;
