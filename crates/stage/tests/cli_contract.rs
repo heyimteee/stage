@@ -1755,8 +1755,9 @@ fn a_named_but_missing_config_is_an_error_not_a_fresh_install() {
     assert_ne!(output.status.code(), Some(0), "{json}");
     assert_eq!(json["ok"], false, "{json}");
     assert!(
-        json["error"].as_str().is_some_and(|text| text.contains("typo.toml")
-            || text.contains("<TMP>")),
+        json["error"]
+            .as_str()
+            .is_some_and(|text| text.contains("typo.toml") || text.contains("<TMP>")),
         "{json}"
     );
 }

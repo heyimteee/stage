@@ -837,27 +837,8 @@ pub(crate) fn cmd_doctor(
                 "mode",
                 "Bare SIP posture validation requires live macOS host facts",
             ));
-        } else if probe_facts_sip == Some(SipPosture::CustomWithoutFs) {
-            checks.push(DoctorCheck::pass(
-                "bare.sip_posture",
-                "mode",
-                "Bare SIP posture is custom_without_fs",
-            ));
         } else {
-            checks.push(
-                DoctorCheck::fail(
-                    "bare.sip_posture",
-                    "mode",
-                    ErrorCode::CapabilitySipPostureMismatch,
-                    "Bare requires SIP with filesystem protections disabled",
-                    Remediation::for_code(
-                        ErrorCode::CapabilitySipPostureMismatch,
-                        stage_core::sip::SIP_RECOVERY_INSTRUCTION,
-                    )
-                    .do_not("change SIP through Stage automatically"),
-                )
-                .with_details(json!({"observed": probe_facts_sip})),
-            );
+            checks.push(bare_sip_posture_check(probe_facts_sip));
         }
         checks.push(DoctorCheck::not_checked(
             "bare.login_quorum",
@@ -1000,5 +981,49 @@ fn failed_checks_suffix(snapshot: &Value) -> String {
         String::new()
     } else {
         format!(": {}", failed.join("; "))
+    }
+}
+
+/// The `bare.sip_posture` check for an observed host posture.
+fn bare_sip_posture_check(observed: Option<SipPosture>) -> DoctorCheck {
+    if observed == Some(SipPosture::CustomWithoutFs) {
+        return DoctorCheck::pass(
+            "bare.sip_posture",
+            "mode",
+            "Bare SIP posture is custom_without_fs",
+        );
+    }
+    DoctorCheck::fail(
+        "bare.sip_posture",
+        "mode",
+        ErrorCode::CapabilitySipPostureMismatch,
+        "Bare requires SIP with filesystem protections disabled",
+        stage_core::mode::sip_posture_mismatch_remediation(
+            stage_core::mode::SIP_REQUIREMENT_CUSTOM_WITHOUT_FS,
+        ),
+    )
+    .with_details(json!({"observed": observed}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sip_mismatch_failure_always_carries_remediation_steps() {
+        // On macOS with SIP enabled this check fails next to the `mode.bare` check; whichever
+        // error is reported first must tell the operator what to do.
+        let check = bare_sip_posture_check(Some(SipPosture::Full));
+        let remediation = check.remediation.expect("failing check has remediation");
+        assert!(!remediation.steps.is_empty(), "{remediation:?}");
+        // Redaction must never delete remediation steps.
+        let value = serde_json::to_value(&remediation).expect("remediation json");
+        let redactor = stage_platform::config::neutral_redactor();
+        let scrubbed = redactor.scrub_value(&value);
+        assert_eq!(
+            scrubbed["steps"].as_array().map(Vec::len),
+            Some(remediation.steps.len()),
+            "{scrubbed}"
+        );
     }
 }
