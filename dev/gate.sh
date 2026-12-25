@@ -123,6 +123,26 @@ tests() { # <name> <runner> [cargo args]: full --no-fail-fast run, counts summed
 tests default DT
 tests fake-backend XT "${F[@]}"
 
+startup() { # CLI start-up budget: median of 5 runs of a read-only command in an empty HOME
+  local bin=$target_default/debug/stage limit_ms=500 ms
+  [ -x "$bin" ] || { bad "startup: $bin was not built"; return; }
+  if ! ms=$(python3 -I - "$bin" "$scrub_home" <<'PY'
+import os, statistics, subprocess, sys, time
+bin_path, home = sys.argv[1], sys.argv[2]
+env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": home}
+runs = []
+for _ in range(5):
+    start = time.monotonic()
+    subprocess.run([bin_path, "modes"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+    runs.append((time.monotonic() - start) * 1000)
+print(round(statistics.median(runs)))
+PY
+  ); then bad "startup: stage modes failed in an empty HOME"; return; fi
+  echo "startup: stage modes median ${ms} ms (debug, limit ${limit_ms} ms)"
+  [ "$ms" -le "$limit_ms" ] || bad "startup over budget"
+}
+startup
+
 graph() { # <label> <expected count> <pattern> <cargo tree args...>
   local label=$1 want=$2 pattern=$3 out got; shift 3
   if ! out=$(D tree "$@" 2>&1); then bad "$label: cargo tree failed: $(tail -1 <<<"$out")"; return; fi
