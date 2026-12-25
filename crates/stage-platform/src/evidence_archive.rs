@@ -802,15 +802,16 @@ fn read_json_bounded(path: &Path, label: &str) -> Result<Vec<u8>, StageError> {
 /// changing the redaction result.
 ///
 /// Every redaction rule is line-local, so a cut right after `\n` is always safe. Inside a
-/// line a cut is offered only at the start of a whitespace-separated token when: no quote is
-/// open (quoted values may contain spaces), the preceding token cannot be the key half of a
-/// `key value` / `key: value` / `bearer token` rule, and (checked at cut time) no literal
-/// needle (known secret, home path, rewritten path) straddles the position.
+/// line a cut is offered only at the start of a whitespace-separated token when: no quoted
+/// value is open, the preceding token cannot be the key half of a `key value` / `key: value`
+/// / `bearer token` rule, and (checked at cut time) no literal needle (known secret, home
+/// path, rewritten path) straddles the position. Only a quote that opens a value (directly
+/// after a keyish token or after its `:`/`=`) counts: an apostrophe in prose (`don't`) never
+/// suppresses cuts.
 #[derive(Default)]
 struct CutScan {
     pos: usize,
-    in_dq: bool,
-    in_sq: bool,
+    quote: Option<u8>,
     in_ws: bool,
     tok_start: Option<usize>,
     prev_keyish: bool,
@@ -846,8 +847,8 @@ impl CutScan {
                 if let Some(start) = self.tok_start.take() {
                     self.prev_keyish = token_is_keyish(&pending[start..i]);
                 }
-                self.in_dq = false;
-                self.in_sq = false;
+                // The redactor carries an open quote across lines; newline cuts stay safe.
+                self.quote = None;
                 self.in_ws = true;
                 self.prev_keyish = false;
                 self.cuts.push_back(i + 1);
@@ -858,16 +859,26 @@ impl CutScan {
                 self.in_ws = true;
             } else {
                 if self.tok_start.is_none() {
-                    if self.in_ws && !self.in_dq && !self.in_sq && !self.prev_keyish {
+                    if self.in_ws && self.quote.is_none() && !self.prev_keyish {
                         self.cuts.push_back(i);
                     }
                     self.tok_start = Some(i);
                 }
                 self.in_ws = false;
-                match byte {
-                    b'"' => self.in_dq = !self.in_dq,
-                    b'\'' => self.in_sq = !self.in_sq,
-                    _ => {}
+                if let Some(open) = self.quote {
+                    if byte == open {
+                        self.quote = None;
+                    }
+                } else if byte == b'"' || byte == b'\'' {
+                    let start = self.tok_start.unwrap_or(i);
+                    let opens_value = if i == start {
+                        self.prev_keyish
+                    } else {
+                        matches!(pending[i - 1], b':' | b'=') && token_is_keyish(&pending[start..i])
+                    };
+                    if opens_value {
+                        self.quote = Some(byte);
+                    }
                 }
             }
             self.pos += 1;
@@ -927,6 +938,7 @@ impl<'a> StreamTextRedactor<'a> {
     }
 
     /// True when a literal needle (which may contain whitespace) covers the cut position.
+    /// Compared on raw bytes: a window edge may fall inside a multi-byte character.
     fn needle_straddles(&self, cut: usize) -> bool {
         let reach = self.needle_window;
         if reach == 0 {
@@ -934,17 +946,19 @@ impl<'a> StreamTextRedactor<'a> {
         }
         let start = cut.saturating_sub(reach);
         let end = (cut + reach).min(self.pending.len());
-        let window = String::from_utf8_lossy(&self.pending[start..end]).into_owned();
+        let window = &self.pending[start..end];
         let split = cut - start;
         let mut needles: Vec<&str> = self.redactor.literal_needles();
         if let Some(map) = self.paths {
             needles.extend(map.keys().map(String::as_str));
         }
         needles.iter().any(|needle| {
+            let needle = needle.as_bytes();
             !needle.is_empty()
                 && window
-                    .match_indices(needle)
-                    .any(|(at, found)| at < split && at + found.len() > split)
+                    .windows(needle.len())
+                    .enumerate()
+                    .any(|(at, found)| found == needle && at < split && at + needle.len() > split)
         })
     }
 
@@ -2905,28 +2919,6 @@ mod stream_redaction_tests {
         Ok(String::from_utf8(out).unwrap())
     }
 
-    /// Text whose first cut candidate (`BLOCK` bytes in) lands exactly after `head`.
-    fn boundary_text(head: &str, tail: &str) -> String {
-        let mut filler = STREAM_BLOCK_BYTES - head.len();
-        let mut text = String::new();
-        if filler % 2 == 1 {
-            text.push_str("aa\n");
-            filler -= 3;
-        }
-        text.push_str(&"a\n".repeat(filler / 2));
-        text.push_str(head);
-        assert_eq!(text.len(), STREAM_BLOCK_BYTES);
-        text.push_str(tail);
-        let mut rest = STREAM_BLOCK_BYTES + STREAM_CARRY_BYTES - text.len();
-        if rest % 2 == 1 {
-            text.push_str("bb\n");
-            rest -= 3;
-        }
-        text.push_str(&"b\n".repeat(rest / 2));
-        assert_eq!(text.len(), STREAM_BLOCK_BYTES + STREAM_CARRY_BYTES);
-        text
-    }
-
     /// Multi-line secrets: (text, value that must never appear in any output).
     const LEAK_CASES: &[(&str, &str)] = &[
         ("Password:\nhunter2\n", "hunter2"),
@@ -3004,6 +2996,48 @@ mod stream_redaction_tests {
         let streamed = stream(&text, &redactor, STREAM_MAX_PENDING_BYTES_DEFAULT).unwrap();
         assert_eq!(streamed, redactor.scrub_str(&text));
         assert!(!streamed.contains(SECRET));
+    }
+
+    #[test]
+    fn apostrophes_in_prose_do_not_disable_cuts_on_a_multi_mb_line() {
+        let redactor = redactor();
+        // One apostrophe up front: a scan that toggles quote state on it never offers a cut
+        // again, so the pending text grows to the size limit.
+        let mut text = String::from("don't ");
+        while text.len() < 3 * 1024 * 1024 {
+            text.push_str("lorem ipsum dolor sit amet ");
+        }
+        let streamed = stream(&text, &redactor, STREAM_MAX_PENDING_BYTES_DEFAULT)
+            .expect("apostrophes are not quoted values");
+        assert_eq!(streamed, redactor.scrub_str(&text));
+    }
+
+    #[test]
+    fn needle_straddle_check_uses_byte_offsets_not_a_lossy_window() {
+        // The window start lands inside a multi-byte char; a lossy string would shift every
+        // offset by the replacement character's width and report a phantom straddle.
+        let long = "long secret with spaces";
+        let short = "aa bb cc";
+        let redactor = crate::config::neutral_redactor()
+            .with_known_secrets(&[long.to_owned(), short.to_owned()]);
+        let mut state = StreamTextRedactor::new(&redactor, None, STREAM_MAX_PENDING_BYTES_DEFAULT);
+        let cut = 40;
+        let mut pending = vec![b'x'; cut - long.len() - 1];
+        pending.extend_from_slice("\u{e9}".as_bytes());
+        pending.resize(cut - short.len(), b'x');
+        pending.extend_from_slice(short.as_bytes());
+        pending.resize(cut + 20, b'x');
+        assert_eq!(pending.len(), cut + 20);
+        state.pending = pending;
+        assert!(
+            !state.needle_straddles(cut),
+            "needle ends exactly at the cut and does not straddle it"
+        );
+        // And a needle that really covers the cut is still found.
+        let mut covering = state.pending.clone();
+        covering[cut - 3..cut + 5].copy_from_slice(short.as_bytes());
+        state.pending = covering;
+        assert!(state.needle_straddles(cut));
     }
 
     #[test]
