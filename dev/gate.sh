@@ -63,9 +63,19 @@ cd "$wt" || exit 2
 mkdir -p "$logs" || exit 2
 echo "gate ${sha:0:12} in $wt"
 scrub_home=$(mktemp -d "$TMPDIR/gate-home-XXXXXX") || exit 2
+active_group=""
 cleanup() {
+  # Stop a running test tree first, so nothing is still writing into the dirs being removed.
+  if [ -n "$active_group" ]; then
+    kill -TERM -- "-$active_group" 2>/dev/null; sleep 2; kill -KILL -- "-$active_group" 2>/dev/null
+  fi
+  for job in $(jobs -p); do kill -KILL "$job" 2>/dev/null; done # stress runs
   rm -rf "$scrub_home"
-  if [ -n "$rev" ]; then cd / && git -C "$repo" worktree remove --force "$wt" && rm -rf "$build"; fi
+  if [ -n "$rev" ]; then
+    cd / || true
+    git -C "$repo" worktree remove --force "$wt" 2>/dev/null || { rm -rf "$wt"; git -C "$repo" worktree prune; }
+    rm -rf "$build"
+  fi
 }
 trap cleanup EXIT
 trap 'exit 143' TERM INT HUP # a stopped gate still removes its worktree and build dirs
@@ -93,14 +103,15 @@ fi
 with_deadline() { # <seconds> <log> <command...>: run in its own process group; 124 on timeout
   local limit=$1 log=$2 pid waited=0; shift 2
   set -m; "$@" >"$log" 2>&1 & pid=$!; set +m
+  active_group=$pid
   while kill -0 "$pid" 2>/dev/null; do
     if [ "$waited" -ge "$limit" ]; then
       kill -TERM -- "-$pid" 2>/dev/null; sleep 5; kill -KILL -- "-$pid" 2>/dev/null
-      wait "$pid" 2>/dev/null; return 124
+      wait "$pid" 2>/dev/null; active_group=""; return 124
     fi
     sleep 5; waited=$((waited + 5))
   done
-  wait "$pid"
+  wait "$pid"; local rc=$?; active_group=""; return $rc
 }
 tests() { # <name> <runner> [cargo args]: full --no-fail-fast run, counts summed from the output
   local name=$1 runner=$2 rc binaries passed failed log; shift 2
