@@ -922,13 +922,6 @@ pub(crate) fn cmd_setup(cli: &Cli, action: &SetupCmd) -> i32 {
 
 #[cfg(test)]
 mod setup_tests {
-    #![allow(
-        clippy::unwrap_used,
-        clippy::expect_used,
-        clippy::panic,
-        reason = "setup test module unwraps fixture plans and temporary paths"
-    )]
-
     use super::*;
     use std::sync::Mutex;
 

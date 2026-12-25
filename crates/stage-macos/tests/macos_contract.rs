@@ -1,10 +1,3 @@
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    reason = "integration test fixtures unwrap macOS parser and probe outcomes"
-)]
-
 use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -97,6 +90,7 @@ struct TempRoot {
 }
 
 impl TempRoot {
+    #[cfg(test)]
     fn new(_name: &str) -> Self {
         Self {
             root: stage_test_support::short_temp_root().expect("short temp root"),
@@ -114,6 +108,7 @@ impl std::ops::Deref for TempRoot {
 
 const SIP_FULL: &str = "System Integrity Protection status: enabled.\n\nConfiguration:\n\tApple Internal: enabled\n\tKext Signing: enabled\n\tFilesystem Protections: enabled\n\tDebugging Restrictions: enabled\n\tDTrace Restrictions: enabled\n\tNVRAM Protections: enabled\n";
 
+#[cfg(test)]
 fn accept_with_read_timeout(
     listener: &std::os::unix::net::UnixListener,
 ) -> std::os::unix::net::UnixStream {
@@ -924,6 +919,7 @@ struct LogoutRunner {
 }
 
 impl ProcessRunner for LogoutRunner {
+    #[cfg(test)]
     fn run(&self, argv: &[String], timeout_ms: u64) -> Result<CommandOutput, StageError> {
         self.calls.lock().unwrap().push(argv.to_vec());
         if argv.first().map(String::as_str) == Some("/bin/ps") {
@@ -1365,6 +1361,7 @@ struct FakeViewerSpawner {
 }
 
 impl stage_macos::ViewerSpawner for FakeViewerSpawner {
+    #[cfg(test)]
     fn spawn(
         &self,
         argv: &[String],
@@ -1425,6 +1422,7 @@ impl stage_macos::ViewerSpawner for FakeViewerSpawner {
     }
 }
 
+#[cfg(test)]
 fn viewer_test_platform(
     root: &TempRoot,
     clock: Arc<TestClock>,

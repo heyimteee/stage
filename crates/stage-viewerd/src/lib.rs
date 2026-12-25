@@ -5,11 +5,6 @@
 //! decides logins, logouts or leases. A dropped connection or an all-black frame taints the
 //! viewer and requires a reset; it never silently passes.
 #![forbid(unsafe_code)]
-#![allow(
-    clippy::result_large_err,
-    reason = "stage-viewerd returns StageError results across viewer client/server protocol helpers"
-)]
-
 pub mod client;
 pub mod protocol;
 pub mod rfb;

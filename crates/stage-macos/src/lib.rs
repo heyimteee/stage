@@ -7,11 +7,6 @@
 //! host config and live probes, and a probe that cannot run yields `unprobed`, never an assumed
 //! available fact.
 #![forbid(unsafe_code)]
-#![allow(
-    clippy::result_large_err,
-    reason = "stage-macos platform adapters return StageError results from OS probes and lifecycle seams"
-)]
-
 pub mod backend;
 pub mod console;
 pub mod helper;

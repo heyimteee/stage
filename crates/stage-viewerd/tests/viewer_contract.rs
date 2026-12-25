@@ -1,10 +1,3 @@
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    reason = "integration test fixtures unwrap viewer socket and capture outcomes"
-)]
-
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -46,6 +39,7 @@ impl ViewerTransport for FakeTransport {
         })
     }
 
+    #[cfg(test)]
     fn input(&mut self, command: &InputCommand) -> Result<u64, ViewerTransportError> {
         if self.closed || !self.alive.load(Ordering::SeqCst) {
             return Err(ViewerTransportError::closed("fake RFB connection dropped"));
@@ -68,6 +62,7 @@ struct TempRoot {
 }
 
 impl TempRoot {
+    #[cfg(test)]
     fn new(_name: &str) -> Self {
         Self {
             root: stage_test_support::short_temp_root().expect("short temp root"),
@@ -83,6 +78,7 @@ impl std::ops::Deref for TempRoot {
     }
 }
 
+#[cfg(test)]
 fn connect_with_read_timeout(
     path: &std::path::Path,
     timeout: std::time::Duration,
@@ -94,6 +90,7 @@ fn connect_with_read_timeout(
     stream
 }
 
+#[cfg(test)]
 fn start_viewer(
     root: &Path,
     black: bool,

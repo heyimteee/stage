@@ -1,7 +1,3 @@
-#![allow(
-    clippy::result_large_err,
-    reason = "secure_fs returns boxed StageError results from no-follow filesystem primitives"
-)]
 //! No-follow filesystem primitives for root-owned quarantine, staging and ownership walks.
 //!
 //! Every operation anchors on directory file descriptors opened with `O_NOFOLLOW|O_DIRECTORY`

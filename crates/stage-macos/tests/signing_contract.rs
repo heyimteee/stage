@@ -1,14 +1,3 @@
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    reason = "integration test fixtures unwrap signing parser and verifier outcomes"
-)]
-#![allow(
-    clippy::result_large_err,
-    reason = "signing contract fixtures surface StageError results directly"
-)]
-
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -52,10 +41,12 @@ impl SignatureVerifier for FakeVerifier {
     }
 }
 
+#[cfg(test)]
 fn anchor(cert: &str) -> TrustAnchor {
     TrustAnchor::new(IDENTITY, cert, REQUIREMENT).unwrap()
 }
 
+#[cfg(test)]
 fn policy() -> SignedArtifactPolicy {
     SignedArtifactPolicy::new(anchor(CERT_A)).unwrap()
 }

@@ -1,14 +1,3 @@
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    reason = "integration test fixtures unwrap and expect lifecycle contract outcomes"
-)]
-#![allow(
-    clippy::result_large_err,
-    reason = "lifecycle contract fixtures surface StageError results directly"
-)]
-
 use std::path::Path;
 
 use stage_core::error::ErrorCode;
@@ -24,6 +13,7 @@ struct TempRoot {
 }
 
 impl TempRoot {
+    #[cfg(test)]
     fn new(_name: &str) -> Self {
         Self {
             root: stage_test_support::short_temp_root().expect("short temp root"),

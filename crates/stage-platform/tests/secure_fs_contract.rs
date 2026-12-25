@@ -1,10 +1,3 @@
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    reason = "integration test fixtures unwrap and expect to assert no-follow filesystem behavior"
-)]
-
 use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -13,6 +6,7 @@ use stage_platform::secure_fs;
 
 static SEQ: AtomicU64 = AtomicU64::new(1);
 
+#[cfg(test)]
 fn temp_root(name: &str) -> PathBuf {
     let path = std::env::temp_dir().join(format!(
         "stage-secure-fs-{}-{}-{name}",

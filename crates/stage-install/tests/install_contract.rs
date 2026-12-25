@@ -1,14 +1,3 @@
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    reason = "integration test fixtures unwrap installer plan and status outcomes"
-)]
-#![allow(
-    clippy::result_large_err,
-    reason = "installer contract fixtures surface StageError results directly"
-)]
-
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -27,6 +16,7 @@ struct TempRoot {
 }
 
 impl TempRoot {
+    #[cfg(test)]
     fn new(_name: &str) -> Self {
         Self {
             root: stage_test_support::short_temp_root().expect("short temp root"),
@@ -42,6 +32,7 @@ impl std::ops::Deref for TempRoot {
     }
 }
 
+#[cfg(test)]
 fn fixture_config(root: &Path) -> InstallConfig {
     let helper_source = root.join("built/stage-helper");
     std::fs::create_dir_all(helper_source.parent().unwrap()).unwrap();
@@ -76,6 +67,7 @@ fn fixture_config(root: &Path) -> InstallConfig {
     config
 }
 
+#[cfg(test)]
 fn run_bin(args: &[&str]) -> (i32, String, String) {
     let output = Command::new(env!("CARGO_BIN_EXE_stage-install"))
         .args(args)
@@ -88,6 +80,7 @@ fn run_bin(args: &[&str]) -> (i32, String, String) {
     )
 }
 
+#[cfg(test)]
 fn write_config(root: &TempRoot, config: &InstallConfig) -> PathBuf {
     let path = root.join("install-config.json");
     std::fs::write(&path, serde_json::to_string_pretty(config).unwrap()).unwrap();
