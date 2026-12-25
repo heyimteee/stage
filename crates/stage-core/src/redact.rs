@@ -22,6 +22,8 @@ enum PendingKey {
     Secret,
     ApiKey,
     Bearer,
+    /// `Authorization:` ended the line: the whole next line is the credential.
+    Auth,
 }
 
 /// Bounded (O(1)) state threaded between consecutive blocks of one text so streamed
@@ -47,6 +49,14 @@ pub struct ScrubCarry {
     /// Bytes already consumed on the current line by a previous block that ended mid-line,
     /// so indentation is measured the same whether or not the text was cut.
     col: usize,
+    /// Indentation of the current line (measured at its first non-blank byte), kept across
+    /// mid-line block cuts. `None` while the line is still all whitespace.
+    line_indent: Option<usize>,
+    /// A secret key opened a YAML block scalar at this indent: every more-indented line is
+    /// part of the secret.
+    block: Option<usize>,
+    /// Inside a private-key block: every line up to the END marker is key material.
+    pem: bool,
 }
 
 impl ScrubCarry {
@@ -87,7 +97,7 @@ fn sk_secret_re() -> Option<&'static Regex> {
 fn secret_kv_re() -> Option<&'static Regex> {
     static RE: OnceLock<Option<Regex>> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r#"(?i)\b([A-Za-z0-9_-]*(?:password|passwd|secret|token)[A-Za-z0-9_-]*)("?)([^\S\n]*[:=][^\S\n]*|[^\S\n]+)("[^"\n]*"|'[^'\n]*'|"[^\n]*|'[^\n]*|[^\s,;}\]]+)"#)
+        Regex::new(r#"(?i)\b([A-Za-z0-9_-]*(?:password|passwd|secret|token|credentials?|private[ _-]?key)[A-Za-z0-9_-]*)("?)([^\S\n]*[:=][^\S\n]*|[^\S\n]+)("[^"\n]*"|'[^'\n]*'|"[^\n]*|'[^\n]*|[^\s,;}\]]+)"#)
             .ok()
     })
     .as_ref()
@@ -96,7 +106,7 @@ fn secret_kv_re() -> Option<&'static Regex> {
 fn api_key_re() -> Option<&'static Regex> {
     static RE: OnceLock<Option<Regex>> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r#"(?i)\b(x[-_]?api[-_]?key|api[ _-]?key|apikey)\b("?)([^\S\n]*[:=][^\S\n]*|[^\S\n]+)("[^"\n]*"|'[^'\n]*'|"[^\n]*|'[^\n]*|[^\s,;}\]]+)"#)
+        Regex::new(r#"(?i)\b(x[-_]?api[-_]?keys?|api[ _-]?keys?|apikeys?)\b("?)([^\S\n]*[:=][^\S\n]*|[^\S\n]+)("[^"\n]*"|'[^'\n]*'|"[^\n]*|'[^\n]*|[^\s,;}\]]+)"#)
             .ok()
     })
     .as_ref()
@@ -123,7 +133,7 @@ fn pending_bearer_re() -> Option<&'static Regex> {
 fn trailing_secret_key_re() -> Option<&'static Regex> {
     static RE: OnceLock<Option<Regex>> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r#"(?i)\b[A-Za-z0-9_-]*(?:password|passwd|secret|token)[A-Za-z0-9_-]*"?[^\S\n]*[:=]?[^\S\n]*$"#)
+        Regex::new(r#"(?i)\b[A-Za-z0-9_-]*(?:password|passwd|secret|token|credentials?|private[ _-]?key)[A-Za-z0-9_-]*"?[^\S\n]*[:=]?[^\S\n]*$"#)
             .ok()
     })
     .as_ref()
@@ -132,10 +142,38 @@ fn trailing_secret_key_re() -> Option<&'static Regex> {
 fn trailing_api_key_re() -> Option<&'static Regex> {
     static RE: OnceLock<Option<Regex>> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r#"(?i)\b(?:x[-_]?api[-_]?key|api[ _-]?key|apikey)\b"?[^\S\n]*[:=]?[^\S\n]*$"#)
-            .ok()
+        Regex::new(
+            r#"(?i)\b(?:x[-_]?api[-_]?keys?|api[ _-]?keys?|apikeys?)\b"?[^\S\n]*[:=]?[^\S\n]*$"#,
+        )
+        .ok()
     })
     .as_ref()
+}
+
+fn trailing_auth_re() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r#"(?i)\b(?:proxy-)?authorization"?[^\S\n]*[:=]?[^\S\n]*$"#).ok())
+        .as_ref()
+}
+
+fn escape_break_re() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"\\[nrt]").ok()).as_ref()
+}
+
+/// A YAML block-scalar header value (`|`, `>`, `|-`, `>+2`, ...).
+fn is_block_header(value: &str) -> bool {
+    let mut chars = value.chars();
+    matches!(chars.next(), Some('|' | '>'))
+        && chars.all(|c| matches!(c, '+' | '-') || c.is_ascii_digit())
+}
+
+/// A line that opens a PEM-style private key block that does not close on the same line.
+fn opens_pem(line: &str) -> bool {
+    line.rfind("-----BEGIN ").is_some_and(|index| {
+        let rest = &line[index..];
+        rest.contains("PRIVATE KEY") && !rest.contains("-----END")
+    })
 }
 
 fn trailing_bearer_re() -> Option<&'static Regex> {
@@ -149,9 +187,10 @@ fn trailing_bearer_re() -> Option<&'static Regex> {
 fn line_rules() -> &'static [(&'static str, Regex, &'static str)] {
     static RULES: OnceLock<Vec<(&'static str, Regex, &'static str)>> = OnceLock::new();
     RULES.get_or_init(|| {
-        const VALUE: &str = r#""[^"\n]*"|'[^'\n]*'|[^\s,;}\]"']+"#;
+        const VALUE_NOT_BLOCK: &str = r#""[^"\n]*"|'[^'\n]*'|[^\s,;}\]"'|>][^\s,;}\]"']*|[|>][^\s,;}\]"']+"#;
+        // A bare `|` or `>` is a YAML block-scalar header, not a value (the carry handles it).
         let env = format!(
-            r#"(?i)(\b(?:(?:[A-Za-z0-9]+[_-])*(?:pass|pwd|auth|credentials?)|(?:[A-Za-z0-9]+[_-])+key)"?[^\S\n]*[:=][^\S\n]*)(?:{VALUE})"#
+            r#"(?i)(\b(?:(?:[A-Za-z0-9]+[_-])*(?:pass|pwd|auth|credentials?)|(?:[A-Za-z0-9]+[_-])+key)"?[^\S\n]*[:=][^\S\n]*)(?:{VALUE_NOT_BLOCK})"#
         );
         let table: [(&'static str, String, &'static str); 8] = [
             ("env_secret", env, "${1}<REDACTED>"),
@@ -274,6 +313,7 @@ fn sensitive_key(key: &str) -> bool {
         "secret",
         "token",
         "api_key",
+        "private_key",
         "apikey",
         "api-key",
         "authorization",
@@ -397,7 +437,10 @@ fn scrub_secret_lines(
     let mut out = String::with_capacity(text.len());
     for raw in text.split_inclusive('\n') {
         let (body, eol) = split_eol(raw);
-        scrub_secret_line(body, carry, counts, &mut out);
+        if carry.col == 0 {
+            carry.line_indent = None;
+        }
+        scrub_physical_line(body, carry, counts, &mut out);
         out.push_str(eol);
         carry.col = if raw.ends_with('\n') {
             0
@@ -408,16 +451,80 @@ fn scrub_secret_lines(
     out
 }
 
+/// One physical line. The JSON escapes `\n`, `\r` and `\t` inside a string count as line
+/// breaks for separators and continuations, so the line is scrubbed segment by segment with
+/// one carry.
+fn scrub_physical_line(
+    body: &str,
+    carry: &mut ScrubCarry,
+    counts: &mut BTreeMap<String, u64>,
+    out: &mut String,
+) {
+    let Some(escapes) = escape_break_re().filter(|re| re.is_match(body)) else {
+        scrub_secret_line(body, carry, counts, out);
+        return;
+    };
+    let mut last = 0;
+    let mut first = true;
+    for found in escapes.find_iter(body) {
+        if !first {
+            carry.col = 0;
+            carry.line_indent = None;
+        }
+        first = false;
+        scrub_secret_line(&body[last..found.start()], carry, counts, out);
+        out.push_str(found.as_str());
+        last = found.end();
+    }
+    carry.col = 0;
+    carry.line_indent = None;
+    scrub_secret_line(&body[last..], carry, counts, out);
+}
+
 fn scrub_secret_line(
     body: &str,
     carry: &mut ScrubCarry,
     counts: &mut BTreeMap<String, u64>,
     out: &mut String,
 ) {
-    if body.trim().is_empty() {
-        // Blank lines keep any pending key or open quote.
+    let trimmed_body = body.trim_start();
+    let lead = body.len() - trimmed_body.len();
+    let indent = match carry.line_indent {
+        Some(known) => known,
+        None => {
+            if !trimmed_body.is_empty() {
+                carry.line_indent = Some(carry.col + lead);
+            }
+            carry.col + lead
+        }
+    };
+    if trimmed_body.is_empty() {
+        // Blank lines keep any pending key, open quote, list, block scalar or key block.
         out.push_str(body);
         return;
+    }
+    if carry.pem {
+        carry.pending = None;
+        if body.contains("-----END") {
+            carry.pem = false;
+            out.push_str(body);
+        } else {
+            out.push_str(&body[..lead]);
+            out.push_str("<REDACTED>");
+            bump(counts, "private_key", 1);
+        }
+        return;
+    }
+    if carry.open_quote.is_none() {
+        if let Some(block_indent) = carry.block {
+            if indent > block_indent {
+                out.push_str(&body[..lead]);
+                out.push_str("<REDACTED>");
+                bump(counts, "secret_kv", 1);
+                return;
+            }
+            carry.block = None;
+        }
     }
     let mut rest = body;
     let mut pending_kind = None;
@@ -435,11 +542,11 @@ fn scrub_secret_line(
         pending_kind = carry.pending.take();
         // An explicit pending key (e.g. after a block cut between `-` and its value) takes
         // priority and leaves the list state alone.
-        if let (None, Some((kind, indent))) = (pending_kind, carry.list) {
-            let trimmed = body.trim_start();
-            let line_indent = carry.col + body.len() - trimmed.len();
-            let is_item = trimmed.starts_with('-') && line_indent >= indent;
-            if is_item || trimmed.starts_with('#') {
+        if let (None, Some((kind, list_indent))) = (pending_kind, carry.list) {
+            let is_item = trimmed_body.starts_with('-') && indent >= list_indent;
+            // A list of maps: the nested lines hold values as well.
+            let nested = indent > list_indent;
+            if is_item || nested || trimmed_body.starts_with('#') {
                 pending_kind.get_or_insert(kind);
             } else {
                 carry.list = None;
@@ -478,11 +585,17 @@ fn scrub_secret_line(
         let mut found = 0u64;
         let mut open = None;
         let mut comment_key = None;
+        let mut block_header = false;
         line = regex
             .replace_all(&line, |caps: &regex::Captures| {
                 // A bare separator is the key's own `=`/`:` (value on the next line), not a
                 // value; leave it for the pending-key state.
                 if caps[4].bytes().all(|byte| byte == b':' || byte == b'=') {
+                    return caps[0].to_owned();
+                }
+                // A block-scalar header opens a secret block: the lines under it are the value.
+                if is_block_header(&caps[4]) {
+                    block_header = true;
                     return caps[0].to_owned();
                 }
                 // A value that is only a comment is not the value: the key stays pending.
@@ -506,12 +619,15 @@ fn scrub_secret_line(
         if comment_key.is_some() {
             forced_pending = comment_key;
         }
+        if block_header {
+            carry.block = Some(indent);
+        }
     }
     // The line's own rules ran first: a pending key only claims what is left unredacted.
     let mut unsatisfied = None;
     if let Some(kind) = pending_kind {
         if carry.open_quote.is_none() {
-            let (applied, satisfied) = apply_pending(kind, &line, carry, counts);
+            let (applied, satisfied) = apply_pending(kind, &line, indent, carry, counts);
             line = applied;
             if !satisfied {
                 unsatisfied = Some(kind);
@@ -522,12 +638,20 @@ fn scrub_secret_line(
     if carry.open_quote.is_some() {
         return;
     }
+    if opens_pem(&line) {
+        // The marker's own words are not a key; the body lines are the secret.
+        carry.pem = true;
+        carry.pending = None;
+        return;
+    }
     carry.pending = if trailing_secret_key_re().is_some_and(|re| re.is_match(&line)) {
         Some(PendingKey::Secret)
     } else if trailing_api_key_re().is_some_and(|re| re.is_match(&line)) {
         Some(PendingKey::ApiKey)
     } else if trailing_bearer_re().is_some_and(|re| re.is_match(&line)) {
         Some(PendingKey::Bearer)
+    } else if trailing_auth_re().is_some_and(|re| re.is_match(&line)) {
+        Some(PendingKey::Auth)
     } else {
         forced_pending.or(unsatisfied)
     };
@@ -540,17 +664,25 @@ fn scrub_secret_line(
 fn apply_pending(
     kind: PendingKey,
     line: &str,
+    indent: usize,
     carry: &mut ScrubCarry,
     counts: &mut BTreeMap<String, u64>,
 ) -> (String, bool) {
-    let re = if kind == PendingKey::Bearer {
+    let re = if matches!(kind, PendingKey::Bearer | PendingKey::Auth) {
         pending_bearer_re()
     } else {
         pending_value_re()
     };
     let mut out = String::with_capacity(line.len());
     let mut rest = line;
-    let indent = carry.col + line.len() - line.trim_start().len();
+    if kind == PendingKey::Auth {
+        let lead = line.len() - line.trim_start().len();
+        if line[lead..].starts_with("<REDACTED>") {
+            return (line.to_owned(), true);
+        }
+        bump(counts, "http_auth", 1);
+        return (format!("{}<REDACTED>", &line[..lead]), true);
+    }
     loop {
         if rest.trim_start().starts_with("<REDACTED>") {
             out.push_str(rest);
@@ -573,7 +705,7 @@ fn apply_pending(
             return (out, false);
         }
         if value.ends_with([':', '=']) || value == "-" || quoted_key {
-            if value == "-" && kind != PendingKey::Bearer {
+            if value == "-" && !matches!(kind, PendingKey::Bearer | PendingKey::Auth) {
                 // Set as soon as the marker is seen: a block cut may fall between the marker
                 // and its value.
                 carry.list = Some((kind, indent));
@@ -586,10 +718,10 @@ fn apply_pending(
         let rule = match kind {
             PendingKey::Secret => "secret_kv",
             PendingKey::ApiKey => "api_key",
-            PendingKey::Bearer => "bearer",
+            PendingKey::Bearer | PendingKey::Auth => "bearer",
         };
         bump(counts, rule, 1);
-        if kind != PendingKey::Bearer {
+        if !matches!(kind, PendingKey::Bearer | PendingKey::Auth) {
             carry.open_quote = value_is_unclosed_quote(value);
         }
         out.push_str(after);
