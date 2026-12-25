@@ -167,3 +167,31 @@ fn manifest_secret_values_fail_on_unreadable_files_and_non_unicode_env_but_skip_
     let error = manifest_secret_values(&non_unicode, root.path(), &lookup).unwrap_err();
     assert!(error.message.contains("Unicode"), "{}", error.message);
 }
+
+#[test]
+fn only_an_unnamed_missing_default_config_is_a_fresh_install() {
+    use stage_platform::config::load_optional_from_sources;
+    let root = stage_test_support::ShortTempRoot::new().unwrap();
+    let missing = root.path().join("missing.toml");
+    let default_missing = root.path().join("default-missing.toml");
+
+    // Neither flag nor environment names a path and the default is absent: fresh install.
+    assert!(load_optional_from_sources(None, None, &default_missing)
+        .unwrap()
+        .is_none());
+
+    // A flag naming a missing file is an error, never a fresh install.
+    let error = load_optional_from_sources(Some(&missing), None, &default_missing).unwrap_err();
+    assert!(error.message.contains("missing.toml"), "{}", error.message);
+
+    // So is a STAGE_CONFIG naming a missing file (a typo must not silently weaken redaction).
+    let error =
+        load_optional_from_sources(None, Some(missing.clone()), &default_missing).unwrap_err();
+    assert!(error.message.contains("missing.toml"), "{}", error.message);
+
+    // The flag wins over the environment, and an existing default is loaded (and its errors
+    // reported), not skipped.
+    let broken_default = root.path().join("broken-default.toml");
+    fs::write(&broken_default, "not = [valid").unwrap();
+    assert!(load_optional_from_sources(None, None, &broken_default).is_err());
+}

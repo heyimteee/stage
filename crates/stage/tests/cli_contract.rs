@@ -1735,3 +1735,28 @@ fn read_only_commands_work_on_a_fresh_install_without_any_config() {
     assert_eq!(output.status.code(), Some(0), "{json}\n{stderr}");
     assert_eq!(json["ok"], true, "{json}");
 }
+
+#[test]
+fn a_named_but_missing_config_is_an_error_not_a_fresh_install() {
+    let root = stage_test_support::short_temp_root().expect("short temp root");
+    let missing = root.join("typo.toml");
+    let output = Command::new(binary())
+        .args(["--json", "modes"])
+        .current_dir(&root)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", &root)
+        .env("XDG_RUNTIME_DIR", root.runtime_dir())
+        .env("STAGE_CONFIG", &missing)
+        .output()
+        .expect("run stage");
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let json: Value = serde_json::from_str(stdout.trim()).expect("json envelope");
+    assert_ne!(output.status.code(), Some(0), "{json}");
+    assert_eq!(json["ok"], false, "{json}");
+    assert!(
+        json["error"].as_str().is_some_and(|text| text.contains("typo.toml")
+            || text.contains("<TMP>")),
+        "{json}"
+    );
+}

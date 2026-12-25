@@ -96,21 +96,38 @@ pub fn load_redactor(path: Option<&Path>) -> std::result::Result<Redactor, Stage
     redactor_for_config(&cfg)
 }
 
-/// Like [`load_with_redactor`], but a fresh install (no `--config`, and no file at the default
-/// location) yields `None`: read-only commands run without a configured stage. An explicit
-/// `--config` that is missing, and any config that exists but cannot be read or parsed, are
-/// still errors.
+/// Like [`load_with_redactor`], but a fresh install yields `None`: read-only commands run
+/// without a configured stage. That is only the case when neither `--config` nor
+/// `STAGE_CONFIG` names a path and the default `~/.config/stage/stage.toml` does not exist.
+/// A path named by the flag or the environment that is missing, and any config that exists but
+/// cannot be read or parsed, are errors.
 pub fn load_optional_with_redactor(
     path: Option<&Path>,
 ) -> std::result::Result<Option<(Config, Redactor)>, StageError> {
-    if path.is_none() {
-        match std::fs::symlink_metadata(default_path()) {
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(_) => {}
-        }
+    load_optional_from_sources(
+        path,
+        std::env::var_os("STAGE_CONFIG").map(PathBuf::from),
+        &expand("~/.config/stage/stage.toml"),
+    )
+}
+
+/// [`load_optional_with_redactor`] with its three config sources passed in (flag, environment
+/// override, default location), so each can be exercised without touching the process
+/// environment.
+pub fn load_optional_from_sources(
+    flag: Option<&Path>,
+    env_override: Option<PathBuf>,
+    default_location: &Path,
+) -> std::result::Result<Option<(Config, Redactor)>, StageError> {
+    let named = flag.map(Path::to_path_buf).or(env_override);
+    if let Some(path) = named {
+        return load_with_redactor(Some(&path)).map(Some);
     }
-    load_with_redactor(path).map(Some)
+    match std::fs::symlink_metadata(default_location) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        // Present (or not inspectable): load it and report any real problem.
+        _ => load_with_redactor(Some(default_location)).map(Some),
+    }
 }
 
 /// Load config and its one configured redactor together at process start.
