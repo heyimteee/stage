@@ -1013,9 +1013,6 @@ impl ViewerDriver for MacViewerDriver {
                 }
             }
         }
-        if !self.orphan_viewer_pids(ctx)?.is_empty() {
-            return Ok(false);
-        }
-        Ok(true)
+        Ok(self.orphan_viewer_pids(ctx)?.is_empty())
     }
 }
