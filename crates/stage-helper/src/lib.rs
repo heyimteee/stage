@@ -17,9 +17,9 @@ use stage_core::helper::{
     ensure_protected_labels_enabled, helper_actions_with_context, helper_approval_digest,
     helper_is_mutating, helper_op_account, helper_op_binding_digest, helper_op_kind, helper_op_uid,
     helper_policy_digest, helper_requires_approval, preview_helper_op_with_context,
-    ConsoleIdentity, HelperApprovalRequest, HelperApprovalStore, HelperBaselineRecord,
-    HelperChannelAction, HelperChannelRequest, HelperChannelResponse, HelperOp, HelperPlan,
-    HelperReceipt, HELPER_INTERNAL_PROGRAM,
+    ConsoleIdentity, HelperApprovalRecord, HelperApprovalRequest, HelperApprovalStore,
+    HelperBaselineRecord, HelperChannelAction, HelperChannelRequest, HelperChannelResponse,
+    HelperOp, HelperPlan, HelperReceipt, HELPER_INTERNAL_PROGRAM,
 };
 use stage_macos::process::{CommandOutput, ProcessRunner};
 
@@ -1449,11 +1449,22 @@ pub fn consume_matching_approval(
         )
     })?;
     let policy = helper_policy_digest();
-    let Some(index) = store.records.iter().position(|record| {
+    let unused_matching = |record: &HelperApprovalRecord| {
         record.op_digest == digest
             && record.policy_digest == policy
             && record.used_at_unix.is_none()
-    }) else {
+    };
+    let Some(index) = store
+        .records
+        .iter()
+        .position(|record| unused_matching(record) && now_unix < record.expires_at_unix)
+    else {
+        if store.records.iter().any(unused_matching) {
+            return Err((
+                ErrorCode::PolicyApprovalExpired,
+                format!("approval bound to digest {digest} is expired"),
+            ));
+        }
         return Err((
             ErrorCode::PolicyApprovalRequired,
             format!(
@@ -1461,12 +1472,6 @@ pub fn consume_matching_approval(
             ),
         ));
     };
-    if now_unix >= store.records[index].expires_at_unix {
-        return Err((
-            ErrorCode::PolicyApprovalExpired,
-            format!("approval bound to digest {digest} is expired"),
-        ));
-    }
     store.records[index].used_at_unix = Some(now_unix);
     Ok(())
 }

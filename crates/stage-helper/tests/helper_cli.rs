@@ -2941,3 +2941,36 @@ fn helper_channel_propagates_effective_uid_observation_failure() {
     }));
     cleanup(&root);
 }
+
+#[test]
+fn approval_matching_skips_expired_record_to_use_valid_newer_one() {
+    use stage_core::helper::HelperApprovalRecord;
+    let op = HelperOp::CreateStageAccount {
+        account: String::from("stageaccount"),
+        uid: 502,
+        full_name: String::from("Stage Account"),
+        admin: true,
+    };
+    let plan = stage_core::helper::preview_helper_op(op.clone(), 1_000, None).expect("plan");
+    let request =
+        stage_core::helper::HelperApprovalRequest::from_plan(&op, &plan, 1_000).expect("pending");
+    let record = |id: &str, expires_at_unix: u64| HelperApprovalRecord {
+        id: id.to_owned(),
+        op_digest: request.digest.clone(),
+        policy_digest: helper_policy_digest(),
+        summary: String::from("approved"),
+        approved_by_uid: 1000,
+        created_at_unix: 900,
+        expires_at_unix,
+        used_at_unix: None,
+    };
+    let mut store = HelperApprovalStore {
+        schema_version: 1,
+        records: vec![record("expired-first", 950), record("valid-second", 2_000)],
+        pending: Vec::new(),
+    };
+    stage_helper::consume_matching_approval(&mut store, &op, &plan.details, 1_000)
+        .expect("unexpired matching approval must not be hidden by an older expired one");
+    assert_eq!(store.records[0].used_at_unix, None);
+    assert_eq!(store.records[1].used_at_unix, Some(1_000));
+}
