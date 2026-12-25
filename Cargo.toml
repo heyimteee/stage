@@ -45,3 +45,16 @@ debug = "line-tables-only"
 
 [profile.dev.package."*"]
 debug = false
+
+# The redactor scans multi-MB text in tests; an unoptimised regex engine is 10x slower.
+# Cargo merges these per field over "*", so `debug = false` still applies.
+[profile.dev.package.regex]
+opt-level = 3
+[profile.dev.package.regex-automata]
+opt-level = 3
+[profile.dev.package.regex-syntax]
+opt-level = 3
+[profile.dev.package.aho-corasick]
+opt-level = 3
+[profile.dev.package.memchr]
+opt-level = 3
