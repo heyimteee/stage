@@ -224,7 +224,7 @@ fn health_snapshot_with_locks(
             info.holder.is_some() || info.claim_held,
             true,
             info.stale || (info.claim_held && info.holder_file_corrupt),
-            serde_json::to_value(&info).unwrap_or(Value::Null),
+            json_value(&info)?,
             None,
         ),
         Err(error) => (false, false, true, Value::Null, Some(error)),
@@ -352,7 +352,7 @@ fn health_snapshot_with_locks(
                 .unwrap_or_else(|| String::from("event log is not readable")),
             "inspect event log permissions and state",
         )
-    }));
+    })?);
     checks.push(doctor_check_json(&if lease_ok && !lease_stale {
         if lease_held {
             DoctorCheck::warn(
@@ -383,7 +383,7 @@ fn health_snapshot_with_locks(
             "Restore write access and retry; staged reconciles the lease in-process.",
         )
         .with_details(json!({"path": lease_path.display().to_string()}))
-    }));
+    })?);
     checks.push(doctor_check_json(&if let Some(error) = &lock_error {
         DoctorCheck::fail_summary(
             "recovery",
@@ -423,7 +423,7 @@ fn health_snapshot_with_locks(
             message,
             "Restore write access and retry; staged reconciles in-process.",
         )
-    }));
+    })?);
     checks.push(doctor_check_json(&if invalid_total == 0 && inventory.dirty {
         // A mutation the inventory does not track as a delta happened: the counts below may be
         // stale until the pending rescan lands, so this is neither pass nor fail.
@@ -480,7 +480,7 @@ fn health_snapshot_with_locks(
             "bytes": inventory.bytes,
             "invalid": invalid_bundles,
         }))
-    }));
+    })?);
     checks.push(doctor_check_json(
         &if !viewer_wanted {
             DoctorCheck::pass(
@@ -513,7 +513,7 @@ fn health_snapshot_with_locks(
             "capture_ok": capture_ok,
             "connected_since": connected_since,
         })),
-    ));
+    )?);
     match stage_platform::disk::free_bytes(&inner.roots.evidence_root) {
         Some(free) if free < 100 * 1024 * 1024 => checks.push(json!({
             "id": "disk",

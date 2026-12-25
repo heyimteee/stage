@@ -338,7 +338,7 @@ pub(crate) fn handle_tests_run(
     let outcome = build_plan_for(&loaded, &request.params, requested_modes.clone())?;
     let plan = outcome.plan;
     if !outcome.errors.is_empty() {
-        let plan_value = serde_json::to_value(&plan).unwrap_or(Value::Null);
+        let plan_value = json_value(&plan)?;
         return Ok(inner.failure_envelope(
             "tests.run",
             request,
@@ -962,7 +962,7 @@ pub(crate) fn handle_runs_start(
             outcome.errors,
             None,
             None,
-            Some(serde_json::to_value(&outcome.plan).unwrap_or(Value::Null)),
+            Some(json_value(&outcome.plan)?),
         ));
     }
     let plan = outcome.plan;
@@ -1070,7 +1070,7 @@ pub(crate) fn low_level_finished(
     run_id: &str,
     outcome: &LowLevelRunOutcome,
 ) -> Result<FinishedRun, StageError> {
-    let value = serde_json::to_value(outcome).unwrap_or(Value::Null);
+    let value = json_value(outcome)?;
     let ctx = RunContext::new(run_id, "runs.start").with_mode(Some(outcome.mode.to_string()));
     let envelope = match outcome.result {
         RunResult::Pass => {
@@ -1164,10 +1164,12 @@ pub(crate) fn envelope_from_persisted_view(
     operation: &str,
     run_id: &str,
     view: &Value,
-) -> Option<Value> {
-    let envelope = view.get("envelope").cloned()?;
+) -> Result<Option<Value>, StageError> {
+    let Some(envelope) = view.get("envelope").cloned() else {
+        return Ok(None);
+    };
     if !envelope.is_object() {
-        return None;
+        return Ok(None);
     }
     let mut value = envelope;
     if let Some(object) = value.as_object_mut() {
@@ -1178,13 +1180,10 @@ pub(crate) fn envelope_from_persisted_view(
             object.insert(String::from("id"), json!(id));
         }
         if !object.contains_key("backend") {
-            object.insert(
-                String::from("backend"),
-                serde_json::to_value(&inner.backend).unwrap_or(Value::Null),
-            );
+            object.insert(String::from("backend"), json_value(&inner.backend)?);
         }
     }
-    Some(value)
+    Ok(Some(value))
 }
 
 pub(crate) fn handle_runs_wait(
@@ -1232,7 +1231,7 @@ pub(crate) fn handle_runs_wait(
             == Some(false);
         if failed {
             if let Some(mut value) =
-                envelope_from_persisted_view(inner, request, "runs.wait", run_id, &view)
+                envelope_from_persisted_view(inner, request, "runs.wait", run_id, &view)?
             {
                 if let Some(object) = value.as_object_mut() {
                     object.insert(String::from("ok"), json!(false));
@@ -1326,7 +1325,7 @@ pub(crate) fn handle_runs_cancel(
                 == Some(false);
             if failed {
                 if let Some(value) =
-                    envelope_from_persisted_view(inner, request, "runs.cancel", run_id, &view)
+                    envelope_from_persisted_view(inner, request, "runs.cancel", run_id, &view)?
                 {
                     if let Ok(envelope) = serde_json::from_value::<ErrorEnvelope>(value) {
                         return Ok(envelope);
@@ -2034,7 +2033,8 @@ pub(crate) fn handle_input(
     let observation = engine.platform().mode.observation();
     let capability_result = observation
         .capability(capability)
-        .map(|item| serde_json::to_value(item).unwrap_or(Value::Null))
+        .map(json_value)
+        .transpose()?
         .unwrap_or(Value::Null);
     let available = observation
         .capability(capability)
@@ -2123,7 +2123,7 @@ pub(crate) fn handle_events_list(
         Some(limit),
         inner.config.limits.max_page_size,
     )?;
-    let value = serde_json::to_value(&page).unwrap_or(Value::Null);
+    let value = json_value(&page)?;
     Ok(inner.success_envelope("events.list", request, None, value))
 }
 
@@ -2227,7 +2227,7 @@ pub fn serve_subscription(inner: &Arc<DaemonInner>, stream: &mut UnixStream, req
                 send_subscription_end(inner, stream, last_sent, stall_ms);
                 return;
             }
-            if !write_event_frame(inner, stream, event, stall_ms) {
+            if !write_event_frame(inner, stream, request, event, stall_ms) {
                 return;
             }
             last_sent = event.seq;
@@ -2260,7 +2260,7 @@ pub fn serve_subscription(inner: &Arc<DaemonInner>, stream: &mut UnixStream, req
                         send_subscription_error(inner, stream, request, error, stall_ms);
                         return;
                     }
-                    if !write_event_frame(inner, stream, &event, stall_ms) {
+                    if !write_event_frame(inner, stream, request, &event, stall_ms) {
                         return;
                     }
                     last_sent = event.seq;
@@ -2431,18 +2431,33 @@ fn write_terminal_frame_best_effort(
     stage_core::error::best_effort(result, "daemon.terminal_frame_write");
 }
 
+/// Build the frame for one event, scrubbed at the subscription's redaction boundary.
+pub(crate) fn event_frame_value<T: serde::Serialize + ?Sized>(
+    redactor: &stage_core::redact::Redactor,
+    seq: u64,
+    event: &T,
+) -> Result<Value, StageError> {
+    let value = redactor.scrub_value(&json_value(event)?);
+    Ok(json!({"type": "event", "seq": seq, "event": value}))
+}
+
+/// Write one event frame. Subscription frames bypass the response boundary, so this is their
+/// redaction boundary; it runs on this connection's thread, holding no event-log lock. An event
+/// that cannot be serialised ends the subscription with an error frame, never `"event": null`.
 fn write_event_frame(
-    inner: &DaemonInner,
+    inner: &Arc<DaemonInner>,
     stream: &mut UnixStream,
+    request: &RpcRequest,
     event: &EventV2,
     stall_ms: u64,
 ) -> bool {
-    // Subscription frames bypass the response boundary, so this is their redaction boundary.
-    // It runs on this connection's thread, holding no event-log lock.
-    let value = serde_json::to_value(event).unwrap_or(Value::Null);
-    let value = inner.redactor.scrub_value(&value);
-    let frame = json!({"type": "event", "seq": event.seq, "event": value});
-    write_subscriber_frame(inner, stream, &frame, stall_ms)
+    match event_frame_value(&inner.redactor, event.seq, event) {
+        Ok(frame) => write_subscriber_frame(inner, stream, &frame, stall_ms),
+        Err(error) => {
+            send_subscription_error(inner, stream, request, error, stall_ms);
+            false
+        }
+    }
 }
 
 fn send_subscription_end(

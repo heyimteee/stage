@@ -44,8 +44,8 @@ pub(crate) fn handle_approvals_list(
     };
     let approvals: Vec<Value> = filtered
         .iter()
-        .map(|record| serde_json::to_value(record).unwrap_or(Value::Null))
-        .collect();
+        .map(json_value)
+        .collect::<Result<_, StageError>>()?;
     Ok(inner.success_envelope(
         "approvals.list",
         request,
@@ -122,6 +122,6 @@ pub(crate) fn handle_approvals_request(
     stage_platform::approvals::publish_snapshot(&inner.roots.state_root, &candidate)?;
     stage_platform::approvals::compact_wal(&inner.roots.state_root)?;
     records.push(record.clone());
-    let value = serde_json::to_value(&record).unwrap_or(Value::Null);
+    let value = json_value(&record)?;
     Ok(inner.success_envelope("approvals.request", request, None, value))
 }

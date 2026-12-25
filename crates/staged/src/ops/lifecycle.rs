@@ -523,8 +523,8 @@ pub(crate) fn handle_stages_list(
     let runtimes = engine.lifecycle_stages()?;
     let stages: Vec<Value> = runtimes
         .iter()
-        .map(|runtime| serde_json::to_value(runtime).unwrap_or(Value::Null))
-        .collect();
+        .map(json_value)
+        .collect::<Result<_, StageError>>()?;
     Ok(inner.success_envelope(
         "stages.list",
         request,
@@ -563,7 +563,7 @@ pub(crate) fn handle_stages_show(
     }
     let engine = any_engine(inner)?;
     let runtime = engine.lifecycle_status(stage)?;
-    let value = serde_json::to_value(&runtime).unwrap_or(Value::Null);
+    let value = json_value(&runtime)?;
     Ok(inner.success_envelope("stages.show", request, None, value))
 }
 
@@ -640,7 +640,7 @@ pub(crate) fn handle_stages_up(
             return Err(error);
         }
     };
-    let value = serde_json::to_value(&outcome).unwrap_or(Value::Null);
+    let value = json_value(&outcome)?;
     emit_stage_event(
         inner,
         request,
@@ -756,7 +756,7 @@ pub(crate) fn handle_stages_down(
         None,
     )?;
     if !reset {
-        let value = serde_json::to_value(&down).unwrap_or(Value::Null);
+        let value = json_value(&down)?;
         return Ok(inner.success_envelope("stages.down", request, None, value));
     }
     let up = match engine.lifecycle_up(&LifecycleRequest {
@@ -801,6 +801,6 @@ pub(crate) fn handle_stages_down(
         }),
         None,
     )?;
-    let value = serde_json::to_value(&up).unwrap_or(Value::Null);
+    let value = json_value(&up)?;
     Ok(inner.success_envelope("stages.reset", request, None, value))
 }

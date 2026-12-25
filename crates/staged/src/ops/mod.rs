@@ -65,6 +65,18 @@ fn request_error(code: ErrorCode, message: impl Into<String>) -> StageError {
     StageError::new(code, Phase::Parse, message)
 }
 
+/// Serialise a value that goes into a response or frame. A value that cannot be serialised is
+/// an internal failure, never an empty (`null`) payload that reads as "nothing to report".
+pub(crate) fn json_value<T: serde::Serialize + ?Sized>(value: &T) -> Result<Value, StageError> {
+    serde_json::to_value(value).map_err(|error| {
+        StageError::new(
+            ErrorCode::HarnessInternalError,
+            Phase::Execute,
+            format!("serialize response value: {error}"),
+        )
+    })
+}
+
 fn parse_mode(text: &str) -> Result<ModeId, StageError> {
     text.trim().parse::<ModeId>().map_err(|_| {
         let mut error = request_error(
@@ -1148,7 +1160,7 @@ fn handle_plan_resolve(
 ) -> Result<ErrorEnvelope, StageError> {
     let loaded = load_manifest(inner, &request.params)?;
     let outcome = build_plan_for(&loaded, &request.params, None)?;
-    let plan_value = serde_json::to_value(&outcome.plan).unwrap_or(Value::Null);
+    let plan_value = json_value(&outcome.plan)?;
     let mode = outcome
         .plan
         .requested
@@ -1181,6 +1193,38 @@ fn handle_plan_resolve(
 mod tests {
     use super::*;
     use stage_core::evidence_v2::BackendIdentity;
+
+    struct Unserialisable;
+
+    impl serde::Serialize for Unserialisable {
+        fn serialize<S: serde::Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
+            Err(serde::ser::Error::custom("cannot serialise"))
+        }
+    }
+
+    #[test]
+    fn an_unserialisable_value_is_an_internal_error_not_null() {
+        let error = json_value(&Unserialisable).unwrap_err();
+        assert_eq!(error.code, ErrorCode::HarnessInternalError);
+        assert!(
+            error.message.contains("cannot serialise"),
+            "{}",
+            error.message
+        );
+        assert_eq!(json_value(&json!({"a": 1})).unwrap(), json!({"a": 1}));
+    }
+
+    #[test]
+    fn an_unserialisable_event_has_no_frame() {
+        let redactor = stage_platform::config::neutral_redactor().unwrap();
+        let error = event_frame_value(&redactor, 7, &Unserialisable).unwrap_err();
+        assert_eq!(error.code, ErrorCode::HarnessInternalError);
+        let frame = event_frame_value(&redactor, 7, &json!({"k": "v"})).unwrap();
+        assert_eq!(frame["type"], "event");
+        assert_eq!(frame["seq"], 7);
+        assert_eq!(frame["event"], json!({"k": "v"}));
+    }
+
     use stage_core::mode::ModeId;
     use stage_engine::journal::JournalRunRecord;
 

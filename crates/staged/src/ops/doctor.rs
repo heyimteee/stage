@@ -68,8 +68,8 @@ pub(crate) fn handle_doctor_fix(
     handle_doctor_named(inner, request, "doctor.fix")
 }
 
-pub(crate) fn doctor_check_json(check: &DoctorCheck) -> Value {
-    let mut value = serde_json::to_value(check).unwrap_or(Value::Null);
+pub(crate) fn doctor_check_json(check: &DoctorCheck) -> Result<Value, StageError> {
+    let mut value = json_value(check)?;
     if let Some(object) = value.as_object_mut() {
         object.insert(String::from("status"), json!(check.status.as_str()));
         if check.code.is_none() {
@@ -79,7 +79,7 @@ pub(crate) fn doctor_check_json(check: &DoctorCheck) -> Value {
             object.insert(String::from("remediation"), Value::Null);
         }
     }
-    value
+    Ok(value)
 }
 
 pub(crate) fn handle_doctor_named(
@@ -191,7 +191,7 @@ pub(crate) fn handle_doctor_named(
                     detail,
                     "Restore write access and retry the operation; staged reconciles the stale lease in-process. Never force-release another owner's lease.",
                 )
-                .with_details(serde_json::to_value(&info).unwrap_or(Value::Null)),
+                .with_details(json_value(&info)?),
             );
         }
         Ok(info) if info.claim_held || info.holder.is_some() => {
@@ -217,7 +217,7 @@ pub(crate) fn handle_doctor_named(
                     None,
                 )
                 .with_details(json!({
-                    "inspection": serde_json::to_value(&info).unwrap_or(Value::Null),
+                    "inspection": json_value(&info)?,
                     "past_ttl": info.holder.as_ref().is_some_and(|holder| now_unix > holder.expires_at_unix),
                     "now_unix": now_unix,
                 })),
@@ -225,7 +225,7 @@ pub(crate) fn handle_doctor_named(
         }
         Ok(info) => checks.push(
             DoctorCheck::pass("lease.state", "runtime", "host lease is free")
-                .with_details(serde_json::to_value(&info).unwrap_or(Value::Null)),
+                .with_details(json_value(&info)?),
         ),
         Err(error) => checks.push(DoctorCheck::fail_summary(
             "lease.state",

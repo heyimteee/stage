@@ -396,9 +396,7 @@ pub(crate) fn handle_evidence_export(
     let (export_json, bytes) = if format == "json" {
         let resolved = evidence_ops::resolve_bundle(&inner.roots.evidence_root, id)?;
         let verdict_value = match resolved {
-            evidence_ops::ResolvedBundle::V2 { verified, .. } => {
-                serde_json::to_value(&verified.verdict).unwrap_or(Value::Null)
-            }
+            evidence_ops::ResolvedBundle::V2 { verified, .. } => json_value(&verified.verdict)?,
             evidence_ops::ResolvedBundle::Legacy { verdict, .. } => verdict,
         };
         let redacted = redactor.scrub_value(&verdict_value);

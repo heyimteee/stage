@@ -91,12 +91,10 @@ impl DaemonResponse {
 pub(crate) fn stamp_backend_map(
     backend: &BackendIdentity,
     object: &mut serde_json::Map<String, Value>,
-) {
-    object.insert(
-        String::from("backend"),
-        serde_json::to_value(backend).unwrap_or(Value::Null),
-    );
+) -> Result<(), StageError> {
+    object.insert(String::from("backend"), ops::json_value(backend)?);
     object.insert(String::from("backend_kind"), json!(backend.kind));
+    Ok(())
 }
 
 pub(crate) fn stamp_envelope_backend(backend: &BackendIdentity, envelope: &mut ErrorEnvelope) {
@@ -463,7 +461,7 @@ impl Daemon {
             || !recovery.recovered_operations.is_empty()
             || !recovery.skipped.is_empty()
             || !recovery.errors.is_empty();
-        let recovery_value = serde_json::to_value(&recovery).unwrap_or(Value::Null);
+        let recovery_value = ops::json_value(&recovery)?;
         {
             let mut summary = inner
                 .recovery_summary
@@ -539,7 +537,7 @@ impl Daemon {
                     .with_ok(ok)
                     .with_stage(Some(op.stage.clone()))
                     .with_run(Some(op.run_id.clone()), None)
-                    .with_data(serde_json::to_value(op).unwrap_or(Value::Null)),
+                    .with_data(ops::json_value(op)?),
                 )?;
             }
         }
@@ -1266,6 +1264,7 @@ impl DaemonInner {
     }
 
     pub fn hello_response(&self, request_id: Option<String>) -> DaemonResponse {
+        let failure_id = request_id.clone();
         let ops = {
             let mut names = vec![String::from("hello")];
             names.extend(api::operation_names().into_iter().map(str::to_owned));
@@ -1283,7 +1282,10 @@ impl DaemonInner {
             limits: self.config.limits.clone(),
             modes: ops::modes_summary(self),
         };
-        let payload_value = serde_json::to_value(&payload).unwrap_or(Value::Null);
+        let payload_value = match ops::json_value(&payload) {
+            Ok(value) => value,
+            Err(error) => return self.hello_failure(failure_id.clone(), error),
+        };
         let envelope = ErrorEnvelope::success(
             RunContext::new("", "hello"),
             payload_value.clone(),
@@ -1298,10 +1300,19 @@ impl DaemonInner {
                     }
                 }
             }
-            stamp_backend_map(&self.backend, object);
+            if let Err(error) = stamp_backend_map(&self.backend, object) {
+                return self.hello_failure(failure_id, error);
+            }
             object.insert(String::from("protocol_version"), json!(PROTOCOL_VERSION));
         }
         response
+    }
+
+    fn hello_failure(&self, request_id: Option<String>, error: StageError) -> DaemonResponse {
+        let request = blank_request("hello");
+        let envelope =
+            self.failure_envelope("hello", &request, None, vec![error], None, None, None);
+        self.finalize_response(request_id, envelope, false)
     }
 
     pub fn emit_event(&self, mut event: EventV2) -> Result<EventV2, StageError> {
@@ -1316,7 +1327,7 @@ impl DaemonInner {
                 object
             }
         };
-        stamp_backend_map(&self.backend, &mut data_object);
+        stamp_backend_map(&self.backend, &mut data_object)?;
         event.data = Value::Object(data_object);
         let recorded = match self.events.append(event, now) {
             Ok(recorded) => recorded,
