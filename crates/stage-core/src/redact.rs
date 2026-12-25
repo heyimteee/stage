@@ -41,6 +41,9 @@ pub struct ScrubCarry {
     /// A secret key's value was a YAML list item at this indent: following `-` items at the
     /// same or deeper indent are values too, until a line that is not a list item.
     list: Option<(PendingKey, usize)>,
+    /// Bytes already consumed on the current line by a previous block that ended mid-line,
+    /// so indentation is measured the same whether or not the text was cut.
+    col: usize,
 }
 
 impl ScrubCarry {
@@ -317,6 +320,11 @@ fn scrub_secret_lines(
         let (body, eol) = split_eol(raw);
         scrub_secret_line(body, carry, counts, &mut out);
         out.push_str(eol);
+        carry.col = if raw.ends_with('\n') {
+            0
+        } else {
+            carry.col + raw.len()
+        };
     }
     out
 }
@@ -346,9 +354,11 @@ fn scrub_secret_line(
         }
     } else {
         pending_kind = carry.pending.take();
-        if let Some((kind, indent)) = carry.list {
+        // An explicit pending key (e.g. after a block cut between `-` and its value) takes
+        // priority and leaves the list state alone.
+        if let (None, Some((kind, indent))) = (pending_kind, carry.list) {
             let trimmed = body.trim_start();
-            let line_indent = body.len() - trimmed.len();
+            let line_indent = carry.col + body.len() - trimmed.len();
             let is_item = trimmed.starts_with('-') && line_indent >= indent;
             if is_item || trimmed.starts_with('#') {
                 pending_kind.get_or_insert(kind);
@@ -455,8 +465,7 @@ fn apply_pending(
     };
     let mut out = String::with_capacity(line.len());
     let mut rest = line;
-    let indent = line.len() - line.trim_start().len();
-    let mut saw_dash = false;
+    let indent = carry.col + line.len() - line.trim_start().len();
     loop {
         if rest.trim_start().starts_with("<REDACTED>") {
             out.push_str(rest);
@@ -479,13 +488,14 @@ fn apply_pending(
             return (out, false);
         }
         if value.ends_with([':', '=']) || value == "-" || quoted_key {
-            saw_dash |= value == "-";
+            if value == "-" && kind != PendingKey::Bearer {
+                // Set as soon as the marker is seen: a block cut may fall between the marker
+                // and its value.
+                carry.list = Some((kind, indent));
+            }
             out.push_str(value);
             rest = after;
             continue;
-        }
-        if saw_dash && kind != PendingKey::Bearer {
-            carry.list = Some((kind, indent));
         }
         out.push_str("<REDACTED>");
         let rule = match kind {
