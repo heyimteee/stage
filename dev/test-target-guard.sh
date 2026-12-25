@@ -15,12 +15,18 @@ cleanup() {
   chmod -R u+rwx "$S" 2>/dev/null || true; rm -rf "$S"; }
 trap cleanup EXIT
 fail=0
-check() { if eval "$2"; then echo "ok   $1"; else echo "FAIL $1"; fail=1; fi; }
+expect() { # <label> <command...>: run the command directly; record ok/FAIL
+  local label=$1; shift
+  if "$@"; then echo "ok   $label"; else echo "FAIL $label"; fail=1; fi
+}
+absent() { local p; for p in "$@"; do [ ! -e "$p" ] || return 1; done; }
+present() { local p; for p in "$@"; do [ -e "$p" ] || return 1; done; }
+file_count_is() { local want=$1; shift; [ "$(find "$@" -type f | wc -l)" = "$want" ]; }
 
 cd "$S"; git init -q repo; cd repo
 mkdir -p crates/core; printf '[package]\nname = "stage-core"\nversion = "0.0.0"\n' > crates/core/Cargo.toml
 printf '/target\n' > .gitignore; git add -A
-git -c user.name=t -c user.email=t@example.invalid commit -q -m init
+git -c user.name=guard-test -c user.email= commit -q -m init
 mkdir .worktrees; for w in idle held locked tooled reap; do git worktree add -q ".worktrees/$w"; done
 mk() { # <dir> [crate]
   local t=$1; mkdir -p "$t/debug/deps" "$t/debug/incremental/x" "$t/debug/.fingerprint/${2:-stage-core}-0123456789abcdef"
@@ -42,36 +48,56 @@ for d in "$T/target-old" "$T/other-old"; do find "$d" -exec touch -h -d '3 hours
 exec 9>>.worktrees/locked/target/debug/.cargo-lock; flock -n 9  # held by this shell, no child
 (cd .worktrees/tooled && exec -a cargo sleep 300) & pids+=($!)
 R=$PWD/.worktrees/reap/target/debug/deps
-for n in orphan tooled kept; do cp "$(command -v sleep)" "$R/t-$n"; done
-setsid -f "$R/t-orphan" 301; setsid -f "$R/t-kept" 302
-setsid -f bash -c "exec -a cargo bash -c '$R/t-tooled 303 & wait'"
-sleep 1; rm "$R/t-orphan" "$R/t-tooled"
-alive() { pgrep -f "t-$1 30" >/dev/null; }
+alive() { # a live process runs from the copied binary t-<name> (deleted or not)
+  local p; for p in /proc/[0-9]*; do
+    case "$(readlink "$p/exe" 2>/dev/null)" in "$R/t-$1" | "$R/t-$1 (deleted)") return 0 ;; esac
+  done; return 1
+}
+not_alive() { ! alive "$1"; }
+# Copies of bash (sleep may be a multi-call binary that dispatches on its own name); `; :` keeps
+# bash from exec-ing sleep, so each process keeps running from its copied binary.
+for n in orphan tooled kept; do cp "$(command -v bash)" "$R/t-$n"; done
+setsid -f "$R/t-orphan" -c 'sleep 301; :'; setsid -f "$R/t-kept" -c 'sleep 302; :'
+# A build tool parent: bash re-executed with argv0 "cargo", running a script that starts the test binary.
+printf '"%s" -c "sleep 303; :" &\nwait\n' "$R/t-tooled" > "$S/child.sh"
+printf 'exec -a cargo bash "%s"\n' "$S/child.sh" > "$S/runner.sh"
+setsid -f bash "$S/runner.sh"
+sleep 1
+for n in orphan tooled kept; do expect "test process t-$n started (precondition)" alive "$n"; done
+rm "$R/t-orphan" "$R/t-tooled"
 
 g() { python3 -I "$guard" --repo . --total-cap 1 --min-free 0 --temp-dir "$T" --temp-max-age 30 --process-max-age 0.001 \
       --state "$S/state.json" "$@" > "$S/out" || true; sed "s#$S/##g" "$S/out"; }
 echo "--- pass 1 (dir cap 0.004G)"; g --dir-cap 0.004
-check "idle: incremental and stale deps pruned, fresh deps kept" \
-  '[ ! -e .worktrees/idle/target/debug/incremental ] && [ ! -e .worktrees/idle/target/debug/deps/old.rlib ] && [ -e .worktrees/idle/target/debug/deps/new.rlib ]'
-check "orphan target of removed worktree removed" '[ ! -e .worktrees/gone/target ]'
-check "old Stage stray dir removed" '[ ! -e "$T/target-old" ]'
-check "recent stray and foreign stray kept" '[ -e "$T/target-new" ] && [ -e "$T/other-old" ]'
-check "old sealed temp root removed, new kept" '[ ! -e "$T/stg-old" ] && [ -e "$T/stg-new" ]'
+I=.worktrees/idle/target/debug
+expect "idle: incremental cache and stale deps pruned" absent "$I/incremental" "$I/deps/old.rlib"
+expect "idle: fresh deps kept" present "$I/deps/new.rlib"
+expect "orphan target of removed worktree removed" absent .worktrees/gone/target
+expect "old Stage stray dir removed" absent "$T/target-old"
+expect "recent stray and foreign stray kept" present "$T/target-new" "$T/other-old"
+expect "old sealed temp root removed" absent "$T/stg-old"
+expect "new temp root kept" present "$T/stg-new"
 sleep 0.5
-check "orphaned test process stopped" '! alive orphan'
-check "test process under cargo and live-binary process kept" 'alive tooled && alive kept'
+expect "orphaned test process stopped" not_alive orphan
+expect "test process under cargo kept" alive tooled
+expect "live-binary process kept" alive kept
 
 echo "--- pass 2 (dir cap 0.001G)"; g --dir-cap 0.001
-check "idle and gate dirs wiped to the lock file (incl. read-only sealed test evidence)" \
-  '[ "$(find .worktrees/idle/target .worktrees/gate-target -type f | wc -l)" = 2 ] && [ -e .worktrees/idle/target/debug/.cargo-lock ]'
+expect "idle and gate dirs wiped to the lock files (incl. read-only sealed test evidence)" \
+  file_count_is 2 .worktrees/idle/target .worktrees/gate-target
+expect "idle lock file kept" present "$I/.cargo-lock"
 for w in held locked tooled; do
-  check "$w: untouched" '[ -e .worktrees/'$w'/target/debug/deps/old.rlib ] && [ -e .worktrees/'$w'/target/debug/incremental/x/a ]'
+  expect "$w: untouched" present ".worktrees/$w/target/debug/deps/old.rlib" ".worktrees/$w/target/debug/incremental/x/a"
 done
-check "worktrees and sources intact" '[ "$(git worktree list | wc -l)" = 6 ] && [ -z "$(git -C .worktrees/idle status --short)" ]'
-check "report names each busy reason" \
-  'python3 -I -c "import json,sys; r={b[\"reason\"].split()[0] for b in json.load(open(sys.argv[1]))[\"busy\"]}; sys.exit(not {\"pid\",\"cargo\",\"build\"} <= r)" "$S/state.json"'
-check "10-minute-old temp root kept without temp pressure" '[ -e "$T/stg-mid" ]'
+worktrees_intact() { [ "$(git worktree list | wc -l)" = 6 ] && [ -z "$(git -C .worktrees/idle status --short)" ]; }
+expect "worktrees and sources intact" worktrees_intact
+expect "report names each busy reason" python3 -I -c '
+import json, sys
+reasons = {b["reason"].split()[0] for b in json.load(open(sys.argv[1]))["busy"]}
+sys.exit(not {"pid", "cargo", "build"} <= reasons)' "$S/state.json"
+expect "10-minute-old temp root kept without temp pressure" present "$T/stg-mid"
 echo "--- pass 3 (temp pressure: --min-free-temp beyond the temp fs size)"; g --dir-cap 1 --min-free-temp 100000
-check "under temp pressure: 10-minute-old root removed, fresh root kept" '[ ! -e "$T/stg-mid" ] && [ -e "$T/stg-new" ]'
-check "temp pressure that cannot be relieved is reported" 'grep -q "STILL OVER BUDGET" "$S/out"'
+expect "under temp pressure: 10-minute-old root removed" absent "$T/stg-mid"
+expect "under temp pressure: fresh root kept" present "$T/stg-new"
+expect "temp pressure that cannot be relieved is reported" grep -q "STILL OVER BUDGET" "$S/out"
 exit $fail
