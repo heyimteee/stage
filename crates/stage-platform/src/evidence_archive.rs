@@ -50,7 +50,7 @@ impl StreamSizes {
 
     /// The first cut happens once two read chunks are pending; the invariant makes its
     /// candidate exactly `block + carry`.
-    fn first_cut_is_block_plus_carry(self) -> bool {
+    const fn first_cut_is_block_plus_carry(self) -> bool {
         self.carry <= self.read_chunk && 2 * self.read_chunk - self.carry == self.block + self.carry
     }
 
@@ -62,6 +62,8 @@ impl StreamSizes {
 /// Default validated cap on unflushed text held while looking for a safe cut.
 pub const STREAM_MAX_PENDING_BYTES_DEFAULT: usize = 1024 * 1024;
 const STREAM_MAX_PENDING_BYTES_MIN: usize = StreamSizes::PRODUCTION.min_pending();
+const _: () = assert!(StreamSizes::PRODUCTION.first_cut_is_block_plus_carry());
+const _: () = assert!(STREAM_MAX_PENDING_BYTES_MIN <= STREAM_MAX_PENDING_BYTES_DEFAULT);
 const STREAM_MAX_PENDING_BYTES_MAX: usize = 64 * 1024 * 1024;
 const NDJSON_MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
 
@@ -3142,7 +3144,6 @@ mod stream_redaction_tests {
         let sizes = StreamSizes::PRODUCTION;
         assert!(sizes.first_cut_is_block_plus_carry());
         assert!(STREAM_MAX_PENDING_BYTES_DEFAULT >= sizes.min_pending());
-        assert!(STREAM_MAX_PENDING_BYTES_MIN <= STREAM_MAX_PENDING_BYTES_DEFAULT);
         assert!(SWEEP_SIZES.first_cut_is_block_plus_carry());
     }
 
