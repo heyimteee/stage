@@ -370,7 +370,8 @@ tests:
     }
 
     /// True when `text` names `target` as `<TMP>/<suffix>` (or a bare `<TMP>` for the root
-    /// itself), with the suffix ending at a path boundary.
+    /// itself), or a path below it, like the raw-path substring check does; the suffix must
+    /// end at a path boundary (`/`, or a character that cannot continue a file name).
     fn temp_suffix_in(text: &str, root: &Path, target: &Path) -> bool {
         let Ok(suffix) = target.strip_prefix(root) else {
             return false;
@@ -382,7 +383,7 @@ tests:
         };
         text.match_indices(&needle).any(|(at, found)| {
             !text[at + found.len()..]
-                .starts_with(|c: char| c.is_alphanumeric() || "/._-".contains(c))
+                .starts_with(|c: char| c.is_alphanumeric() || "._-".contains(c))
         })
     }
 
@@ -902,6 +903,17 @@ tests:
                 }
             }
             guard.restore();
+            // Cases are independent: refresh the health snapshot with permissions restored, so
+            // the next target's snapshot-reading probes (doctor) never see this case's failure.
+            // The refresh must succeed: the daemon recovers once the path is readable again.
+            let settle = run_op(&env, &inner, &run_id, "health");
+            if !ok(&settle) {
+                reds.push(format!(
+                    "{} [settle] health did not recover after restore: {}",
+                    target.strip_prefix(&env.root).unwrap_or(target).display(),
+                    short(&settle)
+                ));
+            }
         }
 
         drop(runtime_lock_guard);
