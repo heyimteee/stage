@@ -21,11 +21,17 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
-      - run: cargo fmt --all --check
-      - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo clippy --workspace --all-targets --features fake-backend -- -D warnings
-      - run: cargo test --workspace
-      - run: cargo test --workspace --features fake-backend
+        with:
+          cache-directories: target-feature
+      - run: rustup target add aarch64-apple-darwin
+      # The same gate implementers and the lead run locally (dev/gate.sh).
+      - run: bash dev/gate.sh --test-timeout 10
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gate-logs-linux
+          path: target/gate-logs
+          if-no-files-found: ignore
       - run: bash dev/test-target-guard.sh
 
   macos:
@@ -34,11 +40,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
-      - run: cargo fmt --all --check
-      - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo clippy --workspace --all-targets --features stage/fake-backend,staged/fake-backend -- -D warnings
-      - run: cargo test --workspace
-      - run: cargo test --workspace --features stage/fake-backend,staged/fake-backend
+        with:
+          cache-directories: target-feature
+      - run: bash dev/gate.sh --no-cross --test-timeout 25
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gate-logs-macos
+          path: target/gate-logs
+          if-no-files-found: ignore
       - name: Build unsigned release lab binaries (aarch64-apple-darwin)
         if: github.event_name == 'push' && (startsWith(github.ref, 'refs/heads/ticket/') || startsWith(github.ref, 'refs/heads/spec/'))
         run: |
@@ -65,3 +75,4 @@ jobs:
           name: stage-macos-${{ github.sha }}
           path: dist/
           retention-days: 3
+

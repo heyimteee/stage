@@ -17,10 +17,13 @@ use crate::{Config, Error, Result};
 pub enum EventCategory {
     Lease,
     Stage,
+    Run,
     Approval,
+    Mode,
     Shadow,
     Evidence,
     Helper,
+    System,
 }
 
 impl EventCategory {
@@ -28,10 +31,13 @@ impl EventCategory {
         match self {
             EventCategory::Lease => "lease",
             EventCategory::Stage => "stage",
+            EventCategory::Run => "run",
             EventCategory::Approval => "approval",
+            EventCategory::Mode => "mode",
             EventCategory::Shadow => "shadow",
             EventCategory::Evidence => "evidence",
             EventCategory::Helper => "helper",
+            EventCategory::System => "system",
         }
     }
 }
@@ -49,12 +55,15 @@ impl FromStr for EventCategory {
         match value.trim().to_ascii_lowercase().as_str() {
             "lease" => Ok(EventCategory::Lease),
             "stage" => Ok(EventCategory::Stage),
+            "run" => Ok(EventCategory::Run),
             "approval" => Ok(EventCategory::Approval),
+            "mode" => Ok(EventCategory::Mode),
             "shadow" => Ok(EventCategory::Shadow),
             "evidence" => Ok(EventCategory::Evidence),
             "helper" => Ok(EventCategory::Helper),
+            "system" => Ok(EventCategory::System),
             other => Err(format!(
-                "unknown event category '{other}' (expected lease, stage, approval, shadow, evidence or helper)"
+                "unknown event category '{other}' (expected lease, stage, run, approval, mode, shadow, evidence, helper or system)"
             )),
         }
     }
@@ -80,11 +89,111 @@ pub fn events_path(cfg: &Config) -> PathBuf {
     cfg.evidence_root().join("events.jsonl")
 }
 
+fn parse_stage_event_line(path: &Path, line_no: usize, trimmed: &str) -> Result<StageEvent> {
+    match serde_json::from_str::<StageEvent>(trimmed) {
+        Ok(event) => Ok(event),
+        Err(v1_error) => {
+            let value: Value = serde_json::from_str(trimmed).map_err(|error| {
+                Error::Config(format!(
+                    "events {} line {}: {error}",
+                    path.display(),
+                    line_no
+                ))
+            })?;
+            if value.get("schema_version").and_then(Value::as_u64) != Some(2) {
+                return Err(Error::Config(format!(
+                    "events {} line {}: {v1_error}",
+                    path.display(),
+                    line_no
+                )));
+            }
+            let seq = value
+                .get("seq")
+                .and_then(Value::as_u64)
+                .filter(|seq| *seq > 0)
+                .ok_or_else(|| {
+                    Error::Config(format!(
+                        "events {} line {}: v2 event requires a positive seq",
+                        path.display(),
+                        line_no
+                    ))
+                })?;
+            let ts_unix = value
+                .get("ts_unix")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| {
+                    Error::Config(format!(
+                        "events {} line {}: v2 event requires ts_unix",
+                        path.display(),
+                        line_no
+                    ))
+                })?;
+            let category_text = value
+                .get("category")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    Error::Config(format!(
+                        "events {} line {}: v2 event requires category",
+                        path.display(),
+                        line_no
+                    ))
+                })?;
+            let category = category_text.parse::<EventCategory>().map_err(|error| {
+                Error::Config(format!(
+                    "events {} line {}: {error}",
+                    path.display(),
+                    line_no
+                ))
+            })?;
+            let action = value
+                .get("action")
+                .and_then(Value::as_str)
+                .or_else(|| value.get("type").and_then(Value::as_str))
+                .ok_or_else(|| {
+                    Error::Config(format!(
+                        "events {} line {}: v2 event requires action or type",
+                        path.display(),
+                        line_no
+                    ))
+                })?
+                .to_owned();
+            let ok = value.get("ok").and_then(Value::as_bool).ok_or_else(|| {
+                Error::Config(format!(
+                    "events {} line {}: v2 event requires boolean ok",
+                    path.display(),
+                    line_no
+                ))
+            })?;
+            let detail = value
+                .get("detail")
+                .or_else(|| value.get("data"))
+                .cloned()
+                .unwrap_or(Value::Null);
+            Ok(StageEvent {
+                seq,
+                ts_unix,
+                category,
+                stage: value
+                    .get("stage")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                action,
+                actor: value
+                    .get("actor")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                ok,
+                detail,
+            })
+        }
+    }
+}
+
 fn last_seq(path: &Path) -> Result<u64> {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
-        Err(error) => return Err(Error::Io(error)),
+        Err(error) => return Err(Error::Config(format!("events {}: {error}", path.display()))),
     };
     let mut last = 0u64;
     for (index, line) in text.lines().enumerate() {
@@ -92,13 +201,7 @@ fn last_seq(path: &Path) -> Result<u64> {
         if trimmed.is_empty() {
             continue;
         }
-        let event: StageEvent = serde_json::from_str(trimmed).map_err(|error| {
-            Error::Config(format!(
-                "events {} line {}: {error}",
-                path.display(),
-                index + 1
-            ))
-        })?;
+        let event = parse_stage_event_line(path, index + 1, trimmed)?;
         if event.seq > last {
             last = event.seq;
         }
@@ -159,7 +262,7 @@ pub fn read_events(
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(Error::Io(error)),
+        Err(error) => return Err(Error::Config(format!("events {}: {error}", path.display()))),
     };
     if limit == Some(0) {
         return Ok(Vec::new());
@@ -172,13 +275,7 @@ pub fn read_events(
         if trimmed.is_empty() {
             continue;
         }
-        let event: StageEvent = serde_json::from_str(trimmed).map_err(|error| {
-            Error::Config(format!(
-                "events {} line {}: {error}",
-                path.display(),
-                index + 1
-            ))
-        })?;
+        let event = parse_stage_event_line(path, index + 1, trimmed)?;
         if event.seq <= since {
             continue;
         }
@@ -414,6 +511,53 @@ mod tests {
         assert!(read_events(&path, None, None, None, Some(0))
             .expect("zero limit")
             .is_empty());
+        cleanup(&path);
+    }
+
+    #[test]
+    fn v2_event_lines_are_additive_compatible_with_legacy_reader_and_append() {
+        let path = temp_path("v2-compat");
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("dir");
+        let v2_line = json!({
+            "schema_version": 2,
+            "seq": 7,
+            "ts_unix": 200,
+            "event_id": "evt-7",
+            "type": "evidence.pruned",
+            "category": "evidence",
+            "stage": "demo",
+            "action": "prune",
+            "ok": true,
+            "severity": "info",
+            "message": "pruned",
+            "data": {"count": 2},
+            "detail": {"count": 2}
+        });
+        std::fs::write(&path, format!("{v2_line}\n")).expect("write");
+        let events = read_events(&path, None, None, None, None).expect("read v2");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].seq, 7);
+        assert_eq!(events[0].category, EventCategory::Evidence);
+        assert_eq!(events[0].action, "prune");
+        assert_eq!(events[0].detail, json!({"count": 2}));
+
+        let next = append_event(
+            &path,
+            EventCategory::System,
+            None,
+            "matrix",
+            None,
+            true,
+            Value::Null,
+            201,
+        )
+        .expect("append after v2");
+        assert_eq!(next.seq, 8);
+        let all = read_events(&path, None, None, None, None).expect("all");
+        assert_eq!(
+            all.iter().map(|event| event.seq).collect::<Vec<_>>(),
+            vec![7, 8]
+        );
         cleanup(&path);
     }
 

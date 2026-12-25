@@ -901,9 +901,12 @@ dependencies = [
 name = "stage-platform"
 version = "0.1.0"
 dependencies = [
+ "chrono",
+ "flate2",
  "nix",
  "serde",
  "serde_json",
+ "sha2",
  "stage-core",
  "stage-test-support",
  "toml",
@@ -951,6 +954,7 @@ version = "0.1.0"
 name = "stage-testkit"
 version = "0.1.0"
 dependencies = [
+ "nix",
  "serde",
  "serde_json",
  "stage-core",

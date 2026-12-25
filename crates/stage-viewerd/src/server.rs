@@ -250,7 +250,13 @@ impl ViewerInner {
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_owned();
-                let action = request.get("action").cloned().unwrap_or(Value::Null);
+                let Some(action) = request.get("action").cloned() else {
+                    return error_json(&Self::error(
+                        ErrorCode::DriverInvalidArgument,
+                        Phase::Execute,
+                        "input requires operation and object action",
+                    ));
+                };
                 if operation.is_empty() || !action.is_object() {
                     return error_json(&Self::error(
                         ErrorCode::DriverInvalidArgument,
@@ -483,14 +489,15 @@ fn cleanup_artifacts(socket_path: &Path, metadata_path: &Path) {
 }
 
 fn reject_connection(mut stream: UnixStream, error: StageError) {
-    if let Ok(text) = serde_json::to_string(&error_json(&error)) {
-        let write = stream
-            .write_all(text.as_bytes())
-            .and_then(|()| stream.write_all(b"\n"))
-            .and_then(|()| stream.flush());
-        if let Err(write_error) = write {
-            eprintln!("stage-viewerd: write rejection failed: {write_error}");
-        }
+    let Ok(text) = serde_json::to_string(&error_json(&error)) else {
+        return;
+    };
+    let write = stream
+        .write_all(text.as_bytes())
+        .and_then(|()| stream.write_all(b"\n"))
+        .and_then(|()| stream.flush());
+    if let Err(write_error) = write {
+        eprintln!("stage-viewerd: write rejection failed: {write_error}");
     }
 }
 
@@ -612,13 +619,14 @@ fn serve_connection(
                     "viewer control frame exceeds {MAX_VIEWER_FRAME_BYTES} bytes or lacks newline"
                 ),
             ));
-            if let Ok(text) = serde_json::to_string(&response) {
-                if writer.write_all(text.as_bytes()).is_err()
-                    || writer.write_all(b"\n").is_err()
-                    || writer.flush().is_err()
-                {
-                    break;
-                }
+            let Ok(text) = serde_json::to_string(&response) else {
+                break;
+            };
+            if writer.write_all(text.as_bytes()).is_err()
+                || writer.write_all(b"\n").is_err()
+                || writer.flush().is_err()
+            {
+                break;
             }
             break;
         }
@@ -658,6 +666,8 @@ fn serve_connection(
             if writer.write_all(b"\n").is_err() || writer.flush().is_err() {
                 break;
             }
+        } else {
+            eprintln!("stage-viewerd: serialize response failed");
         }
         if shutdown.load(Ordering::SeqCst) {
             break;

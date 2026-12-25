@@ -13,6 +13,7 @@ use stage_core::api::{self, OperationDescriptor};
 use stage_core::error::{
     CleanupReport, ErrorCode, ErrorEnvelope, PartialState, Phase, RunContext, StageError,
 };
+use stage_core::redact::Redactor;
 
 static REQUEST_COUNTER: AtomicU64 = AtomicU64::new(1);
 const MCP_PROTOCOL_VERSION: &str = "2025-06-18";
@@ -58,6 +59,9 @@ enum Command {
         /// Optional MCP tools/list page size (1..=200)
         #[arg(long)]
         page_size: Option<usize>,
+        /// Optional Stage host config file
+        #[arg(long)]
+        config: Option<PathBuf>,
     },
 }
 
@@ -66,6 +70,7 @@ struct McpServer {
     socket_path: PathBuf,
     owner: String,
     page_size: usize,
+    redactor: Redactor,
 }
 
 fn daemon_error(op: &str, error: StageError) -> Value {
@@ -283,6 +288,18 @@ impl McpServer {
                 });
             }
         }
+        if descriptor.name == "doctor" {
+            for excluded in ["fix", "bundle"] {
+                if arguments.contains_key(excluded) {
+                    return Err(RpcError {
+                        code: -32602,
+                        message: format!(
+                            "argument '{excluded}' is excluded from stage_doctor (use the separate mutating doctor.{excluded} operation locally)"
+                        ),
+                    });
+                }
+            }
+        }
         let schema = descriptor.mcp_input_schema();
         let args_value = Value::Object(arguments.clone());
         if let Err(reason) = api::validate_schema(&schema, &args_value, "arguments") {
@@ -329,6 +346,7 @@ impl McpServer {
             Some(&self.owner),
             idempotency_key.as_deref(),
         );
+        let response = stage_core::redact::redact_envelope_value(&self.redactor, response);
         let ok = response.get("ok").and_then(Value::as_bool) == Some(true);
         let text = if ok {
             summarize_success(name, &response)
@@ -567,15 +585,33 @@ fn main() -> ExitCode {
             stdio,
             socket,
             page_size,
+            config,
         } => {
             if !stdio {
                 eprintln!("stage-mcp: serve requires --stdio (no network listener exists in v1)");
                 return ExitCode::from(2);
             }
+            let (_, redactor) = match stage_platform::config::load_with_redactor(config.as_deref())
+            {
+                Ok(loaded) => loaded,
+                Err(error) => {
+                    // Without a working redactor only the code is printed (fail closed).
+                    match stage_platform::config::neutral_redactor() {
+                        Ok(neutral) => eprintln!(
+                            "stage-mcp: {}: {}",
+                            error.code,
+                            neutral.scrub_str(&error.message)
+                        ),
+                        Err(_) => eprintln!("stage-mcp: {}", error.code),
+                    }
+                    return ExitCode::from(error.code.exit());
+                }
+            };
             let server = McpServer {
                 socket_path: socket.unwrap_or_else(stage_platform::paths::default_socket_path),
                 owner: String::from("mcp:unknown"),
                 page_size: page_size.unwrap_or(DEFAULT_TOOL_PAGE_SIZE).clamp(1, 200),
+                redactor,
             };
             match run_stdio(server) {
                 Ok(()) => ExitCode::SUCCESS,
@@ -632,6 +668,7 @@ mod tests {
             socket_path: socket.clone(),
             owner: String::from("mcp:test"),
             page_size: DEFAULT_TOOL_PAGE_SIZE,
+            redactor: stage_platform::config::neutral_redactor().expect("redactor"),
         };
         let response = server_side.call_daemon("modes.list", json!({}), None, None);
         set_expected_uid_override(None);

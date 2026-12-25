@@ -776,7 +776,10 @@ fn execute_baseline_op(
         HelperOp::SnapshotBaseline { uid, .. } => {
             ensure_shell_free(std::slice::from_ref(initial))?;
             let outputs = execute_commands(host, std::slice::from_ref(initial))?;
-            let raw = outputs.first().cloned().unwrap_or_default();
+            let raw = match outputs.first() {
+                Some(output) => output.clone(),
+                None => String::new(),
+            };
             let disabled = parse_launchctl_disabled_text(&raw)?;
             ensure_protected_labels_enabled(&disabled).map_err(|message| anyhow!(message))?;
             let record = HelperBaselineRecord {
@@ -854,9 +857,10 @@ fn execute_baseline_op(
 
 /// Compatibility alias for the single canonical action builder in stage-core.
 pub fn underlying_commands(op: &HelperOp) -> Vec<Vec<String>> {
-    stage_core::helper::helper_actions(op, None)
-        .map(|details| details.commands)
-        .unwrap_or_default()
+    match stage_core::helper::helper_actions(op, None) {
+        Ok(details) => details.commands,
+        Err(_) => Vec::new(),
+    }
 }
 
 pub fn ensure_shell_free_pub(commands: &[Vec<String>]) -> Result<()> {
@@ -1298,12 +1302,15 @@ fn preview_for_channel(
     config: &HelperConfig,
     host: &dyn HelperHost,
     now_unix: u64,
-) -> std::result::Result<(HelperPlan, ConsoleIdentity), HelperChannelResponse> {
-    let console = host.console().map_err(failure_from_error)?;
+) -> std::result::Result<(HelperPlan, ConsoleIdentity), Box<HelperChannelResponse>> {
+    let console = host
+        .console()
+        .map_err(|error| Box::new(failure_from_error(error)))?;
     let baseline = match op {
-        HelperOp::RestoreBaseline { uid, .. } => {
-            Some(read_baseline_snapshot(state_dir_for(config), *uid).map_err(failure_from_error)?)
-        }
+        HelperOp::RestoreBaseline { uid, .. } => Some(
+            read_baseline_snapshot(state_dir_for(config), *uid)
+                .map_err(|error| Box::new(failure_from_error(error)))?,
+        ),
         _ => None,
     };
     let observed_disabled = match op {
@@ -1313,17 +1320,22 @@ fn preview_for_channel(
                 String::from("print-disabled"),
                 format!("gui/{uid}"),
             ];
-            let output = host.run(&argv, 5_000).map_err(failure_from_error)?;
+            let output = host
+                .run(&argv, 5_000)
+                .map_err(|error| Box::new(failure_from_error(error)))?;
             if !output.success {
-                return Err(failure_from_error(failure(
+                return Err(Box::new(failure_from_error(failure(
                     ErrorCode::HostCommandFailed,
                     format!(
                         "observe current disabled labels for uid {uid} failed (exit {:?})",
                         output.exit_code
                     ),
-                )));
+                ))));
             }
-            Some(parse_launchctl_disabled_text(&output.stdout).map_err(failure_from_error)?)
+            Some(
+                parse_launchctl_disabled_text(&output.stdout)
+                    .map_err(|error| Box::new(failure_from_error(error)))?,
+            )
         }
         _ => None,
     };
@@ -1335,8 +1347,9 @@ fn preview_for_channel(
         state_dir_for(config),
         observed_disabled.as_deref(),
     )
-    .map_err(core_error_response)?;
-    preflight_stage_target(op, config, host, &console).map_err(failure_from_error)?;
+    .map_err(|error| Box::new(core_error_response(error)))?;
+    preflight_stage_target(op, config, host, &console)
+        .map_err(|error| Box::new(failure_from_error(error)))?;
     Ok((plan, console))
 }
 
@@ -1422,7 +1435,7 @@ pub fn handle_channel_request(
         HelperChannelAction::Plan { op } => {
             let (plan, _console) = match preview_for_channel(&op, config, host, now) {
                 Ok(value) => value,
-                Err(response) => return response,
+                Err(response) => return *response,
             };
             let mut approval_digest = None;
             let mut approval_request = None;
@@ -1434,11 +1447,11 @@ pub fn handle_channel_request(
                 let path = approvals_store_path(state_dir_for(config));
                 let _lock = match lock_approval_store(state_dir_for(config)) {
                     Ok(lock) => lock,
-                    Err(error) => return failure_from_error(error.into()),
+                    Err(error) => return failure_from_error(error),
                 };
                 let mut store = match read_approval_store(&path) {
                     Ok(store) => store,
-                    Err(error) => return failure_from_error(error.into()),
+                    Err(error) => return failure_from_error(error),
                 };
                 store.schema_version = 1;
                 store.pending.retain(|pending| {
@@ -1473,7 +1486,7 @@ pub fn handle_channel_request(
             }
             let (plan, console_before) = match preview_for_channel(&op, config, host, now) {
                 Ok(value) => value,
-                Err(response) => return response,
+                Err(response) => return *response,
             };
             if helper_is_mutating(&op) && host.euid() != 0 {
                 return HelperChannelResponse::failure(
@@ -1489,11 +1502,11 @@ pub fn handle_channel_request(
                 let path = approvals_store_path(state_dir_for(config));
                 let _lock = match lock_approval_store(state_dir_for(config)) {
                     Ok(lock) => lock,
-                    Err(error) => return failure_from_error(error.into()),
+                    Err(error) => return failure_from_error(error),
                 };
                 let mut store = match read_approval_store(&path) {
                     Ok(store) => store,
-                    Err(error) => return failure_from_error(error.into()),
+                    Err(error) => return failure_from_error(error),
                 };
                 if let Err((code, message)) =
                     consume_matching_approval(&mut store, &op, &plan.details, now)
@@ -1508,7 +1521,7 @@ pub fn handle_channel_request(
             let (outputs, detail) =
                 match execute_channel_op(host, &op, &plan, state_dir_for(config), now) {
                     Ok(value) => value,
-                    Err(error) => return failure_from_error(error.into()),
+                    Err(error) => return failure_from_error(error),
                 };
             if let Err(error) = post_verify_stage_target(&op, config, host, &console_before) {
                 return failure_from_error(error);

@@ -14,8 +14,9 @@ use stage_core::error::{
 use stage_core::evidence_v2::{
     format_timestamp, ArtifactLimits, ArtifactPrivacy, ArtifactWriteOptions, BackendIdentity,
     BundleWriter, CaptureDecision, CaptureStatus, CleanupRecord, EventCategoryV2,
-    EvidenceFingerprint, FingerprintExtensions, Provenance, RecoveredStaging, RunEvent, RunRecord,
-    RunResult, RunState, Selection, TestResult, TestStatus, Verdict,
+    EvidenceFingerprint, FingerprintExtensions, MeasurementRecord, MeasurementScope,
+    MeasurementWindow, Provenance, RecoveredStaging, RunEvent, RunRecord, RunResult, RunState,
+    Selection, TestResult, TestStatus, Verdict,
 };
 use stage_core::lifecycle::{
     self, LifecycleEvent, RuntimeError, StageRuntime, StageState, TransitionPayload, ViewerRuntime,
@@ -333,6 +334,7 @@ struct ViewerTaint<'a> {
 pub struct Engine {
     roots: EngineRoots,
     platform: PlatformBundle,
+    redactor: Option<Redactor>,
     artifact_budget: ArtifactBudget,
     max_artifacts: usize,
     journal_limits: JournalLimits,
@@ -591,18 +593,45 @@ fn build_redactor(
     paths: &RunPaths,
     secrets: &BTreeMap<String, String>,
     identities: &stage_core::redact::ObservedIdentities,
-) -> Redactor {
+    base: Option<&Redactor>,
+) -> Result<Redactor, StageError> {
     let mut homes = vec![
         paths.root.to_string_lossy().into_owned(),
+        paths.workspace.to_string_lossy().into_owned(),
+        paths.home.to_string_lossy().into_owned(),
+        paths.tmp.to_string_lossy().into_owned(),
+        paths.fixtures.to_string_lossy().into_owned(),
+        paths.app_data.to_string_lossy().into_owned(),
+        paths.artifacts.to_string_lossy().into_owned(),
+        paths.meta.to_string_lossy().into_owned(),
         loaded.root.to_string_lossy().into_owned(),
     ];
-    if let Ok(home) = std::env::var("HOME") {
-        if !home.trim().is_empty() {
+    let home = std::env::var("HOME").unwrap_or_else(|_| String::new());
+    if !home.trim().is_empty() {
+        homes.push(home);
+    }
+    let base = match base {
+        Some(redactor) => redactor.clone(),
+        None => stage_platform::config::neutral_redactor()?,
+    };
+    let redactor =
+        stage_platform::config::redactor_with_manifest(base, &loaded.manifest, &loaded.root)?;
+    let mut users = vec![
+        identities.console_account().to_owned(),
+        identities.stage_account().to_owned(),
+    ];
+    for account in [identities.console_account(), identities.stage_account()] {
+        let home = format!("/Users/{account}");
+        if !homes.iter().any(|existing| existing == &home) {
             homes.push(home);
         }
     }
+    users.sort();
+    users.dedup();
     let known: Vec<String> = secrets.values().cloned().collect();
-    Redactor::for_observed_identities(identities, homes).with_known_secrets(&known)
+    Ok(redactor
+        .with_accounts(homes, users)
+        .with_known_secrets(&known))
 }
 
 struct EvidenceSink<'a> {
@@ -646,15 +675,22 @@ impl EvidenceSink<'_> {
             self.redactor.scrub_str(message),
         )
         .with_ok(ok)
-        .with_data(self.redactor.scrub_text_values(&data));
+        .with_data(self.redactor.scrub_value(&data));
         if let Some(test) = test {
-            event = event.with_test(test);
+            event = event.with_test(self.redactor.scrub_str(test));
         }
+        event.stage = self.redactor.scrub_str(&event.stage);
+        event.event_type = self.redactor.scrub_str(&event.event_type);
+        event.run_id = self.redactor.scrub_str(&event.run_id);
+        event.severity = self.redactor.scrub_str(&event.severity);
         if let Some(code) = code {
             event.code = Some(code.as_str().to_owned());
             event.error_class = Some(code.class().as_str().to_owned());
         }
-        event.correlation_id = self.correlation_id.clone();
+        event.correlation_id = self
+            .correlation_id
+            .as_deref()
+            .map(|correlation| self.redactor.scrub_str(correlation));
         if !ok {
             event.severity = String::from("error");
         }
@@ -1088,6 +1124,7 @@ fn prepare_bundle_writer(
     run_id: &str,
     mode: ModeId,
     run_record: &RunRecord,
+    redactor: &Redactor,
 ) -> Result<BundleWriter, StageError> {
     let staging = stage_core::evidence_v2::staging_path(evidence_root, run_id);
     if staging.exists() {
@@ -1104,7 +1141,7 @@ fn prepare_bundle_writer(
     ] {
         stage_platform::store::ensure_private_dir(dir)?;
     }
-    BundleWriter::create(evidence_root, run_id, mode, run_record)
+    BundleWriter::create(evidence_root, run_id, mode, run_record, redactor)
 }
 
 impl Engine {
@@ -1112,6 +1149,7 @@ impl Engine {
         Self {
             roots,
             platform,
+            redactor: None,
             artifact_budget: ArtifactBudget::default(),
             max_artifacts: stage_core::evidence_v2::DEFAULT_MAX_ARTIFACTS,
             journal_limits: JournalLimits::default(),
@@ -1119,6 +1157,11 @@ impl Engine {
             durable_write_hook: None,
             viewer_reattach_grace_ms: 5_000,
         }
+    }
+
+    pub fn with_redactor(mut self, redactor: Redactor) -> Self {
+        self.redactor = Some(redactor);
+        self
     }
 
     pub fn with_artifact_budget(
@@ -1129,6 +1172,7 @@ impl Engine {
         Self {
             roots,
             platform,
+            redactor: None,
             artifact_budget,
             max_artifacts: stage_core::evidence_v2::DEFAULT_MAX_ARTIFACTS,
             journal_limits: JournalLimits::default(),
@@ -1146,6 +1190,7 @@ impl Engine {
         Self {
             roots,
             platform,
+            redactor: None,
             artifact_budget: ArtifactBudget {
                 single_bytes: limits.single_bytes,
                 bundle_bytes: limits.bundle_bytes,
@@ -2224,48 +2269,60 @@ impl Engine {
             .with_state(RunState::Running)
             .with_times(Some(started_unix), None);
 
-        let writer =
-            match prepare_bundle_writer(&self.roots.evidence_root, &run_id, mode, &run_record) {
-                Ok(writer) => writer,
-                Err(mut err) => {
-                    if abort_on_durable_write(&err) {
-                        return Err(err);
-                    }
-                    let release_error = release_all_locks(
-                        &workspace_lock,
-                        &stage_lock,
-                        &host_lease,
-                        &lease_owner,
-                        &op_id,
-                    );
-                    if release_error.as_ref().is_some_and(abort_on_durable_write) {
-                        return Err(merge_release_errors(
-                            durable_write_error("writer_create", err),
-                            release_error,
-                        ));
-                    }
-                    if let Err(journal_err) =
-                        finalizer.commit_failure(&err, CleanupVerdict::not_required())
-                    {
-                        err = merge_release_errors(
-                            err,
-                            Some(durable_write_error("journal", journal_err)),
-                        );
-                    }
-                    return Err(merge_release_errors(err, release_error));
+        // A redactor that cannot be built (unreadable secret file, non-Unicode secret) takes the
+        // same release-and-finalize path as a writer that cannot be created.
+        let prepared = build_redactor(
+            &request.loaded,
+            &RunPaths::new(run_root.clone()),
+            &secret_values,
+            &observed_identities,
+            self.redactor.as_ref(),
+        )
+        .and_then(|redactor| {
+            prepare_bundle_writer(
+                &self.roots.evidence_root,
+                &run_id,
+                mode,
+                &run_record,
+                &redactor,
+            )
+            .map(|writer| (redactor, writer))
+        });
+        let (redactor, writer) = match prepared {
+            Ok(pair) => pair,
+            Err(mut err) => {
+                if abort_on_durable_write(&err) {
+                    return Err(err);
                 }
-            };
+                let release_error = release_all_locks(
+                    &workspace_lock,
+                    &stage_lock,
+                    &host_lease,
+                    &lease_owner,
+                    &op_id,
+                );
+                if release_error.as_ref().is_some_and(abort_on_durable_write) {
+                    return Err(merge_release_errors(
+                        durable_write_error("writer_create", err),
+                        release_error,
+                    ));
+                }
+                if let Err(journal_err) =
+                    finalizer.commit_failure(&err, CleanupVerdict::not_required())
+                {
+                    err = merge_release_errors(
+                        err,
+                        Some(durable_write_error("journal", journal_err)),
+                    );
+                }
+                return Err(merge_release_errors(err, release_error));
+            }
+        };
         writer.set_artifact_limits(ArtifactLimits {
             single_bytes: self.artifact_budget.single_bytes,
             bundle_bytes: self.artifact_budget.bundle_bytes,
             max_artifacts: self.max_artifacts,
         });
-        let redactor = build_redactor(
-            &request.loaded,
-            &RunPaths::new(run_root.clone()),
-            &secret_values,
-            &observed_identities,
-        );
         let sink = EvidenceSink {
             writer: &writer,
             redactor: &redactor,
@@ -2298,6 +2355,7 @@ impl Engine {
             request,
             &selected_plan_tests,
             &secret_values,
+            &redactor,
             self.platform.info.backend(),
             host_facts.sip_posture.clone(),
         );
@@ -4159,6 +4217,20 @@ impl Engine {
             .clone()
             .with_state(RunState::Completed)
             .with_times(Some(started_unix), Some(ended_unix));
+        let measurements = match build_measurements(&test_results, started_unix, ended_unix, mode) {
+            Ok(items) => items,
+            Err(err) => {
+                if abort_on_durable_write(&err) {
+                    return Err(err);
+                }
+                Vec::new()
+            }
+        };
+        if let Err(err) = writer.set_measurements(measurements) {
+            if abort_on_durable_write(&err) {
+                return Err(err);
+            }
+        }
         let sealed = stage_platform::store::ensure_private_dir(
             &self.roots.evidence_root.join("runs").join(mode.as_str()),
         )
@@ -5765,10 +5837,94 @@ struct CaptureOutcome {
     degraded: Vec<String>,
 }
 
+fn build_measurements(
+    test_results: &[TestResult],
+    started_unix: u64,
+    ended_unix: u64,
+    _mode: ModeId,
+) -> Result<Vec<MeasurementRecord>, StageError> {
+    let window = MeasurementWindow {
+        started_at: format_timestamp(started_unix),
+        ended_at: format_timestamp(ended_unix),
+    };
+    let mut records = Vec::new();
+    records.push(MeasurementRecord {
+        measurement_id: String::from("m-001"),
+        name: String::from("stage.run.duration_ms"),
+        value: Some(ended_unix.saturating_sub(started_unix).saturating_mul(1000) as f64),
+        unit: String::from("ms"),
+        aggregation: String::from("total"),
+        quality: String::from("measured"),
+        probe: String::from("stage.engine.clock"),
+        probe_version: 1,
+        method: String::from("monotonic wall clock elapsed across the managed run"),
+        sample_count: 1,
+        sampling_interval_ms: None,
+        window: window.clone(),
+        scope: MeasurementScope::default(),
+        source: String::from("engine"),
+        clock: String::from("wall"),
+        uncertainty: json!({"kind": "resolution_ms", "value": 1000}),
+        metadata: json!({"bounded": true}),
+        not_measured_reason: None,
+    });
+    records.push(MeasurementRecord {
+        measurement_id: String::from("m-002"),
+        name: String::from("stage.memory.active_mb"),
+        value: None,
+        unit: String::from("MB"),
+        aggregation: String::from("peak"),
+        quality: String::from("not_measured"),
+        probe: String::from("stage.memory"),
+        probe_version: 1,
+        method: String::from("no memory probe attached to this platform backend"),
+        sample_count: 0,
+        sampling_interval_ms: None,
+        window: window.clone(),
+        scope: MeasurementScope::default(),
+        source: String::from("engine"),
+        clock: String::from("monotonic"),
+        uncertainty: json!({"kind": "none"}),
+        metadata: json!({}),
+        not_measured_reason: Some(String::from("capability.missing")),
+    });
+    for test in test_results {
+        let id = format!("m-{:03}", records.len() + 1);
+        records.push(MeasurementRecord {
+            measurement_id: id,
+            name: String::from("stage.test.duration_ms"),
+            value: Some(test.duration_ms as f64),
+            unit: String::from("ms"),
+            aggregation: String::from("total"),
+            quality: String::from("measured"),
+            probe: String::from("stage.engine.clock"),
+            probe_version: 1,
+            method: String::from("monotonic wall clock elapsed for the test attempt"),
+            sample_count: 1,
+            sampling_interval_ms: None,
+            window: MeasurementWindow {
+                started_at: test.started_at.clone(),
+                ended_at: test.ended_at.clone(),
+            },
+            scope: MeasurementScope {
+                test_id: Some(test.test_id.clone()),
+                process_scope: None,
+            },
+            source: String::from("engine"),
+            clock: String::from("wall"),
+            uncertainty: json!({"kind": "resolution_ms", "value": 1}),
+            metadata: json!({"status": test.status.as_str()}),
+            not_measured_reason: None,
+        });
+    }
+    Ok(records)
+}
+
 fn build_provenance(
     request: &TestRunRequest,
     selected_tests: &[PlanTest],
     secrets: &BTreeMap<String, String>,
+    redactor: &Redactor,
     backend: BackendIdentity,
     sip: stage_core::observe::Observation<stage_core::mode::SipPosture>,
 ) -> Provenance {
@@ -5802,7 +5958,10 @@ fn build_provenance(
     let mut env_names: Vec<String> = secrets.keys().cloned().collect();
     env_names.sort();
     provenance.invocation.env_names = env_names;
-    provenance.invocation.correlation_id = request.correlation_id.clone();
+    provenance.invocation.correlation_id = request
+        .correlation_id
+        .as_deref()
+        .map(|correlation| redactor.scrub_str(correlation));
     provenance.daemon_version = Some(env!("CARGO_PKG_VERSION").to_owned());
     provenance
 }

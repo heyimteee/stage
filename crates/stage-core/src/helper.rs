@@ -1008,7 +1008,7 @@ pub fn parse_helper_op_args(args: &[String]) -> std::result::Result<HelperOp, St
         "create-account" => {
             let account = account()?;
             let uid = uid()?;
-            let full_name = take(&["full-name"])?.unwrap_or_default();
+            let full_name = take(&["full-name"])?.unwrap_or_else(String::new);
             let admin = take(&["admin"])?
                 .map(|value| parse_bool_flag(&value))
                 .transpose()?
@@ -1157,13 +1157,15 @@ pub fn plan_helper_op_with_context(
 ) -> Result<HelperPlan> {
     build_helper_plan(
         op,
-        approval,
         now_unix,
         console,
         true,
-        baseline,
-        state_dir,
-        observed_disabled,
+        HelperPlanContext {
+            approval,
+            baseline,
+            state_dir,
+            observed_disabled,
+        },
     )
 }
 
@@ -1176,13 +1178,15 @@ pub fn preview_helper_op(
 ) -> Result<HelperPlan> {
     build_helper_plan(
         op,
-        None,
         now_unix,
         console,
         false,
-        None,
-        std::path::Path::new(DEFAULT_HELPER_STATE_DIR),
-        None,
+        HelperPlanContext {
+            approval: None,
+            baseline: None,
+            state_dir: std::path::Path::new(DEFAULT_HELPER_STATE_DIR),
+            observed_disabled: None,
+        },
     )
 }
 
@@ -1196,13 +1200,15 @@ pub fn preview_helper_op_with_baseline(
 ) -> Result<HelperPlan> {
     build_helper_plan(
         op,
-        None,
         now_unix,
         console,
         false,
-        baseline,
-        std::path::Path::new(DEFAULT_HELPER_STATE_DIR),
-        None,
+        HelperPlanContext {
+            approval: None,
+            baseline,
+            state_dir: std::path::Path::new(DEFAULT_HELPER_STATE_DIR),
+            observed_disabled: None,
+        },
     )
 }
 
@@ -1217,26 +1223,38 @@ pub fn preview_helper_op_with_context(
 ) -> Result<HelperPlan> {
     build_helper_plan(
         op,
-        None,
         now_unix,
         console,
         false,
-        baseline,
-        state_dir,
-        observed_disabled,
+        HelperPlanContext {
+            approval: None,
+            baseline,
+            state_dir,
+            observed_disabled,
+        },
     )
+}
+
+struct HelperPlanContext<'a> {
+    approval: Option<&'a ApprovalRequest>,
+    baseline: Option<&'a HelperBaselineRecord>,
+    state_dir: &'a std::path::Path,
+    observed_disabled: Option<&'a [String]>,
 }
 
 fn build_helper_plan(
     op: HelperOp,
-    approval: Option<&ApprovalRequest>,
     now_unix: u64,
     console: Option<&ConsoleIdentity>,
     enforce_approval: bool,
-    baseline: Option<&HelperBaselineRecord>,
-    state_dir: &std::path::Path,
-    observed_disabled: Option<&[String]>,
+    context: HelperPlanContext<'_>,
 ) -> Result<HelperPlan> {
+    let HelperPlanContext {
+        approval,
+        baseline,
+        state_dir,
+        observed_disabled,
+    } = context;
     let uid = helper_op_uid(&op);
     if let Some(console) = console {
         let account_conflict =
@@ -2312,10 +2330,8 @@ mod tests {
             .details
             .commands
             .iter()
-            .filter_map(|argv| {
-                (argv.first().map(String::as_str) == Some(HELPER_INTERNAL_PROGRAM))
-                    .then(|| argv.get(1).map(String::as_str).unwrap_or(""))
-            })
+            .filter(|argv| argv.first().map(String::as_str) == Some(HELPER_INTERNAL_PROGRAM))
+            .map(|argv| argv.get(1).map(String::as_str).unwrap_or(""))
             .collect();
         let stale_staging = verbs
             .iter()
@@ -2573,11 +2589,12 @@ mod tests {
             snapshot_at_unix: 1_000,
         };
         let observation = vec![String::from("com.example.observed")];
-        let contexts: Vec<(
-            &std::path::Path,
-            Option<&HelperBaselineRecord>,
-            Option<&[String]>,
-        )> = vec![
+        type BaselineContext<'a> = (
+            &'a std::path::Path,
+            Option<&'a HelperBaselineRecord>,
+            Option<&'a [String]>,
+        );
+        let contexts: Vec<BaselineContext<'_>> = vec![
             (std::path::Path::new(DEFAULT_HELPER_STATE_DIR), None, None),
             (
                 std::path::Path::new("/private/var/tmp/stage-helper-state-a"),

@@ -1,4 +1,4 @@
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{BufRead, BufReader};
@@ -12,6 +12,7 @@ use std::time::Duration;
 use stage_core::api::{
     self, HelloPayload, Limits, OperationDescriptor, RpcRequest, PROTOCOL_VERSION,
 };
+use stage_core::durable;
 use stage_core::error::{
     CleanupReport, ErrorCode, ErrorEnvelope, PartialState, Phase, ResidualState, RunContext,
     StageError,
@@ -19,10 +20,12 @@ use stage_core::error::{
 use stage_core::evidence_v2::{
     BackendIdentity, EventCategoryV2 as EventCategoryV2Alias, RunResult,
 };
+use stage_core::metrics::{MetricsGauges, MetricsState};
 use stage_core::mode::ModeId;
 use stage_engine::engine::{Engine, RunOutcome};
 use stage_engine::platform::{Clock, PlatformBundle};
 use stage_engine::roots::EngineRoots;
+use stage_platform::daemon_log::DaemonLog;
 use stage_platform::events_v2::{EventLog, EventLogConfig, EventV2};
 
 use crate::ops;
@@ -40,6 +43,16 @@ pub struct DaemonConfig {
     pub lease_ttl_secs: u64,
     pub viewer_reattach_grace_ms: u64,
     pub install_layout: Option<PathBuf>,
+    pub log_max_bytes: u64,
+    pub log_max_files: usize,
+    /// Background health snapshot cadence in milliseconds (default 5000).
+    pub health_refresh_ms: u64,
+    /// Slower full evidence-tree rescan interval in milliseconds (default 60000). Must be at
+    /// least the health cadence; external tamper surfaces at this interval or on `--deep`.
+    pub evidence_rescan_ms: u64,
+    /// Optional injected boundary redactor for tests/embedding. Defaults to the configured
+    /// boundary redactor when omitted.
+    pub redactor: Option<stage_core::redact::Redactor>,
 }
 
 impl Default for DaemonConfig {
@@ -51,6 +64,11 @@ impl Default for DaemonConfig {
             lease_ttl_secs: 3600,
             viewer_reattach_grace_ms: 5_000,
             install_layout: None,
+            log_max_bytes: stage_platform::daemon_log::DEFAULT_LOG_MAX_BYTES,
+            log_max_files: stage_platform::daemon_log::DEFAULT_LOG_MAX_FILES,
+            health_refresh_ms: 5_000,
+            evidence_rescan_ms: 60_000,
+            redactor: None,
         }
     }
 }
@@ -77,17 +95,76 @@ impl DaemonResponse {
 pub(crate) fn stamp_backend_map(
     backend: &BackendIdentity,
     object: &mut serde_json::Map<String, Value>,
-) {
-    object.insert(
-        String::from("backend"),
-        serde_json::to_value(backend).unwrap_or(Value::Null),
-    );
+) -> Result<(), StageError> {
+    object.insert(String::from("backend"), ops::json_value(backend)?);
     object.insert(String::from("backend_kind"), json!(backend.kind));
+    Ok(())
 }
 
 pub(crate) fn stamp_envelope_backend(backend: &BackendIdentity, envelope: &mut ErrorEnvelope) {
     envelope.backend = Some(backend.clone());
     envelope.backend_kind = Some(backend.kind.clone());
+}
+
+/// Cached evidence inventory maintained by daemon mutation paths and refreshed by
+/// slower full rescans. Health cadence reads this without walking the evidence tree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvidenceInventory {
+    pub schema_version: u32,
+    pub bundles: usize,
+    pub twin: usize,
+    pub shadow: usize,
+    pub bare: usize,
+    pub composite: usize,
+    pub bytes: u64,
+    /// First entries only (bounded); the `*_total` fields carry the real counts.
+    pub invalid: Vec<String>,
+    pub unreadable: Vec<String>,
+    pub symlinks: Vec<String>,
+    #[serde(default)]
+    pub invalid_total: usize,
+    #[serde(default)]
+    pub unreadable_total: usize,
+    #[serde(default)]
+    pub symlinks_total: usize,
+    pub scanned_at_unix: u64,
+    pub deep: bool,
+    #[serde(default)]
+    pub error: Option<String>,
+    /// Bumped by every delta and committed scan; a scan only commits if unchanged.
+    #[serde(default)]
+    pub generation: u64,
+    /// Set when a mutation's effect is not tracked as a delta; the next cadence rescans.
+    #[serde(default)]
+    pub dirty: bool,
+    #[serde(default)]
+    pub root: String,
+}
+
+impl Default for EvidenceInventory {
+    fn default() -> Self {
+        Self {
+            schema_version: 1,
+            bundles: 0,
+            twin: 0,
+            shadow: 0,
+            bare: 0,
+            composite: 0,
+            bytes: 0,
+            invalid: Vec::new(),
+            unreadable: Vec::new(),
+            symlinks: Vec::new(),
+            invalid_total: 0,
+            unreadable_total: 0,
+            symlinks_total: 0,
+            scanned_at_unix: 0,
+            deep: false,
+            error: None,
+            generation: 0,
+            dirty: false,
+            root: String::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -111,6 +188,7 @@ pub struct DaemonInner {
     pub started_at_unix: u64,
     pub events: EventLog,
     pub backend: BackendIdentity,
+    pub redactor: stage_core::redact::Redactor,
     pub approvals: Mutex<Vec<ApprovalRecord>>,
     pub runs: Mutex<BTreeMap<String, Arc<RunHandle>>>,
     pub run_aliases: Mutex<BTreeMap<String, Arc<RunHandle>>>,
@@ -123,9 +201,20 @@ pub struct DaemonInner {
     pub inflight_cond: Condvar,
     pub input_times: Mutex<VecDeque<u64>>,
     pub shutdown: AtomicBool,
+    pub health_refresh_lock: Mutex<()>,
+    pub health_refresh_cond: Condvar,
+    pub evidence_inventory: Mutex<EvidenceInventory>,
+    pub evidence_scan_count: AtomicU64,
+    pub evidence_scan_lock: Mutex<()>,
+    pub evidence_full_scan_attempt_ms: AtomicU64,
     pub recovery_summary: Mutex<Value>,
     pub pending_recovery: Mutex<BTreeMap<String, PendingRecovery>>,
     pub recovery_gate: Mutex<()>,
+    pub metrics: Mutex<MetricsState>,
+    pub daemon_log: DaemonLog,
+    pub connections_total: AtomicU64,
+    pub reconnects_total: AtomicU64,
+    pub event_append_errors: AtomicU64,
 }
 
 pub struct Daemon {
@@ -137,6 +226,7 @@ pub struct RunningDaemon {
     pub inner: Arc<DaemonInner>,
     socket_path: PathBuf,
     join: Option<JoinHandle<()>>,
+    health_join: Option<JoinHandle<()>>,
     _singleton_lock: Option<stage_platform::store::LockGuard>,
 }
 
@@ -163,6 +253,14 @@ impl RunningDaemon {
 
     fn shutdown_inner(&mut self) {
         self.inner.shutdown.store(true, Ordering::SeqCst);
+        {
+            let _guard = self
+                .inner
+                .health_refresh_lock
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            self.inner.health_refresh_cond.notify_all();
+        }
         stage_core::error::best_effort(
             UnixStream::connect(&self.socket_path),
             "daemon.shutdown_wake",
@@ -170,6 +268,11 @@ impl RunningDaemon {
         if let Some(handle) = self.join.take() {
             if handle.join().is_err() {
                 eprintln!("staged: daemon accept thread panicked during shutdown");
+            }
+        }
+        if let Some(handle) = self.health_join.take() {
+            if handle.join().is_err() {
+                eprintln!("staged: daemon health refresh thread panicked during shutdown");
             }
         }
     }
@@ -195,6 +298,30 @@ fn generate_instance_id(clock: &dyn Clock) -> String {
         .map(|duration| duration.as_nanos())
         .unwrap_or(0);
     format!("daemon-{}-{}", clock.now_unix(), nanos)
+}
+
+fn load_restart_count(state_root: &Path) -> Result<u64, StageError> {
+    let path = state_root.join("metrics-state.json");
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => {
+            return Err(daemon_error(
+                ErrorCode::HostIoError,
+                format!("read metrics state {}: {error}", path.display()),
+            ))
+        }
+    };
+    let value: Value = serde_json::from_str(&text).map_err(|error| {
+        daemon_error(
+            ErrorCode::HarnessEvidenceSchemaInvalid,
+            format!("invalid metrics state {}: {error}", path.display()),
+        )
+    })?;
+    Ok(value
+        .get("restart_count")
+        .and_then(Value::as_u64)
+        .unwrap_or(0))
 }
 
 fn probe_backend_identity(factory: &PlatformFactory) -> Result<BackendIdentity, StageError> {
@@ -224,6 +351,7 @@ impl Daemon {
         clock: Arc<dyn Clock>,
         config: DaemonConfig,
     ) -> Result<Self, StageError> {
+        validate_health_intervals(&config)?;
         config
             .limits
             .validate()
@@ -260,10 +388,35 @@ impl Daemon {
         })?;
         let started_at_unix = now_unix(clock.as_ref());
         let instance_id = generate_instance_id(clock.as_ref());
-        let events = EventLog::with_config(roots.evidence_root.clone(), config.event_log);
+        let redactor = match config.redactor.clone() {
+            Some(redactor) => redactor,
+            None => {
+                return Err(StageError::new(
+                    ErrorCode::ConfigInvalidToml,
+                    Phase::Preflight,
+                    "daemon requires the configured redactor loaded at process start",
+                ))
+            }
+        };
+        let events = EventLog::with_config(
+            roots.evidence_root.clone(),
+            config.event_log,
+            redactor.clone(),
+        );
         let tail_marker = events.recover_tail(started_at_unix)?;
         let backend = probe_backend_identity(&factory)?;
         let approvals = Mutex::new(load_approvals(&roots.state_root)?);
+        let daemon_log = DaemonLog::new(
+            &roots.state_root,
+            config.log_max_bytes,
+            config.log_max_files,
+            redactor.clone(),
+        );
+        let previous_restart = load_restart_count(&roots.state_root)?;
+        let metrics_state = MetricsState {
+            restart_count: previous_restart.saturating_add(1),
+            ..MetricsState::default()
+        };
         let inner = Arc::new(DaemonInner {
             roots,
             factory,
@@ -273,6 +426,7 @@ impl Daemon {
             started_at_unix,
             events,
             backend,
+            redactor,
             approvals,
             runs: Mutex::new(BTreeMap::new()),
             run_aliases: Mutex::new(BTreeMap::new()),
@@ -285,9 +439,20 @@ impl Daemon {
             inflight_cond: Condvar::new(),
             input_times: Mutex::new(VecDeque::new()),
             shutdown: AtomicBool::new(false),
+            health_refresh_lock: Mutex::new(()),
+            health_refresh_cond: Condvar::new(),
+            evidence_inventory: Mutex::new(EvidenceInventory::default()),
+            evidence_scan_count: AtomicU64::new(0),
+            evidence_scan_lock: Mutex::new(()),
+            evidence_full_scan_attempt_ms: AtomicU64::new(0),
             recovery_summary: Mutex::new(Value::Null),
             pending_recovery: Mutex::new(BTreeMap::new()),
             recovery_gate: Mutex::new(()),
+            metrics: Mutex::new(metrics_state),
+            daemon_log,
+            connections_total: AtomicU64::new(0),
+            reconnects_total: AtomicU64::new(0),
+            event_append_errors: AtomicU64::new(0),
         });
         let recovery = ops::recover_on_startup(&inner)?;
         ops::resolve_pending_mutations(&inner)?;
@@ -301,7 +466,7 @@ impl Daemon {
             || !recovery.viewer_recovery.is_empty()
             || !recovery.skipped.is_empty()
             || !recovery.errors.is_empty();
-        let recovery_value = serde_json::to_value(&recovery).unwrap_or(Value::Null);
+        let recovery_value = ops::json_value(&recovery)?;
         {
             let mut summary = inner
                 .recovery_summary
@@ -327,6 +492,26 @@ impl Daemon {
                 "recovery_errors": recovery.errors.len(),
             })),
         )?;
+        inner.persist_metrics_state();
+        ops::load_or_rescan_inventory(&inner);
+        if let Err(error) = inner.refresh_health_snapshot() {
+            let logged = inner.daemon_log.record(
+                inner.now(),
+                "warn",
+                "daemon",
+                "daemon.health_refresh_failed",
+                None,
+                None,
+                Some(error.code.as_str()),
+                &error.message,
+            );
+            if let Err(log_error) = logged {
+                eprintln!(
+                    "staged: daemon health refresh log write failed: {}",
+                    log_error.message
+                );
+            }
+        }
         if restart_needed {
             inner.emit_event(
                 EventV2::new(
@@ -358,7 +543,7 @@ impl Daemon {
                     .with_ok(ok)
                     .with_stage(Some(op.stage.clone()))
                     .with_run(Some(op.run_id.clone()), None)
-                    .with_data(serde_json::to_value(op).unwrap_or(Value::Null)),
+                    .with_data(ops::json_value(op)?),
                 )?;
             }
             for viewer in &recovery.viewer_recovery {
@@ -377,7 +562,7 @@ impl Daemon {
                     )
                     .with_ok(ok)
                     .with_stage(Some(viewer.stage.clone()))
-                    .with_data(serde_json::to_value(viewer).unwrap_or(Value::Null)),
+                    .with_data(ops::json_value(viewer)?),
                 )?;
             }
         }
@@ -404,12 +589,99 @@ impl Daemon {
                     format!("spawn daemon accept thread: {error}"),
                 )
             })?;
+        let health_inner = self.inner.clone();
+        let health_handle = match std::thread::Builder::new()
+            .name(String::from("staged-health"))
+            .spawn(move || health_refresh_loop(health_inner))
+        {
+            Ok(handle) => handle,
+            Err(error) => {
+                self.inner.shutdown.store(true, Ordering::SeqCst);
+                stage_core::error::best_effort(UnixStream::connect(&path), "daemon.shutdown_wake");
+                if handle.join().is_err() {
+                    eprintln!("staged: daemon accept thread panicked during failed start");
+                }
+                return Err(daemon_error(
+                    ErrorCode::HostIoError,
+                    format!("spawn daemon health refresh thread: {error}"),
+                ));
+            }
+        };
         Ok(RunningDaemon {
             inner: self.inner,
             socket_path: path,
             join: Some(handle),
+            health_join: Some(health_handle),
             _singleton_lock: self.singleton_lock.take(),
         })
+    }
+}
+
+pub const HEALTH_REFRESH_MS_RANGE: std::ops::RangeInclusive<u64> = 1..=60_000;
+pub const EVIDENCE_RESCAN_MS_MAX: u64 = 3_600_000;
+
+fn validate_health_intervals(config: &DaemonConfig) -> Result<(), StageError> {
+    if !HEALTH_REFRESH_MS_RANGE.contains(&config.health_refresh_ms) {
+        return Err(daemon_error(
+            ErrorCode::ConfigUsageInvalid,
+            format!(
+                "health_refresh_ms {} is outside {}..={}",
+                config.health_refresh_ms,
+                HEALTH_REFRESH_MS_RANGE.start(),
+                HEALTH_REFRESH_MS_RANGE.end()
+            ),
+        ));
+    }
+    if config.evidence_rescan_ms < config.health_refresh_ms
+        || config.evidence_rescan_ms > EVIDENCE_RESCAN_MS_MAX
+    {
+        return Err(daemon_error(
+            ErrorCode::ConfigUsageInvalid,
+            format!(
+                "evidence_rescan_ms {} must be within {}..={}",
+                config.evidence_rescan_ms, config.health_refresh_ms, EVIDENCE_RESCAN_MS_MAX
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn health_refresh_loop(inner: Arc<DaemonInner>) {
+    loop {
+        let guard = inner
+            .health_refresh_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if inner.shutdown.load(Ordering::SeqCst) {
+            break;
+        }
+        let cadence = std::time::Duration::from_millis(inner.config.health_refresh_ms);
+        let (guard, _) = inner
+            .health_refresh_cond
+            .wait_timeout(guard, cadence)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if inner.shutdown.load(Ordering::SeqCst) {
+            break;
+        }
+        drop(guard);
+        let refresh = ops::health_cadence_tick(&inner);
+        if let Err(error) = refresh {
+            if let Err(log_error) = inner.daemon_log.record(
+                inner.now(),
+                "warn",
+                "daemon",
+                "daemon.health_refresh_failed",
+                None,
+                None,
+                Some(error.code.as_str()),
+                &error.message,
+            ) {
+                eprintln!(
+                    "staged: daemon health refresh log write failed: {}",
+                    log_error.message
+                );
+            }
+        }
     }
 }
 
@@ -509,6 +781,10 @@ fn accept_loop(
                     .max_in_flight_requests
                     .max(1)
                     .saturating_add(inner.config.limits.max_subscriptions.max(1));
+                inner.connections_total.fetch_add(1, Ordering::SeqCst);
+                if inner.connections_total.load(Ordering::SeqCst) > 1 {
+                    inner.reconnects_total.fetch_add(1, Ordering::SeqCst);
+                }
                 let active = inner.connections.fetch_add(1, Ordering::SeqCst) + 1;
                 if active > max_connections {
                     inner.connections.fetch_sub(1, Ordering::SeqCst);
@@ -985,7 +1261,8 @@ impl DaemonInner {
     pub fn engine_for(&self, mode: ModeId) -> Result<Engine, StageError> {
         let bundle = (self.factory)(mode)?;
         Ok(Engine::new(self.roots.clone(), bundle)
-            .with_viewer_reattach_grace_ms(self.config.viewer_reattach_grace_ms))
+            .with_viewer_reattach_grace_ms(self.config.viewer_reattach_grace_ms)
+            .with_redactor(self.redactor.clone()))
     }
 
     pub fn finalize_response(
@@ -1006,10 +1283,15 @@ impl DaemonInner {
                 error.details = Value::Object(details);
             }
         }
-        DaemonResponse(api::envelope_json(&envelope))
+        let value = api::envelope_json(&envelope);
+        DaemonResponse(stage_core::redact::redact_envelope_value(
+            &self.redactor,
+            value,
+        ))
     }
 
     pub fn hello_response(&self, request_id: Option<String>) -> DaemonResponse {
+        let failure_id = request_id.clone();
         let ops = {
             let mut names = vec![String::from("hello")];
             names.extend(api::operation_names().into_iter().map(str::to_owned));
@@ -1027,7 +1309,10 @@ impl DaemonInner {
             limits: self.config.limits.clone(),
             modes: ops::modes_summary(self),
         };
-        let payload_value = serde_json::to_value(&payload).unwrap_or(Value::Null);
+        let payload_value = match ops::json_value(&payload) {
+            Ok(value) => value,
+            Err(error) => return self.hello_failure(failure_id.clone(), error),
+        };
         let envelope = ErrorEnvelope::success(
             RunContext::new("", "hello"),
             payload_value.clone(),
@@ -1042,10 +1327,19 @@ impl DaemonInner {
                     }
                 }
             }
-            stamp_backend_map(&self.backend, object);
+            if let Err(error) = stamp_backend_map(&self.backend, object) {
+                return self.hello_failure(failure_id, error);
+            }
             object.insert(String::from("protocol_version"), json!(PROTOCOL_VERSION));
         }
         response
+    }
+
+    fn hello_failure(&self, request_id: Option<String>, error: StageError) -> DaemonResponse {
+        let request = blank_request("hello");
+        let envelope =
+            self.failure_envelope("hello", &request, None, vec![error], None, None, None);
+        self.finalize_response(request_id, envelope, false)
     }
 
     pub fn emit_event(&self, mut event: EventV2) -> Result<EventV2, StageError> {
@@ -1060,9 +1354,250 @@ impl DaemonInner {
                 object
             }
         };
-        stamp_backend_map(&self.backend, &mut data_object);
+        stamp_backend_map(&self.backend, &mut data_object)?;
         event.data = Value::Object(data_object);
-        self.events.append(event, now).map_err(event_log_error)
+        let recorded = match self.events.append(event, now) {
+            Ok(recorded) => recorded,
+            Err(error) => {
+                self.event_append_errors.fetch_add(1, Ordering::SeqCst);
+                let line = self.daemon_log.record(
+                    now,
+                    "error",
+                    "events",
+                    "daemon.event_append_failed",
+                    None,
+                    None,
+                    Some(error.code.as_str()),
+                    &error.message,
+                );
+                if let Err(log_error) = line {
+                    eprintln!("staged: daemon log write failed: {}", log_error.message);
+                }
+                return Err(event_log_error(error));
+            }
+        };
+        let level = if recorded.severity == "warning" {
+            "warn"
+        } else if recorded.ok {
+            "info"
+        } else {
+            "error"
+        };
+        let logged = self.daemon_log.record(
+            now,
+            level,
+            recorded.category.as_str(),
+            &recorded.event_type,
+            recorded.run_id.as_deref(),
+            recorded.correlation_id.as_deref(),
+            recorded.code.map(|code| code.as_str()),
+            &recorded.message,
+        );
+        if let Err(log_error) = logged {
+            eprintln!("staged: daemon log write failed: {}", log_error.message);
+        }
+        Ok(recorded)
+    }
+
+    pub fn record_run_metrics(
+        &self,
+        mode: &str,
+        result: &str,
+        duration_ms: u64,
+        tests: &[(&str, &str)],
+        cleanup_failed: bool,
+        capture_failed: bool,
+    ) {
+        {
+            let mut metrics = self
+                .metrics
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            metrics.record_run(mode, result, duration_ms, tests);
+            if cleanup_failed {
+                metrics.record_cleanup_failure();
+            }
+            if capture_failed {
+                metrics.record_capture_failure();
+            }
+        }
+        self.persist_metrics_state();
+    }
+
+    pub fn persist_metrics_state(&self) {
+        let result = self.metrics_snapshot().and_then(|snapshot| {
+            let mut text = serde_json::to_string_pretty(&snapshot).map_err(|error| {
+                daemon_error(
+                    ErrorCode::HarnessInternalError,
+                    format!("metrics json: {error}"),
+                )
+            })?;
+            text.push('\n');
+            stage_platform::store::write_derived_view(
+                &self.roots.state_root.join("metrics-state.json"),
+                text.as_bytes(),
+                0o600,
+            )
+        });
+        durable::handle_derived_view_failure("daemon.metrics_persist", result);
+    }
+
+    pub fn metrics_snapshot(&self) -> Result<Value, StageError> {
+        let state = self
+            .metrics
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let active_runs = self
+            .runs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .values()
+            .filter(|handle| !handle.is_finished())
+            .count() as u64;
+        let inventory = ops::inventory_snapshot(self);
+        if let Some(error) = &inventory.error {
+            return Err(daemon_error(
+                ErrorCode::HarnessEvidenceIntegrityFailed,
+                format!("evidence inventory scan failed: {error}"),
+            ));
+        }
+        let top_level =
+            stage_platform::evidence_ops::evidence_top_level_problems(&self.roots.evidence_root);
+        // Invalid metadata and unreadable entries are different failures; each entry names its
+        // own operation and path.
+        let problem = inventory
+            .invalid
+            .first()
+            .map(|first| format!("evidence bundle metadata is invalid: {first}"))
+            .or_else(|| {
+                inventory
+                    .unreadable
+                    .first()
+                    .or(top_level.first())
+                    .map(|first| format!("evidence tree is not readable: {first}"))
+            });
+        if let Some(message) = problem {
+            return Err(daemon_error(
+                ErrorCode::HarnessEvidenceIntegrityFailed,
+                message,
+            ));
+        }
+        let evidence_runs = inventory.bundles as u64;
+        let evidence_bytes = inventory.bytes;
+        let disk_free_bytes = stage_platform::disk::free_bytes(&self.roots.evidence_root)
+            .or_else(|| stage_platform::disk::free_bytes(&self.roots.state_root));
+        let mut snapshot = state.to_snapshot(&MetricsGauges {
+            active_runs,
+            last_event_seq: self.events.last_seq(),
+            evidence_runs,
+            evidence_bytes,
+            disk_free_bytes,
+            connections_total: self.connections_total.load(Ordering::SeqCst),
+            connections_active: self.connections.load(Ordering::SeqCst) as u64,
+            subscriptions_active: self.subscriptions.load(Ordering::SeqCst) as u64,
+            reconnects_total: self.reconnects_total.load(Ordering::SeqCst),
+            event_append_errors_total: self.event_append_errors.load(Ordering::SeqCst),
+        });
+        if let Some(object) = snapshot.as_object_mut() {
+            object.insert(String::from("started_at_unix"), json!(self.started_at_unix));
+            object.insert(
+                String::from("started_at"),
+                json!(stage_core::evidence_v2::format_timestamp(
+                    self.started_at_unix
+                )),
+            );
+            object.insert(
+                String::from("uptime_s"),
+                json!(self.now().saturating_sub(self.started_at_unix)),
+            );
+        }
+        Ok(snapshot)
+    }
+
+    pub fn persist_health_snapshot(&self, snapshot: &Value) -> Result<(), StageError> {
+        let path = self.roots.state_root.join("health.json");
+        let mut text = serde_json::to_string_pretty(snapshot).map_err(|error| {
+            daemon_error(
+                ErrorCode::HarnessInternalError,
+                format!("health json: {error}"),
+            )
+        })?;
+        text.push('\n');
+        stage_platform::store::write_derived_view(&path, text.as_bytes(), 0o600)
+    }
+
+    pub fn refresh_health_snapshot(self: &Arc<Self>) -> Result<Value, StageError> {
+        ops::refresh_health_snapshot(self)
+    }
+
+    pub fn refresh_health_snapshot_deep(self: &Arc<Self>, deep: bool) -> Result<Value, StageError> {
+        ops::refresh_health_snapshot_with_rescan(self, true, deep)
+    }
+
+    pub fn rescan_evidence_inventory(&self, deep: bool) -> Result<EvidenceInventory, StageError> {
+        ops::rescan_evidence_inventory(self, deep)
+    }
+
+    /// A mutation whose effect on the inventory is not tracked as a delta (prune, doctor
+    /// fixes, failed operations): the next cadence performs the serialized rescan.
+    pub fn note_evidence_mutated(&self) {
+        ops::inventory_mark_dirty(self);
+    }
+
+    /// A bundle `runs/<mode>/<run_id>` was published: apply its own audit as a delta.
+    pub fn note_bundle_published(&self, mode: ModeId, run_id: &str) {
+        ops::inventory_note_bundle(
+            self,
+            &self
+                .roots
+                .evidence_root
+                .join("runs")
+                .join(mode.as_str())
+                .join(run_id),
+        );
+    }
+
+    /// Apply the delta for a bundle directory published at `bundle_dir`.
+    pub fn note_bundle_dir(&self, bundle_dir: &Path) {
+        ops::inventory_note_bundle(self, bundle_dir);
+    }
+
+    /// Byte length of `path` for a later [`Self::note_file_changed`]; `None` is unknown.
+    pub fn evidence_file_len(path: &Path) -> Option<u64> {
+        ops::inventory_observed_len(path)
+    }
+
+    /// A single evidence file changed from `before` bytes (see [`Self::evidence_file_len`]).
+    pub fn note_file_changed(&self, path: &Path, before: Option<u64>) {
+        ops::inventory_note_file(self, path, before);
+    }
+
+    /// Rescan and log a failure. The failure is also recorded on the inventory, which makes
+    /// the next health snapshot unhealthy; it is never dropped silently.
+    pub fn rescan_evidence_inventory_logged(&self, deep: bool) {
+        if let Err(error) = ops::rescan_evidence_inventory(self, deep) {
+            if let Err(log_error) = self.daemon_log.record(
+                self.now(),
+                "warn",
+                "daemon",
+                "daemon.evidence_inventory_failed",
+                None,
+                None,
+                Some(error.code.as_str()),
+                &error.message,
+            ) {
+                eprintln!(
+                    "staged: daemon evidence inventory log write failed: {}",
+                    log_error.message
+                );
+            }
+        }
+    }
+
+    /// One health cadence step (also run by the background loop): refresh when due.
+    pub fn health_cadence_tick(self: &Arc<Self>) -> Result<(), StageError> {
+        ops::health_cadence_tick(self)
     }
 
     pub fn last_event_seq(&self) -> u64 {

@@ -495,24 +495,26 @@ fn create_private_dir_checked_inner(path: &Path, expected_uid: u32) -> Result<()
             })?;
             create_private_dir(path)
                 .map_err(|error| io_error("create private directory", error))?;
-            if let Ok(meta) = std::fs::symlink_metadata(path) {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::{MetadataExt, PermissionsExt};
-                    if meta.uid() != expected_uid || meta.permissions().mode() & 0o777 != 0o700 {
-                        return Err(io_error(
-                            "created private directory ownership",
-                            std::io::Error::new(
-                                std::io::ErrorKind::PermissionDenied,
-                                format!(
-                                    "'{}' must be mode 0700 owned by uid {expected_uid}",
-                                    path.display()
-                                ),
+            let meta = std::fs::symlink_metadata(path)
+                .map_err(|error| io_error("created private directory ownership", error))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::{MetadataExt, PermissionsExt};
+                if meta.uid() != expected_uid || meta.permissions().mode() & 0o777 != 0o700 {
+                    return Err(io_error(
+                        "created private directory ownership",
+                        std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            format!(
+                                "'{}' must be mode 0700 owned by uid {expected_uid}",
+                                path.display()
                             ),
-                        ));
-                    }
+                        ),
+                    ));
                 }
             }
+            #[cfg(not(unix))]
+            let _ = meta;
             if !parent.as_os_str().is_empty() {
                 dir_sync(parent)?;
             }
@@ -740,6 +742,172 @@ fn write_atomic_user_inner(path: &Path, bytes: &[u8]) -> Result<(), StageError> 
     Ok(())
 }
 
+/// Atomically replace a private state file with streaming bytes written by `write`.
+pub fn write_atomic_private_stream<F>(path: &Path, mode: u32, write: F) -> Result<u64, StageError>
+where
+    F: FnOnce(&mut File) -> Result<(), StageError>,
+{
+    durable::tag(
+        "store.write_atomic_private_stream",
+        DurableWriteClass::Authoritative,
+        write_atomic_private_stream_inner(path, mode, write),
+    )
+}
+
+fn write_atomic_private_stream_inner<F>(path: &Path, mode: u32, write: F) -> Result<u64, StageError>
+where
+    F: FnOnce(&mut File) -> Result<(), StageError>,
+{
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    ensure_private_dir(parent)?;
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| String::from("file"));
+    let tmp = parent.join(format!(
+        ".{file_name}.tmp-{}-{}",
+        std::process::id(),
+        temp_suffix()
+    ));
+    let mut file = {
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(mode);
+        }
+        crate::test_io::record_open();
+        options
+            .open(&tmp)
+            .map_err(|error| io_error("create private stream temp file", error))?
+    };
+    let write_result = write(&mut file);
+    let finish = (|| -> Result<u64, StageError> {
+        write_result?;
+        file.sync_all()
+            .map_err(|error| io_error("sync private stream temp file", error))?;
+        set_file_mode(&file, mode)?;
+        let len = file
+            .metadata()
+            .map_err(|error| io_error("stat private stream temp file", error))?
+            .len();
+        if let Err(error) = fs::rename(&tmp, path) {
+            if let Err(cleanup) = fs::remove_file(&tmp) {
+                if cleanup.kind() != std::io::ErrorKind::NotFound {
+                    return Err(io_error(
+                        &format!("replace atomically: {error}; clean temp: {cleanup}"),
+                        error,
+                    ));
+                }
+            }
+            return Err(io_error("replace atomically", error));
+        }
+        if !parent.as_os_str().is_empty() {
+            dir_sync(parent)?;
+        }
+        durable::observe(
+            "store.write_atomic_private_stream",
+            DurableWriteClass::Authoritative,
+        )
+        .map_err(|error| io_error("write atomic private stream", error))?;
+        Ok(len)
+    })();
+    if finish.is_err() {
+        if let Err(cleanup_error) = fs::remove_file(&tmp) {
+            eprintln!(
+                "stage-platform: cleanup private stream temp {}: {cleanup_error}",
+                tmp.display()
+            );
+        }
+    }
+    finish
+}
+
+/// Atomically replace a user-requested output file with streaming bytes written by `write`.
+pub fn write_atomic_user_stream<F>(path: &Path, write: F) -> Result<u64, StageError>
+where
+    F: FnOnce(&mut File) -> Result<(), StageError>,
+{
+    durable::tag(
+        "store.write_atomic_user_stream",
+        DurableWriteClass::Authoritative,
+        write_atomic_user_stream_inner(path, write),
+    )
+}
+
+fn write_atomic_user_stream_inner<F>(path: &Path, write: F) -> Result<u64, StageError>
+where
+    F: FnOnce(&mut File) -> Result<(), StageError>,
+{
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    if !parent.as_os_str().is_empty() && !parent.exists() {
+        fs::create_dir_all(parent).map_err(|error| io_error("create output directory", error))?;
+    }
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| String::from("file"));
+    let tmp = parent.join(format!(
+        ".{file_name}.tmp-{}-{}",
+        std::process::id(),
+        temp_suffix()
+    ));
+    let mut file = {
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        crate::test_io::record_open();
+        options
+            .open(&tmp)
+            .map_err(|error| io_error("create output temp file", error))?
+    };
+    let write_result = write(&mut file);
+    let finish = (|| -> Result<u64, StageError> {
+        write_result?;
+        file.sync_all()
+            .map_err(|error| io_error("sync output temp file", error))?;
+        set_file_mode(&file, 0o600)?;
+        let len = file
+            .metadata()
+            .map_err(|error| io_error("stat output temp file", error))?
+            .len();
+        if let Err(error) = fs::rename(&tmp, path) {
+            if let Err(cleanup) = fs::remove_file(&tmp) {
+                if cleanup.kind() != std::io::ErrorKind::NotFound {
+                    return Err(io_error(
+                        &format!("replace atomically: {error}; clean temp: {cleanup}"),
+                        error,
+                    ));
+                }
+            }
+            return Err(io_error("replace atomically", error));
+        }
+        if !parent.as_os_str().is_empty() {
+            dir_sync(parent)?;
+        }
+        durable::observe(
+            "store.write_atomic_user_stream",
+            DurableWriteClass::Authoritative,
+        )
+        .map_err(|error| io_error("write atomic user stream", error))?;
+        Ok(len)
+    })();
+    if finish.is_err() {
+        if let Err(cleanup_error) = fs::remove_file(&tmp) {
+            eprintln!(
+                "stage-platform: cleanup user output temp {}: {cleanup_error}",
+                tmp.display()
+            );
+        }
+    }
+    finish
+}
+
 /// Append bytes to a private append-only file without syncing.
 pub fn append_bytes_private(path: &Path, bytes: &[u8], mode: u32) -> Result<(), StageError> {
     durable::tag(
@@ -826,7 +994,123 @@ fn remove_file_if_exists_inner(path: &Path) -> Result<(), StageError> {
     }
 }
 
-/// Remove a directory tree if it exists.
+/// Restore private writable modes on a read-only tree (sealed evidence bundles).
+pub fn make_tree_writable(path: &Path) -> Result<(), StageError> {
+    durable::tag(
+        "store.make_tree_writable",
+        DurableWriteClass::Authoritative,
+        make_tree_writable_inner(path),
+    )
+}
+
+fn make_tree_writable_inner(path: &Path) -> Result<(), StageError> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(io_error("stat tree path", error)),
+    };
+    if metadata.file_type().is_symlink() {
+        return Ok(());
+    }
+    let mut changed = false;
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        let metadata =
+            fs::symlink_metadata(&current).map_err(|error| io_error("stat tree path", error))?;
+        if metadata.file_type().is_symlink() {
+            continue;
+        }
+        if metadata.is_dir() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if metadata.permissions().mode() & 0o700 != 0o700 {
+                    fs::set_permissions(&current, fs::Permissions::from_mode(0o700))
+                        .map_err(|error| io_error("make directory writable", error))?;
+                    changed = true;
+                }
+            }
+            let entries =
+                fs::read_dir(&current).map_err(|error| io_error("read tree directory", error))?;
+            for entry in entries {
+                let entry = entry.map_err(|error| io_error("read tree entry", error))?;
+                stack.push(entry.path());
+            }
+        } else if metadata.is_file() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if metadata.permissions().mode() & 0o600 != 0o600 {
+                    fs::set_permissions(&current, fs::Permissions::from_mode(0o600))
+                        .map_err(|error| io_error("make file writable", error))?;
+                    changed = true;
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        changed = true;
+    }
+    if changed {
+        durable::observe("store.make_tree_writable", DurableWriteClass::Authoritative)
+            .map_err(|error| io_error("make tree writable", error))?;
+    }
+    Ok(())
+}
+
+/// Seal a tree read-only (0500 directories / 0400 files) after publishing evidence.
+pub fn set_tree_read_only(path: &Path) -> Result<(), StageError> {
+    durable::tag(
+        "store.set_tree_read_only",
+        DurableWriteClass::Authoritative,
+        set_tree_read_only_inner(path),
+    )
+}
+
+fn set_tree_read_only_inner(path: &Path) -> Result<(), StageError> {
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        let metadata =
+            fs::symlink_metadata(&current).map_err(|error| io_error("stat sealed path", error))?;
+        if metadata.file_type().is_symlink() {
+            return Err(io_error(
+                "seal tree",
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("sealed tree contains symlink {}", current.display()),
+                ),
+            ));
+        }
+        if metadata.is_dir() {
+            let entries =
+                fs::read_dir(&current).map_err(|error| io_error("read sealed tree", error))?;
+            for entry in entries {
+                let entry = entry.map_err(|error| io_error("read sealed entry", error))?;
+                stack.push(entry.path());
+            }
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = if metadata.is_dir() { 0o500 } else { 0o400 };
+            fs::set_permissions(&current, fs::Permissions::from_mode(mode))
+                .map_err(|error| io_error("seal tree permissions", error))?;
+        }
+        #[cfg(not(unix))]
+        {
+            let mut permissions = metadata.permissions();
+            permissions.set_readonly(true);
+            fs::set_permissions(&current, permissions)
+                .map_err(|error| io_error("seal tree permissions", error))?;
+        }
+    }
+    durable::observe("store.set_tree_read_only", DurableWriteClass::Authoritative)
+        .map_err(|error| io_error("seal tree", error))?;
+    Ok(())
+}
+
+/// Remove a directory tree if it exists, making sealed read-only trees writable first.
 pub fn remove_dir_all_if_exists(path: &Path) -> Result<(), StageError> {
     durable::tag(
         "store.remove_dir_all",
@@ -836,6 +1120,9 @@ pub fn remove_dir_all_if_exists(path: &Path) -> Result<(), StageError> {
 }
 
 fn remove_dir_all_if_exists_inner(path: &Path) -> Result<(), StageError> {
+    if path.exists() {
+        make_tree_writable(path)?;
+    }
     match fs::remove_dir_all(path) {
         Ok(()) => {
             if let Some(parent) = path.parent() {
@@ -979,6 +1266,13 @@ fn open_lock_file(path: &Path) -> Result<File, StageError> {
         DurableWriteClass::Authoritative,
         open_lock_file_inner(path),
     )
+    .map_err(|mut error| {
+        let rendered = path.display().to_string();
+        if !error.message.contains(&rendered) {
+            error.message = format!("{} ({rendered})", error.message);
+        }
+        error
+    })
 }
 
 fn ensure_checked_private_dir_tree(path: &Path, expected_uid: u32) -> Result<(), StageError> {
@@ -1130,19 +1424,25 @@ fn open_lock_file_inner(path: &Path) -> Result<File, StageError> {
     }
 }
 
-/// Functions in this module that own durable writes and emit exactly one observation per write.
+/// Single workspace durable-primitive allowlist. Every `(path, function)` listed here owns a
+/// durable write (or durable permission/mode transition) and calls the durable observation seam
+/// exactly once. `stage-policy` derives its allowlist from this one list instead of per-crate copies.
 #[doc(hidden)]
 pub const DURABLE_PRIMITIVES: &[&str] = &[
     "ensure_private_dir_inner",
     "create_private_dir_checked_inner",
     "walk_private_dir",
     "write_atomic_private_inner",
+    "write_atomic_private_stream_inner",
     "write_atomic_user_inner",
     "write_atomic_user_with_mode_inner",
+    "write_atomic_user_stream_inner",
     "append_bytes_private_inner",
     "sync_file_inner",
     "remove_file_if_exists_inner",
     "remove_dir_all_if_exists_inner",
+    "make_tree_writable_inner",
+    "set_tree_read_only_inner",
     "rename_file_inner",
     "truncate_file_inner",
     "lock_exclusive_inner",

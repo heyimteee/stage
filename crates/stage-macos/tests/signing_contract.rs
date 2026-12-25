@@ -1,5 +1,13 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-#![allow(clippy::result_large_err)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "integration test fixtures unwrap signing parser and verifier outcomes"
+)]
+#![allow(
+    clippy::result_large_err,
+    reason = "signing contract fixtures surface StageError results directly"
+)]
 
 use std::collections::BTreeMap;
 use std::path::Path;

@@ -105,11 +105,6 @@ count = 1
 
 [[finding]]
 path = "crates/stage-core/src/export.rs"
-pattern = "std::fs::create_dir_all"
-count = 1
-
-[[finding]]
-path = "crates/stage-core/src/export.rs"
 pattern = "std::fs::remove_file"
 count = 1
 
@@ -194,11 +189,6 @@ pattern = "std::fs::write"
 count = 1
 
 [[finding]]
-path = "crates/stage-platform/src/rpc.rs"
-pattern = "std::fs::remove_dir_all"
-count = 1
-
-[[finding]]
 path = "crates/stage-engine/src/engine.rs"
 pattern = "std::fs::remove_dir_all"
 count = 1
@@ -226,6 +216,11 @@ count = 1
 [[finding]]
 path = "crates/stage-engine/src/workspace.rs"
 pattern = "std::fs::write"
+count = 1
+
+[[finding]]
+path = "crates/stage-platform/src/rpc.rs"
+pattern = "std::fs::remove_dir_all"
 count = 1
 
 [[finding]]
@@ -262,4 +257,3 @@ count = 1
 path = "crates/stage/src/main.rs"
 pattern = "std::fs::write"
 count = 1
-

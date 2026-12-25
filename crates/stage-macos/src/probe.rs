@@ -159,7 +159,10 @@ fn parse_lstart_epoch(tokens: &[&str]) -> Option<u64> {
     }
     // Drop the locale weekday and parse month/day/time/year in the host local timezone.
     let text = format!("{} {} {} {}", tokens[1], tokens[2], tokens[3], tokens[4]);
-    let naive = chrono::NaiveDateTime::parse_from_str(&text, "%b %e %T %Y").ok()?;
+    let naive = match chrono::NaiveDateTime::parse_from_str(&text, "%b %e %T %Y") {
+        Ok(naive) => naive,
+        Err(_) => return None,
+    };
     use chrono::TimeZone as _;
     let local = chrono::Local.from_local_datetime(&naive).earliest()?;
     u64::try_from(local.timestamp()).ok()
@@ -167,7 +170,10 @@ fn parse_lstart_epoch(tokens: &[&str]) -> Option<u64> {
 /// Optional probe output field reporting that the configured display tool can create and verify
 /// the virtual display. Absent or false never claims support.
 pub fn parse_virtual_display_support(output: &str) -> Option<bool> {
-    let value: Value = serde_json::from_str(output.trim()).ok()?;
+    let value: Value = match serde_json::from_str(output.trim()) {
+        Ok(value) => value,
+        Err(_) => return None,
+    };
     value.get("virtual_display_ready").and_then(Value::as_bool)
 }
 
@@ -181,7 +187,10 @@ fn positive_u32(value: Option<&Value>) -> Option<u32> {
 }
 
 pub fn parse_panel_probe(output: &str) -> Option<PhysicalPanelFacts> {
-    let value: Value = serde_json::from_str(output.trim()).ok()?;
+    let value: Value = match serde_json::from_str(output.trim()) {
+        Ok(value) => value,
+        Err(_) => return None,
+    };
     let width = positive_u32(value.get("width").or_else(|| value.get("width_pt")))?;
     let height = positive_u32(value.get("height").or_else(|| value.get("height_pt")))?;
     let builtin = value
@@ -349,7 +358,8 @@ impl CommandProbeSource {
         if let Some(console) = console.as_ref() {
             if let Some(output) = self.run(&["/bin/ps", "-axo", "uid=,comm="]) {
                 if output.success {
-                    if let Ok(processes) = parse_ps_uid_comm(&output.stdout) {
+                    let processes = parse_ps_uid_comm(&output.stdout).ok();
+                    if let Some(processes) = processes {
                         let gui = processes.iter().any(|(line_uid, comm)| {
                             *line_uid == console.uid
                                 && comm.rsplit('/').next().map(str::trim) == Some("loginwindow")

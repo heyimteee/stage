@@ -11,6 +11,28 @@ pub use crate::observe::{
     ObservationPolicy, REAL_OBSERVATION_SOURCES, SIMULATED_OBSERVATION_SOURCES,
 };
 
+/// Remediation for a host whose SIP posture does not match what a mode requires: check, a
+/// human step from macOS Recovery, and a re-verify. Shared by mode availability and doctor so
+/// every `capability.sip_posture_mismatch` error carries the same steps.
+pub fn sip_posture_mismatch_remediation(command: &str) -> Remediation {
+    Remediation::for_code(
+        ErrorCode::CapabilitySipPostureMismatch,
+        "After explicit operator disclosure, manually set the required SIP posture from RecoveryOS, reboot, and re-verify.",
+    )
+    .requires_reboot(true)
+    .docs_ref("docs/recovery.md#bare-sip-posture")
+    .step(RemediationStep::command("check", SIP_CHECK_ARGV))
+    .step(RemediationStep::human(
+        "sip",
+        &format!("From macOS Recovery run `{command}`, then reboot and re-verify mode availability."),
+    ))
+    .step(
+        RemediationStep::stage_command("retry", &["stage", "modes", "--json"]).with_after("sip"),
+    )
+    .do_not("change SIP from Stage code or automation")
+    .do_not("substitute another mode silently")
+}
+
 pub use crate::sip::{parse_sip_status, SIP_CHECK_ARGV, SIP_REQUIREMENT_CUSTOM_WITHOUT_FS};
 
 pub const MODE_CONTRACT_VERSION: u32 = 1;
@@ -2502,23 +2524,7 @@ fn mode_availability(
             let command = spec
                 .sip_requirement
                 .unwrap_or("configure the required SIP posture");
-            let remediation = Remediation::for_code(
-                ErrorCode::CapabilitySipPostureMismatch,
-                "After explicit operator disclosure, manually set the required SIP posture from RecoveryOS, reboot, and re-verify.",
-            )
-            .requires_reboot(true)
-            .docs_ref("docs/recovery.md#bare-sip-posture")
-            .step(RemediationStep::command("check", SIP_CHECK_ARGV))
-            .step(RemediationStep::human(
-                "sip",
-                &format!("From macOS Recovery run `{command}`, then reboot and re-verify mode availability."),
-            ))
-            .step(
-                RemediationStep::stage_command("retry", &["stage", "modes", "--json"])
-                    .with_after("sip"),
-            )
-            .do_not("change SIP from Stage code or automation")
-            .do_not("substitute another mode silently");
+            let remediation = sip_posture_mismatch_remediation(command);
             return mode_unavailable(
                 ErrorCode::CapabilitySipPostureMismatch,
                 format!("mode {mode} requires SIP posture {required}"),

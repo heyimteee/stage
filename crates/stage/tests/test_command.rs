@@ -31,6 +31,14 @@ struct Env {
     secret_value: String,
 }
 
+impl Drop for Env {
+    fn drop(&mut self) {
+        if self.root.exists() {
+            stage_core::error::best_effort(fs::remove_dir_all(&self.root), "test_command.env");
+        }
+    }
+}
+
 impl Env {
     fn new(_name: &str) -> Self {
         let seq = COUNTER.fetch_add(1, Ordering::SeqCst);
@@ -39,6 +47,15 @@ impl Env {
         let xdg = root.join("xdg");
         fs::create_dir_all(&project).unwrap();
         fs::create_dir_all(xdg.join("home")).unwrap();
+        fs::create_dir_all(root.join("config")).unwrap();
+        fs::write(
+            root.join("config/stage.toml"),
+            format!(
+                "[mac]\nssh_host = \"lab-host\"\nvnc_host = \"192.0.2.10\"\nvnc_port = 5900\nconsole_user = \"console-user\"\nlab_dir = \"dev/stage-lab\"\n[stage]\nname = \"demo\"\naccount = \"stage-user\"\nuid = 502\nsecret_file = \"~/.secret\"\nshared = \"/Users/Shared/demo-lab\"\nevidence = \"{}\"\n[shadow]\nenabled = false\n",
+                xdg.join("data/stage/evidence").display()
+            ),
+        )
+        .unwrap();
         {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
@@ -84,7 +101,7 @@ impl Env {
             .env("XDG_DATA_HOME", self.xdg.join("data"))
             .env("XDG_CACHE_HOME", self.xdg.join("cache"))
             .env("XDG_RUNTIME_DIR", self.root.runtime_dir())
-            .env("STAGE_CONFIG", self.root.join("no-config.toml"))
+            .env("STAGE_CONFIG", self.root.join("config/stage.toml"))
             .env(&self.secret_env, &self.secret_value)
             .env_remove("STAGE_FILE")
             .env_remove("STAGE_MODE")

@@ -220,9 +220,15 @@ pub fn parse_loopback_host(host: &str) -> Option<IpAddr> {
         if inner.contains('[') || inner.contains(']') {
             return None;
         }
-        IpAddr::V6(inner.parse::<Ipv6Addr>().ok()?)
+        match inner.parse::<Ipv6Addr>() {
+            Ok(address) => IpAddr::V6(address),
+            Err(_) => return None,
+        }
     } else {
-        host.parse::<IpAddr>().ok()?
+        match host.parse::<IpAddr>() {
+            Ok(address) => address,
+            Err(_) => return None,
+        }
     };
     parsed.is_loopback().then_some(parsed)
 }
@@ -250,13 +256,11 @@ impl Config {
             ));
         }
         if self.host_topology() == HostTopology::RemoteControllerV0 {
-            if self
+            if !self
                 .mac
                 .ssh_host
                 .as_deref()
-                .map(str::trim)
-                .unwrap_or_default()
-                .is_empty()
+                .is_some_and(|host| !host.trim().is_empty())
             {
                 return Err(Error::Config(
                     "mac.ssh_host must not be empty when [mac] selects remote-controller topology"

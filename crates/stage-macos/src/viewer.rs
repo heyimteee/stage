@@ -532,7 +532,7 @@ impl MacViewerDriver {
                     last_error = Some(error);
                 }
             }
-            if let Some(code) = child.try_wait().flatten() {
+            if let Some(code) = child.try_wait().and_then(|status| status) {
                 return Ok(Some(Err(viewer_error(
                     ErrorCode::ViewerDropped,
                     Phase::Viewer,

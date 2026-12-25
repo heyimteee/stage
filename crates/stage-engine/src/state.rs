@@ -46,7 +46,10 @@ impl RuntimeStore {
                     StageError::new(
                         ErrorCode::DaemonStateStale,
                         Phase::Preflight,
-                        format!("stage runtime state is corrupt: {error}"),
+                        format!(
+                            "stage runtime state {} is corrupt: {error}",
+                            self.path.display()
+                        ),
                     )
                 })?;
                 if runtime.schema_version != STAGE_RUNTIME_SCHEMA_VERSION {
@@ -54,8 +57,9 @@ impl RuntimeStore {
                         ErrorCode::DaemonStateStale,
                         Phase::Preflight,
                         format!(
-                            "unsupported runtime schema version {}",
-                            runtime.schema_version
+                            "unsupported runtime schema version {} in {}",
+                            runtime.schema_version,
+                            self.path.display()
                         ),
                     ));
                 }
@@ -64,8 +68,10 @@ impl RuntimeStore {
                         ErrorCode::DaemonStateStale,
                         Phase::Preflight,
                         format!(
-                            "runtime state belongs to stage '{}', not '{}'",
-                            runtime.stage, stage
+                            "runtime state {} belongs to stage '{}', not '{}'",
+                            self.path.display(),
+                            runtime.stage,
+                            stage
                         ),
                     ));
                 }
@@ -74,7 +80,10 @@ impl RuntimeStore {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 Ok(StageRuntime::new(stage, now_unix))
             }
-            Err(error) => Err(state_error(format!("read stage runtime state: {error}"))),
+            Err(error) => Err(state_error(format!(
+                "read stage runtime state {}: {error}",
+                self.path.display()
+            ))),
         }
     }
 
@@ -94,8 +103,12 @@ impl RuntimeStore {
                 fsync_parent_dir(grandparent)?;
             }
         }
-        let mut text = serde_json::to_string_pretty(runtime)
-            .map_err(|error| state_error(format!("serialize runtime state: {error}")))?;
+        let mut text = serde_json::to_string_pretty(runtime).map_err(|error| {
+            state_error(format!(
+                "serialize runtime state {}: {error}",
+                self.path.display()
+            ))
+        })?;
         text.push('\n');
         let tmp = parent.join(format!(
             ".{}.tmp-{}-{}",
@@ -114,27 +127,46 @@ impl RuntimeStore {
                 use std::os::unix::fs::OpenOptionsExt;
                 options.mode(0o600);
             }
-            let mut file = options
-                .open(&tmp)
-                .map_err(|error| state_error(format!("create runtime temp file: {error}")))?;
-            file.write_all(text.as_bytes())
-                .map_err(|error| state_error(format!("write runtime state: {error}")))?;
-            file.sync_all()
-                .map_err(|error| state_error(format!("sync runtime state: {error}")))?;
+            let mut file = options.open(&tmp).map_err(|error| {
+                state_error(format!(
+                    "create runtime temp file for {}: {error}",
+                    self.path.display()
+                ))
+            })?;
+            file.write_all(text.as_bytes()).map_err(|error| {
+                state_error(format!(
+                    "write runtime state {}: {error}",
+                    self.path.display()
+                ))
+            })?;
+            file.sync_all().map_err(|error| {
+                state_error(format!(
+                    "sync runtime state {}: {error}",
+                    self.path.display()
+                ))
+            })?;
         }
         if let Err(error) = fs::rename(&tmp, &self.path) {
             if let Err(cleanup_error) = fs::remove_file(&tmp) {
                 if cleanup_error.kind() != std::io::ErrorKind::NotFound {
                     return Err(state_error(format!(
-                        "replace runtime state: {error}; clean temp: {cleanup_error}"
+                        "replace runtime state {}: {error}; clean temp: {cleanup_error}",
+                        self.path.display()
                     )));
                 }
             }
-            return Err(state_error(format!("replace runtime state: {error}")));
+            return Err(state_error(format!(
+                "replace runtime state {}: {error}",
+                self.path.display()
+            )));
         }
         fsync_parent_dir(parent)?;
-        durable::observe("runtime.view.save", DurableWriteClass::DerivedView)
-            .map_err(|error| state_error(format!("save runtime state: {error}")))?;
+        durable::observe("runtime.view.save", DurableWriteClass::DerivedView).map_err(|error| {
+            state_error(format!(
+                "save runtime state {}: {error}",
+                self.path.display()
+            ))
+        })?;
         Ok(())
     }
 }

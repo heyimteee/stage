@@ -57,17 +57,48 @@ fn factory() -> staged::daemon::PlatformFactory {
     })
 }
 
-fn start_mcp(_name: &str) -> McpHarness {
+fn start_mcp(name: &str) -> McpHarness {
+    start_mcp_with(name, |_root, _config| {})
+}
+
+fn start_mcp_with(_name: &str, configure: impl FnOnce(&Path, &mut DaemonConfig)) -> McpHarness {
     let root_guard = stage_test_support::short_temp_root().unwrap();
     let root = root_guard.path().to_path_buf();
     let roots = EngineRoots::under(&root);
+    stage_testkit::assert_short_socket_path(&roots.runtime_root.join("control.sock"));
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
-    let daemon = Daemon::new(roots, factory(), clock, DaemonConfig::default()).unwrap();
+    fs::create_dir_all(root.join("config")).unwrap();
+    fs::write(
+        root.join("config/stage.toml"),
+        format!(
+            "[mac]\nssh_host = \"lab-host\"\nvnc_host = \"192.0.2.10\"\nvnc_port = 5900\nconsole_user = \"fixture-account\"\nlab_dir = \"dev/stage-lab\"\n[stage]\nname = \"demo\"\naccount = \"stage-user\"\nuid = 502\nsecret_file = \"{}\"\nshared = \"/Users/Shared/demo-lab\"\nevidence = \"{}\"\n[shadow]\nenabled = false\n",
+            root.join("secret.txt").display(),
+            root.join("evidence").display()
+        ),
+    )
+    .unwrap();
+    fs::write(root.join("secret.txt"), "zebra-quartz-7788\n").unwrap();
+    let config_path = root.join("config/stage.toml");
+    let mut config = DaemonConfig {
+        redactor: Some(
+            stage_core::redact::Redactor::for_single_user(
+                "fixture-account",
+                "/tmp/stage-fixture-home",
+            )
+            .unwrap()
+            .with_known_secrets(&[String::from("zebra-quartz-7788")]),
+        ),
+        ..DaemonConfig::default()
+    };
+    configure(&root, &mut config);
+    let daemon = Daemon::new(roots, factory(), clock, config).unwrap();
     let running = daemon.start(None).unwrap();
     let socket = running.socket_path().to_path_buf();
     let mut child = Command::new(env!("CARGO_BIN_EXE_stage-mcp"))
         .args(["serve", "--stdio", "--socket"])
         .arg(&socket)
+        .arg("--config")
+        .arg(&config_path)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -221,6 +252,10 @@ fn mcp_stdio_initialize_tools_pagination_schemas_annotations_and_exclusions() {
         "stage_events",
         "stage_evidence_list",
         "stage_evidence_show",
+        "stage_evidence_verify",
+        "stage_evidence_artifacts",
+        "stage_evidence_measurements",
+        "stage_metrics",
     ] {
         assert!(
             names.contains(&required),
@@ -244,7 +279,7 @@ fn mcp_stdio_initialize_tools_pagination_schemas_annotations_and_exclusions() {
         );
     }
     assert!(
-        tools.len() < 21,
+        tools.len() < 30,
         "expected pagination across at least two pages"
     );
     for tool in &tools {
@@ -303,6 +338,26 @@ fn mcp_stdio_initialize_tools_pagination_schemas_annotations_and_exclusions() {
         json!({"kind": "helper_action", "summary": "no approvals via MCP"}),
     );
     assert_eq!(approval["error"]["code"], -32601, "{approval}");
+
+    let doctor = tools
+        .iter()
+        .find(|tool| tool["name"] == "stage_doctor")
+        .unwrap();
+    let props = doctor["inputSchema"]["properties"].as_object().unwrap();
+    assert!(!props.contains_key("fix"), "{doctor}");
+    assert!(!props.contains_key("bundle"), "{doctor}");
+    for excluded_arg in ["fix", "bundle"] {
+        let call = h.call_tool(
+            25,
+            "stage_doctor",
+            json!({ excluded_arg: if excluded_arg == "fix" { json!(true) } else { json!("out.tar.gz") } }),
+        );
+        assert_eq!(call["error"]["code"], -32602, "{excluded_arg}: {call}");
+    }
+    for excluded_tool in ["doctor.fix", "doctor.bundle"] {
+        let call = h.call_tool(26, excluded_tool, json!({}));
+        assert_eq!(call["error"]["code"], -32601, "{excluded_tool}: {call}");
+    }
 }
 
 #[test]
@@ -385,6 +440,46 @@ fn mcp_tools_call_shared_envelopes_managed_run_and_structured_errors() {
         .iter()
         .any(|event| event["type"] == "run.finalized"));
 
+    let verified = h.call_tool(11, "stage_evidence_verify", json!({"id": run_id}));
+    assert_eq!(verified["result"]["isError"], false, "{verified}");
+    assert_eq!(
+        verified["result"]["structuredContent"]["result"]["verified"],
+        true
+    );
+    let artifacts = h.call_tool(
+        12,
+        "stage_evidence_artifacts",
+        json!({"id": run_id, "verify": true}),
+    );
+    assert_eq!(artifacts["result"]["isError"], false, "{artifacts}");
+    assert!(artifacts["result"]["structuredContent"]["result"]["artifacts"].is_array());
+    let measurements = h.call_tool(13, "stage_evidence_measurements", json!({"id": run_id}));
+    assert_eq!(measurements["result"]["isError"], false, "{measurements}");
+    assert!(
+        measurements["result"]["structuredContent"]["result"]["measurements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["quality"] == "not_measured")
+    );
+    let metrics = h.call_tool(14, "stage_metrics", json!({}));
+    assert_eq!(metrics["result"]["isError"], false, "{metrics}");
+    assert_eq!(
+        metrics["result"]["structuredContent"]["result"]["local_only"],
+        true
+    );
+    let denied = h.call_tool(15, "stage_evidence_list", json!({"include_visual": true}));
+    assert_eq!(denied["error"]["code"], -32602, "{denied}");
+    for forbidden in [
+        "stage_evidence_prune",
+        "stage_evidence_pin",
+        "stage_evidence_import",
+        "stage_evidence_export",
+    ] {
+        let call = h.call_tool(16, forbidden, json!({}));
+        assert_eq!(call["error"]["code"], -32601, "{forbidden}: {call}");
+    }
+
     let approval = h.call_tool(
         8,
         "stage_approvals_request",
@@ -396,4 +491,135 @@ fn mcp_tools_call_shared_envelopes_managed_run_and_structured_errors() {
 
     let down_error = h.call_tool(10, "stage_down", json!({"stage": "demo"}));
     assert_eq!(down_error["result"]["isError"], false, "{down_error}");
+}
+
+#[test]
+fn mcp_structured_content_redacts_configured_account_secret_and_paths() {
+    let _watchdog = stage_test_support::test_watchdog!();
+    use stage_core::redact::Redactor;
+    let mut h = start_mcp_with("redaction", |root, config| {
+        config.redactor = Some(
+            Redactor::for_single_user("local-user", &root.to_string_lossy())
+                .unwrap()
+                .with_accounts(
+                    vec![format!("/{}/{}", "Users", "fixture-account")],
+                    vec![String::from("fixture-account")],
+                )
+                .with_known_secrets(&[String::from("zebra-quartz-7788")]),
+        );
+    });
+    h.request(
+        1,
+        "initialize",
+        json!({
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": {"name": "redaction", "version": "1.0"},
+        }),
+    );
+    let roots = EngineRoots::under(&h.root);
+    let stages = roots.state_root.join("stages");
+    fs::create_dir_all(&stages).unwrap();
+    fs::write(
+        stages.join("demo.json"),
+        serde_json::to_string(&json!({
+            "schema_version": 1,
+            "stage": "demo",
+            "state": "up",
+            "epoch": 1,
+            "active_op": null,
+            "viewer": {
+                "generation": 1,
+                "owner_pid": null,
+                "connected_since": 1_790_000_000u64,
+                "capture_ok": true
+            },
+            "last_error": {
+                "code": "host.io_error",
+                "step": "probe",
+                "message": "fixture-account zebra-quartz-7788",
+                "retryable": false
+            },
+            "updated_at_unix": 1_790_000_000u64
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let lease_path = roots.host_lease_path();
+    if let Some(parent) = lease_path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    fs::write(
+        &lease_path,
+        serde_json::to_string(&json!({
+            "schema_version": 1,
+            "owner": "fixture-account",
+            "op_id": "op-zebra-quartz-7788",
+            "stage": "demo",
+            "scope": "host",
+            "reason": "fixture-account zebra-quartz-7788",
+            "pid": 4242,
+            "acquired_at_unix": 1_790_000_000u64,
+            "expires_at_unix": 1_790_000_600u64
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let locks = roots.runtime_root.join("locks");
+    fs::create_dir_all(&locks).unwrap();
+    fs::write(
+        locks.join("stage-fixture-account-zebra-quartz-7788.lock"),
+        serde_json::to_string(&json!({
+            "schema_version": 1,
+            "name": "stage-fixture-account-zebra-quartz-7788",
+            "owner": "fixture-account",
+            "op_id": "op-zebra-quartz-7788",
+            "pid": 4242,
+            "acquired_at_unix": 1_790_000_000u64
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let root_text = h.root.to_string_lossy().into_owned();
+    let forbidden = [root_text.as_str(), "fixture-account", "zebra-quartz-7788"];
+    for (id, tool) in [(2u64, "stage_status"), (3u64, "stage_doctor")] {
+        let response = h.call_tool(id, tool, json!({}));
+        let text = serde_json::to_string(&response).unwrap();
+        for needle in forbidden {
+            assert!(!text.contains(needle), "{tool} leaked {needle}: {text}");
+        }
+        let structured = serde_json::to_string(&response["result"]["structuredContent"]).unwrap();
+        assert!(structured.contains("<HOME>"), "{structured}");
+        assert!(structured.contains("<USER>"), "{structured}");
+        assert!(structured.contains("<REDACTED>"), "{structured}");
+    }
+    let persisted = fs::read_to_string(roots.state_root.join("health.json")).unwrap();
+    for needle in forbidden {
+        assert!(
+            !persisted.contains(needle),
+            "persisted MCP-triggered health leaked {needle}: {persisted}"
+        );
+    }
+}
+
+#[test]
+fn mcp_bad_config_fails_with_canonical_redacted_error() {
+    let _watchdog = stage_test_support::test_watchdog!();
+    let root_guard = stage_test_support::short_temp_root().unwrap();
+    let root = root_guard.path().to_path_buf();
+    let bad = root.join("bad.toml");
+    fs::write(&bad, "not = [valid toml").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_stage-mcp"))
+        .args(["serve", "--stdio", "--config"])
+        .arg(&bad)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "stderr={stderr}");
+    assert!(stderr.contains("config.invalid_toml"), "stderr={stderr}");
+    assert!(
+        !stderr.contains(&bad.to_string_lossy().into_owned()),
+        "raw config path leaked: {stderr}"
+    );
+    stage_testkit::cleanup_temp_root(&root);
 }

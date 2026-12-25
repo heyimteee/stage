@@ -26,11 +26,19 @@ pub fn load_file_in_root(
     root: &Path,
     display_path: &str,
 ) -> Result<LoadedStagefile, StagefileError> {
+    // Missing is a not-found; any other failure to read the file is an I/O error.
+    let io_code = |error: &std::io::Error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            ErrorCode::ConfigManifestNotFound
+        } else {
+            ErrorCode::HostIoError
+        }
+    };
     let metadata = std::fs::metadata(path).map_err(|error| {
         StagefileError::single(
-            ErrorCode::ConfigManifestNotFound,
+            io_code(&error),
             "/",
-            format!("cannot read Stagefile: {error}"),
+            format!("cannot read Stagefile {}: {error}", path.display()),
         )
     })?;
     if metadata.len() as usize > STAGEFILE_MAX_BYTES {
@@ -42,9 +50,9 @@ pub fn load_file_in_root(
     }
     let source = std::fs::read_to_string(path).map_err(|error| {
         StagefileError::single(
-            ErrorCode::ConfigManifestParseError,
+            io_code(&error),
             "/",
-            format!("Stagefile is not valid UTF-8 text: {error}"),
+            format!("cannot read Stagefile {}: {error}", path.display()),
         )
     })?;
     load_source(&source, root, display_path)
@@ -185,7 +193,7 @@ pub fn validate_project_paths(manifest: &NormalizedManifest, root: &Path) -> Vec
                         Err(_) => diagnostics.push(Diagnostic::new(
                             ErrorCode::ConfigProfileInvalid,
                             pointer,
-                            String::from("profile file is unreadable or malformed"),
+                            format!("profile file {} is unreadable or malformed", full.display()),
                         )),
                     }
                 }

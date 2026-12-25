@@ -1153,6 +1153,16 @@ impl FakePlatform {
     }
 }
 
+/// Assert a Unix socket path stays below the portable 104-byte sockaddr_un limit.
+pub fn assert_short_socket_path(path: &std::path::Path) {
+    let text = path.to_string_lossy();
+    assert!(
+        text.len() < 104,
+        "Unix socket path is too long for macOS/sun_path ({} bytes, must be <104): {text}",
+        text.len()
+    );
+}
+
 /// Best-effort recursive removal for test roots that may contain sealed read-only bundles.
 pub fn cleanup_temp_root(root: &std::path::Path) {
     fn make_writable(path: &std::path::Path) {

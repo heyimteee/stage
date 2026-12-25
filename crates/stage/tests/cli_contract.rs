@@ -17,7 +17,17 @@ fn binary() -> &'static str {
 }
 
 fn temp_root(_name: &str) -> stage_test_support::ShortTempRoot {
-    stage_test_support::short_temp_root().expect("short temp root")
+    let root = stage_test_support::short_temp_root().expect("short temp root");
+    fs::create_dir_all(root.join("config")).expect("config dir");
+    fs::write(
+        root.join("config/stage.toml"),
+        format!(
+            "[mac]\nssh_host = \"lab-host\"\nvnc_host = \"192.0.2.10\"\nvnc_port = 5900\nconsole_user = \"console-user\"\nlab_dir = \"dev/stage-lab\"\n[stage]\nname = \"demo\"\naccount = \"stage-user\"\nuid = 502\nsecret_file = \"~/.secret\"\nshared = \"/Users/Shared/demo-lab\"\nevidence = \"{}\"\n[shadow]\nenabled = false\n",
+            root.join("evidence").display()
+        ),
+    )
+    .expect("default test config");
+    root
 }
 
 fn cleanup(root: &Path) {
@@ -33,7 +43,7 @@ fn run_with_env(
     args: &[&str],
     envs: &[(&str, &str)],
 ) -> (i32, Value, String, String) {
-    let config_missing = root.join("no-config.toml");
+    let config_file = root.join("config/stage.toml");
     let mut command = Command::new(binary());
     command
         .args(args)
@@ -43,7 +53,7 @@ fn run_with_env(
         .env("XDG_RUNTIME_DIR", root.runtime_dir())
         .env("XDG_STATE_HOME", root.join("state"))
         .env("XDG_CACHE_HOME", root.join("cache"))
-        .env("STAGE_CONFIG", &config_missing)
+        .env("STAGE_CONFIG", &config_file)
         .env_remove("STAGE_FILE")
         .env_remove("STAGE_MODE")
         .env_remove("STAGE_MODES")
@@ -1344,20 +1354,41 @@ enabled = false
         ids,
         [
             "approvals",
+            "bare.login_quorum",
+            "bare.sip_posture",
             "config",
             "contract.capability_catalog",
             "contract.error_catalog",
+            "daemon.health",
+            "daemon.logs",
             "daemon.socket",
+            "display.probe",
             "events",
+            "events.retention",
             "evidence",
             "evidence.cleanup",
+            "evidence.free_space",
+            "evidence.integrity",
+            "evidence.permissions",
+            "evidence.staging",
+            "guard.restore",
+            "helper.install",
+            "identity.signing",
             "installer.trust",
             "lease",
+            "lockfile",
+            "locks.state",
+            "mode.capabilities",
             "modes.contract",
             "platform",
+            "protected.label_catalog",
+            "recovery.state",
+            "runs.recent_failed",
             "shadow",
+            "sip.posture",
             "stagefile",
             "stages",
+            "tcc.grants",
         ]
     );
     cleanup(&root);
@@ -1444,6 +1475,76 @@ enabled = false
 }
 
 #[test]
+fn config_load_failure_is_canonical_error_and_redacts_config_path() {
+    let root = temp_root("bad-config");
+    let bad = root.join("bad.toml");
+    fs::write(&bad, "not = [valid toml").expect("bad config");
+    let bad_text = bad.to_string_lossy().into_owned();
+    let (code, value, stdout, stderr) =
+        run_with_env(&root, &["modes", "--json"], &[("STAGE_CONFIG", &bad_text)]);
+    assert_eq!(code, 2, "stdout={stdout} stderr={stderr}");
+    assert_eq!(value["ok"], false);
+    assert_eq!(value["errors"][0]["code"], "config.invalid_toml");
+    assert_eq!(value["errors"][0]["class"], "user_error");
+    assert!(
+        !stdout.contains(&bad_text),
+        "raw config path leaked: {stdout}"
+    );
+    assert!(
+        !stderr.contains(&bad_text),
+        "raw config path leaked: {stderr}"
+    );
+    cleanup(&root);
+}
+
+#[test]
+fn explicit_config_controls_cli_redactor_for_doctor_output() {
+    let root = temp_root("config-redactor");
+    let evidence = root.join("configured-evidence");
+    fs::create_dir_all(&evidence).expect("evidence");
+    let secret_path = root.join("configured-secret.txt");
+    let secret = "cli-config-secret-canary-98765";
+    fs::write(&secret_path, format!("{secret}\n")).expect("secret");
+    let config_path = root.join("configured.toml");
+    fs::write(
+        &config_path,
+        format!(
+            "[mac]\nssh_host = \"lab-host\"\nvnc_host = \"192.0.2.10\"\nvnc_port = 5900\nconsole_user = \"configured-console\"\nlab_dir = \"dev/stage-lab\"\n[stage]\nname = \"demo\"\naccount = \"configured-stage\"\nuid = 502\nsecret_file = \"{}\"\nshared = \"/Users/Shared/demo-lab\"\nevidence = \"{}\"\n[shadow]\nenabled = false\n",
+            secret_path.display(),
+            evidence.display()
+        ),
+    )
+    .expect("config");
+    fs::write(
+        evidence.join("mac.lease.json"),
+        r#"{"owner":"configured-console","reason":"cli-config-secret-canary-98765","acquired_at_unix":1,"expires_at_unix":4102444800}"#,
+    )
+    .expect("lease");
+    let config_text = config_path.to_string_lossy().into_owned();
+    let (code, value, stdout, stderr) = run(
+        &root,
+        &["--config", &config_text, "doctor", "--offline", "--json"],
+    );
+    assert_eq!(code, 0, "stdout={stdout} stderr={stderr}");
+    let lease = value["result"]["checks"]
+        .as_array()
+        .expect("checks")
+        .iter()
+        .find(|check| check["id"] == "lease")
+        .expect("lease check");
+    assert_eq!(lease["details"]["held"], true);
+    for forbidden in ["configured-console", "configured-stage", secret] {
+        assert!(
+            !stdout.contains(forbidden),
+            "config redactor leaked {forbidden}: {stdout}"
+        );
+    }
+    assert!(stdout.contains("<USER>"), "{stdout}");
+    assert!(stdout.contains("<REDACTED>"), "{stdout}");
+    cleanup(&root);
+}
+
+#[test]
 fn existing_v0_profile_commands_still_work() {
     let _watchdog = stage_test_support::test_watchdog!();
     let root = temp_root("v0");
@@ -1451,6 +1552,7 @@ fn existing_v0_profile_commands_still_work() {
         .args(["--json", "profile", "catalog"])
         .current_dir(&root)
         .env("HOME", &root)
+        .env("STAGE_CONFIG", root.join("config/stage.toml"))
         .output()
         .expect("run stage");
     assert_eq!(output.status.code(), Some(0));
@@ -1650,4 +1752,206 @@ fn remote_controller_config_rejects_local_daemon_only_commands_with_config_confl
     assert!(tracker.contains("console-session-invocation"));
     assert!(tracker.contains("after v2 lab acceptance"));
     cleanup(&root);
+}
+
+#[test]
+fn doctor_treats_health_snapshot_older_than_two_cadences_as_not_checked() {
+    let root = temp_root("stale-health");
+    let state_dir = root.join("state/stage");
+    fs::create_dir_all(&state_dir).expect("state dir");
+    let stale_health = state_dir.join("health.json");
+    fs::write(
+        &stale_health,
+        r#"{"schema_version":1,"status":"ok","health_cadence_ms":50,"stale_after_ms":100,"refreshed_at_unix_ms":1}"#,
+    )
+    .expect("health");
+    let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1);
+    fs::File::options()
+        .write(true)
+        .open(&stale_health)
+        .and_then(|file| file.set_modified(old))
+        .expect("age health.json");
+    let (code, value, stdout, stderr) = run(
+        &root,
+        &[
+            "--config",
+            &root.join("config/stage.toml").to_string_lossy(),
+            "doctor",
+            "--offline",
+            "--json",
+        ],
+    );
+    assert_eq!(code, 0, "stdout={stdout} stderr={stderr}");
+    let check = value["result"]["checks"]
+        .as_array()
+        .expect("checks")
+        .iter()
+        .find(|check| check["id"] == "daemon.health")
+        .expect("daemon.health check");
+    assert_eq!(check["status"], "not_checked", "{check}");
+    assert!(
+        check["message"].as_str().unwrap_or("").contains("stale"),
+        "{check}"
+    );
+    assert_eq!(check["details"]["stale"], true, "{check}");
+    cleanup(&root);
+}
+
+#[test]
+fn doctor_keeps_a_stale_unhealthy_health_snapshot_as_a_failure() {
+    let root = temp_root("stale-unhealthy");
+    let state_dir = root.join("state/stage");
+    fs::create_dir_all(&state_dir).expect("state dir");
+    let stale_health = state_dir.join("health.json");
+    fs::write(
+        &stale_health,
+        r#"{"schema_version":1,"status":"unhealthy","reason":"lock unreadable","health_cadence_ms":50,"stale_after_ms":100,"refreshed_at_unix_ms":1}"#,
+    )
+    .expect("health");
+    let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1);
+    fs::File::options()
+        .write(true)
+        .open(&stale_health)
+        .and_then(|file| file.set_modified(old))
+        .expect("age health.json");
+    let (code, value, stdout, stderr) = run(
+        &root,
+        &[
+            "--config",
+            &root.join("config/stage.toml").to_string_lossy(),
+            "doctor",
+            "--offline",
+            "--json",
+        ],
+    );
+    assert_ne!(
+        code, 0,
+        "a failed check must fail doctor: stdout={stdout} stderr={stderr}"
+    );
+    let check = value["result"]["checks"]
+        .as_array()
+        .expect("checks")
+        .iter()
+        .find(|check| check["id"] == "daemon.health")
+        .expect("daemon.health check");
+    assert_eq!(check["status"], "fail", "{check}");
+    assert!(
+        check["message"].as_str().unwrap_or("").contains("stale"),
+        "{check}"
+    );
+    assert_eq!(check["details"]["stale"], true, "{check}");
+    cleanup(&root);
+}
+
+#[test]
+fn offline_doctor_inspects_runtime_locks_instead_of_trusting_fresh_ok_health() {
+    let root = temp_root("offline-locks");
+    let state_dir = root.join("state/stage");
+    fs::create_dir_all(&state_dir).expect("state dir");
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_millis();
+    fs::write(
+        state_dir.join("health.json"),
+        format!(
+            r#"{{"schema_version":1,"status":"ok","health_cadence_ms":600000,"stale_after_ms":1200000,"refreshed_at_unix_ms":{now_ms},"locks_ok":true}}"#
+        ),
+    )
+    .expect("health");
+    let locks = root.runtime_dir().join("stage/locks");
+    fs::create_dir_all(&locks).expect("locks dir");
+    fs::write(
+        locks.join("stage-demo.lock"),
+        r#"{"schema_version":1,"name":"stage-demo","owner":"owner:op","op_id":"op-1","pid":1,"acquired_at_unix":1}"#,
+    )
+    .expect("lock");
+    let (_code, value, stdout, stderr) = run(
+        &root,
+        &[
+            "--config",
+            &root.join("config/stage.toml").to_string_lossy(),
+            "doctor",
+            "--offline",
+            "--json",
+        ],
+    );
+    let checks = value["result"]["checks"]
+        .as_array()
+        .unwrap_or_else(|| panic!("checks missing: {stdout} {stderr}"));
+    let health = checks
+        .iter()
+        .find(|check| check["id"] == "daemon.health")
+        .expect("daemon.health");
+    assert_eq!(health["status"], "pass", "{health}");
+    let locks_check = checks
+        .iter()
+        .find(|check| check["id"] == "locks.state")
+        .expect("offline doctor must report locks.state itself");
+    assert_eq!(locks_check["status"], "fail", "{locks_check}");
+    assert!(
+        locks_check["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("stage-demo.lock")),
+        "{locks_check}"
+    );
+    cleanup(&root);
+}
+
+#[test]
+fn broken_stagefile_fails_commands_that_do_not_own_the_manifest() {
+    let root = temp_root("init-broken-manifest");
+    fs::write(root.join("Stagefile.yaml"), "version: [unterminated\n").expect("manifest");
+    let (code, value, stdout, _) = run(&root, &["status", "--json"]);
+    assert_ne!(code, 0, "{stdout}");
+    assert_eq!(value["ok"], false, "{stdout}");
+    let code_text = value["errors"][0]["code"].as_str().unwrap_or("");
+    assert!(code_text.starts_with("config."), "{stdout}");
+    cleanup(&root);
+}
+
+#[test]
+fn read_only_commands_work_on_a_fresh_install_without_any_config() {
+    let root = stage_test_support::short_temp_root().expect("short temp root");
+    let output = Command::new(binary())
+        .args(["--json", "modes"])
+        .current_dir(&root)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", &root)
+        .env("XDG_RUNTIME_DIR", root.runtime_dir())
+        .output()
+        .expect("run stage");
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    let json: Value = serde_json::from_str(stdout.trim())
+        .unwrap_or_else(|error| panic!("stdout is not JSON ({error}): {stdout}\nstderr: {stderr}"));
+    assert_eq!(output.status.code(), Some(0), "{json}\n{stderr}");
+    assert_eq!(json["ok"], true, "{json}");
+}
+
+#[test]
+fn a_named_but_missing_config_is_an_error_not_a_fresh_install() {
+    let root = stage_test_support::short_temp_root().expect("short temp root");
+    let missing = root.join("typo.toml");
+    let output = Command::new(binary())
+        .args(["--json", "modes"])
+        .current_dir(&root)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", &root)
+        .env("XDG_RUNTIME_DIR", root.runtime_dir())
+        .env("STAGE_CONFIG", &missing)
+        .output()
+        .expect("run stage");
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let json: Value = serde_json::from_str(stdout.trim()).expect("json envelope");
+    assert_ne!(output.status.code(), Some(0), "{json}");
+    assert_eq!(json["ok"], false, "{json}");
+    assert!(
+        json["error"]
+            .as_str()
+            .is_some_and(|text| text.contains("typo.toml") || text.contains("<TMP>")),
+        "{json}"
+    );
 }

@@ -258,10 +258,15 @@ impl ViewerClient {
             nonblack_milli: response
                 .get("nonblack")
                 .and_then(Value::as_f64)
-                .map(|value| (value.clamp(0.0, 1.0) * 1000.0).round() as u64)
-                .unwrap_or(0),
-            width: response.get("width").and_then(Value::as_u64).unwrap_or(0) as u32,
-            height: response.get("height").and_then(Value::as_u64).unwrap_or(0) as u32,
+                .map_or(0, |value| (value.clamp(0.0, 1.0) * 1000.0).round() as u64),
+            width: response
+                .get("width")
+                .and_then(Value::as_u64)
+                .map_or(0, |value| value as u32),
+            height: response
+                .get("height")
+                .and_then(Value::as_u64)
+                .map_or(0, |value| value as u32),
         })
     }
 
@@ -271,7 +276,10 @@ impl ViewerClient {
             "operation": operation,
             "action": action,
         }))?;
-        let events = response.get("events").and_then(Value::as_u64).unwrap_or(0);
+        let events = response
+            .get("events")
+            .and_then(Value::as_u64)
+            .unwrap_or(u64::MIN);
         if events == 0 {
             return Err(StageError::new(
                 ErrorCode::HarnessInvariantViolation,

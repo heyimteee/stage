@@ -7,7 +7,10 @@
 //! argv with sanitized environments and absolute tool paths, and writes root files atomically
 //! through stage-platform store primitives.
 #![forbid(unsafe_code)]
-#![allow(clippy::result_large_err)]
+#![allow(
+    clippy::result_large_err,
+    reason = "stage-install installer plans and execution return StageError results"
+)]
 
 pub mod config;
 pub mod plan;

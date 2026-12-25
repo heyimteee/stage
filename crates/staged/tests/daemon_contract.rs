@@ -9,6 +9,7 @@
 use serde_json::{json, Value};
 use stage_core::api::Limits;
 use stage_core::mode::ModeId;
+use stage_core::redact::Redactor;
 use stage_engine::journal::Journal;
 use stage_engine::locks::HostLease;
 use stage_engine::platform::{Clock, SystemClock, SystemProcessProbe};
@@ -49,6 +50,13 @@ impl Drop for Harness {
 fn create_private_dir(path: &Path) {
     fs::create_dir_all(path).unwrap();
     fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+fn test_daemon_config() -> DaemonConfig {
+    DaemonConfig {
+        redactor: Some(Redactor::for_single_user("stage-test", "/tmp/stage-test-home").unwrap()),
+        ..DaemonConfig::default()
+    }
 }
 
 fn temp_root(_name: &str) -> stage_test_support::ShortTempRoot {
@@ -155,8 +163,9 @@ fn start_harness_config(
     };
     let root = root_guard.path().to_path_buf();
     let roots = EngineRoots::under(&root);
+    stage_testkit::assert_short_socket_path(&roots.runtime_root.join("control.sock"));
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
-    let mut config = DaemonConfig::default();
+    let mut config = test_daemon_config();
     configure(&mut config);
     let (factory, platforms) = factory_for_modes_with_clock(modes, clock.clone());
     let daemon = Daemon::new(roots.clone(), factory, clock, config).unwrap();
@@ -182,7 +191,7 @@ fn start_harness_with_manual_clock(
     let roots = EngineRoots::under(&root);
     let manual = Arc::new(ManualClock::new(1_700_000_000));
     let clock: Arc<dyn Clock> = manual.clone();
-    let mut config = DaemonConfig::default();
+    let mut config = test_daemon_config();
     configure(&mut config);
     let (factory, platforms) = factory_for_modes_with_clock(modes, clock.clone());
     let daemon = Daemon::new(roots.clone(), factory, clock, config).unwrap();
@@ -308,7 +317,7 @@ fn daemon_start_rejects_overlong_socket_path_up_front() {
     let roots = EngineRoots::under(root.path());
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let (factory, _platforms) = factory_for_modes(&[ModeId::Twin]);
-    let daemon = Daemon::new(roots, factory, clock, DaemonConfig::default()).unwrap();
+    let daemon = Daemon::new(roots, factory, clock, test_daemon_config()).unwrap();
     let long_parent = root.join("x".repeat(120));
     let long_socket = long_parent.join("control.sock");
     let error = daemon
@@ -932,6 +941,68 @@ fn event_stream_supports_replay_subscription_heartbeat_end_and_cursor_expiry() {
     }
 }
 
+/// The event log is read without re-scrubbing, so the subscription boundary scrubs every
+/// event frame (the response boundary covers `events.list`). An out-of-band line holding a
+/// home path never reaches a client raw.
+#[test]
+fn subscription_and_list_scrub_out_of_band_event_lines() {
+    let _watchdog = stage_test_support::test_watchdog!();
+    let h = start_harness("oob-scrub");
+    let listed = call(
+        &h.socket,
+        json!({"op": "events.list", "id": "cursor", "params": {"limit": 200}}),
+    );
+    let cursor = listed["result"]["next_seq"].as_u64().unwrap();
+    let path = h.roots.evidence_root.join("events.jsonl");
+    let seq = cursor + 1;
+    let mut raw = stage_platform::events_v2::EventV2::new(
+        100,
+        seq,
+        "stage.note",
+        stage_core::evidence_v2::EventCategoryV2::Stage,
+        "stored /tmp/stage-test-home/notes.txt",
+    );
+    raw.schema_version = stage_platform::events_v2::EVENT_SCHEMA_VERSION;
+    raw.event_id = format!("evt-{seq}");
+    raw.data = json!({"path": "/tmp/stage-test-home/notes.txt"});
+    let line = serde_json::to_string(&raw).unwrap();
+    let mut text = fs::read_to_string(&path).unwrap();
+    text.push_str(&line);
+    text.push('\n');
+    fs::write(&path, text).unwrap();
+
+    let listed = call(
+        &h.socket,
+        json!({"op": "events.list", "id": "list", "params": {"since_seq": cursor}}),
+    );
+    assert_eq!(listed["ok"], true, "{listed}");
+    let listed_text = listed.to_string();
+    assert!(listed_text.contains("stored <HOME>"), "{listed_text}");
+    assert!(!listed_text.contains("stage-test-home"), "{listed_text}");
+
+    let (mut stream, mut reader) = connect(&h.socket);
+    assert_eq!(hello(&mut stream, &mut reader, 2)["ok"], true);
+    send(
+        &mut stream,
+        &json!({
+            "op": "events.subscribe",
+            "id": "oob",
+            "params": {"since_seq": cursor, "wait_ms": 30_000, "heartbeat_ms": 3000},
+        }),
+    );
+    assert_eq!(read_line(&mut reader)["type"], "ack");
+    let frame = loop {
+        let frame = read_line(&mut reader);
+        if frame["type"] == "event" && frame["event"]["type"] == "stage.note" {
+            break frame;
+        }
+        assert_ne!(frame["type"], "end", "no stage.note frame before end");
+    };
+    let frame_text = frame.to_string();
+    assert!(frame_text.contains("stored <HOME>"), "{frame_text}");
+    assert!(!frame_text.contains("stage-test-home"), "{frame_text}");
+}
+
 #[test]
 fn event_log_failure_fails_closed_before_mutation_side_effects() {
     let _watchdog = stage_test_support::test_watchdog!();
@@ -1447,7 +1518,7 @@ fn subscriber_write_stall_limit_is_validated() {
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let (factory, _platforms) = factory_for_modes(&[ModeId::Twin]);
     for stall_ms in [0, stage_core::api::MAX_SUBSCRIBER_WRITE_STALL_MS + 1] {
-        let mut config = DaemonConfig::default();
+        let mut config = test_daemon_config();
         config.limits.subscriber_write_stall_ms = stall_ms;
         let error = Daemon::new(roots.clone(), factory.clone(), clock.clone(), config)
             .err()
@@ -1611,7 +1682,9 @@ fn provenance_backend_identity_and_health_degrade_are_observable() {
         json!({"op": "daemon.health", "id": "health-degraded", "params": {}}),
     );
     assert_eq!(degraded["ok"], true, "{degraded}");
-    assert_eq!(degraded["result"]["status"], "degraded", "{degraded}");
+    // An unreadable lease is a failed check, and a snapshot with a failed check is never
+    // reported as ok or merely degraded.
+    assert_eq!(degraded["result"]["status"], "unhealthy", "{degraded}");
     assert_eq!(degraded["result"]["lease_status"], "error");
     fs::remove_dir_all(&claim_path).unwrap();
     fs::remove_file(&lease_path).unwrap();
@@ -1714,7 +1787,7 @@ fn approvals_persist_with_wal_paginate_honestly_and_fail_closed_on_corruption() 
         roots.clone(),
         factory.clone(),
         clock.clone(),
-        DaemonConfig::default(),
+        test_daemon_config(),
     )
     .unwrap();
     let running = daemon.start(None).unwrap();
@@ -1723,7 +1796,7 @@ fn approvals_persist_with_wal_paginate_honestly_and_fail_closed_on_corruption() 
         roots.clone(),
         factory.clone(),
         clock.clone(),
-        DaemonConfig::default(),
+        test_daemon_config(),
     );
     assert!(
         second.is_err(),
@@ -1780,7 +1853,7 @@ fn approvals_persist_with_wal_paginate_honestly_and_fail_closed_on_corruption() 
         roots.clone(),
         factory.clone(),
         clock.clone(),
-        DaemonConfig::default(),
+        test_daemon_config(),
     )
     .unwrap();
     let running = daemon.start(None).unwrap();
@@ -1799,7 +1872,7 @@ fn approvals_persist_with_wal_paginate_honestly_and_fail_closed_on_corruption() 
         roots.clone(),
         factory.clone(),
         clock.clone(),
-        DaemonConfig::default(),
+        test_daemon_config(),
     );
     assert!(failed.is_err(), "corrupt approval store must fail closed");
     fs::remove_file(&corrupt).unwrap();
@@ -1809,7 +1882,7 @@ fn approvals_persist_with_wal_paginate_honestly_and_fail_closed_on_corruption() 
         roots.clone(),
         factory.clone(),
         clock.clone(),
-        DaemonConfig::default(),
+        test_daemon_config(),
     );
     assert!(
         failed.is_err(),
@@ -1824,7 +1897,7 @@ fn approvals_persist_with_wal_paginate_honestly_and_fail_closed_on_corruption() 
         roots.clone(),
         factory.clone(),
         clock.clone(),
-        DaemonConfig::default(),
+        test_daemon_config(),
     );
     assert!(failed.is_err(), "truncated approval WAL must fail closed");
     let record = json!({
@@ -1851,14 +1924,14 @@ fn approvals_persist_with_wal_paginate_honestly_and_fail_closed_on_corruption() 
         roots.clone(),
         factory.clone(),
         clock.clone(),
-        DaemonConfig::default(),
+        test_daemon_config(),
     );
     assert!(
         failed.is_err(),
         "approval WAL replay must be bounded by line count"
     );
     fs::write(&wal, vec![b' '; 1024 * 1024 + 1]).unwrap();
-    let failed = Daemon::new(roots.clone(), factory, clock, DaemonConfig::default());
+    let failed = Daemon::new(roots.clone(), factory, clock, test_daemon_config());
     assert!(
         failed.is_err(),
         "approval WAL replay must be bounded by bytes"
@@ -1940,7 +2013,7 @@ fn limit_schemas_reject_zero_and_socket_binding_is_ownership_safe() {
         non_socket_roots,
         factory.clone(),
         clock.clone(),
-        DaemonConfig::default(),
+        test_daemon_config(),
     )
     .unwrap();
     let err = daemon.start(Some(non_socket_path.clone())).err().unwrap();
@@ -1959,7 +2032,7 @@ fn limit_schemas_reject_zero_and_socket_binding_is_ownership_safe() {
         roots.clone(),
         factory.clone(),
         clock.clone(),
-        DaemonConfig::default(),
+        test_daemon_config(),
     )
     .unwrap();
     let running = daemon.start(Some(socket_path.clone())).unwrap();
@@ -1975,7 +2048,7 @@ fn limit_schemas_reject_zero_and_socket_binding_is_ownership_safe() {
     let live_path = live_roots.runtime_root.join("control.sock");
     create_private_dir(live_path.parent().unwrap());
     let live_listener = std::os::unix::net::UnixListener::bind(&live_path).unwrap();
-    let daemon = Daemon::new(live_roots, factory, clock, DaemonConfig::default()).unwrap();
+    let daemon = Daemon::new(live_roots, factory, clock, test_daemon_config()).unwrap();
     let err = daemon.start(Some(live_path.clone())).err().unwrap();
     assert_eq!(err.code, stage_core::error::ErrorCode::DaemonBusy);
     assert!(UnixStream::connect(&live_path).is_ok());
@@ -2008,7 +2081,7 @@ fn socket_bind_revalidates_parent_chain_and_leaves_stale_socket_untouched() {
         roots.clone(),
         factory.clone(),
         clock.clone(),
-        DaemonConfig::default(),
+        test_daemon_config(),
     )
     .unwrap();
     let err = daemon
@@ -2034,7 +2107,7 @@ fn socket_bind_revalidates_parent_chain_and_leaves_stale_socket_untouched() {
     create_private_dir(&fresh_roots.runtime_root);
     fs::set_permissions(&fresh_roots.runtime_root, fs::Permissions::from_mode(0o775)).unwrap();
     let fresh_socket = fresh_roots.runtime_root.join("control.sock");
-    let daemon = Daemon::new(fresh_roots, factory, clock, DaemonConfig::default()).unwrap();
+    let daemon = Daemon::new(fresh_roots, factory, clock, test_daemon_config()).unwrap();
     let err = daemon
         .start(Some(fresh_socket.clone()))
         .err()
@@ -2089,7 +2162,7 @@ fn interrupted_mutation_intent_is_resolved_to_terminal_failure_on_startup() {
         .unwrap();
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let (factory, _platforms) = factory_for_modes(&[ModeId::Shadow, ModeId::Twin, ModeId::Bare]);
-    let daemon = Daemon::new(roots.clone(), factory, clock, DaemonConfig::default()).unwrap();
+    let daemon = Daemon::new(roots.clone(), factory, clock, test_daemon_config()).unwrap();
     let running = daemon.start(None).unwrap();
     let socket = running.socket_path().to_path_buf();
     let journal = Journal::new(roots.journal_path());
@@ -2337,7 +2410,7 @@ fn each_interrupted_pending_operation_recovers_its_own_envelope() {
     }
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let (factory, _platforms) = factory_for_modes(&[ModeId::Shadow, ModeId::Twin, ModeId::Bare]);
-    let daemon = Daemon::new(roots.clone(), factory, clock, DaemonConfig::default()).unwrap();
+    let daemon = Daemon::new(roots.clone(), factory, clock, test_daemon_config()).unwrap();
     let running = daemon.start(None).unwrap();
     let socket = running.socket_path().to_path_buf();
     assert!(Journal::new(roots.journal_path())
@@ -2867,4 +2940,626 @@ fn health_and_doctor_probe_viewer_fail_closed_and_surface_journal_errors() {
     assert_eq!(doctor["ok"], false, "{doctor}");
     let journal_check = doctor_check(&doctor, "journal.state");
     assert_eq!(journal_check["status"], "fail", "{journal_check}");
+}
+
+#[test]
+fn health_snapshot_refreshes_on_cadence_in_single_file() {
+    let _watchdog = stage_test_support::test_watchdog!();
+    fn collect_health_files(root: &Path, out: &mut Vec<PathBuf>) {
+        let Ok(entries) = fs::read_dir(root) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                collect_health_files(&path, out);
+            } else if path.file_name().and_then(|name| name.to_str()) == Some("health.json") {
+                out.push(path);
+            }
+        }
+    }
+
+    let (h, _fake) = start_manual_cadence_harness("health-cadence");
+    let health_path = h.roots.state_root.join("health.json");
+    assert!(health_path.is_file());
+    let sentinel = "{\"status\":\"cadence-sentinel\"}";
+    fs::write(&health_path, sentinel).unwrap();
+    // The cadence is driven deterministically: one tick rewrites the snapshot.
+    h.inner().health_cadence_tick().unwrap();
+    let refreshed = fs::read_to_string(&health_path).unwrap();
+    assert_ne!(refreshed, sentinel, "cadence tick must rewrite health.json");
+    let value: Value = serde_json::from_str(&refreshed).unwrap();
+    assert_eq!(value["status"], "ok", "{value}");
+    assert_eq!(value["backend"]["kind"], "fake");
+    assert_eq!(value["schema_version"], 1);
+    let mut files = Vec::new();
+    collect_health_files(&h.root, &mut files);
+    assert_eq!(files.len(), 1, "expected one health.json, found {files:?}");
+    assert_eq!(
+        fs::canonicalize(&files[0]).unwrap(),
+        fs::canonicalize(&health_path).unwrap()
+    );
+    let rpc = call(
+        &h.socket,
+        json!({"op": "daemon.health", "id": "health-single", "params": {}}),
+    );
+    assert_eq!(rpc["ok"], true, "{rpc}");
+    assert_eq!(rpc["result"]["status"], "ok", "{rpc}");
+    let mut files_after = Vec::new();
+    collect_health_files(&h.root, &mut files_after);
+    assert_eq!(files_after.len(), 1, "{files_after:?}");
+}
+
+#[test]
+fn health_does_not_claim_ok_when_runtime_locks_are_unreadable() {
+    let _watchdog = stage_test_support::test_watchdog!();
+    let h = start_harness("health-runtime-lock-unreadable");
+    let locks = h.roots.runtime_root.join("locks");
+    private_dirs(&locks).unwrap();
+    let lock_path = locks.join("stage-demo.lock");
+    fs::write(
+        &lock_path,
+        r#"{"schema_version":1,"name":"stage-demo","owner":"owner:op","op_id":"op-1","pid":1,"acquired_at_unix":1}"#,
+    )
+    .unwrap();
+    fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o000)).unwrap();
+    let health = call(
+        &h.socket,
+        json!({"op": "daemon.health", "id": "health-unreadable-lock", "params": {}}),
+    );
+    let status = health["result"]["status"].as_str().unwrap_or("");
+    assert_ne!(status, "ok", "{health}");
+    assert!(
+        health["result"]["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|check| {
+                let text = serde_json::to_string(check).unwrap_or_default();
+                text.contains("<TMP>")
+                    && text.contains("runtime lock")
+                    && (check["status"] == "fail" || check["status"] == "not_checked")
+            }),
+        "{health}"
+    );
+    let doctor = call(
+        &h.socket,
+        json!({"op": "doctor.run", "id": "doctor-unreadable-lock", "params": {"offline": true}}),
+    );
+    fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600)).unwrap();
+    // Doctor check inspection must expose the same path-aware lock failure (redacted at the
+    // daemon API boundary like every other response).
+    assert_eq!(doctor["ok"], false, "{doctor}");
+    let doctor_text = serde_json::to_string(&doctor).unwrap_or_default();
+    assert!(doctor_text.contains("<TMP>"), "{doctor}");
+    assert!(
+        !doctor_text.contains(&locks.to_string_lossy().into_owned()),
+        "{doctor}"
+    );
+}
+
+#[test]
+fn health_doctor_responses_and_persisted_health_are_redacted_at_api_boundary() {
+    let _watchdog = stage_test_support::test_watchdog!();
+    let root_guard = temp_root("health-redaction");
+    let root = root_guard.path().to_path_buf();
+    let roots = EngineRoots::under(&root);
+    let redactor = Redactor::for_single_user("local-user", &root.to_string_lossy())
+        .unwrap()
+        .with_accounts(
+            vec![format!("/Users/{}", "fixture-account")],
+            vec![String::from("fixture-account")],
+        )
+        .with_known_secrets(&[String::from("zebra-quartz-7788")]);
+    let config = DaemonConfig {
+        redactor: Some(redactor),
+        ..test_daemon_config()
+    };
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let (factory, platforms) = factory_for_modes(&[ModeId::Twin]);
+    let daemon = Daemon::new(roots.clone(), factory, clock, config).unwrap();
+    let running = daemon.start(None).unwrap();
+    let socket = running.socket_path().to_path_buf();
+    let h = Harness {
+        root,
+        roots: roots.clone(),
+        running: Some(running),
+        socket,
+        platforms,
+        _root_guard: root_guard,
+    };
+    let stages = h.roots.state_root.join("stages");
+    private_dirs(&stages).unwrap();
+    fs::write(
+        stages.join("demo.json"),
+        serde_json::to_string(&json!({
+            "schema_version": 1,
+            "stage": "demo",
+            "state": "up",
+            "epoch": 1,
+            "active_op": null,
+            "viewer": {
+                "generation": 1,
+                "owner_pid": null,
+                "connected_since": 1_790_000_000u64,
+                "capture_ok": true
+            },
+            "last_error": {
+                "code": "host.io_error",
+                "step": "probe",
+                "message": "fixture-account zebra-quartz-7788",
+                "retryable": false
+            },
+            "updated_at_unix": 1_790_000_000u64
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let lease_path = roots.host_lease_path();
+    if let Some(parent) = lease_path.parent() {
+        private_dirs(parent).unwrap();
+    }
+    fs::write(
+        &lease_path,
+        serde_json::to_string(&json!({
+            "schema_version": 1,
+            "owner": "fixture-account",
+            "op_id": "op-zebra-quartz-7788",
+            "stage": "demo",
+            "scope": "host",
+            "reason": "fixture-account zebra-quartz-7788",
+            "pid": 4242,
+            "acquired_at_unix": 1_790_000_000u64,
+            "expires_at_unix": 1_790_000_600u64
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let locks = h.roots.runtime_root.join("locks");
+    private_dirs(&locks).unwrap();
+    fs::write(
+        locks.join("stage-fixture-account-zebra-quartz-7788.lock"),
+        serde_json::to_string(&json!({
+            "schema_version": 1,
+            "name": "stage-fixture-account-zebra-quartz-7788",
+            "owner": "fixture-account",
+            "op_id": "op-zebra-quartz-7788",
+            "pid": 4242,
+            "acquired_at_unix": 1_790_000_000u64
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let root_text = h.root.to_string_lossy().into_owned();
+    let forbidden = [root_text.as_str(), "fixture-account", "zebra-quartz-7788"];
+    let health = call(
+        &h.socket,
+        json!({"op": "daemon.health", "id": "health-redacted", "params": {}}),
+    );
+    assert_eq!(health["ok"], true, "{health}");
+    let health_text = serde_json::to_string(&health).unwrap();
+    for needle in forbidden {
+        assert!(
+            !health_text.contains(needle),
+            "health response leaked {needle}: {health_text}"
+        );
+    }
+    assert!(health_text.contains("<HOME>"), "{health_text}");
+    assert!(health_text.contains("<USER>"), "{health_text}");
+    assert!(health_text.contains("<REDACTED>"), "{health_text}");
+    let persisted = fs::read_to_string(h.roots.state_root.join("health.json")).unwrap();
+    for needle in forbidden {
+        assert!(
+            !persisted.contains(needle),
+            "persisted health leaked {needle}: {persisted}"
+        );
+    }
+    assert!(persisted.contains("<HOME>"), "{persisted}");
+    assert!(persisted.contains("<USER>"), "{persisted}");
+    assert!(persisted.contains("<REDACTED>"), "{persisted}");
+    let doctor = call(
+        &h.socket,
+        json!({"op": "doctor", "id": "doctor-redacted", "params": {"offline": true}}),
+    );
+    let doctor_text = serde_json::to_string(&doctor).unwrap();
+    for needle in forbidden {
+        assert!(
+            !doctor_text.contains(needle),
+            "doctor response leaked {needle}: {doctor_text}"
+        );
+    }
+    assert!(doctor_text.contains("<HOME>"), "{doctor_text}");
+    assert!(doctor_text.contains("<USER>"), "{doctor_text}");
+    assert!(doctor_text.contains("<REDACTED>"), "{doctor_text}");
+}
+
+fn read_health(h: &Harness) -> Value {
+    let text = fs::read_to_string(h.roots.state_root.join("health.json")).unwrap();
+    serde_json::from_str(&text).unwrap()
+}
+
+/// Harness with a manual clock and a cadence long enough that the background thread never
+/// runs during a test; every cadence step is driven through `health_cadence_tick`.
+fn start_manual_cadence_harness(name: &str) -> (Harness, Arc<stage_testkit::FakeClock>) {
+    start_manual_cadence_harness_with(name, |_| {})
+}
+
+fn start_manual_cadence_harness_with(
+    name: &str,
+    prepare: impl FnOnce(&EngineRoots),
+) -> (Harness, Arc<stage_testkit::FakeClock>) {
+    let root_guard = temp_root(name);
+    let root = root_guard.path().to_path_buf();
+    let roots = EngineRoots::under(&root);
+    prepare(&roots);
+    stage_testkit::assert_short_socket_path(&roots.runtime_root.join("control.sock"));
+    let fake = Arc::new(stage_testkit::FakeClock::new(1_800_000_000));
+    let clock: Arc<dyn Clock> = fake.clone();
+    let config = DaemonConfig {
+        health_refresh_ms: 60_000,
+        evidence_rescan_ms: 120_000,
+        ..test_daemon_config()
+    };
+    let (factory, platforms) = factory_for_modes(&[ModeId::Twin]);
+    let daemon = Daemon::new(roots.clone(), factory, clock, config).unwrap();
+    let running = daemon.start(None).unwrap();
+    let socket = running.socket_path().to_path_buf();
+    (
+        Harness {
+            root,
+            roots,
+            running: Some(running),
+            socket,
+            platforms,
+            _root_guard: root_guard,
+        },
+        fake,
+    )
+}
+
+#[test]
+fn health_cadence_is_o1_for_evidence_and_rescans_only_on_the_slow_interval() {
+    let _watchdog = stage_test_support::test_watchdog!();
+    let (h, fake) = start_manual_cadence_harness_with("hscale", |roots| {
+        let scratch = roots.evidence_root.join("scratch");
+        private_dirs(&scratch).unwrap();
+        for index in 0..1000u32 {
+            fs::write(scratch.join(format!("item-{index:04}")), b"x").unwrap();
+        }
+    });
+    let inner = h.inner();
+    let scans_at_start = inner.evidence_scan_count.load(Ordering::SeqCst);
+    for _ in 0..25 {
+        fake.advance_ms(1_000);
+        inner.health_cadence_tick().unwrap();
+    }
+    assert_eq!(
+        inner.evidence_scan_count.load(Ordering::SeqCst),
+        scans_at_start,
+        "cadence ticks inside the slow interval must not rescan evidence"
+    );
+    // The slower validated interval triggers exactly one rescan.
+    fake.advance_ms(120_000);
+    inner.health_cadence_tick().unwrap();
+    assert_eq!(
+        inner.evidence_scan_count.load(Ordering::SeqCst),
+        scans_at_start + 1
+    );
+    inner.health_cadence_tick().unwrap();
+    assert_eq!(
+        inner.evidence_scan_count.load(Ordering::SeqCst),
+        scans_at_start + 1
+    );
+}
+
+#[test]
+fn health_cadence_observes_in_place_runtime_lock_chmod_as_unhealthy() {
+    let _watchdog = stage_test_support::test_watchdog!();
+    let (h, _fake) = start_manual_cadence_harness("health-lock-chmod");
+    let inner = h.inner();
+    let locks = h.roots.runtime_root.join("locks");
+    private_dirs(&locks).unwrap();
+    let lock_path = locks.join("stage-chmod.lock");
+    fs::write(
+        &lock_path,
+        r#"{"schema_version":1,"name":"stage-chmod","owner":"owner:op","op_id":"op-1","pid":1,"acquired_at_unix":1}"#,
+    )
+    .unwrap();
+    // Hold the OS lock so the file is a live, healthy lock; liveness is flock only.
+    let held = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .unwrap();
+    held.try_lock().unwrap();
+    inner.health_cadence_tick().unwrap();
+    assert_eq!(read_health(&h)["status"], "ok");
+    // In-place change: no directory entry is added or removed.
+    fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o000)).unwrap();
+    inner.health_cadence_tick().unwrap();
+    let unhealthy = read_health(&h);
+    fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600)).unwrap();
+    held.unlock().unwrap();
+    assert_eq!(unhealthy["status"], "unhealthy", "{unhealthy}");
+    assert_eq!(unhealthy["locks_ok"], false, "{unhealthy}");
+    assert!(
+        serde_json::to_string(&unhealthy)
+            .unwrap()
+            .contains("runtime lock"),
+        "{unhealthy}"
+    );
+}
+
+#[test]
+fn health_refresh_failure_persists_unhealthy_record_with_reason() {
+    let _watchdog = stage_test_support::test_watchdog!();
+    let (h, _fake) = start_manual_cadence_harness("health-refresh-failure");
+    let inner = h.inner();
+    inner.health_cadence_tick().unwrap();
+    assert_eq!(read_health(&h)["status"], "ok");
+    let stages = h.roots.state_root.join("stages");
+    private_dirs(&stages).unwrap();
+    fs::write(stages.join("demo.json"), "not valid json").unwrap();
+    let error = inner.health_cadence_tick().unwrap_err();
+    let unhealthy = read_health(&h);
+    assert_eq!(unhealthy["status"], "unhealthy", "{unhealthy}");
+    assert_eq!(
+        unhealthy["refresh_error"]["code"],
+        error.code.as_str(),
+        "{unhealthy}"
+    );
+    assert!(
+        unhealthy["reason"].as_str().unwrap().contains("corrupt"),
+        "{unhealthy}"
+    );
+    let check = unhealthy["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|check| check["id"] == "daemon.health")
+        .expect("health failure check");
+    assert_eq!(check["status"], "fail", "{unhealthy}");
+    assert_eq!(unhealthy["stale_after_ms"], 120_000, "{unhealthy}");
+    fs::remove_file(stages.join("demo.json")).unwrap();
+    inner.health_cadence_tick().unwrap();
+    assert_eq!(read_health(&h)["status"], "ok");
+}
+
+#[test]
+fn external_evidence_tamper_surfaces_on_deep_health_not_between_rescans() {
+    let _watchdog = stage_test_support::test_watchdog!();
+    let (h, fake) = start_manual_cadence_harness("health-full-rescan");
+    let inner = h.inner();
+    inner.health_cadence_tick().unwrap();
+    let scratch = h.roots.evidence_root.join("scratch-external");
+    fs::write(&scratch, b"x").unwrap();
+    fs::set_permissions(&scratch, fs::Permissions::from_mode(0o000)).unwrap();
+    fake.advance_ms(1_000);
+    inner.health_cadence_tick().unwrap();
+    assert_eq!(
+        read_health(&h)["status"],
+        "ok",
+        "tamper is detected on the slow rescan, not every cadence"
+    );
+    fake.advance_ms(120_000);
+    inner.health_cadence_tick().unwrap();
+    let unhealthy = read_health(&h);
+    fs::set_permissions(&scratch, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(unhealthy["status"], "unhealthy", "{unhealthy}");
+    let check = unhealthy["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|check| check["id"] == "evidence")
+        .expect("evidence check");
+    assert_eq!(check["status"], "fail", "{unhealthy}");
+    assert!(
+        check["details"]["invalid"]
+            .as_array()
+            .is_some_and(|items| !items.is_empty()),
+        "{unhealthy}"
+    );
+    // `deep` forces the rescan immediately.
+    let healed = inner.refresh_health_snapshot_deep(true).unwrap();
+    assert_eq!(healed["status"], "ok", "{healed}");
+}
+
+#[test]
+fn invalid_health_intervals_are_rejected() {
+    let _watchdog = stage_test_support::test_watchdog!();
+    let root_guard = temp_root("health-bad-interval");
+    let roots = EngineRoots::under(root_guard.path());
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let (factory, _platforms) = factory_for_modes(&[ModeId::Twin]);
+    let config = DaemonConfig {
+        health_refresh_ms: 5_000,
+        evidence_rescan_ms: 1_000,
+        ..test_daemon_config()
+    };
+    let result = Daemon::new(roots, factory, clock, config);
+    let error = result
+        .err()
+        .expect("rescan interval below cadence must be rejected");
+    assert_eq!(error.code, stage_core::error::ErrorCode::ConfigUsageInvalid);
+}
+
+fn private_dirs(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)
+}
+
+fn inventory_of(h: &Harness) -> staged::daemon::EvidenceInventory {
+    serde_json::from_str(
+        &fs::read_to_string(h.roots.state_root.join("evidence-inventory.json")).unwrap(),
+    )
+    .unwrap()
+}
+
+fn restart(h: &mut Harness, clock: Arc<dyn Clock>) {
+    h.running.take().unwrap().stop();
+    let config = DaemonConfig {
+        health_refresh_ms: 60_000,
+        evidence_rescan_ms: 120_000,
+        ..test_daemon_config()
+    };
+    let (factory, platforms) = factory_for_modes(&[ModeId::Twin]);
+    let daemon = Daemon::new(h.roots.clone(), factory, clock, config).unwrap();
+    let running = daemon.start(None).unwrap();
+    h.socket = running.socket_path().to_path_buf();
+    h.running = Some(running);
+    h.platforms = platforms;
+}
+
+#[test]
+fn inventory_deltas_do_not_rescan_and_cost_is_independent_of_bundle_count() {
+    let _watchdog = stage_test_support::test_watchdog!();
+    let (h, _fake) = start_manual_cadence_harness_with("inv-delta", |roots| {
+        for index in 0..10_000u32 {
+            let dir = roots
+                .evidence_root
+                .join(format!("runs/twin/bulk-{index:05}"));
+            private_dirs(&dir).unwrap();
+        }
+    });
+    let inner = h.inner();
+    let before = inventory_of(&h);
+    assert_eq!(before.bundles, 10_000, "{before:?}");
+    let scans = inner.evidence_scan_count.load(Ordering::SeqCst);
+    // One new bundle, one pin-file write and one export-sized file: three tracked deltas.
+    let bundle = h.roots.evidence_root.join("runs/twin/bulk-new");
+    private_dirs(&bundle).unwrap();
+    fs::write(bundle.join("run.json"), b"{}").unwrap();
+    inner.note_bundle_dir(&bundle);
+    let pins = h.roots.evidence_root.join("pins.json");
+    let pins_before = staged::daemon::DaemonInner::evidence_file_len(&pins);
+    fs::write(&pins, b"{\"pins\":[]}").unwrap();
+    inner.note_file_changed(&pins, pins_before);
+    let after = inventory_of(&h);
+    assert_eq!(after.bundles, 10_001);
+    assert_eq!(after.twin, 10_001);
+    assert!(after.bytes >= before.bytes + 11, "{after:?} vs {before:?}");
+    assert!(after.generation >= before.generation + 2);
+    assert_eq!(
+        inner.evidence_scan_count.load(Ordering::SeqCst),
+        scans,
+        "tracked mutations must not scan the evidence tree"
+    );
+    for _ in 0..5 {
+        inner.health_cadence_tick().unwrap();
+    }
+    assert_eq!(inner.evidence_scan_count.load(Ordering::SeqCst), scans);
+}
+
+#[test]
+fn untracked_mutation_marks_dirty_and_exactly_one_serialized_rescan_clears_it() {
+    let _watchdog = stage_test_support::test_watchdog!();
+    let (h, _fake) = start_manual_cadence_harness("inv-dirty");
+    let inner = h.inner();
+    let scans = inner.evidence_scan_count.load(Ordering::SeqCst);
+    inner.note_evidence_mutated();
+    assert!(inventory_of(&h).dirty);
+    inner.health_cadence_tick().unwrap();
+    assert_eq!(inner.evidence_scan_count.load(Ordering::SeqCst), scans + 1);
+    assert!(!inventory_of(&h).dirty);
+    inner.health_cadence_tick().unwrap();
+    assert_eq!(inner.evidence_scan_count.load(Ordering::SeqCst), scans + 1);
+}
+
+#[test]
+fn health_does_not_report_ok_evidence_while_the_inventory_is_dirty() {
+    let _watchdog = stage_test_support::test_watchdog!();
+    let (h, _fake) = start_manual_cadence_harness("inv-dirty-health");
+    let inner = h.inner();
+    let evidence_check = |health: &Value| -> Value {
+        health["result"]["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|check| check["id"] == "evidence")
+            .unwrap_or_else(|| panic!("no evidence check: {health}"))
+            .clone()
+    };
+    let clean = call(
+        &h.socket,
+        json!({"op": "daemon.health", "id": "h-clean", "params": {}}),
+    );
+    assert_eq!(evidence_check(&clean)["status"], "pass", "{clean}");
+    inner.note_evidence_mutated();
+    let dirty = call(
+        &h.socket,
+        json!({"op": "daemon.health", "id": "h-dirty", "params": {}}),
+    );
+    assert_ne!(
+        evidence_check(&dirty)["status"],
+        "pass",
+        "counts may be stale while a rescan is pending: {dirty}"
+    );
+    assert_eq!(evidence_check(&dirty)["status"], "warn", "{dirty}");
+    inner.health_cadence_tick().unwrap();
+    let rescanned = call(
+        &h.socket,
+        json!({"op": "daemon.health", "id": "h-rescanned", "params": {}}),
+    );
+    assert_eq!(evidence_check(&rescanned)["status"], "pass", "{rescanned}");
+    assert_eq!(rescanned["result"]["status"], "ok", "{rescanned}");
+}
+
+#[test]
+fn a_dirty_inventory_is_rescanned_on_every_next_cadence_tick() {
+    let _watchdog = stage_test_support::test_watchdog!();
+    let (h, _fake) = start_manual_cadence_harness("inv-dirty-every-tick");
+    let inner = h.inner();
+    for round in 0..3u64 {
+        let scans = inner.evidence_scan_count.load(Ordering::SeqCst);
+        inner.note_evidence_mutated();
+        assert!(inventory_of(&h).dirty, "round {round}");
+        inner.health_cadence_tick().unwrap();
+        assert_eq!(
+            inner.evidence_scan_count.load(Ordering::SeqCst),
+            scans + 1,
+            "round {round}: a dirty inventory must be rescanned by the very next tick"
+        );
+        assert!(
+            !inventory_of(&h).dirty,
+            "round {round}: warn cannot persist"
+        );
+    }
+}
+
+#[test]
+fn persisted_inventory_is_loaded_on_restart_only_when_it_still_matches() {
+    let _watchdog = stage_test_support::test_watchdog!();
+    let (mut h, fake) = start_manual_cadence_harness_with("inv-restart", |roots| {
+        private_dirs(&roots.evidence_root.join("runs/twin/placeholder")).unwrap();
+    });
+    let first = inventory_of(&h);
+    assert_eq!(first.bundles, 1);
+    let clock: Arc<dyn Clock> = fake.clone();
+    restart(&mut h, clock.clone());
+    assert_eq!(
+        h.inner().evidence_scan_count.load(Ordering::SeqCst),
+        0,
+        "a valid persisted inventory must be loaded, not rescanned"
+    );
+    assert_eq!(inventory_of(&h).bundles, 1);
+    // The tree changed behind the daemon's back: the counts disagree, so rescan.
+    h.running.take().unwrap().stop();
+    private_dirs(&h.roots.evidence_root.join("runs/twin/sneaked-in")).unwrap();
+    // restart() stops `running`, so put a stopped daemon's slot back first.
+    let config = DaemonConfig {
+        health_refresh_ms: 60_000,
+        evidence_rescan_ms: 120_000,
+        ..test_daemon_config()
+    };
+    let (factory, platforms) = factory_for_modes(&[ModeId::Twin]);
+    let daemon = Daemon::new(h.roots.clone(), factory, clock, config).unwrap();
+    let running = daemon.start(None).unwrap();
+    h.socket = running.socket_path().to_path_buf();
+    h.running = Some(running);
+    h.platforms = platforms;
+    assert_eq!(h.inner().evidence_scan_count.load(Ordering::SeqCst), 1);
+    assert_eq!(inventory_of(&h).bundles, 2);
 }

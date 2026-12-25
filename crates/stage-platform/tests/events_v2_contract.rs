@@ -16,6 +16,10 @@ use std::fs;
 use std::path::Path;
 use std::time::Duration;
 
+fn redactor_fixture() -> stage_core::redact::Redactor {
+    stage_core::redact::Redactor::for_single_user("stage-test", "/tmp/stage-test-home").unwrap()
+}
+
 fn temp_root(_name: &str) -> stage_test_support::ShortTempRoot {
     stage_test_support::short_temp_root().unwrap()
 }
@@ -41,7 +45,7 @@ fn cleanup(root: &Path) {
 #[test]
 fn append_assigns_monotonic_seq_persists_durably_and_replays_with_cursors() {
     let root = temp_root("replay");
-    let log = EventLog::new(&root);
+    let log = EventLog::new(&root, redactor_fixture());
     let events = [
         log.append(event("lease.acquired", EventCategoryV2::Lease, 0), 1000)
             .unwrap(),
@@ -112,7 +116,7 @@ fn rotation_retains_floor_and_rejects_expired_cursors_with_fresh_cursor() {
         max_archives: 1,
         ..EventLogConfig::default()
     };
-    let log = EventLog::with_config(&root, config);
+    let log = EventLog::with_config(&root, config, redactor_fixture());
     for index in 0..8 {
         let mut item = event("test.finished", EventCategoryV2::Run, index);
         item.data = json!({"padding": "x".repeat(80)});
@@ -159,7 +163,7 @@ fn rotation_retains_floor_and_rejects_expired_cursors_with_fresh_cursor() {
 #[test]
 fn torn_tail_is_preserved_and_recovered_with_marker() {
     let root = temp_root("torn");
-    let log = EventLog::new(&root);
+    let log = EventLog::new(&root, redactor_fixture());
     log.append(event("stage.transitioned", EventCategoryV2::Stage, 0), 1000)
         .unwrap();
     let path = root.join("events.jsonl");
@@ -207,6 +211,7 @@ fn subscription_replays_then_streams_live_events_with_heartbeat_end_and_overflow
             subscriber_queue_frames: 1,
             ..EventLogConfig::default()
         },
+        redactor_fixture(),
     );
     log.append(event("run.started", EventCategoryV2::Run, 0), 1000)
         .unwrap();
@@ -243,7 +248,7 @@ fn subscription_replays_then_streams_live_events_with_heartbeat_end_and_overflow
 #[test]
 fn malformed_complete_lines_are_errors_not_silently_skipped() {
     let root = temp_root("malformed");
-    let log = EventLog::new(&root);
+    let log = EventLog::new(&root, redactor_fixture());
     log.append(event("run.started", EventCategoryV2::Run, 0), 1000)
         .unwrap();
     let path = root.join("events.jsonl");
@@ -270,7 +275,7 @@ fn archives_prune_on_age_and_archive_budget_without_losing_floor() {
         archive_retention_secs: 10,
         subscriber_queue_frames: 2,
     };
-    let log = EventLog::with_config(&root, config);
+    let log = EventLog::with_config(&root, config, redactor_fixture());
     for index in 0..3 {
         let mut item = event("test.finished", EventCategoryV2::Run, index);
         item.ts_unix = 0;
@@ -317,6 +322,7 @@ fn archives_prune_on_age_and_archive_budget_without_losing_floor() {
             archive_retention_secs: 3600,
             subscriber_queue_frames: 2,
         },
+        redactor_fixture(),
     );
     for index in 0..5 {
         let mut item = event("test.finished", EventCategoryV2::Run, index);
@@ -394,7 +400,7 @@ fn strict_v2_parsing_rejects_every_malformed_line_shape() {
 
     for (name, value) in cases {
         let root = temp_root(&format!("malformed-{name}"));
-        let log = EventLog::new(&root);
+        let log = EventLog::new(&root, redactor_fixture());
         log.append(event("run.started", EventCategoryV2::Run, 0), 1000)
             .unwrap();
         let path = root.join("events.jsonl");
@@ -406,7 +412,7 @@ fn strict_v2_parsing_rejects_every_malformed_line_shape() {
             text.push('\n');
         }
         fs::write(&path, text).unwrap();
-        let reopened = EventLog::new(&root);
+        let reopened = EventLog::new(&root, redactor_fixture());
         let read_error = reopened
             .read_after(None, &EventFilter::default(), None, 200)
             .expect_err(name);
@@ -435,7 +441,7 @@ fn active_tail_recovers_next_seq_without_state_file_and_appends_do_not_rewrite_s
         max_archives: 8,
         ..EventLogConfig::default()
     };
-    let log = EventLog::with_config(&root, config);
+    let log = EventLog::with_config(&root, config, redactor_fixture());
     for index in 0..5 {
         log.append(event("run.started", EventCategoryV2::Run, 0), 1000 + index)
             .unwrap();
@@ -454,7 +460,7 @@ fn active_tail_recovers_next_seq_without_state_file_and_appends_do_not_rewrite_s
     if state_path.exists() {
         fs::remove_file(&state_path).unwrap();
     }
-    let reopened = EventLog::with_config(&root, config);
+    let reopened = EventLog::with_config(&root, config, redactor_fixture());
     let next = reopened
         .append(event("run.finalized", EventCategoryV2::Run, 0), 2000)
         .unwrap();
@@ -485,7 +491,7 @@ fn corrupt_middle_line(path: &Path) {
 #[test]
 fn middle_line_corruption_is_detected_on_load_read_append_and_validate() {
     let root = temp_root("middle-active");
-    let log = EventLog::new(&root);
+    let log = EventLog::new(&root, redactor_fixture());
     for index in 0..4 {
         log.append(
             event("run.started", EventCategoryV2::Run, index),
@@ -495,7 +501,7 @@ fn middle_line_corruption_is_detected_on_load_read_append_and_validate() {
     }
     let active = root.join("events.jsonl");
     corrupt_middle_line(&active);
-    let fresh = EventLog::new(&root);
+    let fresh = EventLog::new(&root, redactor_fixture());
     let read_error = fresh
         .read_after(None, &EventFilter::default(), None, 200)
         .expect_err("middle active corruption must fail first read");
@@ -517,7 +523,7 @@ fn middle_line_corruption_is_detected_on_load_read_append_and_validate() {
         archive_retention_secs: 100_000,
         subscriber_queue_frames: 4,
     };
-    let log = EventLog::with_config(&root, config);
+    let log = EventLog::with_config(&root, config, redactor_fixture());
     let mut found = None;
     for index in 0..20u64 {
         let mut item = event("run.finished", EventCategoryV2::Run, index);
@@ -539,7 +545,7 @@ fn middle_line_corruption_is_detected_on_load_read_append_and_validate() {
     }
     let archive = found.expect("expected an archive with a middle line");
     corrupt_middle_line(&archive);
-    let fresh = EventLog::with_config(&root, config);
+    let fresh = EventLog::with_config(&root, config, redactor_fixture());
     let read_error = fresh
         .read_after(None, &EventFilter::default(), None, 200)
         .expect_err("middle archive corruption must fail first read");
@@ -553,4 +559,204 @@ fn middle_line_corruption_is_detected_on_load_read_append_and_validate() {
         .expect_err("middle archive corruption must fail validation");
     assert_eq!(validate_error.code, ErrorCode::DaemonEventLogUnavailable);
     cleanup(&root);
+}
+
+#[test]
+fn prune_expired_raises_retained_floor_monotonically_and_keeps_seq_monotonic() {
+    let root = temp_root("prune-floor");
+    let config = EventLogConfig {
+        max_active_bytes: 3000,
+        max_archives: 8,
+        archive_retention_secs: 10,
+        subscriber_queue_frames: 4,
+    };
+    let log = EventLog::with_config(&root, config, redactor_fixture());
+    let mut last_seq = 0;
+    for index in 0..20u64 {
+        let mut item = event("run.finished", EventCategoryV2::Run, index);
+        item.ts_unix = 1000 + index;
+        item.data = json!({"padding": "x".repeat(120), "index": index});
+        let appended = log.append(item, 1000 + index).unwrap();
+        last_seq = appended.seq;
+    }
+    let before = log
+        .read_after(None, &EventFilter::default(), Some(1), 200)
+        .unwrap();
+    assert!(before.retained_from_seq > 1, "{before:?}");
+    let removed = log.prune_expired(1000 + 10_000).unwrap();
+    assert!(removed > 0, "expired archives must be pruned");
+    let after = log
+        .read_after(None, &EventFilter::default(), Some(1), 200)
+        .unwrap();
+    assert!(
+        after.retained_from_seq >= before.retained_from_seq,
+        "retention floor must be monotonic: before={} after={}",
+        before.retained_from_seq,
+        after.retained_from_seq
+    );
+    let expired = log
+        .read_after(Some(0), &EventFilter::default(), Some(1), 200)
+        .expect_err("cursor below retained floor must expire");
+    assert_eq!(expired.code, ErrorCode::EventsCursorExpired);
+    assert_eq!(
+        expired.details["retained_from_seq"].as_u64(),
+        Some(after.retained_from_seq)
+    );
+    let mut next = event("run.started", EventCategoryV2::Run, 0);
+    next.ts_unix = 20_000;
+    let appended = log.append(next, 20_000).unwrap();
+    assert!(appended.seq > last_seq);
+    assert_eq!(log.last_seq(), appended.seq);
+    let state_text = fs::read_to_string(root.join("events-state.json")).unwrap();
+    let state: Value = serde_json::from_str(&state_text).unwrap();
+    assert!(state["retained_from_seq"].as_u64().unwrap() >= after.retained_from_seq);
+    cleanup(&root);
+}
+
+#[test]
+fn append_redacts_paths_secrets_emails_and_tokens_at_write_time() {
+    let root = temp_root("redact-write");
+    let log = EventLog::new(&root, redactor_fixture());
+    let user_path = format!("/{}/{}", "Users", "alice");
+    let email = format!("{}@{}", "alice", "example.test");
+    let mut item = event("test.finished", EventCategoryV2::Run, 0);
+    item.message = format!(
+        "failed at {user_path}/secret with {email} Authorization: Bearer tok_SECRET123 password=hunter2 sk-live-CANARY999"
+    );
+    item.data = json!({
+        "note": format!("home {user_path}/private path /tmp/stage-canary/file"),
+        "api_key": "plain-secret",
+        "safe": "ok",
+    });
+    let stored = log.append(item, 2000).unwrap();
+    let page = log
+        .read_after(None, &EventFilter::default(), None, 200)
+        .unwrap();
+    let text = serde_json::to_string(&page.events).unwrap();
+    for forbidden in [
+        user_path.as_str(),
+        "/tmp/stage-canary",
+        email.as_str(),
+        "tok_SECRET123",
+        "hunter2",
+        "sk-live-CANARY999",
+        "plain-secret",
+    ] {
+        assert!(!text.contains(forbidden), "leaked {forbidden}: {text}");
+    }
+    assert!(text.contains("<REDACTED>"), "{text}");
+    assert_eq!(page.events[0].data["safe"], "ok");
+    // Event identity/sequence fields remain intact for cursor consumers.
+    assert_eq!(stored.seq, 1);
+    assert_eq!(stored.run_id.as_deref(), Some("run-test"));
+    cleanup(&root);
+}
+#[test]
+fn append_redacts_every_event_string_field_and_nested_sensitive_values() {
+    let root = temp_root("redact-fields");
+    let log = EventLog::new(&root, redactor_fixture());
+    let user_path = format!("/{}/{}", "Users", "alice");
+    let email = format!("{}@{}", "alice", "example.test");
+    let token = "sk-live-FIELD-CANARY999";
+    let mut item = EventV2::new(
+        10,
+        0,
+        token,
+        EventCategoryV2::Run,
+        format!("message {user_path} {email} password=hunter2"),
+    );
+    item.stage = Some(format!("stage {email}"));
+    item.mode = Some(format!("mode {token}"));
+    item.run_id = Some(format!("run {user_path}"));
+    item.test = Some(format!("test {email}"));
+    item.action = Some(String::from("action Authorization: Bearer tok_FIELD123"));
+    item.actor = Some(format!("actor {user_path}/secret sk-live-ACTOR999"));
+    item.severity = format!("severity {email}");
+    item.correlation_id = Some(format!("corr {user_path}"));
+    item.request_id = Some(String::from("req password=hunter2"));
+    item.backend = Some(stage_core::evidence_v2::BackendIdentity {
+        kind: format!("backend {token}"),
+        version: Some(format!("version {email}")),
+    });
+    item.data = json!({
+        "password": {"nested": ["deep-secret", {"further": "more-secret"}], "flag": true},
+        "api_key": [{"value": "nested-api-token"}, "second-token"],
+        "note": format!("{user_path}/private {email}"),
+    });
+    item.detail = Some(json!({
+        "credential": ["detail-secret", {"secret": "detail-nested-secret"}],
+        "safe": "ok"
+    }));
+    let stored = log.append(item, 2000).unwrap();
+    let page = log
+        .read_after(None, &EventFilter::default(), None, 200)
+        .unwrap();
+    let raw = fs::read_to_string(root.join("events.jsonl")).unwrap();
+    let serialized = serde_json::to_string(&page.events).unwrap();
+    for text in [&raw, &serialized] {
+        for forbidden in [
+            user_path.as_str(),
+            "/tmp/stage-canary",
+            email.as_str(),
+            "tok_FIELD123",
+            "tok_SECRET123",
+            "hunter2",
+            token,
+            "deep-secret",
+            "more-secret",
+            "nested-api-token",
+            "second-token",
+            "detail-secret",
+            "detail-nested-secret",
+            "sk-live-ACTOR999",
+        ] {
+            assert!(!text.contains(forbidden), "leaked {forbidden}: {text}");
+        }
+    }
+    assert_eq!(stored.seq, 1);
+    assert_eq!(page.events[0].data["password"]["nested"][0], "<REDACTED>");
+    assert_eq!(
+        page.events[0].data["password"]["nested"][1]["further"],
+        "<REDACTED>"
+    );
+    assert_eq!(page.events[0].data["password"]["flag"], true);
+    assert_eq!(page.events[0].data["api_key"][0]["value"], "<REDACTED>");
+    assert_eq!(page.events[0].data["api_key"][1], "<REDACTED>");
+    assert_eq!(
+        page.events[0].detail.as_ref().unwrap()["credential"][0],
+        "<REDACTED>"
+    );
+    assert_eq!(page.events[0].detail.as_ref().unwrap()["safe"], "ok");
+    cleanup(&root);
+}
+
+/// Reading the log never re-runs the redactor: events are scrubbed once at append, and
+/// served content is scrubbed at the response or subscription boundary, outside the log's
+/// lock. An out-of-band line is therefore returned exactly as stored.
+#[test]
+fn reading_the_log_returns_stored_events_without_rescrubbing() {
+    let root = temp_root("read-no-rescrub");
+    let log = EventLog::new(root.path(), redactor_fixture());
+    let first = log
+        .append(event("stage.up", EventCategoryV2::Stage, 1), 101)
+        .unwrap();
+    let mut raw = event("stage.note", EventCategoryV2::Stage, 2);
+    raw.schema_version = EVENT_SCHEMA_VERSION;
+    raw.seq = first.seq + 1;
+    raw.event_id = format!("evt-{}", raw.seq);
+    raw.message = String::from("stored /tmp/stage-test-home/notes.txt");
+    let mut line = serde_json::to_string(&raw).unwrap();
+    line.push('\n');
+    let path = root.path().join("events.jsonl");
+    let mut text = fs::read_to_string(&path).unwrap();
+    text.push_str(&line);
+    fs::write(&path, text).unwrap();
+    let page = log
+        .read_after(Some(first.seq), &EventFilter::default(), Some(10), 10)
+        .unwrap();
+    assert_eq!(page.events.len(), 1, "{:?}", page.events);
+    assert_eq!(
+        page.events[0].message, "stored /tmp/stage-test-home/notes.txt",
+        "a read must not re-scrub stored events"
+    );
 }

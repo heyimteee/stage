@@ -21,6 +21,7 @@ pub mod job;
 pub mod lease;
 pub mod lifecycle;
 pub mod mac;
+pub mod metrics;
 pub mod mode;
 pub mod observe;
 pub mod profile;

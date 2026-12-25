@@ -9,11 +9,11 @@ pattern = "osascript"
 count = 3
 
 [[finding]]
-path = "crates/stage/src/main.rs"
+path = "crates/stage/src/commands/lifecycle.rs"
 pattern = "loginwindow-logout-event"
 count = 1
 
 [[finding]]
-path = "crates/stage/src/main.rs"
+path = "crates/stage/src/commands/lifecycle.rs"
 pattern = "osascript"
 count = 3

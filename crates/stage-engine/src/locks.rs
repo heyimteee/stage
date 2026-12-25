@@ -1110,23 +1110,59 @@ impl Drop for StageLock {
 
 /// Inspect non-empty runtime stage/workspace lock metadata files. The OS flock on
 /// each lock file is the sole liveness source; holder metadata is informational.
-pub fn inspect_runtime_locks(runtime_root: &Path) -> Vec<RuntimeLockInspection> {
+/// Unreadable runtime lock directories or files are returned as errors with paths.
+pub fn inspect_runtime_locks(
+    runtime_root: &Path,
+) -> Result<Vec<RuntimeLockInspection>, StageError> {
     let locks_dir = runtime_root.join("locks");
-    let Ok(entries) = fs::read_dir(&locks_dir) else {
-        return Vec::new();
+    let entries = match fs::read_dir(&locks_dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => {
+            return Err(io_error(format!(
+                "read runtime locks directory {}: {error}",
+                locks_dir.display()
+            )))
+        }
     };
     let mut inspections = Vec::new();
-    for entry in entries.flatten() {
+    for entry in entries {
+        let entry = entry.map_err(|error| {
+            io_error(format!(
+                "read runtime locks directory {}: {error}",
+                locks_dir.display()
+            ))
+        })?;
         let path = entry.path();
         let file = entry.file_name().to_string_lossy().into_owned();
-        if !file.ends_with(".lock") || !path.is_file() {
+        if !file.ends_with(".lock") {
             continue;
         }
-        let text = fs::read_to_string(&path).unwrap_or_default();
+        let metadata = fs::symlink_metadata(&path)
+            .map_err(|error| io_error(format!("stat runtime lock {}: {error}", path.display())))?;
+        if metadata.file_type().is_symlink() {
+            return Err(io_error(format!(
+                "runtime lock {} is a symlink",
+                path.display()
+            )));
+        }
+        if !metadata.is_file() {
+            continue;
+        }
+        let text = match fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(io_error(format!(
+                    "read runtime lock {}: {error}",
+                    path.display()
+                )))
+            }
+        };
         if text.trim().is_empty() {
             continue;
         }
-        let holder = read_lock_holder_lenient(&path);
+        let holder = serde_json::from_str::<LockHolder>(&text).ok();
         let mut os_locked = false;
         let mut problem: Option<String> = None;
         let stale;
@@ -1145,14 +1181,18 @@ pub fn inspect_runtime_locks(runtime_root: &Path) -> Vec<RuntimeLockInspection> 
                     stale = false;
                 }
                 Err(TryLockError::Error(error)) => {
-                    stale = true;
-                    problem = Some(format!("probe lock claim: {error}"));
+                    return Err(io_error(format!(
+                        "probe runtime lock claim {}: {error}",
+                        path.display()
+                    )))
                 }
             },
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(error) => {
-                stale = true;
-                problem = Some(format!("open lock for inspection: {error}"));
+                return Err(io_error(format!(
+                    "open runtime lock {} for inspection: {error}",
+                    path.display()
+                )))
             }
         }
         inspections.push(RuntimeLockInspection {
@@ -1164,5 +1204,5 @@ pub fn inspect_runtime_locks(runtime_root: &Path) -> Vec<RuntimeLockInspection> 
         });
     }
     inspections.sort_by(|a, b| a.file.cmp(&b.file));
-    inspections
+    Ok(inspections)
 }

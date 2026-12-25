@@ -43,18 +43,29 @@ impl Diagnostic {
         } else {
             Phase::Validate
         };
+        // `/` is the whole document (file-level failures such as I/O): there is no field to
+        // point at, so neither the message nor the remediation names one.
+        let whole_document = self.pointer == "/";
         let remediation = Remediation::for_code(
             self.code,
-            format!(
-                "Fix the Stagefile field at {} and rerun validation.",
-                self.pointer
-            ),
+            if whole_document {
+                String::from("Fix the Stagefile (or its permissions) and rerun validation.")
+            } else {
+                format!(
+                    "Fix the Stagefile field at {} and rerun validation.",
+                    self.pointer
+                )
+            },
         )
         .do_not("weaken schema validation or silently ignore unknown fields");
         StageError::new(
             self.code,
             phase,
-            format!("{} ({})", self.message, self.pointer),
+            if whole_document {
+                self.message.clone()
+            } else {
+                format!("{} ({})", self.message, self.pointer)
+            },
         )
         .with_id(id)
         .with_ts(ts_unix_ms)

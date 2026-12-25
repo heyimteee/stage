@@ -160,18 +160,15 @@ impl ViewerTransport for RfbTransport {
                 self.viewer.key(keysym)
             }
             "input.combo" => {
-                let keys = action
-                    .get("keys")
-                    .and_then(serde_json::Value::as_array)
-                    .map(|items| {
-                        items
-                            .iter()
-                            .filter_map(serde_json::Value::as_str)
-                            .map(str::to_owned)
-                            .collect::<Vec<_>>()
-                            .join("+")
-                    })
-                    .unwrap_or_default();
+                let keys = match action.get("keys").and_then(serde_json::Value::as_array) {
+                    Some(items) => items
+                        .iter()
+                        .filter_map(serde_json::Value::as_str)
+                        .map(str::to_owned)
+                        .collect::<Vec<_>>()
+                        .join("+"),
+                    None => String::new(),
+                };
                 if keys.is_empty() {
                     return Err(ViewerTransportError::input(
                         "input.combo requires non-empty keys",

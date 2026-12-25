@@ -1,5 +1,13 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-#![allow(clippy::result_large_err)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "integration test fixtures unwrap installer plan and status outcomes"
+)]
+#![allow(
+    clippy::result_large_err,
+    reason = "installer contract fixtures surface StageError results directly"
+)]
 
 use std::path::{Path, PathBuf};
 use std::process::Command;

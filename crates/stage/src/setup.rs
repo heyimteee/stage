@@ -101,10 +101,10 @@ fn setup_account_inputs(
         })
         .unwrap_or_else(|| format!("golden-{profile}"));
     let labels = if disable_label.is_empty() {
-        config
-            .as_ref()
-            .map(|cfg| cfg.stage.prelogin_disable_labels.clone())
-            .unwrap_or_default()
+        match config.as_ref() {
+            Some(cfg) => cfg.stage.prelogin_disable_labels.clone(),
+            None => Vec::new(),
+        }
     } else {
         disable_label.clone()
     };
@@ -909,7 +909,7 @@ pub(crate) fn cmd_setup(cli: &Cli, action: &SetupCmd) -> i32 {
             print_envelope(cli, &envelope, |value| {
                 let kind = value["kind"].as_str().unwrap_or("setup");
                 let action = value["action"].as_str().unwrap_or("setup");
-                let steps = value["steps"].as_array().map(Vec::len).unwrap_or(0);
+                let steps = value["steps"].as_array().map_or(0, Vec::len);
                 format!("{kind} {action} plan: {steps} step(s)")
             })
         }
@@ -922,7 +922,12 @@ pub(crate) fn cmd_setup(cli: &Cli, action: &SetupCmd) -> i32 {
 
 #[cfg(test)]
 mod setup_tests {
-    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+    #![allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        reason = "setup test module unwraps fixture plans and temporary paths"
+    )]
 
     use super::*;
     use std::sync::Mutex;

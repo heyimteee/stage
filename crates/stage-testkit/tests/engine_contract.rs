@@ -10,6 +10,7 @@
 use serde_json::Value;
 use stage_core::evidence_v2::{verify_bundle, RunResult, TestStatus};
 use stage_core::mode::ModeId;
+use stage_core::redact::Redactor;
 use stage_core::stagefile::{LoadedStagefile, PlanOptions};
 use stage_engine::engine::{cleanup_step_names, Engine, TestRunRequest};
 use stage_engine::journal::Journal;
@@ -36,6 +37,10 @@ fn create_private_dir_all(path: impl AsRef<Path>) {
         fs::create_dir(&dir).unwrap();
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
     }
+}
+
+fn redactor_fixture() -> stage_core::redact::Redactor {
+    stage_core::redact::Redactor::for_single_user("stage-test", "/tmp/stage-test-home").unwrap()
 }
 
 fn temp_root(_name: &str) -> stage_test_support::ShortTempRoot {
@@ -2208,7 +2213,8 @@ fn concurrent_stage_test_runs_serialize_with_single_winner_and_clean_residuals()
     );
     let listed = stage_core::evidence_v2::list_bundles(&roots.evidence_root).unwrap();
     assert_eq!(listed.len(), 1);
-    assert!(listed[0].verified);
+    assert!(!listed[0].verified);
+    assert_eq!(listed[0].integrity, "not_checked");
     assert!(!roots.host_lease_path().exists());
     assert!(
         stage_engine::locks::StageLock::new(&roots.runtime_root, "demo")
@@ -3144,7 +3150,7 @@ fn crash_between_every_durable_write_recovers_and_replays_consistently() {
         );
         for summary in stage_core::evidence_v2::list_bundles(&roots.evidence_root).unwrap() {
             assert!(
-                summary.verified,
+                summary.error.is_none() && verify_bundle(&summary.path).is_ok(),
                 "unverifiable bundle left after crash at {boundary}: {summary:?}"
             );
         }
@@ -3781,14 +3787,16 @@ enum MatrixFamily {
     Lifecycle,
     MutationLedger,
     ApprovalsWal,
+    EvidenceOps,
 }
 
 impl MatrixFamily {
-    const ALL: [MatrixFamily; 4] = [
+    const ALL: [MatrixFamily; 5] = [
         MatrixFamily::RunRecovery,
         MatrixFamily::Lifecycle,
         MatrixFamily::MutationLedger,
         MatrixFamily::ApprovalsWal,
+        MatrixFamily::EvidenceOps,
     ];
 
     fn name(self) -> &'static str {
@@ -3797,6 +3805,7 @@ impl MatrixFamily {
             MatrixFamily::Lifecycle => "lifecycle",
             MatrixFamily::MutationLedger => "mutation_ledger",
             MatrixFamily::ApprovalsWal => "approvals_wal",
+            MatrixFamily::EvidenceOps => "evidence_ops",
         }
     }
 }
@@ -3819,6 +3828,13 @@ enum MatrixScenario {
     ViewerReattachTaint,
     MutationLedger,
     ApprovalsWal,
+    EvidencePin,
+    EvidencePrune,
+    EvidenceExport,
+    EvidenceImport,
+    DoctorBundle,
+    DaemonLogRotate,
+    MetricsState,
 }
 
 impl MatrixScenario {
@@ -3834,7 +3850,16 @@ impl MatrixScenario {
         MatrixScenario::RecoverySealedPending,
         MatrixScenario::CrashDuringRecovery,
     ];
-    const ALL: [MatrixScenario; 16] = [
+    const EVIDENCE_OPS: [MatrixScenario; 7] = [
+        MatrixScenario::EvidencePin,
+        MatrixScenario::EvidencePrune,
+        MatrixScenario::EvidenceExport,
+        MatrixScenario::EvidenceImport,
+        MatrixScenario::DoctorBundle,
+        MatrixScenario::DaemonLogRotate,
+        MatrixScenario::MetricsState,
+    ];
+    const ALL: [MatrixScenario; 23] = [
         MatrixScenario::Success,
         MatrixScenario::TestFail,
         MatrixScenario::CleanupFail,
@@ -3851,6 +3876,13 @@ impl MatrixScenario {
         MatrixScenario::ViewerReattachTaint,
         MatrixScenario::MutationLedger,
         MatrixScenario::ApprovalsWal,
+        MatrixScenario::EvidencePin,
+        MatrixScenario::EvidencePrune,
+        MatrixScenario::EvidenceExport,
+        MatrixScenario::EvidenceImport,
+        MatrixScenario::DoctorBundle,
+        MatrixScenario::DaemonLogRotate,
+        MatrixScenario::MetricsState,
     ];
     fn name(self) -> &'static str {
         match self {
@@ -3870,6 +3902,13 @@ impl MatrixScenario {
             MatrixScenario::ViewerReattachTaint => "viewer_reattach_taint",
             MatrixScenario::MutationLedger => "mutation_ledger",
             MatrixScenario::ApprovalsWal => "approvals_wal",
+            MatrixScenario::EvidencePin => "evidence_pin",
+            MatrixScenario::EvidencePrune => "evidence_prune",
+            MatrixScenario::EvidenceExport => "evidence_export",
+            MatrixScenario::EvidenceImport => "evidence_import",
+            MatrixScenario::DoctorBundle => "doctor_bundle",
+            MatrixScenario::DaemonLogRotate => "daemon_log_rotate",
+            MatrixScenario::MetricsState => "metrics_state",
         }
     }
     fn family(self) -> MatrixFamily {
@@ -3880,6 +3919,13 @@ impl MatrixScenario {
             | MatrixScenario::ViewerReattachTaint => MatrixFamily::Lifecycle,
             MatrixScenario::MutationLedger => MatrixFamily::MutationLedger,
             MatrixScenario::ApprovalsWal => MatrixFamily::ApprovalsWal,
+            MatrixScenario::EvidencePin
+            | MatrixScenario::EvidencePrune
+            | MatrixScenario::EvidenceExport
+            | MatrixScenario::EvidenceImport
+            | MatrixScenario::DoctorBundle
+            | MatrixScenario::DaemonLogRotate
+            | MatrixScenario::MetricsState => MatrixFamily::EvidenceOps,
             _ => MatrixFamily::RunRecovery,
         }
     }
@@ -3902,6 +3948,145 @@ struct MatrixFixture {
     platform: FakePlatform,
     run_id: String,
     _root_guard: stage_test_support::ShortTempRoot,
+}
+
+fn seed_matrix_bundle(roots: &EngineRoots, now: u64) -> String {
+    use stage_core::error::{CleanupReport, CleanupStep, PartialState, ResidualState, RunContext};
+    use stage_core::evidence_v2::{
+        format_timestamp, ArtifactPrivacy, ArtifactWriteOptions, BackendIdentity, CleanupRecord,
+        EvidenceFingerprint, FingerprintExtensions, Provenance, RunRecord, RunResult, RunState,
+        Selection, Verdict,
+    };
+    use stage_core::mode::{
+        BuiltinModeContract, EnvironmentMetadata, HostFacts, ModeContract, ModeId, SipPosture,
+    };
+    use stage_core::observe::{Observation, ObservationSource};
+    let run_id = String::from("run-20261220T164100Z-a1b2c3d4");
+    let contract = BuiltinModeContract::new(ModeId::Twin);
+    let facts = HostFacts {
+        sip_posture: Observation::observed(SipPosture::Full, ObservationSource::HostProbe, now),
+        ..HostFacts::default()
+    };
+    let observation = contract.probe(&facts);
+    let ctx = RunContext::new(&run_id, "stage.test");
+    let environment = EnvironmentMetadata::for_run(&run_id, "en_US.UTF-8", "UTC", "US");
+    let mode_metadata = contract.metadata(&ctx, &observation, &environment).unwrap();
+    let selection = Selection {
+        all: false,
+        tests: vec![String::from("smoke")],
+        plan_hash: Some(String::from("sha256:plan")),
+        lockfile_sha256: None,
+        profile: Some(String::from("default")),
+    };
+    let run = RunRecord::new(&run_id, "demo", "smoke", ModeId::Twin, now, selection)
+        .with_state(RunState::Running);
+    let writer = create_bundle_writer(
+        &roots.evidence_root,
+        &run_id,
+        ModeId::Twin,
+        &run,
+        &Redactor::for_single_user("local-user", "/tmp/local-home").unwrap(),
+    )
+    .unwrap();
+    let provenance = Provenance::new(
+        &run_id,
+        "0.1.0",
+        "sha256:manifest",
+        Some(String::from("sha256:plan")),
+        Some(String::from("default")),
+    );
+    let fingerprint = EvidenceFingerprint::new(
+        mode_metadata.clone(),
+        FingerprintExtensions {
+            backend: BackendIdentity {
+                kind: String::from("fake"),
+                version: Some(String::from("0.1.0")),
+            },
+            os: Observation::unprobed(),
+            display_identity: Value::String(String::from("virtual")),
+            host_key: Observation::unprobed(),
+            sip: Observation::unprobed(),
+        },
+    );
+    writer.write_provenance(&provenance).unwrap();
+    writer.write_fingerprint(&fingerprint).unwrap();
+    writer
+        .write_text("logs/tests/smoke.stdout.log", "matrix canary line\n")
+        .unwrap();
+    let artifact = writer
+        .add_artifact(
+            Some("smoke"),
+            Some(1),
+            Some("reports/out.txt"),
+            "out.txt",
+            "text/plain",
+            ArtifactPrivacy::Public,
+            b"matrix artifact\n",
+            ArtifactWriteOptions::default(),
+        )
+        .unwrap();
+    let _ = artifact;
+    let mut event = stage_core::evidence_v2::RunEvent::new(
+        &run_id,
+        "demo",
+        ModeId::Twin,
+        now,
+        "run.started",
+        stage_core::evidence_v2::EventCategoryV2::Run,
+        "run started",
+    );
+    writer.append_event(&mut event).unwrap();
+    let cleanup = CleanupReport::clean(vec![CleanupStep::ok("logout")], ResidualState::clean());
+    let partial_state = PartialState::none();
+    let mut verdict = Verdict::new(
+        &run,
+        RunResult::Pass,
+        mode_metadata,
+        cleanup.clone(),
+        partial_state,
+    );
+    verdict.tests = vec![stage_core::evidence_v2::TestResult {
+        test_id: String::from("smoke"),
+        name: String::from("smoke"),
+        adapter: String::from("shell"),
+        status: stage_core::evidence_v2::TestStatus::Pass,
+        exit_code: Some(0),
+        signal: None,
+        started_at: format_timestamp(now),
+        ended_at: format_timestamp(now),
+        duration_ms: 0,
+        requirements: Vec::new(),
+        capability_results: Vec::new(),
+        attempts: vec![stage_core::evidence_v2::AttemptRecord {
+            attempt: 1,
+            status: stage_core::evidence_v2::TestStatus::Pass,
+            exit_code: Some(0),
+            signal: None,
+            duration_ms: 0,
+            timed_out: false,
+            cancelled: false,
+            artifact_ids: Vec::new(),
+            errors: Vec::new(),
+            log_refs: Vec::new(),
+        }],
+        flake: false,
+        passed_after_retry: false,
+        measurement_ids: Vec::new(),
+        artifact_ids: Vec::new(),
+        log_refs: Vec::new(),
+        skipped_reason: None,
+    }];
+    verdict.summary = stage_core::evidence_v2::RunSummary::from_tests(&verdict.tests);
+    writer
+        .seal(
+            &run,
+            &verdict,
+            &provenance,
+            &fingerprint,
+            &CleanupRecord::new(&run_id, cleanup),
+        )
+        .unwrap();
+    run_id
 }
 
 fn matrix_fixture(scenario: MatrixScenario, now: u64, label: &str) -> MatrixFixture {
@@ -3960,6 +4145,24 @@ fn matrix_fixture_tracked(
         run_id,
         _root_guard: root_guard,
     };
+    if matches!(scenario.family(), MatrixFamily::EvidenceOps) {
+        let seeded = seed_matrix_bundle(&fixture.roots, now);
+        if scenario == MatrixScenario::EvidenceImport {
+            let options = stage_platform::evidence_archive::ExportOptions::default();
+            let redactor =
+                stage_core::redact::Redactor::for_single_user("local-user", "/tmp/local-home")
+                    .unwrap();
+            stage_platform::evidence_archive::write_export_file(
+                &fixture.roots.evidence_root,
+                &seeded,
+                &fixture.roots.evidence_root.join("source-export.tar.gz"),
+                &options,
+                &redactor,
+                now,
+            )
+            .unwrap();
+        }
+    }
     if scenario == MatrixScenario::Replay {
         let mut req = request(
             &fixture.run_id,
@@ -4051,6 +4254,7 @@ enum MatrixActionResult {
     Capture(Result<(), stage_core::error::StageError>),
     Mutation(Result<(), stage_core::error::StageError>),
     Approvals(Result<(), stage_core::error::StageError>),
+    Evidence(Result<Value, stage_core::error::StageError>),
 }
 
 fn matrix_lifecycle_request(
@@ -4144,6 +4348,129 @@ fn matrix_mutation_recover(
     Ok(())
 }
 
+fn matrix_run_evidence_op(
+    scenario: MatrixScenario,
+    fixture: &MatrixFixture,
+    now: u64,
+) -> Result<Value, stage_core::error::StageError> {
+    let root = &fixture.roots.evidence_root;
+    match scenario {
+        MatrixScenario::EvidencePin => stage_platform::evidence_ops::pin_evidence(
+            root,
+            "run-20261220T164100Z-a1b2c3d4",
+            "matrix pin",
+            None,
+            now,
+        ),
+        MatrixScenario::EvidencePrune => {
+            let options = stage_platform::evidence_ops::PruneOptions {
+                kind: Some(String::from("twin")),
+                keep_completed: Some(0),
+                keep_failed: Some(0),
+                max_age_secs: None,
+                max_bytes: None,
+                dry_run: false,
+                force: false,
+            };
+            stage_platform::evidence_ops::prune_evidence(root, &options, now)
+        }
+        MatrixScenario::EvidenceExport => {
+            let options = stage_platform::evidence_archive::ExportOptions::default();
+            let redactor =
+                stage_core::redact::Redactor::for_single_user("local-user", "/tmp/local-home")
+                    .unwrap();
+            stage_platform::evidence_archive::write_export_file(
+                root,
+                "run-20261220T164100Z-a1b2c3d4",
+                &root.join("export.stage-export.tar.gz"),
+                &options,
+                &redactor,
+                now,
+            )
+        }
+        MatrixScenario::EvidenceImport => {
+            let redactor =
+                stage_core::redact::Redactor::for_single_user("local-user", "/tmp/local-home")
+                    .unwrap();
+            stage_platform::evidence_archive::import_evidence_archive(
+                root,
+                &root.join("source-export.tar.gz"),
+                &redactor,
+                now,
+            )
+        }
+        MatrixScenario::DoctorBundle => {
+            let log = stage_platform::daemon_log::DaemonLog::new(
+                &fixture.roots.state_root,
+                1024,
+                2,
+                redactor_fixture(),
+            );
+            log.record(
+                now,
+                "info",
+                "doctor",
+                "doctor.bundle",
+                None,
+                None,
+                None,
+                "bundle",
+            )?;
+            let report = serde_json::json!({"schema_version": 2, "kind": "doctor", "checks": []});
+            let redactor =
+                stage_core::redact::Redactor::for_single_user("local-user", "/tmp/local-home")
+                    .unwrap();
+            let (entries, _) = stage_platform::evidence_ops::doctor_bundle_entries(
+                &report,
+                &redactor,
+                now,
+                log.tail(5)?,
+            )?;
+            let bytes = stage_platform::evidence_archive::write_diagnostic_archive(
+                &root.join("doctor.stage-diag.tar.gz"),
+                entries,
+            )?;
+            let pruned = stage_platform::evidence_ops::prune_doctor_bundles(root, 10)?;
+            Ok(serde_json::json!({"bytes": bytes, "pruned": pruned}))
+        }
+        MatrixScenario::DaemonLogRotate => {
+            let log = stage_platform::daemon_log::DaemonLog::new(
+                &fixture.roots.state_root,
+                80,
+                2,
+                redactor_fixture(),
+            );
+            for index in 0..6 {
+                log.record(
+                    now + index,
+                    "info",
+                    "daemon",
+                    "matrix.log",
+                    None,
+                    None,
+                    None,
+                    &format!("matrix log line {index} with padding xxxxxxxxxxxxxxxxxxxx"),
+                )?;
+            }
+            Ok(serde_json::json!({"lines": log.tail(20)?.len()}))
+        }
+        MatrixScenario::MetricsState => {
+            let path = fixture.roots.state_root.join("metrics-state.json");
+            let payload = serde_json::to_string_pretty(&serde_json::json!({
+                "schema_version": 1,
+                "restart_count": 1,
+                "counters": [],
+            }))
+            .unwrap_or_default();
+            let result =
+                stage_platform::store::write_derived_view(&path, payload.as_bytes(), 0o600);
+            stage_core::durable::handle_derived_view_failure("matrix.metrics_state", result);
+            Ok(serde_json::json!({"written": true}))
+        }
+        _ => Ok(Value::Null),
+    }
+}
+
 fn matrix_action_result(
     scenario: MatrixScenario,
     fixture: &MatrixFixture,
@@ -4210,6 +4537,20 @@ fn matrix_action_result(
                 None => run(),
             };
             MatrixActionResult::Approvals(result)
+        }
+        MatrixScenario::EvidencePin
+        | MatrixScenario::EvidencePrune
+        | MatrixScenario::EvidenceExport
+        | MatrixScenario::EvidenceImport
+        | MatrixScenario::DoctorBundle
+        | MatrixScenario::DaemonLogRotate
+        | MatrixScenario::MetricsState => {
+            let run = || matrix_run_evidence_op(scenario, fixture, now);
+            let result = match hook {
+                Some(hook) => stage_core::durable::with_observer(Some(hook), run),
+                None => run(),
+            };
+            MatrixActionResult::Evidence(result)
         }
         _ => {
             let mut engine = Engine::new(fixture.roots.clone(), fixture.platform.bundle());
@@ -4520,7 +4861,7 @@ fn generated_crash_matrix_covers_every_observed_boundary() {
                 stage_core::evidence_v2::list_bundles(&fixture.roots.evidence_root).unwrap()
             {
                 assert!(
-                    summary.verified,
+                    summary.error.is_none() && verify_bundle(&summary.path).is_ok(),
                     "scenario {} boundary {boundary}: unverified bundle",
                     scenario.name()
                 );
@@ -4561,6 +4902,123 @@ fn generated_crash_matrix_covers_every_observed_boundary() {
     );
 }
 
+#[test]
+fn generated_crash_matrix_covers_evidence_ops_boundaries() {
+    use std::sync::Mutex;
+    let now = 1_790_006_100;
+    let started = std::time::Instant::now();
+    let mut total_boundaries = 0usize;
+    for scenario in MatrixScenario::EVIDENCE_OPS {
+        let fixture = matrix_fixture(scenario, now, "evidence-observe");
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let rec = recorded.clone();
+        matrix_action(
+            scenario,
+            &fixture,
+            now,
+            Some(Arc::new(
+                move |boundary: &str, _class: stage_core::durable::DurableWriteClass| {
+                    rec.lock().unwrap().push(boundary.to_owned());
+                },
+            )),
+        );
+        let boundaries = recorded.lock().unwrap().clone();
+        assert!(
+            !boundaries.is_empty(),
+            "evidence scenario {} observed no boundaries",
+            scenario.name()
+        );
+        total_boundaries += boundaries.len();
+        matrix_cleanup(&fixture.root);
+        for (index, boundary) in boundaries.iter().enumerate() {
+            let fixture = matrix_fixture(scenario, now, &format!("evidence-crash-{index}"));
+            let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let hook_calls = calls.clone();
+            let target = index;
+            let hook = Arc::new(
+                move |_boundary: &str, _class: stage_core::durable::DurableWriteClass| {
+                    if hook_calls.fetch_add(1, Ordering::SeqCst) == target {
+                        stage_core::durable::inject_crash();
+                    }
+                },
+            );
+            let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                matrix_action(scenario, &fixture, now, Some(hook));
+            }));
+            assert!(
+                crashed.is_err(),
+                "evidence scenario {} boundary {index} ({boundary}) did not crash",
+                scenario.name()
+            );
+            let retried = matrix_run_evidence_op(scenario, &fixture, now);
+            if retried.is_err() {
+                use std::os::unix::fs::PermissionsExt;
+                let mut debug = String::new();
+                for rel in [
+                    "",
+                    ".trash",
+                    "runs",
+                    "runs/twin",
+                    "runs/twin/run-20261220T164100Z-a1b2c3d4",
+                ] {
+                    let path = fixture.roots.evidence_root.join(rel);
+                    if let Ok(meta) = fs::metadata(&path) {
+                        debug.push_str(&format!("{rel}: {:o}\n", meta.permissions().mode()));
+                    }
+                }
+                panic!(
+                    "evidence scenario {} boundary {index} ({boundary}) retry failed: {retried:?}\n{debug}",
+                    scenario.name()
+                );
+            }
+            let again = matrix_run_evidence_op(scenario, &fixture, now);
+            assert!(
+                again.is_ok(),
+                "evidence scenario {} boundary {index} ({boundary}) second retry failed: {again:?}",
+                scenario.name()
+            );
+            // Crash cleanup must not leave temp files in the evidence root.
+            if let Some(leftover) = walk_temp_files(&fixture.roots.evidence_root)
+                .into_iter()
+                .next()
+            {
+                panic!(
+                    "evidence scenario {} boundary {index} ({boundary}) left temp file {leftover}",
+                    scenario.name()
+                );
+            }
+            matrix_cleanup(&fixture.root);
+        }
+    }
+    eprintln!(
+        "evidence crash matrix: scenarios={} boundaries={} runtime={:?}",
+        MatrixScenario::EVIDENCE_OPS.len(),
+        total_boundaries,
+        started.elapsed()
+    );
+}
+
+fn walk_temp_files(root: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if path.is_dir() {
+                stack.push(path);
+            } else if name.contains(".tmp-") {
+                out.push(path.to_string_lossy().into_owned());
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
 fn matrix_normalize(fixture: &MatrixFixture, text: &str) -> String {
     let root = fixture.root.to_string_lossy();
     text.replace(&*root, "<ROOT>")
@@ -4571,6 +5029,14 @@ fn matrix_scrub_volatile(value: &mut Value) {
         Value::Object(map) => {
             if let Some(slot) = map.get_mut("duration_ms") {
                 *slot = serde_json::json!(0);
+            }
+            if map
+                .get("name")
+                .and_then(Value::as_str)
+                .is_some_and(|name| name.ends_with("_ms"))
+                && map.contains_key("measurement_id")
+            {
+                map.insert(String::from("value"), serde_json::json!(0));
             }
             if map.contains_key("path") && map.contains_key("bytes") && map.contains_key("sha256") {
                 map.insert(String::from("sha256"), serde_json::json!("<scrubbed>"));
@@ -4831,6 +5297,15 @@ fn matrix_snapshot_value(fixture: &MatrixFixture, now: u64) -> Value {
         "pending_cleanup_exists": marker_path.as_ref().is_some_and(|path| path.exists()),
         "pending_cleanup": marker,
         "evidence_files": matrix_tree_snapshot(fixture, &fixture.roots.evidence_root),
+        "state_files": {
+            "logs": matrix_tree_snapshot(fixture, &fixture.roots.state_root.join("logs")),
+            "metrics_state": fs::read_to_string(fixture.roots.state_root.join("metrics-state.json"))
+                .ok()
+                .map(|text| matrix_normalize(fixture, &text)),
+            "health": fs::read_to_string(fixture.roots.state_root.join("health.json"))
+                .ok()
+                .map(|text| matrix_normalize(fixture, &text)),
+        },
     });
     matrix_scrub_volatile(&mut snapshot);
     snapshot
@@ -4847,6 +5322,42 @@ fn matrix_state_snapshot(
     });
     matrix_scrub_volatile(&mut view);
     matrix_normalize(fixture, &serde_json::to_string(&view).unwrap_or_default())
+}
+
+/// `write` equals `crash` except that the one bundle the crash left published is absent.
+fn matrix_assert_import_seal_rolled_back(write_state: &str, crash_state: &str) {
+    let mut write: Value = serde_json::from_str(write_state).unwrap();
+    let mut crash: Value = serde_json::from_str(crash_state).unwrap();
+    let write_files = write["evidence_files"].as_object().unwrap().clone();
+    let crash_files = crash["evidence_files"].as_object().unwrap().clone();
+    let mut prefixes = std::collections::BTreeSet::new();
+    for (path, value) in &crash_files {
+        match write_files.get(path) {
+            Some(written) => assert_eq!(written, value, "evidence file {path} differs"),
+            None => {
+                let parts: Vec<&str> = path.split('/').collect();
+                assert!(
+                    parts.len() > 3 && parts[0] == "runs",
+                    "only a published bundle may be missing after rollback: {path}"
+                );
+                prefixes.insert(parts[..3].join("/"));
+            }
+        }
+    }
+    assert_eq!(
+        prefixes.len(),
+        1,
+        "exactly one published bundle must be rolled back: {prefixes:?}"
+    );
+    for path in write_files.keys() {
+        assert!(
+            crash_files.contains_key(path),
+            "write-only evidence file {path}"
+        );
+    }
+    write["evidence_files"] = Value::Null;
+    crash["evidence_files"] = Value::Null;
+    assert_eq!(write, crash, "state outside evidence_files differs");
 }
 
 fn matrix_recovered_semantic_state(fixture: &MatrixFixture, now: u64) -> String {
@@ -4932,6 +5443,8 @@ fn matrix_action_errors(action: &MatrixActionResult) -> Vec<stage_core::error::S
         MatrixActionResult::Mutation(Err(error)) => vec![error.clone()],
         MatrixActionResult::Approvals(Ok(())) => Vec::new(),
         MatrixActionResult::Approvals(Err(error)) => vec![error.clone()],
+        MatrixActionResult::Evidence(Ok(_)) => Vec::new(),
+        MatrixActionResult::Evidence(Err(error)) => vec![error.clone()],
     }
 }
 
@@ -5197,6 +5710,7 @@ fn generated_write_failure_matrix_covers_every_observed_boundary() {
                         )
                         .unwrap();
                     }
+                    MatrixFamily::EvidenceOps => {}
                 }
 
                 let crash_fixture = matrix_fixture_tracked(
@@ -5325,6 +5839,23 @@ fn generated_write_failure_matrix_covers_every_observed_boundary() {
                             &format!("{label} after recovery"),
                             false,
                         );
+                    }
+                    MatrixFamily::EvidenceOps => {
+                        let write_state = matrix_recovered_semantic_state(&write_fixture, now);
+                        let crash_state = matrix_recovered_semantic_state(&crash_fixture, now);
+                        if scenario == MatrixScenario::EvidenceImport
+                            && boundary == "store.set_tree_read_only"
+                        {
+                            // A crash after the publishing rename cannot clean up, so the
+                            // complete (unsealed) bundle remains. A write failure rolls the
+                            // published bundle back; every other byte of state must agree.
+                            matrix_assert_import_seal_rolled_back(&write_state, &crash_state);
+                        } else if write_state != crash_state {
+                            panic!(
+                                "write failure state differs from crash state: {}",
+                                matrix_diff_summary(&write_state, &crash_state)
+                            );
+                        }
                     }
                     MatrixFamily::ApprovalsWal => {
                         let write_records = stage_platform::approvals::load_approvals(
@@ -6019,7 +6550,7 @@ fn generated_crash_matrix_covers_compaction_boundaries() {
         }
         for summary in stage_core::evidence_v2::list_bundles(&roots.evidence_root).unwrap() {
             assert!(
-                summary.verified,
+                summary.error.is_none() && verify_bundle(&summary.path).is_ok(),
                 "unverified bundle left after crash at {boundary}: {summary:?}"
             );
         }
@@ -6220,4 +6751,155 @@ fn real_write_failures_without_seam_follow_class_contract() {
         );
         stage_testkit::cleanup_temp_root(&root);
     }
+}
+
+#[test]
+fn configured_account_and_secret_in_correlation_id_never_leak_into_bundle_or_export() {
+    let root = temp_root("corr-redaction");
+    let project = root.join("project");
+    fs::create_dir_all(&project).unwrap();
+    copy_fixtures(&project);
+    let secret_env = format!("STAGE_CORR_SECRET_{}", std::process::id());
+    let secret_value = String::from("zebra-quartz-7788");
+    std::env::set_var(&secret_env, &secret_value);
+    let yaml = r#"
+version: 1
+name: demo
+modes:
+  allowed: [twin]
+  default: twin
+profiles:
+  default:
+    env:
+      HOME: __FIXTURE_ACCOUNT_HOME__
+environment:
+  fixture_home: ./fixtures/profile
+secrets:
+  API_TOKEN:
+    from: host-env
+    name: __SECRET_ENV__
+tests:
+  - name: smoke
+    run: ./tests/smoke.sh
+    timeout: 30s
+"#
+    .replace("__SECRET_ENV__", &secret_env)
+    .replace(
+        "__FIXTURE_ACCOUNT_HOME__",
+        &format!("/{}/{}/home", "Users", "fixture-account"),
+    );
+    let loaded = load_project(&project, yaml.as_ref());
+    write_script(
+        &project,
+        "tests/smoke.sh",
+        "#!/bin/sh\nset -eu\necho \"corr=$STAGE_CORRELATION_ID\"\nexit 0\n",
+    );
+    let plan = plan_for(&loaded, ModeId::Twin);
+    let platform = FakePlatform::new(1_790_004_000);
+    let roots = EngineRoots::under(&root);
+    let engine = Engine::new(roots.clone(), platform.bundle());
+    let run_id = "run-20261220T160000Z-a1b2c3d4";
+    let raw_correlation = format!("corr-fixture-account-{secret_value}");
+    let mut run_request = request(run_id, &loaded, plan, ModeId::Twin);
+    run_request.correlation_id = Some(raw_correlation.clone());
+    let outcome = engine.run_test(&run_request).unwrap();
+    std::env::remove_var(&secret_env);
+    assert!(outcome.envelope.ok, "{:?}", outcome.envelope.errors);
+    let bundle_path = outcome.bundle_path.unwrap();
+    let expected = "corr-<USER>-<REDACTED>";
+    let bundle_text = all_text_under(&bundle_path);
+    for forbidden in [
+        "fixture-account",
+        secret_value.as_str(),
+        raw_correlation.as_str(),
+    ] {
+        assert!(
+            !bundle_text.contains(forbidden),
+            "bundle leaked {forbidden}"
+        );
+    }
+    let events = fs::read_to_string(bundle_path.join("events.ndjson")).unwrap();
+    let mut saw_event = false;
+    for line in events.lines() {
+        let value: Value = serde_json::from_str(line).unwrap();
+        assert_eq!(value["correlation_id"], expected);
+        saw_event = true;
+    }
+    assert!(saw_event);
+    let provenance: Value =
+        serde_json::from_str(&fs::read_to_string(bundle_path.join("provenance.json")).unwrap())
+            .unwrap();
+    assert_eq!(provenance["invocation"]["correlation_id"], expected);
+    let export_path = root.join("corr-export.tar.gz");
+    let export_redactor = Redactor::for_single_user("local-user", "/tmp/local-home")
+        .unwrap()
+        .with_accounts(
+            vec![format!("/{}/{}", "Users", "fixture-account")],
+            vec![String::from("fixture-account")],
+        )
+        .with_known_secrets(std::slice::from_ref(&secret_value));
+    let options = stage_platform::evidence_archive::ExportOptions {
+        include_logs: true,
+        ..stage_platform::evidence_archive::ExportOptions::default()
+    };
+    stage_platform::evidence_archive::write_export_file(
+        &roots.evidence_root,
+        run_id,
+        &export_path,
+        &options,
+        &export_redactor,
+        1_790_004_100,
+    )
+    .unwrap();
+    let entries = stage_platform::evidence_archive::read_tar_gz(&export_path).unwrap();
+    let export_text: String = entries
+        .iter()
+        .map(|(name, bytes)| format!("{name}\n{}\n", String::from_utf8_lossy(bytes)))
+        .collect();
+    for forbidden in [
+        "fixture-account",
+        secret_value.as_str(),
+        raw_correlation.as_str(),
+    ] {
+        assert!(
+            !export_text.contains(forbidden),
+            "export leaked {forbidden}"
+        );
+    }
+    stage_testkit::cleanup_temp_root(&root);
+}
+
+/// Prepares the staging layout the engine prepares before it creates a bundle writer.
+fn create_bundle_writer(
+    root: &std::path::Path,
+    run_id: &str,
+    mode: stage_core::mode::ModeId,
+    run: &stage_core::evidence_v2::RunRecord,
+    redactor: &stage_core::redact::Redactor,
+) -> Result<stage_core::evidence_v2::BundleWriter, stage_core::error::StageError> {
+    let staging = stage_core::evidence_v2::staging_path(root, run_id);
+    for dir in [
+        staging.clone(),
+        staging.join("artifacts"),
+        staging.join("screenshots"),
+        staging.join("logs"),
+        staging.join("logs/tests"),
+        root.join("runs").join(mode.as_str()),
+    ] {
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&dir)
+        }
+        .map_err(|error| {
+            stage_core::error::StageError::new(
+                stage_core::error::ErrorCode::HostEvidenceWriteFailed,
+                stage_core::error::Phase::Report,
+                format!("prepare {}: {error}", dir.display()),
+            )
+        })?;
+    }
+    stage_core::evidence_v2::BundleWriter::create(root, run_id, mode, run, redactor)
 }

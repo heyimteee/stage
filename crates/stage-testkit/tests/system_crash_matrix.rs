@@ -22,6 +22,10 @@ use std::fs;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+fn redactor_fixture() -> stage_core::redact::Redactor {
+    stage_core::redact::Redactor::for_single_user("stage-test", "/tmp/stage-test-home").unwrap()
+}
+
 fn temp_root(_name: &str) -> stage_test_support::ShortTempRoot {
     stage_test_support::short_temp_root().unwrap()
 }
@@ -322,7 +326,7 @@ fn crash_matrix_covers_event_log_append_rotation_and_state_writes() {
         }
     };
     let record_root = temp_root("events-observe");
-    let log = EventLog::with_config(&record_root, config);
+    let log = EventLog::with_config(&record_root, config, redactor_fixture());
     let recorded = Arc::new(Mutex::new(Vec::new()));
     let rec = recorded.clone();
     durable::with_observer(
@@ -361,7 +365,7 @@ fn crash_matrix_covers_event_log_append_rotation_and_state_writes() {
         );
         let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             durable::with_observer(Some(hook), || {
-                let log = EventLog::with_config(&root, config);
+                let log = EventLog::with_config(&root, config, redactor_fixture());
                 exercise(&log);
             });
         }));
@@ -369,7 +373,7 @@ fn crash_matrix_covers_event_log_append_rotation_and_state_writes() {
             crashed.is_err(),
             "crash at event boundary {index} ({boundary}) did not inject"
         );
-        let reopened = EventLog::with_config(&root, config);
+        let reopened = EventLog::with_config(&root, config, redactor_fixture());
         let recovered = reopened
             .recover_tail(5000)
             .unwrap_or_else(|error| panic!("event recover failed at {boundary}: {error:?}"));
@@ -431,6 +435,7 @@ fn event_append_io_is_independent_of_existing_archives() {
                 archive_retention_secs: 10_000_000,
                 subscriber_queue_frames: 4,
             },
+            redactor_fixture(),
         );
         if archives_target > 0 {
             let mut index = 0u64;
@@ -460,6 +465,7 @@ fn event_append_io_is_independent_of_existing_archives() {
                 archive_retention_secs: 10_000_000,
                 subscriber_queue_frames: 4,
             },
+            redactor_fixture(),
         );
         let warmup = EventV2::new(5000, 0, "run.finished", EventCategoryV2::Run, "warmup");
         steady.append(warmup, 5000).unwrap();
@@ -577,4 +583,64 @@ fn crash_matrix_journals_baseline_epoch_intent_before_snapshot_and_recovers_down
     assert_eq!(down.state, StageState::Down);
     assert_eq!(down.runtime.session().baseline_epoch, None);
     root_guard.finish();
+}
+
+#[test]
+fn crash_matrix_covers_prune_tombstone_before_delete() {
+    use stage_platform::evidence_ops::{prune_evidence, PruneOptions};
+
+    let root = temp_root("prune-tombstone");
+    let evidence = root.join("evidence");
+    let old_id = "20200101-000000-old";
+    let candidate = evidence.join("runs").join(old_id);
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&candidate)
+            .unwrap();
+    }
+    fs::write(
+        candidate.join("verdict.json"),
+        r#"{"rc":0,"created_at":"2020-01-01T00:00:00Z"}"#,
+    )
+    .unwrap();
+    let options = PruneOptions {
+        kind: Some(String::from("legacy")),
+        keep_completed: Some(0),
+        keep_failed: Some(0),
+        max_age_secs: None,
+        max_bytes: None,
+        dry_run: false,
+        force: false,
+    };
+    let crash_evidence = evidence.clone();
+    let crash_options = options.clone();
+    let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        durable::with_observer(
+            Some(Arc::new(|boundary: &str, _class| {
+                if boundary == "store.write_atomic_private" {
+                    durable::inject_crash();
+                }
+            })),
+            || {
+                let _ignored = prune_evidence(&crash_evidence, &crash_options, 1_790_000_000);
+            },
+        )
+    }));
+    assert!(crashed.is_err(), "crash injection did not fire");
+    assert!(
+        candidate.exists(),
+        "candidate was deleted before the tombstone write became durable"
+    );
+    let tombstones = fs::read_to_string(evidence.join("tombstones.jsonl")).unwrap();
+    assert!(
+        tombstones.contains("evidence.pruned") && tombstones.contains(old_id),
+        "tombstone missing after crash: {tombstones}"
+    );
+    let applied = prune_evidence(&evidence, &options, 1_790_000_000).unwrap();
+    assert_eq!(applied["entries"].as_array().unwrap().len(), 1);
+    assert!(!candidate.exists());
+    cleanup(&root);
 }

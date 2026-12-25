@@ -164,11 +164,15 @@ fn resolved_feature_graph_has_no_fault_injection_for_non_test_binaries() {
         let output = run_cargo(&root, &args);
         let hits: Vec<&str> = output
             .lines()
-            .filter(|line| line.contains("test-seams"))
+            .filter(|line| {
+                line.contains("test-seams")
+                    || line.contains("fault-injection")
+                    || line.contains("test-hooks")
+            })
             .collect();
         assert!(
             hits.is_empty(),
-            "{label} release graphs for staged/stage/stage-helper/stage-install enabled test-seams:\n{}",
+            "{label} release graphs for staged/stage/stage-helper/stage-install enabled test-only hooks:\n{}",
             hits.join("\n")
         );
     }

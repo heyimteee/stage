@@ -23,6 +23,7 @@ use stage_core::mode::{
     SipPosture,
 };
 use stage_core::observe::{Observation, ObservationSource};
+use stage_core::redact::Redactor;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -41,6 +42,22 @@ fn ensure_test_dir(path: &Path) -> Result<(), StageError> {
 }
 
 fn create_writer(root: &Path, run_id: &str, mode: ModeId, run: &RunRecord) -> BundleWriter {
+    create_writer_with(
+        root,
+        run_id,
+        mode,
+        run,
+        &Redactor::for_single_user("local-user", "/tmp/local-home").unwrap(),
+    )
+}
+
+fn create_writer_with(
+    root: &Path,
+    run_id: &str,
+    mode: ModeId,
+    run: &RunRecord,
+    redactor: &Redactor,
+) -> BundleWriter {
     let staging = root.join("staging").join(run_id);
     for dir in [
         staging.clone(),
@@ -52,7 +69,7 @@ fn create_writer(root: &Path, run_id: &str, mode: ModeId, run: &RunRecord) -> Bu
     ] {
         fs::create_dir_all(&dir).unwrap();
     }
-    BundleWriter::create(root, run_id, mode, run).unwrap()
+    BundleWriter::create(root, run_id, mode, run, redactor).unwrap()
 }
 
 fn make_writable_tree(path: &Path) {
@@ -240,6 +257,74 @@ fn run_cleanup() -> CleanupReport {
 }
 
 #[test]
+fn configured_redactor_scrubs_event_provenance_and_run_correlation_at_writer_boundary() {
+    let root = temp_root("configured-redactor");
+    let run_id = "run-20261220T153010Z-a1b2c3d4";
+    let secret = String::from("zebra-quartz-7788");
+    let raw_correlation = String::from("corr-fixture-account-zebra-quartz-7788");
+    let redactor = Redactor::for_single_user("local-user", "/tmp/local-home")
+        .unwrap()
+        .with_accounts(
+            vec![format!("/{}/{}", "Users", "fixture-account")],
+            vec![String::from("fixture-account")],
+        )
+        .with_known_secrets(std::slice::from_ref(&secret));
+    let mut run = run_record(run_id, 1_790_000_010);
+    run.correlation_id = Some(raw_correlation.clone());
+    let writer = create_writer_with(&root, run_id, ModeId::Twin, &run, &redactor);
+    let mut event = RunEvent::new(
+        run_id,
+        "demo",
+        ModeId::Twin,
+        1_790_000_010,
+        "run.started",
+        EventCategoryV2::Run,
+        "run started",
+    );
+    event.correlation_id = Some(raw_correlation.clone());
+    writer.append_event(&mut event).unwrap();
+    writer
+        .write_text(
+            "logs/tests/smoke.stdout.log",
+            &format!("corr={raw_correlation} token={secret}\n"),
+        )
+        .unwrap();
+    let mut provenance = provenance(run_id);
+    provenance.invocation.correlation_id = Some(raw_correlation.clone());
+    writer.write_provenance(&provenance).unwrap();
+    let sealed = writer
+        .seal(
+            &run,
+            &verdict_pass(&run),
+            &provenance,
+            &fingerprint(run_id),
+            &CleanupRecord::new(run_id, run_cleanup()),
+        )
+        .unwrap();
+    let expected = "corr-<USER>-<REDACTED>";
+    let events = fs::read_to_string(sealed.path.join("events.ndjson")).unwrap();
+    for line in events.lines() {
+        let value: Value = serde_json::from_str(line).unwrap();
+        assert_eq!(value["correlation_id"], expected);
+        assert!(!line.contains("fixture-account"));
+        assert!(!line.contains(&secret));
+    }
+    let provenance_json: Value =
+        serde_json::from_str(&fs::read_to_string(sealed.path.join("provenance.json")).unwrap())
+            .unwrap();
+    assert_eq!(provenance_json["invocation"]["correlation_id"], expected);
+    let run_json: Value =
+        serde_json::from_str(&fs::read_to_string(sealed.path.join("run.json")).unwrap()).unwrap();
+    assert_eq!(run_json["correlation_id"], expected);
+    let log = fs::read_to_string(sealed.path.join("logs/tests/smoke.stdout.log")).unwrap();
+    assert!(!log.contains("fixture-account"));
+    assert!(!log.contains(&secret));
+    assert!(log.contains(expected));
+    assert_eq!(verify_bundle(&sealed.path).unwrap().result, RunResult::Pass);
+    cleanup(&root);
+}
+
+#[test]
 fn run_ids_and_timestamps_follow_contract_format() {
     assert_eq!(format_timestamp(0), "1970-01-01T00:00:00Z");
     let run_id = format_run_id(1_797_780_600, "a1b2c3d4");
@@ -411,7 +496,8 @@ fn sealing_writes_complete_atomic_immutable_integrity_verified_bundle() {
     assert_eq!(items.len(), 1);
     assert_eq!(items[0].run_id, run_id);
     assert_eq!(items[0].result, Some(RunResult::Pass));
-    assert!(items[0].verified);
+    assert!(!items[0].verified);
+    assert_eq!(items[0].integrity, "not_checked");
     cleanup(&root);
 }
 
@@ -531,7 +617,8 @@ fn staging_is_never_listed_and_stale_or_corrupt_staging_recovers_as_incomplete()
     let listed = list_bundles(&root).unwrap();
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].result, Some(RunResult::Incomplete));
-    assert!(listed[0].verified);
+    assert!(!listed[0].verified);
+    assert_eq!(listed[0].integrity, "not_checked");
     cleanup(&root);
 
     let root = temp_root("corrupt-staging");
@@ -556,7 +643,44 @@ fn staging_is_never_listed_and_stale_or_corrupt_staging_recovers_as_incomplete()
     // A truncated/corrupt sealed bundle is never listed as complete.
     let listed = list_bundles(&root).unwrap();
     assert_eq!(listed.len(), 1);
-    assert!(listed[0].verified);
+    assert!(!listed[0].verified);
+    assert_eq!(listed[0].integrity, "not_checked");
+    cleanup(&root);
+}
+
+#[test]
+fn verify_bundle_caches_verified_metadata_and_invalidates_on_tamper() {
+    let root = temp_root("verify-cache");
+    let run_id = "run-20261220T153004Z-c1a2b3c4";
+    let path = seal_basic(&root, run_id, 1_790_000_004);
+    let first = verify_bundle(&path).unwrap();
+    let second = verify_bundle(&path).unwrap();
+    assert_eq!(first.run_id, second.run_id);
+    assert_eq!(first.verdict.result, second.verdict.result);
+
+    let verdict = path.join("verdict.json");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&verdict, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let original = fs::read(&verdict).unwrap();
+    let mut tampered = original.clone();
+    let index = tampered
+        .windows(4)
+        .position(|window| window == b"pass")
+        .unwrap_or(tampered.len() / 2);
+    tampered[index] = if tampered[index] == b'p' { b'q' } else { b'p' };
+    fs::write(&verdict, &tampered).unwrap();
+    let error = verify_bundle(&path).unwrap_err();
+    assert_eq!(
+        error.code,
+        stage_core::error::ErrorCode::HarnessEvidenceIntegrityFailed,
+        "{error:?}"
+    );
+    fs::write(&verdict, &original).unwrap();
+    let restored = verify_bundle(&path).unwrap();
+    assert_eq!(restored.run_id, run_id);
     cleanup(&root);
 }
 

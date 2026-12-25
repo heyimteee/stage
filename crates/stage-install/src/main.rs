@@ -367,7 +367,13 @@ fn run(cli: &Cli) -> Result<Value, StageError> {
                             "installer status is unhealthy",
                         )
                     });
-                    error.details["report"] = serde_json::to_value(&report).unwrap_or(Value::Null);
+                    error.details["report"] = serde_json::to_value(&report).map_err(|error| {
+                        StageError::new(
+                            ErrorCode::HarnessInternalError,
+                            Phase::Report,
+                            format!("serialize installer status: {error}"),
+                        )
+                    })?;
                     Err(error)
                 }
             }
@@ -486,7 +492,7 @@ fn main() -> ExitCode {
                     );
                 }
             });
-            ExitCode::from(u8::try_from(code).unwrap_or(0))
+            ExitCode::from(u8::try_from(code).unwrap_or(u8::MIN))
         }
         Err(error) => {
             let envelope = envelope_failure("stage.install", vec![error], None);

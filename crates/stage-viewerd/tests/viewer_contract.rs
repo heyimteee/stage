@@ -1,4 +1,9 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "integration test fixtures unwrap viewer socket and capture outcomes"
+)]
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -337,7 +342,7 @@ fn viewer_serves_concurrent_clients_and_enforces_connection_limit() {
                     "viewer did not recover after clients disconnected: {}",
                     error.message
                 );
-                std::thread::sleep(Duration::from_millis(5));
+                std::thread::park_timeout(Duration::from_millis(5));
             }
         }
     }
@@ -346,7 +351,7 @@ fn viewer_serves_concurrent_clients_and_enforces_connection_limit() {
         match client.shutdown() {
             Ok(()) => break,
             Err(error) if error.code == ErrorCode::DaemonBusy && Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(5));
+                std::thread::park_timeout(Duration::from_millis(5));
             }
             Err(error) => panic!("viewer shutdown failed: {}", error.message),
         }

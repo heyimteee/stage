@@ -1,5 +1,13 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-#![allow(clippy::result_large_err)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "integration test fixtures unwrap and expect lifecycle contract outcomes"
+)]
+#![allow(
+    clippy::result_large_err,
+    reason = "lifecycle contract fixtures surface StageError results directly"
+)]
 
 use std::path::Path;
 

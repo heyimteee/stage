@@ -1,4 +1,9 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "integration test fixtures unwrap macOS parser and probe outcomes"
+)]
 
 use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
@@ -762,6 +767,7 @@ fn local_v2_config_without_mac_builds_and_redacts_observed_identities() {
     let console_home = format!("/{}/{}", "Users", "consoleowner");
     let stage_home = format!("/{}/{}", "Users", "stageaccount");
     let redactor = stage_core::redact::Redactor::for_observed_identities(&identities, Vec::new())
+        .expect("redactor")
         .with_known_secrets(&[String::from("configured-secret")]);
     let scrubbed = redactor.scrub_value(&serde_json::json!({
         "console": format!("consoleowner {console_home}/Library/out"),

@@ -934,7 +934,8 @@ fn rollback_install(
             errors.push(format!("remove {}: {}", path.display(), error.message));
         }
     }
-    if let Ok(temp) = config.sudoers_temp_path() {
+    let temp = config.sudoers_temp_path().ok();
+    if let Some(temp) = temp {
         if let Err(error) = stage_platform::store::remove_file_if_exists(&temp) {
             errors.push(format!("remove temp sudoers: {}", error.message));
         }

@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use crate::store;
 use stage_core::error::{ErrorCode, Phase, StageError};
 use stage_core::evidence_v2::{BackendIdentity, EventCategoryV2};
+use stage_core::redact::Redactor;
 
 pub const EVENT_SCHEMA_VERSION: u32 = 2;
 pub const EVENT_STATE_SCHEMA_VERSION: u32 = 1;
@@ -315,6 +316,7 @@ pub struct EventLog {
     inner: Arc<EventLogInner>,
     cache: Arc<Mutex<LogCache>>,
     operation: Arc<Mutex<()>>,
+    redactor: Redactor,
 }
 
 fn probe_open(path: &Path) -> std::io::Result<File> {
@@ -610,6 +612,51 @@ fn validate_event_value(value: &Value) -> Result<(), StageError> {
     Ok(())
 }
 
+fn scrub_event(redactor: &stage_core::redact::Redactor, event: &mut EventV2) {
+    event.event_id = redactor.scrub_str(&event.event_id);
+    event.event_type = redactor.scrub_str(&event.event_type);
+    if let Some(stage) = &event.stage {
+        event.stage = Some(redactor.scrub_str(stage));
+    }
+    if let Some(mode) = &event.mode {
+        event.mode = Some(redactor.scrub_str(mode));
+    }
+    if let Some(run_id) = &event.run_id {
+        event.run_id = Some(redactor.scrub_str(run_id));
+    }
+    if let Some(test) = &event.test {
+        event.test = Some(redactor.scrub_str(test));
+    }
+    if let Some(action) = &event.action {
+        event.action = Some(redactor.scrub_str(action));
+    }
+    if let Some(actor) = &event.actor {
+        event.actor = Some(redactor.scrub_str(actor));
+    }
+    event.severity = redactor.scrub_str(&event.severity);
+    if let Some(correlation) = &event.correlation_id {
+        event.correlation_id = Some(redactor.scrub_str(correlation));
+    }
+    if let Some(request) = &event.request_id {
+        event.request_id = Some(redactor.scrub_str(request));
+    }
+    event.message = redactor.scrub_str(&event.message);
+    event.data = redactor.scrub_value(&event.data);
+    if let Some(detail) = &event.detail {
+        event.detail = Some(redactor.scrub_value(detail));
+    }
+    if let Some(backend) = &mut event.backend {
+        backend.kind = redactor.scrub_str(&backend.kind);
+        if let Some(version) = &backend.version {
+            backend.version = Some(redactor.scrub_str(version));
+        }
+    }
+}
+
+/// Parse and validate one stored line. Reads never run the redactor: events are scrubbed once
+/// before append, and served content is scrubbed at the response or subscription boundary,
+/// outside the log's `operation` lock (re-scrubbing here serialised multi-MB scrubs behind
+/// that lock and starved heartbeats and other subscribers).
 fn parse_event_line(line: &str) -> Result<EventV2, StageError> {
     let value: Value = serde_json::from_str(line)
         .map_err(|error| event_log_error("parse event line", error.to_string()))?;
@@ -619,11 +666,15 @@ fn parse_event_line(line: &str) -> Result<EventV2, StageError> {
 }
 
 impl EventLog {
-    pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self::with_config(root, EventLogConfig::default())
+    pub fn new(root: impl Into<PathBuf>, redactor: Redactor) -> Self {
+        Self::with_config(root, EventLogConfig::default(), redactor)
     }
 
-    pub fn with_config(root: impl Into<PathBuf>, config: EventLogConfig) -> Self {
+    pub fn with_config(
+        root: impl Into<PathBuf>,
+        config: EventLogConfig,
+        redactor: Redactor,
+    ) -> Self {
         Self {
             root: root.into(),
             config,
@@ -634,6 +685,7 @@ impl EventLog {
             }),
             cache: Arc::new(Mutex::new(LogCache::default())),
             operation: Arc::new(Mutex::new(())),
+            redactor,
         }
     }
 
@@ -688,10 +740,21 @@ impl EventLog {
         let entries = match probe_read_dir(&self.root) {
             Ok(entries) => entries,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(error) => return Err(event_log_error("read archive dir", error.to_string())),
+            Err(error) => {
+                return Err(event_log_error(
+                    "read event archive directory",
+                    format!("{}: {error}", self.root.display()),
+                ))
+            }
         };
         let mut archives = Vec::new();
-        for entry in entries.flatten() {
+        for entry in entries {
+            let entry = entry.map_err(|error| {
+                event_log_error(
+                    "read event archive directory",
+                    format!("{}: {error}", self.root.display()),
+                )
+            })?;
             let name = entry.file_name().to_string_lossy().into_owned();
             let Some(rest) = name
                 .strip_prefix("events.")
@@ -705,33 +768,47 @@ impl EventLog {
             let (Ok(from_seq), Ok(to_seq)) = (from.parse::<u64>(), to.parse::<u64>()) else {
                 continue;
             };
-            let size = probe_metadata(&entry.path())
-                .map(|meta| meta.len())
-                .unwrap_or(0);
-            archives.push((name, entry.path(), from_seq, to_seq, size));
+            let path = entry.path();
+            let size = probe_metadata(&path)
+                .map_err(|error| {
+                    event_log_error("stat event archive", format!("{}: {error}", path.display()))
+                })?
+                .len();
+            archives.push((name, path, from_seq, to_seq, size));
         }
         archives.sort_by_key(|item| item.2);
         Ok(archives)
     }
 
     fn read_state_file(&self) -> Result<Option<EventState>, StageError> {
-        let text = match probe_read_to_string(&self.state_path()) {
+        let path = self.state_path();
+        let text = match probe_read_to_string(&path) {
             Ok(text) => text,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(event_log_error("read event state", error.to_string())),
+            Err(error) => {
+                return Err(event_log_error(
+                    "read event state",
+                    format!("{}: {error}", path.display()),
+                ))
+            }
         };
-        let state: EventState = serde_json::from_str(&text)
-            .map_err(|error| event_log_error("parse event state", error.to_string()))?;
+        let state: EventState = serde_json::from_str(&text).map_err(|error| {
+            event_log_error("parse event state", format!("{}: {error}", path.display()))
+        })?;
         if state.schema_version != EVENT_STATE_SCHEMA_VERSION {
             return Err(event_log_error(
                 "event state schema",
-                format!("unsupported schema {}", state.schema_version),
+                format!(
+                    "{}: unsupported schema {}",
+                    path.display(),
+                    state.schema_version
+                ),
             ));
         }
         if state.next_seq == 0 {
             return Err(event_log_error(
                 "event state",
-                "next_seq must be at least 1",
+                format!("{}: next_seq must be at least 1", path.display()),
             ));
         }
         Ok(Some(state))
@@ -789,7 +866,7 @@ impl EventLog {
             let event = parse_event_line(trimmed).map_err(|error| {
                 let mut wrapped = event_log_error(
                     "validate event segment",
-                    format!("{name}: {}", error.message),
+                    format!("{}: {}", path.display(), error.message),
                 );
                 wrapped.details = error.details.clone();
                 wrapped
@@ -859,7 +936,8 @@ impl EventLog {
                 return Err(event_log_error(
                     "validate event segment",
                     format!(
-                        "archive {name} size {} does not match directory metadata {expected_size}",
+                        "archive {} size {} does not match directory metadata {expected_size}",
+                        path.display(),
                         meta.size
                     ),
                 ));
@@ -1051,6 +1129,29 @@ impl EventLog {
         Ok(())
     }
 
+    /// Prune expired archives and persist the new retained floor while preserving monotonic seq.
+    pub fn prune_expired(&self, now_unix: u64) -> Result<u64, StageError> {
+        let _operation = self
+            .operation
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _guard = store::lock_exclusive(&self.lock_path())
+            .map_err(|error| map_store_error("lock event log", error))?;
+        self.cache().loaded = None;
+        let mut loaded = self.load_from_disk()?;
+        let before = loaded.archives.len();
+        let prior_floor = loaded.retained_from_seq;
+        self.prune_archives_locked(&mut loaded, now_unix)?;
+        let removed = before.saturating_sub(loaded.archives.len());
+        let floor = loaded.retained_from_seq.max(prior_floor);
+        loaded.retained_from_seq = floor;
+        if removed > 0 {
+            self.write_state(&loaded)?;
+        }
+        self.cache().loaded = Some(loaded);
+        Ok(removed as u64)
+    }
+
     pub fn recover_tail(&self, ts_unix: u64) -> Result<Option<EventV2>, StageError> {
         let _operation = self
             .operation
@@ -1084,6 +1185,10 @@ impl EventLog {
     }
 
     pub fn append(&self, mut event: EventV2, now_unix: u64) -> Result<EventV2, StageError> {
+        // Scrub before taking the lock: the redactor's cost scales with the event and must
+        // never hold up readers, subscribers or heartbeats. `seq`/`event_id` are assigned
+        // under the lock from log-internal counters.
+        scrub_event(&self.redactor, &mut event);
         let _operation = self
             .operation
             .lock()
@@ -1160,6 +1265,8 @@ impl EventLog {
         if event.ts_unix == 0 {
             event.ts_unix = now_unix;
         }
+        // Already scrubbed: caller events in `append`, and recovery markers are built only from
+        // log-internal names and counts.
         if event.detail.is_none() && !event.data.is_null() {
             event.detail = Some(event.data.clone());
         }

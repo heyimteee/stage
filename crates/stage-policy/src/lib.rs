@@ -176,6 +176,12 @@ pub const RULES: &[Rule] = &[
         matcher: rule_ignored_results,
     },
     Rule {
+        id: "defaulting-results",
+        description: "early-signal ratchet: result fallbacks/defaults must only shrink (unwrap_or_default, unwrap_or(0), .ok()?, .ok().flatten(), .flatten(), if let Ok(..) without else)",
+        include_policy_crate: true,
+        matcher: rule_defaulting_results,
+    },
+    Rule {
         id: "durable-best-effort",
         description: "best_effort must not wrap durable journal or store writes",
         include_policy_crate: false,
@@ -210,6 +216,12 @@ pub const RULES: &[Rule] = &[
         description: "test code sets XDG_RUNTIME_DIR only from the shared short runtime-root helper output",
         include_policy_crate: false,
         matcher: rule_test_runtime_dir,
+    },
+    Rule {
+        id: "redactor-constructor",
+        description: "boundary redactors are constructed only by process wiring (config.rs) and the redactor core; no env/fallback constructors elsewhere",
+        include_policy_crate: false,
+        matcher: rule_redactor_constructor,
     },
     Rule {
         id: "workspace-lints",
@@ -2880,6 +2892,105 @@ fn rule_lock_file_removal(_repo: &Repo, file: &RepoFile) -> Vec<String> {
     finder.findings
 }
 
+fn rule_defaulting_results(_repo: &Repo, file: &RepoFile) -> Vec<String> {
+    if !file.path.starts_with("crates/")
+        || !file.path.contains("/src/")
+        || file.path.starts_with("crates/stage-testkit/")
+    {
+        return Vec::new();
+    }
+    let parsed = match syn::parse_file(&file.text) {
+        Ok(parsed) => parsed,
+        Err(_) => return vec![String::from("parse-error")],
+    };
+    struct Finder {
+        findings: Vec<String>,
+    }
+    impl Finder {
+        fn record(&mut self, pattern: &str) {
+            self.findings.push(pattern.to_owned());
+        }
+    }
+    impl<'ast> syn::visit::Visit<'ast> for Finder {
+        fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
+            let name = node.method.to_string();
+            if name == "unwrap_or_default" {
+                self.record("unwrap_or_default");
+            } else if name == "unwrap_or" && node.args.len() == 1 {
+                if let syn::Expr::Lit(syn::ExprLit {
+                    lit: syn::Lit::Int(value),
+                    ..
+                }) = &node.args[0]
+                {
+                    if value.base10_digits() == "0" {
+                        self.record("unwrap_or_zero");
+                    }
+                }
+                // `unwrap_or(Value::Null)`: an unknown outcome turned into an empty value.
+                if let syn::Expr::Path(path) = &node.args[0] {
+                    if path
+                        .path
+                        .segments
+                        .last()
+                        .is_some_and(|segment| segment.ident == "Null")
+                    {
+                        self.record("unwrap_or_null");
+                    }
+                }
+            } else if name == "flatten" {
+                let receiver_ok = matches!(
+                    node.receiver.as_ref(),
+                    syn::Expr::MethodCall(receiver) if receiver.method == "ok"
+                );
+                if receiver_ok {
+                    self.record("ok_flatten");
+                } else {
+                    self.record("flatten");
+                }
+            }
+            syn::visit::visit_expr_method_call(self, node);
+        }
+
+        fn visit_expr_try(&mut self, node: &'ast syn::ExprTry) {
+            if let syn::Expr::MethodCall(call) = node.expr.as_ref() {
+                if call.method == "ok" {
+                    self.record("ok_try");
+                }
+            }
+            syn::visit::visit_expr_try(self, node);
+        }
+
+        fn visit_expr_if(&mut self, node: &'ast syn::ExprIf) {
+            if node.else_branch.is_none() {
+                if let syn::Expr::Let(let_expr) = node.cond.as_ref() {
+                    let is_ok = match let_expr.pat.as_ref() {
+                        syn::Pat::TupleStruct(tuple) => tuple
+                            .path
+                            .segments
+                            .last()
+                            .is_some_and(|segment| segment.ident == "Ok"),
+                        syn::Pat::Struct(strukt) => strukt
+                            .path
+                            .segments
+                            .last()
+                            .is_some_and(|segment| segment.ident == "Ok"),
+                        _ => false,
+                    };
+                    if is_ok {
+                        self.record("if_let_ok_without_else");
+                    }
+                }
+            }
+            syn::visit::visit_expr_if(self, node);
+        }
+    }
+    let mut finder = Finder {
+        findings: Vec::new(),
+    };
+    syn::visit::Visit::visit_file(&mut finder, &parsed);
+    finder.findings
+}
+
 fn rule_ignored_results(_repo: &Repo, file: &RepoFile) -> Vec<String> {
     if !file.path.starts_with("crates/") || !file.path.contains("/src/") {
         return Vec::new();
@@ -3921,6 +4032,60 @@ fn rule_test_runtime_dir(_repo: &Repo, file: &RepoFile) -> Vec<String> {
     findings.into_iter().collect()
 }
 
+fn rule_redactor_constructor(_repo: &Repo, file: &RepoFile) -> Vec<String> {
+    if !file.path.starts_with("crates/")
+        || !file.path.contains("/src/")
+        || matches!(
+            file.path.as_str(),
+            "crates/stage-core/src/redact.rs" | "crates/stage-platform/src/config.rs"
+        )
+    {
+        return Vec::new();
+    }
+    let Ok(parsed) = syn::parse_file(&file.text) else {
+        return vec![String::from("parse-error")];
+    };
+    struct Finder {
+        findings: BTreeSet<String>,
+    }
+    impl<'ast> syn::visit::Visit<'ast> for Finder {
+        fn visit_expr_call(&mut self, node: &'ast syn::ExprCall) {
+            if let syn::Expr::Path(path) = node.func.as_ref() {
+                let segments: Vec<String> = path
+                    .path
+                    .segments
+                    .iter()
+                    .map(|segment| segment.ident.to_string())
+                    .collect();
+                let last = segments.last().map(String::as_str).unwrap_or("");
+                if matches!(last, "redact_value" | "redact_str") {
+                    self.findings.insert(format!("redactor-constructor:{last}"));
+                }
+                let receiver_is_redactor = segments
+                    .iter()
+                    .rev()
+                    .nth(1)
+                    .is_some_and(|previous| previous == "Redactor");
+                if last == "boundary_redactor"
+                    || (receiver_is_redactor
+                        && matches!(
+                            last,
+                            "new" | "from_env" | "shared_default" | "for_single_user"
+                        ))
+                {
+                    self.findings.insert(format!("redactor-constructor:{last}"));
+                }
+            }
+            syn::visit::visit_expr_call(self, node);
+        }
+    }
+    let mut finder = Finder {
+        findings: BTreeSet::new(),
+    };
+    syn::visit::visit_file(&mut finder, &parsed);
+    finder.findings.into_iter().collect()
+}
+
 fn rule_workspace_lints(_repo: &Repo, file: &RepoFile) -> Vec<String> {
     match_workspace_lints(&file.path, &file.text)
 }
@@ -4321,6 +4486,52 @@ mod tests {
     }
 
     #[test]
+    fn defaulting_results_rule_flags_result_fallbacks_in_product_sources() {
+        let repo = Repo {
+            files: Vec::new(),
+            paths: BTreeSet::new(),
+        };
+        let file = RepoFile {
+            path: String::from("crates/stage-core/src/example.rs"),
+            text: r#"
+fn probe(a: Result<u64, ()>, b: Result<Option<u64>, ()>) {
+    let _ = a.unwrap_or_default();
+    let _ = a.unwrap_or(0);
+    let _ = a.unwrap_or(Value::Null);
+    let _ = a.unwrap_or(serde_json::Value::Null);
+    let _ = a.unwrap_or(other);
+    let _ = a.unwrap_or(Null::new());
+    let _ = a.ok()?;
+    let _ = b.ok().flatten();
+    let _ = vec![a].into_iter().flatten().count();
+    if let Ok(value) = a { let _ = value; }
+    if let Ok(value) = a { let _ = value; } else { let _ = 1; }
+}
+"#
+            .to_owned(),
+        };
+        let findings = rule_defaulting_results(&repo, &file);
+        let count = |token: &str| {
+            findings
+                .iter()
+                .filter(|item| item.as_str() == token)
+                .count()
+        };
+        assert_eq!(count("unwrap_or_default"), 1);
+        assert_eq!(count("unwrap_or_zero"), 1);
+        assert_eq!(count("unwrap_or_null"), 2);
+        assert_eq!(count("ok_try"), 1);
+        assert_eq!(count("ok_flatten"), 1);
+        assert_eq!(count("flatten"), 1);
+        assert_eq!(count("if_let_ok_without_else"), 1);
+        let test_file = RepoFile {
+            path: String::from("crates/stage-core/tests/example.rs"),
+            text: file.text.clone(),
+        };
+        assert!(rule_defaulting_results(&repo, &test_file).is_empty());
+    }
+
+    #[test]
     fn baseline_diff_fails_on_new_and_disappeared_violations() {
         let mut baseline = Findings::new();
         baseline.insert(("a.rs".into(), "token".into()), 2);
@@ -4625,6 +4836,39 @@ mod durable_policy_tests {
             ),
         };
         assert!(rule_durable_seam_state(&repo, &gated_impl).is_empty());
+    }
+
+    #[test]
+    fn redactor_constructor_fixture_flags_out_of_wiring_construction() {
+        let repo = Repo {
+            files: Vec::new(),
+            paths: BTreeSet::new(),
+        };
+        let bad = RepoFile {
+            path: String::from("crates/staged/src/daemon.rs"),
+            text: String::from(
+                "fn x() { let _ = stage_core::redact::Redactor::from_env(); let _ = Redactor::new(vec![], vec![]); let _ = boundary_redactor(); crate::config::load_with_redactor(None); let _ = redact_value(&v, \"u\", \"/h\"); let _ = stage_core::redact::redact_str(\"t\", \"u\", \"/h\"); }",
+            ),
+        };
+        let findings = rule_redactor_constructor(&repo, &bad);
+        assert_eq!(
+            findings,
+            vec![
+                String::from("redactor-constructor:boundary_redactor"),
+                String::from("redactor-constructor:from_env"),
+                String::from("redactor-constructor:new"),
+                String::from("redactor-constructor:redact_str"),
+                String::from("redactor-constructor:redact_value"),
+            ],
+            "constructing or falling back to a redactor outside wiring must be flagged"
+        );
+        let wiring = RepoFile {
+            path: String::from("crates/stage-platform/src/config.rs"),
+            text: String::from(
+                "fn redactor_for_config() { let _ = Redactor::new(vec![], vec![]); }",
+            ),
+        };
+        assert!(rule_redactor_constructor(&repo, &wiring).is_empty());
     }
 
     #[test]

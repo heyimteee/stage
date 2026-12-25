@@ -309,10 +309,20 @@ pub fn load_twin_evidence(
     } else {
         path.to_path_buf()
     };
+    if path.is_dir() && path.join("import.json").is_file() {
+        return Err(String::from(
+            "imported evidence is not certifiable by default (allow_imported=false)",
+        ));
+    }
     let text = std::fs::read_to_string(&file)
         .map_err(|error| format!("read twin evidence {}: {error}", file.display()))?;
     let raw: Value = serde_json::from_str(&text)
         .map_err(|error| format!("parse twin evidence {}: {error}", file.display()))?;
+    if raw.get("trust").and_then(Value::as_str) == Some("imported") {
+        return Err(String::from(
+            "imported evidence is not certifiable by default (allow_imported=false)",
+        ));
+    }
     let mut evidence = if raw.get("run_id").is_some() {
         serde_json::from_value::<TwinEvidence>(raw)
             .map_err(|error| format!("parse TwinEvidence {}: {error}", file.display()))?

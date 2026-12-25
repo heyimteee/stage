@@ -46,8 +46,14 @@ impl ViewerStatus {
                 .get("tainted")
                 .and_then(Value::as_str)
                 .map(str::to_owned),
-            captures: value.get("captures").and_then(Value::as_u64).unwrap_or(0),
-            inputs: value.get("inputs").and_then(Value::as_u64).unwrap_or(0),
+            captures: value
+                .get("captures")
+                .and_then(Value::as_u64)
+                .unwrap_or(u64::MIN),
+            inputs: value
+                .get("inputs")
+                .and_then(Value::as_u64)
+                .unwrap_or(u64::MIN),
         })
     }
 }

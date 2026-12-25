@@ -113,8 +113,7 @@ fn selftest_evidence_path() -> std::path::PathBuf {
         .join("selftest");
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_nanos())
-        .unwrap_or(0);
+        .map_or(0, |duration| duration.as_nanos());
     evidence_dir.join(format!(
         "selftest-{}-{}-{nanos}.json",
         crate::setup::now_unix_u64(),
@@ -185,36 +184,32 @@ fn selftest_preflight_clean(health: &Value) -> std::result::Result<Value, StageE
     let result = &health["result"];
     let status_ok = result["status"].as_str() == Some("ok");
     let session_present = result["session"]["present"].as_bool().unwrap_or(false);
-    let tainted: Vec<String> = result["session"]["tainted"]
-        .as_array()
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect()
-        })
-        .unwrap_or_default();
+    let tainted: Vec<String> = match result["session"]["tainted"].as_array() {
+        Some(items) => items
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect(),
+        None => Vec::new(),
+    };
     let viewer_wanted = result["viewer"]["wanted"].as_bool().unwrap_or(false);
     let viewer_connected = result["viewer"]["connected"].as_bool().unwrap_or(false);
     let viewer_tainted = result["viewer"]["tainted"].as_bool().unwrap_or(false);
     let lease_held = result["host_lease_held"].as_bool().unwrap_or(true);
     let lease_status = result["lease_status"].as_str().unwrap_or("error");
-    let pending_recovery = result["pending_recovery_ops"].as_u64().unwrap_or(0);
-    let stale_locks = result["stale_locks"].as_u64().unwrap_or(0);
+    let pending_recovery = result["pending_recovery_ops"].as_u64().unwrap_or(u64::MIN);
+    let stale_locks = result["stale_locks"].as_u64().unwrap_or(u64::MIN);
     let events_ok = result["events_ok"].as_bool().unwrap_or(false);
     let journal_ok = result["journal_ok"].as_bool().unwrap_or(true);
     let engine_ok = result["engine_ok"].as_bool().unwrap_or(true);
-    let failed_checks: Vec<Value> = result["checks"]
-        .as_array()
-        .map(|checks| {
-            checks
-                .iter()
-                .filter(|check| check["status"].as_str() == Some("fail"))
-                .cloned()
-                .collect()
-        })
-        .unwrap_or_default();
+    let failed_checks: Vec<Value> = match result["checks"].as_array() {
+        Some(checks) => checks
+            .iter()
+            .filter(|check| check["status"].as_str() == Some("fail"))
+            .cloned()
+            .collect(),
+        None => Vec::new(),
+    };
     let clean = status_ok
         && !session_present
         && tainted.is_empty()
@@ -424,8 +419,8 @@ pub(crate) fn run_selftest(
     let snapshot_before = match selftest_machine_snapshot() {
         Ok(snapshot) => {
             let provisioned_account = provision["account"].as_str().unwrap_or("");
-            let provisioned_uid = provision["uid"].as_u64().unwrap_or(0);
-            let console_uid = snapshot["console_uid"].as_u64().unwrap_or(0);
+            let provisioned_uid = provision["uid"].as_u64().unwrap_or(u64::MIN);
+            let console_uid = snapshot["console_uid"].as_u64().unwrap_or(u64::MIN);
             let console_hash = snapshot["console_account_sha256"].as_str().unwrap_or("");
             if console_uid == provisioned_uid
                 || console_hash
@@ -468,13 +463,20 @@ pub(crate) fn run_selftest(
                 .find(|entry| entry["id"].as_str() == Some(mode_text))
         })
         .and_then(|entry| entry.get("display"))
-        .cloned()
-        .unwrap_or(Value::Null);
-    let width = display.get("width_pt").and_then(Value::as_u64).unwrap_or(0);
-    let height = display
-        .get("height_pt")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
+        .cloned();
+    let (width, height) = match display {
+        Some(display) => (
+            display
+                .get("width_pt")
+                .and_then(Value::as_u64)
+                .unwrap_or(u64::MIN),
+            display
+                .get("height_pt")
+                .and_then(Value::as_u64)
+                .unwrap_or(u64::MIN),
+        ),
+        None => (0, 0),
+    };
     if width == 0 || height == 0 {
         let down = client.call("stages.down", json!({"stage": stage_name}));
         let mut errors = vec![StageError::new(

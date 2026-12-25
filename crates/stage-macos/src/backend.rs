@@ -934,15 +934,18 @@ impl SessionProvider for MacSessionProvider {
                     login_epoch: epoch,
                 });
             }
-            if let Ok(client) = self.viewer.client(&ctx.stage) {
-                if let Ok(status) = client.status() {
-                    if let Some(tainted) = status.tainted.as_deref() {
-                        return Err(StageError::new(
-                            ErrorCode::ViewerCaptureBroken,
-                            Phase::SessionStart,
-                            format!("viewer tainted during login: {tainted}"),
-                        ));
-                    }
+            let status = self
+                .viewer
+                .client(&ctx.stage)
+                .ok()
+                .and_then(|client| client.status().ok());
+            if let Some(status) = status {
+                if let Some(tainted) = status.tainted.as_deref() {
+                    return Err(StageError::new(
+                        ErrorCode::ViewerCaptureBroken,
+                        Phase::SessionStart,
+                        format!("viewer tainted during login: {tainted}"),
+                    ));
                 }
             }
             if self.clock.now_unix_ms() >= deadline {

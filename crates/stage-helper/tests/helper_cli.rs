@@ -1802,7 +1802,7 @@ fn every_op_rendered_actions_equal_executor_commands_and_approval_render() {
         let state_dir_placeholder = root.join(format!("case-{index}-state-pre"));
         let state_dir = root.join(format!("case-{index}-state"));
         let observed_owned =
-            matches!(op, HelperOp::RestoreBaseline { .. }).then(|| Vec::<String>::new());
+            matches!(op, HelperOp::RestoreBaseline { .. }).then(Vec::<String>::new);
         let observed = observed_owned.as_deref();
         let plan = stage_core::helper::preview_helper_op_with_context(
             op.clone(),
