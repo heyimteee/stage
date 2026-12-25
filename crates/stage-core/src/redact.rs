@@ -15,7 +15,9 @@ use crate::error::{ErrorCode, Phase, StageError};
 /// Version 5: `-p` after a database client anywhere on the line (any case, after a prompt,
 /// trace marker, `sudo`, `exec`, a quoted shell string, `RUN`) is a password flag again; `login` counts
 /// only as a registry subcommand (`docker|podman|oras|helm registry login`).
-pub const REDACTION_RULES_VERSION: u32 = 5;
+/// Version 6: `login` counts after any preceding command word (`<tool> login`, `az acr
+/// login`, `crane auth login`); a client word may also follow `=`, `:`, `[`, `{` or `,`.
+pub const REDACTION_RULES_VERSION: u32 = 6;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RedactionReport {
@@ -158,7 +160,7 @@ pub fn default_rule_patterns() -> Vec<(&'static str, String)> {
         ),
         (
             "shell_p_flag",
-            r#"(?i)((?:^|[\s$#%>+;&|"'`(/])(?:mysql\w*|mariadb\w*|psql|sshpass|mongo\w*|redis-cli|pg_\w+|(?:docker|podman|oras|helm(?-i:[^\S\n])+registry)(?-i:[^\S\n])+login)\b(?-i:[^\n])*?(?-i:[^\S\n])-p(?-i:[^\S\n])*)(?-i:[^\s-])(?-i:\S)*"#,
+            r#"(?i)((?:^|[\s$#%>+;&|"'`(/=:\[{,])(?:mysql\w*|mariadb\w*|psql|sshpass|mongo\w*|redis-cli|pg_\w+|(?-i:\S)+(?-i:[^\S\n])+login)\b(?-i:[^\n])*?(?-i:[^\S\n])-p(?-i:[^\S\n])*)(?-i:[^\s-])(?-i:\S)*"#,
         ),
         // URL userinfo (`user:password` before the host): runs before the email rule, which
         // would otherwise take the password and host for an address.

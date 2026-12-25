@@ -866,6 +866,8 @@ struct CutScan {
     in_pem: bool,
     /// A `-----BEGIN` marker was seen on this line (`in_pem` waits for `PRIVATE`).
     begin_on_line: bool,
+    /// Offset of the current line's first byte in the pending text.
+    line_start: usize,
     in_ws: bool,
     tok_start: Option<usize>,
     prev_keyish: bool,
@@ -927,12 +929,13 @@ impl CutScan {
         if has(b"-----end") {
             self.in_pem = false;
         }
-        // `docker|podman|oras|helm` precede `login`: the line must not be cut between them.
-        const COMMANDS: [&[u8]; 12] = [
-            b"docker",
-            b"podman",
-            b"oras",
-            b"helm",
+        // `<tool> login … -p <pw>` needs the word before `login`: retract the in-line cuts
+        // offered earlier on this line (an emitted cut is at least `carry` bytes back).
+        if has(b"login") {
+            let line_start = self.line_start;
+            self.cuts.retain(|cut| *cut <= line_start);
+        }
+        const COMMANDS: [&[u8]; 8] = [
             b"login",
             b"mysql",
             b"mariadb",
@@ -974,6 +977,7 @@ impl CutScan {
                 self.in_comment = false;
                 self.no_cut = false;
                 self.begin_on_line = false;
+                self.line_start = i + 1;
                 self.line_first = true;
                 self.line_ws = 0;
                 if let Some(indent) = self.block_pending.take() {
@@ -1045,6 +1049,7 @@ impl CutScan {
     fn rebase(&mut self, cut: usize) {
         self.pos = self.pos.saturating_sub(cut);
         self.tok_start = self.tok_start.map(|start| start.saturating_sub(cut));
+        self.line_start = self.line_start.saturating_sub(cut);
         while self.cuts.front().is_some_and(|front| *front <= cut) {
             self.cuts.pop_front();
         }
