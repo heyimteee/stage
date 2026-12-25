@@ -8,7 +8,9 @@ use std::sync::OnceLock;
 /// Version 3: the redaction contract's line-local classes (env names, HTTP auth/cookies, URL
 /// userinfo and signed queries, vendor tokens, JWTs, shell credential flags) and the
 /// block-structured carry rules (block scalars, PEM bodies, escaped line breaks).
-pub const REDACTION_RULES_VERSION: u32 = 3;
+/// Version 4: `#…` values and block-scalar header tokens are redacted (keeping the key or
+/// block pending); `-p` counts as a password flag only after a leading command word.
+pub const REDACTION_RULES_VERSION: u32 = 4;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RedactionReport {
@@ -235,7 +237,7 @@ fn line_rules() -> &'static [(&'static str, Regex, &'static str)] {
             (
                 "shell_p_flag",
                 String::from(
-                    r"(?i)(\b(?:mysql\w*|mariadb\w*|psql|sshpass|login|mongo\w*|redis-cli|pg_\w+)\b[^\n]*?[^\S\n]-p[^\S\n]*)[^\s-]\S*",
+                    r"^([^\S\n]*(?:\$[^\S\n]+)?(?:(?:sudo|docker)[^\S\n]+)*(?:mysql\w*|mariadb\w*|psql|sshpass|login|mongo\w*|redis-cli|pg_\w+)\b[^\n]*?[^\S\n]-p[^\S\n]*)[^\s-]\S*",
                 ),
                 "${1}<REDACTED>",
             ),
@@ -594,18 +596,26 @@ fn scrub_secret_line(
                     return caps[0].to_owned();
                 }
                 // A block-scalar header opens a secret block: the lines under it are the value.
+                // The header token itself is redacted too (fail-safe).
                 if is_block_header(&caps[4]) {
                     block_header = true;
-                    return caps[0].to_owned();
+                    found += 1;
+                    return format!("{}{}{}<REDACTED>", &caps[1], &caps[2], &caps[3]);
                 }
-                // A value that is only a comment is not the value: the key stays pending.
+                // A value starting with `#` may be a comment: the key stays pending for the
+                // next line. A bare `#` is left visible; `#text` may be the value itself and is
+                // redacted as well (fail-safe).
                 if caps[4].starts_with('#') {
                     comment_key = Some(if name == "api_key" {
                         PendingKey::ApiKey
                     } else {
                         PendingKey::Secret
                     });
-                    return caps[0].to_owned();
+                    if &caps[4] == "#" {
+                        return caps[0].to_owned();
+                    }
+                    found += 1;
+                    return format!("{}{}{}<REDACTED>", &caps[1], &caps[2], &caps[3]);
                 }
                 found += 1;
                 open = value_is_unclosed_quote(&caps[4]);
@@ -699,8 +709,22 @@ fn apply_pending(
         let quoted_key = matches!(value.as_bytes().first(), Some(b'"' | b'\''))
             && after.trim_start().starts_with([':', '=']);
         if value.starts_with('#') {
-            // A comment is not the value; the key stays pending for the next line.
-            out.push_str(value);
+            // Maybe a comment: the key stays pending for the next line. `#text` may also be
+            // the value, so it is redacted (fail-safe); a bare `#` is left visible.
+            if value == "#" {
+                out.push_str(value);
+            } else {
+                out.push_str("<REDACTED>");
+                bump(
+                    counts,
+                    if kind == PendingKey::ApiKey {
+                        "api_key"
+                    } else {
+                        "secret_kv"
+                    },
+                    1,
+                );
+            }
             out.push_str(after);
             return (out, false);
         }
