@@ -75,7 +75,45 @@ const LEAK_CORPUS: &[(&str, &str)] = &[
         "tokens:\n  github:\n    ghp_ABCDEF123456\n",
         "ghp_ABCDEF123456",
     ),
+    ("passwords:\n  - hunter1\n  - hunter2\n", "hunter2"),
+    (
+        "passwords:\n  - hunter1\n  - hunter2\n  - hunter3\n",
+        "hunter3",
+    ),
+    ("tokens:\n  - ghp_ONE111\n  - ghp_TWO222\n", "ghp_TWO222"),
+    ("tokens:\n- ghp_ONE111\n- ghp_TWO222\n", "ghp_TWO222"),
+    (
+        "passwords:\n  - hunter1\n  - hunter2\nname: visible\n",
+        "hunter2",
+    ),
+    ("password: # set below\n  hunter2\n", "hunter2"),
+    ("password:\n  # set below\n  hunter2\n", "hunter2"),
+    (
+        "tokens:\n  - ghp_ONE111\n  # second\n  - ghp_TWO222\n",
+        "ghp_TWO222",
+    ),
 ];
+
+/// Text that must stay readable around redacted secrets: (text, visible fragment).
+const VISIBLE_CASES: &[(&str, &str)] = &[
+    (
+        "passwords:\n  - hunter1\n  - hunter2\nname: visible\n",
+        "name: visible",
+    ),
+    ("tokens:\n  - ghp_ONE111\nother: shown\n", "other: shown"),
+];
+
+#[test]
+fn text_after_a_secret_list_stays_readable() {
+    let redactor = Redactor::for_single_user("local-user", "/tmp/local-home");
+    for (text, visible) in VISIBLE_CASES {
+        let out = redactor.scrub_str(text);
+        assert!(
+            out.contains(visible),
+            "{visible:?} lost from {text:?}: {out:?}"
+        );
+    }
+}
 
 #[test]
 fn multi_line_secrets_never_survive_whole_text_redaction() {

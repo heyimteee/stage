@@ -29,6 +29,7 @@ enum PendingKey {
 /// * `open_quote`: a secret's quoted value did not close on its line; following lines are
 ///   redacted up to the closing quote. There is no line cap: past any cap the only safe
 ///   behaviour is to keep redacting, and holding the state costs nothing.
+/// * `list`: the claimed value was a `-` list item; sibling items are secrets as well.
 /// * `names`: account names discovered from `/Users/<name>` paths, redacted from then on.
 ///
 /// A fresh (default) carry is what every non-streaming call starts from.
@@ -37,6 +38,9 @@ pub struct ScrubCarry {
     names: std::collections::BTreeSet<String>,
     pending: Option<PendingKey>,
     open_quote: Option<u8>,
+    /// A secret key's value was a YAML list item at this indent: following `-` items at the
+    /// same or deeper indent are values too, until a line that is not a list item.
+    list: Option<(PendingKey, usize)>,
 }
 
 impl ScrubCarry {
@@ -342,8 +346,19 @@ fn scrub_secret_line(
         }
     } else {
         pending_kind = carry.pending.take();
+        if let Some((kind, indent)) = carry.list {
+            let trimmed = body.trim_start();
+            let line_indent = body.len() - trimmed.len();
+            let is_item = trimmed.starts_with('-') && line_indent >= indent;
+            if is_item || trimmed.starts_with('#') {
+                pending_kind.get_or_insert(kind);
+            } else {
+                carry.list = None;
+            }
+        }
     }
     let mut line = rest.to_owned();
+    let mut forced_pending = None;
     let simple: [(&str, Option<&Regex>, &str); 3] = [
         ("bearer_header", bearer_header_re(), "${1}<REDACTED>"),
         ("bearer", bearer_any_re(), "Bearer <REDACTED>"),
@@ -367,11 +382,21 @@ fn scrub_secret_line(
         }
         let mut found = 0u64;
         let mut open = None;
+        let mut comment_key = None;
         line = regex
             .replace_all(&line, |caps: &regex::Captures| {
                 // A bare separator is the key's own `=`/`:` (value on the next line), not a
                 // value; leave it for the pending-key state.
                 if caps[4].bytes().all(|byte| byte == b':' || byte == b'=') {
+                    return caps[0].to_owned();
+                }
+                // A value that is only a comment is not the value: the key stays pending.
+                if caps[4].starts_with('#') {
+                    comment_key = Some(if name == "api_key" {
+                        PendingKey::ApiKey
+                    } else {
+                        PendingKey::Secret
+                    });
                     return caps[0].to_owned();
                 }
                 found += 1;
@@ -382,6 +407,9 @@ fn scrub_secret_line(
         bump(counts, name, found);
         if open.is_some() {
             carry.open_quote = open;
+        }
+        if comment_key.is_some() {
+            forced_pending = comment_key;
         }
     }
     // The line's own rules ran first: a pending key only claims what is left unredacted.
@@ -406,7 +434,7 @@ fn scrub_secret_line(
     } else if trailing_bearer_re().is_some_and(|re| re.is_match(&line)) {
         Some(PendingKey::Bearer)
     } else {
-        unsatisfied
+        forced_pending.or(unsatisfied)
     };
 }
 
@@ -427,6 +455,8 @@ fn apply_pending(
     };
     let mut out = String::with_capacity(line.len());
     let mut rest = line;
+    let indent = line.len() - line.trim_start().len();
+    let mut saw_dash = false;
     loop {
         if rest.trim_start().starts_with("<REDACTED>") {
             out.push_str(rest);
@@ -442,10 +472,20 @@ fn apply_pending(
         out.push_str(lead);
         let quoted_key = matches!(value.as_bytes().first(), Some(b'"' | b'\''))
             && after.trim_start().starts_with([':', '=']);
+        if value.starts_with('#') {
+            // A comment is not the value; the key stays pending for the next line.
+            out.push_str(value);
+            out.push_str(after);
+            return (out, false);
+        }
         if value.ends_with([':', '=']) || value == "-" || quoted_key {
+            saw_dash |= value == "-";
             out.push_str(value);
             rest = after;
             continue;
+        }
+        if saw_dash && kind != PendingKey::Bearer {
+            carry.list = Some((kind, indent));
         }
         out.push_str("<REDACTED>");
         let rule = match kind {
