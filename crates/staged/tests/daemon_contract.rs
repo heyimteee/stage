@@ -941,6 +941,68 @@ fn event_stream_supports_replay_subscription_heartbeat_end_and_cursor_expiry() {
     }
 }
 
+/// The event log is read without re-scrubbing, so the subscription boundary scrubs every
+/// event frame (the response boundary covers `events.list`). An out-of-band line holding a
+/// home path never reaches a client raw.
+#[test]
+fn subscription_and_list_scrub_out_of_band_event_lines() {
+    let _watchdog = stage_test_support::test_watchdog!();
+    let h = start_harness("oob-scrub");
+    let listed = call(
+        &h.socket,
+        json!({"op": "events.list", "id": "cursor", "params": {"limit": 200}}),
+    );
+    let cursor = listed["result"]["next_seq"].as_u64().unwrap();
+    let path = h.roots.evidence_root.join("events.jsonl");
+    let seq = cursor + 1;
+    let mut raw = stage_platform::events_v2::EventV2::new(
+        100,
+        seq,
+        "stage.note",
+        stage_core::evidence_v2::EventCategoryV2::Stage,
+        "stored /tmp/stage-test-home/notes.txt",
+    );
+    raw.schema_version = stage_platform::events_v2::EVENT_SCHEMA_VERSION;
+    raw.event_id = format!("evt-{seq}");
+    raw.data = json!({"path": "/tmp/stage-test-home/notes.txt"});
+    let line = serde_json::to_string(&raw).unwrap();
+    let mut text = fs::read_to_string(&path).unwrap();
+    text.push_str(&line);
+    text.push('\n');
+    fs::write(&path, text).unwrap();
+
+    let listed = call(
+        &h.socket,
+        json!({"op": "events.list", "id": "list", "params": {"since_seq": cursor}}),
+    );
+    assert_eq!(listed["ok"], true, "{listed}");
+    let listed_text = listed.to_string();
+    assert!(listed_text.contains("stored <HOME>"), "{listed_text}");
+    assert!(!listed_text.contains("stage-test-home"), "{listed_text}");
+
+    let (mut stream, mut reader) = connect(&h.socket);
+    assert_eq!(hello(&mut stream, &mut reader, 2)["ok"], true);
+    send(
+        &mut stream,
+        &json!({
+            "op": "events.subscribe",
+            "id": "oob",
+            "params": {"since_seq": cursor, "wait_ms": 1000, "heartbeat_ms": 3000},
+        }),
+    );
+    assert_eq!(read_line(&mut reader)["type"], "ack");
+    let frame = loop {
+        let frame = read_line(&mut reader);
+        if frame["type"] == "event" && frame["event"]["type"] == "stage.note" {
+            break frame;
+        }
+        assert_ne!(frame["type"], "end", "no stage.note frame before end");
+    };
+    let frame_text = frame.to_string();
+    assert!(frame_text.contains("stored <HOME>"), "{frame_text}");
+    assert!(!frame_text.contains("stage-test-home"), "{frame_text}");
+}
+
 #[test]
 fn event_log_failure_fails_closed_before_mutation_side_effects() {
     let _watchdog = stage_test_support::test_watchdog!();

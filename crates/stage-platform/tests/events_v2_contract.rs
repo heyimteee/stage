@@ -729,3 +729,34 @@ fn append_redacts_every_event_string_field_and_nested_sensitive_values() {
     assert_eq!(page.events[0].detail.as_ref().unwrap()["safe"], "ok");
     cleanup(&root);
 }
+
+/// Reading the log never re-runs the redactor: events are scrubbed once at append, and
+/// served content is scrubbed at the response or subscription boundary, outside the log's
+/// lock. An out-of-band line is therefore returned exactly as stored.
+#[test]
+fn reading_the_log_returns_stored_events_without_rescrubbing() {
+    let root = temp_root("read-no-rescrub");
+    let log = EventLog::new(root.path(), redactor_fixture());
+    let first = log
+        .append(event("stage.up", EventCategoryV2::Stage, 1), 101)
+        .unwrap();
+    let mut raw = event("stage.note", EventCategoryV2::Stage, 2);
+    raw.schema_version = EVENT_SCHEMA_VERSION;
+    raw.seq = first.seq + 1;
+    raw.event_id = format!("evt-{}", raw.seq);
+    raw.message = String::from("stored /tmp/stage-test-home/notes.txt");
+    let mut line = serde_json::to_string(&raw).unwrap();
+    line.push('\n');
+    let path = root.path().join("events.jsonl");
+    let mut text = fs::read_to_string(&path).unwrap();
+    text.push_str(&line);
+    fs::write(&path, text).unwrap();
+    let page = log
+        .read_after(Some(first.seq), &EventFilter::default(), Some(10), 10)
+        .unwrap();
+    assert_eq!(page.events.len(), 1, "{:?}", page.events);
+    assert_eq!(
+        page.events[0].message, "stored /tmp/stage-test-home/notes.txt",
+        "a read must not re-scrub stored events"
+    );
+}
