@@ -1853,6 +1853,31 @@ mod tests {
         TempRoot::check_no_leaks();
     }
 
+    #[test]
+    fn ndjson_tail_survives_a_window_that_starts_mid_character_and_ignores_blank_lines() {
+        let root = temp_root("ndjson-tail-utf8");
+        // 102-byte lines of two-byte characters: the 64 KiB seek window lands inside one.
+        let log = root.join("utf8.ndjson");
+        let line = format!("x{}\n", "\u{e9}".repeat(50));
+        fs::write(&log, line.repeat(3000)).unwrap();
+        let tail = stage_platform::evidence_ops::read_ndjson_tail(&log, 1000).unwrap();
+        assert_eq!(tail.len(), 1000);
+        // Blank lines never count toward the requested number of lines.
+        let sparse = root.join("sparse.ndjson");
+        let mut text = String::new();
+        for index in 0..200 {
+            text.push_str(&format!("{{\"n\":{index}}}\n"));
+            text.push_str(&"\n".repeat(60));
+        }
+        fs::write(&sparse, text).unwrap();
+        let tail = stage_platform::evidence_ops::read_ndjson_tail(&sparse, 100).unwrap();
+        assert_eq!(tail.len(), 100);
+        assert_eq!(tail[0]["n"], 100);
+        assert_eq!(tail[99]["n"], 199);
+        drop(root);
+        TempRoot::check_no_leaks();
+    }
+
     /// Prepares the staging layout the engine prepares before it creates a bundle writer.
     fn create_bundle_writer(
         root: &std::path::Path,

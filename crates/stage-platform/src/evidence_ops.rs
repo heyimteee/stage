@@ -2584,10 +2584,14 @@ pub fn read_ndjson_tail(path: &Path, max_lines: usize) -> Result<Vec<Value>, Sta
     let mut buffer: Vec<u8> = Vec::new();
     const CHUNK: u64 = 64 * 1024;
     loop {
-        // Non-empty lines found so far, excluding the first (possibly partial) one unless
-        // the whole file has been read.
-        let newlines = buffer.iter().filter(|byte| **byte == b'\n').count();
-        if start == 0 || newlines > wanted + 1 {
+        // Complete non-blank lines found so far (the first segment may be partial); blank
+        // lines never count toward `wanted`.
+        let complete = buffer
+            .split(|byte| *byte == b'\n')
+            .skip(1)
+            .filter(|line| !line.iter().all(u8::is_ascii_whitespace))
+            .count();
+        if start == 0 || complete >= wanted {
             break;
         }
         if len - start >= NDJSON_TAIL_MAX_BYTES {
@@ -2606,15 +2610,18 @@ pub fn read_ndjson_tail(path: &Path, max_lines: usize) -> Result<Vec<Value>, Sta
         chunk.extend_from_slice(&buffer);
         buffer = chunk;
     }
-    let mut text = std::str::from_utf8(&buffer)
+    // The window may begin mid-line, even mid-character: drop the partial first line on raw
+    // bytes before decoding.
+    let complete: &[u8] = if start > 0 {
+        match buffer.iter().position(|byte| *byte == b'\n') {
+            Some(index) => &buffer[index + 1..],
+            None => &[],
+        }
+    } else {
+        &buffer
+    };
+    let text = std::str::from_utf8(complete)
         .map_err(|error| io_error(format!("read log {}: {error}", path.display())))?;
-    if start > 0 {
-        // The window begins mid-line: drop the partial first line.
-        text = match text.find('\n') {
-            Some(index) => &text[index + 1..],
-            None => "",
-        };
-    }
     let lines: Vec<&str> = text
         .lines()
         .filter(|line| !line.trim().is_empty())
