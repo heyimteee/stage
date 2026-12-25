@@ -80,6 +80,33 @@ pub(crate) fn inventory_mark_dirty(inner: &DaemonInner) {
     apply_delta(inner, |inventory| inventory.dirty = true);
 }
 
+fn apply_audit_delta(
+    inventory: &mut EvidenceInventory,
+    audit: stage_platform::evidence_ops::EvidenceAudit,
+) {
+    inventory.bundles += audit.bundles;
+    inventory.twin += audit.twin;
+    inventory.shadow += audit.shadow;
+    inventory.bare += audit.bare;
+    inventory.composite += audit.composite;
+    inventory.bytes = inventory.bytes.saturating_add(audit.bytes);
+    append_capped(
+        &mut inventory.invalid,
+        &mut inventory.invalid_total,
+        audit.invalid,
+    );
+    append_capped(
+        &mut inventory.unreadable,
+        &mut inventory.unreadable_total,
+        audit.unreadable,
+    );
+    append_capped(
+        &mut inventory.symlinks,
+        &mut inventory.symlinks_total,
+        audit.symlinks,
+    );
+}
+
 /// Apply the audit of one published bundle directory as a delta (O(that bundle)).
 pub(crate) fn inventory_note_bundle(inner: &DaemonInner, bundle_dir: &Path) {
     match std::fs::symlink_metadata(bundle_dir) {
@@ -92,25 +119,7 @@ pub(crate) fn inventory_note_bundle(inner: &DaemonInner, bundle_dir: &Path) {
         }
     }
     match stage_platform::evidence_ops::audit_bundle_dir(bundle_dir) {
-        Ok(audit) => apply_delta(inner, |inventory| {
-            inventory.bundles += audit.bundles;
-            inventory.twin += audit.twin;
-            inventory.shadow += audit.shadow;
-            inventory.bare += audit.bare;
-            inventory.bytes = inventory.bytes.saturating_add(audit.bytes);
-            let mut invalid = audit.invalid;
-            invalid.extend(audit.unreadable.iter().cloned());
-            append_capped(
-                &mut inventory.invalid,
-                &mut inventory.invalid_total,
-                invalid,
-            );
-            append_capped(
-                &mut inventory.symlinks,
-                &mut inventory.symlinks_total,
-                audit.symlinks,
-            );
-        }),
+        Ok(audit) => apply_delta(inner, |inventory| apply_audit_delta(inventory, audit)),
         Err(_) => inventory_mark_dirty(inner),
     }
 }
@@ -296,6 +305,27 @@ fn load_persisted_inventory(inner: &DaemonInner) -> Option<EvidenceInventory> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_delta_files_unreadable_bundles_as_unreadable_and_counts_composites() {
+        let mut inventory = EvidenceInventory::default();
+        let audit = stage_platform::evidence_ops::EvidenceAudit {
+            bundles: 1,
+            twin: 1,
+            composite: 1,
+            unreadable: vec![String::from("runs/twin/r1")],
+            ..Default::default()
+        };
+        apply_audit_delta(&mut inventory, audit);
+        assert_eq!(inventory.unreadable, vec![String::from("runs/twin/r1")]);
+        assert_eq!(inventory.unreadable_total, 1);
+        assert!(
+            inventory.invalid.is_empty() && inventory.invalid_total == 0,
+            "an unreadable bundle is not an invalid one: {:?}",
+            inventory.invalid
+        );
+        assert_eq!(inventory.composite, 1);
+    }
 
     #[test]
     fn a_scan_that_raced_a_delta_is_discarded_and_marks_dirty() {
