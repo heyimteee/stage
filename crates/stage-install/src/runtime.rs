@@ -654,11 +654,7 @@ pub fn confirm_approval_at_path(
     request: &stage_core::helper::HelperApprovalRequest,
     tty_path: &Path,
 ) -> Result<(), StageError> {
-    let mut tty = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(tty_path)
-        .map_err(|error| {
+    let mut tty = stage_platform::unix::open_tty_read_write(tty_path).map_err(|error| {
             StageError::new(
                 ErrorCode::PolicyApprovalRequired,
                 Phase::Preflight,

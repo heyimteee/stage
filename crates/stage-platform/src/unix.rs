@@ -194,6 +194,16 @@ pub fn socket_identity(path: &std::path::Path) -> Result<Option<SocketIdentity>,
 #[doc(hidden)]
 pub const DURABLE_PRIMITIVES: &[&str] = &["set_file_permissions_inner"];
 
+/// Open a local terminal/device path read-write without following symlinks (used for the
+/// interactive approval prompt on `/dev/tty`).
+pub fn open_tty_read_write(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    let flags =
+        nix::fcntl::OFlag::O_RDWR | nix::fcntl::OFlag::O_CLOEXEC | nix::fcntl::OFlag::O_NOFOLLOW;
+    let fd = nix::fcntl::open(path, flags, nix::sys::stat::Mode::empty())
+        .map_err(std::io::Error::from)?;
+    Ok(std::fs::File::from(fd))
+}
+
 /// Read a private secret file opened without following symlinks. The file must be a regular
 /// file owned by `expected_uid` with no group/other access bits (mode & 0o077 == 0).
 pub fn read_private_secret_file(
