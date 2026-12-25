@@ -32,18 +32,38 @@ fn evidence_root_text(inner: &DaemonInner) -> String {
 }
 
 fn persist_inventory(inner: &DaemonInner, inventory: &EvidenceInventory) {
-    let persist = (|| -> Result<(), StageError> {
-        let mut text = serde_json::to_string_pretty(inventory).map_err(|error| {
-            StageError::new(
-                ErrorCode::HarnessInternalError,
-                Phase::Report,
-                format!("evidence inventory json: {error}"),
-            )
-        })?;
-        text.push('\n');
-        stage_platform::store::write_derived_view(&inventory_path(inner), text.as_bytes(), 0o600)
-    })();
+    let persist = persist_inventory_with(&inventory_path(inner), inventory, |path, bytes| {
+        stage_platform::store::write_derived_view(path, bytes, 0o600)
+    });
     stage_core::durable::handle_derived_view_failure("daemon.evidence_inventory_persist", persist);
+}
+
+/// Write the inventory with `write`. When the write fails the previous file no longer
+/// describes the inventory, so it is removed: a restart then rescans instead of loading a
+/// stale snapshot.
+fn persist_inventory_with(
+    path: &Path,
+    inventory: &EvidenceInventory,
+    write: impl FnOnce(&Path, &[u8]) -> Result<(), StageError>,
+) -> Result<(), StageError> {
+    let mut text = serde_json::to_string_pretty(inventory).map_err(|error| {
+        StageError::new(
+            ErrorCode::HarnessInternalError,
+            Phase::Report,
+            format!("evidence inventory json: {error}"),
+        )
+    })?;
+    text.push('\n');
+    let Err(mut error) = write(path, text.as_bytes()) else {
+        return Ok(());
+    };
+    if let Err(remove) = stage_platform::store::remove_file_if_exists(path) {
+        error.message = format!(
+            "{}; the stale persisted inventory could not be removed either: {}",
+            error.message, remove.message
+        );
+    }
+    Err(error)
 }
 
 fn inventory_path(inner: &DaemonInner) -> PathBuf {
@@ -325,6 +345,31 @@ mod tests {
             inventory.invalid
         );
         assert_eq!(inventory.composite, 1);
+    }
+
+    #[test]
+    fn a_failed_persist_removes_the_stale_file_so_restart_rescans() {
+        let root = stage_test_support::ShortTempRoot::new().unwrap();
+        let path = root.path().join("evidence-inventory.json");
+        std::fs::write(&path, "{\"stale\":true}").unwrap();
+        let failing = |_: &Path, _: &[u8]| {
+            Err(StageError::new(
+                ErrorCode::HostIoError,
+                Phase::Report,
+                "disk full",
+            ))
+        };
+        let error =
+            persist_inventory_with(&path, &EvidenceInventory::default(), failing).unwrap_err();
+        assert!(error.message.contains("disk full"), "{}", error.message);
+        assert!(
+            !path.exists(),
+            "a failed write must not leave the old file loadable"
+        );
+        // A failed write with nothing to remove is just the write error.
+        let error =
+            persist_inventory_with(&path, &EvidenceInventory::default(), failing).unwrap_err();
+        assert!(!error.message.contains("removed"), "{}", error.message);
     }
 
     #[test]
