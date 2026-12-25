@@ -785,6 +785,7 @@ struct FakeHost {
     disabled: Mutex<BTreeMap<u32, String>>,
     overrides: Mutex<BTreeMap<String, CommandOutput>>,
     events: Option<std::sync::Arc<Mutex<Vec<String>>>>,
+    fail_euid: bool,
 }
 
 impl FakeHost {
@@ -799,7 +800,13 @@ impl FakeHost {
             disabled: Mutex::new(BTreeMap::new()),
             overrides: Mutex::new(BTreeMap::new()),
             events: None,
+            fail_euid: false,
         }
+    }
+
+    fn with_euid_error(mut self) -> Self {
+        self.fail_euid = true;
+        self
     }
 
     fn with_events(mut self, events: std::sync::Arc<Mutex<Vec<String>>>) -> Self {
@@ -831,8 +838,14 @@ impl HelperHost for FakeHost {
         self.macos
     }
 
-    fn euid(&self) -> u32 {
-        self.euid
+    fn euid(&self) -> anyhow::Result<u32> {
+        if self.fail_euid {
+            return Err(stage_helper::failure(
+                stage_core::error::ErrorCode::HostIoError,
+                "effective uid observation failed",
+            ));
+        }
+        Ok(self.euid)
     }
 
     fn now_unix(&self) -> u64 {
@@ -2584,8 +2597,8 @@ impl HelperHost for SimResetHost {
         true
     }
 
-    fn euid(&self) -> u32 {
-        0
+    fn euid(&self) -> anyhow::Result<u32> {
+        Ok(0)
     }
 
     fn now_unix(&self) -> u64 {
@@ -2894,5 +2907,37 @@ fn home_reset_recovers_after_a_crash_after_every_planned_step() {
             final_state.quarantine_home_exists
         );
     }
+    cleanup(&root);
+}
+
+#[test]
+fn helper_channel_propagates_effective_uid_observation_failure() {
+    let root = temp_root("euid-failure");
+    let config = test_config(&root);
+    let host = FakeHost::new(true, 0).with_euid_error();
+    host.add_account("stageaccount", 502, false);
+    let op = HelperOp::ApplyFirewallRules {
+        uid: 502,
+        allow_localhost_only: true,
+    };
+    let response = handle_channel_request(
+        request(HelperChannelAction::Execute { op }),
+        &config,
+        &host,
+        1000,
+    );
+    assert!(!response.ok, "{response:?}");
+    assert_eq!(response.code.as_deref(), Some("host.io_error"));
+    assert!(
+        response
+            .error
+            .as_deref()
+            .is_some_and(|message| message.contains("effective uid observation failed")),
+        "{response:?}"
+    );
+    assert!(host.commands().iter().all(|argv| {
+        argv.first().map(String::as_str) == Some("/usr/bin/id")
+            || argv.first().map(String::as_str) == Some("/usr/bin/dscl")
+    }));
     cleanup(&root);
 }

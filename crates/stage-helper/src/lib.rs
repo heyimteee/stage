@@ -110,7 +110,7 @@ fn stage_failure(error: StageError) -> anyhow::Error {
 /// observations and peer/euid context instead of requiring root or real macOS accounts.
 pub trait HelperHost: Send + Sync {
     fn is_macos(&self) -> bool;
-    fn euid(&self) -> u32;
+    fn euid(&self) -> Result<u32>;
     fn now_unix(&self) -> u64;
     fn console(&self) -> Result<ConsoleIdentity>;
     fn run(&self, argv: &[String], timeout_ms: u64) -> Result<CommandOutput>;
@@ -150,8 +150,8 @@ impl HelperHost for SystemHost {
         cfg!(target_os = "macos")
     }
 
-    fn euid(&self) -> u32 {
-        stage_platform::unix::current_uid().unwrap_or(1)
+    fn euid(&self) -> Result<u32> {
+        stage_platform::unix::current_uid().map_err(stage_failure)
     }
 
     fn now_unix(&self) -> u64 {
@@ -1568,7 +1568,11 @@ pub fn handle_channel_request(
                 Ok(value) => value,
                 Err(response) => return *response,
             };
-            if helper_is_mutating(&op) && host.euid() != 0 {
+            let euid = match host.euid() {
+                Ok(euid) => euid,
+                Err(error) => return failure_from_error(error),
+            };
+            if helper_is_mutating(&op) && euid != 0 {
                 return HelperChannelResponse::failure(
                     ErrorCode::PolicyHelperOpUnapproved,
                     "mutating helper operations must run as root",
@@ -1808,7 +1812,7 @@ fn write_channel_response(
 pub fn serve_channel(config: &HelperConfig, host: &dyn HelperHost) -> Result<()> {
     config.validate()?;
     ensure_private_state_dir(config)?;
-    let euid = host.euid();
+    let euid = host.euid()?;
     let listener = bind_helper_socket(&config.socket, config.owner_uid, euid)?;
     for incoming in listener.incoming() {
         let stream = match incoming {
