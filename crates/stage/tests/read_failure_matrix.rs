@@ -348,7 +348,9 @@ tests:
         if text.contains(raw.as_ref()) {
             return true;
         }
-        for base in [&env.evidence_root, &env.project] {
+        // The fixture home is a configured home path, so it redacts to `<HOME>` too.
+        let fixtures = env.project.join("fixtures");
+        for base in [&env.evidence_root, &env.project, &fixtures] {
             if let Ok(suffix) = target.strip_prefix(base) {
                 let redacted = if suffix.as_os_str().is_empty() {
                     String::from("<HOME>")

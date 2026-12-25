@@ -675,7 +675,10 @@ pub(crate) fn cmd_doctor(
                             "daemon.health",
                             "daemon",
                             ErrorCode::DaemonRecoveryRequired,
-                            "daemon health snapshot is unhealthy (and stale)",
+                            format!(
+                                "daemon health snapshot is unhealthy (and stale){}",
+                                failed_checks_suffix(&value)
+                            ),
                             "Run `stage doctor --json` and inspect the daemon health checks.",
                         )
                         .with_details(json!({
@@ -742,7 +745,10 @@ pub(crate) fn cmd_doctor(
                             "daemon.health",
                             "daemon",
                             ErrorCode::DaemonRecoveryRequired,
-                            format!("daemon health snapshot is {status}"),
+                            format!(
+                                "daemon health snapshot is {status}{}",
+                                failed_checks_suffix(&value)
+                            ),
                             "Run `stage doctor --json` and inspect the daemon health checks.",
                         )
                         .with_details(json!({
@@ -972,4 +978,27 @@ pub(crate) fn cmd_doctor(
             .unwrap_or_default();
         lines.join("\n")
     }))
+}
+
+/// `: <id>: <message>; ...` for the failed checks recorded in a daemon health snapshot, so a
+/// doctor failure names the failing target rather than only the overall status. The snapshot
+/// was redacted when the daemon wrote it.
+fn failed_checks_suffix(snapshot: &Value) -> String {
+    let Some(checks) = snapshot.get("checks").and_then(Value::as_array) else {
+        return String::new();
+    };
+    let failed: Vec<String> = checks
+        .iter()
+        .filter(|check| check.get("status").and_then(Value::as_str) == Some("fail"))
+        .filter_map(|check| {
+            let id = check.get("id").and_then(Value::as_str)?;
+            let message = check.get("message").and_then(Value::as_str)?;
+            Some(format!("{id}: {message}"))
+        })
+        .collect();
+    if failed.is_empty() {
+        String::new()
+    } else {
+        format!(": {}", failed.join("; "))
+    }
 }
