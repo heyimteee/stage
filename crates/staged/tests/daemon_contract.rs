@@ -3331,6 +3331,25 @@ fn health_does_not_report_ok_evidence_while_the_inventory_is_dirty() {
 }
 
 #[test]
+fn a_dirty_inventory_is_rescanned_on_every_next_cadence_tick() {
+    let _watchdog = stage_test_support::test_watchdog!();
+    let (h, _fake) = start_manual_cadence_harness("inv-dirty-every-tick");
+    let inner = h.inner();
+    for round in 0..3u64 {
+        let scans = inner.evidence_scan_count.load(Ordering::SeqCst);
+        inner.note_evidence_mutated();
+        assert!(inventory_of(&h).dirty, "round {round}");
+        inner.health_cadence_tick().unwrap();
+        assert_eq!(
+            inner.evidence_scan_count.load(Ordering::SeqCst),
+            scans + 1,
+            "round {round}: a dirty inventory must be rescanned by the very next tick"
+        );
+        assert!(!inventory_of(&h).dirty, "round {round}: warn cannot persist");
+    }
+}
+
+#[test]
 fn persisted_inventory_is_loaded_on_restart_only_when_it_still_matches() {
     let _watchdog = stage_test_support::test_watchdog!();
     let (mut h, fake) = start_manual_cadence_harness_with("inv-restart", |roots| {
