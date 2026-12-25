@@ -364,34 +364,25 @@ tests:
                 }
             }
         }
-        // Temp paths are redacted to a bare `<TMP>` (suffix included), so the path itself cannot
-        // be matched. Accept the placeholder only where it sits next to an I/O failure marker,
-        // never merely because `<TMP>` appears somewhere in the response.
-        (target.starts_with(&env.root) || target == env.config_path)
-            && path_is_temporary(&env.root)
-            && tmp_placeholder_names_failure(text)
+        // The temp root (and its first component, the short root itself) redacts to `<TMP>`;
+        // the rest of the path stays, so the target is named by its stable suffix.
+        temp_suffix_in(text, &env.root, target)
     }
 
-    fn tmp_placeholder_names_failure(text: &str) -> bool {
-        const MARKERS: [&str; 6] = [
-            "Permission denied",
-            "os error",
-            "rejected",
-            "No such file",
-            "Is a directory",
-            "unreadable",
-        ];
-        text.match_indices("<TMP>").any(|(at, _)| {
-            let mut start = at.saturating_sub(120);
-            while !text.is_char_boundary(start) {
-                start += 1;
-            }
-            let mut end = (at + 120).min(text.len());
-            while !text.is_char_boundary(end) {
-                end -= 1;
-            }
-            let window = &text[start..end];
-            MARKERS.iter().any(|marker| window.contains(marker))
+    /// True when `text` names `target` as `<TMP>/<suffix>` (or a bare `<TMP>` for the root
+    /// itself), with the suffix ending at a path boundary.
+    fn temp_suffix_in(text: &str, root: &Path, target: &Path) -> bool {
+        let Ok(suffix) = target.strip_prefix(root) else {
+            return false;
+        };
+        let needle = if suffix.as_os_str().is_empty() {
+            String::from("<TMP>")
+        } else {
+            format!("<TMP>/{}", suffix.display())
+        };
+        text.match_indices(&needle).any(|(at, found)| {
+            !text[at + found.len()..]
+                .starts_with(|c: char| c.is_alphanumeric() || "/._-".contains(c))
         })
     }
 
@@ -400,18 +391,6 @@ tests:
             return false;
         };
         text_contains_path(env, &text, target)
-    }
-
-    fn path_is_temporary(root: &Path) -> bool {
-        // ShortTempRoot places roots under /tmp regardless of TMPDIR.
-        if root.starts_with("/tmp") {
-            return true;
-        }
-        let temp = std::env::temp_dir();
-        let Ok(canonical) = fs::canonicalize(&temp) else {
-            return true;
-        };
-        root.starts_with(&canonical) || root.starts_with(&temp)
     }
 
     fn short(value: &Value) -> String {
