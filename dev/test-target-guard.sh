@@ -48,15 +48,23 @@ for d in "$T/target-old" "$T/other-old"; do find "$d" -exec touch -h -d '3 hours
 exec 9>>.worktrees/locked/target/debug/.cargo-lock; flock -n 9  # held by this shell, no child
 (cd .worktrees/tooled && exec -a cargo sleep 300) & pids+=($!)
 R=$PWD/.worktrees/reap/target/debug/deps
-for n in orphan tooled kept; do cp "$(command -v sleep)" "$R/t-$n"; done
-setsid -f "$R/t-orphan" 301; setsid -f "$R/t-kept" 302
+alive() { # a live process runs from the copied binary t-<name> (deleted or not)
+  local p; for p in /proc/[0-9]*; do
+    case "$(readlink "$p/exe" 2>/dev/null)" in "$R/t-$1" | "$R/t-$1 (deleted)") return 0 ;; esac
+  done; return 1
+}
+not_alive() { ! alive "$1"; }
+# Copies of bash (sleep may be a multi-call binary that dispatches on its own name); `; :` keeps
+# bash from exec-ing sleep, so each process keeps running from its copied binary.
+for n in orphan tooled kept; do cp "$(command -v bash)" "$R/t-$n"; done
+setsid -f "$R/t-orphan" -c 'sleep 301; :'; setsid -f "$R/t-kept" -c 'sleep 302; :'
 # A build tool parent: bash re-executed with argv0 "cargo", running a script that starts the test binary.
-printf '"%s" 303 &\nwait\n' "$R/t-tooled" > "$S/child.sh"
+printf '"%s" -c "sleep 303; :" &\nwait\n' "$R/t-tooled" > "$S/child.sh"
 printf 'exec -a cargo bash "%s"\n' "$S/child.sh" > "$S/runner.sh"
 setsid -f bash "$S/runner.sh"
-sleep 1; rm "$R/t-orphan" "$R/t-tooled"
-alive() { pgrep -f "t-$1 30" >/dev/null; }
-not_alive() { ! alive "$1"; }
+sleep 1
+for n in orphan tooled kept; do expect "test process t-$n started (precondition)" alive "$n"; done
+rm "$R/t-orphan" "$R/t-tooled"
 
 g() { python3 -I "$guard" --repo . --total-cap 1 --min-free 0 --temp-dir "$T" --temp-max-age 30 --process-max-age 0.001 \
       --state "$S/state.json" "$@" > "$S/out" || true; sed "s#$S/##g" "$S/out"; }
