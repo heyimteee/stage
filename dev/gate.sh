@@ -65,6 +65,7 @@ cleanup() {
   if [ -n "$rev" ]; then cd / && git -C "$repo" worktree remove --force "$wt" && rm -rf "$build"; fi
 }
 trap cleanup EXIT
+trap 'exit 143' TERM INT HUP # a stopped gate still removes its worktree and build dirs
 
 F=(--features stage/fake-backend,staged/fake-backend)
 D() { CARGO_TARGET_DIR=$target_default cargo "$@"; }
@@ -142,5 +143,8 @@ fi
 
 leftover=$(find "$scrub_home" -mindepth 1 -maxdepth 2 | head -3)
 [ -z "$leftover" ] || echo "note: tests wrote into the hermetic HOME: $leftover"
-if [ "$fails" = 0 ]; then echo "GATE PASS ${sha:0:12}"; else echo "GATE FAIL ${sha:0:12} ($fails failing checks; logs in $logs)"; fi
+if [ "$fails" = 0 ]; then
+  echo "GATE PASS ${sha:0:12}"
+  if [ -n "$rev" ]; then rm -rf "$logs"; fi # failed or stopped runs keep their logs
+else echo "GATE FAIL ${sha:0:12} ($fails failing checks; logs in $logs)"; fi
 [ "$fails" = 0 ]
