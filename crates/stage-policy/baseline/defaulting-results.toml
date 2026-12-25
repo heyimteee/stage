@@ -4,6 +4,11 @@ pattern = "unwrap_or_default"
 count = 2
 
 [[finding]]
+path = "crates/stage-core/src/api.rs"
+pattern = "unwrap_or_null"
+count = 1
+
+[[finding]]
 path = "crates/stage-core/src/approvals.rs"
 pattern = "unwrap_or_zero"
 count = 1
@@ -16,6 +21,21 @@ count = 6
 [[finding]]
 path = "crates/stage-core/src/composite.rs"
 pattern = "unwrap_or_zero"
+count = 1
+
+[[finding]]
+path = "crates/stage-core/src/doctor.rs"
+pattern = "unwrap_or_null"
+count = 1
+
+[[finding]]
+path = "crates/stage-core/src/error.rs"
+pattern = "unwrap_or_null"
+count = 1
+
+[[finding]]
+path = "crates/stage-core/src/events.rs"
+pattern = "unwrap_or_null"
 count = 1
 
 [[finding]]
@@ -74,6 +94,16 @@ pattern = "unwrap_or_default"
 count = 1
 
 [[finding]]
+path = "crates/stage-core/src/stagefile/canonical.rs"
+pattern = "unwrap_or_null"
+count = 1
+
+[[finding]]
+path = "crates/stage-core/src/stagefile/plan.rs"
+pattern = "unwrap_or_null"
+count = 2
+
+[[finding]]
 path = "crates/stage-core/src/stagefile/validate.rs"
 pattern = "unwrap_or_default"
 count = 9
@@ -100,6 +130,11 @@ count = 2
 
 [[finding]]
 path = "crates/stage-engine/src/engine.rs"
+pattern = "unwrap_or_null"
+count = 1
+
+[[finding]]
+path = "crates/stage-engine/src/engine.rs"
 pattern = "unwrap_or_zero"
 count = 1
 
@@ -107,6 +142,11 @@ count = 1
 path = "crates/stage-engine/src/journal.rs"
 pattern = "unwrap_or_default"
 count = 7
+
+[[finding]]
+path = "crates/stage-engine/src/journal.rs"
+pattern = "unwrap_or_null"
+count = 1
 
 [[finding]]
 path = "crates/stage-engine/src/journal.rs"
@@ -170,6 +210,11 @@ count = 3
 
 [[finding]]
 path = "crates/stage-mcp/src/main.rs"
+pattern = "unwrap_or_null"
+count = 3
+
+[[finding]]
+path = "crates/stage-mcp/src/main.rs"
 pattern = "unwrap_or_zero"
 count = 1
 
@@ -210,6 +255,11 @@ count = 2
 
 [[finding]]
 path = "crates/stage-platform/src/evidence_ops.rs"
+pattern = "unwrap_or_null"
+count = 7
+
+[[finding]]
+path = "crates/stage-platform/src/evidence_ops.rs"
 pattern = "unwrap_or_zero"
 count = 2
 
@@ -237,6 +287,11 @@ count = 4
 path = "crates/stage-policy/src/lib.rs"
 pattern = "unwrap_or_zero"
 count = 2
+
+[[finding]]
+path = "crates/stage-project/src/lib.rs"
+pattern = "unwrap_or_null"
+count = 1
 
 [[finding]]
 path = "crates/stage-project/src/lock.rs"
@@ -275,6 +330,11 @@ count = 1
 
 [[finding]]
 path = "crates/stage/src/client.rs"
+pattern = "unwrap_or_null"
+count = 3
+
+[[finding]]
+path = "crates/stage/src/client.rs"
 pattern = "unwrap_or_zero"
 count = 1
 
@@ -287,6 +347,11 @@ count = 2
 path = "crates/stage/src/commands/daemon.rs"
 pattern = "unwrap_or_default"
 count = 20
+
+[[finding]]
+path = "crates/stage/src/commands/daemon.rs"
+pattern = "unwrap_or_null"
+count = 1
 
 [[finding]]
 path = "crates/stage/src/commands/doctor.rs"
@@ -309,6 +374,11 @@ pattern = "unwrap_or_default"
 count = 1
 
 [[finding]]
+path = "crates/stage/src/commands/plan.rs"
+pattern = "unwrap_or_null"
+count = 3
+
+[[finding]]
 path = "crates/stage/src/commands/shadow.rs"
 pattern = "unwrap_or_zero"
 count = 1
@@ -316,6 +386,11 @@ count = 1
 [[finding]]
 path = "crates/stage/src/commands/test.rs"
 pattern = "unwrap_or_default"
+count = 1
+
+[[finding]]
+path = "crates/stage/src/commands/test.rs"
+pattern = "unwrap_or_null"
 count = 1
 
 [[finding]]
@@ -399,6 +474,11 @@ pattern = "if_let_ok_without_else"
 count = 3
 
 [[finding]]
+path = "crates/staged/src/ops/mod.rs"
+pattern = "unwrap_or_null"
+count = 1
+
+[[finding]]
 path = "crates/staged/src/ops/runs.rs"
 pattern = "if_let_ok_without_else"
 count = 7
@@ -407,6 +487,11 @@ count = 7
 path = "crates/staged/src/ops/runs.rs"
 pattern = "unwrap_or_default"
 count = 7
+
+[[finding]]
+path = "crates/staged/src/ops/runs.rs"
+pattern = "unwrap_or_null"
+count = 4
 
 [[finding]]
 path = "crates/staged/src/ops/runs.rs"

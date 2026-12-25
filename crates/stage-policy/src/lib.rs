@@ -2383,6 +2383,17 @@ fn rule_defaulting_results(_repo: &Repo, file: &RepoFile) -> Vec<String> {
                         self.record("unwrap_or_zero");
                     }
                 }
+                // `unwrap_or(Value::Null)`: an unknown outcome turned into an empty value.
+                if let syn::Expr::Path(path) = &node.args[0] {
+                    if path
+                        .path
+                        .segments
+                        .last()
+                        .is_some_and(|segment| segment.ident == "Null")
+                    {
+                        self.record("unwrap_or_null");
+                    }
+                }
             } else if name == "flatten" {
                 let receiver_ok = matches!(
                     node.receiver.as_ref(),
@@ -3943,6 +3954,10 @@ mod tests {
 fn probe(a: Result<u64, ()>, b: Result<Option<u64>, ()>) {
     let _ = a.unwrap_or_default();
     let _ = a.unwrap_or(0);
+    let _ = a.unwrap_or(Value::Null);
+    let _ = a.unwrap_or(serde_json::Value::Null);
+    let _ = a.unwrap_or(other);
+    let _ = a.unwrap_or(Null::new());
     let _ = a.ok()?;
     let _ = b.ok().flatten();
     let _ = vec![a].into_iter().flatten().count();
@@ -3961,6 +3976,7 @@ fn probe(a: Result<u64, ()>, b: Result<Option<u64>, ()>) {
         };
         assert_eq!(count("unwrap_or_default"), 1);
         assert_eq!(count("unwrap_or_zero"), 1);
+        assert_eq!(count("unwrap_or_null"), 2);
         assert_eq!(count("ok_try"), 1);
         assert_eq!(count("ok_flatten"), 1);
         assert_eq!(count("flatten"), 1);
