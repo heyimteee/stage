@@ -879,11 +879,16 @@ fn init_cli_process(cli: &Cli) -> std::result::Result<(), InitFailure> {
         Err(error) => return Err(InitFailure::Stagefile(error)),
         Ok(discovered) => match stage_project::load_discovered(discovered) {
             Ok(loaded) => {
-                redactor = stage_platform::config::redactor_with_manifest(
-                    redactor,
+                match stage_platform::config::redactor_with_manifest(
+                    redactor.clone(),
                     &loaded.manifest,
                     &loaded.root,
-                );
+                ) {
+                    Ok(layered) => redactor = layered,
+                    // An unreadable configured secret is never a weaker redactor, whichever
+                    // command owns the manifest.
+                    Err(error) => return Err(InitFailure::Config(Box::new(error))),
+                }
             }
             Err(_) if owns_manifest => {}
             Err(error) => return Err(InitFailure::Stagefile(error)),

@@ -574,7 +574,7 @@ fn build_redactor(
     paths: &RunPaths,
     secrets: &BTreeMap<String, String>,
     base: Option<&Redactor>,
-) -> Redactor {
+) -> Result<Redactor, StageError> {
     let mut homes = vec![
         paths.root.to_string_lossy().into_owned(),
         paths.workspace.to_string_lossy().into_owned(),
@@ -586,7 +586,13 @@ fn build_redactor(
         paths.meta.to_string_lossy().into_owned(),
         loaded.root.to_string_lossy().into_owned(),
     ];
-    let manifest_value = serde_json::to_value(&loaded.manifest).unwrap_or(serde_json::Value::Null);
+    let manifest_value = serde_json::to_value(&loaded.manifest).map_err(|source| {
+        error(
+            ErrorCode::ConfigManifestSchemaInvalid,
+            Phase::Plan,
+            format!("cannot inspect Stagefile identities for redaction: {source}"),
+        )
+    })?;
     let (fixture_homes, fixture_users) = stage_core::redact::extract_identities(&manifest_value);
     homes.extend(fixture_homes);
     if let Some(fixture_home) = &loaded.manifest.environment.fixture_home {
@@ -605,9 +611,11 @@ fn build_redactor(
         Some(redactor) => redactor.clone(),
         None => stage_platform::config::neutral_redactor(),
     };
-    stage_platform::config::redactor_with_manifest(base, &loaded.manifest, &loaded.root)
-        .with_accounts(homes, fixture_users)
-        .with_known_secrets(&known)
+    Ok(
+        stage_platform::config::redactor_with_manifest(base, &loaded.manifest, &loaded.root)?
+            .with_accounts(homes, fixture_users)
+            .with_known_secrets(&known),
+    )
 }
 
 struct EvidenceSink<'a> {
@@ -1963,20 +1971,26 @@ impl Engine {
             .with_state(RunState::Running)
             .with_times(Some(started_unix), None);
 
-        let redactor = build_redactor(
+        // A redactor that cannot be built (unreadable secret file, non-Unicode secret) takes the
+        // same release-and-finalize path as a writer that cannot be created.
+        let prepared = build_redactor(
             &request.loaded,
             &RunPaths::new(run_root.clone()),
             &secret_values,
             self.redactor.as_ref(),
-        );
-        let writer = match prepare_bundle_writer(
-            &self.roots.evidence_root,
-            &run_id,
-            mode,
-            &run_record,
-            &redactor,
-        ) {
-            Ok(writer) => writer,
+        )
+        .and_then(|redactor| {
+            prepare_bundle_writer(
+                &self.roots.evidence_root,
+                &run_id,
+                mode,
+                &run_record,
+                &redactor,
+            )
+            .map(|writer| (redactor, writer))
+        });
+        let (redactor, writer) = match prepared {
+            Ok(pair) => pair,
             Err(mut err) => {
                 if abort_on_durable_write(&err) {
                     return Err(err);

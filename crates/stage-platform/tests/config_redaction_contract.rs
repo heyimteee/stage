@@ -119,3 +119,51 @@ fn unreadable_configured_secret_file_is_an_error_but_a_missing_one_is_not() {
     let missing = root.0.join("not-created");
     redactor_for_config(&plain_config(missing.display().to_string(), evidence)).unwrap();
 }
+
+#[test]
+fn manifest_secret_values_fail_on_unreadable_files_and_non_unicode_env_but_skip_absent_ones() {
+    use stage_core::stagefile::schema::SecretRef;
+    use stage_platform::config::manifest_secret_values;
+    use std::collections::BTreeMap;
+    use std::env::VarError;
+    use std::ffi::OsString;
+
+    let root = stage_test_support::ShortTempRoot::new().unwrap();
+    let dir = root.path().join("secret-dir");
+    fs::create_dir_all(&dir).unwrap();
+    let present = root.path().join("present.txt");
+    fs::write(&present, "file-secret-value\n").unwrap();
+
+    let file_ref = |path: &std::path::Path| SecretRef::File {
+        path: path.display().to_string(),
+        mode: None,
+    };
+    let env_ref = |name: &str| SecretRef::HostEnv {
+        name: name.to_owned(),
+    };
+    let lookup = |name: &str| match name {
+        "SET" => Ok(String::from("env-secret-value")),
+        "BAD" => Err(VarError::NotUnicode(OsString::from("x"))),
+        _ => Err(VarError::NotPresent),
+    };
+
+    // Present, unset and not-yet-provisioned secrets resolve; absent ones contribute nothing.
+    let mut ok = BTreeMap::new();
+    ok.insert(String::from("A"), file_ref(&present));
+    ok.insert(String::from("B"), file_ref(&root.path().join("missing")));
+    ok.insert(String::from("C"), env_ref("SET"));
+    ok.insert(String::from("D"), env_ref("UNSET"));
+    let values = manifest_secret_values(&ok, root.path(), &lookup).unwrap();
+    assert_eq!(values, vec!["file-secret-value", "env-secret-value"]);
+
+    // Exists but cannot be read as a file: error, never a weaker redactor.
+    let mut unreadable = BTreeMap::new();
+    unreadable.insert(String::from("A"), file_ref(&dir));
+    let error = manifest_secret_values(&unreadable, root.path(), &lookup).unwrap_err();
+    assert!(error.message.contains("unreadable"), "{}", error.message);
+
+    let mut non_unicode = BTreeMap::new();
+    non_unicode.insert(String::from("A"), env_ref("BAD"));
+    let error = manifest_secret_values(&non_unicode, root.path(), &lookup).unwrap_err();
+    assert!(error.message.contains("Unicode"), "{}", error.message);
+}

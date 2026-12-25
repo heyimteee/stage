@@ -105,13 +105,71 @@ pub fn load_with_redactor(
     Ok((cfg, redactor))
 }
 
+/// Resolve the manifest's host-env and file secrets to values for redaction.
+///
+/// An unset variable or a file that does not exist contributes nothing (not provisioned
+/// yet). Anything else (a non-Unicode variable, a file that exists but cannot be read) is an
+/// error: dropping it would silently build a weaker redactor.
+pub fn manifest_secret_values(
+    secrets: &std::collections::BTreeMap<String, SecretRef>,
+    root: &Path,
+    env_lookup: &dyn Fn(&str) -> std::result::Result<String, std::env::VarError>,
+) -> std::result::Result<Vec<String>, StageError> {
+    let mut values = Vec::new();
+    for (env_name, reference) in secrets {
+        match reference {
+            SecretRef::HostEnv { name } => match env_lookup(name) {
+                Ok(value) => {
+                    if !value.trim().is_empty() {
+                        values.push(value);
+                    }
+                }
+                Err(std::env::VarError::NotPresent) => {}
+                Err(std::env::VarError::NotUnicode(_)) => {
+                    return Err(from_legacy_error(&Error::Config(format!(
+                        "host environment secret '{name}' (for {env_name}) is not valid Unicode"
+                    ))));
+                }
+            },
+            SecretRef::File { path, .. } => {
+                let candidate = if Path::new(path).is_absolute() {
+                    PathBuf::from(path)
+                } else {
+                    root.join(path)
+                };
+                match std::fs::read_to_string(&candidate) {
+                    Ok(text) => {
+                        let trimmed = text.trim();
+                        if !trimmed.is_empty() {
+                            values.push(trimmed.to_owned());
+                        }
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        return Err(from_legacy_error(&Error::Config(format!(
+                            "configured secret file {} (for {env_name}) is unreadable: {error}",
+                            candidate.display()
+                        ))));
+                    }
+                }
+            }
+            SecretRef::Keychain { .. } => {}
+        }
+    }
+    Ok(values)
+}
+
 /// Layer configured Stagefile/fixture identities and resolvable secret values onto a redactor.
 pub fn redactor_with_manifest(
     redactor: Redactor,
     manifest: &NormalizedManifest,
     root: &Path,
-) -> Redactor {
-    let value = serde_json::to_value(manifest).unwrap_or(serde_json::Value::Null);
+) -> std::result::Result<Redactor, StageError> {
+    let value = serde_json::to_value(manifest).map_err(|error| {
+        from_legacy_error(&Error::Config(format!(
+            "cannot inspect Stagefile identities for redaction: {error}"
+        )))
+    })?;
     let (mut homes, users) = stage_core::redact::extract_identities(&value);
     homes.push(root.to_string_lossy().into_owned());
     if let Some(fixture_home) = &manifest.environment.fixture_home {
@@ -119,33 +177,8 @@ pub fn redactor_with_manifest(
             homes.push(root.join(fixture_home).to_string_lossy().into_owned());
         }
     }
-    let mut secrets = Vec::new();
-    for reference in manifest.secrets.values() {
-        match reference {
-            SecretRef::HostEnv { name } => {
-                if let Ok(value) = std::env::var(name) {
-                    if !value.trim().is_empty() {
-                        secrets.push(value);
-                    }
-                }
-            }
-            SecretRef::File { path, .. } => {
-                let candidate = if Path::new(path).is_absolute() {
-                    PathBuf::from(path)
-                } else {
-                    root.join(path)
-                };
-                if let Ok(text) = std::fs::read_to_string(&candidate) {
-                    let trimmed = text.trim();
-                    if !trimmed.is_empty() {
-                        secrets.push(trimmed.to_owned());
-                    }
-                }
-            }
-            SecretRef::Keychain { .. } => {}
-        }
-    }
-    redactor
+    let secrets = manifest_secret_values(&manifest.secrets, root, &|name| std::env::var(name))?;
+    Ok(redactor
         .with_accounts(homes, users)
-        .with_known_secrets(&secrets)
+        .with_known_secrets(&secrets))
 }
