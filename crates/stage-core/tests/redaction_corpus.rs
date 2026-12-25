@@ -355,12 +355,20 @@ fn redaction_corpus_matrix_covers_every_case_at_every_newline_cut() {
         let cuts = newline_cuts(input);
         let mut outputs = vec![(String::from("whole"), whole.clone())];
         for cut in &cuts {
-            outputs.push((format!("cut@{cut}"), scrub_in_blocks(&redactor, input, &[*cut])));
+            outputs.push((
+                format!("cut@{cut}"),
+                scrub_in_blocks(&redactor, input, &[*cut]),
+            ));
         }
-        outputs.push((String::from("every-line"), scrub_in_blocks(&redactor, input, &cuts)));
+        outputs.push((
+            String::from("every-line"),
+            scrub_in_blocks(&redactor, input, &cuts),
+        ));
         for (label, output) in &outputs {
             if *output != whole {
-                failures.push(format!("{name} [{label}]: streamed != whole: {output:?} vs {whole:?}"));
+                failures.push(format!(
+                    "{name} [{label}]: streamed != whole: {output:?} vs {whole:?}"
+                ));
             }
             for needle in needles {
                 let present = output.contains(needle);
@@ -368,7 +376,9 @@ fn redaction_corpus_matrix_covers_every_case_at_every_newline_cut() {
                     failures.push(format!("{name} [{label}]: leaked {needle:?} in {output:?}"));
                 }
                 if !leak && !present {
-                    failures.push(format!("{name} [{label}]: over-redacted {needle:?} in {output:?}"));
+                    failures.push(format!(
+                        "{name} [{label}]: over-redacted {needle:?} in {output:?}"
+                    ));
                 }
             }
         }

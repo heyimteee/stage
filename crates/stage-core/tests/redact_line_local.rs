@@ -163,6 +163,6 @@ fn an_unclosed_quote_keeps_redacting_without_bound() {
 }
 
 #[test]
-fn rules_version_is_bumped_for_cross_line_rules() {
-    assert_eq!(stage_core::redact::REDACTION_RULES_VERSION, 2);
+fn rules_version_is_at_least_the_contract_version() {
+    assert!(stage_core::redact::REDACTION_RULES_VERSION >= 3);
 }

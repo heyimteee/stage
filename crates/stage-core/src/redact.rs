@@ -5,7 +5,10 @@ use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
 /// Version 2: key/value rules span lines through bounded carry state ([`ScrubCarry`]).
-pub const REDACTION_RULES_VERSION: u32 = 2;
+/// Version 3: the redaction contract's line-local classes (env names, HTTP auth/cookies, URL
+/// userinfo and signed queries, vendor tokens, JWTs, shell credential flags) and the
+/// block-structured carry rules (block scalars, PEM bodies, escaped line breaks).
+pub const REDACTION_RULES_VERSION: u32 = 3;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RedactionReport {
@@ -138,6 +141,82 @@ fn trailing_api_key_re() -> Option<&'static Regex> {
 fn trailing_bearer_re() -> Option<&'static Regex> {
     static RE: OnceLock<Option<Regex>> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"(?i)\bbearer[^\S\n]*$").ok())
+        .as_ref()
+}
+
+/// Line-local rules of the redaction contract. Each pattern is confined to one line (no
+/// pattern contains `\n`), so per-line and whole-text scrubbing are identical.
+fn line_rules() -> &'static [(&'static str, Regex, &'static str)] {
+    static RULES: OnceLock<Vec<(&'static str, Regex, &'static str)>> = OnceLock::new();
+    RULES.get_or_init(|| {
+        const VALUE: &str = r#""[^"\n]*"|'[^'\n]*'|[^\s,;}\]"']+"#;
+        let env = format!(
+            r#"(?i)(\b(?:(?:[A-Za-z0-9]+[_-])*(?:pass|pwd|auth|credentials?)|(?:[A-Za-z0-9]+[_-])+key)"?[^\S\n]*[:=][^\S\n]*)(?:{VALUE})"#
+        );
+        let table: [(&'static str, String, &'static str); 8] = [
+            ("env_secret", env, "${1}<REDACTED>"),
+            (
+                "http_auth_scheme",
+                String::from(
+                    r"(?i)(\b(?:proxy-)?authorization[^\S\n]*[:=][^\S\n]*(?:basic|digest|negotiate|ntlm|token|aws4-hmac-sha256)[^\S\n]+)[^\n]+",
+                ),
+                "${1}<REDACTED>",
+            ),
+            (
+                "http_cookie",
+                String::from(r"(?i)(\b(?:set-)?cookie[^\S\n]*[:=][^\S\n]*)[^\n]+"),
+                "${1}<REDACTED>",
+            ),
+            (
+                "url_query_secret",
+                String::from(
+                    r"(?i)([?&;][A-Za-z0-9_.-]*(?:token|secret|password|passwd|api[_-]?key|signature|credential|sig|code|key)=)[^&\s#\x22']+",
+                ),
+                "${1}<REDACTED>",
+            ),
+            (
+                "jwt",
+                String::from(r"\beyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"),
+                "<REDACTED>",
+            ),
+            (
+                "vendor_token",
+                String::from(
+                    r"\b(?:gh[pousr]_[A-Za-z0-9]{6,}|github_pat_[A-Za-z0-9_]{10,}|glpat-[A-Za-z0-9_-]{6,}|xox[abprs]-[A-Za-z0-9-]{6,}|(?:AKIA|ASIA)[A-Z0-9]{12,})",
+                ),
+                "<REDACTED>",
+            ),
+            (
+                "shell_user_flag",
+                String::from(
+                    r#"((?:^|[^\S\n])(?:-u|--user)(?:[^\S\n]+|=)['"]?[^\s:'"]+:)[^\s'"]+"#,
+                ),
+                "${1}<REDACTED>",
+            ),
+            (
+                "shell_p_flag",
+                String::from(
+                    r"(?i)(\b(?:mysql\w*|mariadb\w*|psql|sshpass|login|mongo\w*|redis-cli|pg_\w+)\b[^\n]*?[^\S\n]-p[^\S\n]*)[^\s-]\S*",
+                ),
+                "${1}<REDACTED>",
+            ),
+        ];
+        table
+            .into_iter()
+            .filter_map(|(name, pattern, replacement)| {
+                Regex::new(&pattern)
+                    .ok()
+                    .map(|regex| (name, regex, replacement))
+            })
+            .collect()
+    })
+}
+
+/// `scheme://user:PASS@host`: runs before the email rule, which would otherwise take
+/// `PASS@host.tld` for an address.
+fn url_userinfo_re() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)(\b[a-z][a-z0-9+.-]*://[^\s:/@]+:)[^\s@/]+(@)").ok())
         .as_ref()
 }
 
@@ -369,6 +448,12 @@ fn scrub_secret_line(
     }
     let mut line = rest.to_owned();
     let mut forced_pending = None;
+    for (name, regex, replacement) in line_rules() {
+        if regex.is_match(&line) {
+            bump(counts, name, regex.find_iter(&line).count() as u64);
+            line = regex.replace_all(&line, *replacement).into_owned();
+        }
+    }
     let simple: [(&str, Option<&Regex>, &str); 3] = [
         ("bearer_header", bearer_header_re(), "${1}<REDACTED>"),
         ("bearer", bearer_any_re(), "Bearer <REDACTED>"),
@@ -726,6 +811,15 @@ impl Redactor {
                     out = re.replace_all(&out, "<USER>").into_owned();
                     *counts.entry(String::from("user")).or_insert(0) += found;
                 }
+            }
+        }
+        if let Some(userinfo) = url_userinfo_re() {
+            if userinfo.is_match(&out) {
+                let occurrences = userinfo.find_iter(&out).count() as u64;
+                out = userinfo
+                    .replace_all(&out, "${1}<REDACTED>${2}")
+                    .into_owned();
+                *counts.entry(String::from("url_userinfo")).or_insert(0) += occurrences;
             }
         }
         if let Some(temp) = temp_path_re() {
