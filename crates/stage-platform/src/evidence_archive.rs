@@ -28,10 +28,40 @@ pub const EXPORT_MAX_JSON_BYTES: u64 = 8 * 1024 * 1024;
 const STREAM_READ_CHUNK_BYTES: usize = 32 * 1024;
 const STREAM_BLOCK_BYTES: usize = 32 * 1024;
 const STREAM_CARRY_BYTES: usize = 16 * 1024;
+
+/// Read, block and carry sizes of the streaming text redactor. Production uses
+/// [`StreamSizes::PRODUCTION`]; tests use small values with the same invariants so a cut can
+/// be forced at every byte offset without padding the input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StreamSizes {
+    read_chunk: usize,
+    /// Pending text is cut once it holds at least `block + carry` bytes.
+    block: usize,
+    /// Trailing window left unflushed when cutting.
+    carry: usize,
+}
+
+impl StreamSizes {
+    const PRODUCTION: Self = Self {
+        read_chunk: STREAM_READ_CHUNK_BYTES,
+        block: STREAM_BLOCK_BYTES,
+        carry: STREAM_CARRY_BYTES,
+    };
+
+    /// The first cut happens once two read chunks are pending; the invariant makes its
+    /// candidate exactly `block + carry`.
+    fn first_cut_is_block_plus_carry(self) -> bool {
+        self.carry <= self.read_chunk && 2 * self.read_chunk - self.carry == self.block + self.carry
+    }
+
+    /// Smallest valid `max_pending`: one cut window plus a read.
+    const fn min_pending(self) -> usize {
+        self.block + self.carry + self.read_chunk
+    }
+}
 /// Default validated cap on unflushed text held while looking for a safe cut.
 pub const STREAM_MAX_PENDING_BYTES_DEFAULT: usize = 1024 * 1024;
-const STREAM_MAX_PENDING_BYTES_MIN: usize =
-    STREAM_BLOCK_BYTES + STREAM_CARRY_BYTES + STREAM_READ_CHUNK_BYTES;
+const STREAM_MAX_PENDING_BYTES_MIN: usize = StreamSizes::PRODUCTION.min_pending();
 const STREAM_MAX_PENDING_BYTES_MAX: usize = 64 * 1024 * 1024;
 const NDJSON_MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
 
@@ -1017,6 +1047,7 @@ struct StreamTextRedactor<'a> {
     carry: ScrubCarry,
     max_pending: usize,
     needle_window: usize,
+    sizes: StreamSizes,
 }
 
 impl<'a> StreamTextRedactor<'a> {
@@ -1034,7 +1065,14 @@ impl<'a> StreamTextRedactor<'a> {
             carry: ScrubCarry::new(),
             max_pending,
             needle_window: redactor.max_literal_len().max(path_needle),
+            sizes: StreamSizes::PRODUCTION,
         }
+    }
+
+    #[cfg(test)]
+    fn with_sizes(mut self, sizes: StreamSizes) -> Self {
+        self.sizes = sizes;
+        self
     }
 
     fn transform_counted(&mut self, text: &str, counts: &mut BTreeMap<String, u64>) -> String {
@@ -1098,8 +1136,8 @@ impl<'a> StreamTextRedactor<'a> {
     ) -> Result<(), StageError> {
         self.pending.extend_from_slice(chunk);
         self.scan.advance(&self.pending);
-        while self.pending.len() >= STREAM_BLOCK_BYTES + STREAM_CARRY_BYTES {
-            let candidate = self.pending.len() - STREAM_CARRY_BYTES;
+        while self.pending.len() >= self.sizes.block + self.sizes.carry {
+            let candidate = self.pending.len() - self.sizes.carry;
             let Some(cut) = self.next_cut(candidate) else {
                 break;
             };
@@ -3074,15 +3112,47 @@ mod stream_redaction_tests {
         ("secret: 'x y\nz w v\nq' tail\n", "w v"),
     ];
 
-    /// `case` placed so the first cut candidate lands `offset` bytes into it. Input arrives in
-    /// read chunks, so the first cut happens when two chunks are pending (`BLOCK + CARRY` is
+    /// Small sizes with the production invariants: a cut can be forced at every byte offset
+    /// of a case a few hundred bytes long without megabytes of padding.
+    const SWEEP_SIZES: StreamSizes = StreamSizes {
+        read_chunk: 256,
+        block: 256,
+        carry: 128,
+    };
+
+    /// Like [`stream`], with explicit sizes.
+    fn stream_sized(
+        text: &str,
+        redactor: &Redactor,
+        sizes: StreamSizes,
+    ) -> Result<String, StageError> {
+        let mut state =
+            StreamTextRedactor::new(redactor, None, 16 * sizes.min_pending()).with_sizes(sizes);
+        let mut out = Vec::new();
+        let mut counts = BTreeMap::new();
+        for chunk in text.as_bytes().chunks(sizes.read_chunk) {
+            state.push_bytes(chunk, &mut counts, &mut out)?;
+        }
+        state.finish(&mut counts, &mut out)?;
+        Ok(String::from_utf8(out).unwrap())
+    }
+
+    #[test]
+    fn production_stream_sizes_keep_the_cut_invariants() {
+        let sizes = StreamSizes::PRODUCTION;
+        assert!(sizes.first_cut_is_block_plus_carry());
+        assert!(STREAM_MAX_PENDING_BYTES_DEFAULT >= sizes.min_pending());
+        assert!(STREAM_MAX_PENDING_BYTES_MIN <= STREAM_MAX_PENDING_BYTES_DEFAULT);
+        assert!(SWEEP_SIZES.first_cut_is_block_plus_carry());
+    }
+
+    /// `case` placed so the first cut candidate lands `offset` bytes into it: input arrives in
+    /// read chunks, and the first cut happens when two chunks are pending (`block + carry` is
     /// the candidate: pending minus the carry window).
-    fn text_with_candidate_at(case: &str, offset: usize) -> String {
-        assert_eq!(
-            2 * STREAM_READ_CHUNK_BYTES - STREAM_CARRY_BYTES,
-            STREAM_BLOCK_BYTES + STREAM_CARRY_BYTES
-        );
-        let mut before = STREAM_BLOCK_BYTES + STREAM_CARRY_BYTES - offset;
+    fn text_with_candidate_at(case: &str, offset: usize, sizes: StreamSizes) -> String {
+        assert!(sizes.first_cut_is_block_plus_carry());
+        assert!(case.len() <= sizes.block + sizes.carry, "case too long");
+        let mut before = sizes.block + sizes.carry - offset;
         let mut text = String::new();
         if before % 2 == 1 {
             text.push_str("aa\n");
@@ -3090,7 +3160,7 @@ mod stream_redaction_tests {
         }
         text.push_str(&"a\n".repeat(before / 2));
         text.push_str(case);
-        let target = 2 * STREAM_READ_CHUNK_BYTES + case.len();
+        let target = 2 * sizes.read_chunk + case.len();
         let mut rest = target.saturating_sub(text.len());
         if rest % 2 == 1 {
             text.push_str("bb\n");
@@ -3136,10 +3206,9 @@ mod stream_redaction_tests {
                                 if !input.is_char_boundary(offset) {
                                     continue;
                                 }
-                                let text = text_with_candidate_at(input, offset);
+                                let text = text_with_candidate_at(input, offset, SWEEP_SIZES);
                                 let streamed =
-                                    stream(&text, redactor, STREAM_MAX_PENDING_BYTES_DEFAULT)
-                                        .expect("stream");
+                                    stream_sized(&text, redactor, SWEEP_SIZES).expect("stream");
                                 if streamed != redactor.scrub_str(&text) {
                                     failures.push(format!("{name}@{offset}: streamed != whole"));
                                 }
@@ -3178,8 +3247,8 @@ mod stream_redaction_tests {
         let redactor = redactor();
         for (case, secret) in LEAK_CASES {
             for offset in 0..=case.len() {
-                let text = text_with_candidate_at(case, offset);
-                let streamed = stream(&text, &redactor, STREAM_MAX_PENDING_BYTES_DEFAULT).unwrap();
+                let text = text_with_candidate_at(case, offset, SWEEP_SIZES);
+                let streamed = stream_sized(&text, &redactor, SWEEP_SIZES).unwrap();
                 let whole = redactor.scrub_str(&text);
                 assert!(
                     !streamed.contains(secret) && !whole.contains(secret),

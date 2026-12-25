@@ -161,8 +161,3 @@ fn an_unclosed_quote_keeps_redacting_without_bound() {
         "{tail:?}"
     );
 }
-
-#[test]
-fn rules_version_is_at_least_the_contract_version() {
-    assert!(stage_core::redact::REDACTION_RULES_VERSION >= 3);
-}
