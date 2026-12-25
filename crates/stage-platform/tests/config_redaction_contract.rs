@@ -220,3 +220,21 @@ fn an_unreadable_config_is_an_io_error_not_invalid_toml() {
         error.message
     );
 }
+
+/// A config named by `--config`/`STAGE_CONFIG` that does not exist is a config error about
+/// the path (`config.not_initialized`), not a host I/O or permissions problem.
+#[test]
+fn a_missing_named_config_is_not_initialized_not_an_io_error() {
+    let root = stage_test_support::ShortTempRoot::new().unwrap();
+    let path = root.path().join("absent.toml");
+    let error = stage_platform::config::load_with_redactor(Some(&path))
+        .err()
+        .unwrap();
+    assert_eq!(
+        error.code,
+        stage_core::error::ErrorCode::ConfigNotInitialized,
+        "{}",
+        error.message
+    );
+    assert!(error.message.contains("absent.toml"), "{}", error.message);
+}

@@ -49,6 +49,17 @@ pub fn corpus_redactor() -> Result<Redactor, stage_core::error::StageError> {
 
 /// (name, input, secret substrings that must be absent from every output)
 pub const LEAK_CASES: &[(&str, &str, &[&str])] = &[
+    // Shallow temp paths and identities inside a kept suffix (rules v8)
+    (
+        "temp_var_folders_root",
+        "TMPDIR=/var/folders/qz/x7yy8800zz/T/\nls /private/var/folders/qz\n",
+        &["x7yy8800zz", "folders/qz"],
+    ),
+    (
+        "temp_suffix_identities",
+        concat!("/tmp/build/", "Users", "/carol/x\n/private/var/folders/qz/x7yy8800zz/T/r/", "home", "/dave/y\n"),
+        &["carol", "dave"],
+    ),
     // Temp roots: the root and its first component are redacted (rules v7)
     (
         "temp_root_component",
