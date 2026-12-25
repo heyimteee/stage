@@ -15,7 +15,7 @@ use stage_core::evidence_v2::{
     self, format_run_id, format_timestamp, parse_timestamp, verify_bundle, ArtifactManifest,
     ArtifactPrivacy, ImportRecord, RunRecord, EVIDENCE_SCHEMA_VERSION,
 };
-use stage_core::redact::{RedactionReport, Redactor, REDACTION_RULES_VERSION};
+use stage_core::redact::{RedactionReport, Redactor, ScrubCarry, REDACTION_RULES_VERSION};
 
 use crate::store;
 
@@ -891,7 +891,7 @@ struct StreamTextRedactor<'a> {
     paths: Option<&'a BTreeMap<String, String>>,
     pending: Vec<u8>,
     scan: CutScan,
-    carried_names: BTreeSet<String>,
+    carry: ScrubCarry,
     max_pending: usize,
     needle_window: usize,
 }
@@ -908,7 +908,7 @@ impl<'a> StreamTextRedactor<'a> {
             paths,
             pending: Vec::new(),
             scan: CutScan::default(),
-            carried_names: BTreeSet::new(),
+            carry: ScrubCarry::new(),
             max_pending,
             needle_window: redactor.max_literal_len().max(path_needle),
         }
@@ -921,7 +921,7 @@ impl<'a> StreamTextRedactor<'a> {
         };
         let (out, local) = self
             .redactor
-            .scrub_str_counted_carrying(&rewritten, &mut self.carried_names);
+            .scrub_str_counted_carrying(&rewritten, &mut self.carry);
         merge_counts(counts, local);
         out
     }
@@ -2927,25 +2927,63 @@ mod stream_redaction_tests {
         text
     }
 
+    /// Multi-line secrets: (text, value that must never appear in any output).
+    const LEAK_CASES: &[(&str, &str)] = &[
+        ("Password:\nhunter2\n", "hunter2"),
+        ("api key\nvalue123\n", "value123"),
+        ("x-api-key:\n  value123\n", "value123"),
+        (
+            "Authorization: Bearer\ntok_ABCDEF123456\n",
+            "tok_ABCDEF123456",
+        ),
+        (
+            "Authorization:\nBearer tok_ABCDEF123456\n",
+            "tok_ABCDEF123456",
+        ),
+        ("bearer\ntok_ABCDEF123456\n", "tok_ABCDEF123456"),
+        ("secret = \nhunter2\n", "hunter2"),
+        ("token \n\n\nhunter2\n", "hunter2"),
+        ("token=\"abc\ndef\nghi\" tail\n", "def"),
+        ("password: 'one\ntwo\nthree' tail\n", "three"),
+    ];
+
+    /// `case` placed so the first cut candidate (`BLOCK` bytes in) lands `offset` bytes into it.
+    fn text_with_candidate_at(case: &str, offset: usize) -> String {
+        let mut before = STREAM_BLOCK_BYTES - offset;
+        let mut text = String::new();
+        if before % 2 == 1 {
+            text.push_str("aa\n");
+            before -= 3;
+        }
+        text.push_str(&"a\n".repeat(before / 2));
+        text.push_str(case);
+        let target = STREAM_BLOCK_BYTES + STREAM_CARRY_BYTES + case.len();
+        let mut rest = target.saturating_sub(text.len());
+        if rest % 2 == 1 {
+            text.push_str("bb\n");
+            rest = rest.saturating_sub(3);
+        }
+        text.push_str(&"b\n".repeat(rest / 2));
+        text
+    }
+
     #[test]
-    fn cut_exactly_at_a_newline_never_splits_a_multi_line_rule() {
+    fn streamed_redaction_never_leaks_multi_line_secrets_at_any_cut_offset() {
         let redactor = redactor();
-        let cases = [
-            ("Password:\n", "hunter2\n"),
-            ("api key\n", "sk_not_matched_but_value_x9\n"),
-            ("Authorization: Bearer\n", "tok_ABCDEF123456\n"),
-            ("bearer\n", "tok_ABCDEF123456\n"),
-            ("secret = \n", "hunter2\n"),
-            ("token \n", "hunter2\n"),
-        ];
-        for (head, tail) in cases {
-            let text = boundary_text(head, tail);
-            let streamed = stream(&text, &redactor, STREAM_MAX_PENDING_BYTES_DEFAULT).unwrap();
-            let whole = redactor.scrub_str(&text);
-            assert_eq!(
-                streamed, whole,
-                "streamed differs from whole-text for {head:?}"
-            );
+        for (case, secret) in LEAK_CASES {
+            for offset in 0..=case.len() {
+                let text = text_with_candidate_at(case, offset);
+                let streamed = stream(&text, &redactor, STREAM_MAX_PENDING_BYTES_DEFAULT).unwrap();
+                let whole = redactor.scrub_str(&text);
+                assert!(
+                    !streamed.contains(secret) && !whole.contains(secret),
+                    "{secret:?} leaked for {case:?} at offset {offset}"
+                );
+                assert_eq!(
+                    streamed, whole,
+                    "streamed differs from whole-text for {case:?} at offset {offset}"
+                );
+            }
         }
     }
 

@@ -4,13 +4,45 @@ use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
-pub const REDACTION_RULES_VERSION: u32 = 1;
+/// Version 2: key/value rules span lines through bounded carry state ([`ScrubCarry`]).
+pub const REDACTION_RULES_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RedactionReport {
     pub rules_version: u32,
     pub applied_at: u64,
     pub counts_by_rule: BTreeMap<String, u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingKey {
+    Secret,
+    ApiKey,
+    Bearer,
+}
+
+/// Bounded (O(1)) state threaded between consecutive blocks of one text so streamed
+/// redaction equals whole-text redaction.
+///
+/// * `pending`: the previous non-blank line ended in a key (`password`, `api key:`,
+///   `Authorization: Bearer`); the first value on the next non-blank line is the secret.
+/// * `open_quote`: a secret's quoted value did not close on its line; following lines are
+///   redacted up to the closing quote. There is no line cap: past any cap the only safe
+///   behaviour is to keep redacting, and holding the state costs nothing.
+/// * `names`: account names discovered from `/Users/<name>` paths, redacted from then on.
+///
+/// A fresh (default) carry is what every non-streaming call starts from.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ScrubCarry {
+    names: std::collections::BTreeSet<String>,
+    pending: Option<PendingKey>,
+    open_quote: Option<u8>,
+}
+
+impl ScrubCarry {
+    pub fn new() -> Self {
+        Self::default()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -45,7 +77,7 @@ fn sk_secret_re() -> Option<&'static Regex> {
 fn secret_kv_re() -> Option<&'static Regex> {
     static RE: OnceLock<Option<Regex>> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r#"(?i)\b([A-Za-z0-9_-]*(?:password|passwd|secret|token)[A-Za-z0-9_-]*)("?)([^\S\n]*[:=][^\S\n]*|[^\S\n]+)("[^"\n]*"|'[^'\n]*'|[^\s,;}\]]+)"#)
+        Regex::new(r#"(?i)\b([A-Za-z0-9_-]*(?:password|passwd|secret|token)[A-Za-z0-9_-]*)("?)([^\S\n]*[:=][^\S\n]*|[^\S\n]+)("[^"\n]*"|'[^'\n]*'|"[^\n]*|'[^\n]*|[^\s,;}\]]+)"#)
             .ok()
     })
     .as_ref()
@@ -54,10 +86,52 @@ fn secret_kv_re() -> Option<&'static Regex> {
 fn api_key_re() -> Option<&'static Regex> {
     static RE: OnceLock<Option<Regex>> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r#"(?i)\b(x[-_]?api[-_]?key|api[ _-]?key|apikey)\b("?)([^\S\n]*[:=][^\S\n]*|[^\S\n]+)("[^"\n]*"|'[^'\n]*'|[^\s,;}\]]+)"#)
+        Regex::new(r#"(?i)\b(x[-_]?api[-_]?key|api[ _-]?key|apikey)\b("?)([^\S\n]*[:=][^\S\n]*|[^\S\n]+)("[^"\n]*"|'[^'\n]*'|"[^\n]*|'[^\n]*|[^\s,;}\]]+)"#)
             .ok()
     })
     .as_ref()
+}
+
+/// First value on a continuation line after a key that ended the previous line.
+fn pending_value_re() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r#"^([^\S\n]*(?:[:=][^\S\n]*)?)("[^"\n]*"|'[^'\n]*'|"[^\n]*|'[^\n]*|[^\s,;}\]]+)"#,
+        )
+        .ok()
+    })
+    .as_ref()
+}
+
+fn pending_bearer_re() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^([^\S\n]*)[A-Za-z0-9._~+/=-]+").ok())
+        .as_ref()
+}
+
+fn trailing_secret_key_re() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r#"(?i)\b[A-Za-z0-9_-]*(?:password|passwd|secret|token)[A-Za-z0-9_-]*"?[^\S\n]*[:=]?[^\S\n]*$"#)
+            .ok()
+    })
+    .as_ref()
+}
+
+fn trailing_api_key_re() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r#"(?i)\b(?:x[-_]?api[-_]?key|api[ _-]?key|apikey)\b"?[^\S\n]*[:=]?[^\S\n]*$"#)
+            .ok()
+    })
+    .as_ref()
+}
+
+fn trailing_bearer_re() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)\bbearer[^\S\n]*$").ok())
+        .as_ref()
 }
 
 fn temp_path_re() -> Option<&'static Regex> {
@@ -201,6 +275,153 @@ pub fn extract_identities(value: &Value) -> (Vec<String>, Vec<String>) {
     (homes, users)
 }
 
+fn bump(counts: &mut BTreeMap<String, u64>, rule: &str, by: u64) {
+    if by > 0 {
+        *counts.entry(String::from(rule)).or_insert(0) += by;
+    }
+}
+
+/// True when a quoted value (first byte `"` or `'`) did not close on its line.
+fn value_is_unclosed_quote(value: &str) -> Option<u8> {
+    let first = *value.as_bytes().first()?;
+    if first != b'"' && first != b'\'' {
+        return None;
+    }
+    if value.len() == 1 || value.as_bytes().last() != Some(&first) {
+        Some(first)
+    } else {
+        None
+    }
+}
+
+fn split_eol(raw: &str) -> (&str, &str) {
+    let body_end = raw.strip_suffix('\n').map_or(raw.len(), str::len);
+    let body_end = raw[..body_end]
+        .strip_suffix('\r')
+        .map_or(body_end, str::len);
+    raw.split_at(body_end)
+}
+
+/// Apply the key/value secret rules line by line, threading `carry` between lines.
+fn scrub_secret_lines(
+    text: &str,
+    carry: &mut ScrubCarry,
+    counts: &mut BTreeMap<String, u64>,
+) -> String {
+    let mut out = String::with_capacity(text.len());
+    for raw in text.split_inclusive('\n') {
+        let (body, eol) = split_eol(raw);
+        scrub_secret_line(body, carry, counts, &mut out);
+        out.push_str(eol);
+    }
+    out
+}
+
+fn scrub_secret_line(
+    body: &str,
+    carry: &mut ScrubCarry,
+    counts: &mut BTreeMap<String, u64>,
+    out: &mut String,
+) {
+    if body.trim().is_empty() {
+        // Blank lines keep any pending key or open quote.
+        out.push_str(body);
+        return;
+    }
+    let mut rest = body;
+    if let Some(quote) = carry.open_quote {
+        out.push_str("<REDACTED>");
+        bump(counts, "secret_kv", 1);
+        match rest.bytes().position(|byte| byte == quote) {
+            Some(index) => {
+                carry.open_quote = None;
+                rest = &rest[index + 1..];
+            }
+            None => return,
+        }
+    } else if let Some(kind) = carry.pending.take() {
+        let re = if kind == PendingKey::Bearer {
+            pending_bearer_re()
+        } else {
+            pending_value_re()
+        };
+        if let Some(caps) = re.and_then(|re| re.captures(rest)) {
+            let lead = caps.get(1).map_or("", |m| m.as_str());
+            let value = caps.get(2).map_or("", |m| m.as_str());
+            let end = caps.get(0).map_or(0, |m| m.end());
+            out.push_str(lead);
+            out.push_str("<REDACTED>");
+            let rule = match kind {
+                PendingKey::Secret => "secret_kv",
+                PendingKey::ApiKey => "api_key",
+                PendingKey::Bearer => "bearer",
+            };
+            bump(counts, rule, 1);
+            if kind != PendingKey::Bearer {
+                carry.open_quote = value_is_unclosed_quote(value);
+            }
+            rest = &rest[end..];
+            if carry.open_quote.is_some() {
+                return;
+            }
+        }
+    }
+    let mut line = rest.to_owned();
+    let simple: [(&str, Option<&Regex>, &str); 3] = [
+        ("bearer_header", bearer_header_re(), "${1}<REDACTED>"),
+        ("bearer", bearer_any_re(), "Bearer <REDACTED>"),
+        ("sk_key", sk_secret_re(), "<REDACTED>"),
+    ];
+    for (name, regex, replacement) in simple {
+        let Some(regex) = regex else {
+            continue;
+        };
+        if regex.is_match(&line) {
+            bump(counts, name, regex.find_iter(&line).count() as u64);
+            line = regex.replace_all(&line, replacement).into_owned();
+        }
+    }
+    for (name, regex) in [("secret_kv", secret_kv_re()), ("api_key", api_key_re())] {
+        let Some(regex) = regex else {
+            continue;
+        };
+        if !regex.is_match(&line) {
+            continue;
+        }
+        let mut found = 0u64;
+        let mut open = None;
+        line = regex
+            .replace_all(&line, |caps: &regex::Captures| {
+                // A bare separator is the key's own `=`/`:` (value on the next line), not a
+                // value; leave it for the pending-key state.
+                if caps[4].bytes().all(|byte| byte == b':' || byte == b'=') {
+                    return caps[0].to_owned();
+                }
+                found += 1;
+                open = value_is_unclosed_quote(&caps[4]);
+                format!("{}{}{}<REDACTED>", &caps[1], &caps[2], &caps[3])
+            })
+            .into_owned();
+        bump(counts, name, found);
+        if open.is_some() {
+            carry.open_quote = open;
+        }
+    }
+    out.push_str(&line);
+    if carry.open_quote.is_some() {
+        return;
+    }
+    carry.pending = if trailing_secret_key_re().is_some_and(|re| re.is_match(&line)) {
+        Some(PendingKey::Secret)
+    } else if trailing_api_key_re().is_some_and(|re| re.is_match(&line)) {
+        Some(PendingKey::ApiKey)
+    } else if trailing_bearer_re().is_some_and(|re| re.is_match(&line)) {
+        Some(PendingKey::Bearer)
+    } else {
+        None
+    };
+}
+
 impl Redactor {
     pub fn new(home_paths: Vec<String>, users: Vec<String>) -> Self {
         let (homes, users) = normalize_identities(home_paths, users);
@@ -341,15 +562,17 @@ impl Redactor {
             .collect()
     }
 
-    /// Scrub one block of a larger text. Account names discovered through `/Users/<name>` or
-    /// `/home/<name>` paths are recorded in `carried_names` and redacted in this and every
-    /// later block; names are never redacted retroactively in blocks already emitted.
+    /// Scrub one block of a larger text. Blocks must be cut at line boundaries or at token
+    /// starts that are not directly after a key (see the streaming cut scan). Key/value state
+    /// and account names discovered through `/Users/<name>` or `/home/<name>` paths live in
+    /// `carry` and apply to this and every later block; names are never redacted
+    /// retroactively in blocks already emitted.
     pub fn scrub_str_counted_carrying(
         &self,
         text: &str,
-        carried_names: &mut std::collections::BTreeSet<String>,
+        carry: &mut ScrubCarry,
     ) -> (String, BTreeMap<String, u64>) {
-        self.scrub_inner(text, &[], Some(carried_names))
+        self.scrub_inner(text, &[], Some(carry))
     }
 
     fn scrub_str_counted_with_extra(
@@ -364,8 +587,10 @@ impl Redactor {
         &self,
         text: &str,
         extra_users: &[Regex],
-        mut carried: Option<&mut std::collections::BTreeSet<String>>,
+        carried: Option<&mut ScrubCarry>,
     ) -> (String, BTreeMap<String, u64>) {
+        let mut local = ScrubCarry::default();
+        let carry = carried.unwrap_or(&mut local);
         let mut counts = BTreeMap::new();
         let mut out = text.to_owned();
         for secret in &self.known_secrets {
@@ -402,10 +627,8 @@ impl Redactor {
                     occurrences.max(1) as u64;
             }
         }
-        if let Some(carry) = carried.as_mut() {
-            carry.extend(discovered_users.iter().cloned());
-            discovered_users = carry.iter().cloned().collect();
-        }
+        carry.names.extend(discovered_users.iter().cloned());
+        discovered_users = carry.names.iter().cloned().collect();
         for name in discovered_users {
             if let Ok(re) = Regex::new(&format!(r"(?i)\b{}\b", regex::escape(&name))) {
                 if re.is_match(&out) {
@@ -464,23 +687,7 @@ impl Redactor {
                 *counts.entry(String::from("user")).or_insert(0) += occurrences;
             }
         }
-        let rules: [(&str, Option<&Regex>, &str); 5] = [
-            ("bearer_header", bearer_header_re(), "${1}<REDACTED>"),
-            ("bearer", bearer_any_re(), "Bearer <REDACTED>"),
-            ("sk_key", sk_secret_re(), "<REDACTED>"),
-            ("secret_kv", secret_kv_re(), "${1}${2}${3}<REDACTED>"),
-            ("api_key", api_key_re(), "${1}${2}${3}<REDACTED>"),
-        ];
-        for (name, regex, replacement) in rules {
-            let Some(regex) = regex else {
-                continue;
-            };
-            if regex.is_match(&out) {
-                let occurrences = regex.find_iter(&out).count() as u64;
-                out = regex.replace_all(&out, replacement).into_owned();
-                *counts.entry(String::from(name)).or_insert(0) += occurrences;
-            }
-        }
+        let out = scrub_secret_lines(&out, carry, &mut counts);
         (out, counts)
     }
 
