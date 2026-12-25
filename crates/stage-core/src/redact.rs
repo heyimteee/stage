@@ -329,6 +329,7 @@ fn scrub_secret_line(
         return;
     }
     let mut rest = body;
+    let mut pending_kind = None;
     if let Some(quote) = carry.open_quote {
         out.push_str("<REDACTED>");
         bump(counts, "secret_kv", 1);
@@ -339,32 +340,8 @@ fn scrub_secret_line(
             }
             None => return,
         }
-    } else if let Some(kind) = carry.pending.take() {
-        let re = if kind == PendingKey::Bearer {
-            pending_bearer_re()
-        } else {
-            pending_value_re()
-        };
-        if let Some(caps) = re.and_then(|re| re.captures(rest)) {
-            let lead = caps.get(1).map_or("", |m| m.as_str());
-            let value = caps.get(2).map_or("", |m| m.as_str());
-            let end = caps.get(0).map_or(0, |m| m.end());
-            out.push_str(lead);
-            out.push_str("<REDACTED>");
-            let rule = match kind {
-                PendingKey::Secret => "secret_kv",
-                PendingKey::ApiKey => "api_key",
-                PendingKey::Bearer => "bearer",
-            };
-            bump(counts, rule, 1);
-            if kind != PendingKey::Bearer {
-                carry.open_quote = value_is_unclosed_quote(value);
-            }
-            rest = &rest[end..];
-            if carry.open_quote.is_some() {
-                return;
-            }
-        }
+    } else {
+        pending_kind = carry.pending.take();
     }
     let mut line = rest.to_owned();
     let simple: [(&str, Option<&Regex>, &str); 3] = [
@@ -407,6 +384,17 @@ fn scrub_secret_line(
             carry.open_quote = open;
         }
     }
+    // The line's own rules ran first: a pending key only claims what is left unredacted.
+    let mut unsatisfied = None;
+    if let Some(kind) = pending_kind {
+        if carry.open_quote.is_none() {
+            let (applied, satisfied) = apply_pending(kind, &line, carry, counts);
+            line = applied;
+            if !satisfied {
+                unsatisfied = Some(kind);
+            }
+        }
+    }
     out.push_str(&line);
     if carry.open_quote.is_some() {
         return;
@@ -418,8 +406,60 @@ fn scrub_secret_line(
     } else if trailing_bearer_re().is_some_and(|re| re.is_match(&line)) {
         Some(PendingKey::Bearer)
     } else {
-        None
+        unsatisfied
     };
+}
+
+/// Claim the value for a key that ended the previous line. Tokens that are themselves keys
+/// (`github:`, `"name":`) or a YAML list marker (`-`) are skipped; the first real value is
+/// redacted. Returns the rewritten line and whether a value was found (or the line was
+/// already redacted by its own rules).
+fn apply_pending(
+    kind: PendingKey,
+    line: &str,
+    carry: &mut ScrubCarry,
+    counts: &mut BTreeMap<String, u64>,
+) -> (String, bool) {
+    let re = if kind == PendingKey::Bearer {
+        pending_bearer_re()
+    } else {
+        pending_value_re()
+    };
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    loop {
+        if rest.trim_start().starts_with("<REDACTED>") {
+            out.push_str(rest);
+            return (out, true);
+        }
+        let Some(caps) = re.and_then(|re| re.captures(rest)) else {
+            out.push_str(rest);
+            return (out, false);
+        };
+        let lead = caps.get(1).map_or("", |m| m.as_str());
+        let value = caps.get(2).map_or("", |m| m.as_str());
+        let after = &rest[caps.get(0).map_or(0, |m| m.end())..];
+        out.push_str(lead);
+        let quoted_key = matches!(value.as_bytes().first(), Some(b'"' | b'\''))
+            && after.trim_start().starts_with([':', '=']);
+        if value.ends_with([':', '=']) || value == "-" || quoted_key {
+            out.push_str(value);
+            rest = after;
+            continue;
+        }
+        out.push_str("<REDACTED>");
+        let rule = match kind {
+            PendingKey::Secret => "secret_kv",
+            PendingKey::ApiKey => "api_key",
+            PendingKey::Bearer => "bearer",
+        };
+        bump(counts, rule, 1);
+        if kind != PendingKey::Bearer {
+            carry.open_quote = value_is_unclosed_quote(value);
+        }
+        out.push_str(after);
+        return (out, true);
+    }
 }
 
 impl Redactor {

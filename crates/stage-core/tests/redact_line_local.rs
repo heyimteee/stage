@@ -67,6 +67,14 @@ const LEAK_CORPUS: &[(&str, &str)] = &[
         "line2secret",
     ),
     ("x-api-key: 'one\ntwo\nthree'\n", "three"),
+    ("secrets:\n  password: hunter2\n", "hunter2"),
+    ("# your password\npassword: hunter2\n", "hunter2"),
+    ("tokens:\n  github: ghp_ABCDEF123456\n", "ghp_ABCDEF123456"),
+    ("password:\n  - hunter2\n", "hunter2"),
+    (
+        "tokens:\n  github:\n    ghp_ABCDEF123456\n",
+        "ghp_ABCDEF123456",
+    ),
 ];
 
 #[test]

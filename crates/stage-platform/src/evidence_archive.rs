@@ -2937,6 +2937,10 @@ mod stream_redaction_tests {
         ("token \n\n\nhunter2\n", "hunter2"),
         ("token=\"abc\ndef\nghi\" tail\n", "def"),
         ("password: 'one\ntwo\nthree' tail\n", "three"),
+        ("secrets:\n  password: hunter2\n", "hunter2"),
+        ("# your password\npassword: hunter2\n", "hunter2"),
+        ("tokens:\n  github: ghp_ABCDEF123456\n", "ghp_ABCDEF123456"),
+        ("password:\n  - hunter2\n", "hunter2"),
     ];
 
     /// `case` placed so the first cut candidate (`BLOCK` bytes in) lands `offset` bytes into it.
