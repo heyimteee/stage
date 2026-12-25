@@ -50,6 +50,9 @@ commands, error codes, non-home paths and text that follows a closed secret.
    value is scrubbed with fresh carry. Structured sensitive keys cover the common case.
 6. Binary and visual artifacts. They are excluded from exports and doctor bundles by
    default and are never text-redacted.
+7. When streaming, a `login` (or client word) separated from the command word before it by
+   more than the stream carry window (16 KB) of pure whitespace. Reason: any non-space text
+   in that gap satisfies the rule in the next block; only an all-whitespace gap leaks.
 
 ## Rules-version policy
 `REDACTION_RULES_VERSION` goes up whenever the output for any input changes (a new rule, a
