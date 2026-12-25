@@ -360,13 +360,35 @@ tests:
                 }
             }
         }
-        if (target.starts_with(&env.root) || target == env.config_path)
+        // Temp paths are redacted to a bare `<TMP>` (suffix included), so the path itself cannot
+        // be matched. Accept the placeholder only where it sits next to an I/O failure marker,
+        // never merely because `<TMP>` appears somewhere in the response.
+        (target.starts_with(&env.root) || target == env.config_path)
             && path_is_temporary(&env.root)
-            && text.contains("<TMP>")
-        {
-            return true;
-        }
-        false
+            && tmp_placeholder_names_failure(text)
+    }
+
+    fn tmp_placeholder_names_failure(text: &str) -> bool {
+        const MARKERS: [&str; 6] = [
+            "Permission denied",
+            "os error",
+            "rejected",
+            "No such file",
+            "Is a directory",
+            "unreadable",
+        ];
+        text.match_indices("<TMP>").any(|(at, _)| {
+            let mut start = at.saturating_sub(120);
+            while !text.is_char_boundary(start) {
+                start += 1;
+            }
+            let mut end = (at + 120).min(text.len());
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            let window = &text[start..end];
+            MARKERS.iter().any(|marker| window.contains(marker))
+        })
     }
 
     fn contains_path(env: &Env, value: &Value, target: &Path) -> bool {
