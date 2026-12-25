@@ -1119,6 +1119,10 @@ fn internal_flags(argv: &[String], names: &[&str]) -> Result<Vec<String>> {
     Ok(values)
 }
 
+/// Refuse home reset while any process runs with the stage uid.
+///
+/// The helper has no path to the daemon's per-stage lifecycle lock; the engine holds its
+/// StageLock across the reset call, so the helper verifies the observed process set instead.
 fn verify_session_logged_out(host: &dyn HelperHost, uid: u32, account: &str) -> Result<()> {
     let text = run_text(host, &["/bin/ps", "-axo", "uid=,comm="])?;
     let processes = parse_ps_uid_comm(&text).map_err(|error| {
@@ -1128,11 +1132,12 @@ fn verify_session_logged_out(host: &dyn HelperHost, uid: u32, account: &str) -> 
         )
     })?;
     for (line_uid, comm) in processes {
-        if line_uid == uid && comm.trim_end().ends_with("/loginwindow") {
+        if line_uid == uid {
             return Err(failure(
                 ErrorCode::SessionLogoutFailed,
                 format!(
-                    "stage session for {account} (uid {uid}) is still logged in; refusing home reset"
+                    "stage uid {uid} still has process '{}'; refusing home reset for {account}",
+                    comm.trim_end()
                 ),
             ));
         }

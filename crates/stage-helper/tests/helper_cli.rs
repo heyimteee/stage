@@ -2974,3 +2974,46 @@ fn approval_matching_skips_expired_record_to_use_valid_newer_one() {
     assert_eq!(store.records[0].used_at_unix, None);
     assert_eq!(store.records[1].used_at_unix, Some(1_000));
 }
+
+#[test]
+fn home_reset_refuses_any_process_running_with_stage_uid() {
+    use stage_core::helper::{preview_helper_op_with_context, HelperOp};
+    let root = temp_root("reset-process");
+    let state_dir = root.join("state");
+    stage_platform::store::create_private_dir_checked(
+        &state_dir,
+        stage_platform::unix::current_uid().expect("test fixture"),
+    )
+    .expect("test fixture");
+    let op = HelperOp::ResetHomeFromGolden {
+        account: String::from("stageaccount"),
+        uid: 502,
+        golden_home_tag: String::from("golden-1"),
+    };
+    let plan = preview_helper_op_with_context(op.clone(), 1_000, None, None, &state_dir, None)
+        .expect("plan");
+    let host = FakeHost::new(true, 0);
+    host.override_command(
+        "/bin/ps",
+        "-axo",
+        CommandOutput::succeed("502 /usr/bin/some-stage-agent\n"),
+    );
+    let fs = FakeHomeResetFs::default();
+    let error = stage_helper::execute_channel_op_with_fs(&host, &op, &plan, &state_dir, 1_000, &fs)
+        .expect_err("any process with the stage uid must block home reset");
+    let failure = error
+        .downcast_ref::<stage_helper::HelperFailure>()
+        .expect("helper failure");
+    assert_eq!(
+        failure.code,
+        stage_core::error::ErrorCode::SessionLogoutFailed
+    );
+    assert!(
+        failure.message.contains("502") && failure.message.contains("some-stage-agent")
+            || failure.message.contains("still has process"),
+        "{}",
+        failure.message
+    );
+    assert!(fs.events.lock().expect("test fixture").is_empty());
+    cleanup(&root);
+}
