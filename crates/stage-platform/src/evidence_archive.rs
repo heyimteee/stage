@@ -864,6 +864,8 @@ struct CutScan {
     no_cut: bool,
     /// Between a PEM `BEGIN` and `END` marker: key material lines carry no in-line cuts.
     in_pem: bool,
+    /// A `-----BEGIN` marker was seen on this line (`in_pem` waits for `PRIVATE`).
+    begin_on_line: bool,
     in_ws: bool,
     tok_start: Option<usize>,
     prev_keyish: bool,
@@ -915,7 +917,11 @@ impl CutScan {
         }
         let lower = token.to_ascii_lowercase();
         let has = |word: &[u8]| lower.windows(word.len()).any(|window| window == word);
+        // Only a private-key block holds secret lines; a certificate or public key does not.
         if has(b"-----begin") {
+            self.begin_on_line = true;
+        }
+        if self.begin_on_line && has(b"private") {
             self.in_pem = true;
         }
         if has(b"-----end") {
@@ -961,6 +967,7 @@ impl CutScan {
                 self.in_ws = true;
                 self.in_comment = false;
                 self.no_cut = false;
+                self.begin_on_line = false;
                 self.line_first = true;
                 self.line_ws = 0;
                 if let Some(indent) = self.block_pending.take() {
@@ -3137,6 +3144,22 @@ mod stream_redaction_tests {
         }
         state.finish(&mut counts, &mut out)?;
         Ok(String::from_utf8(out).unwrap())
+    }
+
+    #[test]
+    fn only_a_private_key_block_suppresses_in_line_cuts() {
+        let body = "abc def ghi\n";
+        for (marker, cuts_inside) in [
+            ("-----BEGIN CERTIFICATE-----\n", true),
+            ("-----BEGIN PUBLIC KEY-----\n", true),
+            ("-----BEGIN RSA PRIVATE KEY-----\n", false),
+        ] {
+            let text = format!("{marker}{body}");
+            let mut scan = CutScan::default();
+            scan.advance(text.as_bytes());
+            let def = marker.len() + body.find("def").unwrap();
+            assert_eq!(scan.cuts.contains(&def), cuts_inside, "{marker:?}");
+        }
     }
 
     #[test]
