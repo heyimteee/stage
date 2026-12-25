@@ -23,6 +23,7 @@ commands, error codes, non-home paths and text that follows a closed secret.
 | HTTP headers | `Authorization`/`Proxy-Authorization` with any scheme (Bearer, Basic, Digest, token), split across lines too. Every `Cookie` value. The `Set-Cookie` value. `X-Api-Key`, `X-Auth-Token`, and any header whose name contains token/secret/key/auth. |
 | URLs | The userinfo password (`scheme://user:PASS@host`, any host form). Query parameters named token, access_token, api_key, key, password, secret, code, sig, signature, `X-Amz-Signature`, `X-Amz-Credential`. |
 | Shell transcripts | `--password v`, `--password=v`, `-p<v>` attached, `-p v` after `login`/`mysql`/`psql`/`sshpass`, `-u`/`--user user:pass`, and any inline header or env assignment above. |
+| Temp paths | The temp root (`/tmp`, `/private/tmp`, `/var/folders/…/…/…`) and its first component become `<TMP>`. The rest of the path stays, so an error names its file (`<TMP>/xdg/state/stage/journal.jsonl`). A trailing `:` belongs to the message, not the path. |
 | Identities | Configured homes and accounts, home-directory paths, discovered names (from the first mention on), private IPv4, emails, `.local` and configured hostnames, external ids. |
 | Known secrets | Configured values matched literally. A multi-line secret is matched line by line. |
 

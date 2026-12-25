@@ -49,6 +49,12 @@ pub fn corpus_redactor() -> Result<Redactor, stage_core::error::StageError> {
 
 /// (name, input, secret substrings that must be absent from every output)
 pub const LEAK_CASES: &[(&str, &str, &[&str])] = &[
+    // Temp roots: the root and its first component are redacted (rules v7)
+    (
+        "temp_root_component",
+        "read journal /tmp/stg-ab12cd/xdg/state/stage/journal.jsonl: Permission denied\n/private/var/folders/qz/x7yy8800zz/T/run-k9k9/out.log\n",
+        &["stg-ab12cd", "qz/x7yy8800zz", "run-k9k9"],
+    ),
     // `login` after any command word, and `=`-style boundaries (rules v6)
     (
         "shell_p_registry_login_variants",
@@ -285,6 +291,15 @@ pub const LEAK_CASES: &[(&str, &str, &[&str])] = &[
 
 /// (name, input, text that must survive in every output)
 pub const KEEP_CASES: &[(&str, &str, &[&str])] = &[
+    (
+        "temp_path_suffix_and_separator",
+        "read journal /tmp/stg-ab12cd/xdg/state/stage/journal.jsonl: Permission denied\nopen /private/tmp/stg-ab12cd/config/stage.toml (os error 13)\n/private/var/folders/qz/x7yy8800zz/T/run-k9k9/out.log\n",
+        &[
+            "<TMP>/xdg/state/stage/journal.jsonl: Permission denied",
+            "<TMP>/config/stage.toml (os error 13)",
+            "<TMP>/out.log",
+        ],
+    ),
     (
         "mkdir_p_after_login_word",
         "Login items changed; run mkdir -p /opt/stage-cache\n",
