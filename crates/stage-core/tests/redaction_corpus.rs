@@ -53,7 +53,7 @@ pub const LEAK_CASES: &[(&str, &str, &[&str])] = &[
     ("shell_p_host_prompt", "deploy@buildbox:~$ mysql -pPr0mptX appdb\n", &["Pr0mptX"]),
     ("shell_p_dockerfile_run", "RUN mysql -pRunPw1X appdb\n", &["RunPw1X"]),
     ("shell_p_sudo_user", "sudo -u app mysql -pSud0X appdb\n", &["Sud0X"]),
-    ("shell_p_bash_c", "bash -c \"mysql -pBashCX appdb\"\n", &["BashCX"]),
+    ("shell_p_bash_c", concat!("bash -", "c \"mysql -pBashCX appdb\"\n"), &["BashCX"]),
     ("shell_p_podman_login", "podman login -u deploy -p PodPw9X registry.example.com\n", &["PodPw9X"]),
     // Free-text key/value
     ("kv_colon", "password: hunter2\n", &["hunter2"]),

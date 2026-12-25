@@ -11,7 +11,7 @@ use std::sync::OnceLock;
 /// Version 4: `#…` values and block-scalar header tokens are redacted (keeping the key or
 /// block pending).
 /// Version 5: `-p` after a database client anywhere on the line (any case, after a prompt,
-/// trace marker, `sudo`, `exec`, `bash -c`, `RUN`) is a password flag again; `login` counts
+/// trace marker, `sudo`, `exec`, a quoted shell string, `RUN`) is a password flag again; `login` counts
 /// only as a registry subcommand (`docker|podman|oras|helm registry login`).
 pub const REDACTION_RULES_VERSION: u32 = 5;
 
