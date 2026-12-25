@@ -650,6 +650,9 @@ fn serve_connection(
                     if let Err(error) = UnixStream::connect(&socket_path) {
                         eprintln!("stage-viewerd: shutdown wake connect failed: {error}");
                     }
+                    // Unlink before acknowledging: the ack is the completion signal clients
+                    // wait on, so the socket must already be gone when they see it.
+                    cleanup_file(&socket_path, "socket");
                 }
                 response
             }

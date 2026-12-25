@@ -424,3 +424,20 @@ fn viewer_client_rejects_oversize_and_truncated_reply_lines() {
         join.join().unwrap();
     }
 }
+
+/// The shutdown acknowledgement is the completion signal: once the client has it, the socket
+/// is already unlinked, with no waiting on the server thread.
+#[test]
+fn shutdown_ack_is_sent_only_after_the_socket_is_unlinked() {
+    let root = TempRoot::new("shutdown-ack");
+    for round in 0..200 {
+        let (running, client, _alive, _inputs) = start_viewer(&root, false, round);
+        let socket = running.socket_path().to_path_buf();
+        client.shutdown().unwrap();
+        assert!(
+            !socket.exists(),
+            "round {round}: socket still present after the shutdown ack"
+        );
+        running.wait();
+    }
+}
