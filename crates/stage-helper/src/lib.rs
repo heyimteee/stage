@@ -1011,29 +1011,38 @@ pub fn validate_execution(op: &HelperOp, outputs: &[String]) -> Result<()> {
     }
     Ok(())
 }
-/// Test-only filesystem seam for in-process helper executor tests (enabled by dev-dependencies).
-pub trait HomeResetFs: Send + Sync {
-    fn ensure_private_dir(&self, path: &Path, owner_uid: u32) -> Result<()>;
-    fn create_fresh_private_dir(&self, path: &Path, owner_uid: u32) -> Result<()>;
-    fn rename_path(&self, src: &Path, dst: &Path) -> Result<()>;
-    fn verify_root_trusted_dir(&self, path: &Path) -> Result<()>;
-    fn chown_tree_no_follow(&self, path: &Path, uid: u32, gid: u32) -> Result<()>;
-    fn chmod_dir_no_follow(&self, path: &Path, mode: u32) -> Result<()>;
-    fn remove_tree_no_follow(&self, path: &Path) -> Result<()>;
-    fn remove_tree_if_exists_no_follow(&self, path: &Path) -> Result<()>;
-    fn restore_quarantined_home(&self, home: &Path, quarantine_home: &Path) -> Result<()>;
-    fn verify_same_device(&self, home_parent: &Path, staging_root: &Path) -> Result<()>;
-    fn prepare_golden_home(
-        &self,
-        home: &Path,
-        uid: u32,
-        gid: u32,
-        mode: u32,
-        profile_hash: &str,
-    ) -> Result<()>;
+/// Filesystem seam for in-process helper executor tests and the real system implementation.
+macro_rules! home_reset_fs_trait {
+    ($vis:vis) => {
+        $vis trait HomeResetFs: Send + Sync {
+            fn ensure_private_dir(&self, path: &Path, owner_uid: u32) -> Result<()>;
+            fn create_fresh_private_dir(&self, path: &Path, owner_uid: u32) -> Result<()>;
+            fn rename_path(&self, src: &Path, dst: &Path) -> Result<()>;
+            fn check_root_dir(&self, path: &Path) -> Result<()>;
+            fn chown_tree_no_follow(&self, path: &Path, uid: u32, gid: u32) -> Result<()>;
+            fn chmod_dir_no_follow(&self, path: &Path, mode: u32) -> Result<()>;
+            fn remove_tree_no_follow(&self, path: &Path) -> Result<()>;
+            fn remove_tree_if_exists_no_follow(&self, path: &Path) -> Result<()>;
+            fn restore_quarantined_home(&self, home: &Path, quarantine_home: &Path) -> Result<()>;
+            fn ensure_same_device(&self, home_parent: &Path, staging_root: &Path) -> Result<()>;
+            fn prepare_golden_home(
+                &self,
+                home: &Path,
+                uid: u32,
+                gid: u32,
+                mode: u32,
+                profile_hash: &str,
+            ) -> Result<()>;
+        }
+    };
 }
 
-pub struct SystemHomeResetFs;
+#[cfg(not(feature = "test-seams"))]
+home_reset_fs_trait!(pub(crate));
+#[cfg(feature = "test-seams")]
+home_reset_fs_trait!(pub);
+
+pub(crate) struct SystemHomeResetFs;
 
 impl HomeResetFs for SystemHomeResetFs {
     fn ensure_private_dir(&self, path: &Path, owner_uid: u32) -> Result<()> {
@@ -1048,7 +1057,7 @@ impl HomeResetFs for SystemHomeResetFs {
         stage_platform::secure_fs::rename_path(src, dst).map_err(stage_failure)
     }
 
-    fn verify_root_trusted_dir(&self, path: &Path) -> Result<()> {
+    fn check_root_dir(&self, path: &Path) -> Result<()> {
         stage_platform::secure_fs::verify_root_trusted_dir(path).map_err(stage_failure)
     }
 
@@ -1073,7 +1082,7 @@ impl HomeResetFs for SystemHomeResetFs {
             .map_err(stage_failure)
     }
 
-    fn verify_same_device(&self, home_parent: &Path, staging_root: &Path) -> Result<()> {
+    fn ensure_same_device(&self, home_parent: &Path, staging_root: &Path) -> Result<()> {
         stage_platform::secure_fs::verify_same_device(home_parent, staging_root)
             .map_err(stage_failure)
     }
@@ -1153,7 +1162,7 @@ fn execute_home_reset(
             match verb {
                 "verify-same-device" => {
                     let flags = internal_flags(argv, &["--home-parent", "--staging-root"])?;
-                    fs.verify_same_device(Path::new(&flags[0]), Path::new(&flags[1]))?;
+                    fs.ensure_same_device(Path::new(&flags[0]), Path::new(&flags[1]))?;
                     outputs.push(format!(
                         "verified {} and {} share a filesystem",
                         flags[0], flags[1]
@@ -1190,7 +1199,7 @@ fn execute_home_reset(
                 }
                 "verify-root-trusted-dir" => {
                     let flags = internal_flags(argv, &["--path"])?;
-                    fs.verify_root_trusted_dir(Path::new(&flags[0]))?;
+                    fs.check_root_dir(Path::new(&flags[0]))?;
                     outputs.push(format!("verified root trusted dir {}", flags[0]));
                 }
                 "chown-tree-no-follow" => {
@@ -1354,6 +1363,7 @@ pub fn execute_channel_op(
 
 /// Executor entry point with an injected filesystem dependency; the same action loop, ordering
 /// and validation run as production.
+#[cfg(feature = "test-seams")]
 pub fn execute_channel_op_with_fs(
     host: &dyn HelperHost,
     op: &HelperOp,

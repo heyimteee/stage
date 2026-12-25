@@ -153,16 +153,16 @@ fn reject_non_root_install_root(name: &str, path: &Path) -> Result<(), StageErro
 
 /// Pure metadata observation for an artifact ancestor (injectable for tests).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PathAncestorMetadata {
-    pub uid: u32,
-    pub mode: u32,
-    pub is_dir: bool,
-    pub is_symlink: bool,
+pub(crate) struct PathAncestorMetadata {
+    pub(crate) uid: u32,
+    pub(crate) mode: u32,
+    pub(crate) is_dir: bool,
+    pub(crate) is_symlink: bool,
 }
 
 /// Pure ancestor/symlink checker over observed metadata. It does not reject path prefixes or
 /// touch the filesystem; [`verify_path_ancestors`] adds the system-tree policy and real lstat.
-pub fn check_path_ancestors_with(
+pub(crate) fn check_path_ancestors_with(
     name: &str,
     path: &Path,
     require_ancestors: bool,
@@ -429,15 +429,15 @@ pub fn layout_path_for_installer(installer_path: &Path) -> PathBuf {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RootFileMetadata {
-    pub uid: u32,
-    pub gid: u32,
-    pub mode: u32,
-    pub is_regular_file: bool,
-    pub is_symlink: bool,
+pub(crate) struct RootFileMetadata {
+    pub(crate) uid: u32,
+    pub(crate) gid: u32,
+    pub(crate) mode: u32,
+    pub(crate) is_regular_file: bool,
+    pub(crate) is_symlink: bool,
 }
 
-pub fn read_root_file_metadata(path: &Path) -> Result<RootFileMetadata, StageError> {
+pub(crate) fn read_root_file_metadata(path: &Path) -> Result<RootFileMetadata, StageError> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -470,7 +470,7 @@ pub fn read_root_file_metadata(path: &Path) -> Result<RootFileMetadata, StageErr
 /// Pure trust check for a root-owned binary with no write bits (mode 0555 in plans).
 /// Returns `policy.helper_identity_mismatch` so a tampered installer fails closed before sudo
 /// passwordless execution can become root.
-pub fn check_root_owned_file(
+pub(crate) fn check_root_owned_file(
     path: &Path,
     metadata: &RootFileMetadata,
     expected_mode: Option<u32>,
@@ -588,5 +588,134 @@ mod tests {
         );
         assert!(!error.message.contains("root-owned"), "{error:?}");
         stage_platform::store::remove_file_if_exists(&link).expect("remove fixture symlink");
+    }
+    #[test]
+    fn metadata_checks_require_root_owned_regular_files_and_modes() {
+        let good = RootFileMetadata {
+            uid: 0,
+            gid: 0,
+            mode: 0o555,
+            is_regular_file: true,
+            is_symlink: false,
+        };
+        let path = Path::new("/Library/PrivilegedHelperTools/io.stage/stage-install");
+        assert!(check_root_owned_file(path, &good, Some(0o555)).is_ok());
+        let not_root = RootFileMetadata {
+            uid: 502,
+            ..good.clone()
+        };
+        assert_eq!(
+            check_root_owned_file(path, &not_root, Some(0o555))
+                .unwrap_err()
+                .code,
+            ErrorCode::PolicyHelperIdentityMismatch
+        );
+        let writable = RootFileMetadata {
+            mode: 0o575,
+            ..good.clone()
+        };
+        assert!(check_root_owned_file(path, &writable, Some(0o555)).is_err());
+        let symlink = RootFileMetadata {
+            is_symlink: true,
+            ..good.clone()
+        };
+        assert!(check_root_owned_file(path, &symlink, Some(0o555)).is_err());
+        let owner_writable = RootFileMetadata {
+            mode: 0o755,
+            ..good
+        };
+        assert!(check_root_owned_file(path, &owner_writable, Some(0o555)).is_err());
+        let plist = RootFileMetadata {
+            uid: 0,
+            gid: 0,
+            mode: 0o644,
+            is_regular_file: true,
+            is_symlink: false,
+        };
+        assert!(check_root_owned_file(
+            Path::new("/Library/LaunchDaemons/io.stage.helper.plist"),
+            &plist,
+            Some(0o644)
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn pure_ancestor_checker_rejects_injected_symlink_and_metadata_errors_directly() {
+        use std::io::{Error, ErrorKind};
+
+        let root_dir = PathAncestorMetadata {
+            uid: 0,
+            mode: 0o755,
+            is_dir: true,
+            is_symlink: false,
+        };
+        let symlink = PathAncestorMetadata {
+            uid: 0,
+            mode: 0o777,
+            is_dir: false,
+            is_symlink: true,
+        };
+        let path = Path::new("/tmp/linked-ancestor/stage-install");
+        let error = check_path_ancestors_with("installer_path", path, false, |dir| {
+            if dir == Path::new("/tmp/linked-ancestor") {
+                Ok(symlink)
+            } else {
+                Ok(root_dir)
+            }
+        })
+        .unwrap_err();
+        assert_eq!(error.code, ErrorCode::ConfigUsageInvalid);
+        assert!(
+            error.message.contains("symlink refused"),
+            "expected direct symlink refusal, got: {error:?}"
+        );
+
+        let writable = PathAncestorMetadata {
+            uid: 0,
+            mode: 0o775,
+            is_dir: true,
+            is_symlink: false,
+        };
+        let error = check_path_ancestors_with("installer_path", path, false, |dir| {
+            if dir == Path::new("/tmp") {
+                Ok(writable)
+            } else {
+                Ok(root_dir)
+            }
+        })
+        .unwrap_err();
+        assert!(error.message.contains("root-owned"), "{error:?}");
+
+        let non_root = PathAncestorMetadata {
+            uid: 501,
+            mode: 0o755,
+            is_dir: true,
+            is_symlink: false,
+        };
+        let error = check_path_ancestors_with("installer_path", path, false, |dir| {
+            if dir == Path::new("/tmp") {
+                Ok(non_root)
+            } else {
+                Ok(root_dir)
+            }
+        })
+        .unwrap_err();
+        assert!(error.message.contains("uid 501"), "{error:?}");
+
+        let error = check_path_ancestors_with(
+            "installer_path",
+            Path::new("/missing-root/child/stage-install"),
+            true,
+            |dir| {
+                if dir == Path::new("/missing-root") {
+                    Err(Error::new(ErrorKind::NotFound, "missing"))
+                } else {
+                    Ok(root_dir)
+                }
+            },
+        )
+        .unwrap_err();
+        assert!(error.message.contains("missing"), "{error:?}");
     }
 }

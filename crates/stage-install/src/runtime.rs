@@ -489,6 +489,34 @@ pub fn load_pending_approval_request_in_state_dir(
     state_dir: &Path,
     digest: &str,
     now_unix: u64,
+) -> Result<stage_core::helper::HelperApprovalRequest, StageError> {
+    load_pending_approval_request_in_state_dir_for_uid(state_dir, digest, now_unix, 0)
+}
+
+#[cfg(feature = "test-seams")]
+pub fn load_pending_approval_request_in_state_dir_for_uid(
+    state_dir: &Path,
+    digest: &str,
+    now_unix: u64,
+    expected_dir_uid: u32,
+) -> Result<stage_core::helper::HelperApprovalRequest, StageError> {
+    load_pending_approval_request_in_state_dir_inner(state_dir, digest, now_unix, expected_dir_uid)
+}
+
+#[cfg(not(feature = "test-seams"))]
+pub(crate) fn load_pending_approval_request_in_state_dir_for_uid(
+    state_dir: &Path,
+    digest: &str,
+    now_unix: u64,
+    expected_dir_uid: u32,
+) -> Result<stage_core::helper::HelperApprovalRequest, StageError> {
+    load_pending_approval_request_in_state_dir_inner(state_dir, digest, now_unix, expected_dir_uid)
+}
+
+fn load_pending_approval_request_in_state_dir_inner(
+    state_dir: &Path,
+    digest: &str,
+    now_unix: u64,
     expected_dir_uid: u32,
 ) -> Result<stage_core::helper::HelperApprovalRequest, StageError> {
     let _lock = lock_approval_store_checked(state_dir, expected_dir_uid)?;
@@ -580,6 +608,49 @@ fn load_pending_approval_request_locked(
 /// `sudo stage-install approve <digest>` invokes this path after loading the pending request and
 /// collecting an explicit typed TTY confirmation.
 pub fn approve_digest_in_state_dir(
+    state_dir: &Path,
+    digest: &str,
+    approved_by_uid: u32,
+    now_unix: u64,
+) -> Result<serde_json::Value, StageError> {
+    approve_digest_in_state_dir_for_uid(state_dir, digest, approved_by_uid, now_unix, 0)
+}
+
+#[cfg(feature = "test-seams")]
+pub fn approve_digest_in_state_dir_for_uid(
+    state_dir: &Path,
+    digest: &str,
+    approved_by_uid: u32,
+    now_unix: u64,
+    expected_dir_uid: u32,
+) -> Result<serde_json::Value, StageError> {
+    approve_digest_in_state_dir_inner(
+        state_dir,
+        digest,
+        approved_by_uid,
+        now_unix,
+        expected_dir_uid,
+    )
+}
+
+#[cfg(not(feature = "test-seams"))]
+pub(crate) fn approve_digest_in_state_dir_for_uid(
+    state_dir: &Path,
+    digest: &str,
+    approved_by_uid: u32,
+    now_unix: u64,
+    expected_dir_uid: u32,
+) -> Result<serde_json::Value, StageError> {
+    approve_digest_in_state_dir_inner(
+        state_dir,
+        digest,
+        approved_by_uid,
+        now_unix,
+        expected_dir_uid,
+    )
+}
+
+fn approve_digest_in_state_dir_inner(
     state_dir: &Path,
     digest: &str,
     approved_by_uid: u32,

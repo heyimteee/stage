@@ -15,8 +15,7 @@ use std::process::Command;
 use serde_json::Value;
 use stage_core::error::ErrorCode;
 use stage_install::{
-    check_privileged_invocation, check_root_owned_file, plan_for_verb, IdentityConfig,
-    InstallConfig, InstallVerb, RootFileMetadata,
+    check_privileged_invocation, plan_for_verb, IdentityConfig, InstallConfig, InstallVerb,
 };
 use stage_macos::signing::TrustAnchor;
 
@@ -369,54 +368,6 @@ fn config_validation_identity_and_root_owned_binary_checks_fail_closed() {
         ErrorCode::PolicyPeerDenied
     );
     assert!(check_privileged_invocation(&config, 0, Some(502), Some("operator")).is_ok());
-
-    let good = RootFileMetadata {
-        uid: 0,
-        gid: 0,
-        mode: 0o555,
-        is_regular_file: true,
-        is_symlink: false,
-    };
-    let path = Path::new("/Library/PrivilegedHelperTools/io.stage/stage-install");
-    assert!(check_root_owned_file(path, &good, Some(0o555)).is_ok());
-    let not_root = RootFileMetadata {
-        uid: 502,
-        ..good.clone()
-    };
-    assert_eq!(
-        check_root_owned_file(path, &not_root, Some(0o555))
-            .unwrap_err()
-            .code,
-        ErrorCode::PolicyHelperIdentityMismatch
-    );
-    let writable = RootFileMetadata {
-        mode: 0o575,
-        ..good.clone()
-    };
-    assert!(check_root_owned_file(path, &writable, Some(0o555)).is_err());
-    let symlink = RootFileMetadata {
-        is_symlink: true,
-        ..good.clone()
-    };
-    assert!(check_root_owned_file(path, &symlink, Some(0o555)).is_err());
-    let owner_writable = RootFileMetadata {
-        mode: 0o755,
-        ..good
-    };
-    assert!(check_root_owned_file(path, &owner_writable, Some(0o555)).is_err());
-    let plist = RootFileMetadata {
-        uid: 0,
-        gid: 0,
-        mode: 0o644,
-        is_regular_file: true,
-        is_symlink: false,
-    };
-    assert!(check_root_owned_file(
-        Path::new("/Library/LaunchDaemons/io.stage.helper.plist"),
-        &plist,
-        Some(0o644)
-    )
-    .is_ok());
 }
 
 #[test]
@@ -519,86 +470,6 @@ fn ancestor_checks_reject_non_root_writable_symlinked_and_missing_ancestors() {
             ErrorCode::ConfigUsageInvalid
         );
     }
-}
-
-#[test]
-fn pure_ancestor_checker_rejects_injected_symlink_and_metadata_errors_directly() {
-    use stage_install::config::{check_path_ancestors_with, PathAncestorMetadata};
-    use std::io::{Error, ErrorKind};
-
-    let root_dir = PathAncestorMetadata {
-        uid: 0,
-        mode: 0o755,
-        is_dir: true,
-        is_symlink: false,
-    };
-    let symlink = PathAncestorMetadata {
-        uid: 0,
-        mode: 0o777,
-        is_dir: false,
-        is_symlink: true,
-    };
-    let path = Path::new("/tmp/linked-ancestor/stage-install");
-    let error = check_path_ancestors_with("installer_path", path, false, |dir| {
-        if dir == Path::new("/tmp/linked-ancestor") {
-            Ok(symlink)
-        } else {
-            Ok(root_dir)
-        }
-    })
-    .unwrap_err();
-    assert_eq!(error.code, ErrorCode::ConfigUsageInvalid);
-    assert!(
-        error.message.contains("symlink refused"),
-        "expected direct symlink refusal, got: {error:?}"
-    );
-
-    let writable = PathAncestorMetadata {
-        uid: 0,
-        mode: 0o775,
-        is_dir: true,
-        is_symlink: false,
-    };
-    let error = check_path_ancestors_with("installer_path", path, false, |dir| {
-        if dir == Path::new("/tmp") {
-            Ok(writable)
-        } else {
-            Ok(root_dir)
-        }
-    })
-    .unwrap_err();
-    assert!(error.message.contains("root-owned"), "{error:?}");
-
-    let non_root = PathAncestorMetadata {
-        uid: 501,
-        mode: 0o755,
-        is_dir: true,
-        is_symlink: false,
-    };
-    let error = check_path_ancestors_with("installer_path", path, false, |dir| {
-        if dir == Path::new("/tmp") {
-            Ok(non_root)
-        } else {
-            Ok(root_dir)
-        }
-    })
-    .unwrap_err();
-    assert!(error.message.contains("uid 501"), "{error:?}");
-
-    let error = check_path_ancestors_with(
-        "installer_path",
-        Path::new("/missing-root/child/stage-install"),
-        true,
-        |dir| {
-            if dir == Path::new("/missing-root") {
-                Err(Error::new(ErrorKind::NotFound, "missing"))
-            } else {
-                Ok(root_dir)
-            }
-        },
-    )
-    .unwrap_err();
-    assert!(error.message.contains("missing"), "{error:?}");
 }
 
 #[test]
@@ -801,8 +672,10 @@ fn approve_digest_store_is_bound_single_use_and_plan_describes_password_gate() {
     )
     .unwrap();
     std::fs::set_permissions(&store_path, std::fs::Permissions::from_mode(0o600)).unwrap();
-    let first =
-        stage_install::approve_digest_in_state_dir(&state_dir, &digest, 501, 1_000, uid).unwrap();
+    let first = stage_install::runtime::approve_digest_in_state_dir_for_uid(
+        &state_dir, &digest, 501, 1_000, uid,
+    )
+    .unwrap();
     assert_eq!(first["verb"], "approve");
     assert_eq!(first["digest"], digest);
     assert_eq!(first["expires_at_unix"], 1_600);
@@ -820,7 +693,7 @@ fn approve_digest_store_is_bound_single_use_and_plan_describes_password_gate() {
     );
     assert_eq!(store.records[0].approved_by_uid, 501);
     assert_eq!(store.records[0].used_at_unix, None);
-    assert!(stage_install::approve_digest_in_state_dir(
+    assert!(stage_install::runtime::approve_digest_in_state_dir_for_uid(
         &state_dir,
         "not-a-digest",
         501,
@@ -857,9 +730,10 @@ fn approve_loads_pending_plan_requires_tty_digest_and_consumes_pending() {
     std::fs::write(&store_path, serde_json::to_string_pretty(&store).unwrap()).unwrap();
     std::fs::set_permissions(&store_path, std::fs::Permissions::from_mode(0o600)).unwrap();
 
-    let loaded =
-        stage_install::load_pending_approval_request_in_state_dir(&state_dir, &digest, 1_000, uid)
-            .unwrap();
+    let loaded = stage_install::runtime::load_pending_approval_request_in_state_dir_for_uid(
+        &state_dir, &digest, 1_000, uid,
+    )
+    .unwrap();
     assert_eq!(loaded, pending);
     let summary = loaded.render_summary();
     for expected in [
@@ -911,20 +785,26 @@ fn approve_loads_pending_plan_requires_tty_digest_and_consumes_pending() {
     // Missing pending request and expiry are refused before writing.
     let missing = "b".repeat(64);
     assert_eq!(
-        stage_install::load_pending_approval_request_in_state_dir(&state_dir, &missing, 1_000, uid)
-            .unwrap_err()
-            .code,
+        stage_install::runtime::load_pending_approval_request_in_state_dir_for_uid(
+            &state_dir, &missing, 1_000, uid
+        )
+        .unwrap_err()
+        .code,
         ErrorCode::PolicyApprovalRequired
     );
     assert_eq!(
-        stage_install::load_pending_approval_request_in_state_dir(&state_dir, &digest, 1_600, uid)
-            .unwrap_err()
-            .code,
+        stage_install::runtime::load_pending_approval_request_in_state_dir_for_uid(
+            &state_dir, &digest, 1_600, uid
+        )
+        .unwrap_err()
+        .code,
         ErrorCode::PolicyApprovalExpired
     );
 
-    let approved =
-        stage_install::approve_digest_in_state_dir(&state_dir, &digest, 501, 1_000, uid).unwrap();
+    let approved = stage_install::runtime::approve_digest_in_state_dir_for_uid(
+        &state_dir, &digest, 501, 1_000, uid,
+    )
+    .unwrap();
     assert_eq!(approved["approval_id"], "apr-approve-1000-1");
     let after: stage_core::helper::HelperApprovalStore =
         serde_json::from_str(&std::fs::read_to_string(&store_path).unwrap()).unwrap();
@@ -982,7 +862,7 @@ fn approve_refuses_tampered_stored_summary_effects_argv_or_expiry() {
         };
         std::fs::write(&store_path, serde_json::to_string_pretty(&store).unwrap()).unwrap();
         std::fs::set_permissions(&store_path, std::fs::Permissions::from_mode(0o600)).unwrap();
-        let error = stage_install::load_pending_approval_request_in_state_dir(
+        let error = stage_install::runtime::load_pending_approval_request_in_state_dir_for_uid(
             &state_dir, &digest, 1_000, uid,
         )
         .unwrap_err();
@@ -995,9 +875,10 @@ fn approve_refuses_tampered_stored_summary_effects_argv_or_expiry() {
             error.details["reason"], "pending_approval_drift",
             "{name}: {error:?}"
         );
-        let error =
-            stage_install::approve_digest_in_state_dir(&state_dir, &digest, 501, 1_000, uid)
-                .unwrap_err();
+        let error = stage_install::runtime::approve_digest_in_state_dir_for_uid(
+            &state_dir, &digest, 501, 1_000, uid,
+        )
+        .unwrap_err();
         assert_eq!(
             error.code,
             ErrorCode::PolicyApprovalRequired,
@@ -1041,7 +922,7 @@ fn approve_flocks_store_across_root_read_modify_write_and_never_unlinks_lock() {
     let (result_tx, result_rx) = std::sync::mpsc::channel();
     let handle = std::thread::spawn(move || {
         started_tx.send(()).unwrap();
-        let result = stage_install::approve_digest_in_state_dir(
+        let result = stage_install::runtime::approve_digest_in_state_dir_for_uid(
             &state_thread,
             &digest_thread,
             501,

@@ -243,7 +243,6 @@ fn run_approve(
         &config.helper_state_dir,
         &digest,
         now_unix,
-        0,
     )?;
     let summary = request.render_summary();
     if cli.json {
@@ -265,7 +264,6 @@ fn run_approve(
         &digest,
         approved_by_uid,
         now_unix,
-        0,
     )
 }
 

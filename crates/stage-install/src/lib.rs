@@ -16,10 +16,7 @@ pub mod config;
 pub mod plan;
 pub mod runtime;
 
-pub use config::{
-    check_root_owned_file, check_root_owned_path, layout_path_for_installer,
-    read_root_file_metadata, IdentityConfig, InstallConfig, RootFileMetadata,
-};
+pub use config::{check_root_owned_path, layout_path_for_installer, IdentityConfig, InstallConfig};
 pub use plan::{
     check_privileged_invocation, plan_for_verb, plan_install, plan_install_with_hashes,
     plan_status, plan_uninstall, InstallFileSpec, InstallPlan, InstallPlanStep, InstallVerb,

@@ -90,6 +90,10 @@ fn resolved_feature_graph_has_no_fault_injection_for_non_test_binaries() {
             package.clone(),
             String::from("-e"),
             String::from("features"),
+            // Production binaries only resolve normal/build edges; self dev-dependencies
+            // enable test-only features without entering the release feature graph.
+            String::from("--edges"),
+            String::from("normal"),
             String::from("--offline"),
         ];
         if let Some(feature) = &feature {

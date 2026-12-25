@@ -9,6 +9,10 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = []
+test-seams = []
+
 [[bin]]
 name = "stage-install"
 path = "src/main.rs"
@@ -24,3 +28,4 @@ clap = { version = "4", features = ["derive"] }
 
 [dev-dependencies]
 stage-test-support = { path = "../stage-test-support" }
+stage-install = { path = ".", features = ["test-seams"] }

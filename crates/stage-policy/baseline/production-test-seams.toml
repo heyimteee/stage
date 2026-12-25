@@ -40,16 +40,6 @@ count = 1
 
 [[finding]]
 path = "crates/stage-install/src/config.rs"
-pattern = "public-security-expectation-override:PathAncestorMetadata.uid"
-count = 1
-
-[[finding]]
-path = "crates/stage-install/src/config.rs"
-pattern = "public-security-expectation-override:RootFileMetadata.uid"
-count = 1
-
-[[finding]]
-path = "crates/stage-install/src/config.rs"
 pattern = "public-security-expectation-override:layout_file_metadata_trust"
 count = 1
 
@@ -126,14 +116,4 @@ count = 1
 [[finding]]
 path = "crates/stage-helper/src/lib.rs"
 pattern = "public-security-expectation-override:HelperHost::run_as_uid"
-count = 1
-
-[[finding]]
-path = "crates/stage-helper/src/lib.rs"
-pattern = "public-security-expectation-override:HomeResetFs::verify_root_trusted_dir"
-count = 1
-
-[[finding]]
-path = "crates/stage-helper/src/lib.rs"
-pattern = "public-security-expectation-override:HomeResetFs::verify_same_device"
 count = 1

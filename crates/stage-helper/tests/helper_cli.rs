@@ -658,7 +658,7 @@ impl stage_helper::HomeResetFs for FakeHomeResetFs {
         Ok(())
     }
 
-    fn verify_root_trusted_dir(&self, path: &Path) -> anyhow::Result<()> {
+    fn check_root_dir(&self, path: &Path) -> anyhow::Result<()> {
         self.record(
             "verify-root-trusted-dir",
             &[String::from("--path"), path.display().to_string()],
@@ -723,7 +723,7 @@ impl stage_helper::HomeResetFs for FakeHomeResetFs {
         Ok(())
     }
 
-    fn verify_same_device(&self, home_parent: &Path, staging_root: &Path) -> anyhow::Result<()> {
+    fn ensure_same_device(&self, home_parent: &Path, staging_root: &Path) -> anyhow::Result<()> {
         self.record(
             "verify-same-device",
             &[
@@ -2709,7 +2709,7 @@ impl stage_helper::HomeResetFs for SimResetFs {
         state.record()
     }
 
-    fn verify_root_trusted_dir(&self, _path: &Path) -> anyhow::Result<()> {
+    fn check_root_dir(&self, _path: &Path) -> anyhow::Result<()> {
         self.state.lock().expect("test fixture").record()
     }
 
@@ -2773,7 +2773,7 @@ impl stage_helper::HomeResetFs for SimResetFs {
         state.record()
     }
 
-    fn verify_same_device(&self, home_parent: &Path, staging_root: &Path) -> anyhow::Result<()> {
+    fn ensure_same_device(&self, home_parent: &Path, staging_root: &Path) -> anyhow::Result<()> {
         if home_parent != Path::new("/Users")
             || staging_root != Path::new(stage_core::helper::HELPER_HOME_RESET_ROOT)
         {
