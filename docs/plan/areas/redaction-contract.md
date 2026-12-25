@@ -51,9 +51,12 @@ commands, error codes, non-home paths and text that follows a closed secret.
    value is scrubbed with fresh carry. Structured sensitive keys cover the common case.
 6. Binary and visual artifacts. They are excluded from exports and doctor bundles by
    default and are never text-redacted.
-7. When streaming, a `login` (or client word) separated from the command word before it by
-   more than the stream carry window (16 KB) of pure whitespace. Reason: any non-space text
-   in that gap satisfies the rule in the next block; only an all-whitespace gap leaks.
+7. When streaming, a single token longer than the stream carry window (16 KB) that starts
+   with `login` (or a client word) followed by a non-word character, for example
+   `tool login-<16 KB of token…> -p X`. If the stream cuts inside that token, its start has
+   already been emitted. Reason: a whitespace-only gap cannot leak, because the only token
+   start inside it is `login` itself and that cut is withdrawn; only a token that begins with
+   the word and runs past the window ends up cut before it is complete.
 
 ## Rules-version policy
 `REDACTION_RULES_VERSION` goes up whenever the output for any input changes (a new rule, a
