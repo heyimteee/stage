@@ -533,6 +533,16 @@ three points: capture/write (structured fields, logs, events, health, metrics me
 - Directory permissions: evidence root and bundles default 0700 dirs / 0600 files (no group/world
   read); control files preserve atomic-write behavior.
 
+Rules version 2 threads bounded carry state (`ScrubCarry`: a pending key, an open quoted value
+and discovered account names) through consecutive lines, so `key:\nvalue`, `Authorization:
+Bearer\n<token>` and quoted values spanning lines are redacted exactly as whole-text redaction
+does, and a streamed export equals whole-text redaction by construction. An unterminated quote
+keeps redacting to the end of the text (no cap).
+
+Known residual: when streaming, an account name discovered from a `/Users/<name>` path is
+redacted from that point on, so the bare name is not redacted in the text before its first path
+mention. A later follow-up may pre-scan the export for a bounded set of account names.
+
 ### 4.14 Retention, prune, pin, export and import
 
 Defaults (config `[evidence.retention]`): keep newest 30 completed runs plus newest 10 failed/error/
