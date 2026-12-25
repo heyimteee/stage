@@ -377,6 +377,10 @@ tests:
     }
 
     fn path_is_temporary(root: &Path) -> bool {
+        // ShortTempRoot places roots under /tmp regardless of TMPDIR.
+        if root.starts_with("/tmp") {
+            return true;
+        }
         let temp = std::env::temp_dir();
         let Ok(canonical) = fs::canonicalize(&temp) else {
             return true;
