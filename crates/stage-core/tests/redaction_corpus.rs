@@ -49,6 +49,13 @@ pub fn corpus_redactor() -> Result<Redactor, stage_core::error::StageError> {
 
 /// (name, input, secret substrings that must be absent from every output)
 pub const LEAK_CASES: &[(&str, &str, &[&str])] = &[
+    // `login` after any command word, and `=`-style boundaries (rules v6)
+    (
+        "shell_p_registry_login_variants",
+        "buildah login -p BuildahX r.example.com\nnerdctl login -p NerdX r.example.com\naz acr login -n reg -u u -p AcrX\ncrane auth login -u u -p CraneX r.example.com\nskopeo login -p SkopeoX r.example.com\n",
+        &["BuildahX", "NerdX", "AcrX", "CraneX", "SkopeoX"],
+    ),
+    ("shell_p_after_equals", "CMD=mysql -pEqX db\n", &["EqX"]),
     // `-p` password flag forms the narrowed v4 rule missed (rules v5)
     ("shell_p_docker_exec", "$ docker exec -it db mysql -uroot -pS3cretX\n", &["S3cretX"]),
     ("shell_p_trace_prompt", "+ mysql -pTr4ceX appdb\n% MYSQL -pZshX\n", &["Tr4ceX", "ZshX"]),
