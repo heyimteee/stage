@@ -449,43 +449,55 @@ pub fn create_private_dir_checked(path: &Path, expected_uid: u32) -> Result<(), 
     durable::tag(
         "store.create_private_dir_checked",
         DurableWriteClass::Authoritative,
-        create_private_dir_checked_inner(path, expected_uid),
+        create_private_dir_checked_inner(path, expected_uid, create_private_dir),
     )
 }
 
-fn create_private_dir_checked_inner(path: &Path, expected_uid: u32) -> Result<(), StageError> {
-    match std::fs::symlink_metadata(path) {
-        Ok(metadata) => {
-            if metadata.file_type().is_symlink() || !metadata.is_dir() {
-                return Err(io_error(
-                    "create checked private directory",
-                    std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        format!("'{}' is not a real directory", path.display()),
+/// Check that an existing path is a real (non-symlink) directory with mode 0700 owned by
+/// `expected_uid`, without chmodding it.
+fn validate_existing_checked_dir(path: &Path, expected_uid: u32) -> Result<(), StageError> {
+    let metadata = std::fs::symlink_metadata(path)
+        .map_err(|error| io_error("stat private directory", error))?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err(io_error(
+            "create checked private directory",
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("'{}' is not a real directory", path.display()),
+            ),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if metadata.uid() != expected_uid || metadata.permissions().mode() & 0o777 != 0o700 {
+            return Err(io_error(
+                "checked private directory ownership/mode",
+                std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!(
+                        "'{}' must be mode 0700 owned by uid {expected_uid} (found {:o} uid {})",
+                        path.display(),
+                        metadata.permissions().mode() & 0o777,
+                        metadata.uid()
                     ),
-                ));
-            }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::{MetadataExt, PermissionsExt};
-                if metadata.uid() != expected_uid || metadata.permissions().mode() & 0o777 != 0o700
-                {
-                    return Err(io_error(
-                        "checked private directory ownership/mode",
-                        std::io::Error::new(
-                            std::io::ErrorKind::PermissionDenied,
-                            format!(
-                                "'{}' must be mode 0700 owned by uid {expected_uid} (found {:o} uid {})",
-                                path.display(),
-                                metadata.permissions().mode() & 0o777,
-                                metadata.uid()
-                            ),
-                        ),
-                    ));
-                }
-            }
-            Ok(())
+                ),
+            ));
         }
+    }
+    #[cfg(not(unix))]
+    let _ = expected_uid;
+    Ok(())
+}
+
+/// `create` is the directory-creation step; tests substitute one that loses a race.
+fn create_private_dir_checked_inner(
+    path: &Path,
+    expected_uid: u32,
+    create: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> Result<(), StageError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => validate_existing_checked_dir(path, expected_uid),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             let parent = path.parent().ok_or_else(|| {
                 io_error(
@@ -493,8 +505,15 @@ fn create_private_dir_checked_inner(path: &Path, expected_uid: u32) -> Result<()
                     std::io::Error::new(std::io::ErrorKind::InvalidInput, "path has no parent"),
                 )
             })?;
-            create_private_dir(path)
-                .map_err(|error| io_error("create private directory", error))?;
+            match create(path) {
+                Ok(()) => {}
+                // Another process created it after our existence check: validate what it
+                // made (no-follow, owner, mode) and carry on.
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    return validate_existing_checked_dir(path, expected_uid);
+                }
+                Err(error) => return Err(io_error("create private directory", error)),
+            }
             let meta = std::fs::symlink_metadata(path)
                 .map_err(|error| io_error("created private directory ownership", error))?;
             #[cfg(unix)]
@@ -526,6 +545,53 @@ fn create_private_dir_checked_inner(path: &Path, expected_uid: u32) -> Result<()
             Ok(())
         }
         Err(error) => Err(io_error("stat private directory", error)),
+    }
+}
+
+#[cfg(all(test, unix))]
+mod checked_dir_race_tests {
+    use super::*;
+    use std::os::unix::fs::DirBuilderExt;
+
+    fn fixture() -> Result<(stage_test_support::ShortTempRoot, PathBuf, u32), String> {
+        let root = stage_test_support::short_temp_root()?;
+        let target = root.path().join("state");
+        let uid = crate::unix::current_uid().map_err(|error| error.message.clone())?;
+        Ok((root, target, uid))
+    }
+
+    /// The directory appears between the existence check and the create: the loser must
+    /// validate it and carry on, not fail with EEXIST.
+    #[test]
+    fn create_losing_the_race_validates_the_winners_directory() {
+        let (_root, target, uid) = fixture().unwrap();
+        let result = create_private_dir_checked_inner(&target, uid, |path| {
+            create_private_dir(path)?; // the winning process
+            create_private_dir(path) // our own create now sees EEXIST
+        });
+        assert!(result.is_ok(), "{result:?}");
+    }
+
+    #[test]
+    fn create_losing_the_race_still_rejects_a_loose_winner_directory() {
+        let (_root, target, uid) = fixture().unwrap();
+        let result = create_private_dir_checked_inner(&target, uid, |path| {
+            fs::DirBuilder::new().mode(0o755).create(path)?;
+            create_private_dir(path)
+        });
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn create_losing_the_race_rejects_a_symlink_winner() {
+        let (root, target, uid) = fixture().unwrap();
+        let elsewhere = root.path().join("elsewhere");
+        let result = create_private_dir_checked_inner(&target, uid, |path| {
+            create_private_dir(&elsewhere)?;
+            std::os::unix::fs::symlink(&elsewhere, path)?;
+            create_private_dir(path)
+        });
+        assert!(result.is_err());
     }
 }
 
