@@ -330,6 +330,7 @@ fn health_snapshot_with_locks(
         || !pending_recovery.is_empty()
         || !stale_locks.is_empty()
         || events_failed
+        || inventory.dirty
         || (viewer_wanted && !viewer_connected)
     {
         "degraded"
@@ -424,7 +425,27 @@ fn health_snapshot_with_locks(
             "Restore write access and retry; staged reconciles in-process.",
         )
     }));
-    checks.push(doctor_check_json(&if invalid_total == 0 {
+    checks.push(doctor_check_json(&if invalid_total == 0 && inventory.dirty {
+        // A mutation the inventory does not track as a delta happened: the counts below may be
+        // stale until the pending rescan lands, so this is neither pass nor fail.
+        DoctorCheck::warn(
+            "evidence",
+            "evidence",
+            None,
+            format!(
+                "evidence inventory is dirty ({} bundle record(s) as of the last scan); rescan pending",
+                inventory.bundles
+            ),
+            None,
+        )
+        .with_details(json!({
+            "bundles": inventory.bundles,
+            "bytes": inventory.bytes,
+            "dirty": true,
+            "integrity": "not_checked",
+            "root": inner.roots.evidence_root.display().to_string(),
+        }))
+    } else if invalid_total == 0 {
         DoctorCheck::pass(
             "evidence",
             "evidence",

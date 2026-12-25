@@ -3292,6 +3292,45 @@ fn untracked_mutation_marks_dirty_and_exactly_one_serialized_rescan_clears_it() 
 }
 
 #[test]
+fn health_does_not_report_ok_evidence_while_the_inventory_is_dirty() {
+    let _watchdog = stage_test_support::test_watchdog!();
+    let (h, _fake) = start_manual_cadence_harness("inv-dirty-health");
+    let inner = h.inner();
+    let evidence_check = |health: &Value| -> Value {
+        health["result"]["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|check| check["id"] == "evidence")
+            .unwrap_or_else(|| panic!("no evidence check: {health}"))
+            .clone()
+    };
+    let clean = call(
+        &h.socket,
+        json!({"op": "daemon.health", "id": "h-clean", "params": {}}),
+    );
+    assert_eq!(evidence_check(&clean)["status"], "pass", "{clean}");
+    inner.note_evidence_mutated();
+    let dirty = call(
+        &h.socket,
+        json!({"op": "daemon.health", "id": "h-dirty", "params": {}}),
+    );
+    assert_ne!(
+        evidence_check(&dirty)["status"],
+        "pass",
+        "counts may be stale while a rescan is pending: {dirty}"
+    );
+    assert_eq!(dirty["result"]["status"], "degraded", "{dirty}");
+    inner.health_cadence_tick().unwrap();
+    let rescanned = call(
+        &h.socket,
+        json!({"op": "daemon.health", "id": "h-rescanned", "params": {}}),
+    );
+    assert_eq!(evidence_check(&rescanned)["status"], "pass", "{rescanned}");
+    assert_eq!(rescanned["result"]["status"], "ok", "{rescanned}");
+}
+
+#[test]
 fn persisted_inventory_is_loaded_on_restart_only_when_it_still_matches() {
     let _watchdog = stage_test_support::test_watchdog!();
     let (mut h, fake) = start_manual_cadence_harness_with("inv-restart", |roots| {
