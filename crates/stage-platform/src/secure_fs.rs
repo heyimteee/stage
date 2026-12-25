@@ -179,6 +179,151 @@ fn verify_private_child(
     Ok(())
 }
 
+/// Create or update the stage golden-home directory without following symlinks.
+///
+/// The parent must be a real root-owned non-writable directory (or a private directory owned by
+/// the current uid), and the home path must resolve through no symlink component. Ownership and
+/// mode are applied through the opened directory fd; existing extended attributes are cleared on
+/// that fd and the profile marker is set on the fd on macOS.
+pub fn prepare_golden_home(
+    home: &Path,
+    owner_uid: u32,
+    owner_gid: u32,
+    mode: u32,
+    profile_hash: &str,
+) -> Result<(), StageError> {
+    let parent_owner = crate::unix::current_uid()?;
+    let (parent_fd, name) = open_parent_private(home, parent_owner)?;
+    match fstatat(&parent_fd, &name, AtFlags::AT_SYMLINK_NOFOLLOW) {
+        Ok(stat) => {
+            let kind = SFlag::from_bits_truncate(stat.st_mode & SFlag::S_IFMT.bits());
+            if kind != SFlag::S_IFDIR {
+                return Err(poly_error(
+                    "prepare golden home",
+                    format!("'{}' exists and is not a real directory", home.display()),
+                ));
+            }
+        }
+        Err(Errno::ENOENT) => {
+            crate::store::create_private_dir_checked(home, parent_owner).map_err(|error| {
+                fs_error(
+                    format!("create golden home {}", home.display()),
+                    error.message.clone(),
+                )
+            })?;
+        }
+        Err(error) => {
+            return Err(fs_error(
+                format!("stat golden home {}", home.display()),
+                error,
+            ))
+        }
+    }
+    let fd = openat(&parent_fd, &name, open_flags_dir(), Mode::empty()).map_err(|error| {
+        poly_error(
+            "open golden home without symlinks",
+            format!("{}: {error}", home.display()),
+        )
+    })?;
+    let stat = fstat(&fd)
+        .map_err(|error| fs_error(format!("stat golden home {}", home.display()), error))?;
+    let kind = SFlag::from_bits_truncate(stat.st_mode & SFlag::S_IFMT.bits());
+    if kind != SFlag::S_IFDIR {
+        return Err(poly_error(
+            "prepare golden home",
+            format!("'{}' is not a real directory", home.display()),
+        ));
+    }
+    nix::unistd::fchown(
+        &fd,
+        Some(Uid::from_raw(owner_uid)),
+        Some(Gid::from_raw(owner_gid)),
+    )
+    .map_err(|error| {
+        fs_error(
+            format!("change golden home ownership {}", home.display()),
+            error,
+        )
+    })?;
+    fchmod(&fd, Mode::from_bits_truncate(mode))
+        .map_err(|error| fs_error(format!("change golden home mode {}", home.display()), error))?;
+    clear_fd_xattrs(&fd, home)?;
+    set_golden_profile_xattr(&fd, home, profile_hash)?;
+    Ok(())
+}
+
+fn clear_fd_xattrs(fd: &OwnedFd, home: &Path) -> Result<(), StageError> {
+    let size = match rustix::fs::flistxattr_query(fd) {
+        Ok(size) => size,
+        Err(error) if error == rustix::io::Errno::NOTSUP => return Ok(()),
+        Err(error) if error == rustix::io::Errno::OPNOTSUPP => return Ok(()),
+        Err(error) => {
+            return Err(fs_error(
+                format!("list golden home xattrs {}", home.display()),
+                error,
+            ))
+        }
+    };
+    if size == 0 {
+        return Ok(());
+    }
+    let mut names = vec![0u8; size];
+    let len = rustix::fs::flistxattr(fd, &mut names)
+        .map_err(|error| fs_error(format!("list golden home xattrs {}", home.display()), error))?;
+    names.truncate(len);
+    for name in names
+        .split(|byte| *byte == 0)
+        .filter(|name| !name.is_empty())
+    {
+        match rustix::fs::fremovexattr(fd, name) {
+            Ok(()) => {}
+            Err(error) if error == rustix::io::Errno::NODATA => {}
+            Err(error) if error == rustix::io::Errno::NOTSUP => {}
+            Err(error) if error == rustix::io::Errno::OPNOTSUPP => {}
+            Err(error) => {
+                return Err(fs_error(
+                    format!(
+                        "clear golden home xattr '{}' on {}",
+                        String::from_utf8_lossy(name),
+                        home.display()
+                    ),
+                    error,
+                ))
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn set_golden_profile_xattr(
+    fd: &OwnedFd,
+    home: &Path,
+    profile_hash: &str,
+) -> Result<(), StageError> {
+    rustix::fs::fsetxattr(
+        fd,
+        b"org.stage.profile".as_slice(),
+        profile_hash.as_bytes(),
+        rustix::fs::XattrFlags::empty(),
+    )
+    .map_err(|error| {
+        fs_error(
+            format!("set golden home profile xattr {}", home.display()),
+            error,
+        )
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+fn set_golden_profile_xattr(
+    _fd: &OwnedFd,
+    _home: &Path,
+    _profile_hash: &str,
+) -> Result<(), StageError> {
+    Ok(())
+}
+
 /// Verify an absolute path is a root-owned, non-writable directory tree with no symlink components.
 pub fn verify_root_trusted_dir(path: &Path) -> Result<(), StageError> {
     if !path.is_absolute() {

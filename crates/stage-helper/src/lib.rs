@@ -1023,6 +1023,14 @@ pub trait HomeResetFs: Send + Sync {
     fn remove_tree_if_exists_no_follow(&self, path: &Path) -> Result<()>;
     fn restore_quarantined_home(&self, home: &Path, quarantine_home: &Path) -> Result<()>;
     fn verify_same_device(&self, home_parent: &Path, staging_root: &Path) -> Result<()>;
+    fn prepare_golden_home(
+        &self,
+        home: &Path,
+        uid: u32,
+        gid: u32,
+        mode: u32,
+        profile_hash: &str,
+    ) -> Result<()>;
 }
 
 pub struct SystemHomeResetFs;
@@ -1067,6 +1075,18 @@ impl HomeResetFs for SystemHomeResetFs {
 
     fn verify_same_device(&self, home_parent: &Path, staging_root: &Path) -> Result<()> {
         stage_platform::secure_fs::verify_same_device(home_parent, staging_root)
+            .map_err(stage_failure)
+    }
+
+    fn prepare_golden_home(
+        &self,
+        home: &Path,
+        uid: u32,
+        gid: u32,
+        mode: u32,
+        profile_hash: &str,
+    ) -> Result<()> {
+        stage_platform::secure_fs::prepare_golden_home(home, uid, gid, mode, profile_hash)
             .map_err(stage_failure)
     }
 }
@@ -1235,6 +1255,61 @@ fn execute_home_reset(
     Ok(outputs)
 }
 
+fn execute_seed_golden_home(
+    host: &dyn HelperHost,
+    op: &HelperOp,
+    plan: &HelperPlan,
+    state_dir: &Path,
+    fs: &dyn HomeResetFs,
+) -> Result<Vec<String>> {
+    let expected = helper_actions_with_context(op, None, state_dir, None)?;
+    if plan.details.commands != expected.commands {
+        return Err(refusal(
+            "seed golden home plan action list does not match the canonical validated plan",
+        ));
+    }
+    let commands = &plan.details.commands;
+    ensure_shell_free(commands)?;
+    let mut outputs = Vec::new();
+    for argv in commands {
+        if argv.first().map(String::as_str) == Some(HELPER_INTERNAL_PROGRAM) {
+            let verb = argv.get(1).map(String::as_str).unwrap_or("");
+            match verb {
+                "prepare-golden-home" => {
+                    let flags = internal_flags(
+                        argv,
+                        &["--path", "--uid", "--group", "--mode", "--profile-hash"],
+                    )?;
+                    let uid = flags[1]
+                        .parse::<u32>()
+                        .map_err(|_| refusal(format!("invalid uid in helper action: {argv:?}")))?;
+                    let gid = stage_platform::unix::group_gid(&flags[2]).map_err(stage_failure)?;
+                    let mode = u32::from_str_radix(&flags[3], 8).map_err(|_| {
+                        refusal(format!("invalid octal mode in helper action: {argv:?}"))
+                    })?;
+                    fs.prepare_golden_home(Path::new(&flags[0]), uid, gid, mode, &flags[4])?;
+                    outputs.push(format!("prepared golden home {}", flags[0]));
+                }
+                other => {
+                    return Err(refusal(format!(
+                        "unknown internal helper action verb '{other}'"
+                    )))
+                }
+            }
+        } else {
+            let output = host.run(argv, 30_000)?;
+            if !output.success {
+                return Err(failure(
+                    ErrorCode::HostCommandFailed,
+                    format!("command failed: {}", argv.join(" ")),
+                ));
+            }
+            outputs.push(output.stdout);
+        }
+    }
+    Ok(outputs)
+}
+
 fn execute_channel_op_inner(
     host: &dyn HelperHost,
     op: &HelperOp,
@@ -1253,6 +1328,11 @@ fn execute_channel_op_inner(
     }
     if matches!(op, HelperOp::ResetHomeFromGolden { .. }) {
         let outputs = execute_home_reset(host, op, plan, state_dir, fs)?;
+        return Ok((outputs, plan.summary.clone()));
+    }
+    if matches!(op, HelperOp::SeedGoldenHome { .. }) {
+        let outputs = execute_seed_golden_home(host, op, plan, state_dir, fs)?;
+        validate_execution(op, &outputs)?;
         return Ok((outputs, plan.summary.clone()));
     }
     let commands = &plan.details.commands;

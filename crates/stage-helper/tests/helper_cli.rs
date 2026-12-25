@@ -735,6 +735,32 @@ impl stage_helper::HomeResetFs for FakeHomeResetFs {
         );
         Ok(())
     }
+
+    fn prepare_golden_home(
+        &self,
+        home: &Path,
+        uid: u32,
+        gid: u32,
+        mode: u32,
+        profile_hash: &str,
+    ) -> anyhow::Result<()> {
+        self.record(
+            "prepare-golden-home",
+            &[
+                String::from("--path"),
+                home.display().to_string(),
+                String::from("--uid"),
+                uid.to_string(),
+                String::from("--gid"),
+                gid.to_string(),
+                String::from("--mode"),
+                format!("{mode:04o}"),
+                String::from("--profile-hash"),
+                profile_hash.to_owned(),
+            ],
+        );
+        Ok(())
+    }
 }
 
 fn test_config(root: &Path) -> HelperConfig {
@@ -1907,10 +1933,25 @@ fn every_op_rendered_actions_equal_executor_commands_and_approval_render() {
                 "home reset touched planted old-home paths"
             );
         } else {
+            if matches!(op, HelperOp::SeedGoldenHome { .. }) {
+                let fs_events = fake_fs.events.lock().expect("test fixture").clone();
+                assert!(
+                    fs_events
+                        .iter()
+                        .any(|event| event.starts_with("fs:prepare-golden-home")),
+                    "seed golden home must route through secure_fs: {fs_events:?}"
+                );
+            }
             let expected_executed: Vec<Vec<String>> = plan
                 .details
                 .commands
                 .iter()
+                .filter(|argv| {
+                    !(matches!(op, HelperOp::SeedGoldenHome { .. })
+                        && argv.first().map(String::as_str)
+                            == Some(stage_core::helper::HELPER_INTERNAL_PROGRAM)
+                        && argv.get(1).map(String::as_str) == Some("prepare-golden-home"))
+                })
                 .map(|argv| {
                     if argv.first().map(String::as_str)
                         == Some(stage_core::helper::HELPER_INTERNAL_PROGRAM)
@@ -2726,6 +2767,19 @@ impl stage_helper::HomeResetFs for SimResetFs {
             return Err(anyhow::anyhow!("unexpected same-device paths"));
         }
         self.state.lock().expect("test fixture").record()
+    }
+
+    fn prepare_golden_home(
+        &self,
+        _home: &Path,
+        _uid: u32,
+        _gid: u32,
+        _mode: u32,
+        _profile_hash: &str,
+    ) -> anyhow::Result<()> {
+        Err(anyhow::anyhow!(
+            "prepare golden home not part of home reset"
+        ))
     }
 }
 

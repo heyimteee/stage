@@ -1555,22 +1555,14 @@ pub fn helper_actions_with_context(
             prelogin_disable_labels,
         } => {
             let home = stage_account_home(account).to_string_lossy().into_owned();
-            details.commands.push(vec![
-                String::from("/usr/bin/install"),
-                String::from("-d"),
-                String::from("-m"),
-                String::from("0750"),
-                String::from("-o"),
-                account.clone(),
-                home.clone(),
-            ]);
-            details.commands.push(vec![
-                String::from("/usr/bin/xattr"),
-                String::from("-w"),
-                String::from("org.stage.profile"),
-                profile_hash.clone(),
-                home.clone(),
-            ]);
+            let mut prepare_args = flag_pair("--path", home.clone());
+            prepare_args.extend(flag_pair("--uid", uid.to_string()));
+            prepare_args.extend(flag_pair("--group", String::from("staff")));
+            prepare_args.extend(flag_pair("--mode", String::from("0750")));
+            prepare_args.extend(flag_pair("--profile-hash", profile_hash.clone()));
+            details
+                .commands
+                .push(internal_action("prepare-golden-home", &prepare_args));
             for label in prelogin_disable_labels {
                 let target = format!("gui/{uid}/{label}");
                 details.commands.push(vec![
@@ -2821,6 +2813,39 @@ mod tests {
                 assert!(plan.argv.windows(2).any(|w| w == ["--bundle-id", bundle]));
             }
         }
+    }
+
+    #[test]
+    fn seed_golden_home_uses_secure_fs_action_not_symlink_following_tools() {
+        let op = HelperOp::SeedGoldenHome {
+            account: String::from("stageaccount"),
+            uid: 502,
+            profile_hash: String::from("abc123"),
+            prelogin_disable_labels: Vec::new(),
+        };
+        let plan = preview_helper_op(op, 100, None).expect("seed plan");
+        let programs: Vec<&str> = plan
+            .details
+            .commands
+            .iter()
+            .filter_map(|argv| argv.first().map(String::as_str))
+            .collect();
+        assert!(
+            !programs.contains(&"/usr/bin/install"),
+            "seed plan must not run symlink-following install: {programs:?}"
+        );
+        assert!(
+            !programs.contains(&"/usr/bin/xattr"),
+            "seed plan must not run symlink-following xattr: {programs:?}"
+        );
+        assert!(
+            plan.details.commands.iter().any(|argv| {
+                argv.first().map(String::as_str) == Some(HELPER_INTERNAL_PROGRAM)
+                    && argv.get(1).map(String::as_str) == Some("prepare-golden-home")
+            }),
+            "seed plan must route through secure_fs action: {:?}",
+            plan.details.commands
+        );
     }
 
     #[test]

@@ -15,6 +15,7 @@ test-hooks = ["stage-core/test-hooks"]
 [dependencies]
 stage-core = { path = "../stage-core" }
 nix = { version = "0.32", features = ["dir", "fs", "socket", "user"] }
+rustix = { version = "1.1", default-features = false, features = ["std", "fs"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "0.8"

@@ -201,3 +201,57 @@ fn verify_same_device_accepts_same_directory_and_rejects_symlink_nodes() {
     );
     cleanup(&root);
 }
+
+#[test]
+fn prepare_golden_home_uses_no_follow_fd_and_clears_xattrs() {
+    let root = temp_root("golden-home");
+    let uid = stage_platform::unix::current_uid().unwrap();
+    let gid = std::fs::metadata(&root).expect("root metadata").gid();
+    let parent = root.join("users");
+    std::fs::create_dir(&parent).expect("users parent");
+    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700))
+        .expect("chmod parent");
+    let home = parent.join("stageaccount");
+    secure_fs::prepare_golden_home(&home, uid, gid, 0o750, "profile-hash")
+        .expect("prepare golden home");
+    let metadata = std::fs::metadata(&home).expect("home metadata");
+    assert_eq!(metadata.uid(), uid);
+    assert_eq!(metadata.gid(), gid);
+    assert_eq!(metadata.mode() & 0o777, 0o750);
+    assert!(metadata.is_dir());
+
+    #[cfg(target_os = "linux")]
+    {
+        rustix::fs::setxattr(
+            &home,
+            "user.legacy",
+            b"legacy",
+            rustix::fs::XattrFlags::empty(),
+        )
+        .expect("set legacy xattr");
+        secure_fs::prepare_golden_home(&home, uid, gid, 0o750, "profile-hash")
+            .expect("reprepare golden home");
+        let size = rustix::fs::listxattr_query(&home).expect("query xattrs");
+        let mut names = vec![0u8; size];
+        let len = rustix::fs::listxattr(&home, &mut names).expect("list xattrs");
+        names.truncate(len);
+        assert!(
+            !names
+                .split(|byte| *byte == 0)
+                .any(|name| name == b"user.legacy"),
+            "legacy xattr must be cleared on the directory fd: {names:?}"
+        );
+    }
+
+    let target = root.join("real-target");
+    std::fs::create_dir(&target).expect("target");
+    let link = parent.join("symlinked-home");
+    symlink(&target, &link).expect("symlink home");
+    let error = secure_fs::prepare_golden_home(&link, uid, gid, 0o750, "profile-hash")
+        .expect_err("symlink home must be refused");
+    assert!(
+        error.message.contains("symlink") || error.message.contains("real directory"),
+        "{error:?}"
+    );
+    cleanup(&root);
+}
