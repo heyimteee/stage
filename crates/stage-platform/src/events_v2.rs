@@ -653,14 +653,16 @@ fn scrub_event(redactor: &stage_core::redact::Redactor, event: &mut EventV2) {
     }
 }
 
-fn parse_event_line(line: &str, redactor: &Redactor) -> Result<EventV2, StageError> {
+/// Parse and validate one stored line. Reads never run the redactor: events are scrubbed once
+/// before append, and served content is scrubbed at the response or subscription boundary,
+/// outside the log's `operation` lock (re-scrubbing here serialised multi-MB scrubs behind
+/// that lock and starved heartbeats and other subscribers).
+fn parse_event_line(line: &str) -> Result<EventV2, StageError> {
     let value: Value = serde_json::from_str(line)
         .map_err(|error| event_log_error("parse event line", error.to_string()))?;
     validate_event_value(&value)?;
-    let mut event: EventV2 = serde_json::from_value(value)
-        .map_err(|error| event_log_error("parse event line shape", error.to_string()))?;
-    scrub_event(redactor, &mut event);
-    Ok(event)
+    serde_json::from_value(value)
+        .map_err(|error| event_log_error("parse event line shape", error.to_string()))
 }
 
 impl EventLog {
@@ -861,7 +863,7 @@ impl EventLog {
             if trimmed.is_empty() {
                 continue;
             }
-            let event = parse_event_line(trimmed, &self.redactor).map_err(|error| {
+            let event = parse_event_line(trimmed).map_err(|error| {
                 let mut wrapped = event_log_error(
                     "validate event segment",
                     format!("{}: {}", path.display(), error.message),
@@ -1183,6 +1185,10 @@ impl EventLog {
     }
 
     pub fn append(&self, mut event: EventV2, now_unix: u64) -> Result<EventV2, StageError> {
+        // Scrub before taking the lock: the redactor's cost scales with the event and must
+        // never hold up readers, subscribers or heartbeats. `seq`/`event_id` are assigned
+        // under the lock from log-internal counters.
+        scrub_event(&self.redactor, &mut event);
         let _operation = self
             .operation
             .lock()
@@ -1259,7 +1265,8 @@ impl EventLog {
         if event.ts_unix == 0 {
             event.ts_unix = now_unix;
         }
-        scrub_event(&self.redactor, &mut event);
+        // Already scrubbed: caller events in `append`, and recovery markers are built only from
+        // log-internal names and counts.
         if event.detail.is_none() && !event.data.is_null() {
             event.detail = Some(event.data.clone());
         }
@@ -1446,7 +1453,7 @@ impl EventLog {
             if trimmed.is_empty() {
                 continue;
             }
-            let event = parse_event_line(trimmed, &self.redactor)?;
+            let event = parse_event_line(trimmed)?;
             if event.seq <= effective_since || !filter.matches(&event) {
                 continue;
             }

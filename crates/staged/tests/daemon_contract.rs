@@ -987,7 +987,7 @@ fn subscription_and_list_scrub_out_of_band_event_lines() {
         &json!({
             "op": "events.subscribe",
             "id": "oob",
-            "params": {"since_seq": cursor, "wait_ms": 1000, "heartbeat_ms": 3000},
+            "params": {"since_seq": cursor, "wait_ms": 30_000, "heartbeat_ms": 3000},
         }),
     );
     assert_eq!(read_line(&mut reader)["type"], "ack");

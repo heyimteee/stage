@@ -2437,7 +2437,10 @@ fn write_event_frame(
     event: &EventV2,
     stall_ms: u64,
 ) -> bool {
+    // Subscription frames bypass the response boundary, so this is their redaction boundary.
+    // It runs on this connection's thread, holding no event-log lock.
     let value = serde_json::to_value(event).unwrap_or(Value::Null);
+    let value = inner.redactor.scrub_value(&value);
     let frame = json!({"type": "event", "seq": event.seq, "event": value});
     write_subscriber_frame(inner, stream, &frame, stall_ms)
 }
