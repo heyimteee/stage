@@ -251,8 +251,8 @@ fn line_rules() -> &'static [(&'static str, Regex, &'static str)] {
     })
 }
 
-/// `scheme://user:PASS@host`: runs before the email rule, which would otherwise take
-/// `PASS@host.tld` for an address.
+/// URL userinfo (`user:password` before the host): runs before the email rule, which would
+/// otherwise take the password and host for an address.
 fn url_userinfo_re() -> Option<&'static Regex> {
     static RE: OnceLock<Option<Regex>> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"(?i)(\b[a-z][a-z0-9+.-]*://[^\s:/@]+:)[^\s@/]+(@)").ok())

@@ -819,10 +819,30 @@ struct CutScan {
     /// Inside a YAML list under a key: every `-` item on its own line is a value position.
     list_active: bool,
     line_first: bool,
+    /// Leading whitespace bytes seen on this line, and the indent of its first token.
+    line_ws: usize,
+    cur_indent: usize,
+    /// A block-scalar header (`|`, `>`) followed a key on a line at this indent: the lines
+    /// more indented than it (from the next line on) are the value, so no in-line cut is
+    /// offered inside them.
+    block_pending: Option<usize>,
+    block: Option<usize>,
+    /// The line holds a multi-token rule (`Authorization`, `Cookie`, a command that takes
+    /// `-p <password>`, a PEM marker): no in-line cut for the rest of the line.
+    no_cut: bool,
+    /// Between a PEM `BEGIN` and `END` marker: key material lines carry no in-line cuts.
+    in_pem: bool,
     in_ws: bool,
     tok_start: Option<usize>,
     prev_keyish: bool,
     cuts: std::collections::VecDeque<usize>,
+}
+
+fn is_block_header_bytes(token: &[u8]) -> bool {
+    matches!(token.first(), Some(b'|' | b'>'))
+        && token[1..]
+            .iter()
+            .all(|byte| matches!(byte, b'+' | b'-') || byte.is_ascii_digit())
 }
 
 fn token_is_keyish(token: &[u8]) -> bool {
@@ -830,7 +850,16 @@ fn token_is_keyish(token: &[u8]) -> bool {
         return true;
     }
     let lower = token.to_ascii_lowercase();
-    const WORDS: [&[u8]; 8] = [
+    if matches!(token, b"-u" | b"--user" | b"-p") {
+        return true;
+    }
+    const WORDS: [&[u8]; 14] = [
+        b"basic",
+        b"digest",
+        b"negotiate",
+        b"ntlm",
+        b"cookie",
+        b"credential",
         b"password",
         b"passwd",
         b"secret",
@@ -849,6 +878,34 @@ impl CutScan {
     /// A finished token decides whether the next one may be a value. A YAML list marker
     /// (`-`) is transparent: `key:` / `- value` still has the key pending.
     fn end_token(&mut self, token: &[u8]) {
+        if self.prev_keyish && is_block_header_bytes(token) {
+            self.block_pending = Some(self.cur_indent);
+        }
+        let lower = token.to_ascii_lowercase();
+        let has = |word: &[u8]| lower.windows(word.len()).any(|window| window == word);
+        if has(b"-----begin") {
+            self.in_pem = true;
+        }
+        if has(b"-----end") {
+            self.in_pem = false;
+        }
+        const COMMANDS: [&[u8]; 8] = [
+            b"login",
+            b"mysql",
+            b"mariadb",
+            b"psql",
+            b"sshpass",
+            b"mongo",
+            b"redis-cli",
+            b"pg_",
+        ];
+        if has(b"authorization")
+            || has(b"cookie")
+            || has(b"-----")
+            || COMMANDS.iter().any(|word| lower.starts_with(word))
+        {
+            self.no_cut = true;
+        }
         if token != b"-" {
             self.prev_keyish = token_is_keyish(token);
         }
@@ -871,15 +928,30 @@ impl CutScan {
                 // start do not. A blank line keeps it.
                 self.in_ws = true;
                 self.in_comment = false;
+                self.no_cut = false;
                 self.line_first = true;
+                self.line_ws = 0;
+                if let Some(indent) = self.block_pending.take() {
+                    self.block = Some(indent);
+                }
                 self.cuts.push_back(i + 1);
             } else if byte.is_ascii_whitespace() {
                 if let Some(start) = self.tok_start.take() {
                     self.end_token(&pending[start..i]);
                 }
+                if self.line_first {
+                    self.line_ws += 1;
+                }
                 self.in_ws = true;
             } else {
                 if self.tok_start.is_none() {
+                    if self.line_first {
+                        self.cur_indent = self.line_ws;
+                        match self.block {
+                            Some(indent) if self.line_ws > indent => self.no_cut = true,
+                            _ => self.block = None,
+                        }
+                    }
                     if self.line_first && !self.in_comment && byte != b'#' {
                         if byte == b'-' && (self.list_active || self.prev_keyish) {
                             self.list_active = true;
@@ -893,7 +965,13 @@ impl CutScan {
                         self.in_comment = true;
                         self.keyish_before_comment = self.prev_keyish;
                     }
-                    if self.in_ws && self.quote.is_none() && !self.prev_keyish && !self.in_comment {
+                    if self.in_ws
+                        && self.quote.is_none()
+                        && !self.prev_keyish
+                        && !self.in_comment
+                        && !self.no_cut
+                        && !self.in_pem
+                    {
                         self.cuts.push_back(i);
                     }
                     self.tok_start = Some(i);
@@ -3020,6 +3098,79 @@ mod stream_redaction_tests {
         }
         text.push_str(&"b\n".repeat(rest / 2));
         text
+    }
+
+    mod corpus {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../stage-core/tests/redaction_corpus.rs"
+        ));
+    }
+
+    /// Every corpus case, with a stream cut candidate at every byte offset of the case: the
+    /// streamed output equals whole-text redaction, no LEAK needle survives and every KEEP
+    /// needle does.
+    #[test]
+    fn redaction_corpus_matrix_covers_every_case_at_every_stream_cut_offset() {
+        let redactor = corpus::corpus_redactor();
+        let cases: Vec<(&str, &str, &[&str], bool)> = corpus::LEAK_CASES
+            .iter()
+            .map(|(name, input, needles)| (*name, *input, *needles, true))
+            .chain(
+                corpus::KEEP_CASES
+                    .iter()
+                    .map(|(name, input, needles)| (*name, *input, *needles, false)),
+            )
+            .collect();
+        let workers = 2;
+        let mut failures: Vec<String> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..workers)
+                .map(|worker| {
+                    let (cases, redactor) = (&cases, &redactor);
+                    scope.spawn(move || {
+                        let mut failures = Vec::new();
+                        for (name, input, needles, leak) in
+                            cases.iter().skip(worker).step_by(workers)
+                        {
+                            for offset in 0..=input.len() {
+                                if !input.is_char_boundary(offset) {
+                                    continue;
+                                }
+                                let text = text_with_candidate_at(input, offset);
+                                let streamed =
+                                    stream(&text, redactor, STREAM_MAX_PENDING_BYTES_DEFAULT)
+                                        .expect("stream");
+                                if streamed != redactor.scrub_str(&text) {
+                                    failures.push(format!("{name}@{offset}: streamed != whole"));
+                                }
+                                for needle in needles.iter() {
+                                    if streamed.contains(needle) == *leak {
+                                        failures.push(format!("{name}@{offset}: {needle:?}"));
+                                    }
+                                }
+                            }
+                        }
+                        failures
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .flat_map(|handle| handle.join().expect("sweep worker"))
+                .collect()
+        });
+        failures.sort();
+        assert!(
+            failures.is_empty(),
+            "{} failure(s):\n{}",
+            failures.len(),
+            failures
+                .iter()
+                .take(40)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
     }
 
     #[test]

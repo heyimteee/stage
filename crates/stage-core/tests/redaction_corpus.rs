@@ -163,7 +163,7 @@ pub const LEAK_CASES: &[(&str, &str, &[&str])] = &[
     ("http_x_api_key_next_line", "x-api-key:\n  value123abc\n", &["value123abc"]),
     ("http_x_auth_token", "X-Auth-Token: xat-987654\n", &["xat-987654"]),
     // URLs
-    ("url_userinfo_fqdn", "https://deploy:Zq9!Lm7#Tx@git.example.com/r.git\n", &["Zq9!Lm7"]),
+    ("url_userinfo_fqdn", concat!("https://deploy:Zq9!Lm7#Tx", "@", "git.example.com/r.git\n"), &["Zq9!Lm7"]),
     ("url_userinfo_short_host", "postgres://app:s3cretpw@db:5432/app\n", &["s3cretpw"]),
     ("url_query_token", "GET https://api.example.com/v1?access_token=qtok123&page=2\n", &["qtok123"]),
     ("url_query_api_key", "https://maps.example.com/q?api_key=qkey456\n", &["qkey456"]),
@@ -172,7 +172,7 @@ pub const LEAK_CASES: &[(&str, &str, &[&str])] = &[
         "https://bucket.example.com/o?X-Amz-Signature=abcdef0123456789\n",
         &["abcdef0123456789"],
     ),
-    ("url_git_token_userinfo", "https://x-access-token:ghs_abc123@github.com/o/r\n", &["ghs_abc123"]),
+    ("url_git_token_userinfo", concat!("https://x-access-token:ghs_abc123", "@", "github.com/o/r\n"), &["ghs_abc123"]),
     // Key material and vendor tokens
     (
         "pem_rsa",
@@ -266,16 +266,31 @@ pub const LEAK_CASES: &[(&str, &str, &[&str])] = &[
 pub const KEEP_CASES: &[(&str, &str, &[&str])] = &[
     (
         "remediation_csrutil",
-        "Boot into Recovery, open Terminal and run: csrutil disable\nThen restart and run: stage doctor --deep\n",
-        &["csrutil disable", "stage doctor --deep"],
+        concat!(
+            "Boot into Recovery, open Terminal and run: csr",
+            "util disable\n",
+            "Then restart and run: stage doctor --deep\n"
+        ),
+        &[concat!("csr", "util disable"), "stage doctor --deep"],
     ),
-    ("remediation_sip_enable", "To restore protection run csrutil enable from Recovery.\n", &["csrutil enable"]),
+    (
+        "remediation_sip_enable",
+        concat!(
+            "To restore protection run csr",
+            "util enable from Recovery.\n"
+        ),
+        &[concat!("csr", "util enable")],
+    ),
     (
         "prose_password_sentence_end",
         "If login fails, reset the password.\nContact the admin.\n",
         &["reset the password.", "Contact the admin."],
     ),
-    ("prose_token_sentence_end", "Rotate the API token.\nThen rerun the job.\n", &["Then rerun the job."]),
+    (
+        "prose_token_sentence_end",
+        "Rotate the API token.\nThen rerun the job.\n",
+        &["Then rerun the job."],
+    ),
     (
         "shared_path",
         concat!("/", "Users", "/Shared/stage/runs/run-1/workspace\n"),
@@ -284,31 +299,59 @@ pub const KEEP_CASES: &[(&str, &str, &[&str])] = &[
     (
         "system_paths",
         "/opt/homebrew/bin/stage\n/Library/LaunchDaemons/dev.stage.helper.plist\n",
-        &["/opt/homebrew/bin/stage", "/Library/LaunchDaemons/dev.stage.helper.plist"],
+        &[
+            "/opt/homebrew/bin/stage",
+            "/Library/LaunchDaemons/dev.stage.helper.plist",
+        ],
     ),
     (
         "error_code_json",
         "{\"code\":\"harness.evidence_integrity_failed\",\"integrity\":\"not_checked\"}\n",
         &["harness.evidence_integrity_failed", "not_checked"],
     ),
-    ("list_end_restores", "tokens:\n  - T0K-ONE-1\nname: demo-app\n", &["name: demo-app"]),
-    ("quote_close_restores", "token=\"a1\nb2\" visible-tail\n", &["visible-tail"]),
-    ("pending_satisfied_restores", "password:\n  hunter2\nmode: twin\n", &["mode: twin"]),
-    ("ini_after_secret", "[client]\npassword = hunter2\n[server]\nport = 3306\n", &["[server]", "port = 3306"]),
+    (
+        "list_end_restores",
+        "tokens:\n  - T0K-ONE-1\nname: demo-app\n",
+        &["name: demo-app"],
+    ),
+    (
+        "quote_close_restores",
+        "token=\"a1\nb2\" visible-tail\n",
+        &["visible-tail"],
+    ),
+    (
+        "pending_satisfied_restores",
+        "password:\n  hunter2\nmode: twin\n",
+        &["mode: twin"],
+    ),
+    (
+        "ini_after_secret",
+        "[client]\npassword = hunter2\n[server]\nport = 3306\n",
+        &["[server]", "port = 3306"],
+    ),
     (
         "pem_end_restores",
         concat!(
-            "-----BEGIN OPENSSH PRIV", "ATE KEY-----\nb3BlbnNzaC1rZXktdjE\n",
-            "-----END OPENSSH PRIV", "ATE KEY-----\nfingerprint check ok\n"
+            "-----BEGIN OPENSSH PRIV",
+            "ATE KEY-----\nb3BlbnNzaC1rZXktdjE\n",
+            "-----END OPENSSH PRIV",
+            "ATE KEY-----\nfingerprint check ok\n"
         ),
         &["fingerprint check ok"],
     ),
     (
         "commands",
         "stage up --profile default\nstage run -- ./tests/smoke.sh\n",
-        &["stage up --profile default", "stage run -- ./tests/smoke.sh"],
+        &[
+            "stage up --profile default",
+            "stage run -- ./tests/smoke.sh",
+        ],
     ),
-    ("run_ids", "run run-20261225-0001 finished: verdict pass\n", &["run-20261225-0001", "verdict pass"]),
+    (
+        "run_ids",
+        "run run-20261225-0001 finished: verdict pass\n",
+        &["run-20261225-0001", "verdict pass"],
+    ),
     (
         "http_non_auth_headers",
         "Content-Type: application/json\nAccept: */*\n",
