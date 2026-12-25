@@ -847,8 +847,8 @@ impl CutScan {
                 if let Some(start) = self.tok_start.take() {
                     self.prev_keyish = token_is_keyish(&pending[start..i]);
                 }
-                // The redactor carries an open quote across lines; newline cuts stay safe.
-                self.quote = None;
+                // An open quoted value continues on the next line (the redactor carries it), so
+                // newline cuts stay safe but in-line cuts stay suppressed until it closes.
                 self.in_ws = true;
                 self.prev_keyish = false;
                 self.cuts.push_back(i + 1);
@@ -2941,11 +2941,19 @@ mod stream_redaction_tests {
         ("# your password\npassword: hunter2\n", "hunter2"),
         ("tokens:\n  github: ghp_ABCDEF123456\n", "ghp_ABCDEF123456"),
         ("password:\n  - hunter2\n", "hunter2"),
+        ("token=\"abc one\ndef two three\nghi four\" tail\n", "three"),
+        ("secret: 'x y\nz w v\nq' tail\n", "w v"),
     ];
 
-    /// `case` placed so the first cut candidate (`BLOCK` bytes in) lands `offset` bytes into it.
+    /// `case` placed so the first cut candidate lands `offset` bytes into it. Input arrives in
+    /// read chunks, so the first cut happens when two chunks are pending (`BLOCK + CARRY` is
+    /// the candidate: pending minus the carry window).
     fn text_with_candidate_at(case: &str, offset: usize) -> String {
-        let mut before = STREAM_BLOCK_BYTES - offset;
+        assert_eq!(
+            2 * STREAM_READ_CHUNK_BYTES - STREAM_CARRY_BYTES,
+            STREAM_BLOCK_BYTES + STREAM_CARRY_BYTES
+        );
+        let mut before = STREAM_BLOCK_BYTES + STREAM_CARRY_BYTES - offset;
         let mut text = String::new();
         if before % 2 == 1 {
             text.push_str("aa\n");
@@ -2953,7 +2961,7 @@ mod stream_redaction_tests {
         }
         text.push_str(&"a\n".repeat(before / 2));
         text.push_str(case);
-        let target = STREAM_BLOCK_BYTES + STREAM_CARRY_BYTES + case.len();
+        let target = 2 * STREAM_READ_CHUNK_BYTES + case.len();
         let mut rest = target.saturating_sub(text.len());
         if rest % 2 == 1 {
             text.push_str("bb\n");
@@ -2975,9 +2983,14 @@ mod stream_redaction_tests {
                     !streamed.contains(secret) && !whole.contains(secret),
                     "{secret:?} leaked for {case:?} at offset {offset}"
                 );
-                assert_eq!(
-                    streamed, whole,
-                    "streamed differs from whole-text for {case:?} at offset {offset}"
+                // Compare without dumping the multi-KB filler into the failure message.
+                let at = whole.find("token").or_else(|| whole.find("<REDACTED>"));
+                assert!(
+                    streamed == whole,
+                    "streamed differs from whole-text for {case:?} at offset {offset}: \
+                     streamed {:?} vs whole {:?}",
+                    at.map(|index| streamed.get(index..(index + 80).min(streamed.len()))),
+                    at.map(|index| whole.get(index..(index + 80).min(whole.len()))),
                 );
             }
         }
