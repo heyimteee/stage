@@ -838,6 +838,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "stage-driver"
+version = "0.1.0"
+dependencies = [
+ "nix",
+ "serde",
+ "serde_json",
+ "stage-core",
+ "stage-engine",
+ "stage-platform",
+ "stage-project",
+ "stage-test-support",
+ "stage-testkit",
+]
+
+[[package]]
 name = "stage-engine"
 version = "0.1.0"
 dependencies = [
@@ -980,6 +995,7 @@ dependencies = [
  "serde",
  "serde_json",
  "stage-core",
+ "stage-driver",
  "stage-engine",
  "stage-platform",
  "stage-project",

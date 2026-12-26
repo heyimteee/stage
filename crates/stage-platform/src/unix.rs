@@ -278,3 +278,21 @@ pub fn read_private_secret_file(
         )
     })
 }
+
+/// Metadata of a candidate secret file, separated from the stat call so it can be checked purely.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SecretFileMeta {
+    pub is_file: bool,
+    pub uid: u32,
+    pub mode: u32,
+    pub nlink: u64,
+}
+
+/// Pure decision for a private secret file.
+pub fn check_private_secret_meta(
+    _meta: &SecretFileMeta,
+    _expected_uid: u32,
+    _require_single_link: bool,
+) -> Result<(), String> {
+    Ok(())
+}

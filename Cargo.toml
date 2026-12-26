@@ -17,6 +17,7 @@ members = [
     "crates/stage-policy",
     "crates/staged",
     "crates/stage-mcp",
+    "crates/stage-driver",
 ]
 
 [workspace.package]

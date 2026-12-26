@@ -1234,3 +1234,30 @@ impl Drop for TempRootGuard {
         }
     }
 }
+
+/// Fake driver backend: fixed display facts, counts every backend call so tests can assert that
+/// a refused or malformed request never reached the platform.
+pub struct FakeDriverBackend {
+    info: stage_driver::backend::SessionInfo,
+    calls: std::sync::atomic::AtomicU64,
+}
+
+impl FakeDriverBackend {
+    pub fn new(display: stage_driver::backend::DisplayDescriptor) -> Self {
+        Self {
+            info: stage_driver::backend::SessionInfo { display },
+            calls: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    pub fn calls(&self) -> u64 {
+        self.calls.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl stage_driver::backend::DriverBackend for FakeDriverBackend {
+    fn session_info(&self) -> Result<stage_driver::backend::SessionInfo, StageError> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(self.info.clone())
+    }
+}
