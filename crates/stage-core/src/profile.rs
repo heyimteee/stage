@@ -221,7 +221,10 @@ pub struct ProfileDiff {
 
 const VERIFIED_MACOS_BUILD: &str = "26B131";
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "catalog entries are declared as flat static rows mirroring catalog columns"
+)]
 fn catalog_entry(
     id: &str,
     name: &str,
@@ -504,13 +507,8 @@ pub fn load_profile(path: &Path) -> Result<StageProfile> {
     }
 }
 
-/// Save a profile as TOML (default) or JSON by file extension.
-pub fn save_profile(path: &Path, profile: &StageProfile) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-        }
-    }
+/// Render a profile as TOML (default) or JSON by file extension.
+pub fn render_profile(path: &Path, profile: &StageProfile) -> Result<String> {
     let ext = path
         .extension()
         .and_then(|value| value.to_str())
@@ -527,7 +525,13 @@ pub fn save_profile(path: &Path, profile: &StageProfile) -> Result<()> {
             )))
         }
     };
-    std::fs::write(path, format!("{text}\n"))?;
+    Ok(format!("{text}\n"))
+}
+
+/// Save a profile as TOML (default) or JSON by file extension.
+pub fn save_profile(path: &Path, profile: &StageProfile) -> Result<()> {
+    let text = render_profile(path, profile)?;
+    std::fs::write(path, text)?;
     Ok(())
 }
 
@@ -1057,6 +1061,10 @@ mod tests {
         let bad = root.join("profile.yaml");
         std::fs::write(&bad, "name: x").expect("write bad");
         assert!(load_profile(&bad).is_err());
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "test cleanup of the temporary directory is best-effort and has no error channel"
+        )]
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -42,9 +42,11 @@ Outcomes:
 
 - **R1 (one contract):** tests, scripts, env names, workspace layout, commands, exit semantics
   and artifact schema MUST be identical across modes. Tests MUST NOT branch on mode.
-- **R2 (declared differences only):** mode, isolation, SIP, memory class, display geometry and
-  capabilities MUST be exported as metadata/negotiation; only memory, isolation and SIP (and
-  capabilities derived from them, such as `physical-panel`) may differ between modes.
+- **R2 (declared differences only):** mode, isolation, SIP, memory class, display geometry/fidelity
+  and capability results MUST be exported as metadata/negotiation. Modes differ only in memory,
+  isolation and SIP posture; capability availability derives from observed host facts, never the
+  mode. Fidelity (`native`/`emulated`) is recorded per run from delivery mechanism + observed host
+  facts + app cooperation, never looked up from the mode.
 - **R3 (no silent fallback):** selecting a mode MUST execute exactly that mode. If it is
   unavailable, unsupported or lacks a required capability, Stage MUST fail before changing state
   with `capability.mode_unavailable`/`capability.missing` (or policy refusal where noted); it MUST NOT pick
@@ -84,7 +86,7 @@ pub struct ModeDescriptor {
 
 | Mode | Isolation | Observed SIP posture | Memory metadata | Backend |
 |---|---|---|---|---|
-| Shadow | `console_session` (real physical panel, hidden/non-activating, not isolated) | reported (any recognized posture; `full-sip` capability only when observed `full`) | incremental on console (+30–100 MB class) | `ShadowBackend` (`ConsoleSessionBackend`) |
+| Shadow | `console_session` (real physical panel; never takes cursor/keyboard focus or shows on screen; not isolated) | reported (any recognized posture; `full-sip` capability only when observed `full`) | incremental on console (+30–100 MB class) | `ShadowBackend` (`ConsoleSessionBackend`) |
 | Twin | `dedicated_account` (separate Aqua session) | reported (any recognized posture; `full-sip` capability only when observed `full`; allowed on `custom_without_fs` hosts with observed false) | 0 at rest; ~1.6–1.8 GB active (Lean) | `TwinBackend` → shared `AccountSessionBackend` (standard profile catalog; no Bare-only trim) |
 | Bare | `dedicated_account` (separate Aqua session) | `custom_without_fs` (`csrutil enable --without fs`; required, verified) | target ≤550 MB active (interim ≤600 MB; login-safe measurement required before availability) | `BareBackend` → same `AccountSessionBackend` with validated login-safe trim + restore guard |
 
@@ -101,52 +103,71 @@ aggressive trim) vs `SessionProfile::Bare` (validated login-safe trim + restore 
 account/session lifecycle, virtual display, viewer/capture, runner, job transport and workspace.
 **Shadow** is a separate `ConsoleSessionBackend`: no account login, no virtual display, no viewer;
 it uses the console session, physical panel, console watchdog, hidden watcher, per-run consent and
-the `STAGE_SHADOW` app contract. Above the trait, orchestration, planning, environment
-construction, evidence and verdict logic are shared.
+the mode-neutral in-app adapter contract with its authenticated local input adapter (Accessibility
+actions for other apps). Virtual displays present the built-in panel geometry, backing scale, 120 Hz
+refresh and notch safe area; panel/notch facts delivered by that mechanism or synthesized geometry
+are recorded as emulated unless observed from the real built-in panel. Above the trait,
+orchestration, planning, environment construction, evidence and verdict logic are shared.
 
 ### 4.2 Capability model
 
-Capabilities are a closed, versioned catalog (unknown IDs are validation errors, never ignored).
-Observed capabilities are authoritative at runtime; declared capabilities are for planning.
+One closed, versioned capability catalog applies to every mode; unknown IDs or fidelity values
+are validation errors, never ignored. Each capability result is a tri-state
+`{status: available|unavailable|unprobed, fidelity, expected_fidelity, mechanism, observation_source, reason}`:
+`available`/`unavailable` require an accepted host observation, while presentation/design alone
+yields `unprobed` with `expected_fidelity`, derived from cheap live host facts and how the capability was actually delivered in that run
+(delivery mechanism + observed host facts + app cooperation). The mode contributes only its
+presentation (console panel vs virtual display); fidelity is never a property or lookup of the
+mode, and any mode can yield either label. Evidence records the per-capability result and
+per-operation fidelity events when the mechanism varies within a run. A capability is `none`
+(unavailable) only when no mechanism exists on the host/app at all, never because of the
+selected mode; where the native mechanism would break isolation or Shadow coexistence, Stage
+delivers the same feature through an emulated mechanism and labels it. Default `requires` accept
+emulated delivery (labelled); `fidelity: native` is opt-in, and when the run's delivery
+mechanism/observation yields emulation (or none), the requirement fails with `capability.missing`
+and a clear reason and never passes on emulation.
 
-| Capability ID | Shadow | Twin | Bare | Notes |
-|---|---|---|---|---|
-| `gui` | yes | yes | yes | Aqua session available |
-| `app-launch` | yes | yes | yes | launch/attach/terminate/state/events through same driver API |
-| `app-foreground` | no | yes | yes | foreground activation; Shadow hidden never activates/raises |
-| `capture-screenshot` | yes | yes | yes | logical-point regions; Shadow window content may require Screen Recording grant |
-| `capture-recording` | yes | yes | yes | optional; effective fps/codec metadata declares backend limits (Twin/Bare sampled ≤15 fps) |
-| `ax` | yes | yes | yes | AX tree/query/inspect/action/set_value/focus via same API; Shadow works hidden/background |
-| `pointer-input` | no | yes | yes | same grammar/coords; Shadow hidden never moves console cursor or delivers blind input |
-| `keyboard-input` | no | yes | yes | same key names/keycodes; Shadow hidden uses AX operations only |
-| `input-unicode` | no | yes | yes | non-ASCII text input; Shadow uses AX `set_value` when needed |
-| `real-cursor` | no | yes | yes | real HID pointer/readback in isolated session viewer (not console cursor) |
-| `clipboard` | yes | yes | yes | UTF-8 read/write/clear; starts empty; Shadow snapshots/restores console pasteboard |
-| `notifications` | yes | yes | yes | test-scoped post/observe/clear; no residual banners; consoles' DND unchanged |
-| `notifications-dismiss` | no | yes | yes | dismiss arbitrary pre-existing/system banners; Shadow owns only test-posted notifications |
-| `locale` | yes | yes | yes | launch env/args only; never writes global preferences |
-| `network-loopback` | yes | yes | yes | fixture servers on `127.0.0.1` ephemeral ports only |
-| `external-network` | no | no | no | blocked by policy/guard in every mode |
-| `audio-output` | no | no | no | unavailable in all modes until an isolated per-session route exists |
-| `isolated-session` | no | yes | yes | separate test account/session |
-| `tcc-isolated` | no | yes | yes | deterministic per-test TCC seeding in isolated account (approval-gated) |
-| `full-sip` | observed | observed | no | true only when host SIP posture is `full`; never assumed |
-| `physical-panel` | observed | no | no | Shadow only when read-only panel probe confirms built-in physical panel |
-| `hardware-notch` | observed | no | no | Shadow only when built-in panel reports hardware notch geometry |
-| `virtual-display` | no | yes | yes | canonical `1800x1169@2x@120` virtual display |
-| `bare-trim` | no | no | yes | validated, login-safe trim profile active |
+| Capability ID | Availability (host fact) | Delivery mechanisms and resulting fidelity | Notes |
+|---|---|---|---|
+| `gui` | host has an Aqua GUI session | native: Aqua session (console or dedicated) | console or dedicated session |
+| `app-launch` | host supports LaunchServices | native: LaunchServices/`posix_spawn` | launch/attach/terminate/state/events through same driver API |
+| `app-foreground` | host has an Aqua GUI session | native: real system activation in the app's own isolated session; emulated: app made active/key inside its own process via the in-app adapter (NSApp/NSWindow state as the app sees it) without system activation, so the owner's frontmost/key app never changes; none: non-cooperating app with no non-intrusive mechanism (clear reason) | foreground activation |
+| `capture-screenshot` | host supports capture | native: direct window/display capture or viewer framebuffer of the rendered surface; emulated: synthesized/resampled capture | logical-point regions; console window content may require Screen Recording grant; isolated display via RFB |
+| `capture-recording` | host supports recording | native: direct capture; emulated: sampled/resampled below observed cadence; effective fps/codec is a performance fact with recorded fidelity | optional |
+| `ax` | host AX permission available | native: AXUIElement query/action/set_value/focus; AX used for pointer/keyboard/text delivery is emulated input (see rows below) | works hidden/background |
+| `pointer-input` | host pointer input available | native: viewer HID in a viewer-owned session, or authenticated in-app AppKit dispatch via the in-app adapter in any mode; emulated: AX action on a non-cooperating app; none: non-cooperating app with no non-intrusive mechanism (clear reason) | same grammar/coords; never system-wide or private per-process event injection |
+| `keyboard-input` | host keyboard input available | native: viewer HID, or in-app dispatch/IME via the in-app adapter in any mode; emulated: AX action/text set on a non-cooperating app; none: non-cooperating app with no non-intrusive mechanism (clear reason) | same key names/keycodes; never system-wide or private per-process event injection |
+| `input-unicode` | host text input/IME available | native: viewer HID, or in-app text input/IME via the in-app adapter in any mode; emulated: AX `set_value`/text action; none: non-cooperating app with no non-intrusive mechanism (clear reason) | non-ASCII text input |
+| `real-cursor` | host HID pointer/readback available | native: real HID pointer/readback in a viewer-owned session; emulated: app-local pointer position/hover/readback via the in-app adapter, never moving the console cursor; none: non-cooperating app with no non-intrusive mechanism (clear reason) | real cursor pointer/readback checks |
+| `clipboard` | host pasteboard available | native: system pasteboard read/write/clear with snapshot/restore | UTF-8; starts empty; console pasteboard snapshotted/restored |
+| `notifications` | host notification service available | native: test-scoped delivery/observation | starts clean; no residual banners; console DND unchanged |
+| `notifications-dismiss` | host notification service available | native: dismiss banners in the test's own session; emulated: dismiss only test-created banners in a shared session, never the owner's; none: no dismissable mechanism (clear reason) | dismiss pre-existing/test-scoped banners |
+| `locale` | host locale support | native: launch env/args | never writes global preferences |
+| `network-loopback` | host loopback available | native: fixture servers on `127.0.0.1` ephemeral ports | loopback only |
+| `external-network` | refused by policy/guard | none: no mode permits external network | policy refusal in every presentation |
+| `audio-output` | no isolated per-session audio route observed | none: no route available | unavailable until an isolated route exists |
+| `isolated-session` | dedicated test account/session provisioned | native: dedicated account session; none: console session is the owner's session (clear reason) | separate test account/session |
+| `tcc-isolated` | host TCC plus owner-approved setup/helper seeding | native: owner-approved `stage permissions` setup grants in a shared session (real grants), or helper-seeded grants in an isolated account (approval-gated); emulated: denied/not-determined state in a shared session via the in-app adapter (app reports the test's requested permission state to its own code; tests app handling, not OS enforcement); none: non-cooperating app (clear reason) | tests needing OS enforcement require `fidelity: native`; isolated accounts keep native helper seeding |
+| `full-sip` | observed host SIP posture is `full` | native: observed `full`; none: any other posture (never assumed) | false on `custom_without_fs` hosts (including required Bare hosts) |
+| `physical-panel` | host can present a panel (built-in panel or virtual display available) | native: read-only probe of the real built-in panel actually presented; emulated: virtual display or synthesized geometry matching built-in size, scale, 120 Hz and notch safe area; none: no panel surface available | host without a built-in panel can still supply emulated geometry; native fidelity required by tests needing real hardware |
+| `hardware-notch` | notch geometry available from host hardware or presentation | native: read-only probe of real hardware notch geometry; emulated: notch safe area supplied by virtual display or synthesized geometry (including on a notchless Mac in any presentation); none: neither available | native fidelity required by tests needing real hardware; fails clear reason on a notchless host and never passes on emulation |
+| `virtual-display` | host supports virtual displays | native: virtual display created in a session; none: presentation uses the built-in panel without a virtual display (reason) | canonical `1800x1169@2x@120` virtual display presents built-in geometry; panel/notch facts derived from it are emulated |
+| `bare-trim` | validated login-safe trim profile observed active | native: validated trim profile active; none: no validated trim active (reason) | login-safe trim profile active |
 
 Capabilities are a closed, versioned catalog (v1 above); unknown IDs are validation errors, never
-ignored. Observed capabilities are authoritative at runtime; declared capabilities are for
-planning. Driver ops (Area 05) use only these IDs: pointer/keyboard ops require
+ignored. Driver ops (Area 05) use only these IDs: pointer/keyboard ops require
 `pointer-input`/`keyboard-input`, AX requires `ax`, non-ASCII text requires `input-unicode`,
 dismissing arbitrary banners requires `notifications-dismiss`, foreground activation requires
 `app-foreground`, recording requires `capture-recording`; the remaining ops map to `app-launch`,
 `capture-screenshot`, `clipboard`, `notifications`, `locale`, `gui` or `ax`. `input-targeted` is
-experimental and not in the v1 catalog (tests cannot request it). `Shadow` additionally carries
-`STAGE_SHADOW*` app-contract environment for window level/activation (injected into the target
-app process only; tests/scripts MUST NOT read or receive it). `stage modes --json` reports declared
-and observed availability with reason codes and remediation.
+experimental and not in the v1 catalog (tests cannot request it), and Shadow never uses
+system-wide or private per-process event injection. The in-app adapter contract is usable by a
+cooperating app in any mode; its environment variables use the `STAGE_SHADOW*` names (set only
+for the target app process; tests/scripts MUST NOT read or receive them). `stage modes --json` reports
+per-capability `{status, fidelity, expected_fidelity, mechanism, observation_source, reason}` with
+remediation; default `requires` accept emulated delivery, while a manifest requirement for
+`fidelity: native` is opt-in and is checked against the delivered/observed result, never passing
+on emulation.
 
 ### 4.3 Metadata schema
 
@@ -163,12 +184,16 @@ in evidence `mode`. Contains no personal identifiers or secrets.
   "memory": {"class": "low", "target_active_mb": 550, "estimated_active_mb": null, "at_rest_mb": 0},
   "display": {
     "width_pt": 1800, "height_pt": 1169, "backing_scale": 2, "refresh_hz": 120,
-    "physical": false, "safe_area_top_pt": 0, "notch": false
+    "fidelity": "emulated", "mechanism": "virtual display matching built-in panel",
+    "observation_source": "display descriptor probe",
+    "physical": false, "safe_area_top_pt": 38, "notch": true
   },
   "capabilities": {
-    "gui": {"available": true, "observed": true},
-    "physical-panel": {"available": false, "observed": false,
-      "reason_code": "capability.missing", "detail": "virtual display"}
+    "gui": {"status": "available", "fidelity": "native", "expected_fidelity": null,
+      "mechanism": "dedicated Aqua session", "observation_source": "session probe", "reason": null},
+    "physical-panel": {"status": "available", "fidelity": "emulated", "expected_fidelity": null,
+      "mechanism": "virtual display matching built-in panel geometry, scale, 120 Hz and notch safe area",
+      "observation_source": "display descriptor probe", "reason": null}
   },
   "environment": {"workspace": "...", "artifacts": "...", "locale": "en_US.UTF-8",
                   "timezone": "UTC", "keyboard_layout": "US"},
@@ -178,12 +203,27 @@ in evidence `mode`. Contains no personal identifiers or secrets.
 
 ### 4.4 Negotiation, preflight and no-fallback
 
+> **Simulated backend provenance:** a simulated/fake backend accepts only
+> `ObservationSource::Simulated` facts (real backends accept `host_probe`,
+> `host_config` and `operator`; the two policies are never mixed). Available
+> capability results resolved from simulated facts report
+> `observation_source: "simulated"` and `fidelity: null` — never `native` or
+> `emulated`. A `{capability, fidelity: native}` requirement is refused on a
+> simulated backend with the canonical `capability.missing` error.
+
+
+
 Negotiation order (all before any `up`/test side effect):
 
 1. Parse mode and validate Stagefile `modes.allowed` contains it (else `config.mode_not_allowed`, exit 2).
-2. Compute requirements: test `requires` ∩ observed capabilities after cheap live probes.
-   Missing → `capability.missing` (exit 7), with
-   `{missing:[{capability, reason_code, remediation}]}`.
+2. Compute requirements: test `requires` (capability IDs or `{capability, fidelity: native}`) ∩
+   observed capability results after cheap live probes. Missing host fact or unmet native
+   fidelity → `capability.missing` (exit 7), with
+   `{missing:[{capability, required_fidelity, status, observed_fidelity?, expected_fidelity?, mechanism, observation_source, reason_code, remediation}]}`.
+   Permission preflight runs before app launch: every required Stage/app permission must already
+   be granted (via owner-approved setup or isolated-account seeding); otherwise fail before
+   launch with `capability.tcc_grant_missing` (exit 7) and remediation "run the permission setup"
+   (`stage permissions`). Real runs never prompt.
 3. Mode availability:
    - **Shadow:** `[shadow].enabled=true`; per-run consent trimmed length ≥ 4; script guard clean;
      hidden watcher running/no violation; console watchdog alive; no active call/device; no Shadow
@@ -220,17 +260,23 @@ results remain in evidence. A test whose `requires` are unmet in a mode gets
 tests:
   - name: notch-layout
     run: ./tests/notch.sh
-    requires: [gui, physical-panel]
+    requires:
+      - gui
+      - capability: physical-panel
+        fidelity: native
     timeout: 2m
 ```
 
-- Default `requires: []`; validation rejects unknown capability IDs at Stagefile load.
-- `stage plan --mode M` outputs per-test `satisfied`/`missing` and exits 7 if any requested test
-  has a missing requirement.
-- `stage test --mode M TEST` with unmet requirement exits 7 before launching anything. Never
-  downgrades, skips with exit 0, or substitutes another mode.
+- Default `requires: []`; entries are a capability ID (accepts emulated delivery, labelled) or
+  `{capability, fidelity: native}` (opt-in); validation rejects unknown capability IDs or
+  fidelity values at Stagefile load.
+- `stage plan --mode M` outputs per-test `satisfied`/`missing` with observed fidelity and exits 7
+  if any requested test has a missing requirement or unmet native-fidelity requirement.
+- `stage test --mode M TEST` with unmet requirement exits 7 with a clear reason before launching
+  anything. Never downgrades to emulation, skips with exit 0, or substitutes another mode.
 - In a matrix, `capability.missing` is a declared non-result: it is not a mode failure, does not
-  count as pass, and is listed in `MatrixVerdict.declared_differences`.
+  count as pass, and is listed in `MatrixVerdict.declared_differences` with required/observed
+  fidelity.
 
 ### 4.6 Canonical test environment
 
@@ -250,13 +296,13 @@ not inside the shared run root.
 | Concern | Canonical contract (identical) | Mode-specific mechanism (metadata only) |
 |---|---|---|
 | Workspace paths | Same absolute run root under `/Users/Shared/stage/runs/<run_id>/` for all modes; cwd = `$STAGE_WORKSPACE`; direct outputs → `$STAGE_ARTIFACTS`; declared artifact globs resolve under `$STAGE_WORKSPACE`; prepared/cleaned deterministically | ownership/ACL setup differs; paths do not |
-| Env vars | `STAGE_RUN_ID`, `STAGE_CORRELATION_ID`, `STAGE_TEST_NAME`, `STAGE_TIMEOUT_SECS`, `STAGE_WORKSPACE`, `STAGE_ARTIFACTS`, `STAGE_FIXTURE_HOME`, `STAGE_APP_DATA`, `STAGE_TMPDIR`, `STAGE_LOCALE`, `STAGE_DISPLAY_WIDTH_PT/HEIGHT_PT/SCALE/REFRESH_HZ`, `STAGE_DRIVER`, `STAGE_DRIVER_SOCK`, `STAGE_DRIVER_TOKEN_FILE` (path only); `HOME=$STAGE_FIXTURE_HOME`, `TMPDIR=$STAGE_TMPDIR`, `LANG=LC_ALL=$STAGE_LOCALE`, `TZ`; tests never receive `STAGE_MODE` or any mode-specific variable | Shadow target-app launch hook adds `STAGE_SHADOW=1`, `STAGE_SHADOW_RUN_ID`, `STAGE_SHADOW_HEARTBEAT`, `STAGE_SHADOW_BADGE` to the app process only (tests must not read/receive them); mode metadata only in `meta/environment.json` |
-| Display/coordinates | Logical points, origin top-left of target display; input coordinates in points converted by backend; screenshot pixels = points × `backing_scale`; viewport geometry from `display` metadata (Twin/Bare canonical `1800x1169@2x@120` virtual; Shadow reports real built-in panel) | physical vs virtual, notch/`safe_area_top`, refresh observed; tests needing exact physical geometry declare `physical-panel` |
-| Physical panel | `panelprobe.swift` read-only checks (`physical_builtin_panel`, `promotion_refresh_hz`, `hardware_notch_geometry`, `dock_menubar_visible_frame`) recorded via `ShadowVerdict`/v2 evidence; unavailable elsewhere | Shadow only; declared via capability |
-| TCC/permissions | Same permission-state probe API; permission names `accessibility`, `screen_recording`, `input_monitoring`, `automation`; no privacy prompt may appear during a run (counted; prompts fail/taint a run); tests needing seeded grants declare `tcc-isolated` | Twin/Bare seed isolated account TCC via helper/approval; Shadow uses console session and cannot modify TCC |
+| Env vars | `STAGE_RUN_ID`, `STAGE_CORRELATION_ID`, `STAGE_TEST_NAME`, `STAGE_TIMEOUT_SECS`, `STAGE_WORKSPACE`, `STAGE_ARTIFACTS`, `STAGE_FIXTURE_HOME`, `STAGE_APP_DATA`, `STAGE_TMPDIR`, `STAGE_LOCALE`, `STAGE_DISPLAY_WIDTH_PT/HEIGHT_PT/SCALE/REFRESH_HZ`, `STAGE_DRIVER`, `STAGE_DRIVER_SOCK`, `STAGE_DRIVER_TOKEN_FILE` (path only); `HOME=$STAGE_FIXTURE_HOME`, `TMPDIR=$STAGE_TMPDIR`, `LANG=LC_ALL=$STAGE_LOCALE`, `TZ`; tests never receive `STAGE_MODE` or any mode-specific variable | in-app adapter launch hook (usable in every mode) adds `STAGE_SHADOW=1`, `STAGE_SHADOW_RUN_ID`, `STAGE_SHADOW_HEARTBEAT`, `STAGE_SHADOW_BADGE` to the app process only (tests must not read/receive them) and enables the authenticated local adapter; mode metadata only in `meta/environment.json` |
+| Display/coordinates | Logical points, origin top-left of target display; input coordinates in points converted by backend; screenshot pixels = points × `backing_scale`; viewport geometry from `display` metadata (panel facts record geometry/scale/refresh, mechanism, observation source and fidelity; real built-in panel probe yields native readings, virtual-display/synthesized geometry yields emulated matching size/scale/120 Hz/notch safe area; refresh is whatever cadence was observed) | panel/notch/refresh/performance facts carry `fidelity` + `mechanism`; tests needing exact physical geometry declare `physical-panel` with `fidelity: native` |
+| Physical panel | `panelprobe.swift` read-only checks (`physical_builtin_panel`, `promotion_refresh_hz`, `hardware_notch_geometry`, `dock_menubar_visible_frame`) recorded with mechanism, observation source and fidelity: real built-in panel probe yields native; virtual-display/synthesized notch safe area yields emulated even on a notchless Mac; unavailable only when no panel surface can be supplied | fidelity/mechanism in metadata/evidence; native-fidelity requirement fails with a clear reason when only emulation is delivered and never passes on emulation |
+| TCC/permissions | Same permission-state probe API; permission names `accessibility`, `screen_recording`, `input_monitoring`, `automation`; before real runs a separate owner-initiated setup step (`stage permissions`, onboarding or `stage doctor` remediation) triggers macOS prompts for Stage's own permissions (Accessibility for AX actions and frontmost/key observation, Screen Recording for capture, Input Monitoring for the listen-only owner-input detector) and the app under test's declared permissions; owner-approved grants are real (`native`); real runs preflight every required grant, refuse before launch with remediation "run the permission setup", and any prompt appearing during a run fails the run (counted; never clicked); tests needing seeded grants declare `tcc-isolated` | shared session: owner-approved grants are native; denied/not-determined cannot be seeded natively (not-determined would prompt mid-run) and are emulated through the in-app adapter (app reports the test's requested permission state to its own code; tests app handling, not OS enforcement; OS enforcement requires `fidelity: native`; none for non-cooperating apps). Isolated accounts keep native helper/approval seeding. TCC grants bind to code signatures: app launched via LaunchServices as its own responsible process (not attributed to Stage/terminal); setup detects ad-hoc-signed apps (grants reset each rebuild) and recommends a stable signing identity (Apple Development or local self-signed), never hiding it |
 | Clipboard | UTF-8 read/write/clear; starts empty per test; non-text types return identical unsupported error; cleared at end | Shadow snapshots and restores console plain-text pasteboard around the run |
-| Notifications | Same test-scoped post/observe/clear API; starts clean; no residual banner; `stage_notifications_onscreen=false` in verdict; arbitrary system-banner dismissal requires `notifications-dismiss` | Shadow uses test-scoped delivery/observation only and never alters console DND |
-| Keyboard/input | Same grammar/keycodes/readiness probe when capability is declared; pointer/keyboard/foreground/real-cursor ops require `pointer-input`/`keyboard-input`/`app-foreground`/`real-cursor`; Shadow hidden uses `ax` only and never moves console cursor or activates/raises | viewer/RFB HID (Twin/Bare) vs AX actions (all modes) |
+| Notifications | Same test-scoped post/observe/clear API; starts clean; no residual banner; `stage_notifications_onscreen=false` in verdict; arbitrary system-banner dismissal requires `notifications-dismiss` | Shadow uses test-scoped delivery/observation only and never alters console DND; dismissal is emulated for test-created banners in a shared session and never dismisses owner banners |
+| Keyboard/input | Same grammar/keycodes/readiness probe; pointer/keyboard/input-unicode/foreground/real-cursor results report `{status, fidelity, expected_fidelity, mechanism, observation_source, reason}`; delivery mechanisms: viewer HID and authenticated in-app adapter dispatch are native, AX actions for pointer/keyboard/text are emulated, and in-app adapter foreground/real-cursor state is emulated without touching the owner's focus or cursor; non-cooperating apps with no non-intrusive mechanism report `none` with a clear reason; Shadow never moves the console cursor, takes keyboard focus, or uses system-wide or private per-process event injection | per-operation fidelity events record which mechanism delivered each op |
 | Locale/timezone/layout | `environment.locale` (default `en_US.UTF-8`), `timezone` (default UTC) and `keyboard_layout` (default US) applied via env/launch arguments (`-AppleLocale`/`-AppleLanguages`/TZ) and reported in `session.info`; never writes `NSGlobalDomain` | same mechanism in every mode |
 | Audio/network | Loopback fixtures only on `127.0.0.1`; external network refused by guard; audio unavailable in all modes (`capability.missing`) | none |
 | Timeout/signals | Same timeout, SIGTERM→grace→SIGKILL, rc/verdict mapping, cleanup obligations | same engine logic |
@@ -312,7 +358,8 @@ Optional `MatrixVerdict` compares only cells actually executed in ≥2 modes:
   "tests": [{"name": "settings-flow", "cells": {"shadow": {"status": "pass", "rc": 0},
     "twin": {"status": "pass", "rc": 0}, "bare": {"status": "not_run", "reason": "capability.mode_unavailable"}}, "parity": "matched"}],
   "declared_differences": [{"test": "notch-layout", "modes": ["twin", "bare"], "status": "not_run",
-    "reason": "capability.missing", "capabilities": ["physical-panel"]}]
+    "reason": "capability.missing", "capabilities": ["physical-panel"],
+    "required_fidelity": "native", "status": "unprobed", "expected_fidelity": "emulated", "observed_fidelity": null}]
 }
 ```
 
@@ -390,11 +437,13 @@ and is renamed `GuardMode` to avoid collision with `ModeId`.
 
 | Case | Detection | Behavior / cleanup / message |
 |---|---|---|
-| Capability missing | requirement ∩ observed before `up`/run | exit 7 `capability.missing`, list each missing capability + remediation; no side effects; matrix cell `not_applicable`/`not_run` |
+| Capability missing | requirement ∩ observed before `up`/run | exit 7 `capability.missing`, list each missing capability with required/observed fidelity + reason + remediation; no side effects; matrix cell `not_applicable`/`not_run` |
+| Required permission not granted | permission preflight before app launch | exit 7 `capability.tcc_grant_missing` with service/requester and remediation "run the permission setup" (`stage permissions`); no app launch; prompt during run fails the run |
+| Native fidelity required | requirement `fidelity: native` ∩ delivered `emulated`/`none` | exit 7 `capability.missing` with clear reason naming the mechanism (e.g. virtual-display/synthesized geometry or AX input delivery); never passes on emulation |
 | Mode unavailable / opt-in off / wrong SIP | preflight (`stage modes`, `plan`, `up`) | exit 7 `capability.mode_unavailable`/`capability.sip_posture_mismatch` or exit 97 `policy.consent_missing`/`policy.shadow_disabled`; guidance to `stage doctor`, SIP recovery docs; no fallback |
 | Another mode active | session/lease record mode mismatch | exit 97 `policy.mode_conflict`; require `stage down` or explicit `--replace` teardown |
-| Shadow guard/consent/console busy | `validate_shadow_preflight` + local-first checks | exit 97 before any host mutation; existing watcher/lock untouched |
-| Shadow console disturbance | watcher violation, frontmost hijack, prompts/notifications, machine-state diff | fail verdict, restore state, release lock, evidence lists problems |
+| Shadow guard/consent/preflight | `validate_shadow_preflight` + local-first checks | exit 97 before any host mutation; existing watcher/lock untouched; no console-idle requirement |
+| Shadow coexistence violation | per-run observation: cursor position, frontmost/key app, on-screen window list (plus watcher violation, prompts/notifications, machine-state diff) | fail verdict, restore state, release lock, evidence lists problems |
 | Protected label in profile | validate/plan/helper/preflight | exit 97 `policy.protected_label`; report label and category; never apply |
 | Bare login abort (`SystemUIServerLoginFail`) | post-login session check + loginwindow log probe | taint session, `restore-trim` baseline labels before next login, fail `session.login_quorum_failed` with `details.restored`; fresh login validation required; failed restore → `cleanup.label_restore_failed` (70) |
 | Timeout/crash/interrupted cleanup | runner timeout/signal/lock recovery | same signals; timeout 98, cancel 9 if cleanup clean else 70; kill only checked PIDs, restore labels, logout, release lease only after verified, report cleanup problems |
@@ -426,8 +475,9 @@ and is renamed `GuardMode` to avoid collision with `ModeId`.
    `apply-trim` authorized by valid consent, `restore-trim` always allowed safety op); expose
    `login_safe`, profile hash, build in `stage modes`/evidence.
 6. **Normalization:** display viewport/coordinate conversion, canonical env/workspace, clipboard
-   save/restore, notifications, TCC probe, locale/timezone/layout launch args, input readiness —
-   implemented in driver/backends (Area 5) against this contract.
+   save/restore, notifications, owner-approved permission setup/preflight probe and code-signature
+   guidance, locale/timezone/layout launch args, input readiness — implemented in
+   driver/backends (Areas 5/8) against this contract.
 7. **Parity suite:** Linux unit tests for pure contract/capability/profile/negotiation; macOS
    acceptance suite for real modes and Bare cycles (Area 10 harness).
 
@@ -446,16 +496,16 @@ evidence validates schema v2; protected-label and opt-in checks enforced; legacy
 
 | ID | Test | Assertion |
 |---|---|---|
-| P1 | Workspace/env parity | same canonical `/Users/Shared/stage/runs/<run_id>/` paths, `cwd`, `HOME`/`TMPDIR`/locale/timezone env, directory layout, no `STAGE_MODE`/Shadow vars in tests; mode metadata only in `environment.json` |
-| P2 | Viewport/coordinates | same logical-point input and screenshot geometry contract; fixture target hit matches for declared capability; `physical-panel` test passes Shadow when panel probe observes it, `capability.missing` Twin/Bare |
-| P3 | Keyboard/pointer/input | `pointer-input`/`keyboard-input`/`input-unicode` text/keys/scroll/combo produce same fixture output in Twin/Bare; Shadow declares those capabilities missing; AX operations (`ax`) produce same effect in all modes; readiness probe works; no console input leak |
+| P1 | Workspace/env parity | same canonical `/Users/Shared/stage/runs/<run_id>/` paths, `cwd`, `HOME`/`TMPDIR`/locale/timezone env, directory layout, no `STAGE_MODE`/in-app adapter vars in tests; mode metadata only in `environment.json` |
+| P2 | Viewport/coordinates | same logical-point input and screenshot geometry contract; fixture target hit matches for observed capability; panel/notch/refresh facts record fidelity, mechanism and observation source from actual delivery (real built-in panel probe yields native; virtual display/synthesized geometry yields emulated); a `fidelity: native` requirement fails with a clear reason when only emulation is delivered and never passes on emulation |
+| P3 | Keyboard/pointer/input | `pointer-input`/`keyboard-input`/`input-unicode`/`app-foreground`/`real-cursor` produce same fixture output across viewer HID or in-app adapter dispatch (native click/typing; emulated foreground/real-cursor state) and AX fallback for non-cooperating apps (emulated pointer/keyboard/text); non-cooperating apps with no non-intrusive mechanism report `none` with clear reason; AX operations produce same effect; readiness probe works; Shadow verifies cursor/focus unchanged and owner frontmost/key app unchanged; per-op fidelity events record mechanisms; no system-wide or private per-process event injection |
 | P4 | Clipboard | empty start, read/write/clear, non-text unsupported; Shadow snapshots/restores console pasteboard snapshot |
-| P5 | Notifications | test-scoped post/observe/clear returns same event in all modes; arbitrary dismissal (`notifications-dismiss`) only Twin/Bare; no residual banner, consoles' DND/state unchanged |
-| P6 | TCC/permissions | permission probe schema identical; `tcc-isolated` passes Twin/Bare, `capability.missing` Shadow; any prompt fails run |
+| P5 | Notifications | test-scoped post/observe/clear returns same event in all modes; arbitrary dismissal (`notifications-dismiss`) is native in the test's own session and emulated for test-created banners in a shared session (never owner banners); no residual banner, consoles' DND/state unchanged |
+| P6 | TCC/permissions | permission probe schema identical; separate owner-initiated setup (`stage permissions`/onboarding/doctor) grants Stage's Accessibility/Screen Recording/Input Monitoring and app declared permissions natively; real runs preflight every grant, refuse before launch without setup, and any prompt fails run; `tcc-isolated` is native for owner-approved grants and isolated-account helper seeding, emulated via in-app adapter for denied/not-determined in shared session (app-handling only), none for non-cooperating apps, and `fidelity: native` enforces OS enforcement; LaunchServices responsible-process request attribution and ad-hoc-signing detection/recommendation covered |
 | P7 | Locale | fixture sees configured locale/format/timezone/layout in all modes even with different console setting; no global defaults write |
 | P8 | Exit/timeout/signal | payload rc recorded identically; timeout → 98 and cleanup; SIGINT/SIGTERM → 9 if cleanup clean else 70; Stage exit mapping identical |
-| P9 | Evidence schema parity | all bundles validate Area 09 v2 layout; only `mode_metadata`/capability fields differ; artifact schema/hashes comparable |
-| P10 | Capability negotiation | static `stage plan` and runtime missing capability for `physical-panel`/`hardware-notch`/`virtual-display`/`app-foreground`/`pointer-input`/`keyboard-input`/`input-unicode`/`real-cursor`/`notifications-dismiss` (as applicable), `tcc-isolated` (Shadow), `full-sip` (Bare, or Shadow/Twin on custom_without_fs), `bare-trim` (Shadow/Twin), `audio-output` (all); unknown capability rejected at load |
+| P9 | Evidence schema parity | all bundles validate Area 09 v2 layout; only `mode_metadata`/capability fields (fidelity, mechanism, observation source) differ; artifact schema/hashes comparable |
+| P10 | Capability negotiation | static `stage plan` and runtime `capability.missing` only when no mechanism exists on host/app or an opt-in native-fidelity requirement is unmet (`physical-panel`/`hardware-notch` `fidelity: native` fails with clear reason when the delivered mechanism yields emulated/none, never passes on emulation); every result reports `{status, fidelity, expected_fidelity, mechanism, observation_source, reason}`; default requirements accept emulated delivery, `fidelity: native` is opt-in; `full-sip` follows observed host posture; `tcc-isolated` reports native/emulated/none results per mechanisms (shared-session denied/not-determined emulated; helper-seeded isolated accounts native; non-cooperating app none); missing grants fail preflight with `capability.tcc_grant_missing` and "run the permission setup"; unknown capability or fidelity rejected at load |
 | P11 | No silent fallback | disabled Shadow/consent missing/Bare disabled/wrong SIP/mode unavailable/capability mismatch: exact canonical code/exit, no test execution, no session/label/helper side effects, other modes untouched |
 | P12 | Bare login safety | validator/compiler/helper reject `com.apple.SystemUIServer.agent` + every protected label; restore guard on simulated failure; ≥3 repeated down/up fresh-login cycles in CI acceptance (≥10 soak/release) with no `SystemUIServerLoginFail`, healthy session, clean machine state; memory measured login-safe |
 | P13 | Lifecycle/lease | mode conflict refuses without teardown; `--replace`/`down` cleans old mode; lease conflict 97; matrix sequences modes under one lease and leaves nothing residual |
@@ -464,7 +514,8 @@ evidence validates schema v2; protected-label and opt-in checks enforced; legacy
 
 **Acceptance criteria:** all modes implement one `ModeContract` with no mode branching above it;
 sample suite runs unchanged in Shadow, Twin, Bare with identical functional outcomes except
-declared `capability.missing`; parity catalog green (Linux unit + macOS acceptance); every mode
+recorded fidelity and host-fact capability results (native-fidelity requirements fail with clear
+reason and never pass on emulation); parity catalog green (Linux unit + macOS acceptance); every mode
 verdict independently valid and matrix optional/incomplete on unavailable mode; no-silent-fallback
 tests prove zero side effects; Bare protected-quorum rejection and repeated login cycles pass;
 restore guard verified by fault injection; stage never modifies SIP; existing exit codes/Shadow
@@ -496,22 +547,44 @@ field naming/retention/privacy; Area 10 owns conformance harness and Mac accepta
 
 1. **Twin on a `custom_without_fs` host:** allowed; observed `full-sip=false` is declared metadata
    and tests requiring `full-sip` get `capability.missing`. No silent downgrade.
-2. **Shadow side-effect capabilities:** clipboard read/write/clear is available in Shadow with
-   console pasteboard snapshot/restore under per-run consent; notifications are test-scoped
-   post/observe/clear only (`notifications-dismiss` unavailable); preflight requires console idle
-   and watcher/watchdog clean. Pointer/keyboard/foreground activation are unavailable in Shadow
-   hidden mode (tests use `ax` or receive `capability.missing`/`not_applicable`).
+2. **Coexistence and capability fidelity:** Shadow runs with the owner actively using the Mac;
+   there is no console-idle preflight, and per-run observation verifies the cursor, keyboard
+   focus/frontmost/key app and on-screen window-list guarantees. The mode-neutral in-app adapter
+   contract is usable by a cooperating app in any mode: it gives native click/typing in-process
+   and emulated foreground (in-app active/key state as the app sees it), real-cursor (app-local
+   position/readback) and test-created notification dismissal without touching the owner's cursor,
+   focus or banners. Other apps receive Accessibility actions (emulated for pointer/keyboard/text);
+   where no non-intrusive mechanism exists the result is `none` with a clear reason, and Shadow
+   never uses system-wide or private per-process event injection. Clipboard read/write/clear
+   snapshots/restores the console pasteboard under per-run consent; notifications are test-scoped
+   only (`notifications-dismiss` emulated for test-created banners in a shared session, never
+   owner banners). Virtual-display and synthesized panel/notch geometry yields emulated facts
+   (including a notch safe area on a notchless Mac in any presentation), while a real built-in
+   panel probe yields native facts; fidelity and mechanism are recorded per run and never looked
+   up from the mode. Default requirements accept emulated delivery; `fidelity: native` is opt-in
+   and fails with a clear reason when the run delivers only emulation, never passing on emulation.
 3. **Protected quorum/capture list:** single source is Area 06's compiled catalog (including
    proven `com.apple.SystemUIServer.agent`); Area 06 enumerates per-build in Sprint 0 before Bare.
 4. **SIP probe parsing/builds:** Area 06 parser/versioning; unsupported/unknown output fails
    closed; macOS updates invalidate login-safe records and trigger revalidation.
 5. **Bare identity:** explicit `ModeId::Bare`/`StageKind::Bare`, sharing `AccountSessionBackend`
    with Twin but with consent + login-safe trim/restore guard.
-6. **Capability-missing semantics:** single-mode/missing requirement exits 7 with
-   `capability.missing`; matrix cell `not_applicable`/`not_run` with matrix `overall: incomplete`
-   and primary class exit 7 unless cleanup 70; never exit 0.
+6. **Capability-missing semantics:** single-mode missing host fact or unmet native-fidelity
+   requirement exits 7 with `capability.missing` and clear reason; matrix cell
+   `not_applicable`/`not_run` with matrix `overall: incomplete` and primary class exit 7 unless
+   cleanup 70; never exit 0 and never pass on emulation.
 7. **`guard::Mode` naming collision:** rename existing enum to `GuardMode` during implementation.
 8. **Audio:** remains unavailable in all modes until an isolated per-session audio route exists;
    added later only as a catalogued capability, not a hidden mode difference.
 9. **Driver transport:** local run-root Unix socket on the macOS host (no SSH/network forward in
    v1; see Area 05/08).
+10. **Permission setup and `tcc-isolated`:** owner-initiated `stage permissions` setup (also
+    onboarding/`doctor` remediation) triggers macOS prompts for Stage's own permissions
+    (Accessibility for AX and frontmost/key observation, Screen Recording for capture, Input
+    Monitoring for the listen-only owner-input detector) and app declared permissions; approvals
+    yield native grants. Real runs preflight grants and never prompt; a prompt fails the run.
+    Shared-session denied/not-determined are emulated through the in-app adapter (app handling,
+    not OS enforcement; `fidelity: native` requires enforcement; none for non-cooperating apps);
+    isolated accounts keep native helper seeding. App TCC requests run via LaunchServices as the
+    app's own responsible process; ad-hoc-signed apps warn (grants reset per rebuild) and setup
+    recommends a stable signing identity.

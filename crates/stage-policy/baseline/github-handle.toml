@@ -1,0 +1,35 @@
+[[finding]]
+path = "crates/stage-core/src/helper.rs"
+pattern = "heyimteee"
+count = 5
+
+[[finding]]
+path = "crates/stage-core/src/shadow.rs"
+pattern = "heyimteee"
+count = 8
+
+[[finding]]
+path = "crates/stage-helper/tests/helper_cli.rs"
+pattern = "heyimteee"
+count = 1
+
+[[finding]]
+path = "docs/STANDALONE-ARCHITECTURE.md"
+pattern = "heyimteee"
+count = 1
+
+[[finding]]
+path = "profiles/glance/env.sh"
+pattern = "heyimteee"
+count = 1
+
+[[finding]]
+path = "profiles/glance/shadow-gate.sh"
+pattern = "heyimteee"
+count = 4
+
+[[finding]]
+path = "profiles/glance/stage-repeat.sh"
+pattern = "heyimteee"
+count = 1
+

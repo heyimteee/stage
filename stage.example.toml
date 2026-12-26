@@ -1,3 +1,11 @@
+# [mac] with ssh_host selects the remote-controller (v0 SSH) topology.
+# Omit ssh_host (or the whole [mac] section) for local v2 daemon topology.
+# Local v2 host transport (used when [mac].ssh_host is absent; never reads [mac] fields).
+# RFB endpoint must be loopback (default 127.0.0.1:5900), both overridable:
+# [local]
+# rfb_host = "127.0.0.1"
+# rfb_port = 5900
+
 [mac]
 ssh_host = "macbook"
 vnc_host = "192.0.2.10"
@@ -12,6 +20,17 @@ uid = 502
 secret_file = "~/.local/share/glance-lab/stage-account.secret"
 shared = "/Users/Shared/glance-lab"
 evidence = "~/.local/share/stage/evidence"
+
+# Optional lifecycle paths/settings (validated config fields; no STAGE_* environment selection):
+# helper_bin = "/Library/PrivilegedHelperTools/io.stage/stage-helper"
+# helper socket defaults to helper.sock beside helper_bin
+# viewerd_bin = "/Library/PrivilegedHelperTools/io.stage/stage-viewerd"
+# panel_probe = ["/Library/PrivilegedHelperTools/io.stage/panelprobe", "--json"]
+# golden_home_tag = "golden-stage-default-502"
+# profile_hash = "stage-default-502"
+# prelogin_disable_labels = ["com.example.prelogin"]
+# viewer_grace_ms = 5000
+# install_layout = "/Library/PrivilegedHelperTools/io.stage/stage-install.layout.json"
 
 # Shadow stage (Phase 1 spec in docs/SHADOW-SPEC.md). Off by default; a per-run consent of at
 # least four non-whitespace characters is required on top of enabled = true.

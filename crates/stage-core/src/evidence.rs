@@ -8,7 +8,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
-use crate::{stamp, Config, Error, Result};
+use crate::{Config, Error, Result};
 
 pub struct Bundle {
     pub dir: PathBuf,
@@ -65,23 +65,6 @@ pub struct EvidenceSummary {
 }
 
 impl Bundle {
-    pub fn create(cfg: &Config, name: &str) -> Result<Bundle> {
-        let root = cfg.evidence_root().join("runs");
-        std::fs::create_dir_all(&root)?;
-        let dir = root.join(format!("{}-{}", stamp(), name));
-        std::fs::create_dir_all(&dir)?;
-        Ok(Bundle { dir })
-    }
-
-    /// Shadow bundles live under `evidence_root/shadow/`, separate from Twin `runs/`.
-    pub fn create_shadow(cfg: &Config, name: &str) -> Result<Bundle> {
-        let root = cfg.evidence_root().join("shadow");
-        std::fs::create_dir_all(&root)?;
-        let dir = root.join(format!("{}-{}", stamp(), name));
-        std::fs::create_dir_all(&dir)?;
-        Ok(Bundle { dir })
-    }
-
     pub fn write(&self, file: &str, contents: &str) -> Result<()> {
         std::fs::write(self.dir.join(file), contents)?;
         Ok(())
@@ -371,12 +354,13 @@ mod tests {
     fn cfg_with_root(root: &std::path::Path) -> Config {
         Config {
             mac: crate::config::Mac {
-                ssh_host: String::from("macbook"),
+                ssh_host: Some(String::from("macbook")),
                 vnc_host: String::from("127.0.0.1"),
                 vnc_port: 5900,
                 console_user: String::from("alice"),
                 lab_dir: String::from("dev/stage-lab"),
             },
+            local: crate::config::Local::default(),
             stage: crate::config::Stage {
                 name: String::from("glance"),
                 account: String::from("glance-stage"),
@@ -385,20 +369,21 @@ mod tests {
                 shared: String::from("/Users/Shared/glance-lab"),
                 evidence: root.to_string_lossy().into_owned(),
                 idle_down_minutes: None,
+                helper_bin: None,
+                viewerd_bin: None,
+                panel_probe: None,
+                golden_home_tag: None,
+                profile_hash: None,
+                prelogin_disable_labels: Vec::new(),
+                viewer_grace_ms: None,
+                install_layout: None,
             },
             shadow: crate::config::ShadowConfig::default(),
         }
     }
 
-    fn temp_root(name: &str) -> std::path::PathBuf {
-        std::env::temp_dir().join(format!(
-            "stage-evidence-{name}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|value| value.as_nanos())
-                .unwrap_or(0)
-        ))
+    fn temp_root(_name: &str) -> stage_test_support::ShortTempRoot {
+        stage_test_support::short_temp_root().expect("short temp root")
     }
 
     fn write_file(path: &Path, value: &Value) {
@@ -412,14 +397,26 @@ mod tests {
     fn shadow_bundles_are_created_under_shadow_not_runs() {
         let root = temp_root("shadow-bundles");
         let cfg = cfg_with_root(&root);
-        let shadow = Bundle::create_shadow(&cfg, "shadow-1").expect("shadow bundle");
+        let make_shadow = |name: &str| {
+            let dir =
+                cfg.evidence_root()
+                    .join("shadow")
+                    .join(format!("{}-{}", crate::stamp(), name));
+            std::fs::create_dir_all(&dir).expect("shadow dir");
+            Bundle { dir }
+        };
+        let shadow = make_shadow("shadow-1");
         assert_eq!(
             shadow.dir.parent().and_then(|p| p.file_name()),
             Some(std::ffi::OsStr::new("shadow"))
         );
         assert!(shadow.dir.is_dir());
         assert!(!root.join("runs").exists());
-        Bundle::create_shadow(&cfg, "shadow-2").expect("shadow bundle 2");
+        make_shadow("shadow-2");
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "test cleanup of the temporary directory is best-effort and has no error channel"
+        )]
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -503,6 +500,10 @@ mod tests {
         assert_eq!(limited.len(), 2);
         assert_eq!(limited[0].id, "composite-20261219-120000-abc");
         assert_eq!(limited[1].id, "20261219-110000-b");
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "test cleanup of the temporary directory is best-effort and has no error channel"
+        )]
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -545,6 +546,10 @@ mod tests {
         let no_verdict = root.join("runs/20261219-140000-empty");
         std::fs::create_dir_all(&no_verdict).expect("dir");
         assert!(read_evidence_verdict(&cfg, &no_verdict.to_string_lossy()).is_err());
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "test cleanup of the temporary directory is best-effort and has no error channel"
+        )]
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -623,6 +628,10 @@ mod tests {
         // Existing Bundle::prune still prunes the newest-aware runs directory.
         assert_eq!(Bundle::prune(&cfg, 1).expect("legacy prune"), 1);
         assert!(root.join("runs/20261219-120000-c").exists());
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "test cleanup of the temporary directory is best-effort and has no error channel"
+        )]
         let _ = std::fs::remove_dir_all(&root);
     }
 }

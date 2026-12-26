@@ -1,0 +1,39 @@
+[[finding]]
+path = "crates/stage-core/src/approvals.rs"
+pattern = "macbook"
+count = 1
+
+[[finding]]
+path = "crates/stage-core/src/config.rs"
+pattern = "macbook"
+count = 1
+
+[[finding]]
+path = "crates/stage-core/src/events.rs"
+pattern = "macbook"
+count = 1
+
+[[finding]]
+path = "crates/stage-core/src/evidence.rs"
+pattern = "macbook"
+count = 1
+
+[[finding]]
+path = "crates/stage-core/src/lease.rs"
+pattern = "macbook"
+count = 1
+
+[[finding]]
+path = "crates/stage-core/src/registry.rs"
+pattern = "macbook"
+count = 1
+
+[[finding]]
+path = "crates/stage-core/tests/export_contract.rs"
+pattern = "macbook"
+count = 1
+
+[[finding]]
+path = "stage.example.toml"
+pattern = "macbook"
+count = 1

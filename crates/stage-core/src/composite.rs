@@ -309,10 +309,20 @@ pub fn load_twin_evidence(
     } else {
         path.to_path_buf()
     };
+    if path.is_dir() && path.join("import.json").is_file() {
+        return Err(String::from(
+            "imported evidence is not certifiable by default (allow_imported=false)",
+        ));
+    }
     let text = std::fs::read_to_string(&file)
         .map_err(|error| format!("read twin evidence {}: {error}", file.display()))?;
     let raw: Value = serde_json::from_str(&text)
         .map_err(|error| format!("parse twin evidence {}: {error}", file.display()))?;
+    if raw.get("trust").and_then(Value::as_str) == Some("imported") {
+        return Err(String::from(
+            "imported evidence is not certifiable by default (allow_imported=false)",
+        ));
+    }
     let mut evidence = if raw.get("run_id").is_some() {
         serde_json::from_value::<TwinEvidence>(raw)
             .map_err(|error| format!("parse TwinEvidence {}: {error}", file.display()))?
@@ -353,32 +363,32 @@ pub fn compose(
         .or_else(|| shadow.map(|s| s.app_binary_sha256.clone()))
         .unwrap_or_default();
 
-    if twin.is_none() || shadow.is_none() {
-        let mut problems = Vec::new();
-        let mut not_proved = Vec::new();
-        if twin.is_none() {
-            problems.push(String::from("twin evidence is missing"));
-            not_proved.push(String::from("twin evidence"));
+    let (twin, shadow) = match (twin, shadow) {
+        (Some(twin), Some(shadow)) => (twin, shadow),
+        (twin, shadow) => {
+            let mut problems = Vec::new();
+            let mut not_proved = Vec::new();
+            if twin.is_none() {
+                problems.push(String::from("twin evidence is missing"));
+                not_proved.push(String::from("twin evidence"));
+            }
+            if shadow.is_none() {
+                problems.push(String::from("shadow evidence is missing"));
+                not_proved.push(String::from("shadow evidence"));
+            }
+            return CompositeVerdict {
+                overall: CompositeOverall::Incomplete,
+                app_commit,
+                app_binary_sha256,
+                twin_run_id,
+                shadow_run_id,
+                twin_proved: Vec::new(),
+                shadow_proved: Vec::new(),
+                not_proved,
+                problems,
+            };
         }
-        if shadow.is_none() {
-            problems.push(String::from("shadow evidence is missing"));
-            not_proved.push(String::from("shadow evidence"));
-        }
-        return CompositeVerdict {
-            overall: CompositeOverall::Incomplete,
-            app_commit,
-            app_binary_sha256,
-            twin_run_id,
-            shadow_run_id,
-            twin_proved: Vec::new(),
-            shadow_proved: Vec::new(),
-            not_proved,
-            problems,
-        };
-    }
-
-    let twin = twin.expect("checked above");
-    let shadow = shadow.expect("checked above");
+    };
     let twin_issues = twin_checks(twin);
     let shadow_issues = shadow_checks(shadow);
     let cross_issues = cross_checks(twin, shadow, policy);
@@ -743,6 +753,10 @@ mod tests {
             assert_eq!(ev.machine_state_changes[0].key, "volume");
             assert!(!ev.machine_state_changes[0].explained);
         }
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "test cleanup of the temporary directory is best-effort and has no error channel"
+        )]
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -760,6 +774,10 @@ mod tests {
         assert_eq!(ev.finished_at_unix_ms, 100_000);
         assert_eq!(ev.app_commit, "");
         assert_eq!(ev.app_binary_sha256, "");
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "test cleanup of the temporary directory is best-effort and has no error channel"
+        )]
         let _ = std::fs::remove_dir_all(path.parent().expect("parent"));
     }
 
@@ -786,6 +804,10 @@ mod tests {
         let loaded =
             load_twin_evidence(&path, Some("override"), Some("override-sha")).expect("load direct");
         assert_eq!(loaded, direct);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "test cleanup of the temporary directory is best-effort and has no error channel"
+        )]
         let _ = std::fs::remove_dir_all(path.parent().expect("parent"));
     }
 
@@ -797,6 +819,10 @@ mod tests {
         let path = temp_json("bad", "{not json");
         let error = load_twin_evidence(&path, None, None).expect_err("malformed");
         assert!(error.contains("parse twin evidence"), "{error}");
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "test cleanup of the temporary directory is best-effort and has no error channel"
+        )]
         let _ = std::fs::remove_dir_all(path.parent().expect("parent"));
     }
 }

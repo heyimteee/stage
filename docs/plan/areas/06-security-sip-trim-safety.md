@@ -46,8 +46,10 @@ leaving privileged residue.
 
 - **MUST** treat the agent, test app and stage account as untrusted for privilege purposes. The
   console user is the owner; the helper is the minimal trusted computing base.
-- **MUST NOT** act on the console account, its home, keychain, session or installed applications.
-  All privileged operations run only against a registered stage account with `uid >= 502`.
+- **MUST NOT** act on the console account, its home, keychain, session or installed applications
+  beyond the owner-initiated permission setup and the local self-signed Stage identity
+  created/reused at install (owner login keychain or Stage-owned keychain). All privileged
+  operations run only against a registered stage account with `uid >= 502`.
 - **MUST** keep the daemon unprivileged and local-only: Unix socket with `0600` permissions,
   peer-credential authentication and no network listener by default.
 - **MUST** use only the fixed helper/guard allowlist (§4.2), with shell-free argv,
@@ -107,9 +109,18 @@ leaving privileged residue.
 
 - **MUST** isolate each stage account's home, workspace, keychain, TCC database, LaunchAgents and
   temp files; never copy console secrets or keychain data.
-- **MUST** seed TCC grants only in the stage user's database for an allowlisted service and test-app
-  bundle, with approval, and remove only those rows on cleanup. Never modify the system or console
-  TCC database.
+- **MUST** seed isolated-account TCC grants only in the stage user's database for an allowlisted
+  service and test-app bundle, with approval, and remove only those rows on cleanup. Never
+  directly modify the system or console TCC database; in a shared console session permissions are
+  granted only through the owner-initiated `stage permissions` setup (macOS prompts approved by
+  the owner), real runs preflight grants and never prompt, and denied/not-determined states may
+  be emulated through the in-app adapter for app-handling tests, never presented as OS
+  enforcement.
+- **MUST** sign Stage binaries with a local stable self-signed code-signing identity created or
+  reused at install (owner's login keychain or Stage-owned keychain) so TCC grants persist across
+  updates; no Developer ID or notarization; upgrade re-signs with the same identity, uninstall
+  offers to remove it, and `doctor`/`security audit` report identity presence/validity and grant
+  state.
 - **MUST** redact secrets and personal identifiers at every output boundary (events, logs, evidence,
   diagnostics, RPC, errors) using a shared redactor; unknown sensitive fields fail closed.
 - **MUST** require human approval not equal to the requester, with expiry, single use and binding to
@@ -126,7 +137,7 @@ leaving privileged residue.
 
 | Principal | Trust | Can do | Must never |
 |---|---|---|---|
-| Console user / human approver | Owner | Configure, consent to Bare, approve R21, kill switch | Have their session, files, keychain or apps touched by Stage |
+| Console user / human approver | Owner | Configure, consent to Bare, approve R21, run `stage permissions`, kill switch | Have their session, files, keychain or apps touched by Stage beyond owner-approved permission setup and Stage's self-signed install identity |
 | Stage account (`uid >= 502`) | Untrusted test identity | Run tests/apps inside its own GUI session and home | Admin rights, console access, other UIDs, machine-wide writes |
 | Control daemon (`staged`) | Trusted but unprivileged | Lease, lifecycle, RPC, evidence, approvals, plan compilation | Hold root, bypass helper, trust client-supplied plans |
 | Privileged helper | Minimal TCB | Fixed allowlisted root ops after R21 check | Shell, arbitrary ops, SIP changes, console mutations |
@@ -140,7 +151,7 @@ Allowed ops (all take validated stage account/uid and argv vectors only):
 `create-account` (non-admin; admin requires approval), `remove-account` (approval),
 `seed-golden-home` (pre-login baseline only, protected labels refused), `reset-home-from-golden`,
 `apply-firewall` (localhost-only stage rules), `seed-tcc-approval` (approval; allowlisted
-service/bundle only), `snapshot-baseline` (read-only/journal baseline capture),
+service/bundle only; isolated stage-account DB only, never console/system TCC), `snapshot-baseline` (read-only/journal baseline capture),
 `verify-account`, `verify-golden-home`, `apply-trim` (only compiled catalog IDs/labels for
 registered stage uid, revalidated against protected list; Bare uses the valid operator consent
 record as authorization, non-Bare low-risk changes follow approval policy), `restore-trim`
@@ -148,6 +159,60 @@ record as authorization, non-Bare low-risk changes follow approval policy), `res
 `guard-status`, and `uninstall` (signed local control). Every op returns a plan with exact
 argv, never `sh -c`, and refuses unsafe program paths/newlines/shell tokens. Installer pins helper
 and guard signature/hash; caller identity is verified via audit token/code-signing requirement.
+
+#### Scoped passwordless sudo bootstrap (ticket #5 decision)
+
+Until signed packaging/self-update lands (#13), privileged helper/installer bootstrap uses one
+minimal root-owned `stage-install` binary (path chosen by packaging config, never hardcoded in
+logic) with exactly three verbs: `install-helper`, `uninstall-helper`, `status`. Every verb
+supports `--plan` dry-run rendering exact files, owners/modes, launchd labels, sudoers drop-in
+content and shell-free absolute-tool argv with a sanitized environment. Execution refuses unless
+run as root via sudo by the configured owner, and refuses symlinked, non-root-owned, group/world
+writable or owner-writable installer binaries (installed mode `0555 root:wheel`; parent chain not
+group/world writable). One passworded `sudo <stage-install> --config <install-config.json>
+install-helper` bootstrap installs the installer, helper, root-owned trust anchor and layout
+(`0444`), LaunchDaemon plist (`0644 root:wheel`), and validates the `/etc/sudoers.d/<label>`
+drop-in (0450/0440 root:wheel) with `visudo -cf` before an atomic move into place. The drop-in
+grants the configured owner NOPASSWD for only the installer binary with exactly those three
+verbs—never helper ops, wildcards or a shell. `uninstall-helper` boots out the label, removes
+helper, installer, trust anchor, layout, LaunchDaemon plist and drop-in, and verifies absence.
+`status` and `doctor` verify installer/helper ownership, modes, signature identity, sudoers drift
+and launchd state.
+
+A reusable `SignedArtifactPolicy` verifies code signatures through a platform seam (macOS
+`codesign`/Security; fake verifier on Linux) against a root-owned trust anchor recording the local
+Stage identity's leaf-certificate SHA-256, designated requirement, explicit signing identifiers
+and install-layout digest pinned at bootstrap. Verification uses
+`codesign --verify --strict -R=<pinned requirement>`, identifier equality, leaf-certificate SHA-256
+and the observed CDHash; installation reads sources once into a root-private staging copy,
+verifies/installs that copy and re-verifies installed files. Unsigned, tampered/invalid,
+wrong-identity, identifier, CDHash, requirement-mismatch and layout-digest-mismatch artifacts fail
+closed with `policy.helper_identity_mismatch`. Ticket #5 accepts an existing local self-signed
+identity by config; creation/management of that identity belongs to #13 and reuses the same
+policy.
+
+The helper execution boundary is an owner-only 0600 Unix socket in a root-only tree launched by
+the helper LaunchDaemon; clients verify the server peer uid is root, and the helper authorizes
+only the configured owner (or root for installer status). Requests are typed allowlisted
+operations with bounded frame reads, responses carry verified receipts, and the helper
+re-validates console identity and policy in-process. Every account-targeting operation is bound
+to the configured stage account/uid from the root-owned install/helper config and re-verified per
+request by directory-service observation (name↔uid, non-admin unless an approved admin grant,
+not console); other accounts/uids and mismatched name↔uid are refused. High-risk operations
+consume single-use approvals from the root-private helper store bound to normalized operation
+arguments and the helper policy digest; approvals are granted only by the password-gated
+`sudo <stage-install> approve <digest>` installer verb that is deliberately excluded from the
+three-verb NOPASSWD sudoers drop-in (the helper socket has no approve action). The helper persists
+a pending approval request with the plan/target/effects/argv/policy/expiry; the requesting CLI
+prints that summary and exact command, and `approve` loads the pending request from the root
+store, prints the same summary, and requires an explicit typed digest confirmation read from
+/dev/tty (refusing without a controlling terminal; stdin is never accepted). Baseline
+snapshot/restore and verification persist/observe launchd label state under the root-private
+state dir; lifecycle up snapshots before mutating and persists the snapshot epoch in the journal,
+and down refuses restore with `daemon.recovery_required` if no snapshot exists for that epoch. The
+viewer control socket likewise verifies peer credentials on both ends and cleans/observes its
+socket, metadata and process on stop/failure; capture/input capabilities are only available from
+authenticated viewer receipts recorded for the active generation.
 
 ### 4.3 SIP and Bare disclosure
 
@@ -268,7 +333,7 @@ Area 01 (97 policy refusal, 7 capability/SIP mismatch, 70 cleanup failure, 6 env
 | Trim apply breaks login | No login proof before deadline; boot guard sees `awaiting_login_proof` | Guard restores baseline overrides/defaults via `restore-trim` before next loginwindow; session unusable → `session.tainted`, evidence records rollback |
 | Step/helper/daemon crash mid-apply | Journal state `applying`/partial `applied_steps` | Resume or rollback idempotently; guard restores on boot if uncommitted; `cleanup.incomplete` if unverified |
 | Journal corrupt/disk full | Validation/fsync failure | Fail before first mutation; if corrupt, fail closed to baseline restore of known catalog/Stage-written overrides and alert |
-| `bootout` returns 150 under SIP; label respawns | Per-label exit status + post-probe | Record unsupported under current posture; no retry loop; Twin/Bare capability reflects reality |
+| `bootout` returns 150 under SIP; label respawns | Per-label exit status + post-probe | Record unsupported under current posture; no retry loop; capability result reflects observed host facts |
 | Label renamed/absent after OS update | Precondition probe fails | Refuse/skip with warning; propose catalog re-verification; never guess labels |
 | SIP changes mid-run/posture unknown | Transition/heartbeat probe | Taint, restore trim, block Bare, `host.sip_posture_changed`; no automatic SIP action |
 | TCC seed wrong target/ownership | Path canonicalization + uid/stat checks | Refuse before write; reset only Stage-owned rows; never touch system/console DB |
@@ -296,7 +361,9 @@ Reuse and harden existing foundation: `crates/stage-core/src/guard.rs`, `profile
    canonical allowlist (`snapshot-baseline`, `apply-trim`, `restore-trim`, `guard-status`,
    `verify-account`, `verify-golden-home`, etc.), validate all ops against protected catalog and
    shell-free argv; remove global `tccutil` from helper; bind TCC seeding to stage DB path + uid
-   checks and parameterized SQL.
+   checks and parameterized SQL; shared-session permissions only through owner-initiated
+   `stage permissions` prompts, never helper DB writes, plus local self-signed Stage identity
+   create/reuse/re-sign/removal backed by `doctor`/audit checks.
 2. **macOS backend/helper/guard (`stage-macos`, `stage-helper`, `stage-guard`)**: implement the
    LaunchDaemon `stage-guard` pre-login ordering/verification, durable root-owned journal,
    baseline override snapshot/restore (per-user launchd disabled overrides + defaults),
@@ -317,7 +384,8 @@ Reuse and harden existing foundation: `crates/stage-core/src/guard.rs`, `profile
   schema/dependency/mode validation; SIP parser fixtures (full/custom_without_fs/custom_other/disabled/unknown); journal
   state machine transitions, rollback idempotence, crash injection at every step; approval binding
   replay/self-approval/expiry; redaction corpus (paths, users, tokens, keys, secrets, URLs) leaks
-  zero; path canonicalization/symlink escapes refused; TCC allowlist/protected bundle refusal.
+  zero; path canonicalization/symlink escapes refused; TCC allowlist/protected bundle refusal and
+  ad-hoc app signing detection/recommendation.
 - **Integration**: fake macOS command shims record exact argv and prove no shell, protected label,
   console target or SIP command is ever emitted; helper refuses unapproved/expired/replayed ops;
   daemon socket rejects wrong peer/uid and permissions; uninstall plan from each state restores
@@ -326,8 +394,10 @@ Reuse and harden existing foundation: `crates/stage-core/src/guard.rs`, `profile
   verifying loginwindow, WindowServer, SystemUIServer, Finder/Dock and Screen Sharing capture;
   (2) fault injection forces login failure after apply and proves the pre-login guard restores
   baseline and login succeeds next boot without manual steps; (3) mid-run SIP posture change is
-  detected and taints/restores; (4) TCC seed/cleanup leaves system and console TCC unchanged;
-  (5) workspace isolation proves test app cannot read console home or other stage homes; (6) SIP
+  detected and taints/restores; (4) isolated TCC seed/cleanup leaves system and console TCC
+  unchanged; shared-session TCC changes only through owner-approved `stage permissions` prompts,
+  preflight refuses missing grants before launch, and real runs never prompt; (5) workspace
+  isolation proves test app cannot read console home or other stage homes; (6) SIP
   status is byte-identical before/after every Stage command (Stage never modifies SIP); (7) clean
   install → run → uninstall leaves no accounts, helper/guard, launchd overrides, TCC rows, secrets
   or evidence in shared locations; (8) signature-tampered helper is refused.
@@ -342,10 +412,10 @@ Reuse and harden existing foundation: `crates/stage-core/src/guard.rs`, `profile
 | 0 | Restore baseline/full SIP; enumerate and approve protected login/session/capture catalog (SystemUIServer verified); restore-guard design and journal schema; login-safe Bare cycle criteria |
 | 1 | Protected + trim catalog schema/validation/catalog hash in `stage-core`; generic keep floor; hardened helper allowlist and shell-free plans; shared redaction core |
 | 2 | Peer-authenticated local RPC, agent approval boundaries, redacted events/logs/evidence, security audit/SIP/trim/recover command contracts |
-| 3 | Helper/guard/installer implementation, signed install, TCC seeding isolation, Bare consent/onboarding recovery, clean uninstall |
+| 3 | Helper/guard/installer implementation, local self-signed identity install/re-sign, TCC permission setup/seeding isolation, Bare consent/onboarding recovery, clean uninstall |
 | 4 | Cross-mode isolation/TCC/workspace parity and protected-floor parity across Shadow/Twin/Bare |
 | 5 | Threat-model validation, fault injection (login failure, crashes, SIP change, disk pressure), soak cleanup property tests, redaction/protected-label audits |
-| 6 | Signed/notarized packaging, helper signature pinning, migration safety notes, clean-machine install-to-uninstall security acceptance |
+| 6 | Local self-signed packaging (no Developer ID/notarization), helper signature pinning, migration safety notes, clean-machine install-to-uninstall security acceptance |
 
 ## 9. Risks, resolved decisions and dependencies
 

@@ -18,6 +18,10 @@ struct Rule {
     why: &'static str,
 }
 
+#[expect(
+    clippy::expect_used,
+    reason = "static guard regex patterns are compile-time constants covered by tests"
+)]
 fn rules(list: &[(&str, &'static str)]) -> Vec<Rule> {
     list.iter()
         .map(|(p, why)| Rule {
@@ -110,17 +114,18 @@ fn file_redirect(code: &str) -> bool {
     false
 }
 
-/// Returns the list of violations (empty = allowed), optionally refusing the given console
-/// user's home (`/Users/<console_user>` and `~<console_user>`). An empty `console_user` skips the
-/// dynamic home check.
+/// Returns the list of violations (empty = allowed) and refuses the given console user's home
+/// (`/Users/<console_user>` and `~<console_user>`). An empty/unobserved console identity is a
+/// refusal/not-checked condition, never a silent pass that disables the dynamic home rule.
 pub fn check_for_console_user(script: &str, mode: Mode, console_user: &str) -> Vec<String> {
     let console_user = console_user.trim();
-    let home_re = if console_user.is_empty() {
-        None
-    } else {
-        let escaped = regex::escape(console_user);
-        Regex::new(&format!(r"/Users/{escaped}\b|~{escaped}\b")).ok()
-    };
+    if console_user.is_empty() {
+        return vec![String::from(
+            "console identity unavailable: dynamic console-home guard not checked",
+        )];
+    }
+    let escaped = regex::escape(console_user);
+    let home_re = Regex::new(&format!(r"/Users/{escaped}\b|~{escaped}\b")).ok();
     let mut hits = Vec::new();
     for (n, line) in script.lines().enumerate() {
         if line.trim_start().starts_with("#!") {
@@ -159,10 +164,44 @@ pub fn check_for_console_user(script: &str, mode: Mode, console_user: &str) -> V
     hits
 }
 
-/// Generic guard check without a specific console user (dynamic home protection is added by
-/// [`check_for_console_user`]).
+fn check_generic(script: &str, mode: Mode) -> Vec<String> {
+    let mut hits = Vec::new();
+    for (n, line) in script.lines().enumerate() {
+        if line.trim_start().starts_with("#!") {
+            continue;
+        }
+        let code = line.split('#').next().unwrap_or("");
+        let mut push = |why: &str| {
+            hits.push(format!(
+                "line {}: {}: {}",
+                n + 1,
+                why,
+                line.trim().chars().take(120).collect::<String>()
+            ))
+        };
+        for r in always() {
+            if r.re.is_match(code) {
+                push(r.why);
+            }
+        }
+        if mode == Mode::Readonly {
+            for r in readonly() {
+                if r.re.is_match(code) {
+                    push(r.why);
+                }
+            }
+            if file_redirect(code) {
+                push("redirect to a file");
+            }
+        }
+    }
+    hits
+}
+
+/// Generic guard check without a console identity; it checks always/readonly rules only and does
+/// not claim dynamic console-home coverage (use [`check_for_console_user`] with an observed name).
 pub fn check(script: &str, mode: Mode) -> Vec<String> {
-    check_for_console_user(script, mode, "")
+    check_generic(script, mode)
 }
 
 #[cfg(test)]
@@ -245,6 +284,10 @@ mod tests {
         assert!(check("ls /Users/alice/dev", Mode::Apply).is_empty());
         assert!(!check_for_console_user("ls /Users/alice/dev", Mode::Readonly, "alice").is_empty());
         assert!(!check_for_console_user("echo hi > /tmp/x", Mode::Readonly, "alice").is_empty());
-        assert!(check_for_console_user("echo hi", Mode::Apply, "").is_empty());
+        let unavailable = check_for_console_user("echo hi", Mode::Apply, "");
+        assert!(!unavailable.is_empty());
+        assert!(unavailable
+            .iter()
+            .any(|hit| hit.contains("console identity unavailable")));
     }
 }

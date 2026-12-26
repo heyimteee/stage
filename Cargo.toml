@@ -1,9 +1,63 @@
 [workspace]
 resolver = "2"
-members = ["crates/stage-rfb", "crates/stage-core", "crates/stage", "crates/stage-input", "crates/stage-helper"]
+members = [
+    "crates/stage-rfb",
+    "crates/stage-test-support",
+    "crates/stage-core",
+    "crates/stage-platform",
+    "crates/stage-engine",
+    "crates/stage-viewerd",
+    "crates/stage-macos",
+    "crates/stage-install",
+    "crates/stage-testkit",
+    "crates/stage-project",
+    "crates/stage",
+    "crates/stage-input",
+    "crates/stage-helper",
+    "crates/stage-policy",
+    "crates/staged",
+    "crates/stage-mcp",
+]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.89"
 license = "UNLICENSED"
 publish = false
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+unreachable = "deny"
+undocumented_unsafe_blocks = "deny"
+let_underscore_must_use = "deny"
+let_underscore_future = "deny"
+allow_attributes_without_reason = "deny"
+allow_attributes = "deny"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+# The redactor scans multi-MB text in tests; an unoptimised regex engine is 10x slower.
+# Cargo merges these per field over "*", so `debug = false` still applies.
+[profile.dev.package.regex]
+opt-level = 3
+[profile.dev.package.regex-automata]
+opt-level = 3
+[profile.dev.package.regex-syntax]
+opt-level = 3
+[profile.dev.package.aho-corasick]
+opt-level = 3
+[profile.dev.package.memchr]
+opt-level = 3

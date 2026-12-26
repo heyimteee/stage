@@ -1,0 +1,19 @@
+[package]
+name = "stage-policy"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+proc-macro2 = "1"
+regex = "1"
+syn = { version = "2", features = ["full", "visit"] }
+toml = "0.8"
+
+[dev-dependencies]
+serde_json = "1"

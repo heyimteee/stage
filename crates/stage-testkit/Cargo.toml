@@ -1,0 +1,24 @@
+[package]
+name = "stage-testkit"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+stage-core = { path = "../stage-core" }
+stage-engine = { path = "../stage-engine" }
+stage-platform = { path = "../stage-platform" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+stage-test-support = { path = "../stage-test-support" }
+nix = { version = "0.32", features = ["resource"] }
+stage-engine = { path = "../stage-engine", features = ["fault-injection"] }
+stage-platform = { path = "../stage-platform", features = ["test-hooks"] }
+stage-project = { path = "../stage-project" }
