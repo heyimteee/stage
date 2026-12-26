@@ -1366,6 +1366,18 @@ fn execute_channel_op_inner(
     fs: &dyn HomeResetFs,
 ) -> Result<(Vec<String>, String)> {
     let _account_lock = lock_account_lifecycle(state_dir, op)?;
+    execute_channel_op_locked(host, op, plan, state_dir, now_unix, fs)
+}
+
+/// The executor body; the caller already holds the account lifecycle lock for `op`.
+fn execute_channel_op_locked(
+    host: &dyn HelperHost,
+    op: &HelperOp,
+    plan: &HelperPlan,
+    state_dir: &Path,
+    now_unix: u64,
+    fs: &dyn HomeResetFs,
+) -> Result<(Vec<String>, String)> {
     if matches!(
         op,
         HelperOp::SnapshotBaseline { .. }
@@ -1636,6 +1648,12 @@ pub fn handle_channel_request(
                 Ok(digest) => digest,
                 Err(error) => return failure_from_error(error.into()),
             };
+            // Take the account lock first: a busy account must refuse before it can burn the
+            // single-use approval, and the lock then covers consume + execute.
+            let _account_lock = match lock_account_lifecycle(state_dir_for(config), &op) {
+                Ok(lock) => lock,
+                Err(error) => return failure_from_error(error),
+            };
             if helper_requires_approval(&op) {
                 let path = approvals_store_path(state_dir_for(config));
                 let _lock = match lock_approval_store(state_dir_for(config)) {
@@ -1656,11 +1674,17 @@ pub fn handle_channel_request(
                 }
                 drop(_lock);
             }
-            let (outputs, detail) =
-                match execute_channel_op(host, &op, &plan, state_dir_for(config), now) {
-                    Ok(value) => value,
-                    Err(error) => return failure_from_error(error),
-                };
+            let (outputs, detail) = match execute_channel_op_locked(
+                host,
+                &op,
+                &plan,
+                state_dir_for(config),
+                now,
+                &SystemHomeResetFs,
+            ) {
+                Ok(value) => value,
+                Err(error) => return failure_from_error(error),
+            };
             if let Err(error) = post_verify_stage_target(&op, config, host, &console_before) {
                 return failure_from_error(error);
             }

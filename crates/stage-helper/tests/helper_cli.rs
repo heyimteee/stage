@@ -3173,3 +3173,70 @@ fn real_binary_refuses_when_the_console_session_is_unobserved() {
     let value: Value = serde_json::from_slice(&output.stdout).expect("json output");
     assert_eq!(value["ok"], false);
 }
+
+#[test]
+fn a_busy_account_lock_refuses_before_the_approval_is_consumed() {
+    let root = temp_root("busy-approval");
+    let config = test_config(&root);
+    let host = FakeHost::new(true, 0);
+    host.add_account("stageaccount", 502, false);
+    let remove = HelperOp::RemoveStageAccount {
+        account: String::from("stageaccount"),
+        uid: 502,
+    };
+    let preview =
+        stage_core::helper::preview_helper_op(remove.clone(), 1_000, None).expect("preview");
+    let digest = helper_approval_digest(&remove, &preview.details).expect("digest");
+    stage_platform::store::create_private_dir_checked(
+        &config.state_dir,
+        stage_platform::unix::current_uid().expect("uid"),
+    )
+    .expect("state dir");
+    let store_path = config.state_dir.join("helper-approvals.json");
+    let store = HelperApprovalStore {
+        schema_version: 1,
+        records: vec![HelperApprovalRecord {
+            id: String::from("apr-busy-1"),
+            op_digest: digest,
+            policy_digest: helper_policy_digest(),
+            summary: String::from("test approval"),
+            approved_by_uid: 1000,
+            created_at_unix: 900,
+            expires_at_unix: 2_000,
+            used_at_unix: None,
+        }],
+        pending: Vec::new(),
+    };
+    std::fs::write(
+        &store_path,
+        serde_json::to_string_pretty(&store).expect("store"),
+    )
+    .expect("write store");
+    let held = stage_platform::store::try_lock_exclusive(
+        &config.state_dir.join("helper-account-502.lock"),
+    )
+    .expect("lock")
+    .expect("free");
+    let busy = handle_channel_request(
+        request(HelperChannelAction::Execute { op: remove.clone() }),
+        &config,
+        &host,
+        1000,
+    );
+    assert!(!busy.ok);
+    assert_eq!(busy.code.as_deref(), Some("daemon.busy"), "{busy:?}");
+    let after: HelperApprovalStore =
+        serde_json::from_str(&std::fs::read_to_string(&store_path).expect("read")).expect("parse");
+    assert_eq!(
+        after.records[0].used_at_unix, None,
+        "a busy lock must not burn the approval"
+    );
+    drop(held);
+    let executed = handle_channel_request(
+        request(HelperChannelAction::Execute { op: remove }),
+        &config,
+        &host,
+        1000,
+    );
+    assert!(executed.ok, "{executed:?}");
+}
