@@ -715,6 +715,9 @@ fn capture_stream<R: Read>(
     Ok((output, truncated, total))
 }
 
+/// Gate for ledgered spawns: wait for the release byte, then exec with a closed stdin.
+const GATE_SCRIPT: &str = "IFS= read -r _ || exit 125; exec \"$@\" </dev/null";
+
 fn argv_hash(argv: &[String]) -> String {
     let mut hasher = Sha256::new();
     for arg in argv {
@@ -741,10 +744,23 @@ impl ProcessSupervisor for LocalSupervisor {
         let Some((program, args)) = spec.argv.split_first() else {
             return Err(command_error("process argv must not be empty"));
         };
-        let mut command = Command::new(program);
+        // A ledgered process starts behind a gate: `sh` blocks reading its stdin and execs the
+        // real program only once the parent has durably written the `started` record. If the
+        // parent dies first the pipe reaches EOF and the shell exits, so no ledgered program can
+        // ever run without a ledger record (area 04: written before execution).
+        let gated = spec.ledger.is_some();
+        let mut command = if gated {
+            let mut gate = Command::new("/bin/sh");
+            gate.args(["-c", GATE_SCRIPT, "stage-gate", program])
+                .args(args);
+            gate
+        } else {
+            let mut direct = Command::new(program);
+            direct.args(args);
+            direct
+        };
         command
-            .args(args)
-            .stdin(Stdio::null())
+            .stdin(if gated { Stdio::piped() } else { Stdio::null() })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .env_clear();
@@ -856,6 +872,22 @@ impl ProcessSupervisor for LocalSupervisor {
                 drop(stdout_thread.join());
                 drop(stderr_thread.join());
                 return Err(error);
+            }
+        }
+        if gated {
+            // Release the gate: a newline lets the shell exec the program; dropping closes stdin.
+            let released = match child.stdin.take() {
+                Some(mut gate) => std::io::Write::write_all(&mut gate, b"\n"),
+                None => Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe)),
+            };
+            if let Err(error) = released {
+                drop(terminate_group(&mut child, spec.kill_grace_ms));
+                let _drained = drain_group(pgid, spec.kill_grace_ms);
+                drop(stdout_thread.join());
+                drop(stderr_thread.join());
+                return Err(command_error(format!(
+                    "release process start gate: {error}"
+                )));
             }
         }
         let timeout = Duration::from_millis(spec.timeout_ms);

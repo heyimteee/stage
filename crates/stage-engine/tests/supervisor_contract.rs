@@ -312,3 +312,51 @@ fn supervisor_refuses_to_run_ledgered_process_without_start_identity() {
     );
     let _ignored = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn ledgered_process_never_runs_before_its_started_record_is_durable() {
+    use stage_engine::supervisor::{ProcessKind, ProcessLedgerConfig};
+    let root = temp_root("ledger-before-exec");
+    let ledger_path = root.join("processes.jsonl");
+    let script = write_script(
+        &root,
+        "snapshot.sh",
+        "#!/bin/sh\ncat \"$1\" > \"$2\"\necho \"$$\" > \"$3\"\n",
+    );
+    let supervisor = LocalSupervisor::new();
+    for round in 0..12 {
+        let snapshot = root.join(format!("ledger-at-start-{round}"));
+        let pid_file = root.join(format!("pid-{round}"));
+        let spec = ProcessSpec {
+            argv: vec![
+                script.to_string_lossy().into_owned(),
+                ledger_path.to_string_lossy().into_owned(),
+                snapshot.to_string_lossy().into_owned(),
+                pid_file.to_string_lossy().into_owned(),
+            ],
+            cwd: Some(root.to_path_buf()),
+            env: BTreeMap::new(),
+            timeout_ms: 5_000,
+            kill_grace_ms: 100,
+            stdout_path: root.join("out.stdout"),
+            stderr_path: root.join("out.stderr"),
+            ledger: Some(ProcessLedgerConfig {
+                path: ledger_path.clone(),
+                owner_op: String::from("op-1"),
+                stage: String::from("demo"),
+                run_id: format!("run-{round}"),
+                kind: ProcessKind::Job,
+            }),
+        };
+        let result = supervisor.run(&spec, &|| false).unwrap();
+        assert_eq!(result.exit_code, Some(0), "round {round}: {result:?}");
+        let pid = fs::read_to_string(&pid_file).unwrap().trim().to_owned();
+        let seen = fs::read_to_string(&snapshot).unwrap();
+        assert!(
+            seen.lines().any(
+                |line| line.contains("\"started\"") && line.contains(&format!("\"pid\":{pid}"))
+            ),
+            "round {round}: program ran before its started record was durable: {seen}"
+        );
+    }
+}
