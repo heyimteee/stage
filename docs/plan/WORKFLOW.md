@@ -30,7 +30,9 @@ found last, and self-reports that the gate then contradicted.
 The dev machine overheats under sustained full load. Implementers run every build and targeted
 test through `dev/cargo-quiet.sh <cargo args>`, which waits while a full gate runs or the thermal
 watch reports warn/critical, then runs cargo at `nice -n 19` with `CARGO_BUILD_JOBS=2`; full gates run under `systemd-run --user --scope -p
-CPUQuota=200%`, one heavy job at a time. Never generate artificial CPU load (busy loops, burners)
+CPUQuota=200%`, one heavy job at a time. Both are enforced machine-wide by `flock`: a second
+`dev/gate.sh` waits for the running one, and `dev/cargo-quiet.sh` runs one cargo command at a time
+across all worktrees. Implementers whose proof is a CI job don't run the full gate at all. Never generate artificial CPU load (busy loops, burners)
 to reproduce a race: loop the single test, reason about the interleaving, and add a deterministic
 test that forces it; the lead's capped `--stress` gate is the only load test. Tests run with a
 TMPDIR whose ancestors satisfy the private-dir invariant (the gate refuses otherwise).
