@@ -77,6 +77,28 @@ impl ScrubCarry {
     }
 }
 
+/// Class of a leak found by the output verifier. Never carries the matching text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeakClass {
+    KnownSecret,
+    HomePath,
+    Account,
+    Hostname,
+    HostKey,
+}
+
+impl LeakClass {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::KnownSecret => "known_secret",
+            Self::HomePath => "home_path",
+            Self::Account => "account",
+            Self::Hostname => "hostname",
+            Self::HostKey => "host_key",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Redactor {
     home_paths: Vec<String>,
@@ -411,6 +433,28 @@ fn replace_word(text: &str, word: &str, replacement: &str) -> (String, u64) {
     }
     out.push_str(&text[copied..]);
     (out, found)
+}
+
+/// True when `word` occurs in `text` with the same boundaries `replace_word` uses.
+fn contains_word(text: &str, word: &str) -> bool {
+    let (Some(first), Some(last)) = (word.chars().next(), word.chars().next_back()) else {
+        return false;
+    };
+    let (hay, needle) = (text.as_bytes(), word.as_bytes());
+    let mut index = 0;
+    while index + needle.len() <= hay.len() {
+        let end = index + needle.len();
+        if text.is_char_boundary(index)
+            && text.is_char_boundary(end)
+            && hay[index..end].eq_ignore_ascii_case(needle)
+            && is_word_char(text[..index].chars().next_back()) != is_word_char(Some(first))
+            && is_word_char(text[end..].chars().next()) != is_word_char(Some(last))
+        {
+            return true;
+        }
+        index += 1;
+    }
+    false
 }
 
 fn sensitive_key(key: &str) -> bool {
@@ -972,6 +1016,52 @@ impl Redactor {
             .iter()
             .map(|needle| needle.len())
             .fold(0, usize::max)
+    }
+
+    /// Literal needles of the output leak gate, with their class: known secrets and home
+    /// paths. Account names and hostnames are word needles ([`Redactor::find_word_leak`]).
+    pub fn leak_literals(&self) -> Vec<(LeakClass, &str)> {
+        self.known_secrets
+            .iter()
+            .map(|secret| (LeakClass::KnownSecret, secret.as_str()))
+            .chain(
+                self.home_paths
+                    .iter()
+                    .map(|home| (LeakClass::HomePath, home.as_str())),
+            )
+            .collect()
+    }
+
+    /// First configured account name or hostname that occurs in `text` under the same
+    /// word-boundary, ASCII-case-insensitive rule the redactor itself applies. This is the
+    /// verifier's independent view of what `scrub_str` must already have removed.
+    pub fn find_word_leak(&self, text: &str) -> Option<LeakClass> {
+        if self.users.iter().any(|user| contains_word(text, user)) {
+            return Some(LeakClass::Account);
+        }
+        if self.hosts.iter().any(|host| contains_word(text, host)) {
+            return Some(LeakClass::Hostname);
+        }
+        None
+    }
+
+    /// Longest needle of the whole leak gate (literals, account names, hostnames), in bytes.
+    pub fn max_leak_needle_len(&self) -> usize {
+        self.leak_literals()
+            .iter()
+            .map(|(_, needle)| needle.len())
+            .chain(self.users.iter().map(String::len))
+            .chain(self.hosts.iter().map(String::len))
+            .fold(0, usize::max)
+    }
+
+    /// True when the gate has no identity at all to look for (an identity-less redactor must
+    /// never be mistaken for a clean scan).
+    pub fn has_leak_needles(&self) -> bool {
+        !(self.known_secrets.is_empty()
+            && self.home_paths.is_empty()
+            && self.users.is_empty()
+            && self.hosts.is_empty())
     }
 
     pub fn scrub_str(&self, text: &str) -> String {

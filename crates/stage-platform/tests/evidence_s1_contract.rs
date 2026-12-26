@@ -1,0 +1,522 @@
+//! Evidence contract S1 (docs/plan/areas/evidence-contract.md §4.4, §4.5, §5.3): the evidence
+//! mutation lock, the no-follow rule for control paths, and the output leak gate that scans
+//! the uncompressed entries and member names of an export. Every test here is red against the
+//! code before S1.
+#[cfg(test)]
+mod tests {
+    use serde_json::Value;
+    use stage_core::error::{
+        CleanupReport, ErrorCode, PartialState, RunContext, StageError,
+    };
+    use stage_core::evidence_v2::{
+        format_timestamp, ArtifactPrivacy, ArtifactWriteOptions, AttemptRecord, BackendIdentity,
+        CleanupRecord, EvidenceFingerprint, FingerprintExtensions, Provenance, RunRecord,
+        RunResult, Selection, TestResult, TestStatus, Verdict,
+    };
+    use stage_core::mode::{
+        BuiltinModeContract, EnvironmentMetadata, HostFacts, ModeContract, ModeFacts, ModeId,
+        SipPosture,
+    };
+    use stage_core::observe::{Observation, ObservationSource};
+    use stage_core::redact::Redactor;
+    use stage_platform::evidence_archive::{read_tar_gz, write_export_file, ExportOptions};
+    use stage_platform::evidence_ops::{
+        pin_evidence, prune_evidence, safe_user_scope_fixes, PruneOptions,
+    };
+    use std::fs;
+    use std::os::unix::fs::{symlink, DirBuilderExt, PermissionsExt};
+    use std::path::{Path, PathBuf};
+    use std::time::{Duration, Instant};
+
+    const NOW: u64 = 1_790_500_000;
+    const HOST_KEY: &str = "HK-cnry-1234abcd";
+
+    struct Tmp {
+        path: PathBuf,
+        _guard: stage_test_support::ShortTempRoot,
+    }
+
+    impl Tmp {
+        fn new() -> Self {
+            let guard = stage_test_support::short_temp_root().unwrap();
+            Self {
+                path: guard.path().to_path_buf(),
+                _guard: guard,
+            }
+        }
+    }
+
+    impl std::ops::Deref for Tmp {
+        type Target = Path;
+        fn deref(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    fn make_writable(path: &Path) {
+        let Ok(meta) = fs::symlink_metadata(path) else {
+            return;
+        };
+        if meta.file_type().is_symlink() {
+            return;
+        }
+        let mode = if meta.is_dir() { 0o700 } else { 0o600 };
+        let _ignored = fs::set_permissions(path, fs::Permissions::from_mode(mode));
+        if meta.is_dir() {
+            if let Ok(entries) = fs::read_dir(path) {
+                for entry in entries.flatten() {
+                    make_writable(&entry.path());
+                }
+            }
+        }
+    }
+
+    impl Drop for Tmp {
+        fn drop(&mut self) {
+            make_writable(&self.path);
+        }
+    }
+
+    fn redactor() -> Redactor {
+        Redactor::for_single_user("local-user", "/tmp/local-home")
+            .expect("redactor")
+            .with_hostnames(vec![String::from("build-host-01")])
+    }
+
+    fn metadata(run_id: &str) -> stage_core::mode::ModeMetadata {
+        let contract = BuiltinModeContract::new(ModeId::Twin);
+        let facts = HostFacts {
+            sip_posture: Observation::observed(
+                SipPosture::Full,
+                ObservationSource::HostProbe,
+                1_790_000_000,
+            ),
+            ..HostFacts::default()
+        }
+        .with_mode_facts(
+            ModeId::Twin,
+            ModeFacts {
+                enabled: Observation::observed(true, ObservationSource::HostProbe, 1_790_000_000),
+                consent_valid: Observation::unprobed(),
+                login_safe_validated: Observation::unprobed(),
+            },
+        );
+        let observation = contract.probe(&facts);
+        let ctx = RunContext::new(run_id, "stage.test");
+        let environment = EnvironmentMetadata::for_run(run_id, "en_US.UTF-8", "UTC", "US");
+        contract.metadata(&ctx, &observation, &environment).unwrap()
+    }
+
+    fn make_dir(path: &Path) {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(path)
+            .unwrap();
+    }
+
+    /// A sealed Twin bundle whose fingerprint holds `HOST_KEY` and, when `visual` is given, one
+    /// screenshot with exactly those bytes.
+    fn make_bundle(root: &Path, run_id: &str, created: u64, visual: Option<&[u8]>) -> PathBuf {
+        let staging = stage_core::evidence_v2::staging_path(root, run_id);
+        for dir in [
+            staging.clone(),
+            staging.join("artifacts"),
+            staging.join("screenshots"),
+            staging.join("logs"),
+            staging.join("logs/tests"),
+            root.join("runs").join("twin"),
+        ] {
+            make_dir(&dir);
+        }
+        let run = RunRecord::new(
+            run_id,
+            "demo",
+            "smoke",
+            ModeId::Twin,
+            created,
+            Selection::default(),
+        );
+        let writer = stage_core::evidence_v2::BundleWriter::create(
+            root,
+            run_id,
+            ModeId::Twin,
+            &run,
+            &Redactor::for_single_user("other-user", "/tmp/other-home").expect("redactor"),
+        )
+        .unwrap();
+        let provenance = Provenance::new(run_id, "0.1.0", "sha256:manifest", None, None);
+        let fingerprint = EvidenceFingerprint::new(
+            metadata(run_id),
+            FingerprintExtensions {
+                backend: BackendIdentity::unknown(),
+                os: Observation::unprobed(),
+                display_identity: Value::String(String::from("virtual")),
+                host_key: Observation::observed(
+                    String::from(HOST_KEY),
+                    ObservationSource::HostProbe,
+                    1_790_000_000,
+                ),
+                sip: Observation::unprobed(),
+            },
+        );
+        writer.write_provenance(&provenance).unwrap();
+        writer.write_fingerprint(&fingerprint).unwrap();
+        writer
+            .write_text("logs/tests/smoke.stdout.log", "plain log line\n")
+            .unwrap();
+        let mut artifact_ids = Vec::new();
+        if let Some(bytes) = visual {
+            let record = writer
+                .add_visual_artifact(
+                    Some("smoke"),
+                    Some(1),
+                    "screenshot",
+                    "png",
+                    "image/png",
+                    bytes,
+                )
+                .unwrap();
+            artifact_ids.push(record.artifact_id);
+        }
+        let public = writer
+            .add_artifact(
+                Some("smoke"),
+                Some(1),
+                Some("reports/out.txt"),
+                "out.txt",
+                "text/plain",
+                ArtifactPrivacy::Public,
+                b"artifact body\n".as_slice(),
+                ArtifactWriteOptions::default(),
+            )
+            .unwrap();
+        artifact_ids.push(public.artifact_id);
+        let cleanup = CleanupReport::not_required();
+        let test = TestResult {
+            test_id: String::from("smoke"),
+            name: String::from("smoke"),
+            adapter: String::from("shell"),
+            status: TestStatus::Pass,
+            exit_code: Some(0),
+            signal: None,
+            started_at: format_timestamp(created),
+            ended_at: format_timestamp(created + 1),
+            duration_ms: 10,
+            requirements: Vec::new(),
+            capability_results: Vec::new(),
+            attempts: vec![AttemptRecord {
+                attempt: 1,
+                status: TestStatus::Pass,
+                exit_code: Some(0),
+                signal: None,
+                duration_ms: 10,
+                timed_out: false,
+                cancelled: false,
+                artifact_ids: artifact_ids.clone(),
+                errors: Vec::new(),
+                log_refs: vec![String::from("logs/tests/smoke.stdout.log")],
+            }],
+            flake: false,
+            passed_after_retry: false,
+            measurement_ids: Vec::new(),
+            artifact_ids,
+            log_refs: vec![String::from("logs/tests/smoke.stdout.log")],
+            skipped_reason: None,
+        };
+        let verdict = Verdict::new(
+            &run,
+            RunResult::Pass,
+            metadata(run_id),
+            cleanup.clone(),
+            PartialState::none(),
+        )
+        .with_tests(vec![test]);
+        writer
+            .seal(
+                &run,
+                &verdict,
+                &provenance,
+                &fingerprint,
+                &CleanupRecord::new(run_id, cleanup),
+            )
+            .unwrap()
+            .path
+    }
+
+    /// An outside directory a symlink will point at, with canaries and a non-default mode so a
+    /// chmod-then-delete through the link is detectable.
+    fn outside_with_canaries() -> Tmp {
+        let outside = Tmp::new();
+        fs::write(outside.join("canary.txt"), b"keep me").unwrap();
+        make_dir(&outside.join("sub"));
+        fs::write(outside.join("sub/deep.txt"), b"keep me too").unwrap();
+        fs::set_permissions(&outside.path, fs::Permissions::from_mode(0o750)).unwrap();
+        outside
+    }
+
+    fn assert_canaries_intact(outside: &Path) {
+        assert_eq!(fs::read(outside.join("canary.txt")).unwrap(), b"keep me");
+        assert_eq!(
+            fs::read(outside.join("sub/deep.txt")).unwrap(),
+            b"keep me too"
+        );
+        let mode = fs::metadata(outside).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o750, "the target's permissions must not be changed");
+    }
+
+    fn assert_unsafe_control_path(error: &StageError) {
+        assert_eq!(error.code, ErrorCode::HostIoError, "{error:?}");
+        assert_eq!(
+            error.details.get("reason").and_then(Value::as_str),
+            Some("unsafe_control_path"),
+            "{error:?}"
+        );
+    }
+
+    // Corpus #61.
+    #[test]
+    fn fix_refuses_a_symlinked_trash_and_deletes_nothing_outside_the_root() {
+        let root = Tmp::new();
+        let outside = outside_with_canaries();
+        symlink(&outside.path, root.join(".trash")).unwrap();
+        let error = safe_user_scope_fixes(&root, NOW).unwrap_err();
+        assert_unsafe_control_path(&error);
+        assert_canaries_intact(&outside);
+    }
+
+    #[test]
+    fn prune_apply_refuses_a_symlinked_trash_and_deletes_nothing_outside_the_root() {
+        let root = Tmp::new();
+        let outside = outside_with_canaries();
+        symlink(&outside.path, root.join(".trash")).unwrap();
+        let options = PruneOptions {
+            dry_run: false,
+            ..PruneOptions::default()
+        };
+        let error = prune_evidence(&root, &options, NOW).unwrap_err();
+        assert_unsafe_control_path(&error);
+        assert_canaries_intact(&outside);
+    }
+
+    #[test]
+    fn fix_refuses_a_symlink_entry_inside_trash_and_never_recurses_through_it() {
+        let root = Tmp::new();
+        let outside = outside_with_canaries();
+        make_dir(&root.join(".trash"));
+        symlink(&outside.path, root.join(".trash/entry")).unwrap();
+        let error = safe_user_scope_fixes(&root, NOW).unwrap_err();
+        assert_unsafe_control_path(&error);
+        assert_canaries_intact(&outside);
+        assert!(
+            fs::symlink_metadata(root.join(".trash/entry")).is_ok(),
+            "the refused entry stays in place"
+        );
+    }
+
+    // Corpus #63 (lock file and pins.json).
+    #[test]
+    fn a_symlinked_lock_file_or_pins_file_is_never_written_through() {
+        let root = Tmp::new();
+        make_bundle(&root, "run-20261114T100000Z-00000001", NOW - 100, None);
+        let outside = Tmp::new();
+        fs::write(outside.join("target"), b"").unwrap();
+        symlink(outside.join("target"), root.join(".evidence.lock")).unwrap();
+        let error = pin_evidence(&root, "run-20261114T100000Z-00000001", "audit", None, NOW)
+            .expect_err("a symlinked lock file must be refused");
+        assert_eq!(error.code, ErrorCode::HostIoError, "{error:?}");
+        assert_eq!(
+            error.details.get("reason").and_then(Value::as_str),
+            Some("unsafe_lock"),
+            "{error:?}"
+        );
+        assert_eq!(fs::read(outside.join("target")).unwrap(), b"");
+        assert!(!root.join("pins.json").exists());
+
+        fs::remove_file(root.join(".evidence.lock")).unwrap();
+        symlink(outside.join("target"), root.join("pins.json")).unwrap();
+        let error = pin_evidence(&root, "run-20261114T100000Z-00000001", "audit", None, NOW)
+            .expect_err("a symlinked pins.json must be refused");
+        assert_unsafe_control_path(&error);
+        assert_eq!(fs::read(outside.join("target")).unwrap(), b"");
+    }
+
+    // Lock: another holder blocks every mutation within the operator budget (daemon.busy) and
+    // nothing is mutated.
+    #[test]
+    fn a_held_evidence_lock_makes_pin_and_prune_fail_busy_without_mutating() {
+        let root = Tmp::new();
+        let id = "run-20261114T100000Z-00000002";
+        let bundle = make_bundle(&root, id, NOW - 100, None);
+        let _held = stage_platform::store::lock_exclusive(&root.join(".evidence.lock")).unwrap();
+
+        let started = Instant::now();
+        let error = pin_evidence(&root, id, "audit", None, NOW).unwrap_err();
+        assert_eq!(error.code, ErrorCode::DaemonBusy, "{error:?}");
+        assert_eq!(
+            error.details.get("reason").and_then(Value::as_str),
+            Some("evidence_lock")
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the wait is bounded"
+        );
+        assert!(!root.join("pins.json").exists());
+
+        let options = PruneOptions {
+            dry_run: false,
+            keep_completed: Some(1),
+            keep_failed: Some(1),
+            max_age_secs: Some(1),
+            ..PruneOptions::default()
+        };
+        let error = prune_evidence(&root, &options, NOW + 10_000).unwrap_err();
+        assert_eq!(error.code, ErrorCode::DaemonBusy, "{error:?}");
+        assert!(bundle.exists(), "a busy prune removes nothing");
+        assert!(!root.join("tombstones.jsonl").exists());
+    }
+
+    // Corpus #65: host_key never leaves in an export, checked on the UNCOMPRESSED entries.
+    #[test]
+    fn export_never_carries_the_host_key_in_any_entry_or_name() {
+        let root = Tmp::new();
+        let id = "run-20261220T100000Z-00000003";
+        make_bundle(&root, id, 1_790_000_000, None);
+        let out = root.join("export.stage-export.tar.gz");
+        write_export_file(&root, id, &out, &ExportOptions::default(), &redactor(), 100).unwrap();
+        let entries = read_tar_gz(&out).unwrap();
+        assert!(!entries.is_empty());
+        let mut saw_fingerprint = false;
+        for (name, bytes) in &entries {
+            assert!(!name.contains(HOST_KEY), "member name {name}");
+            assert!(
+                !String::from_utf8_lossy(bytes).contains(HOST_KEY),
+                "{name} carries the host key"
+            );
+            if name == "bundle/fingerprint.json" {
+                saw_fingerprint = true;
+                let value: Value = serde_json::from_slice(bytes).unwrap();
+                assert_eq!(
+                    value["extensions"]["host_key"]["state"], "unprobed",
+                    "an export has no host key"
+                );
+            }
+        }
+        assert!(saw_fingerprint, "fingerprint.json is part of the export");
+    }
+
+    fn blob_with(needle: &[u8], at: usize, len: usize) -> Vec<u8> {
+        let mut blob = vec![0x41u8; len];
+        blob[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+        blob[at..at + needle.len()].copy_from_slice(needle);
+        blob
+    }
+
+    fn utf16le(text: &str) -> Vec<u8> {
+        text.encode_utf16().flat_map(u16::to_le_bytes).collect()
+    }
+
+    fn export_visual(blob: &[u8]) -> (Tmp, PathBuf, Result<Value, StageError>) {
+        let root = Tmp::new();
+        let id = "run-20261220T100000Z-00000004";
+        make_bundle(&root, id, 1_790_000_000, Some(blob));
+        let out = root.join("export.stage-export.tar.gz");
+        let options = ExportOptions {
+            include_visual: true,
+            ..ExportOptions::default()
+        };
+        let result = write_export_file(&root, id, &out, &options, &redactor(), 100);
+        (root, out, result)
+    }
+
+    fn assert_gate_failure(error: &StageError, class: &str, needle: &str) {
+        assert_eq!(
+            error.code,
+            ErrorCode::HarnessEvidenceRedactionFailed,
+            "{error:?}"
+        );
+        assert_eq!(
+            error.details.get("reason").and_then(Value::as_str),
+            Some("canary_detected")
+        );
+        assert_eq!(
+            error.details.get("class").and_then(Value::as_str),
+            Some(class)
+        );
+        let rendered = format!("{error:?}");
+        assert!(
+            !rendered.contains(needle),
+            "the failure must never carry the needle"
+        );
+    }
+
+    // Corpus #65, §5.3: binary visuals stream raw (no text redaction), so the gate is the only
+    // thing between a literal identity and the archive.
+    #[test]
+    fn the_leak_gate_stops_identity_literals_in_raw_streams() {
+        let cases: [(&str, &[u8], &str); 5] = [
+            ("home_path", b"/tmp/local-home/secret", "/tmp/local-home"),
+            ("account", b" local-user ", "local-user"),
+            ("hostname", b"-build-host-01.", "build-host-01"),
+            ("host_key", HOST_KEY.as_bytes(), HOST_KEY),
+            ("account", b"LOCAL-USER", "LOCAL-USER"),
+        ];
+        for (class, needle, shown) in cases {
+            let (root, out, result) = export_visual(&blob_with(needle, 100, 4096));
+            let error = result.expect_err(&format!("{class} must fail the gate"));
+            assert_gate_failure(&error, class, shown);
+            assert!(!out.exists(), "no archive is published on a leak");
+            let leftovers: Vec<_> = fs::read_dir(&*root)
+                .unwrap()
+                .flatten()
+                .filter(|entry| entry.file_name().to_string_lossy().contains(".tmp-"))
+                .collect();
+            assert!(leftovers.is_empty(), "no temp file is left behind");
+        }
+    }
+
+    #[test]
+    fn the_leak_gate_sees_a_needle_split_across_the_read_chunk_boundary() {
+        let needle = b"/tmp/local-home/x";
+        let (_root, out, result) = export_visual(&blob_with(needle, 64 * 1024 - 5, 200_000));
+        let error = result.expect_err("a straddling needle must fail the gate");
+        assert_gate_failure(&error, "home_path", "/tmp/local-home");
+        assert!(!out.exists());
+    }
+
+    #[test]
+    fn the_leak_gate_sees_utf16_and_percent_and_unicode_escaped_literals() {
+        let encoded: [Vec<u8>; 3] = [
+            utf16le("/tmp/local-home/x"),
+            b"%2Ftmp%2Flocal-home%2Fx".to_vec(),
+            b"\\u002f\\u0074\\u006d\\u0070\\u002f\\u006c\\u006f\\u0063\\u0061\\u006c\\u002d\\u0068\\u006f\\u006d\\u0065"
+                .to_vec(),
+        ];
+        for needle in encoded {
+            let (_root, out, result) = export_visual(&blob_with(&needle, 300, 4096));
+            let error = result.expect_err("an encoded literal must fail the gate");
+            assert_gate_failure(&error, "home_path", "/tmp/local-home");
+            assert!(!out.exists());
+        }
+    }
+
+    #[test]
+    fn a_clean_visual_export_and_the_default_export_still_pass_the_gate() {
+        let (root, out, result) = export_visual(&blob_with(b"harmless", 100, 4096));
+        result.expect("a clean export passes");
+        assert!(out.exists());
+        let entries = read_tar_gz(&out).unwrap();
+        assert!(entries.iter().any(|(name, _)| name.starts_with("bundle/screenshots/")));
+        let out2 = root.join("default.stage-export.tar.gz");
+        write_export_file(
+            &root,
+            "run-20261220T100000Z-00000004",
+            &out2,
+            &ExportOptions::default(),
+            &redactor(),
+            100,
+        )
+        .unwrap();
+        assert!(out2.exists());
+    }
+}
