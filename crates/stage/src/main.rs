@@ -1253,6 +1253,7 @@ fn command_failure_envelope(cli: &Cli, error: &anyhow::Error) -> ErrorEnvelope {
 }
 
 fn main() {
+    stage_engine::spawn_gate::dispatch_if_gate_invocation();
     let args: Vec<String> = std::env::args().collect();
     let json_requested = args.iter().any(|arg| arg == "--json");
     let ndjson_requested = args.iter().any(|arg| arg == "--ndjson");
@@ -2088,7 +2089,11 @@ fn real_main(cli: &Cli) -> Result<i32> {
                 let plan = plan_helper_op(helper_op, loaded_approval.as_ref(), now_unix)?;
                 let v = serde_json::to_value(&plan)?;
                 out(cli, &v, || {
-                    format!("{}\nargv: {}", plan.summary, plan.argv.join(" "))
+                    format!(
+                        "{}\nargv: {}",
+                        plan.summary,
+                        stage_core::shellquote::quote_argv(&plan.argv)
+                    )
                 });
                 Ok(0)
             }
@@ -2915,7 +2920,7 @@ mod peer_tests {
                 return;
             };
             let mut buffer = [0u8; 64];
-            let read = stream.read(&mut buffer).unwrap_or(0);
+            let read = stage_core::io_retry::read(&mut stream, &mut buffer).unwrap_or(0);
             server_received
                 .lock()
                 .unwrap()

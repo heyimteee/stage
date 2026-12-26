@@ -112,7 +112,12 @@ fn ensure_private_dir_class(path: &Path, class: DurableWriteClass) -> Result<(),
 /// Re-validate an existing private directory and its full ancestor chain without creating,
 /// chmodding or observing anything. Used immediately before security-sensitive binds/writes.
 pub fn verify_private_dir(path: &Path) -> Result<(), StageError> {
-    walk_private_dir(path, DurableWriteClass::Authoritative, false)
+    walk_private_dir(
+        path,
+        DurableWriteClass::Authoritative,
+        false,
+        FinalCheck::Owner(None),
+    )
 }
 
 #[cfg(unix)]
@@ -262,7 +267,17 @@ fn open_component_error(
 
 #[cfg(unix)]
 fn ensure_private_dir_inner(path: &Path, class: DurableWriteClass) -> Result<(), StageError> {
-    walk_private_dir(path, class, true)
+    walk_private_dir(path, class, true, FinalCheck::Owner(None))
+}
+
+/// How the last component of a walk is judged.
+#[cfg(unix)]
+#[derive(Clone, Copy)]
+enum FinalCheck {
+    /// A private 0700 directory owned by this uid (default: the effective uid).
+    Owner(Option<u32>),
+    /// Only the ancestor invariant: the path is the parent of something about to be created.
+    Ancestor,
 }
 
 #[cfg(unix)]
@@ -270,6 +285,7 @@ fn walk_private_dir(
     path: &Path,
     class: DurableWriteClass,
     create_missing: bool,
+    final_check: FinalCheck,
 ) -> Result<(), StageError> {
     use nix::fcntl::OFlag;
     use nix::sys::stat::{mkdirat, Mode};
@@ -283,6 +299,10 @@ fn walk_private_dir(
             .map_err(|error| private_dir_io(path, path, "resolve current directory", error))?
             .join(path)
     };
+    // macOS keeps `/var`, `/tmp` and `/etc` as root-owned symlinks into `/private`: resolve
+    // exactly those trusted ancestor symlinks, then walk the real path with no-follow opens.
+    let absolute = resolve_trusted_ancestor_symlinks(&absolute, &lstat_entry)
+        .map_err(|violation| private_dir_violation(path, path, violation))?;
     let mut names: Vec<OsString> = Vec::new();
     let mut prefixes: Vec<PathBuf> = Vec::new();
     let mut current = PathBuf::new();
@@ -386,8 +406,12 @@ fn walk_private_dir(
         let metadata = child
             .metadata()
             .map_err(|error| private_dir_io(path, component, "stat directory", error))?;
-        if created || is_final {
-            validate_private_dir(path, component, &metadata, euid)?;
+        if created || (is_final && !matches!(final_check, FinalCheck::Ancestor)) {
+            let owner = match final_check {
+                FinalCheck::Owner(Some(uid)) => uid,
+                _ => euid,
+            };
+            validate_private_dir(path, component, &metadata, owner)?;
         } else {
             validate_private_ancestor(path, component, &metadata, euid)?;
         }
@@ -445,6 +469,11 @@ fn ensure_private_dir_inner(path: &Path, class: DurableWriteClass) -> Result<(),
 
 /// Create a private 0700 directory and verify it is a real directory owned by `expected_uid`
 /// with no group/other access. Existing paths are validated without chmodding.
+///
+/// This is for SHARED directories: losing the create race to another process that made the same
+/// directory is fine, so an existing directory (or the EEXIST winner) is validated and ADOPTED.
+/// Callers that need a directory nobody else created must use
+/// `secure_fs::create_fresh_private_dir`, which is exclusive and never adopts.
 pub fn create_private_dir_checked(path: &Path, expected_uid: u32) -> Result<(), StageError> {
     durable::tag(
         "store.create_private_dir_checked",
@@ -453,41 +482,119 @@ pub fn create_private_dir_checked(path: &Path, expected_uid: u32) -> Result<(), 
     )
 }
 
-/// Check that an existing path is a real (non-symlink) directory with mode 0700 owned by
-/// `expected_uid`, without chmodding it.
-fn validate_existing_checked_dir(path: &Path, expected_uid: u32) -> Result<(), StageError> {
-    let metadata = std::fs::symlink_metadata(path)
-        .map_err(|error| io_error("stat private directory", error))?;
-    if metadata.file_type().is_symlink() || !metadata.is_dir() {
-        return Err(io_error(
-            "create checked private directory",
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("'{}' is not a real directory", path.display()),
-            ),
-        ));
-    }
+/// Validate an existing path through file descriptors: no-follow open of every component,
+/// fstat owner + private mode on the final directory, and the ancestor invariant on every
+/// ancestor. Never chmods.
+fn verify_checked_dir(path: &Path, expected_uid: u32) -> Result<(), StageError> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        if metadata.uid() != expected_uid || metadata.permissions().mode() & 0o777 != 0o700 {
-            return Err(io_error(
-                "checked private directory ownership/mode",
-                std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    format!(
-                        "'{}' must be mode 0700 owned by uid {expected_uid} (found {:o} uid {})",
-                        path.display(),
-                        metadata.permissions().mode() & 0o777,
-                        metadata.uid()
-                    ),
-                ),
-            ));
-        }
+        walk_private_dir(
+            path,
+            DurableWriteClass::Authoritative,
+            false,
+            FinalCheck::Owner(Some(expected_uid)),
+        )
     }
     #[cfg(not(unix))]
-    let _ = expected_uid;
-    Ok(())
+    {
+        let _ = expected_uid;
+        if path.is_dir() {
+            Ok(())
+        } else {
+            Err(private_dir_violation(path, path, "is not a directory"))
+        }
+    }
+}
+
+/// Create `name` EXCLUSIVELY under the already-verified `parent` fd (mode 0700, no adoption).
+/// Returns `false` when anything already exists at the name; the caller refuses.
+#[cfg(unix)]
+pub fn create_private_dir_exclusive_at(
+    parent: &std::os::fd::OwnedFd,
+    name: &std::ffi::OsStr,
+    display: &Path,
+) -> Result<bool, StageError> {
+    durable::tag(
+        "store.create_private_dir_exclusive_at",
+        DurableWriteClass::Authoritative,
+        create_private_dir_exclusive_at_inner(parent, name, display),
+    )
+}
+
+#[cfg(unix)]
+fn create_private_dir_exclusive_at_inner(
+    parent: &std::os::fd::OwnedFd,
+    name: &std::ffi::OsStr,
+    display: &Path,
+) -> Result<bool, StageError> {
+    use nix::sys::stat::{mkdirat, Mode};
+    match mkdirat(parent, name, Mode::from_bits_truncate(0o700)) {
+        Ok(()) => {}
+        Err(nix::errno::Errno::EEXIST) => return Ok(false),
+        Err(error) => {
+            return Err(private_dir_io(
+                display,
+                display,
+                "create directory",
+                std::io::Error::from(error),
+            ))
+        }
+    }
+    let Some(child) =
+        open_existing_component(parent_file(parent)?.as_ref(), name, display, display)?
+    else {
+        return Err(private_dir_io(
+            display,
+            display,
+            "open created directory",
+            std::io::Error::from_raw_os_error(nix::libc::ENOENT),
+        ));
+    };
+    nix::sys::stat::fchmod(&child, Mode::from_bits_truncate(0o700)).map_err(|error| {
+        private_dir_io(
+            display,
+            display,
+            "set private directory mode",
+            std::io::Error::from(error),
+        )
+    })?;
+    nix::unistd::fsync(parent)
+        .map_err(|error| io_error("sync directory", std::io::Error::from(error)))?;
+    durable::observe(
+        "store.create_private_dir_exclusive_at",
+        DurableWriteClass::Authoritative,
+    )
+    .map_err(|error| io_error("create exclusive private directory", error))?;
+    Ok(true)
+}
+
+#[cfg(unix)]
+fn parent_file(parent: &std::os::fd::OwnedFd) -> Result<Box<File>, StageError> {
+    parent
+        .try_clone()
+        .map(|fd| Box::new(File::from(fd)))
+        .map_err(|error| io_error("duplicate parent directory fd", error))
+}
+
+/// Check that `parent` is a real directory whose whole chain satisfies the ancestor invariant.
+pub(crate) fn verify_creatable_parent(parent: &Path) -> Result<(), StageError> {
+    #[cfg(unix)]
+    {
+        if parent.as_os_str().is_empty() {
+            return Ok(());
+        }
+        walk_private_dir(
+            parent,
+            DurableWriteClass::Authoritative,
+            false,
+            FinalCheck::Ancestor,
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = parent;
+        Ok(())
+    }
 }
 
 /// `create` is the directory-creation step; tests substitute one that loses a race.
@@ -497,7 +604,7 @@ fn create_private_dir_checked_inner(
     create: impl FnOnce(&Path) -> std::io::Result<()>,
 ) -> Result<(), StageError> {
     match std::fs::symlink_metadata(path) {
-        Ok(_) => validate_existing_checked_dir(path, expected_uid),
+        Ok(_) => verify_checked_dir(path, expected_uid),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             let parent = path.parent().ok_or_else(|| {
                 io_error(
@@ -505,12 +612,15 @@ fn create_private_dir_checked_inner(
                     std::io::Error::new(std::io::ErrorKind::InvalidInput, "path has no parent"),
                 )
             })?;
+            // The ancestor invariant must hold before anything is created, exactly as on the
+            // existing-directory branch.
+            verify_creatable_parent(parent)?;
             match create(path) {
                 Ok(()) => {}
                 // Another process created it after our existence check: validate what it
                 // made (no-follow, owner, mode) and carry on.
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                    return validate_existing_checked_dir(path, expected_uid);
+                    return verify_checked_dir(path, expected_uid);
                 }
                 Err(error) => return Err(io_error("create private directory", error)),
             }
@@ -1530,6 +1640,204 @@ fn open_lock_file_inner(path: &Path) -> Result<File, StageError> {
     }
 }
 
+/// Most ancestor symlinks followed while resolving one path.
+const MAX_ANCESTOR_SYMLINK_HOPS: usize = 8;
+
+/// What the ancestor resolver needs to know about one path (an `lstat`, never followed).
+#[cfg(unix)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AncestorEntry {
+    Directory { uid: u32, mode: u32 },
+    Symlink { uid: u32, target: PathBuf },
+    Other,
+}
+
+#[cfg(unix)]
+fn lstat_entry(path: &Path) -> Option<AncestorEntry> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let Ok(metadata) = fs::symlink_metadata(path) else {
+        return None;
+    };
+    if metadata.file_type().is_symlink() {
+        let Ok(target) = fs::read_link(path) else {
+            return None;
+        };
+        Some(AncestorEntry::Symlink {
+            uid: metadata.uid(),
+            target,
+        })
+    } else if metadata.is_dir() {
+        Some(AncestorEntry::Directory {
+            uid: metadata.uid(),
+            mode: metadata.permissions().mode(),
+        })
+    } else {
+        Some(AncestorEntry::Other)
+    }
+}
+
+/// Pure decision: an ancestor symlink may be followed only when the symlink is owned by root and
+/// the directory containing it is a root-owned directory that is not group/other-writable
+/// (sticky does not qualify), so no other user could have planted or replaced it.
+#[cfg(unix)]
+fn trusted_ancestor_symlink(link_uid: u32, container_uid: u32, container_mode: u32) -> bool {
+    link_uid == 0 && container_uid == 0 && container_mode & 0o022 == 0
+}
+
+/// Replace trusted ancestor symlinks (all but the final component) by their targets, up to
+/// `MAX_ANCESTOR_SYMLINK_HOPS`. Any other symlink, or a symlink in a writable or sticky
+/// directory, is left in place for the no-follow walk to refuse. The final component is never
+/// followed.
+#[cfg(unix)]
+fn resolve_trusted_ancestor_symlinks(
+    path: &Path,
+    lookup: &dyn Fn(&Path) -> Option<AncestorEntry>,
+) -> Result<PathBuf, String> {
+    use std::path::Component;
+    let mut current = path.to_path_buf();
+    let mut hops = 0;
+    'restart: loop {
+        let components: Vec<Component<'_>> = current.components().collect();
+        let mut resolved = PathBuf::new();
+        for (index, component) in components.iter().enumerate() {
+            let is_final = index + 1 == components.len();
+            match component {
+                Component::RootDir => resolved.push("/"),
+                Component::Normal(name) => {
+                    let candidate = resolved.join(name);
+                    if !is_final {
+                        if let Some(AncestorEntry::Symlink { uid, target }) = lookup(&candidate) {
+                            let trusted = matches!(
+                                lookup(&resolved),
+                                Some(AncestorEntry::Directory { uid: container_uid, mode })
+                                    if trusted_ancestor_symlink(uid, container_uid, mode)
+                            );
+                            if !trusted {
+                                // Left for the no-follow walk, which refuses it.
+                                resolved = candidate;
+                                continue;
+                            }
+                            hops += 1;
+                            if hops > MAX_ANCESTOR_SYMLINK_HOPS {
+                                return Err(format!(
+                                    "more than {MAX_ANCESTOR_SYMLINK_HOPS} ancestor symlinks (loop?) at '{}'",
+                                    candidate.display()
+                                ));
+                            }
+                            let mut next = if target.is_absolute() {
+                                target
+                            } else {
+                                resolved.join(target)
+                            };
+                            for rest in &components[index + 1..] {
+                                next.push(rest.as_os_str());
+                            }
+                            current = next;
+                            continue 'restart;
+                        }
+                    }
+                    resolved = candidate;
+                }
+                other => resolved.push(other.as_os_str()),
+            }
+        }
+        return Ok(current);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod ancestor_symlink_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn dir(uid: u32, mode: u32) -> AncestorEntry {
+        AncestorEntry::Directory { uid, mode }
+    }
+
+    fn link(uid: u32, target: &str) -> AncestorEntry {
+        AncestorEntry::Symlink {
+            uid,
+            target: PathBuf::from(target),
+        }
+    }
+
+    fn resolve(entries: &[(&str, AncestorEntry)], path: &str) -> Result<PathBuf, String> {
+        let map: BTreeMap<PathBuf, AncestorEntry> = entries
+            .iter()
+            .map(|(name, entry)| (PathBuf::from(name), entry.clone()))
+            .collect();
+        resolve_trusted_ancestor_symlinks(Path::new(path), &|candidate| map.get(candidate).cloned())
+    }
+
+    #[test]
+    fn root_symlink_in_a_root_dir_is_followed_like_macos_var() {
+        let entries = [
+            ("/", dir(0, 0o755)),
+            ("/var", link(0, "private/var")),
+            ("/private", dir(0, 0o755)),
+        ];
+        assert_eq!(
+            resolve(&entries, "/var/folders/T/stage").unwrap(),
+            PathBuf::from("/private/var/folders/T/stage")
+        );
+    }
+
+    #[test]
+    fn symlinks_in_writable_or_sticky_dirs_or_owned_by_others_are_not_followed() {
+        for (name, entries) in [
+            (
+                "sticky 1777 container",
+                vec![("/", dir(0, 0o1777)), ("/var", link(0, "private/var"))],
+            ),
+            (
+                "group-writable container",
+                vec![("/", dir(0, 0o775)), ("/var", link(0, "private/var"))],
+            ),
+            (
+                "user-owned container",
+                vec![("/", dir(501, 0o755)), ("/var", link(0, "private/var"))],
+            ),
+            (
+                "user-owned symlink",
+                vec![("/", dir(0, 0o755)), ("/var", link(501, "private/var"))],
+            ),
+        ] {
+            // Unchanged path: the no-follow walk then refuses the symlink component.
+            assert_eq!(
+                resolve(&entries, "/var/x/y").unwrap(),
+                PathBuf::from("/var/x/y"),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_symlink_loop_stops_at_the_hop_limit() {
+        let entries = [
+            ("/", dir(0, 0o755)),
+            ("/a", link(0, "/b")),
+            ("/b", link(0, "/a")),
+        ];
+        let error = resolve(&entries, "/a/x/y").unwrap_err();
+        assert!(error.contains("ancestor symlinks"), "{error}");
+    }
+
+    #[test]
+    fn the_final_component_is_never_followed() {
+        let entries = [("/", dir(0, 0o755)), ("/var", link(0, "private/var"))];
+        assert_eq!(resolve(&entries, "/var").unwrap(), PathBuf::from("/var"));
+    }
+
+    #[test]
+    fn the_decision_is_pure() {
+        assert!(trusted_ancestor_symlink(0, 0, 0o755));
+        assert!(!trusted_ancestor_symlink(0, 0, 0o1777));
+        assert!(!trusted_ancestor_symlink(0, 0, 0o775));
+        assert!(!trusted_ancestor_symlink(1, 0, 0o755));
+        assert!(!trusted_ancestor_symlink(0, 1, 0o755));
+    }
+}
+
 /// Single workspace durable-primitive allowlist. Every `(path, function)` listed here owns a
 /// durable write (or durable permission/mode transition) and calls the durable observation seam
 /// exactly once. `stage-policy` derives its allowlist from this one list instead of per-crate copies.
@@ -1537,6 +1845,7 @@ fn open_lock_file_inner(path: &Path) -> Result<File, StageError> {
 pub const DURABLE_PRIMITIVES: &[&str] = &[
     "ensure_private_dir_inner",
     "create_private_dir_checked_inner",
+    "create_private_dir_exclusive_at_inner",
     "walk_private_dir",
     "write_atomic_private_inner",
     "write_atomic_private_stream_inner",

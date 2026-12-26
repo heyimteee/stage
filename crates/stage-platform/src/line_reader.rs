@@ -21,7 +21,7 @@ pub fn read_capped_line(
 ) -> Result<CappedLine> {
     output.clear();
     loop {
-        let available = reader.fill_buf()?;
+        let available = stage_core::io_retry::fill_buf(reader)?;
         if available.is_empty() {
             return Ok(if output.is_empty() {
                 CappedLine::Eof

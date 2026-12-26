@@ -383,6 +383,27 @@ fn checked_private_dir_enforces_owner_mode_and_no_symlink() {
 }
 
 #[test]
+fn checked_private_dir_walks_ancestors_for_existing_dirs() {
+    let root = temp_root("checked-ancestors");
+    let uid = stage_platform::unix::current_uid().unwrap();
+    let shared = root.join("shared");
+    let private = shared.join("private");
+    fs::create_dir(&shared).unwrap();
+    fs::create_dir(&private).unwrap();
+    fs::set_permissions(&private, fs::Permissions::from_mode(0o700)).unwrap();
+    // Non-sticky world-writable ancestor: another user could swap `private`.
+    fs::set_permissions(&shared, fs::Permissions::from_mode(0o777)).unwrap();
+    assert!(
+        store::create_private_dir_checked(&private, uid).is_err(),
+        "existing dir under a non-sticky writable ancestor must be refused"
+    );
+    // Sticky is acceptable.
+    fs::set_permissions(&shared, fs::Permissions::from_mode(0o1777)).unwrap();
+    store::create_private_dir_checked(&private, uid).unwrap();
+    cleanup(&root);
+}
+
+#[test]
 fn lock_exclusive_requires_checked_private_parent_and_regular_owner_only_file() {
     use std::os::unix::fs::symlink;
     let root = temp_root("lock-hardening");

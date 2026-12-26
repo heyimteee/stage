@@ -157,8 +157,8 @@ tests:
 
     // The test owns both ends of the release/finished pipes (O_RDWR never blocks), so it can
     // signal and observe the script without ever depending on a peer being alive.
-    let mut release_pipe = open_fifo_rdwr(&release);
-    let mut finished_pipe = open_fifo_rdwr(&finished);
+    let _release_pipe = open_fifo_rdwr(&release);
+    let _finished_pipe = open_fifo_rdwr(&finished);
     let mut child = spawn_staged(&root, &socket);
     watchdog.track_child(child.id());
     let detached = call(
@@ -308,39 +308,27 @@ tests:
         !text.contains("done"),
         "orphaned script completed after restart: {text:?}"
     );
-    // Spec (area 04 §4.9): daemon death does not reap the child's process group and reconcile
-    // never re-executes it. Whether the orphan is still alive is OS-dependent, so the test
-    // pins both branches identically on every platform: alive => release and observe a single
-    // completion; gone => `kill -0` reports ESRCH-equivalent failure.
-    if orphan.is_alive() {
-        release_pipe.write_all(b"release\n").unwrap();
-        let mut done = String::new();
-        BufReader::new(&mut finished_pipe)
-            .read_line(&mut done)
-            .unwrap();
-        assert_eq!(
-            done.trim(),
-            "done",
-            "orphan must signal completion once released"
-        );
-        let after = fs::read_to_string(&counter).unwrap_or_default();
-        assert_eq!(
-            after.lines().filter(|line| *line == "start").count(),
-            1,
-            "released orphan must not cause a second start: {after:?}"
-        );
-        assert_eq!(
-            after.lines().filter(|line| *line == "done").count(),
-            1,
-            "released orphan must complete exactly once: {after:?}"
-        );
-    } else {
-        assert!(
-            !orphan.is_alive(),
-            "orphan pid {} must stay gone once observed gone",
-            orphan.pid
-        );
-    }
+    // Spec (area 04 §4.9): every spawn is in the process ledger and is reaped/verified on
+    // restart. Recovery sweeps ledger-verified (pid + start identity) survivors of the killed
+    // daemon, so the orphaned script must be gone without ever being released, and the
+    // sweep must not have let it finish or start twice.
+    // Recovery runs synchronously before the daemon answers events.list above.
+    let gone = !orphan.is_alive();
+    assert!(
+        gone,
+        "orphan pid {} survived daemon restart; the recovery sweep must terminate it",
+        orphan.pid
+    );
+    let after = fs::read_to_string(&counter).unwrap_or_default();
+    assert!(
+        !after.contains("done"),
+        "reaped orphan must not complete: {after:?}"
+    );
+    assert_eq!(
+        after.lines().filter(|line| *line == "start").count(),
+        1,
+        "reaping must not cause a second start: {after:?}"
+    );
     orphan.settled = true;
     let _ignored = child2.kill();
     let _ignored = child2.wait();

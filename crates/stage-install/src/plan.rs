@@ -585,7 +585,7 @@ pub fn plan_install_with_hashes(
         steps,
         bootstrap_command: format!(
             "sudo {} --config <install-config.json> install-helper",
-            installer_source_text
+            stage_core::shellquote::quote_arg(&installer_source_text)
         ),
     })
 }
@@ -732,7 +732,11 @@ pub fn plan_uninstall(config: &InstallConfig, dry_run: bool) -> Result<InstallPl
         removed_files,
         launchd_labels: vec![config.helper_label.clone()],
         steps,
-        bootstrap_command: format!("sudo {} uninstall-helper", config.installer_path.display()),
+        bootstrap_command: stage_core::shellquote::quote_argv(&[
+            "sudo",
+            &config.installer_path.display().to_string(),
+            "uninstall-helper",
+        ]),
     })
 }
 
@@ -900,7 +904,11 @@ pub fn plan_status(config: &InstallConfig, dry_run: bool) -> Result<InstallPlan,
         removed_files: Vec::new(),
         launchd_labels: vec![config.helper_label.clone()],
         steps,
-        bootstrap_command: format!("sudo {} status", config.installer_path.display()),
+        bootstrap_command: stage_core::shellquote::quote_argv(&[
+            "sudo",
+            &config.installer_path.display().to_string(),
+            "status",
+        ]),
     })
 }
 

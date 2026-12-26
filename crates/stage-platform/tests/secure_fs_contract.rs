@@ -58,6 +58,42 @@ fn private_dirs_reject_existing_fresh_paths_and_symlinked_components() {
 }
 
 #[test]
+fn private_dir_creation_enforces_the_ancestor_invariant_before_creating() {
+    let root = temp_root("create-ancestors");
+    let uid = stage_platform::unix::current_uid().unwrap();
+    let shared = root.join("shared");
+    let state = shared.join("state");
+    std::fs::create_dir(&shared).unwrap();
+    std::fs::create_dir(&state).unwrap();
+    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+    // Group/other-writable and not sticky: another user could swap `state`.
+    std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o777)).unwrap();
+
+    let ensured = state.join("ensured");
+    assert!(secure_fs::ensure_private_dir(&ensured, uid).is_err());
+    assert!(
+        !ensured.exists(),
+        "ensure must not create under an writable ancestor"
+    );
+    let fresh = state.join("fresh");
+    assert!(secure_fs::create_fresh_private_dir(&fresh, uid).is_err());
+    assert!(
+        !fresh.exists(),
+        "create_fresh must not create under an writable ancestor"
+    );
+    let checked = state.join("checked");
+    assert!(stage_platform::store::create_private_dir_checked(&checked, uid).is_err());
+    assert!(
+        !checked.exists(),
+        "checked create must not create under an writable ancestor"
+    );
+
+    std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o700)).unwrap();
+    secure_fs::ensure_private_dir(&ensured, uid).unwrap();
+    cleanup(&root);
+}
+
+#[test]
 fn chown_tree_no_follow_never_follows_symlinks_and_refuses_hardlinks() {
     let root = temp_root("chown");
     let uid = stage_platform::unix::current_uid().unwrap();

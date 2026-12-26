@@ -11,6 +11,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(target_os = "macos")]
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use stage_core::helper::{
@@ -29,6 +30,7 @@ fn binary() -> &'static str {
     env!("CARGO_BIN_EXE_stage-helper")
 }
 
+#[cfg(target_os = "macos")]
 fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -50,6 +52,7 @@ fn cleanup(root: &Path) {
     let _ = std::fs::remove_dir_all(root);
 }
 
+#[cfg(target_os = "macos")]
 fn shell_free_commands(value: &Value) -> Vec<Vec<String>> {
     value["commands"]
         .as_array()
@@ -66,6 +69,7 @@ fn shell_free_commands(value: &Value) -> Vec<Vec<String>> {
         .collect()
 }
 
+#[cfg(target_os = "macos")]
 fn assert_shell_free(commands: &[Vec<String>]) {
     assert!(!commands.is_empty());
     for argv in commands {
@@ -106,6 +110,8 @@ fn uid_below_502_exits_97() {
     assert!(value["error"].as_str().unwrap_or("").contains("below 502"));
 }
 
+// Runs the real binary, which observes the console session through `ioreg` (macOS only).
+#[cfg(target_os = "macos")]
 #[test]
 fn dry_run_remove_account_and_tcc_plan_without_caller_approvals_path() {
     let output = Command::new(binary())
@@ -334,6 +340,8 @@ fn refuses_reserved_account_protected_tcc_console_overrides_and_protected_labels
     );
 }
 
+// Runs the real binary, which observes the console session through `ioreg` (macOS only).
+#[cfg(target_os = "macos")]
 #[test]
 fn plan_alias_renders_verify_and_baseline_ops_shell_free_with_details() {
     let root = temp_root("plan-alias");
@@ -441,6 +449,8 @@ fn plan_alias_renders_verify_and_baseline_ops_shell_free_with_details() {
     cleanup(&root);
 }
 
+// Runs the real binary, which observes the console session through `ioreg` (macOS only).
+#[cfg(target_os = "macos")]
 #[test]
 fn every_planned_helper_argv_round_trips_through_real_helper_parser() {
     use stage_core::helper::{
@@ -603,6 +613,8 @@ fn every_planned_helper_argv_round_trips_through_real_helper_parser() {
 struct FakeHomeResetFs {
     events: std::sync::Arc<Mutex<Vec<String>>>,
     planted_touched: Mutex<Vec<String>>,
+    /// First `ensure_private_dir` reports on `.0`, then parks until `.1` fires.
+    gate: Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
 }
 
 impl FakeHomeResetFs {
@@ -625,6 +637,10 @@ impl FakeHomeResetFs {
 
 impl stage_helper::HomeResetFs for FakeHomeResetFs {
     fn ensure_private_dir(&self, path: &Path, owner_uid: u32) -> anyhow::Result<()> {
+        if let Some((entered, release)) = self.gate.lock().expect("test fixture").take() {
+            entered.send(()).expect("test fixture");
+            release.recv().expect("test fixture");
+        }
         self.record(
             "ensure-private-dir",
             &[
@@ -2234,6 +2250,7 @@ fn home_reset_executor_runs_exact_canonical_order_and_never_touches_planted_old_
     let fs = FakeHomeResetFs {
         events: events.clone(),
         planted_touched: Mutex::new(Vec::new()),
+        gate: Mutex::new(None),
     };
     stage_helper::execute_channel_op_with_fs(&host, &op, &plan, &state_dir, 1_000, &fs)
         .expect("execute reset");
@@ -3032,4 +3049,194 @@ fn home_reset_refuses_any_process_running_with_stage_uid() {
     );
     assert!(fs.events.lock().expect("test fixture").is_empty());
     cleanup(&root);
+}
+
+#[test]
+fn concurrent_home_reset_for_one_account_refuses_the_second_caller() {
+    use stage_core::helper::preview_helper_op_with_context;
+    let root = temp_root("reset-lock-race");
+    let state_dir = root.join("state");
+    stage_platform::store::create_private_dir_checked(
+        &state_dir,
+        stage_platform::unix::current_uid().expect("test fixture"),
+    )
+    .expect("test fixture");
+    let op = HelperOp::ResetHomeFromGolden {
+        account: String::from("stageaccount"),
+        uid: 502,
+        golden_home_tag: String::from("golden-1"),
+    };
+    let plan = preview_helper_op_with_context(op.clone(), 1_000, None, None, &state_dir, None)
+        .expect("plan");
+    let make_host = || {
+        let host = FakeHost::new(true, 0);
+        host.override_command("/bin/ps", "-axo", CommandOutput::succeed("0 /sbin/init\n"));
+        host
+    };
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let first_fs = FakeHomeResetFs::default();
+    *first_fs.gate.lock().expect("test fixture") = Some((entered_tx, release_rx));
+    std::thread::scope(|scope| {
+        // Moved in so a failing assertion drops it and unparks the first thread.
+        let release_tx = release_tx;
+        let first = scope.spawn(|| {
+            let host = make_host();
+            stage_helper::execute_channel_op_with_fs(
+                &host, &op, &plan, &state_dir, 1_000, &first_fs,
+            )
+        });
+        entered_rx.recv().expect("first reset reached the fs");
+        let host = make_host();
+        let second_fs = FakeHomeResetFs::default();
+        let error = stage_helper::execute_channel_op_with_fs(
+            &host, &op, &plan, &state_dir, 1_000, &second_fs,
+        )
+        .expect_err("second reset for the same account must be refused");
+        let failure = error
+            .downcast_ref::<stage_helper::HelperFailure>()
+            .expect("helper failure");
+        assert_eq!(failure.code, stage_core::error::ErrorCode::DaemonBusy);
+        assert!(failure.message.contains("retry"), "{}", failure.message);
+        assert!(
+            second_fs.events.lock().expect("test fixture").is_empty(),
+            "refused caller must not touch the filesystem"
+        );
+        release_tx.send(()).expect("test fixture");
+        first
+            .join()
+            .expect("first thread")
+            .expect("first reset completes");
+        // The lock is released with the first operation: a retry now succeeds.
+        let host = make_host();
+        stage_helper::execute_channel_op_with_fs(
+            &host,
+            &op,
+            &plan,
+            &state_dir,
+            1_000,
+            &FakeHomeResetFs::default(),
+        )
+        .expect("retry after release");
+    });
+}
+
+#[test]
+fn ops_targeting_the_configured_owner_are_refused_whatever_the_console_observation_says() {
+    let root = temp_root("owner-protected");
+    let config = test_config(&root);
+    // The console observation names a third account; the configured owner is uid 1000.
+    let mut host = FakeHost::new(true, 0);
+    host.console = Some((String::from("someoneelse"), 777));
+    let console = stage_helper::HelperHost::console(&host).expect("console");
+    for op in [
+        HelperOp::VerifyStageAccount {
+            account: String::from("ownername"),
+            uid: config.owner_uid,
+        },
+        HelperOp::RemoveStageAccount {
+            account: String::from("ownername"),
+            uid: config.owner_uid,
+        },
+    ] {
+        let error = stage_helper::preflight_stage_target(&op, &config, &host, &console)
+            .expect_err("owner must be protected");
+        let failure = error
+            .downcast_ref::<stage_helper::HelperFailure>()
+            .expect("helper failure");
+        assert_eq!(
+            failure.code,
+            stage_core::error::ErrorCode::PolicyConsoleUserTarget,
+            "{op:?}"
+        );
+    }
+}
+
+/// Without `ioreg` the console session cannot be observed: the real binary refuses instead of
+/// guessing (`/dev/console` is never consulted).
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn real_binary_refuses_when_the_console_session_is_unobserved() {
+    let output = Command::new(binary())
+        .args([
+            "--json",
+            "--dry-run",
+            "remove-account",
+            "--account",
+            "smoke",
+            "--uid",
+            "502",
+        ])
+        .output()
+        .expect("run stage-helper");
+    assert_ne!(output.status.code(), Some(0));
+    let value: Value = serde_json::from_slice(&output.stdout).expect("json output");
+    assert_eq!(value["ok"], false);
+}
+
+#[test]
+fn a_busy_account_lock_refuses_before_the_approval_is_consumed() {
+    let root = temp_root("busy-approval");
+    let config = test_config(&root);
+    let host = FakeHost::new(true, 0);
+    host.add_account("stageaccount", 502, false);
+    let remove = HelperOp::RemoveStageAccount {
+        account: String::from("stageaccount"),
+        uid: 502,
+    };
+    let preview =
+        stage_core::helper::preview_helper_op(remove.clone(), 1_000, None).expect("preview");
+    let digest = helper_approval_digest(&remove, &preview.details).expect("digest");
+    stage_platform::store::create_private_dir_checked(
+        &config.state_dir,
+        stage_platform::unix::current_uid().expect("uid"),
+    )
+    .expect("state dir");
+    let store_path = config.state_dir.join("helper-approvals.json");
+    let store = HelperApprovalStore {
+        schema_version: 1,
+        records: vec![HelperApprovalRecord {
+            id: String::from("apr-busy-1"),
+            op_digest: digest,
+            policy_digest: helper_policy_digest(),
+            summary: String::from("test approval"),
+            approved_by_uid: 1000,
+            created_at_unix: 900,
+            expires_at_unix: 2_000,
+            used_at_unix: None,
+        }],
+        pending: Vec::new(),
+    };
+    std::fs::write(
+        &store_path,
+        serde_json::to_string_pretty(&store).expect("store"),
+    )
+    .expect("write store");
+    let held = stage_platform::store::try_lock_exclusive(
+        &config.state_dir.join("helper-account-502.lock"),
+    )
+    .expect("lock")
+    .expect("free");
+    let busy = handle_channel_request(
+        request(HelperChannelAction::Execute { op: remove.clone() }),
+        &config,
+        &host,
+        1000,
+    );
+    assert!(!busy.ok);
+    assert_eq!(busy.code.as_deref(), Some("daemon.busy"), "{busy:?}");
+    let after: HelperApprovalStore =
+        serde_json::from_str(&std::fs::read_to_string(&store_path).expect("read")).expect("parse");
+    assert_eq!(
+        after.records[0].used_at_unix, None,
+        "a busy lock must not burn the approval"
+    );
+    drop(held);
+    let executed = handle_channel_request(
+        request(HelperChannelAction::Execute { op: remove }),
+        &config,
+        &host,
+        1000,
+    );
+    assert!(executed.ok, "{executed:?}");
 }

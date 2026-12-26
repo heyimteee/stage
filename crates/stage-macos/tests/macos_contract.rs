@@ -119,6 +119,31 @@ fn accept_with_read_timeout(
     stream
 }
 
+/// `ioreg -n Root -d1 -a` shape: a plist array holding the root entry with `IOConsoleUsers`.
+fn ioreg_sessions(sessions: &[(&str, u32, bool)]) -> String {
+    let rendered: Vec<(&str, String, bool)> = sessions
+        .iter()
+        .map(|(name, uid, on)| (*name, uid.to_string(), *on))
+        .collect();
+    ioreg_sessions_raw(&rendered)
+}
+
+fn ioreg_sessions_raw(sessions: &[(&str, String, bool)]) -> String {
+    let mut body = String::new();
+    for (name, uid, on_console) in sessions {
+        body.push_str(&format!(
+            "<dict><key>kCGSSessionUserNameKey</key><string>{name}</string>\
+             <key>kCGSSessionUserIDKey</key><integer>{uid}</integer>\
+             <key>kCGSSessionOnConsoleKey</key><{on_console}/></dict>"
+        ));
+    }
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><array><dict>\
+         <key>IORegistryEntryName</key><string>Root</string>\
+         <key>IOConsoleUsers</key><array>{body}</array></dict></array></plist>"
+    )
+}
+
 fn fixture_runner(panel: &str, id_output: &str, console_uid: &str) -> FakeRunner {
     FakeRunner::new()
         .on_owned(
@@ -152,8 +177,12 @@ fn fixture_runner(panel: &str, id_output: &str, console_uid: &str) -> FakeRunner
             CommandOutput::succeed("en_US.UTF-8\n"),
         )
         .on_owned(
-            &stage_macos::console_uid_probe_argv(),
-            CommandOutput::succeed(format!("{console_uid}\n")),
+            &stage_macos::console_sessions_probe_argv(),
+            CommandOutput::succeed(ioreg_sessions_raw(&[(
+                "consoleowner",
+                console_uid.to_owned(),
+                true,
+            )])),
         )
         .on(
             &["/usr/bin/id", "-un", console_uid],
@@ -830,8 +859,8 @@ fn console_probe_requires_read_only_observation_and_rejects_inconsistency() {
 
     let inconsistent = FakeRunner::new()
         .on_owned(
-            &stage_macos::console_uid_probe_argv(),
-            CommandOutput::succeed("501\n"),
+            &stage_macos::console_sessions_probe_argv(),
+            CommandOutput::succeed(ioreg_sessions(&[("consoleowner", 501, true)])),
         )
         .on(
             &["/usr/bin/id", "-un", "501"],
@@ -993,12 +1022,14 @@ fn stage_logout_uses_scoped_helper_channel_and_never_osascript() {
                 "unexpected channel action",
             ),
         };
+        // The fake session ends when the op executes, before the reply is visible: the
+        // client's post-logout probe can then never observe the old session on a slow host.
+        logged_out_channel.store(true, std::sync::atomic::Ordering::SeqCst);
         stream
             .write_all(serde_json::to_string(&response).unwrap().as_bytes())
             .unwrap();
         stream.write_all(b"\n").unwrap();
         stream.flush().unwrap();
-        logged_out_channel.store(true, std::sync::atomic::Ordering::SeqCst);
         request
     });
     let mut config =
@@ -1227,16 +1258,24 @@ fn macos_tool_parsers_reject_empty_malformed_and_truncated_outputs() {
             "id group observation {name} must fail"
         );
     }
-    for (name, uid_output, account_output) in [
-        ("empty-stat", "", "501\nconsoleowner\n"),
-        ("bad-stat", "not-a-uid\n", "501\nconsoleowner\n"),
-        ("empty-account", "501\n", "\n"),
-        ("malformed-account", "501\n", "bad/name\n"),
+    for (name, ioreg_output, account_output) in [
+        ("empty-ioreg", String::new(), "consoleowner\n"),
+        ("not-a-plist", String::from("not a plist"), "consoleowner\n"),
+        (
+            "empty-account",
+            ioreg_sessions(&[("consoleowner", 501, true)]),
+            "\n",
+        ),
+        (
+            "malformed-account",
+            ioreg_sessions(&[("consoleowner", 501, true)]),
+            "bad/name\n",
+        ),
     ] {
         let runner = FakeRunner::new()
             .on_owned(
-                &stage_macos::console_uid_probe_argv(),
-                CommandOutput::succeed(uid_output),
+                &stage_macos::console_sessions_probe_argv(),
+                CommandOutput::succeed(ioreg_output),
             )
             .on(
                 &["/usr/bin/id", "-un", "501"],
@@ -1703,4 +1742,82 @@ fn viewer_verify_absent_detects_orphan_viewer_process_without_metadata() {
         !platform.viewer().verify_absent(&ctx).unwrap(),
         "orphan stage-viewerd process must make verify_absent false even without socket/metadata"
     );
+}
+
+fn console_runner_for(sessions: &[(&str, u32, bool)]) -> FakeRunner {
+    FakeRunner::new()
+        .on_owned(
+            &stage_macos::console_sessions_probe_argv(),
+            CommandOutput::succeed(ioreg_sessions(sessions)),
+        )
+        .on(
+            &["/usr/bin/id", "-un", "501"],
+            CommandOutput::succeed("consoleowner\n"),
+        )
+        .on(
+            &["/usr/bin/id", "-u", "consoleowner"],
+            CommandOutput::succeed("501\n"),
+        )
+        .on(
+            &["/usr/bin/id", "-un", "502"],
+            CommandOutput::succeed("stageaccount\n"),
+        )
+        .on(
+            &["/usr/bin/id", "-u", "stageaccount"],
+            CommandOutput::succeed("502\n"),
+        )
+}
+
+#[test]
+fn console_identity_is_the_on_console_session_not_the_dev_console_owner() {
+    // Stage logged in through fast user switching: the stage session is the most recent login
+    // (so it owns /dev/console) but the owner's session is the one on screen.
+    let runner = console_runner_for(&[("stageaccount", 502, false), ("consoleowner", 501, true)]);
+    let observed = stage_macos::probe_console_identity(&runner).unwrap();
+    assert_eq!(observed.account, "consoleowner");
+    assert_eq!(observed.uid, 501);
+    // The fake has no `/dev/console` stat response, so consulting it would have failed.
+}
+
+#[test]
+fn console_identity_is_unobserved_without_exactly_one_on_console_session() {
+    let cases: [(&str, String); 6] = [
+        (
+            "login window",
+            ioreg_sessions(&[("stageaccount", 502, false)]),
+        ),
+        ("no sessions", ioreg_sessions(&[])),
+        (
+            "two on console",
+            ioreg_sessions(&[("consoleowner", 501, true), ("stageaccount", 502, true)]),
+        ),
+        (
+            "missing on-console key",
+            ioreg_sessions(&[("consoleowner", 501, true)])
+                .replace("kCGSSessionOnConsoleKey", "kCGSSessionOtherKey"),
+        ),
+        (
+            "missing uid key",
+            ioreg_sessions(&[("consoleowner", 501, true)])
+                .replace("kCGSSessionUserIDKey", "kCGSSessionOtherKey"),
+        ),
+        (
+            "missing IOConsoleUsers",
+            ioreg_sessions(&[("consoleowner", 501, true)])
+                .replace("IOConsoleUsers", "SomethingElse"),
+        ),
+    ];
+    for (name, ioreg_output) in cases {
+        let runner = console_runner_for(&[]).on_owned(
+            &stage_macos::console_sessions_probe_argv(),
+            CommandOutput::succeed(ioreg_output),
+        );
+        let error = stage_macos::probe_console_identity(&runner)
+            .expect_err(&format!("{name} must be unobserved"));
+        assert_eq!(error.code, ErrorCode::PolicyConsoleUserTarget, "{name}");
+        assert_eq!(
+            error.details["reason"], "console_identity_unobserved",
+            "{name}: {error:?}"
+        );
+    }
 }

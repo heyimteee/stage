@@ -140,15 +140,31 @@ pub fn ensure_private_dir(path: &Path, owner_uid: u32) -> Result<(), StageError>
 }
 
 /// Create a fresh empty 0700 directory owned by `owner_uid`; refuse an existing path.
+///
+/// Creation is EXCLUSIVE (`mkdirat` through the verified parent fd): anything already at the name,
+/// including a directory another process creates after the existence check, is a refusal and is
+/// left untouched. It is never adopted; contrast `store::create_private_dir_checked`, which
+/// adopts a lost-race winner for shared directories.
 pub fn create_fresh_private_dir(path: &Path, owner_uid: u32) -> Result<(), StageError> {
+    create_fresh_private_dir_inner(path, owner_uid, || {})
+}
+
+/// `between_check_and_create` runs after the existence check and before the create; tests use it
+/// to plant the directory deterministically.
+fn create_fresh_private_dir_inner(
+    path: &Path,
+    owner_uid: u32,
+    between_check_and_create: impl FnOnce(),
+) -> Result<(), StageError> {
     let (parent_fd, name) = open_parent_private(path, owner_uid)?;
+    let already_exists = || {
+        poly_error(
+            "create fresh private directory",
+            format!("'{}' already exists", path.display()),
+        )
+    };
     match fstatat(&parent_fd, &name, AtFlags::AT_SYMLINK_NOFOLLOW) {
-        Ok(_) => {
-            return Err(poly_error(
-                "create fresh private directory",
-                format!("'{}' already exists", path.display()),
-            ))
-        }
+        Ok(_) => return Err(already_exists()),
         Err(Errno::ENOENT) => {}
         Err(error) => {
             return Err(fs_error(
@@ -157,12 +173,13 @@ pub fn create_fresh_private_dir(path: &Path, owner_uid: u32) -> Result<(), Stage
             ))
         }
     }
-    crate::store::create_private_dir_checked(path, owner_uid).map_err(|error| {
-        fs_error(
-            format!("create fresh private directory {}", path.display()),
-            error.message.clone(),
-        )
-    })?;
+    if let Some(parent) = path.parent() {
+        crate::store::verify_creatable_parent(parent)?;
+    }
+    between_check_and_create();
+    if !crate::store::create_private_dir_exclusive_at(&parent_fd, name.as_os_str(), path)? {
+        return Err(already_exists());
+    }
     verify_private_child(&parent_fd, &name, owner_uid, path)
 }
 
@@ -701,4 +718,36 @@ pub fn lstat_identity(path: &Path) -> Result<(u32, u32, bool), StageError> {
         convert_width::<_, u32>(stat.st_mode & 0o777, "file mode")?,
         kind == SFlag::S_IFDIR,
     ))
+}
+
+#[cfg(test)]
+mod fresh_dir_race_tests {
+    use super::*;
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+    #[test]
+    fn a_directory_created_between_check_and_create_is_refused_and_untouched() {
+        let root = stage_test_support::short_temp_root().unwrap();
+        let uid = crate::unix::current_uid().unwrap();
+        let state = root.path().join("state");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&state)
+            .unwrap();
+        let target = state.join("fresh");
+        let result = create_fresh_private_dir_inner(&target, uid, || {
+            // Another process wins the race with a perfectly private directory of its own.
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&target)
+                .unwrap();
+        });
+        let error = result.expect_err("fresh creation must not adopt a racing directory");
+        assert!(error.message.contains("already exists"), "{error:?}");
+        assert_eq!(std::fs::read_dir(&target).unwrap().count(), 0);
+        assert_eq!(
+            std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+    }
 }

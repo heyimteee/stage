@@ -1610,7 +1610,7 @@ pub fn execute_status(
         helper_label: config.helper_label.clone(),
         bootstrap_command: format!(
             "sudo {} --config <install-config.json> install-helper",
-            config.installer_path.display()
+            stage_core::shellquote::quote_arg(&config.installer_path.display().to_string())
         ),
         installer_trusted,
         checks,

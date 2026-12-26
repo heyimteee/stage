@@ -1,7 +1,7 @@
 use crate::*;
 
 pub(crate) fn shell_single_quote(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "'\\''"))
+    stage_core::shellquote::quote_arg(value)
 }
 
 pub(crate) fn script_from(file: &Option<PathBuf>, script: &[String]) -> Result<String> {

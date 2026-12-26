@@ -21,6 +21,7 @@ use stage_engine::platform::{
     ViewerBinding, ViewerDriver,
 };
 use stage_engine::roots::EngineRoots;
+use stage_engine::spawn_gate::SpawnGate;
 use stage_engine::supervisor::{LocalSupervisor, ProcessSupervisor};
 
 use crate::helper::MacHelperClient;
@@ -272,6 +273,7 @@ fn default_viewerd_bin() -> PathBuf {
 }
 
 pub struct MacPlatform {
+    spawn_gate: SpawnGate,
     config: Arc<MacHostConfig>,
     roots: EngineRoots,
     clock: Arc<dyn Clock>,
@@ -329,6 +331,15 @@ impl MacPlatform {
         spawner: Arc<dyn ViewerSpawner>,
     ) -> Result<Self, StageError> {
         config.validate()?;
+        // The running executable hosts the gate (`staged` and `stage` dispatch it first thing in
+        // `main`); it is always installed where the engine runs and is not user-configurable.
+        let spawn_gate = SpawnGate::new(std::env::current_exe().map_err(|error| {
+            StageError::new(
+                ErrorCode::ConfigUsageInvalid,
+                Phase::Preflight,
+                format!("cannot locate the running executable to host the spawn gate: {error}"),
+            )
+        })?)?;
         let config = Arc::new(config);
         let now = clock.now_unix();
         let probe_config = config.probe_config();
@@ -395,6 +406,7 @@ impl MacPlatform {
             runner: runner.clone(),
         });
         Ok(Self {
+            spawn_gate,
             config,
             roots,
             clock,
@@ -414,8 +426,10 @@ impl MacPlatform {
 
     pub fn bundle(&self) -> PlatformBundle {
         let process_probe: Arc<dyn ProcessProbe> = Arc::new(SystemProcessProbe);
-        let processes: Arc<dyn ProcessSupervisor> =
-            Arc::new(LocalSupervisor::with_probe(process_probe.clone()));
+        let processes: Arc<dyn ProcessSupervisor> = Arc::new(LocalSupervisor::with_probe(
+            process_probe.clone(),
+            self.spawn_gate.clone(),
+        ));
         PlatformBundle {
             mode: self.backend.clone(),
             account: self.account.clone(),

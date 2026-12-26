@@ -515,6 +515,13 @@ pub fn preflight_stage_target(
     console: &ConsoleIdentity,
 ) -> Result<()> {
     let uid = helper_op_uid(op);
+    // The configured owner is protected whatever the console observation says.
+    if uid == config.owner_uid {
+        return Err(failure(
+            ErrorCode::PolicyConsoleUserTarget,
+            "refusing to operate on the console user (configured owner)",
+        ));
+    }
     if uid != config.stage_uid {
         return Err(failure(
             ErrorCode::PolicyHelperOpUnapproved,
@@ -538,7 +545,6 @@ pub fn preflight_stage_target(
     if uid == console.uid
         || helper_op_account(op).is_some_and(|account| account == console.account)
         || config.stage_account == console.account
-        || uid == console.uid
     {
         return Err(failure(
             ErrorCode::PolicyConsoleUserTarget,
@@ -1324,7 +1330,47 @@ fn execute_seed_golden_home(
     Ok(outputs)
 }
 
+/// Per-account helper lifecycle lock under the root-private helper state dir. Taken
+/// non-blocking: a second caller (for example one talking to the socket directly, bypassing the
+/// engine's `StageLock`) is refused with a retryable error instead of waiting.
+fn lock_account_lifecycle(
+    state_dir: &Path,
+    op: &HelperOp,
+) -> Result<Option<stage_platform::store::LockGuard>> {
+    if !matches!(
+        op,
+        HelperOp::CreateStageAccount { .. }
+            | HelperOp::RemoveStageAccount { .. }
+            | HelperOp::SeedGoldenHome { .. }
+            | HelperOp::ResetHomeFromGolden { .. }
+    ) {
+        return Ok(None);
+    }
+    let uid = helper_op_uid(op);
+    let path = state_dir.join(format!("helper-account-{uid}.lock"));
+    match stage_platform::store::try_lock_exclusive(&path).map_err(stage_failure)? {
+        Some(guard) => Ok(Some(guard)),
+        None => Err(failure(
+            ErrorCode::DaemonBusy,
+            format!("another helper operation is changing stage uid {uid}; retry once it finishes"),
+        )),
+    }
+}
+
 fn execute_channel_op_inner(
+    host: &dyn HelperHost,
+    op: &HelperOp,
+    plan: &HelperPlan,
+    state_dir: &Path,
+    now_unix: u64,
+    fs: &dyn HomeResetFs,
+) -> Result<(Vec<String>, String)> {
+    let _account_lock = lock_account_lifecycle(state_dir, op)?;
+    execute_channel_op_locked(host, op, plan, state_dir, now_unix, fs)
+}
+
+/// The executor body; the caller already holds the account lifecycle lock for `op`.
+fn execute_channel_op_locked(
     host: &dyn HelperHost,
     op: &HelperOp,
     plan: &HelperPlan,
@@ -1602,6 +1648,12 @@ pub fn handle_channel_request(
                 Ok(digest) => digest,
                 Err(error) => return failure_from_error(error.into()),
             };
+            // Take the account lock first: a busy account must refuse before it can burn the
+            // single-use approval, and the lock then covers consume + execute.
+            let _account_lock = match lock_account_lifecycle(state_dir_for(config), &op) {
+                Ok(lock) => lock,
+                Err(error) => return failure_from_error(error),
+            };
             if helper_requires_approval(&op) {
                 let path = approvals_store_path(state_dir_for(config));
                 let _lock = match lock_approval_store(state_dir_for(config)) {
@@ -1622,11 +1674,17 @@ pub fn handle_channel_request(
                 }
                 drop(_lock);
             }
-            let (outputs, detail) =
-                match execute_channel_op(host, &op, &plan, state_dir_for(config), now) {
-                    Ok(value) => value,
-                    Err(error) => return failure_from_error(error),
-                };
+            let (outputs, detail) = match execute_channel_op_locked(
+                host,
+                &op,
+                &plan,
+                state_dir_for(config),
+                now,
+                &SystemHomeResetFs,
+            ) {
+                Ok(value) => value,
+                Err(error) => return failure_from_error(error),
+            };
             if let Err(error) = post_verify_stage_target(&op, config, host, &console_before) {
                 return failure_from_error(error);
             }

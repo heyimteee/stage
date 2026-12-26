@@ -609,7 +609,7 @@ fn execute_helper_plans(
             println!("{}", approval_request.render_summary());
             println!(
                 "Approve from a local TTY (owner password + typed digest confirmation):\n  sudo {} approve {digest}",
-                installer_path.display()
+                stage_core::shellquote::quote_arg(&installer_path.display().to_string())
             );
             let status = std::process::Command::new("/usr/bin/sudo")
                 .arg(&installer_path)

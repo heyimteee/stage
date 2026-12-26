@@ -109,11 +109,6 @@ pattern = "public-security-expectation-override:StageAccountObservation.uid"
 count = 1
 
 [[finding]]
-path = "crates/stage-macos/src/console.rs"
-pattern = "public-security-expectation-override:console_uid_probe_argv"
-count = 1
-
-[[finding]]
 path = "crates/stage-helper/src/lib.rs"
 pattern = "public-security-expectation-override:HelperHost::run_as_uid"
 count = 1
