@@ -111,7 +111,7 @@ mod tests {
 
     #[test]
     fn an_unrepresentable_timeout_is_bounded_by_the_run_deadline_and_never_panics() {
-        let scope = HeldScope::new(HeldRegistry::new(), 1);
+        let scope = HeldScope::new(HeldRegistry::new(), 1, "x");
         let run_deadline = Instant::now() + Duration::from_secs(3600);
         let ctx = OpCtx::new("x", Duration::MAX, scope, run_deadline);
         ctx.start().unwrap();
@@ -119,7 +119,7 @@ mod tests {
         let past = OpCtx::new(
             "y",
             Duration::from_secs(60),
-            HeldScope::new(HeldRegistry::new(), 2),
+            HeldScope::new(HeldRegistry::new(), 2, "y"),
             Instant::now(),
         );
         past.start().unwrap();

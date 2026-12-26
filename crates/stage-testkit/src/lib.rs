@@ -1285,6 +1285,7 @@ struct DriverFakeState {
     log: Vec<String>,
     buttons: std::collections::BTreeSet<String>,
     button_ups: u64,
+    release_blocked: bool,
 }
 
 impl FakeDriverBackend {
@@ -1327,6 +1328,16 @@ impl FakeDriverBackend {
                 .wait(state)
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
         }
+    }
+
+    /// Make `release` hang until `unblock_release` (a platform that will not let go).
+    pub fn block_release(&self) {
+        self.state().release_blocked = true;
+    }
+
+    pub fn unblock_release(&self) {
+        self.state().release_blocked = false;
+        self.changed.notify_all();
     }
 
     /// The enter/exit log of `fake.mutate` and `fake.read` calls, in order.
@@ -1422,6 +1433,8 @@ impl stage_driver::backend::DriverBackend for FakeDriverBackend {
                 let button = Self::text_arg(args, "button")?.to_owned();
                 self.state().buttons.insert(button.clone());
                 ctx.held().hold("mouse_button", &button)?;
+                // Wait at the gate with the button down, so a test can cancel or time out the op.
+                self.pass(ctx)?;
                 Ok(json!({}))
             }
             "fake.held" => {
@@ -1471,6 +1484,12 @@ impl stage_driver::backend::DriverBackend for FakeDriverBackend {
 
     fn release(&self, held: &stage_driver::backend::Held) -> Result<(), StageError> {
         let mut state = self.state();
+        while state.release_blocked {
+            state = self
+                .changed
+                .wait(state)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
         if state.buttons.remove(&held.key) {
             state.button_ups += 1;
         }

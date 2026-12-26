@@ -10,7 +10,7 @@ use crate::backend::Held;
 
 #[derive(Default)]
 pub struct HeldRegistry {
-    by_conn: Mutex<BTreeMap<u64, Vec<Held>>>,
+    by_conn: Mutex<BTreeMap<u64, Vec<(String, Held)>>>,
 }
 
 fn poisoned() -> StageError {
@@ -35,9 +35,20 @@ impl HeldRegistry {
             .remove(&conn_id);
         // A connection that never held anything has no entry: that is "nothing held", observed.
         match removed {
-            Some(items) => Ok(items),
+            Some(items) => Ok(items.into_iter().map(|(_, held)| held).collect()),
             None => Ok(Vec::new()),
         }
+    }
+
+    /// Remove and return what one op of `conn_id` holds (it was cancelled or timed out).
+    pub fn take_op(&self, conn_id: u64, op_id: &str) -> Result<Vec<Held>, StageError> {
+        let mut map = self.by_conn.lock().map_err(|_| poisoned())?;
+        let Some(items) = map.get_mut(&conn_id) else {
+            return Ok(Vec::new());
+        };
+        let (mine, rest): (Vec<_>, Vec<_>) = items.drain(..).partition(|(op, _)| op == op_id);
+        *items = rest;
+        Ok(mine.into_iter().map(|(_, held)| held).collect())
     }
 }
 
@@ -46,26 +57,34 @@ impl HeldRegistry {
 pub struct HeldScope {
     registry: Arc<HeldRegistry>,
     conn_id: u64,
+    op_id: String,
 }
 
 impl HeldScope {
-    pub fn new(registry: Arc<HeldRegistry>, conn_id: u64) -> Self {
-        Self { registry, conn_id }
+    pub fn new(registry: Arc<HeldRegistry>, conn_id: u64, op_id: &str) -> Self {
+        Self {
+            registry,
+            conn_id,
+            op_id: op_id.to_owned(),
+        }
     }
 
     pub fn hold(&self, kind: &str, key: &str) -> Result<(), StageError> {
         let mut map = self.registry.by_conn.lock().map_err(|_| poisoned())?;
-        map.entry(self.conn_id).or_default().push(Held {
-            kind: kind.to_owned(),
-            key: key.to_owned(),
-        });
+        map.entry(self.conn_id).or_default().push((
+            self.op_id.clone(),
+            Held {
+                kind: kind.to_owned(),
+                key: key.to_owned(),
+            },
+        ));
         Ok(())
     }
 
     pub fn unhold(&self, kind: &str, key: &str) -> Result<(), StageError> {
         let mut map = self.registry.by_conn.lock().map_err(|_| poisoned())?;
         if let Some(items) = map.get_mut(&self.conn_id) {
-            items.retain(|held| !(held.kind == kind && held.key == key));
+            items.retain(|(_, held)| !(held.kind == kind && held.key == key));
         }
         Ok(())
     }

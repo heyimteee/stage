@@ -16,7 +16,7 @@ use stage_platform::line_reader::{read_capped_line, CappedLine};
 use stage_platform::unix;
 
 use crate::agent::{invariant, io_failure, lock, Shared};
-use crate::backend::OpClass;
+use crate::backend::{Held, OpClass};
 use crate::events::EventKind;
 use crate::held::HeldScope;
 use crate::limits;
@@ -402,31 +402,61 @@ pub(crate) fn serve(shared: &Shared, stream: UnixStream, conn_id: u64) {
 /// Undo everything a finished connection still holds, within `release_deadline_ms` (§6).
 fn release_held(shared: &Shared, conn_id: u64) -> Result<(), StageError> {
     let items = shared.held.take_conn(conn_id)?;
+    finish_release(shared, conn_id, &items)
+}
+
+/// Undo what one cancelled or timed-out op held (§1.7).
+fn release_op(shared: &Shared, conn_id: u64, op_id: &str) -> Result<(), StageError> {
+    let items = shared.held.take_op(conn_id, op_id)?;
+    finish_release(shared, conn_id, &items)
+}
+
+fn finish_release(shared: &Shared, conn_id: u64, items: &[Held]) -> Result<(), StageError> {
     if items.is_empty() {
         return Ok(());
     }
     let started = Instant::now();
-    let failed = items
-        .iter()
-        .filter(|held| shared.backend.release(held).is_err())
-        .count();
-    let elapsed = started.elapsed();
-    let elapsed_ms = u64::try_from(elapsed.as_millis())
+    let (failed, late) = release_with_deadline(shared, items);
+    let elapsed_ms = u64::try_from(started.elapsed().as_millis())
         .map_err(|_| invariant("release elapsed time overflow"))?;
     let data = json!({
-        "conn_id": conn_id, "count": items.len(), "failed": failed, "elapsed_ms": elapsed_ms,
+        "conn_id": conn_id, "count": items.len(), "failed": failed, "late": late,
+        "elapsed_ms": elapsed_ms,
     });
     shared.journal.record("input.released", data.clone())?;
     shared
         .events
         .emit(EventKind::InputReleased, None, data.clone())?;
-    if failed > 0 || elapsed > Duration::from_millis(shared.timeouts.release_ms) {
+    if failed > 0 || late {
         // Input may still be held on the platform: taint the session and say so.
         shared.release_failed.store(true, Ordering::SeqCst);
         shared.journal.record("release.late", data.clone())?;
         shared.events.emit(EventKind::SessionTainted, None, data)?;
     }
     Ok(())
+}
+
+/// Release every item on a helper thread and give up at `release_deadline_ms`: a backend that
+/// hangs cannot hold the connection (or `close`) hostage. Returns (failed count, gave up).
+fn release_with_deadline(shared: &Shared, items: &[Held]) -> (usize, bool) {
+    let backend = Arc::clone(&shared.backend);
+    let owned = items.to_vec();
+    let (done, finished) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let failed = owned
+            .iter()
+            .filter(|held| backend.release(held).is_err())
+            .count();
+        // Err means the deadline already passed and the receiver is gone; that is journaled.
+        match done.send(failed) {
+            Ok(()) | Err(_) => {}
+        }
+    });
+    match finished.recv_timeout(Duration::from_millis(shared.timeouts.release_ms)) {
+        Ok(failed) => (failed, false),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => (items.len(), true),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => (items.len(), false),
+    }
 }
 
 fn serve_connection(shared: &Shared, stream: &UnixStream, conn_id: u64) -> Result<(), StageError> {
@@ -691,7 +721,7 @@ fn admit(
         ctx: Arc::new(OpCtx::new(
             &request.id,
             Duration::from_millis(timeout),
-            HeldScope::new(Arc::clone(&shared.held), conn_id),
+            HeldScope::new(Arc::clone(&shared.held), conn_id, &request.id),
             shared.run_deadline,
         )),
         request,
@@ -731,6 +761,16 @@ fn execute(
                     let started = Instant::now();
                     let result = run_op(shared, &request, &ctx, conn_id);
                     queue.finish()?;
+                    if let Err(error) = &result {
+                        if matches!(
+                            error.code,
+                            ErrorCode::CancelRequested | ErrorCode::TimeoutOperation
+                        ) {
+                            // Before the answer: the client must never see "cancelled" while
+                            // input is still held.
+                            release_op(shared, conn_id, &request.id)?;
+                        }
+                    }
                     match result {
                         Ok(value) => {
                             let elapsed = u64::try_from(started.elapsed().as_millis())
@@ -925,6 +965,18 @@ pub(crate) fn refuse_full(shared: &Shared, stream: &UnixStream, conn_id: u64) {
         "the driver is serving its maximum number of connections",
     )
     .with_details(json!({"reason": "too_many_connections"}));
+    // Only the owner gets an answer; anyone else is closed without a byte (§2.4 step 1).
+    let authorized = unix::peer_cred(stream)
+        .map_err(|_| "peer credentials are unreadable")
+        .and_then(|cred| peer::authorize_client(&cred, shared.euid));
+    if let Err(check) = authorized {
+        drop(shared.journal.record(
+            "auth.denied",
+            json!({"conn_id": conn_id, "check": "peer", "reason": check}),
+        ));
+        drop(stream.shutdown(std::net::Shutdown::Both));
+        return;
+    }
     let Ok(writer) = stream.try_clone() else {
         return;
     };

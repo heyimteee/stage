@@ -1638,4 +1638,76 @@ mod corpus {
                 <= limits::MAX_QUEUED_BYTES_PER_CONN
         );
     }
+
+    fn hold_request(id: &str, button: &str) -> Value {
+        json!({"v":1,"id":id,"op":"fake.hold","args":{"button":button}})
+    }
+
+    #[test]
+    fn review_06_cancelling_an_op_releases_what_that_op_held() {
+        let fx = start_fixture();
+        let mut conn = ready(&fx);
+        fx.backend.close_gate();
+        conn.send_line(&hold_request("h1", "3"));
+        fx.backend.wait_entered(1);
+        conn.send_line(&json!({"v":1,"id":"k","op":"cancel","args":{"target_id":"h1"}}));
+        let mut frames = std::collections::BTreeMap::new();
+        for _ in 0..2 {
+            let frame = conn.frame().unwrap();
+            frames.insert(frame["id"].as_str().unwrap().to_owned(), frame);
+        }
+        assert_eq!(error_code(&frames["h1"]), "cancel.requested");
+        assert_eq!(
+            fx.backend.button_ups(),
+            1,
+            "released before the answer was sent"
+        );
+        fx.backend.open_gate();
+        let held = call(&mut conn, "q", "fake.held", json!({}));
+        assert_eq!(held["result"]["buttons"], json!([]));
+    }
+
+    #[test]
+    fn review_06_an_op_that_times_out_releases_what_it_held() {
+        let fx = start_fixture();
+        let mut conn = ready(&fx);
+        fx.backend.close_gate();
+        let mut request = hold_request("h2", "4");
+        request["timeout_ms"] = json!(100);
+        conn.send_line(&request);
+        assert_eq!(error_code(&conn.frame().unwrap()), "timeout.operation");
+        assert_eq!(fx.backend.button_ups(), 1);
+        // The connection is still open and a later op works.
+        fx.backend.open_gate();
+        assert_eq!(call(&mut conn, "q", "fake.held", json!({}))["ok"], true);
+    }
+
+    #[test]
+    fn review_06_a_backend_that_will_not_release_is_given_up_on_at_the_deadline() {
+        let fx = start_with(stage_driver::limits::Timeouts {
+            release_ms: 100,
+            ..stage_driver::limits::Timeouts::v1_defaults()
+        });
+        fx.backend.block_release();
+        let mut conn = ready(&fx);
+        assert_eq!(
+            call(&mut conn, "h", "fake.hold", json!({"button": "5"}))["ok"],
+            true
+        );
+        drop(conn);
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                fx.agent.as_ref().unwrap().wait_idle().unwrap();
+                done.send(()).unwrap();
+            });
+            let outcome = finished.recv_timeout(Duration::from_secs(5));
+            // Let a hung release finish so the scope can end even when this assertion fails.
+            fx.backend.unblock_release();
+            assert!(outcome.is_ok(), "the connection never finished releasing");
+        });
+        assert_eq!(journal_count(&fx, "release.late"), 1);
+        let mut next = connect(&fx);
+        assert_eq!(error_code(&next.frame().unwrap()), "session.tainted");
+    }
 }
