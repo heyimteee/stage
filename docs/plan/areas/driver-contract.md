@@ -374,7 +374,7 @@ gains nothing.
   identity string before answering `hello`. Unknown identity → refuse and tear down. No agent
   connection within `agent_ready_timeout_ms` → `session.start_failed`, agent reaped (§2.7).
 - `ProcessIdentity` (new, `stage_platform::process`): `{pid, start_us}` from
-  `proc_pidinfo(PROC_PIDTBSDINFO)` (`pbi_start_tvsec/usec`) on macOS, `/proc/<pid>/stat` start
+  `sysctl(CTL_KERN, KERN_PROC, KERN_PROC_PID)` (`kp_proc.p_starttime`, readable for any uid) on macOS, `/proc/<pid>/stat` start
   ticks plus boot id on Linux. `ProcessProbe::start_identity` is reimplemented on it (the current
   `ps -o lstart=` has one-second resolution). `None` is never equal to anything.
 
@@ -1166,7 +1166,7 @@ installs/spawns; slice 2 must land first):
 
 Landed: blockers 1, 3, 4 and 5 above. `unix::peer_cred` and `process::ProcessIdentity`
 (`linux:<boot id>:<start ticks>`, `macos:<ps lstart>`, one-second resolution on macOS until
-`stage-driverd` reads `proc_pidinfo`); the client verifies uid, pid and identity before the token is
+`stage-sys` reads the kernel start time); the client verifies uid, pid and identity before the token is
 sent; the agent authorizes the peer uid and requires a readable pid; `BrokerLink::dial` runs before
 `ready.json` is written, so clients see `session.not_up` until the broker is up; the accept loop polls
 the listener together with a wake pipe; `Timeouts` (§1.3 ranges), connection cap with a
@@ -1193,7 +1193,7 @@ exercised through the fake backend's `fake.hold`.
 
 `stage_platform::process::ProcessIdentity` is the only definition of a process start identity:
 `linux:<boot id>:<starttime ticks>` (from `/proc/<pid>/stat`) or `macos:<sec>.<usec>` (from
-`proc_pidinfo(PROC_PIDTBSDINFO)` through `libc`, no `ps`). `ProcessProbe::start_identity` is
+`sysctl(KERN_PROC_PID)` through `libc`, no `ps`; `proc_pidinfo` is not used because the kernel limits it to the caller's own uid). `ProcessProbe::start_identity` is
 implemented on it, so the engine ledger, the driver `ready.json` and `target::signal_if_current`
 all compare the same strings. The `unsafe` the macOS call needs lives in one module
 (`stage-sys`'s `proc_start`), a tiny crate that is the workspace's only FFI; the `unsafe-code` policy

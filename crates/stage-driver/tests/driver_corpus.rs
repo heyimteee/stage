@@ -1901,4 +1901,18 @@ mod corpus {
         );
         assert!(limits::REQUEST_MEMORY_CEILING_BYTES >= high);
     }
+
+    #[test]
+    fn corpus_28_pids_that_name_a_group_or_everyone_are_never_signalled() {
+        use stage_driver::target::{signal_if_current, AppRecord};
+        let term = nix::sys::signal::Signal::SIGTERM;
+        for pid in [0, u32::MAX, i32::MAX as u32 + 1] {
+            let record = AppRecord {
+                pid,
+                start_identity: Some(String::from("linux:x:1")),
+            };
+            let error = signal_if_current(&record, term).unwrap_err();
+            assert_eq!(error.code, ErrorCode::DriverStaleRef, "pid {pid}");
+        }
+    }
 }

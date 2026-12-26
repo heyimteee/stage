@@ -26,6 +26,10 @@ pub fn signal_if_current(
             ),
         )
     };
+    // Never reach `kill(0)` or `kill(-1)`: group and broadcast targets are not an app.
+    if record.pid == 0 {
+        return Err(stale("pid 0 is not a process"));
+    }
     let live = ProcessIdentity::of(record.pid);
     if !identity_matches(
         record.start_identity.as_deref(),

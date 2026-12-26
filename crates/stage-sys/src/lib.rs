@@ -19,42 +19,89 @@ pub enum StartTime {
 #[cfg(target_os = "macos")]
 pub use proc_start::process_start_time;
 
-/// `proc_pidinfo(PROC_PIDTBSDINFO)`: the kernel's own start time of a process, to the microsecond.
+/// `sysctl([CTL_KERN, KERN_PROC, KERN_PROC_PID, pid])`: the kernel's own start time of a process,
+/// to the microsecond. This is what `ps` reads and, unlike `proc_pidinfo`, it is not limited to
+/// processes of the caller's own uid (root, the helper and the stage account must be readable).
 #[cfg(target_os = "macos")]
 #[expect(
     unsafe_code,
-    reason = "proc_pidinfo is the only exact process start time on macOS"
+    reason = "sysctl KERN_PROC_PID is the only exact cross-uid process start time on macOS"
 )]
 mod proc_start {
     use super::StartTime;
+
+    /// `sizeof(struct kinfo_proc)` on 64-bit macOS (`<sys/sysctl.h>`); the call must return
+    /// exactly this many bytes or the layout below cannot be trusted.
+    const KINFO_PROC_SIZE: usize = 648;
+
+    /// The head of `struct kinfo_proc`, which starts with `struct extern_proc`: its union begins
+    /// with `p_starttime`, followed by two pointers, `p_flag`, `p_stat` and `p_pid`.
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct ExternProcHead {
+        p_starttime: libc::timeval,
+        p_vmspace: usize,
+        p_sigacts: usize,
+        p_flag: i32,
+        p_stat: u8,
+        p_pid: i32,
+    }
+
+    const _: () = assert!(std::mem::offset_of!(ExternProcHead, p_pid) == 40);
+    const _: () = assert!(std::mem::size_of::<ExternProcHead>() <= KINFO_PROC_SIZE);
+
+    #[repr(C, align(8))]
+    struct Buffer([u8; KINFO_PROC_SIZE]);
 
     pub fn process_start_time(pid: u32) -> StartTime {
         let Ok(raw_pid) = i32::try_from(pid) else {
             return StartTime::Unreadable;
         };
-        let size = std::mem::size_of::<libc::proc_bsdinfo>();
-        let Ok(size_arg) = i32::try_from(size) else {
+        if raw_pid <= 0 {
             return StartTime::Unreadable;
-        };
-        // SAFETY: `proc_bsdinfo` is plain C data for which all-zero bytes are valid.
-        let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
-        // SAFETY: the buffer is `size` writable bytes and `proc_pidinfo` writes at most
-        // `size_arg` of them; a failure (process gone, no permission) returns less than `size`.
-        let written = unsafe {
-            libc::proc_pidinfo(
-                raw_pid,
-                libc::PROC_PIDTBSDINFO,
+        }
+        let mut mib = [
+            libc::CTL_KERN,
+            libc::KERN_PROC,
+            libc::KERN_PROC_PID,
+            raw_pid,
+        ];
+        let mut buffer = Buffer([0; KINFO_PROC_SIZE]);
+        let mut length: libc::size_t = KINFO_PROC_SIZE;
+        // SAFETY: `mib` has four entries, `buffer` is KINFO_PROC_SIZE writable bytes and
+        // `length` says so; the new-value arguments are null/0 (a read-only query).
+        let status = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                4,
+                buffer.0.as_mut_ptr().cast::<libc::c_void>(),
+                &raw mut length,
+                std::ptr::null_mut(),
                 0,
-                (&raw mut info).cast::<libc::c_void>(),
-                size_arg,
             )
         };
-        if written != size_arg || info.pbi_pid != pid {
+        if status != 0 {
             return StartTime::Unreadable;
         }
-        StartTime::Found {
-            secs: info.pbi_start_tvsec,
-            micros: info.pbi_start_tvusec,
+        // The kernel returns an empty result for a pid that does not exist.
+        if length == 0 {
+            return StartTime::Gone;
         }
+        if length != KINFO_PROC_SIZE {
+            return StartTime::Unreadable;
+        }
+        // SAFETY: `ExternProcHead` is plain C data no larger than the buffer (asserted above),
+        // the buffer is initialized, and the read is unaligned-safe.
+        let head = unsafe { std::ptr::read_unaligned(buffer.0.as_ptr().cast::<ExternProcHead>()) };
+        if head.p_pid != raw_pid {
+            return StartTime::Unreadable;
+        }
+        let (Ok(secs), Ok(micros)) = (
+            u64::try_from(head.p_starttime.tv_sec),
+            u64::try_from(head.p_starttime.tv_usec),
+        ) else {
+            return StartTime::Unreadable;
+        };
+        StartTime::Found { secs, micros }
     }
 }

@@ -10,6 +10,11 @@ pub struct ProcessIdentity(String);
 impl ProcessIdentity {
     /// Identity of `pid`, or `None` when it is gone or cannot be read.
     pub fn of(pid: u32) -> Option<Self> {
+        // pid 0 is not a process, and a pid is never a signal target below 1 (`kill(0)` and
+        // `kill(-1)` address whole groups); pids beyond i32 cannot exist.
+        if pid == 0 || i32::try_from(pid).is_err() {
+            return None;
+        }
         identity_of(pid).map(Self)
     }
 
@@ -78,6 +83,20 @@ mod tests {
             Some("Thu Dec 26 10:00:00 2026"),
             Some(own.as_str())
         ));
+    }
+
+    #[test]
+    fn init_owned_by_root_has_an_identity_whatever_our_uid_is() {
+        // pid 1 is root's on every OS; reading another uid's process is what ledgered spawn
+        // identity and agent reaping need (on macOS this is the cross-uid sysctl path).
+        assert!(ProcessIdentity::of(1).is_some());
+    }
+
+    #[test]
+    fn pids_that_cannot_name_one_process_have_no_identity() {
+        assert!(ProcessIdentity::of(0).is_none());
+        assert!(ProcessIdentity::of(u32::MAX).is_none());
+        assert!(ProcessIdentity::of(i32::MAX as u32 + 1).is_none());
     }
 
     #[test]
