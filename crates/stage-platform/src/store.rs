@@ -1007,6 +1007,49 @@ fn append_bytes_private_inner(path: &Path, bytes: &[u8], mode: u32) -> Result<()
     Ok(())
 }
 
+/// Create `name` inside the directory open as `dir` with `O_CREAT|O_EXCL|O_NOFOLLOW` and mode
+/// 0600, write `bytes`, and fsync the file and the directory. An existing entry is an error.
+pub fn create_exclusive_private_file_at(
+    dir: &std::os::fd::OwnedFd,
+    name: &str,
+    bytes: &[u8],
+) -> Result<(), StageError> {
+    durable::tag(
+        "store.create_exclusive_private_file_at",
+        DurableWriteClass::Authoritative,
+        create_exclusive_private_file_at_inner(dir, name, bytes),
+    )
+}
+
+fn create_exclusive_private_file_at_inner(
+    dir: &std::os::fd::OwnedFd,
+    name: &str,
+    bytes: &[u8],
+) -> Result<(), StageError> {
+    use nix::fcntl::{openat, OFlag};
+    use nix::sys::stat::Mode;
+    let flags = OFlag::O_WRONLY
+        | OFlag::O_CREAT
+        | OFlag::O_EXCL
+        | OFlag::O_NOFOLLOW
+        | OFlag::O_CLOEXEC;
+    let fd = openat(dir, Path::new(name), flags, Mode::from_bits_truncate(0o600))
+        .map_err(|error| io_error("create exclusive private file", error.into()))?;
+    let mut file = File::from(fd);
+    file.write_all(bytes)
+        .map_err(|error| io_error("write exclusive private file", error))?;
+    file.sync_all()
+        .map_err(|error| io_error("sync exclusive private file", error))?;
+    nix::unistd::fsync(dir)
+        .map_err(|error| io_error("sync exclusive private file directory", error.into()))?;
+    durable::observe(
+        "store.create_exclusive_private_file_at",
+        DurableWriteClass::Authoritative,
+    )
+    .map_err(|error| io_error("create exclusive private file", error))?;
+    Ok(())
+}
+
 /// Sync a file and its parent directory after external appends.
 pub fn sync_file(path: &Path) -> Result<(), StageError> {
     durable::tag(
@@ -1504,6 +1547,7 @@ pub const DURABLE_PRIMITIVES: &[&str] = &[
     "write_atomic_user_with_mode_inner",
     "write_atomic_user_stream_inner",
     "append_bytes_private_inner",
+    "create_exclusive_private_file_at_inner",
     "sync_file_inner",
     "remove_file_if_exists_inner",
     "remove_dir_all_if_exists_inner",

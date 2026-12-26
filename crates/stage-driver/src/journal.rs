@@ -3,8 +3,11 @@
 use std::path::PathBuf;
 use std::sync::Mutex;
 
-use serde_json::Value;
-use stage_core::error::StageError;
+use serde_json::{json, Value};
+use stage_core::error::{ErrorCode, Phase, StageError};
+use stage_platform::store::append_bytes_private;
+
+const JOURNAL_FILE_MODE: u32 = 0o600;
 
 pub struct Journal {
     path: PathBuf,
@@ -19,8 +22,31 @@ impl Journal {
         }
     }
 
+    /// A journal that cannot be written is an invariant violation, never a silent drop.
     pub fn record(&self, event: &str, data: Value) -> Result<(), StageError> {
-        let _ = (&self.path, &self.seq, event, data);
-        Err(crate::not_implemented("journal"))
+        let mut seq = self.seq.lock().map_err(|_| {
+            StageError::new(
+                ErrorCode::HarnessInvariantViolation,
+                Phase::Execute,
+                "driver journal lock poisoned",
+            )
+        })?;
+        *seq += 1;
+        let mut line = serde_json::to_vec(&json!({"seq": *seq, "event": event, "data": data}))
+            .map_err(|error| {
+                StageError::new(
+                    ErrorCode::HarnessInvariantViolation,
+                    Phase::Execute,
+                    format!("encode journal entry: {error}"),
+                )
+            })?;
+        line.push(b'\n');
+        append_bytes_private(&self.path, &line, JOURNAL_FILE_MODE).map_err(|error| {
+            StageError::new(
+                ErrorCode::HarnessInvariantViolation,
+                Phase::Execute,
+                format!("driver journal write failed: {}", error.message),
+            )
+        })
     }
 }

@@ -595,17 +595,18 @@ fn read_journal_raw(path: &Path) -> Result<RawJournal, StageError> {
     loop {
         let mut line = Vec::new();
         let capped =
-            crate::line_reader::read_capped_line(&mut reader, MAX_JOURNAL_LINE_BYTES, &mut line)
+            stage_platform::line_reader::read_capped_line(&mut reader, MAX_JOURNAL_LINE_BYTES, &mut line)
                 .map_err(|error| journal_error(format!("read journal: {error}")))?;
         let complete_line = match capped {
-            crate::line_reader::CappedLine::Eof => break,
-            crate::line_reader::CappedLine::TooLong => {
+            stage_platform::line_reader::CappedLine::Eof => break,
+            stage_platform::line_reader::CappedLine::TooLong => {
                 return Err(journal_error(format!(
                     "journal line {} exceeds {MAX_JOURNAL_LINE_BYTES} bytes",
                     line_number + 1
                 )))
             }
-            crate::line_reader::CappedLine::Line => line.last() == Some(&b'\n'),
+            stage_platform::line_reader::CappedLine::Line => true,
+            stage_platform::line_reader::CappedLine::Partial => false,
         };
         line_number += 1;
         let text = match String::from_utf8(line) {

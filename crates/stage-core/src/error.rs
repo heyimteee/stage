@@ -402,6 +402,7 @@ define_error_codes!(
     TestArtifactDigestMismatch => ("test.artifact_digest_mismatch", HarnessFailure, 5, Never),
     DriverInvalidArgument => ("driver.invalid_argument", UserError, 2, Never),
     DriverConflict => ("driver.conflict", EnvironmentFailure, 6, Never),
+    DriverProtocolUnsupported => ("driver.protocol_unsupported", HarnessFailure, 5, Never),
     HarnessInternalError => ("harness.internal_error", HarnessFailure, 5, Never),
     HarnessInvariantViolation => ("harness.invariant_violation", HarnessFailure, 5, Never),
     HarnessEvidenceSchemaInvalid => ("harness.evidence_schema_invalid", HarnessFailure, 5, Never),

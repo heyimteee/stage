@@ -221,17 +221,18 @@ impl ProcessLedger {
         loop {
             let mut line = Vec::new();
             let capped =
-                crate::line_reader::read_capped_line(&mut reader, MAX_LEDGER_LINE_BYTES, &mut line)
+                stage_platform::line_reader::read_capped_line(&mut reader, MAX_LEDGER_LINE_BYTES, &mut line)
                     .map_err(|error| ledger_error(format!("read process ledger: {error}")))?;
             match capped {
-                crate::line_reader::CappedLine::Eof => break,
-                crate::line_reader::CappedLine::TooLong => {
+                stage_platform::line_reader::CappedLine::Eof => break,
+                stage_platform::line_reader::CappedLine::TooLong => {
                     return Err(ledger_error(format!(
                         "process ledger line {} exceeds {MAX_LEDGER_LINE_BYTES} bytes",
                         line_number + 1
                     )))
                 }
-                crate::line_reader::CappedLine::Line => {}
+                stage_platform::line_reader::CappedLine::Line
+                | stage_platform::line_reader::CappedLine::Partial => {}
             }
             line_number += 1;
             let text = match String::from_utf8(line) {

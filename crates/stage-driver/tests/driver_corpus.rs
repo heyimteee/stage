@@ -149,7 +149,12 @@ impl Conn {
 
     fn expect_closed(&mut self) {
         let mut rest = Vec::new();
-        self.reader.read_to_end(&mut rest).unwrap();
+        // A close with unread input may surface as a reset instead of a clean EOF.
+        match self.reader.read_to_end(&mut rest) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {}
+            Err(error) => panic!("connection did not close: {error}"),
+        }
         assert!(rest.is_empty(), "unexpected bytes before close: {rest:?}");
     }
 }
@@ -219,6 +224,15 @@ fn rss_kib() -> usize {
     line.split_whitespace().nth(1).unwrap().parse().unwrap()
 }
 
+/// A real-time gap between bytes is the behaviour under test (a frame arriving in slow pieces),
+/// so this waits on a condition nothing signals instead of sleeping.
+fn pause(gap: Duration) {
+    let gate = std::sync::Mutex::new(());
+    let never = std::sync::Condvar::new();
+    let guard = gate.lock().unwrap();
+    drop(never.wait_timeout(guard, gap).unwrap());
+}
+
 #[test]
 fn corpus_02_split_frame_executes_once() {
     let fx = start_fixture();
@@ -227,7 +241,7 @@ fn corpus_02_split_frame_executes_once() {
     line.push('\n');
     for byte in line.bytes() {
         conn.send(&[byte]);
-        std::thread::sleep(SPLIT_GAP);
+        pause(SPLIT_GAP);
     }
     assert_eq!(conn.frame().unwrap()["ok"], true);
     assert_eq!(fx.backend.calls(), 1);
@@ -413,7 +427,7 @@ fn craft_driver_dir(root: &Path, name: &str) -> (PathBuf, PathBuf) {
     let dir = root.join(name);
     private_dir(&dir);
     let ready = json!({"schema_version":1,"run_id":RUN_ID,"protocol":{"min":1,"max":1},
-        "pid":1,"euid":euid(),"socket":{"dev":0,"ino":0}});
+        "pid":1,"euid":euid(),"socket":{"dev":1,"ino":1}});
     fs::write(dir.join("ready.json"), ready.to_string()).unwrap();
     fs::set_permissions(dir.join("ready.json"), fs::Permissions::from_mode(0o600)).unwrap();
     (dir.join("driver.sock"), dir.join("token"))

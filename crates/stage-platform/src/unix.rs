@@ -204,81 +204,6 @@ pub fn open_tty_read_write(path: &std::path::Path) -> std::io::Result<std::fs::F
     Ok(std::fs::File::from(fd))
 }
 
-/// Read a private secret file opened without following symlinks. The file must be a regular
-/// file owned by `expected_uid` with no group/other access bits (mode & 0o077 == 0).
-pub fn read_private_secret_file(
-    path: &std::path::Path,
-    expected_uid: u32,
-) -> Result<String, StageError> {
-    use std::io::Read;
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
-
-    let flags =
-        nix::fcntl::OFlag::O_RDONLY | nix::fcntl::OFlag::O_CLOEXEC | nix::fcntl::OFlag::O_NOFOLLOW;
-    let fd = nix::fcntl::open(path, flags, nix::sys::stat::Mode::empty()).map_err(|error| {
-        StageError::new(
-            ErrorCode::ConfigSecretMissing,
-            Phase::Preflight,
-            format!(
-                "open private secret {} without following symlinks: {error}",
-                path.display()
-            ),
-        )
-    })?;
-    let mut file = std::fs::File::from(fd);
-    let metadata = file.metadata().map_err(|error| {
-        StageError::new(
-            ErrorCode::ConfigSecretMissing,
-            Phase::Preflight,
-            format!("stat private secret {}: {error}", path.display()),
-        )
-    })?;
-    if !metadata.file_type().is_file() {
-        return Err(StageError::new(
-            ErrorCode::ConfigSecretMissing,
-            Phase::Preflight,
-            format!("private secret {} must be a regular file", path.display()),
-        ));
-    }
-    let mode = metadata.permissions().mode() & 0o777;
-    if metadata.uid() != expected_uid {
-        return Err(StageError::new(
-            ErrorCode::ConfigSecretMissing,
-            Phase::Preflight,
-            format!(
-                "private secret {} must be owned by euid {expected_uid} (found uid {})",
-                path.display(),
-                metadata.uid()
-            ),
-        ));
-    }
-    if mode & 0o077 != 0 {
-        return Err(StageError::new(
-            ErrorCode::ConfigSecretMissing,
-            Phase::Preflight,
-            format!(
-                "private secret {} must not be group/other accessible (mode {mode:04o})",
-                path.display()
-            ),
-        ));
-    }
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes).map_err(|error| {
-        StageError::new(
-            ErrorCode::ConfigSecretMissing,
-            Phase::Preflight,
-            format!("read private secret {}: {error}", path.display()),
-        )
-    })?;
-    String::from_utf8(bytes).map_err(|_| {
-        StageError::new(
-            ErrorCode::ConfigSecretMissing,
-            Phase::Preflight,
-            format!("private secret {} is not UTF-8", path.display()),
-        )
-    })
-}
-
 /// Metadata of a candidate secret file, separated from the stat call so it can be checked purely.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SecretFileMeta {
@@ -288,11 +213,91 @@ pub struct SecretFileMeta {
     pub nlink: u64,
 }
 
-/// Pure decision for a private secret file.
+/// Pure decision for a private secret file: a regular file owned by `expected_uid` with no
+/// group/other access bits and, when `require_single_link`, exactly one link.
 pub fn check_private_secret_meta(
-    _meta: &SecretFileMeta,
-    _expected_uid: u32,
-    _require_single_link: bool,
+    meta: &SecretFileMeta,
+    expected_uid: u32,
+    require_single_link: bool,
 ) -> Result<(), String> {
+    if !meta.is_file {
+        return Err(String::from("must be a regular file"));
+    }
+    if meta.uid != expected_uid {
+        return Err(format!(
+            "must be owned by euid {expected_uid} (found uid {})",
+            meta.uid
+        ));
+    }
+    let mode = meta.mode & 0o777;
+    if mode & 0o077 != 0 {
+        return Err(format!(
+            "must not be group/other accessible (mode {mode:04o})"
+        ));
+    }
+    if require_single_link && meta.nlink != 1 {
+        return Err(format!("must have exactly one link (found {})", meta.nlink));
+    }
     Ok(())
+}
+
+/// Read a private secret file opened without following symlinks. The file must be a regular
+/// file owned by `expected_uid` with no group/other access bits (mode & 0o077 == 0).
+pub fn read_private_secret_file(
+    path: &std::path::Path,
+    expected_uid: u32,
+) -> Result<String, StageError> {
+    read_private_secret(path, expected_uid, false)
+}
+
+/// Like [`read_private_secret_file`], and additionally refuses a file with more than one link.
+pub fn read_private_secret_file_single_link(
+    path: &std::path::Path,
+    expected_uid: u32,
+) -> Result<String, StageError> {
+    read_private_secret(path, expected_uid, true)
+}
+
+fn read_private_secret(
+    path: &std::path::Path,
+    expected_uid: u32,
+    require_single_link: bool,
+) -> Result<String, StageError> {
+    use std::io::Read;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let secret_error = |message: String| {
+        StageError::new(ErrorCode::ConfigSecretMissing, Phase::Preflight, message)
+    };
+    // O_NONBLOCK keeps an open of a FIFO from blocking; the regular-file check then refuses it.
+    let flags = nix::fcntl::OFlag::O_RDONLY
+        | nix::fcntl::OFlag::O_CLOEXEC
+        | nix::fcntl::OFlag::O_NOFOLLOW
+        | nix::fcntl::OFlag::O_NONBLOCK;
+    let fd = nix::fcntl::open(path, flags, nix::sys::stat::Mode::empty()).map_err(|error| {
+        secret_error(format!(
+            "open private secret {} without following symlinks: {error}",
+            path.display()
+        ))
+    })?;
+    let mut file = std::fs::File::from(fd);
+    let metadata = file
+        .metadata()
+        .map_err(|error| secret_error(format!("stat private secret {}: {error}", path.display())))?;
+    check_private_secret_meta(
+        &SecretFileMeta {
+            is_file: metadata.file_type().is_file(),
+            uid: metadata.uid(),
+            mode: metadata.permissions().mode(),
+            nlink: metadata.nlink(),
+        },
+        expected_uid,
+        require_single_link,
+    )
+    .map_err(|reason| secret_error(format!("private secret {} {reason}", path.display())))?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
+        .map_err(|error| secret_error(format!("read private secret {}: {error}", path.display())))?;
+    String::from_utf8(bytes)
+        .map_err(|_| secret_error(format!("private secret {} is not UTF-8", path.display())))
 }
