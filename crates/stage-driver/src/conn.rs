@@ -149,13 +149,62 @@ struct QueueState {
     queued_bytes: usize,
 }
 
-#[derive(Default)]
+/// When the connection last became idle (nothing queued or in flight); `None` while busy.
+struct IdleClock {
+    since: Mutex<Option<Instant>>,
+}
+
+impl IdleClock {
+    fn new() -> Self {
+        Self {
+            since: Mutex::new(Some(Instant::now())),
+        }
+    }
+
+    fn set(&self, since: Option<Instant>) {
+        // Plain data: a poisoned lock is still safe to overwrite.
+        *self
+            .since
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = since;
+    }
+
+    fn mark_busy(&self) {
+        self.set(None);
+    }
+
+    fn mark_idle(&self) {
+        self.set(Some(Instant::now()));
+    }
+
+    /// How long the connection may still stay idle: all of `total` while busy (the idle timer
+    /// restarts when the last op ends), the rest of it once idle.
+    fn remaining(&self, total: Duration) -> Duration {
+        let since = *self
+            .since
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        since.map_or(total, |since| {
+            total.saturating_sub(Instant::now().saturating_duration_since(since))
+        })
+    }
+}
+
 struct Queue {
     state: Mutex<QueueState>,
     changed: Condvar,
+    clock: Arc<IdleClock>,
 }
 
 impl Queue {
+    fn new(clock: Arc<IdleClock>) -> Self {
+        Self {
+            state: Mutex::new(QueueState::default()),
+            changed: Condvar::new(),
+            clock,
+        }
+    }
+
     /// Why an entry of `incoming` raw bytes cannot be queued right now, if it cannot. One
     /// maximal frame always fits an empty queue.
     fn blocked(state: &QueueState, incoming: usize) -> Option<&'static str> {
@@ -192,6 +241,7 @@ impl Queue {
         }
         state.queued_bytes += incoming;
         state.items.push_back(entry);
+        self.clock.mark_busy();
         self.changed.notify_all();
         Ok(true)
     }
@@ -221,8 +271,17 @@ impl Queue {
     }
 
     fn finish(&self) -> Result<(), StageError> {
-        lock(&self.state)?.in_flight = None;
+        let mut state = lock(&self.state)?;
+        state.in_flight = None;
+        if state.items.is_empty() {
+            self.clock.mark_idle();
+        }
         Ok(())
+    }
+
+    /// Whether a full `idle` has passed since the last op ended (never while busy).
+    fn idle_expired(&self, idle: Duration) -> Result<bool, StageError> {
+        Ok(!self.busy()? && self.clock.remaining(idle).is_zero())
     }
 
     /// An op is queued or running: the connection is not idle (§1.3).
@@ -305,6 +364,7 @@ struct Timing {
 /// Applies the handshake, per-frame and idle read timeouts to every socket read.
 struct Deadlined<'a> {
     stream: &'a UnixStream,
+    clock: &'a IdleClock,
     timing: &'a Timing,
     limits: crate::limits::Timeouts,
 }
@@ -318,7 +378,8 @@ impl Read for Deadlined<'_> {
             Duration::from_millis(self.limits.frame_read_ms)
                 .saturating_sub(now.saturating_duration_since(started))
         } else {
-            Duration::from_millis(self.limits.idle_ms)
+            self.clock
+                .remaining(Duration::from_millis(self.limits.idle_ms))
         };
         if budget.is_zero() {
             return Err(std::io::ErrorKind::TimedOut.into());
@@ -514,8 +575,10 @@ fn serve_connection(shared: &Shared, stream: &UnixStream, conn_id: u64) -> Resul
     timing.hello_deadline.set(Some(
         Instant::now() + Duration::from_millis(shared.timeouts.handshake_ms),
     ));
+    let clock = Arc::new(IdleClock::new());
     let mut reader = BufReader::new(Deadlined {
         stream,
+        clock: &clock,
         timing: &timing,
         limits: shared.timeouts,
     });
@@ -566,7 +629,8 @@ fn serve_connection(shared: &Shared, stream: &UnixStream, conn_id: u64) -> Resul
     };
     timing.hello_deadline.set(None);
     timing.frame_started.set(None);
-    let queue = Queue::default();
+    clock.mark_idle();
+    let queue = Queue::new(Arc::clone(&clock));
     let outcome = std::thread::scope(|scope| {
         let executor = scope.spawn(|| execute(shared, &wire, &queue, stream, conn_id));
         let session = Session {
@@ -603,6 +667,7 @@ fn read_requests(
         version,
         ..
     } = *session;
+    let idle = Duration::from_millis(shared.timeouts.idle_ms);
     loop {
         let reject = |id: Option<String>, error: StageError, fatal: bool| Entry::Reject {
             id,
@@ -622,8 +687,11 @@ fn read_requests(
                 queue.close();
                 return recorded;
             }
-            // The idle clock only runs while nothing is queued or in flight.
-            Next::TimedOut("idle.timeout") if queue.busy()? => continue,
+            // The idle clock only runs while nothing is queued or in flight, and restarts when the
+            // last op ends: the read timed out on a stale budget, so re-read with a fresh one.
+            Next::TimedOut("idle.timeout") if queue.busy()? || !queue.idle_expired(idle)? => {
+                continue
+            }
             Next::TimedOut(event) => {
                 let recorded = shared.journal.record(event, json!({"conn_id": conn_id}));
                 queue.close();

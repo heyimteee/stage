@@ -1810,4 +1810,21 @@ mod corpus {
         assert!(stage_driver::client::Client::connect(&sock, &token).is_ok());
         winner.close().unwrap();
     }
+
+    #[test]
+    fn followup_idle_means_a_full_idle_interval_after_the_last_op_ends() {
+        let fx = start_with(idle_timeouts(1_000));
+        let mut conn = ready(&fx);
+        fx.backend.close_gate();
+        conn.send_line(&info("long"));
+        fx.backend.wait_entered(1);
+        pause(Duration::from_millis(1_600));
+        fx.backend.open_gate();
+        assert_eq!(conn.frame().unwrap()["ok"], true);
+        // The op ended well inside the second idle window; a restarted clock allows a full
+        // idle_ms from here, so the connection is still usable after most of that.
+        pause(Duration::from_millis(600));
+        let reply = call(&mut conn, "after", "session.info", json!({}));
+        assert_eq!(reply["ok"], true, "{reply}");
+    }
 }
