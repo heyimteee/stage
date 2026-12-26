@@ -63,10 +63,50 @@ pub struct LiveProcess {
     pub record: ProcessLedgerRecord,
 }
 
+enum Verdict {
+    Ours,
+    Replaced,
+    Unverifiable,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct StopReport {
     pub stopped: Vec<u32>,
     pub remaining: Vec<u32>,
+    /// Live pids whose ledger identity could not be checked (an old-format or missing record, or
+    /// an identity the kernel would not give). They were not signalled, and they may still be
+    /// running: any cleanup that sees one must not report clean.
+    pub unverified: Vec<u32>,
+}
+
+impl StopReport {
+    /// The error code and message for a report that is not clean. `unverified` pids are a
+    /// verification failure, not a successful stop.
+    pub fn failure(&self, what: &str) -> (ErrorCode, String) {
+        if self.remaining.is_empty() {
+            (
+                ErrorCode::CleanupVerificationFailed,
+                format!(
+                    "{what} processes could not be verified and were not stopped: {:?}",
+                    self.unverified
+                ),
+            )
+        } else {
+            (
+                ErrorCode::CleanupJobStopFailed,
+                format!(
+                    "tracked {what} processes still alive: {:?} (unverified: {:?})",
+                    self.remaining, self.unverified
+                ),
+            )
+        }
+    }
+}
+
+/// Live processes found in a ledger, and live pids it could not vouch for.
+pub struct LiveSnapshot {
+    pub live: Vec<LiveProcess>,
+    pub unverified: Vec<ProcessLedgerRecord>,
 }
 
 #[derive(Debug, Clone)]
@@ -284,6 +324,17 @@ impl ProcessLedger {
         records: &[ProcessLedgerRecord],
         probe: &dyn ProcessProbe,
     ) -> Result<Vec<LiveProcess>, StageError> {
+        Ok(self.classify_records(records, probe)?.live)
+    }
+
+    /// Split the ledger's started-and-not-finished records into processes verified live (alive
+    /// with the recorded start identity), processes that are gone or were replaced by another
+    /// process on a reused pid (dropped), and live pids that cannot be verified (reported).
+    pub fn classify_records(
+        &self,
+        records: &[ProcessLedgerRecord],
+        probe: &dyn ProcessProbe,
+    ) -> Result<LiveSnapshot, StageError> {
         let mut active: Vec<ProcessLedgerRecord> = Vec::new();
         for record in records {
             match record.event.as_str() {
@@ -308,31 +359,42 @@ impl ProcessLedger {
             }
         }
         let mut live = Vec::new();
+        let mut unverified = Vec::new();
         for record in active {
             if !probe.alive(record.pid) {
                 continue;
             }
-            let Some(identity) = record
+            let recorded = record
                 .start_identity
                 .as_deref()
-                .filter(|value| !value.is_empty())
-            else {
-                continue;
+                .filter(|value| !value.is_empty());
+            let verdict = match recorded {
+                Some(identity) if stage_platform::process::is_current_format(identity) => {
+                    match probe.start_identity(record.pid) {
+                        Some(current) if current == identity => Verdict::Ours,
+                        // A different process now has this pid.
+                        Some(_) => Verdict::Replaced,
+                        None => Verdict::Unverifiable,
+                    }
+                }
+                // Missing or old-format (`lstart`) identity: cannot be compared exactly.
+                _ => Verdict::Unverifiable,
             };
-            match probe.start_identity(record.pid) {
-                Some(current) if current == identity => {}
-                _ => continue,
+            match verdict {
+                Verdict::Ours => live.push(LiveProcess {
+                    pid: record.pid,
+                    pgid: record.pgid,
+                    kind: record.kind,
+                    start_identity: record.start_identity.clone(),
+                    record,
+                }),
+                Verdict::Replaced => {}
+                Verdict::Unverifiable => unverified.push(record),
             }
-            live.push(LiveProcess {
-                pid: record.pid,
-                pgid: record.pgid,
-                kind: record.kind,
-                start_identity: record.start_identity.clone(),
-                record,
-            });
         }
         live.sort_by_key(|entry| entry.pid);
-        Ok(live)
+        unverified.sort_by_key(|record| record.pid);
+        Ok(LiveSnapshot { live, unverified })
     }
 
     pub fn stop_live(
@@ -400,8 +462,20 @@ impl ProcessLedger {
         probe: &dyn ProcessProbe,
         grace_ms: u64,
     ) -> Result<StopReport, StageError> {
-        let live = self.live_processes_from_records(records, probe)?;
+        let snapshot = self.classify_records(records, probe)?;
+        let live = snapshot.live;
         let mut report = StopReport::default();
+        for record in snapshot.unverified {
+            if kind.is_some_and(|filter| record.kind != filter) {
+                continue;
+            }
+            if scope.is_some_and(|(owner_op, stage)| {
+                record.owner_op != owner_op || record.stage != stage
+            }) {
+                continue;
+            }
+            report.unverified.push(record.pid);
+        }
         for entry in live {
             if let Some(filter) = kind {
                 if entry.kind != filter {

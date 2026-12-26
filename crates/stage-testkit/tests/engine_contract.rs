@@ -6905,3 +6905,85 @@ fn create_bundle_writer(
     }
     stage_core::evidence_v2::BundleWriter::create(root, run_id, mode, run, redactor)
 }
+
+fn lifecycle_request(op: &str) -> stage_engine::engine::LifecycleRequest {
+    stage_engine::engine::LifecycleRequest {
+        op_id: op.to_owned(),
+        stage: String::from("demo"),
+        mode: ModeId::Twin,
+        owner: String::from("tester"),
+        idempotency_scope: None,
+        params_hash: String::from("hash"),
+        lease_ttl_secs: 60,
+    }
+}
+
+#[test]
+fn lifecycle_down_does_not_treat_an_unreadable_process_ledger_as_empty() {
+    use stage_core::lifecycle::StageState;
+    let root = temp_root("down-bad-ledger");
+    let platform = FakePlatform::new(1_790_008_000);
+    let roots = EngineRoots::under(&root);
+    let engine = Engine::new(roots.clone(), platform.bundle());
+    engine.lifecycle_up(&lifecycle_request("op-up")).unwrap();
+    // A ledger that cannot be read at all (here: a directory in its place).
+    if roots.process_ledger_path().exists() {
+        fs::remove_file(roots.process_ledger_path()).unwrap();
+    }
+    fs::create_dir(roots.process_ledger_path()).unwrap();
+    let down = engine.lifecycle_down(&lifecycle_request("op-down"));
+    assert!(
+        down.as_ref()
+            .map_or(true, |outcome| outcome.state != StageState::Down),
+        "an unreadable ledger must not end in a clean down: {down:?}"
+    );
+    stage_testkit::cleanup_temp_root(&root);
+}
+
+#[test]
+fn lifecycle_down_fails_verification_when_a_live_process_cannot_be_checked() {
+    use stage_core::lifecycle::StageState;
+    use stage_engine::supervisor::{ProcessKind, ProcessLedger, ProcessLedgerRecord};
+    let root = temp_root("down-unverified");
+    let platform = FakePlatform::new(1_790_008_000);
+    let roots = EngineRoots::under(&root);
+    let engine = Engine::new(roots.clone(), platform.bundle());
+    engine.lifecycle_up(&lifecycle_request("op-up")).unwrap();
+    let mut sleeper = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    ProcessLedger::new(roots.process_ledger_path())
+        .append(&ProcessLedgerRecord {
+            schema_version: 1,
+            ts_unix: 100,
+            event: String::from("started"),
+            kind: ProcessKind::Job,
+            pid: sleeper.id(),
+            pgid: sleeper.id(),
+            // The pre-`ProcessIdentity` format: not comparable, so the process is unverifiable.
+            start_identity: Some(String::from("Thu Dec 26 10:00:00 2026")),
+            argv_hash: String::from("sha256:test"),
+            owner_op: String::from("op-old"),
+            stage: String::from("demo"),
+            run_id: String::from("run-old"),
+            outcome: None,
+        })
+        .unwrap();
+    let down = engine.lifecycle_down(&lifecycle_request("op-down"));
+    let clean = down
+        .as_ref()
+        .is_ok_and(|outcome| outcome.state == StageState::Down);
+    let still_running = sleeper.try_wait().unwrap().is_none();
+    drop(sleeper.kill());
+    drop(sleeper.wait());
+    assert!(
+        still_running,
+        "an unverifiable process must not be signalled"
+    );
+    assert!(
+        !clean,
+        "reported clean with an unverifiable live process: {down:?}"
+    );
+    stage_testkit::cleanup_temp_root(&root);
+}

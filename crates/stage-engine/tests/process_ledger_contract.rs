@@ -320,3 +320,43 @@ fn a_ledger_record_in_the_old_lstart_format_is_never_adopted_or_signalled() {
     drop(child.kill());
     drop(child.wait());
 }
+
+/// A live pid with a current-format identity that no longer matches is a different process (pid
+/// reuse): it is not ours and not a verification failure.
+#[test]
+fn a_reused_pid_with_a_current_format_identity_is_dropped_not_unverified() {
+    let root = temp_root("reused");
+    let ledger = ProcessLedger::new(root.join("processes.jsonl"));
+    let mut child = spawn_group_sleeper();
+    let pid = child.id();
+    ledger
+        .append(&record(
+            pid,
+            pid,
+            Some(String::from("linux:other-boot:1")),
+            ProcessKind::Job,
+        ))
+        .unwrap();
+    let report = ledger
+        .stop_live(Some(ProcessKind::Job), &SystemProcessProbe, 150)
+        .unwrap();
+    assert!(report.unverified.is_empty(), "{report:?}");
+    assert!(report.stopped.is_empty() && report.remaining.is_empty());
+    assert!(alive(pid));
+    drop(child.kill());
+    drop(child.wait());
+}
+
+#[test]
+fn stop_report_names_unverified_pids_in_a_verification_failure() {
+    let report = stage_engine::supervisor::StopReport {
+        unverified: vec![7, 9],
+        ..Default::default()
+    };
+    let (code, message) = report.failure("job");
+    assert_eq!(
+        code,
+        stage_core::error::ErrorCode::CleanupVerificationFailed
+    );
+    assert!(message.contains('7') && message.contains('9'), "{message}");
+}

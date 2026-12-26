@@ -116,7 +116,7 @@ count = 1
 [[finding]]
 path = "crates/stage-engine/src/engine.rs"
 pattern = "if_let_ok_without_else"
-count = 6
+count = 5
 
 [[finding]]
 path = "crates/stage-engine/src/engine.rs"
@@ -126,7 +126,7 @@ count = 6
 [[finding]]
 path = "crates/stage-engine/src/engine.rs"
 pattern = "unwrap_or_default"
-count = 2
+count = 1
 
 [[finding]]
 path = "crates/stage-engine/src/engine.rs"

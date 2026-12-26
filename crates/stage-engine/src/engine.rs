@@ -3473,29 +3473,26 @@ impl Engine {
                         }
                     }
                     match ledger_result {
-                        Ok(report) if report.remaining.is_empty() => {
+                        Ok(report)
+                            if report.remaining.is_empty() && report.unverified.is_empty() =>
+                        {
                             residual.jobs_running = Some(Vec::new());
                             cleanup_steps.push(CleanupStep::ok(step_name));
                         }
                         Ok(report) => {
-                            residual.jobs_running =
-                                Some(report.remaining.iter().map(|pid| pid.to_string()).collect());
-                            let detail = format!(
-                                "tracked job processes still alive: {:?}",
-                                report.remaining
+                            residual.jobs_running = Some(
+                                report
+                                    .remaining
+                                    .iter()
+                                    .chain(report.unverified.iter())
+                                    .map(|pid| pid.to_string())
+                                    .collect(),
                             );
+                            let (code, detail) = report.failure("job");
                             cleanup_failed = true;
                             safety_ok = false;
-                            cleanup_steps.push(CleanupStep::failed(
-                                step_name,
-                                ErrorCode::CleanupJobStopFailed,
-                                &detail,
-                            ));
-                            cleanup_errors.push(cleanup_step_error(
-                                step_name,
-                                ErrorCode::CleanupJobStopFailed,
-                                detail,
-                            ));
+                            cleanup_steps.push(CleanupStep::failed(step_name, code, &detail));
+                            cleanup_errors.push(cleanup_step_error(step_name, code, detail));
                         }
                         Err(err) => {
                             residual.jobs_running = None;
@@ -3652,26 +3649,17 @@ impl Engine {
                         }
                     }
                     match ledger_result {
-                        Ok(report) if report.remaining.is_empty() => {
+                        Ok(report)
+                            if report.remaining.is_empty() && report.unverified.is_empty() =>
+                        {
                             cleanup_steps.push(CleanupStep::ok(step_name));
                         }
                         Ok(report) => {
-                            let detail = format!(
-                                "tracked watchdog processes still alive: {:?}",
-                                report.remaining
-                            );
+                            let (code, detail) = report.failure("watchdog");
                             cleanup_failed = true;
                             safety_ok = false;
-                            cleanup_steps.push(CleanupStep::failed(
-                                step_name,
-                                ErrorCode::CleanupJobStopFailed,
-                                &detail,
-                            ));
-                            cleanup_errors.push(cleanup_step_error(
-                                step_name,
-                                ErrorCode::CleanupJobStopFailed,
-                                detail,
-                            ));
+                            cleanup_steps.push(CleanupStep::failed(step_name, code, &detail));
+                            cleanup_errors.push(cleanup_step_error(step_name, code, detail));
                         }
                         Err(err) => {
                             cleanup_failed = true;
@@ -4996,18 +4984,17 @@ impl Engine {
             .collect();
         let process_ledger = ProcessLedger::new(self.roots.process_ledger_path());
         let idempotency_ledger = IdempotencyLedger::new(self.roots.idempotency_path());
-        let ledger_records = process_ledger.read_all();
+        // An unreadable ledger is not an empty one: stop before any sweep believes it is clean.
+        let ledger_records = process_ledger.read_all()?;
         let mut stages: BTreeSet<String> = pending.iter().map(|op| op.stage.clone()).collect();
         for stage in journal.known_stages()? {
             if !active_stages.contains(&stage) {
                 stages.insert(stage);
             }
         }
-        if let Ok(records) = &ledger_records {
-            for record in records {
-                if record.event == "started" && !active_stages.contains(&record.stage) {
-                    stages.insert(record.stage.clone());
-                }
+        for record in &ledger_records {
+            if record.event == "started" && !active_stages.contains(&record.stage) {
+                stages.insert(record.stage.clone());
             }
         }
         let recovery_owner = format!("recovery:{}", std::process::id());
@@ -5082,31 +5069,20 @@ impl Engine {
             held_locks.push((slot.clone(), stage_lock));
             held_locks.push((slot.clone(), workspace_lock));
         }
-        match &ledger_records {
-            Ok(records) => {
-                let sweep_records: Vec<_> = records
-                    .iter()
-                    .filter(|record| !skipped_stages.contains(&record.stage))
-                    .cloned()
-                    .collect();
-                let report = process_ledger.stop_live_records(
-                    &sweep_records,
-                    None,
-                    self.platform.probe.as_ref(),
-                    500,
-                )?;
-                if !report.remaining.is_empty() {
-                    return Err(error(
-                        ErrorCode::CleanupJobStopFailed,
-                        Phase::Restore,
-                        format!(
-                            "recovery global process sweep left processes alive: {:?}",
-                            report.remaining
-                        ),
-                    ));
-                }
-            }
-            Err(err) => return Err(err.clone()),
+        let sweep_records: Vec<_> = ledger_records
+            .iter()
+            .filter(|record| !skipped_stages.contains(&record.stage))
+            .cloned()
+            .collect();
+        let report = process_ledger.stop_live_records(
+            &sweep_records,
+            None,
+            self.platform.probe.as_ref(),
+            500,
+        )?;
+        if !report.remaining.is_empty() || !report.unverified.is_empty() {
+            let (code, detail) = report.failure("recovery sweep");
+            return Err(error(code, Phase::Restore, detail));
         }
         for stage in stages
             .iter()
@@ -6965,29 +6941,23 @@ impl Engine {
         let mut clean = true;
         // 1. stop jobs
         let ledger = ProcessLedger::new(self.roots.process_ledger_path());
+        // An unreadable ledger is not an empty ledger: refuse rather than report a clean stage.
         let stage_records: Vec<_> = ledger
-            .read_all()
-            .unwrap_or_default()
+            .read_all()?
             .into_iter()
             .filter(|record| record.stage == request.stage)
             .collect();
         let stop_result =
             ledger.stop_live_records(&stage_records, None, self.platform.probe.as_ref(), 500);
         match stop_result {
-            Ok(report) if report.remaining.is_empty() => steps.push(CleanupStep::ok("stop_jobs")),
+            Ok(report) if report.remaining.is_empty() && report.unverified.is_empty() => {
+                steps.push(CleanupStep::ok("stop_jobs"));
+            }
             Ok(report) => {
                 clean = false;
-                let message = format!("stage processes still alive: {:?}", report.remaining);
-                steps.push(CleanupStep::failed(
-                    "stop_jobs",
-                    ErrorCode::CleanupJobStopFailed,
-                    &message,
-                ));
-                cleanup_errors.push(error(
-                    ErrorCode::CleanupJobStopFailed,
-                    Phase::Cleanup,
-                    message,
-                ));
+                let (code, message) = report.failure("stage");
+                steps.push(CleanupStep::failed("stop_jobs", code, &message));
+                cleanup_errors.push(error(code, Phase::Cleanup, message));
             }
             Err(err) => {
                 if abort_on_durable_write(&err) {

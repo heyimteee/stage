@@ -23,6 +23,12 @@ impl ProcessIdentity {
     }
 }
 
+/// Whether `identity` is in a format this build produces (and so can be compared exactly).
+/// Anything else, such as the old `ps -o lstart=` text, is unverifiable.
+pub fn is_current_format(identity: &str) -> bool {
+    identity.starts_with("linux:") || identity.starts_with("macos:")
+}
+
 /// An unknown identity (`None`) is never equal to anything, including another unknown one.
 pub fn identity_matches(expected: Option<&str>, actual: Option<&str>) -> bool {
     matches!((expected, actual), (Some(left), Some(right)) if left == right)
