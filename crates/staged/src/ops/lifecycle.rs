@@ -153,36 +153,26 @@ pub(crate) fn recovery_required_error(
 pub(crate) fn pending_operation_active_in_daemon(
     inner: &DaemonInner,
     op: &PendingOperation,
-) -> bool {
+) -> Result<bool, StageError> {
+    // A probe that fails is an error: reading it as "inactive" would recover a live operation.
     if HostLease::new(inner.roots.host_lease_path())
-        .status(0)
-        .ok()
-        .flatten()
+        .status(0)?
         .is_some_and(|holder| holder.op_id == op.op_id)
     {
-        return true;
+        return Ok(true);
     }
-    if let Ok(lock) = StageLock::new(&inner.roots.runtime_root, &op.stage) {
+    for lock in [
+        StageLock::new(&inner.roots.runtime_root, &op.stage)?,
+        StageLock::workspace(&inner.roots.runtime_root, &op.stage)?,
+    ] {
         if lock
-            .holder()
-            .ok()
-            .flatten()
+            .holder()?
             .is_some_and(|holder| holder.op_id == op.op_id)
         {
-            return true;
+            return Ok(true);
         }
     }
-    if let Ok(lock) = StageLock::workspace(&inner.roots.runtime_root, &op.stage) {
-        if lock
-            .holder()
-            .ok()
-            .flatten()
-            .is_some_and(|holder| holder.op_id == op.op_id)
-        {
-            return true;
-        }
-    }
-    false
+    Ok(false)
 }
 
 pub fn refresh_pending_recovery(
@@ -190,11 +180,12 @@ pub fn refresh_pending_recovery(
     boundary: Option<&str>,
 ) -> Result<Vec<PendingRecovery>, StageError> {
     let journal = Journal::new(inner.roots.journal_path());
-    let pending: Vec<PendingOperation> = journal
-        .pending_operations()?
-        .into_iter()
-        .filter(|op| !pending_operation_active_in_daemon(inner, op))
-        .collect();
+    let mut pending: Vec<PendingOperation> = Vec::new();
+    for op in journal.pending_operations()? {
+        if !pending_operation_active_in_daemon(inner, &op)? {
+            pending.push(op);
+        }
+    }
     let mut entries = inner
         .pending_recovery
         .lock()
@@ -535,17 +526,16 @@ pub(crate) fn handle_stages_list(
     ))
 }
 
-pub(crate) fn stage_known(inner: &DaemonInner, stage: &str) -> bool {
+/// Whether the journal knows the stage. An unreadable journal is an error, not "unknown stage".
+pub(crate) fn stage_known(inner: &DaemonInner, stage: &str) -> Result<bool, StageError> {
     let journal = Journal::new(inner.roots.journal_path());
-    let known = journal.known_stages().unwrap_or_default();
-    if known.iter().any(|item| item == stage) {
-        return true;
+    if journal.known_stages()?.iter().any(|item| item == stage) {
+        return Ok(true);
     }
-    journal
-        .pending_operations()
-        .unwrap_or_default()
+    Ok(journal
+        .pending_operations()?
         .iter()
-        .any(|op| op.stage == stage)
+        .any(|op| op.stage == stage))
 }
 
 pub(crate) fn handle_stages_show(
@@ -557,7 +547,7 @@ pub(crate) fn handle_stages_show(
         .get("stage")
         .and_then(Value::as_str)
         .ok_or_else(|| request_error(ErrorCode::RequestInvalid, "stage is required"))?;
-    if !stage_known(inner, stage) {
+    if !stage_known(inner, stage)? {
         return Err(request_error(
             ErrorCode::ConfigStageNotFound,
             format!("stage '{stage}' is not registered"),
@@ -691,7 +681,7 @@ pub(crate) fn handle_stages_down(
         Some(stage) => stage.to_owned(),
         None => load_manifest(inner, &request.params)?.manifest.name.clone(),
     };
-    if !stage_known(inner, &stage) {
+    if !stage_known(inner, &stage)? {
         return Err(request_error(
             ErrorCode::ConfigStageNotFound,
             format!("stage '{stage}' is not registered"),

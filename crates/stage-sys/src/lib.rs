@@ -30,8 +30,11 @@ pub use proc_start::process_start_time;
 mod proc_start {
     use super::StartTime;
 
-    /// `sizeof(struct kinfo_proc)` on 64-bit macOS (`<sys/sysctl.h>`); the call must return
-    /// exactly this many bytes or the layout below cannot be trusted.
+    /// `sizeof(struct kinfo_proc)` on 64-bit macOS (`<sys/sysctl.h>`, macOS SDK, `struct
+    /// kinfo_proc { struct extern_proc kp_proc; struct eproc kp_eproc; }`); the call must return
+    /// exactly this many bytes or the layout below cannot be trusted. The `libc` crate does not
+    /// export `kinfo_proc`/`extern_proc` for apple targets, hence the head struct below, taken from
+    /// `struct extern_proc` in `<sys/proc.h>` (LP64: timeval, two pointers, int, char, pid_t).
     const KINFO_PROC_SIZE: usize = 648;
 
     /// The head of `struct kinfo_proc`, which starts with `struct extern_proc`: its union begins
@@ -47,7 +50,13 @@ mod proc_start {
         p_pid: i32,
     }
 
+    const _: () = assert!(std::mem::offset_of!(ExternProcHead, p_starttime) == 0);
+    const _: () = assert!(std::mem::offset_of!(ExternProcHead, p_vmspace) == 16);
+    const _: () = assert!(std::mem::offset_of!(ExternProcHead, p_sigacts) == 24);
+    const _: () = assert!(std::mem::offset_of!(ExternProcHead, p_flag) == 32);
+    const _: () = assert!(std::mem::offset_of!(ExternProcHead, p_stat) == 36);
     const _: () = assert!(std::mem::offset_of!(ExternProcHead, p_pid) == 40);
+    const _: () = assert!(KINFO_PROC_SIZE == 648);
     const _: () = assert!(std::mem::size_of::<ExternProcHead>() <= KINFO_PROC_SIZE);
 
     #[repr(C, align(8))]

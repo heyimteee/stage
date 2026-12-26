@@ -6987,3 +6987,36 @@ fn lifecycle_down_fails_verification_when_a_live_process_cannot_be_checked() {
     );
     stage_testkit::cleanup_temp_root(&root);
 }
+
+#[test]
+fn recovery_does_not_treat_an_unprobeable_lock_as_proof_the_operation_is_inactive() {
+    use std::os::unix::fs::PermissionsExt;
+    let now = 1_790_006_300;
+    let (root, roots, loaded, plan, _counter, platform) =
+        crash_fixture("recovery-unprobeable", now);
+    let run_id = "run-20261220T165002Z-c1b2c3d4";
+    let hook = Arc::new(
+        |boundary: &str, _class: stage_core::durable::DurableWriteClass| {
+            if boundary == "journal.append_synced.phase.execute" {
+                stage_core::durable::inject_crash();
+            }
+        },
+    );
+    let engine = Engine::new(roots.clone(), platform.bundle()).with_durable_write_hook(hook);
+    let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        engine.run_test(&request(run_id, &loaded, plan, ModeId::Twin))
+    }));
+    assert!(crashed.is_err());
+    let lock = stage_engine::locks::StageLock::new(&roots.runtime_root, "demo").unwrap();
+    create_private_dir_all(lock.path().parent().unwrap());
+    fs::write(lock.path(), "").unwrap();
+    fs::set_permissions(lock.path(), fs::Permissions::from_mode(0o000)).unwrap();
+    let result = Engine::new(roots.clone(), platform.bundle()).recover(now + 1000, 600);
+    fs::set_permissions(lock.path(), fs::Permissions::from_mode(0o600)).unwrap();
+    // The probe failed, so whether the operation is live is unknown: nothing may be recovered.
+    assert!(
+        result.as_ref().is_err() || result.as_ref().unwrap().recovered_operations.is_empty(),
+        "recovered an operation whose liveness could not be probed: {result:?}"
+    );
+    stage_testkit::cleanup_temp_root(&root);
+}

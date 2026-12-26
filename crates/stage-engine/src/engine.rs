@@ -1977,41 +1977,35 @@ impl Engine {
         Ok(stage_lock)
     }
 
-    fn pending_operation_locked_on_stage(&self, op: &PendingOperation) -> bool {
-        if let Ok(lock) = StageLock::new(&self.roots.runtime_root, &op.stage) {
+    /// Whether the stage or workspace lock records this operation as its holder. A lock that
+    /// cannot be probed is an error, never "not held": the caller would treat a live operation
+    /// as abandoned.
+    fn pending_operation_locked_on_stage(&self, op: &PendingOperation) -> Result<bool, StageError> {
+        let locks = [
+            StageLock::new(&self.roots.runtime_root, &op.stage)?,
+            StageLock::workspace(&self.roots.runtime_root, &op.stage)?,
+        ];
+        for lock in &locks {
             if lock
-                .holder()
-                .ok()
-                .flatten()
+                .holder()?
                 .is_some_and(|holder| holder.op_id == op.op_id)
             {
-                return true;
+                return Ok(true);
             }
         }
-        if let Ok(lock) = StageLock::workspace(&self.roots.runtime_root, &op.stage) {
-            if lock
-                .holder()
-                .ok()
-                .flatten()
-                .is_some_and(|holder| holder.op_id == op.op_id)
-            {
-                return true;
-            }
-        }
-        false
+        Ok(false)
     }
 
     /// Whether the pending journal operation still owns a live flock. A live claim
     /// flock belongs to an active in-process operation; a released flock means the
     /// recorded holder is stale even when the recorded pid is our own or still alive.
-    fn pending_operation_active(&self, op: &PendingOperation) -> bool {
+    /// A probe that fails is an error, not "inactive".
+    fn pending_operation_active(&self, op: &PendingOperation) -> Result<bool, StageError> {
         if HostLease::new(self.roots.host_lease_path())
-            .status(0)
-            .ok()
-            .flatten()
+            .status(0)?
             .is_some_and(|holder| holder.op_id == op.op_id)
         {
-            return true;
+            return Ok(true);
         }
         self.pending_operation_locked_on_stage(op)
     }
@@ -2022,10 +2016,14 @@ impl Engine {
         operation: &str,
     ) -> Result<(), StageError> {
         let pending = journal.pending_operations()?;
-        let Some(op) = pending
-            .into_iter()
-            .find(|op| !self.pending_operation_active(op))
-        else {
+        let mut inactive = None;
+        for op in pending {
+            if !self.pending_operation_active(&op)? {
+                inactive = Some(op);
+                break;
+            }
+        }
+        let Some(op) = inactive else {
             return Ok(());
         };
         let boundary = format!("operation.{}", op.last_phase);
@@ -4968,11 +4966,12 @@ impl Engine {
             }
         }
         let all_pending = journal.pending_operations()?;
-        let active_pending: BTreeSet<String> = all_pending
-            .iter()
-            .filter(|op| self.pending_operation_locked_on_stage(op))
-            .map(|op| op.op_id.clone())
-            .collect();
+        let mut active_pending: BTreeSet<String> = BTreeSet::new();
+        for op in &all_pending {
+            if self.pending_operation_locked_on_stage(op)? {
+                active_pending.insert(op.op_id.clone());
+            }
+        }
         let active_stages: BTreeSet<String> = all_pending
             .iter()
             .filter(|op| active_pending.contains(&op.op_id))
