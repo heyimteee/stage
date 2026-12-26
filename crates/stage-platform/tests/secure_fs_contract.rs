@@ -8,7 +8,10 @@ static SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[cfg(test)]
 fn temp_root(name: &str) -> PathBuf {
-    let path = std::env::temp_dir().join(format!(
+    // Canonical base: on macOS temp_dir() is under the /var -> /private/var symlink, which the
+    // no-follow primitives under test refuse.
+    let base = std::fs::canonicalize(std::env::temp_dir()).expect("canonical temp dir");
+    let path = base.join(format!(
         "stage-secure-fs-{}-{}-{name}",
         std::process::id(),
         SEQ.fetch_add(1, Ordering::SeqCst)

@@ -1476,8 +1476,10 @@ fn helper_client_rejects_oversize_or_truncated_reply_lines_without_unbounded_rea
             BufReader::new(stream.try_clone().unwrap())
                 .read_line(&mut line)
                 .unwrap();
-            stream.write_all(reply.as_bytes()).unwrap();
-            stream.flush().unwrap();
+            // The client stops reading at its limit and closes; with small macOS socket
+            // buffers the oversize write then sees EPIPE, which is expected here.
+            drop(stream.write_all(reply.as_bytes()));
+            drop(stream.flush());
         });
         let request = HelperChannelRequest {
             request_id: String::from("bounded-1"),

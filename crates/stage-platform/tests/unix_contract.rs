@@ -1,8 +1,19 @@
-use std::os::unix::net::UnixStream;
+use std::os::unix::net::{UnixListener, UnixStream};
+
+/// A connected pair over a real listener: macOS gives `socketpair` no peer credentials, so
+/// credential tests connect to a bound socket under a short canonical root.
+#[cfg(test)]
+fn connected_pair() -> (UnixStream, UnixStream, stage_test_support::ShortTempRoot) {
+    let root = stage_test_support::short_temp_root().unwrap();
+    let listener = UnixListener::bind(root.path().join("p.sock")).unwrap();
+    let client = UnixStream::connect(root.path().join("p.sock")).unwrap();
+    let (server, _) = listener.accept().unwrap();
+    (client, server, root)
+}
 
 #[test]
 fn peer_auth_accepts_only_same_uid_and_reads_real_socket_credentials() {
-    let (left, _right) = UnixStream::pair().unwrap();
+    let (left, _right, _root) = connected_pair();
     let uid = stage_platform::unix::current_uid().unwrap();
     let peer = stage_platform::unix::peer_uid(&left).unwrap();
     assert_eq!(peer, uid);
@@ -19,7 +30,7 @@ fn peer_auth_accepts_only_same_uid_and_reads_real_socket_credentials() {
 
 #[test]
 fn client_peer_verification_accepts_own_uid_and_rejects_mismatch() {
-    let (left, _right) = UnixStream::pair().unwrap();
+    let (left, _right, _root) = connected_pair();
     let uid = stage_platform::unix::peer_uid(&left).unwrap();
     let socket_path = std::path::Path::new("/tmp/stage-control-test.sock");
     assert!(stage_platform::unix::verify_peer_uid(&left, uid, socket_path).is_ok());

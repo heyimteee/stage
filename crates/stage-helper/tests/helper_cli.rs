@@ -202,26 +202,25 @@ fn dry_run_remove_account_and_tcc_plan_without_caller_approvals_path() {
 
 #[test]
 fn execute_on_linux_exits_97_and_caller_approval_flags_are_gone() {
-    if cfg!(target_os = "macos") {
-        return;
+    if !cfg!(target_os = "macos") {
+        let output = Command::new(binary())
+            .args([
+                "--json",
+                "--execute",
+                "remove-account",
+                "--account",
+                "smoke",
+                "--uid",
+                "502",
+            ])
+            .output()
+            .expect("run stage-helper");
+        assert_eq!(output.status.code(), Some(97));
+        let value: Value = serde_json::from_slice(&output.stdout).expect("json");
+        assert_eq!(value["ok"], false);
+        assert_eq!(value["error_code"], "refused");
+        assert!(value["error"].as_str().unwrap_or("").contains("non-macOS"));
     }
-    let output = Command::new(binary())
-        .args([
-            "--json",
-            "--execute",
-            "remove-account",
-            "--account",
-            "smoke",
-            "--uid",
-            "502",
-        ])
-        .output()
-        .expect("run stage-helper");
-    assert_eq!(output.status.code(), Some(97));
-    let value: Value = serde_json::from_slice(&output.stdout).expect("json");
-    assert_eq!(value["ok"], false);
-    assert_eq!(value["error_code"], "refused");
-    assert!(value["error"].as_str().unwrap_or("").contains("non-macOS"));
 
     for removed in [
         vec![
@@ -565,6 +564,12 @@ fn every_planned_helper_argv_round_trips_through_real_helper_parser() {
             .args(&argv)
             .output()
             .expect("run helper");
+        if operation_baseline.is_some() && cfg!(target_os = "macos") {
+            // Planning restore-baseline on macOS runs the real `launchctl print-disabled
+            // gui/<uid>`, which depends on the host having that user domain; the plan itself
+            // is covered by the fake-host executor tests, so this CLI smoke skips it here.
+            continue;
+        }
         if operation_baseline.is_some() && !cfg!(target_os = "macos") {
             assert_eq!(output.status.code(), Some(97), "op {op:?}");
             let value: Value = serde_json::from_slice(&output.stdout).expect("json");
