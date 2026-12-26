@@ -238,6 +238,12 @@ impl Agent {
         Ok(())
     }
 
+    /// Connection threads the agent still holds a handle to (running, or finished but not yet
+    /// reaped by the next accept).
+    pub fn tracked_workers(&self) -> Result<usize, StageError> {
+        Ok(lock(&self.shared.workers)?.len())
+    }
+
     /// Stop serving, drop every connection and remove `driver/` (the agent created all of it).
     pub fn close(mut self) -> Result<(), StageError> {
         self.shared.shutdown.store(true, Ordering::SeqCst);
@@ -309,9 +315,20 @@ fn accept_loop(shared: &Arc<Shared>, listener: &UnixListener, wake: &std::os::fd
         }
         let worker_shared = Arc::clone(shared);
         let worker = std::thread::spawn(move || conn::serve(&worker_shared, stream, conn_id));
-        match shared.workers.lock() {
-            Ok(mut workers) => workers.push(worker),
-            Err(_) => return,
+        let Ok(mut workers) = shared.workers.lock() else {
+            return;
+        };
+        // Reap finished workers so handles stay bounded by the live connections.
+        let (finished, running): (Vec<_>, Vec<_>) =
+            workers.drain(..).partition(JoinHandle::is_finished);
+        *workers = running;
+        workers.push(worker);
+        drop(workers);
+        for done in finished {
+            if done.join().is_err() {
+                shared.accept_failed.store(true, Ordering::SeqCst);
+                drop(shared.journal.record("worker.panicked", json!({})));
+            }
         }
     }
 }

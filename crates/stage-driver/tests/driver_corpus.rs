@@ -1446,4 +1446,18 @@ mod corpus {
         assert_eq!(echoed["ok"], true);
         assert!(!fx.journal_text().contains(&token));
     }
+
+    #[test]
+    fn review_02_many_sequential_connections_leave_at_most_the_cap_of_workers() {
+        let fx = start_fixture();
+        for _ in 0..limits::MAX_CONNECTIONS * 4 {
+            drop(ready(&fx));
+            fx.agent.as_ref().unwrap().wait_idle().unwrap();
+        }
+        let tracked = fx.agent.as_ref().unwrap().tracked_workers().unwrap();
+        assert!(
+            tracked <= limits::MAX_CONNECTIONS,
+            "{tracked} worker handles kept"
+        );
+    }
 }
