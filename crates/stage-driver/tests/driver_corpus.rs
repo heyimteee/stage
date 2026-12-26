@@ -1429,4 +1429,21 @@ mod corpus {
         signal_if_current(&genuine, term).unwrap();
         sleeper.0.wait().unwrap();
     }
+
+    #[test]
+    fn review_01_a_client_id_holding_a_secret_never_reaches_the_journal() {
+        let fx = start_fixture();
+        let mut conn = ready(&fx);
+        let token = fx.token();
+        let reply = call(&mut conn, &token, "session.info", json!({}));
+        assert_eq!(reply["ok"], true);
+        let echoed = call(
+            &mut conn,
+            "e",
+            "fake.echo",
+            json!({"text": format!("x {token}")}),
+        );
+        assert_eq!(echoed["ok"], true);
+        assert!(!fx.journal_text().contains(&token));
+    }
 }

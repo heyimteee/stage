@@ -65,10 +65,9 @@ impl<'a> Wire<'a> {
         let redacted = redact_envelope_value(&self.shared.redactor, frame.clone());
         if redacted != frame {
             // Say that something was masked, never what.
-            self.shared.journal.record(
-                "redaction.applied",
-                json!({"conn_id": self.conn_id, "id": frame.get("id")}),
-            )?;
+            self.shared
+                .journal
+                .record("redaction.applied", json!({"conn_id": self.conn_id}))?;
         }
         let frame = redacted;
         let mut bytes = serde_json::to_vec(&frame)
@@ -728,7 +727,7 @@ fn run_op(
         Some(class) => {
             shared.journal.record(
                 "op.start",
-                json!({"conn_id": conn_id, "id": request.id, "op": request.op}),
+                json!({"conn_id": conn_id, "id": shared.redactor.scrub_str(&request.id), "op": request.op}),
             )?;
             // A mutation holds the run-wide lane for the whole op; reads never wait for it.
             let lane = match class {
@@ -742,7 +741,7 @@ fn run_op(
     };
     shared.journal.record(
         "op.end",
-        json!({"conn_id": conn_id, "id": request.id, "ok": outcome.is_ok()}),
+        json!({"conn_id": conn_id, "id": shared.redactor.scrub_str(&request.id), "ok": outcome.is_ok()}),
     )?;
     outcome
 }
