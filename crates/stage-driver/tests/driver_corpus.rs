@@ -131,9 +131,13 @@ mod corpus {
     }
 
     fn connect_to(sock: &Path) -> Conn {
+        connect_to_within(sock, IO_TIMEOUT)
+    }
+
+    fn connect_to_within(sock: &Path, io_timeout: Duration) -> Conn {
         let stream = UnixStream::connect(sock).unwrap();
-        stream.set_read_timeout(Some(IO_TIMEOUT)).unwrap();
-        stream.set_write_timeout(Some(IO_TIMEOUT)).unwrap();
+        stream.set_read_timeout(Some(io_timeout)).unwrap();
+        stream.set_write_timeout(Some(io_timeout)).unwrap();
         Conn {
             reader: BufReader::new(stream.try_clone().unwrap()),
             writer: stream,
@@ -173,6 +177,16 @@ mod corpus {
         json!({"v":1,"id":"h","op":"hello","args":{
         "protocol":{"min":min,"max":max},"run_id":run_id,"role":"client","token":token,
         "client":{"name":"corpus","version":"0"}}})
+    }
+
+    /// A ready connection whose client I/O only gives up at `AGENT_PROGRESS_BOUND`, for tests
+    /// that move megabytes through a held agent and must not depend on CPU speed.
+    fn ready_patient(fx: &Fixture) -> Conn {
+        let mut conn = connect_to_within(&fx.driver_dir.join("driver.sock"), AGENT_PROGRESS_BOUND);
+        conn.send_line(&hello(&fx.token(), RUN_ID, 1, 1));
+        let reply = conn.frame().unwrap();
+        assert_eq!(reply["ok"], true, "{reply}");
+        conn
     }
 
     fn ready(fx: &Fixture) -> Conn {
@@ -1160,7 +1174,9 @@ mod corpus {
     #[test]
     fn corpus_13_the_connection_after_the_cap_is_refused_with_a_conflict() {
         let fx = start_fixture();
-        let held: Vec<Conn> = (0..limits::MAX_CONNECTIONS).map(|_| ready(&fx)).collect();
+        let held: Vec<Conn> = (0..limits::MAX_CONNECTIONS)
+            .map(|_| ready_patient(&fx))
+            .collect();
         let mut extra = connect(&fx);
         let reply = extra.frame().unwrap();
         assert_eq!(error_code(&reply), "driver.conflict");
@@ -1645,7 +1661,7 @@ mod corpus {
             advertised["result"]["limits"]["max_queued_bytes_per_conn"],
             limits::MAX_QUEUED_BYTES_PER_CONN
         );
-        let mut conn = ready(&fx);
+        let mut conn = ready_patient(&fx);
         fx.backend.close_gate();
         let pad = "p".repeat(limits::MAX_REQUEST_FRAME_BYTES * 3 / 4);
         let total = 8;
