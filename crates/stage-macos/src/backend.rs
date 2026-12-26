@@ -48,8 +48,6 @@ pub struct MacHostConfig {
     #[cfg(feature = "test-seams")]
     pub helper_expected_server_uid: u32,
     pub viewerd_bin: PathBuf,
-    /// Stage binary hosting the spawn gate; validated when the platform is built.
-    pub spawn_gate: PathBuf,
     pub golden_home_tag: Option<String>,
     pub profile_hash: Option<String>,
     pub prelogin_disable_labels: Vec<String>,
@@ -82,7 +80,6 @@ impl MacHostConfig {
             #[cfg(feature = "test-seams")]
             helper_expected_server_uid: 0,
             viewerd_bin: default_viewerd_bin(),
-            spawn_gate: default_spawn_gate(),
             golden_home_tag: None,
             profile_hash: None,
             prelogin_disable_labels: Vec::new(),
@@ -113,9 +110,6 @@ impl MacHostConfig {
         }
         if let Some(path) = &cfg.stage.viewerd_bin {
             config.viewerd_bin = PathBuf::from(path);
-        }
-        if let Some(path) = &cfg.stage.spawn_gate {
-            config.spawn_gate = PathBuf::from(path);
         }
         config.golden_home_tag = cfg.stage.golden_home_tag.clone();
         config.profile_hash = cfg.stage.profile_hash.clone();
@@ -186,7 +180,6 @@ impl MacHostConfig {
             ("stage.helper_bin", &self.helper_bin),
             ("stage.helper_socket", &self.helper_socket),
             ("stage.viewerd_bin", &self.viewerd_bin),
-            ("stage.spawn_gate", &self.spawn_gate),
         ] {
             let text = path.to_string_lossy();
             if !path.is_absolute()
@@ -272,12 +265,6 @@ impl MacHostConfig {
     }
 }
 
-/// The running executable hosts the gate (`staged` and `stage` dispatch it first thing in `main`)
-/// and is by construction installed wherever the engine runs.
-fn default_spawn_gate() -> PathBuf {
-    std::env::current_exe().unwrap_or_else(|_| PathBuf::new())
-}
-
 fn default_viewerd_bin() -> PathBuf {
     std::env::current_exe()
         .ok()
@@ -344,7 +331,15 @@ impl MacPlatform {
         spawner: Arc<dyn ViewerSpawner>,
     ) -> Result<Self, StageError> {
         config.validate()?;
-        let spawn_gate = SpawnGate::new(config.spawn_gate.clone())?;
+        // The running executable hosts the gate (`staged` and `stage` dispatch it first thing in
+        // `main`); it is always installed where the engine runs and is not user-configurable.
+        let spawn_gate = SpawnGate::new(std::env::current_exe().map_err(|error| {
+            StageError::new(
+                ErrorCode::ConfigUsageInvalid,
+                Phase::Preflight,
+                format!("cannot locate the running executable to host the spawn gate: {error}"),
+            )
+        })?)?;
         let config = Arc::new(config);
         let now = clock.now_unix();
         let probe_config = config.probe_config();

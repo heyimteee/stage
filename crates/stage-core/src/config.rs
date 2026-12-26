@@ -153,10 +153,6 @@ pub struct Stage {
     /// Absolute path to the `stage-viewerd` binary (default sibling of the current executable).
     #[serde(default)]
     pub viewerd_bin: Option<String>,
-    /// Absolute path to the Stage binary that hosts the spawn gate (`staged` or `stage`; default
-    /// is the running executable, which is always installed where the engine runs).
-    #[serde(default)]
-    pub spawn_gate: Option<String>,
     /// Absolute argv prefix for the shipped read-only panel probe (no environment lookup).
     #[serde(default)]
     pub panel_probe: Option<Vec<String>>,
@@ -302,9 +298,6 @@ impl Config {
         }
         if let Some(path) = &self.stage.viewerd_bin {
             validate_absolute_path("stage.viewerd_bin", path)?;
-        }
-        if let Some(path) = &self.stage.spawn_gate {
-            validate_absolute_path("stage.spawn_gate", path)?;
         }
         if let Some(path) = &self.stage.install_layout {
             validate_absolute_path("stage.install_layout", path)?;

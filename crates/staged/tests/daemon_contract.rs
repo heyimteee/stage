@@ -1182,7 +1182,9 @@ fn slow_subscriber_is_disconnected_with_cursor_expired_and_expired_subscribe_fai
         }),
     );
     assert_eq!(read_line(&mut reader)["type"], "ack");
-    let frame_started = !reader.fill_buf().unwrap().is_empty();
+    let frame_started = !stage_core::io_retry::fill_buf(&mut reader)
+        .unwrap()
+        .is_empty();
     assert!(
         frame_started,
         "the large event frame must begin before the consumer stops reading"
@@ -1332,7 +1334,9 @@ fn subscription_deadline_expires_after_blocked_large_frame_then_sends_end() {
         }),
     );
     assert_eq!(read_line(&mut reader)["type"], "ack");
-    let frame_started = !reader.fill_buf().unwrap().is_empty();
+    let frame_started = !stage_core::io_retry::fill_buf(&mut reader)
+        .unwrap()
+        .is_empty();
     assert!(
         frame_started,
         "the large event frame must begin before the consumer stops reading"

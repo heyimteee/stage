@@ -33,6 +33,10 @@ pub const SPAWN_GATE_IDENTITY: &str = "stage-spawn-gate/1";
 const EIO: i32 = 5;
 pub(crate) const READY: u8 = b'R';
 pub(crate) const GO: u8 = b'G';
+/// Go, and remove the variable macOS adds to every process that loads libSystem's CoreFoundation
+/// support, so that the program sees exactly the environment it was given.
+pub(crate) const GO_WITHOUT_CF_ENCODING: u8 = b'S';
+const CF_ENCODING_VAR: &str = "__CF_USER_TEXT_ENCODING";
 
 /// A validated path to an executable that hosts the spawn gate.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -114,16 +118,18 @@ fn run_spawn_gate(args: Vec<OsString>) -> i32 {
         return 125;
     }
     let mut go = [0_u8; 1];
-    match channel.read_exact(&mut go) {
-        Ok(()) if go[0] == GO => {}
+    let strip = match channel.read_exact(&mut go) {
+        Ok(()) if go[0] == GO => false,
+        Ok(()) if go[0] == GO_WITHOUT_CF_ENCODING => true,
         // EOF (the parent died or gave up) or garbage: never run the program.
         _ => return 125,
+    };
+    let mut command = Command::new(program);
+    command.arg0(argv0).args(rest).stdin(Stdio::null());
+    if strip {
+        command.env_remove(CF_ENCODING_VAR);
     }
-    let error = Command::new(program)
-        .arg0(argv0)
-        .args(rest)
-        .stdin(Stdio::null())
-        .exec();
+    let error = command.exec();
     // An exec error always carries an errno; EIO stands in for the impossible case so that the
     // parent still sees a failure rather than a success.
     let errno = match error.raw_os_error() {

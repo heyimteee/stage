@@ -857,7 +857,7 @@ fn read_line_capped(
 ) -> std::io::Result<LineRead> {
     let mut out = Vec::new();
     loop {
-        let buffer = reader.fill_buf()?;
+        let buffer = stage_core::io_retry::fill_buf(reader)?;
         if buffer.is_empty() {
             if out.is_empty() {
                 return Ok(LineRead::Eof);

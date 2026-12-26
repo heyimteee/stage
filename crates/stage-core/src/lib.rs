@@ -17,6 +17,7 @@ pub mod evidence_v2;
 pub mod export;
 pub mod guard;
 pub mod helper;
+pub mod io_retry;
 pub mod job;
 pub mod lease;
 pub mod lifecycle;

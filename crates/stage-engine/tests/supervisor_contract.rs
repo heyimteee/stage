@@ -538,7 +538,7 @@ mod gate_parity {
              out=$1; shift\n\
              { printf '%s\\0' \"$0\" \"$@\"; pwd; env | sort; \
                if IFS= read -r _l; then echo STDIN-DATA; else echo STDIN-EOF; fi; \
-               ls /proc/self/fd | sort -n | tr '\\n' ' '; } > \"$out\" 2>&1\n",
+               ls /dev/fd | sort -n | tr '\\n' ' '; } > \"$out\" 2>&1\n",
         );
         let args: Vec<&str> = vec![
             "plain",
@@ -556,6 +556,11 @@ mod gate_parity {
         let mut env = BTreeMap::new();
         env.insert(String::from("PATH"), String::from("/usr/bin:/bin"));
         env.insert(String::from("STAGE_PARITY"), String::from("a b\nc"));
+        // Given explicitly, the variable macOS adds on its own must survive; absent, it must not.
+        env.insert(
+            String::from("__CF_USER_TEXT_ENCODING"),
+            String::from("0x1F5:0x0:0x0"),
+        );
         let supervisor = supervisor();
         let mut captured = Vec::new();
         for ledgered in [false, true] {

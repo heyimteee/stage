@@ -2920,7 +2920,7 @@ mod peer_tests {
                 return;
             };
             let mut buffer = [0u8; 64];
-            let read = stream.read(&mut buffer).unwrap_or(0);
+            let read = stage_core::io_retry::read(&mut stream, &mut buffer).unwrap_or(0);
             server_received
                 .lock()
                 .unwrap()

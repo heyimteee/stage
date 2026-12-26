@@ -981,6 +981,12 @@ pub struct FakePlatform {
 /// `stage-spawn-gate` binary built next to the test executables. Nothing found is a typed error
 /// on every ledgered spawn; there is no ungated fallback.
 fn resolve_spawn_gate() -> Result<SpawnGate, StageError> {
+    static RESOLVED: std::sync::OnceLock<Result<SpawnGate, StageError>> =
+        std::sync::OnceLock::new();
+    RESOLVED.get_or_init(find_spawn_gate).clone()
+}
+
+fn find_spawn_gate() -> Result<SpawnGate, StageError> {
     let exe = std::env::current_exe().map_err(|error| {
         fake_error(
             ErrorCode::ConfigUsageInvalid,

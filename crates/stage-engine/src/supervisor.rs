@@ -688,7 +688,7 @@ fn capture_stream<R: Read>(
     let mut total = 0u64;
     let mut buffer = [0u8; 8192];
     loop {
-        let read = reader.read(&mut buffer)?;
+        let read = stage_core::io_retry::read(&mut reader, &mut buffer)?;
         if read == 0 {
             break;
         }
@@ -1033,7 +1033,14 @@ impl LocalSupervisor {
             // Go byte, then wait for the status fd to close: EOF means the program was exec'd
             // (the status fd is close-on-exec); four bytes are the errno of a failed exec.
             let mut status = Vec::new();
-            let outcome = std::io::Write::write_all(&mut parent_end, &[crate::spawn_gate::GO])
+            // macOS adds `__CF_USER_TEXT_ENCODING` to the gate process; the program must see
+            // only the environment it was given.
+            let go = if spec.env.contains_key("__CF_USER_TEXT_ENCODING") {
+                crate::spawn_gate::GO
+            } else {
+                crate::spawn_gate::GO_WITHOUT_CF_ENCODING
+            };
+            let outcome = std::io::Write::write_all(&mut parent_end, &[go])
                 .and_then(|()| parent_end.set_read_timeout(Some(GATE_READY_TIMEOUT)))
                 .and_then(|()| std::io::Read::read_to_end(&mut parent_end, &mut status));
             if let Err(error) = outcome {

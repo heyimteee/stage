@@ -750,7 +750,6 @@ fn local_v2_config_without_mac_builds_and_redacts_observed_identities() {
             idle_down_minutes: None,
             helper_bin: None,
             viewerd_bin: None,
-            spawn_gate: None,
             panel_probe: Some(vec![String::from("/path/to/panelprobe")]),
             golden_home_tag: None,
             profile_hash: None,
@@ -1098,7 +1097,6 @@ fn legacy_config_maps_lifecycle_fields_without_environment_selection() {
                 "/Library/PrivilegedHelperTools/io.stage/stage-helper",
             )),
             viewerd_bin: Some(String::from("/opt/stage/stage-viewerd")),
-            spawn_gate: None,
             panel_probe: Some(vec![
                 String::from("/opt/stage/panel-probe"),
                 String::from("--json"),
@@ -1821,32 +1819,5 @@ fn console_identity_is_unobserved_without_exactly_one_on_console_session() {
             error.details["reason"], "console_identity_unobserved",
             "{name}: {error:?}"
         );
-    }
-}
-
-#[test]
-fn platform_construction_refuses_an_unusable_spawn_gate() {
-    let root = TempRoot::new("gate-config");
-    let clock = Arc::new(TestClock::new(1_000));
-    let runner: Arc<dyn ProcessRunner> = Arc::new(fixture_runner(PANEL_JSON, "502", "501"));
-    let probe = Arc::new(CommandProbeSource::new(runner.clone(), clock.clone(), true));
-    let plain = root.join("not-executable");
-    std::fs::write(&plain, "x").unwrap();
-    for gate in [
-        root.join("absent"),
-        plain,
-        root.to_path_buf(),
-        PathBuf::from("relative-gate"),
-    ] {
-        let mut config =
-            MacHostConfig::new("stageaccount", 502, root.join("secret"), "127.0.0.1", 5901);
-        config.spawn_gate = gate.clone();
-        let roots = EngineRoots::under(&root);
-        let error =
-            match MacPlatform::new(config, roots, clock.clone(), runner.clone(), probe.clone()) {
-                Ok(_) => panic!("{gate:?} must be refused"),
-                Err(error) => error,
-            };
-        assert_eq!(error.code, ErrorCode::ConfigUsageInvalid, "{gate:?}");
     }
 }
