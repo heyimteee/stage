@@ -73,19 +73,19 @@ fn private_dir_creation_enforces_the_ancestor_invariant_before_creating() {
     assert!(secure_fs::ensure_private_dir(&ensured, uid).is_err());
     assert!(
         !ensured.exists(),
-        "ensure must not create under an unsafe ancestor"
+        "ensure must not create under an writable ancestor"
     );
     let fresh = state.join("fresh");
     assert!(secure_fs::create_fresh_private_dir(&fresh, uid).is_err());
     assert!(
         !fresh.exists(),
-        "create_fresh must not create under an unsafe ancestor"
+        "create_fresh must not create under an writable ancestor"
     );
     let checked = state.join("checked");
     assert!(stage_platform::store::create_private_dir_checked(&checked, uid).is_err());
     assert!(
         !checked.exists(),
-        "checked create must not create under an unsafe ancestor"
+        "checked create must not create under an writable ancestor"
     );
 
     std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o700)).unwrap();
