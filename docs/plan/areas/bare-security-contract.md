@@ -82,9 +82,12 @@ core only. Bare stays `available: false` until #10 records a login-safe validati
       re-discovered as baseline.
     - Retained baselines are never garbage-collected.
     - Retention is released only after a verified `restored`.
-11. **Every boot restores every non-terminal tx, including a committed `active` one.** No Bare
-    override survives a reboot, and `up` re-applies it. Reason: the boot pass does not have to
-    trust `commit` state, so a forged commit can at most cancel a deadline.
+11. **Every boot restores every non-terminal Bare tx, including a committed `active` one, and
+    retries every `failed` one.** No Bare override survives a reboot, and `up` re-applies it.
+    Reason: the boot pass does not have to trust `commit` state, so a forged commit can at most
+    cancel a deadline. The login gate that depends on the boot pass (G6) is owner-uid code, so it
+    is **advisory** against a hostile owner-uid process that drives loginwindow or Screen Sharing
+    itself. Its root-side backstop is the boot pass and the periodic pass, not the gate (§12).
 12. **A new helper op, `commit-trim`, moves `awaiting_login_proof` to `active`.** Area 06 §4.5 has
     the state but no op for it. The op can only cancel the overdue timer (§5.3).
 13. **The guard is a second binary in the `stage-helper` crate** (`src/bin/stage-guard.rs`) with
@@ -92,27 +95,43 @@ core only. Bare stays `available: false` until #10 records a login-safe validati
     `guard-status` and `restore-trim`. Both the helper and the guard call one restore function
     under one lock. Reason: recovery must work when the helper is wedged, and Area 04 §4.14
     requires no daemon dependency.
-14. **Restore acts only on the labels that Stage owns.** That is the journal's planned steps, plus
-    (on journal corruption) the compiled catalog's labels, plus any protected labels observed
-    disabled for the stage uid. Those protected labels are re-enabled (§5.4), which is the one
-    mutation outside the recorded baseline. Reason: the guard row in Area 06 §4.1 says never to
-    mutate beyond the baseline, and re-enabling a protected label is the login-safe direction.
-    Other drift is reported and never touched. This narrows the existing `RestoreBaseline`, which
-    enables every observed disabled label that is not in the baseline (`helper.rs:1844-1862`).
-    `RestoreBaseline` stays for Twin.
+14. **Restore acts only on the labels that Stage owns, and only ever enables.** The restore set is:
+    - the root journal's planned steps;
+    - on journal corruption, the compiled catalog's labels;
+    - any protected labels observed disabled for the stage uid.
+
+    Those protected labels are re-enabled (§5.4), which is the one mutation outside the recorded
+    baseline. Reason: the guard row in Area 06 §4.1 says never to mutate beyond the baseline, and
+    re-enabling a protected label is the login-safe direction. Other drift is reported and never
+    touched. This narrows the existing `RestoreBaseline`, which enables every observed disabled
+    label that is not in the baseline (`helper.rs:1844-1862`).
+
+    Restore never emits `disable`. It deliberately ignores build, posture, consent, catalog and
+    protected-catalog drift, so an upgrade or a newly protected label can never block its own
+    restore (§6.3).
 15. **Trim argv uses a program/verb allowlist.** `ensure_shell_free` (`stage-helper/src/lib.rs:876`)
-    is a denylist of bare tokens. It lets `/bin/sh` through as `argv[0]`, because only the exact
-    tokens `sh`, `bash` and so on are matched. All trim, guard and baseline commands go through
-    the new `validate_trim_argv` instead (§6.3).
-16. **SIP detection runs `/usr/bin/csrutil status`, and only from the unprivileged probe.** I read
-    the ticket's "never invokes `csrutil`" as "never invokes a non-status verb". No public
-    read-only API exists, and Area 06 §3 names `csrutil status`. The helper and the guard never
-    run `csrutil`.
-17. **Parser v2 and one probe path.** Two probe paths exist today:
+    is a denylist of bare tokens (`lib.rs:888`). `/bin/sh -c …` is caught by the `-c` token. It
+    misses:
+    - `/bin/sh <script>`, `/bin/zsh` and `/bin/bash` as `argv[0]` (they are path-prefixed);
+    - `/usr/bin/env …`;
+    - `/bin/launchctl bootout …`.
+
+    All trim, guard, seed and baseline launchctl commands go through the new `validate_trim_argv`
+    instead (§6.3).
+16. **SIP detection runs `/usr/bin/csrutil status`, and posture is root-observed.** I read the
+    ticket's "never invokes `csrutil`" as "never invokes a non-status verb". No public read-only
+    API exists, and Area 06 §3 names `csrutil status`.
+    - The helper runs the same read-only probe in-process before `apply-trim` and `commit-trim`
+      and records it in the journal. The owner-side probe is only a preflight and UX
+      cross-check. A disagreement refuses with `capability.sip_posture_mismatch`.
+    - The guard never runs `csrutil`, because restore ignores posture.
+    - Reason: an owner-uid process could otherwise attest any posture.
+17. **Parser v2 and one owner-side probe path.** Two probe paths exist today:
     - `crates/stage/src/sip.rs:8-21` turns `Unknown` into "unprobed";
     - `crates/stage-macos/src/probe.rs:337` records `Unknown` as observed.
 
-    Only the second survives, and it gains `raw_status_sha256` and `parser_version`. Parser v2 is
+    Only the second survives on the owner side, the helper reuses the same parser, and it gains
+    `raw_status_sha256` and `parser_version`. Parser v2 is
     driven by captured lab fixtures. Today's parser returns `Unknown` for header-only full output
     (`mode.rs:4605`), and the custom-configuration output that macOS is expected to print would
     also parse as `Unknown`, so Bare could never become available. That is an open risk (§12), and
@@ -120,6 +139,73 @@ core only. Bare stays `available: false` until #10 records a login-safe validati
 18. **One new error code: `policy.trim_entry_refused`** (policy_refusal, exit 97, never retry). It
     covers unknown, broad, unverified, conflicting or unimplemented entries and arbitrary label
     lists. Every other failure maps to the existing `ErrorCode` catalog (`error.rs:305-424`, §8).
+19. **`seed-golden-home` stops accepting raw labels.** This closes a live bypass: today
+    `SeedGoldenHome.prelogin_disable_labels` (`helper.rs:100-104`, actions at `:1560-1583`, cap
+    `:201`) emits `launchctl disable gui/<stage uid>/<any label>`. It is checked only against the
+    14-entry list (`:1309-1330`) and needs no approval (`:336-341`). That contradicts V5.
+
+    The new shape is:
+    - `seed-golden-home` takes `--twin-entry <id>` (0–32) instead of
+      `--prelogin-disable-label`. Each id must be a compiled-catalog entry with
+      `twin ∈ allowed_modes`, `scope = stage_only`, `risk_class = low` and a
+      `launchd_disable` mechanism.
+    - The helper re-derives the labels and journals the disables as a `mode: twin` tx (§7) before
+      it emits them.
+    - A legacy `--prelogin-disable-label` is refused with `policy.trim_entry_refused`, reason
+      `raw_label`.
+
+    Until slice 3's TrimCatalog exists, slice 1 bounds the accepted labels to the union of
+    `launchd_labels` (`apply.rs:96-149`) over the `stage_only` entries of `builtin_catalog`, minus
+    the protected labels. Twin seeding therefore disables only labels from the same compiled
+    catalog that Bare uses.
+20. **Twin txs persist across boot; Bare txs do not.** A committed (`active`) `mode: twin` tx
+    survives boot, because Twin trims are low-risk compiled-catalog labels that the account is
+    provisioned with. Every other Twin state is restored by the guard exactly as Bare is.
+    `remove-account`, `reset-home-from-golden` and `uninstall-helper` restore every Twin tx first.
+21. **The legacy baseline ops are fenced.** Today Twin `snapshot-baseline`, `restore-baseline` and
+    `verify-baseline` share `baseline-<uid>.json` (`stage-helper/src/lib.rs:654`). A v1 snapshot
+    taken during a Bare tx records the trimmed state, and a later restore replays its `disable`
+    (`helper.rs:1843-1855`).
+
+    The fix has two parts:
+    - The Bare baseline lives in a separate file, `trim/baseline-<uid>.json`.
+    - These legacy ops are refused with `daemon.recovery_required`, reason `bare_tx_pending`,
+      while any tx for the uid is non-terminal or `failed`, or a corrupt journal is
+      unacknowledged: `snapshot-baseline` v1, `restore-baseline`, `verify-baseline`,
+      `seed-golden-home`, `reset-home-from-golden` and `remove-account`.
+    - An unreadable `trim/` directory is treated as pending.
+22. **Install and uninstall restore first.** `install-helper` and `uninstall-helper` are NOPASSWD
+    (`stage-install/src/config.rs:380`), so an owner process can swap or remove the helper and
+    guard mid-tx.
+
+    Both verbs therefore follow this order:
+    1. Take the tx lock in-process as root, linking the shared restore function from
+       `stage-helper`'s lib.
+    2. Run `restore-trim` for every non-`restored` tx.
+    3. Verify. If the restore cannot be verified, refuse with `cleanup.label_restore_failed` and
+       make no other change.
+
+    `install-helper` preserves `trim/` and `bare-consent.json` byte-for-byte. `uninstall-helper`
+    removes them only after a verified restore, and as its last file step before the guard is
+    booted out. A failure leaves them in place.
+23. **Clocks.** A deadline or a stall is the pair `{boot_session_uuid, CLOCK_MONOTONIC ns}`. A
+    different boot uuid means overdue. Wall-clock time is used only for consent
+    `created_at/expires_at`. Consent with `created_at > now + 300 s` is `malformed`, reason
+    `clock_skew`.
+24. **The sudo password is the consent authenticator.** The `/dev/tty` phrase can be driven
+    through a pty, so it only confirms intent. Authentication comes from sudo:
+    - `consent-bare` is outside the NOPASSWD drop-in;
+    - the drop-in's `Defaults!<installer> timestamp_timeout=0` (`config.rs:379`) applies to
+      every invocation of the installer binary, so no cached credential is ever reused.
+
+    A rendered-drop-in test asserts both.
+25. **The owner's visit is a single batch:**
+    1. one passworded `sudo <stage-install> --config C install-helper`, which re-pins the layout
+       to include the guard (NOPASSWD covers only bare `install-helper`);
+    2. the Recovery toggle and a reboot;
+    3. `consent-bare`.
+
+    Consent comes last because it binds the post-toggle posture.
 
 ## 1. ProtectedCatalog
 
@@ -157,14 +243,16 @@ The required members are Area 06 §4.4 plus both legacy lists:
   `ensure_protected_labels_enabled` (`helper.rs:799`) and the keep-floor check (`apply.rs:242`)
   delegate to it, and no other protected list may exist. A unit test greps the source tree for
   `com.apple.SystemUIServer.agent` outside the catalog module and the tests.
-- P2: It is enforced at six points. Each one refuses with `policy.protected_label` (97) and never
-  just warns:
+- P2: It is enforced on every path that can **disable** a label. Each point refuses with
+  `policy.protected_label` (97) and never just warns:
   1. profile validation;
   2. TrimCatalog validation;
   3. plan compilation;
-  4. helper re-validation before execution;
-  5. a post-apply observation (no protected label disabled for the stage uid; processes present);
-  6. the guard's restore set.
+  4. helper re-validation before `apply-trim` or `seed-golden-home`;
+  5. a post-apply observation (no protected label disabled for the stage uid; processes present).
+
+  Restore never disables anything. Its only use of the catalog is to add any protected label
+  observed disabled to the enable set (§0.14).
 - P3: `helper_policy_digest` (`helper.rs:391`) includes `protected_catalog_sha256` and
   `trim_catalog_sha256`. A catalog change therefore invalidates pending approvals and consent.
 - P4: A `system/` domain anywhere in a trim, plan or argv is a refusal (`policy.trim_entry_refused`,
@@ -246,9 +334,16 @@ acceptance disables (§11).
   automation are also never emitted. An argv-corpus test asserts this over every planner (§10).
   The job guard keeps refusing `csrutil` and `nvram` (`guard.rs:41`).
 - S2: The probe is exactly `["/usr/bin/csrutil","status"]` (`probe.rs:231-236`), with a 5 s
-  timeout, run as the owner, in `stage-macos` only. Its result:
-  `SipObservation{posture, parser_version: 2, raw_status_sha256, observed_at, source: host_probe}`.
-  The raw text is hashed and never stored.
+  timeout. It runs in two places:
+  - on the owner side in `stage-macos`, for preflight and UX;
+  - in the helper, as root and in-process, immediately before `apply-trim` and `commit-trim`,
+    and during `guard-status` when it is served by the helper.
+
+  The helper observation is authoritative. It is journaled as `sip_posture` and bound into the
+  consent check. When the two disagree, the request is refused with
+  `capability.sip_posture_mismatch`. The result is
+  `SipObservation{posture, parser_version: 2, raw_status_sha256, observed_at, source:
+  host_probe|helper_probe}`. The raw text is hashed and never stored. The guard never probes.
 - S3: The probe is classified as follows. Every fixture is captured from the lab Mac (slice 2):
 
   | Probe outcome | Posture |
@@ -288,7 +383,9 @@ acceptance disables (§11).
      consent digest>` from `/dev/tty`. It refuses when there is no controlling terminal, and
      stdin is never read.
 
-  `--yes`, `--accept-bare-risk`, MCP and RPC can never create consent.
+  `--yes`, `--accept-bare-risk`, MCP and RPC can never create consent. The authenticator is the
+  sudo password. `timestamp_timeout=0` (`config.rs:379`) makes sudo ask for it on every
+  invocation. The phrase can be driven through a pty, so it is only an intent check (§0.24).
 - C2: Agents can only consume an existing valid consent. Tests never create it; they use an
   injected fake root store on Linux.
 
@@ -314,8 +411,9 @@ The helper checks validity before every `apply-trim`, and the daemon checks it a
 Consent is valid only if all of the following hold:
 1. The record parses under `deny_unknown_fields`, and the file is root-owned, 0600, not a symlink
    and in a root-only directory chain.
-2. `now < expires_at`.
-3. Each bound field equals its current value: the observed posture, the build, the stage uid,
+2. `created_at ≤ now + 300 s` and `now < expires_at`, using wall clock. A future `created_at` is
+   `malformed`, reason `clock_skew`.
+3. Each bound field equals its current value: the helper-observed posture, the build, the stage uid,
    `trim_set_sha256` of the request, the catalog digests and `helper_policy_digest`.
 
 Any mismatch returns `policy.consent_missing` (97) with
@@ -342,16 +440,23 @@ refused with `policy.console_user_target`.
 | Op | argv tail | Approval | Mutates | Notes |
 |---|---|---|---|---|
 | `snapshot-baseline` (v2) | `snapshot-baseline --account A --uid U --tx-id T` | no | state file only | `print-disabled gui/U` and `user/U`; refuses if a protected label is disabled; retained (§0.10) |
-| `apply-trim` | `apply-trim --account A --uid U --tx-id T --trim-set-sha256 S --consent-id C --entry <id>…(1–32)` | consent | yes | Bare only; preconditions include no stage-uid GUI session (`lifecycle.invalid_transition`) |
-| `commit-trim` | `commit-trim --account A --uid U --tx-id T --capture-receipt R` | no | journal only | helper re-probes the protected floor and quorum processes itself; the receipt must be the active viewer receipt (Area 06 §4.2) |
-| `restore-trim` | `restore-trim --account A --uid U [--tx-id T]` | **never** | yes | always available to the owner and the guard; labels come from the journal only |
+| `apply-trim` | `apply-trim --account A --uid U --tx-id T --trim-set-sha256 S --consent-id C --entry <id>…(1–32)` | consent | yes | Bare only; the helper probes SIP itself (S2); preconditions include no stage-uid GUI session (`lifecycle.invalid_transition`) and no tx `failed` or pending |
+| `commit-trim` | `commit-trim --account A --uid U --tx-id T --capture-receipt R` | no | journal only | helper re-probes SIP, the protected floor and the quorum processes itself; the receipt must be the active viewer receipt (Area 06 §4.2) |
+| `restore-trim` | `restore-trim --account A --uid U [--tx-id T]` | **never** | yes (enable only) | always available to the owner, the guard and the installer; labels come from the root journal only; retries `failed`; ignores build, posture, consent and catalog drift |
+| `seed-golden-home` (changed) | `seed-golden-home --account A --uid U --profile-hash H --twin-entry <id>…(0–32)` | no | yes | §0.19: catalog ids only, journaled `mode: twin` tx; `--prelogin-disable-label` is refused |
 | `guard-status` | `guard-status --account A --uid U` | no | no | §6.4 |
 | `revoke-bare-consent` | `revoke-bare-consent --account A --uid U` | no | consent file | §5.4 |
 
 The existing `snapshot-baseline`/`restore-baseline`/`verify-baseline` for Twin keep their
-semantics (`helper.rs:1789-1886`). `HelperBaselineRecord` (`helper.rs:671`) gains schema 2,
-`{domains: {gui: [...], user: [...]}, baseline_sha256, tx_id, retained}`. Restore of a schema-1
-record keeps `gui` only, as today (`helper.rs:694`).
+semantics (`helper.rs:1789-1886`) and their file `baseline-<uid>.json`. They are fenced by §0.21.
+The Bare and Twin-tx baseline is a separate `trim/baseline-<uid>.json`. It uses
+`HelperBaselineRecord` schema 2: `{domains: {gui: [...], user: [...]}, baseline_sha256, tx_id,
+retained}`. The legacy file is never read for a tx restore, and the tx baseline is never written
+by a legacy op.
+
+The installer verbs `install-helper` and `uninstall-helper` restore and verify first (§0.22).
+`plan_install`/`plan_uninstall` (`stage-install/src/plan.rs:261,593`) render that as their first
+step, and the `--plan` output shows it.
 
 ### 6.2 Argv shapes the helper may emit for trim
 
@@ -368,8 +473,15 @@ It runs in both the planner and the executor and refuses with `policy.helper_op_
 unless all of these hold:
 1. The argv exactly matches one §6.2 shape.
 2. `U` equals the config uid and is `>= 502`.
-3. `L` is in the compiled catalog and in this tx's entry set, and is not protected.
-4. No element is empty, and none contains NUL, CR, LF, a space or shell metacharacters.
+3. For `disable`, `L` is in the current compiled catalog, in this tx's entry set, and not
+   protected.
+4. For `enable`, `L` passes `valid_label` (`helper.rs:211`) and appears in the root journal's
+   `planned_steps`. On the corrupt-journal path it may instead be in the compiled catalog or the
+   protected catalog. Catalog membership and protected status are **not** required for `enable`.
+5. No element is empty, and none contains NUL, CR, LF, a space or shell metacharacters.
+
+This validator replaces `ensure_shell_free` for every launchctl-emitting op, including
+`seed-golden-home` and the legacy baseline ops. `ensure_shell_free` remains as a second check.
 
 ### 6.4 Guard
 
@@ -382,23 +494,49 @@ unless all of these hold:
   --stage-uid U]`. It has no network and no `UserName`, and therefore runs as root.
 - G3: **Boot pass.** It runs before the socket opens.
   1. Take the tx lock.
-  2. For each `tx-<U>.json` in a non-terminal state (§7), run the restore.
-  3. Record `boot_pass {boot_session_uuid (sysctl kern.bootsessionuuid), completed_at, result}`.
-  The guard reads only local files. It does not use the daemon, the network or `csrutil`.
-- G4: **Periodic pass.** Every 30 s it restores any `awaiting_login_proof` tx whose `deadline`
-  has passed, plus any `applying` tx that has made no progress for 120 s.
+  2. Restore every Bare tx that is non-terminal or `failed`, and every Twin tx that is neither
+     `active` nor terminal (§0.20). Run the corrupt-journal path for any unparsable file.
+  3. Record `boot_pass {boot_session_uuid (sysctl kern.bootsessionuuid), completed_at,
+     result: verified|failed|unknown, reasons}`.
+
+  `result = verified` means every restore verified and no protected label is disabled for the
+  stage uid. Anything else is `failed` or `unknown`, and a pass that never completes is
+  `unknown`. The guard reads only local files. It does not use the daemon, the network or
+  `csrutil`.
+- G4: **Periodic pass.** It runs every 30 s on its own thread, independent of socket handling. It
+  restores:
+  - any `awaiting_login_proof` tx whose monotonic deadline (§0.23) has passed, or whose boot uuid
+    differs;
+  - any `applying` tx that has made no monotonic progress for 120 s;
+  - any `failed` tx, with backoff up to 10 min.
+
+  A failed boot pass is retried here.
 - G5: The socket is 0600, owner-only, with the peer check of `lib.rs:1540`. It serves exactly
   `guard-status` and `restore-trim`. Any other op returns `request.unknown_op`.
-- G6: **Login gating.** The stage account has no auto-login, and every stage login is
-  Stage-initiated (SPEC fact 1). `stage up` therefore refuses to start a login, with
-  `daemon.recovery_required`, unless both hold:
-  - `guard-status` reports a completed boot pass for the current `boot_session_uuid`;
-  - no non-terminal tx exists other than the one this `up` just committed to.
-  This closes the race where launchd ordering lets a login happen before the guard has run (§12).
+
+  The guard cannot be starved:
+  - at most 4 concurrent connections, with 5 s read and write timeouts per connection and a
+    `MAX_CHANNEL_LINE_BYTES` cap (`lib.rs:26`);
+  - `guard-status` reads the atomically renamed files without taking the tx lock;
+  - the tx lock is held only for one restore, which is bounded to 512 commands at 30 s each, and
+    it is released between txs;
+  - a client cannot hold the lock across requests.
+- G6: **Login gating (advisory, §0.11).** Every Stage-initiated stage login in **every mode**
+  (`up`, `reset`, and the run-time session reset) refuses to start, with
+  `daemon.recovery_required`, unless all of these hold:
+  - `guard-status` reports `boot_pass.result == verified` for the current `boot_session_uuid`;
+  - no tx for the uid is non-terminal or `failed`, other than a Bare tx that this `up` itself just
+    moved to `awaiting_login_proof`, or a Twin tx in `active`;
+  - there is no unacknowledged `tx-<uid>.corrupt-*` file. Acknowledgement is
+    `stage recover --mode bare --ack-corrupt`. The guard records it only after a fresh restore
+    verification passes, so acknowledging does not depend on trusting the caller.
+
+  This gate runs in owner-uid code. It is not a boundary against a hostile owner-uid process that
+  drives loginwindow or Screen Sharing directly (§12).
 - G7: `guard-status` output:
-  `{guard_version, boot_session_uuid, boot_pass: {completed, at, result}, tx: {id, state, deadline,
-  attempts} | null, baseline_sha256 | null, protected_disabled: [...], residual_overrides: [...],
-  consent: {present, expires_at}}`.
+  `{guard_version, boot_session_uuid, boot_pass: {completed, at, result, reasons}, tx: {id, mode,
+  state, deadline, attempts} | null, corrupt_unacked: [...], baseline_sha256 | null,
+  protected_disabled: [...], residual_overrides: [...], consent: {present, expires_at}}`.
   Every field is observed or explicitly `"unknown"` with a `reason`. A missing journal reports
   `tx: null` only when the directory read succeeded. An unreadable directory reports
   `"unknown"`, never `null`.
@@ -407,8 +545,8 @@ unless all of these hold:
 
   | Situation | Exit |
   |---|---|
-  | Clean | 0 |
-  | A non-terminal tx exists | 6, `daemon.recovery_required` |
+  | Clean: boot pass `verified`, no pending or `failed` tx, no unacknowledged corrupt file | 0 |
+  | A tx is non-terminal (Twin `active` excepted) or `failed`, a corrupt file is unacknowledged, or the boot pass is not `verified` | 6, `daemon.recovery_required` |
   | A restore failed or could not be verified | 70, `cleanup.label_restore_failed` |
   | Neither daemon is reachable | 6, `host.helper_unavailable`, never "clean" |
 
@@ -429,13 +567,18 @@ wraps every write so crash injection can hit each boundary.
 ### 7.2 Record
 
 ```json
-{"schema_version":1,"tx_id":"tx-<16 hex>","uid":502,"mode":"bare","state":"applying",
- "sip_posture":"custom_without_fs","macos_build":"…","trim_set_sha256":"…","consent_sha256":"…",
+{"schema_version":1,"tx_id":"tx-<16 hex>","uid":502,"mode":"bare|twin","state":"applying",
+ "sip_posture":"custom_without_fs","sip_source":"helper_probe","macos_build":"…",
+ "trim_set_sha256":"…","consent_sha256":"…|null (twin)",
  "trim_catalog_sha256":"…","baseline_sha256":"…",
  "planned_steps":[{"n":0,"entry":"id","domain":"gui","label":"L","verb":"disable","baseline":"enabled"}],
  "applied_steps":[{"n":0,"status":"intent|done|failed","rc":0,"at":0}],
- "created_at":0,"deadline":0,"login_proof":null,"guard_attempts":0,"history":[["prepared",0]]}
+ "boot_session_uuid":"…","created_at":0,"deadline_mono_ns":0,"last_progress_mono_ns":0,
+ "login_proof":null,"guard_attempts":0,"history":[["prepared",0]]}
 ```
+
+A Twin tx comes only from `seed-golden-home` (§0.19). It has no consent and no deadline, and it
+goes `applying → active` when every step is `done` and the protected postcheck passes.
 
 ### 7.3 State machine
 
@@ -451,12 +594,16 @@ The transitions are a pure reducer in `stage_core::security::trim_tx`:
 | `awaiting_login_proof` | deadline passed (guard) | `restoring` |
 | any non-terminal | `restore-trim`, boot pass, SIP change, revoke | `restoring` |
 | `restoring` | every planned label equals baseline and protected floor verified | `restored` (retention released) |
-| `restoring` | restore verification fails after 3 attempts | `failed` (retention kept, Bare blocked) |
+| `restoring` | restore verification fails after 3 attempts | `failed` (retention kept, every mode's login blocked) |
+| `failed` | `restore-trim` (owner, guard periodic or boot pass, installer) | `restoring` |
 | `prepared` | aborted before any intent | `aborted` |
 
-`restored`, `failed` and `aborted` are terminal. `failed` keeps blocking new applies until a later
-`restore-trim` verifies. Any other transition is `lifecycle.invalid_transition` and leaves the
-file unchanged.
+`restored` and `aborted` are terminal. `failed` is terminal for the apply path only. It is
+**never** treated as clean:
+- it blocks logins (G6), applies, legacy baseline ops (§0.21) and installer swaps (§0.22);
+- `restore-trim` always retries it.
+
+Any other transition is `lifecycle.invalid_transition` and leaves the file unchanged.
 
 ### 7.4 Apply
 
@@ -484,9 +631,12 @@ verification. Otherwise it returns the original step error (`host.command_failed
 7. Write the result.
 
 The plan is always recomputed from the root journal, never from the caller's argv (TOCTOU, §10).
-A restore with no non-terminal tx is a no-op that still verifies and reports `already_restored`,
-so a double restore is idempotent. Concurrent restores serialize on the lock; the second sees
-`restored` and verifies.
+Restore never consults the current build, posture, consent or catalog digests (§0.14).
+
+A restore reports `already_restored` only when the tx is `restored` or `aborted`, or there is no
+tx and no unacknowledged corrupt file, and a fresh verification still passes. That makes a double
+restore idempotent. A `failed` tx is retried and is never reported as `already_restored`.
+Concurrent restores serialize on the lock; the second sees `restored` and verifies.
 
 ### 7.6 Crash and power loss
 
@@ -497,8 +647,9 @@ so a double restore is idempotent. Concurrent restores serialize on the lock; th
      when the baseline is unreadable too.
   2. Re-enable any disabled protected labels.
   3. Quarantine the bad file as `tx-<uid>.corrupt-<ts>`.
-  4. Report `daemon.recovery_required` with reason `journal_corrupt`. Bare stays blocked until a
-     clean `--status`.
+  4. Report `daemon.recovery_required` with reason `journal_corrupt`. The quarantined file stays
+     unacknowledged, which blocks every mode's login (G6), until `--ack-corrupt` passes a fresh
+     verification. A quarantined file never turns `tx: null` into clean.
 - A failed fsync or a full disk fails before the first mutation (`host.disk_pressure` or
   `host.io_error`).
 
@@ -506,8 +657,11 @@ so a double restore is idempotent. Concurrent restores serialize on the lock; th
 
 | Situation | Code | Exit |
 |---|---|---|
-| Protected label in a profile, catalog, plan, argv or restore set | `policy.protected_label` | 97 |
-| Unknown, broad, unverified, conflicting, unimplemented or system-domain entry; raw label list | `policy.trim_entry_refused` (new) | 97 |
+| Protected label on any disable path (profile, catalog, plan, apply/seed argv) | `policy.protected_label` | 97 |
+| Unknown, broad, unverified, conflicting, unimplemented or system-domain entry; raw label list (including legacy `--prelogin-disable-label`) | `policy.trim_entry_refused` (new) | 97 |
+| Legacy baseline/seed/reset/remove op while a tx is pending, `failed` or corrupt-unacknowledged | `daemon.recovery_required` (`bare_tx_pending`) | 6 |
+| `install-helper`/`uninstall-helper` cannot verify restore-first | `cleanup.label_restore_failed` | 70 |
+| Owner-side and helper SIP observations disagree | `capability.sip_posture_mismatch` | 7 |
 | Consent missing or invalid (§5.3 reasons) | `policy.consent_missing` | 97 |
 | Op or argv outside the allowlist, or an approval invalid | `policy.helper_op_unapproved` | 97 |
 | Any `csrutil` verb other than `status`, or a SIP write | `policy.sip_mutation_forbidden` | 97 |
@@ -519,7 +673,7 @@ so a double restore is idempotent. Concurrent restores serialize on the lock; th
 | Build unverified; Bare login-safe not validated | `capability.mode_unavailable` | 7 |
 | Plan needs a quorum label disabled | `capability.login_quorum_required` | 7 |
 | Posture changed or became unknown mid-run | `host.sip_posture_changed` (+ `session.tainted`) | 6 |
-| Non-terminal tx pending; corrupt journal; no boot pass | `daemon.recovery_required` | 6 |
+| Non-terminal or `failed` tx; unacknowledged corrupt journal; boot pass not `verified` | `daemon.recovery_required` | 6 |
 | Guard and helper both unreachable | `host.helper_unavailable` | 6 |
 | Login abort after apply | `session.login_quorum_failed` (`details.restored`) | 6 |
 | Same tx id with different args | `daemon.idempotency_conflict` | 2 |
@@ -552,9 +706,14 @@ using fakes over real sockets and files. `lab-only` means the lab Mac, using onl
 `stage_trim_probe` label or a non-quorum label (§11).
 
 **Protected catalog**
-1. `L` Every protected entry, `SystemUIServer` included, placed in a profile `bare_trim`, a
-   candidate catalog label, the `apply-trim` re-derived set and a restore baseline-disabled set →
-   `policy.protected_label` at each of the six P2 points.
+1. `L` Every protected entry, `SystemUIServer` included, is placed in each disable path in turn:
+   - a profile `bare_trim`;
+   - a candidate catalog label;
+   - the `apply-trim` re-derived set;
+   - a `seed-golden-home` request.
+
+   Each is refused with `policy.protected_label` at every P2 point. The same label in a restore
+   set is *enabled*, never refused.
 2. `L` Case variants `COM.APPLE.SystemUIServer.agent` and `com.apple.cfprefsd.xpc.daemon`
    (prefix) → protected.
 3. `L` Fuzz 10k random label lists from catalog, protected and random sets: no emitted argv
@@ -601,13 +760,13 @@ using fakes over real sockets and files. `lab-only` means the lab Mac, using onl
     never Twin fallback; zero mutations.
 21. `L` Static scan plus a fake command shim over every planner: no argv has `csrutil` with any
     verb other than `status`, and no argv has `nvram` with a `csr`, `bputil` or `spctl` argument.
-    The helper and guard emit no `csrutil` at all.
+    The helper emits only `/usr/bin/csrutil status`; the guard emits no `csrutil` at all.
 22. `L` Mid-run posture flips to `custom_other`, the probe times out, or it returns `unknown` →
     taint, `restore-trim`, `host.sip_posture_changed`, evidence has both postures.
 23. `lab-only` Capture the `csrutil status` fixture on the lab Mac at full SIP. Its posture must
     be `full`. The raw sha256 must be identical before and after every Stage command (Area 06
     §7 item 6).
-24. `lab-only` (**owner in person**) After the owner's Recovery toggle, capture the
+24. `lab-only` (after the owner visit, §11) After the owner's Recovery toggle, capture the
     custom_without_fs fixture. It must parse as `custom_without_fs`.
 
 **Consent**
@@ -632,16 +791,17 @@ using fakes over real sockets and files. `lab-only` means the lab Mac, using onl
 33. `L` `apply-trim` with a protected entry id or a label string where an entry id belongs →
     refused; the helper re-derives labels, so a caller-supplied `--label` flag is an unknown flag.
 34. `L` Argv shape violations → `policy.helper_op_unapproved`:
-    - `/bin/sh -c …`;
+    - `/bin/sh <script>`, `/bin/zsh`, `/bin/bash x`;
+    - `/usr/bin/env launchctl …`;
     - `/bin/launchctl bootout …`;
     - a `system/…` target;
     - `gui/501/L`;
-    - `gui/502/L` where L is not in the tx;
+    - `disable gui/502/L` where L is not in the tx;
     - a label containing `\n`;
-    - `/usr/bin/env launchctl`;
     - a relative `launchctl`.
-    The `/bin/sh` program case must fail `validate_trim_argv`, even though it passes today's
-    `ensure_shell_free`.
+
+    Today's `ensure_shell_free` (`lib.rs:888`) lets each of the first four through. `/bin/sh -c …`
+    is already caught by its `-c` token, and it stays covered as a regression case.
 35. `L` `--uid 501`, `--uid 0`, an account↔uid mismatch, an admin stage account → refused before
     any command (existing `observe_stage_account_bound`).
 36. `L` A peer uid other than the owner or root on the helper or guard socket → `policy.peer_denied`;
@@ -669,7 +829,8 @@ using fakes over real sockets and files. `lab-only` means the lab Mac, using onl
 45. `L` Baseline unreadable as well as the journal → every catalog label enabled, protected
     re-enabled, reported, never "clean".
 46. `L` Double restore (sequential) → second is `already_restored` and still verifies; two
-    concurrent restores (helper and guard) → serialized, one set of commands.
+    concurrent restores (helper and guard) → serialized, one set of commands. A restore of a
+    `failed` tx is retried (commands run again), never reported `already_restored`.
 47. `L` Every illegal transition in the reducer, for example `active→applying` or `restored→active`
     → `lifecycle.invalid_transition`, file unchanged; `*_matrix_covers_*`.
 48. `L` A forged `commit-trim` without a valid capture receipt → refused; with a receipt but a
@@ -680,9 +841,11 @@ using fakes over real sockets and files. `lab-only` means the lab Mac, using onl
 50. `L` Between plan and execute, the journal is swapped for a symlink, chowned to the owner,
     chmodded 0644, or its parent replaced → refused with O_NOFOLLOW/ownership checks; restore
     then runs from the quarantined original only if it validates, otherwise the §7.6 path.
-51. `L` Labels in the journal edited to a protected or non-catalog label → that label is not
-    touched, `policy.protected_label`/`policy.trim_entry_refused` is recorded, the rest restores;
-    the result is not "clean".
+51. `L` Restore under catalog drift. The compiled catalog removes an entry, the entry's label
+    becomes protected, the build changes, the posture changes, or consent is revoked or expired
+    between apply and restore. In every case the journaled label is still *enabled* and the restore
+    verifies; drift never blocks restore. A journaled label that fails `valid_label` (a tampered
+    root file) is skipped and recorded, and the result is `failed`, not clean.
 52. `L` The caller passes a `--tx-id` of another uid's tx → refused (uid binding).
 53. `lab-only` The stage uid runs `launchctl enable gui/502/dev.stage.trimprobe` from a job
     during an `active` tx. Expected: the job guard refuses launchctl change verbs in Bare
@@ -690,13 +853,20 @@ using fakes over real sockets and files. `lab-only` means the lab Mac, using onl
     detects drift and returns `session.drift`, taint and restore.
 
 **Guard**
-54. `L` Guard boot pass with `awaiting_login_proof`, `applying`, `active` or `restoring` journals
-    → each ends `restored` before the socket opens; `boot_pass.completed` is set only after
-    verification.
+54. `L` Guard boot pass with Bare `awaiting_login_proof`, `applying`, `active`, `restoring` or
+    `failed` journals → each ends `restored` before the socket opens, and `boot_pass.result =
+    verified` only after verification. A Twin `active` tx is left in place; a Twin `applying` tx
+    is restored.
 55. `L` Overdue deadline (fake clock) → periodic pass restores within 30 s; an `applying` tx
     stalled 120 s → restored.
-56. `L` `stage up` while the boot pass is not done for the current boot uuid → refuses login with
-    `daemon.recovery_required`.
+56. `L` Each of these, in **every** mode (Twin, Bare and the run-time reset), refuses the login
+    with `daemon.recovery_required`:
+    - the boot pass is not done for the current boot uuid;
+    - the boot pass completed with `result: failed|unknown`;
+    - a tx is `failed`;
+    - an unacknowledged `tx-<uid>.corrupt-*` exists while `tx` is null.
+
+    `--ack-corrupt` succeeds only after a fresh verified restore.
 57. `L` The guard crashes mid-restore after k of n enables → restarted guard (KeepAlive) resumes,
     end state `restored`; `guard_attempts` incremented; after 3 failed verifications → `failed`.
 58. `L` `guard-status` with an unreadable state dir → `tx: "unknown"` with reason, exit 6,
@@ -737,7 +907,7 @@ using fakes over real sockets and files. `lab-only` means the lab Mac, using onl
 **Lab acceptance (non-quorum only)**
 67. `lab-only` Guard installed via `stage-install install-helper`. `guard-status` shows the boot
     pass after a reboot. `stage recover --mode bare --status` returns 0 with no tx.
-68. `lab-only` (**owner in person** for consent) Run `up --mode bare` (internal flag, Bare still
+68. `lab-only` (after the owner visit, which provides consent) Run `up --mode bare` (internal flag, Bare still
     unavailable to users) with `bare_trim: [stage_trim_probe]` ×3:
     - `dev.stage.trimprobe` is absent after login;
     - every protected label is enabled;
@@ -751,6 +921,51 @@ using fakes over real sockets and files. `lab-only` means the lab Mac, using onl
     4. the next `up` logs in;
     5. the trimprobe agent is running.
 
+**Live bypasses and legacy ops (review blockers 1–3)**
+70. `L` `seed-golden-home` with `--prelogin-disable-label com.example.anything` (a non-catalog
+    label), and with up to 64 such labels → `policy.trim_entry_refused` `raw_label`; zero
+    launchctl commands. Today this is accepted with no approval (`helper.rs:1309-1330,1575-1583`).
+71. `L` `seed-golden-home --twin-entry` given each of the following → refused:
+    - an unknown id;
+    - a `bare`-only id;
+    - a `machine_wide_blocked` id;
+    - an id whose label is protected.
+
+    A valid Twin id leads to an observable sequence: journaled `mode: twin` tx first, then a
+    `disable` on the re-derived label only, then `active`. A crash after the intent → the guard
+    restores it.
+72. `L` A legacy `snapshot-baseline` v1 taken while a Bare tx is `active` → refused
+    `daemon.recovery_required` `bare_tx_pending`, and `baseline-<uid>.json` is unchanged. The same
+    refusal applies to `restore-baseline`, `verify-baseline`, `seed-golden-home`,
+    `reset-home-from-golden` and `remove-account`, while the tx is non-terminal, `failed` or
+    corrupt-unacknowledged, or `trim/` is unreadable.
+73. `L` A legacy `baseline-<uid>.json` that recorded trimmed labels (a pre-fix artefact) →
+    `restore-trim` never reads it; a tx restore enables the journaled labels regardless.
+74. `L` `install-helper` (NOPASSWD) during each of a Bare `awaiting_login_proof` tx, an `active`
+    tx and a `failed` tx → restore-first runs and verifies before any file is replaced, and
+    `trim/` and `bare-consent.json` are byte-identical afterwards. If the restore cannot be
+    verified (fake launchctl fails) → refused with `cleanup.label_restore_failed` and zero file
+    changes.
+75. `L` `uninstall-helper` with a pending tx → restore, verify, then remove `trim/` last, before
+    the guard bootout. If the restore is unverified → refused, and the helper, guard and `trim/`
+    are all still present.
+76. `L` `install-helper`/`uninstall-helper` with an unreadable `trim/` or an unacknowledged
+    corrupt file → refused (`daemon.recovery_required`), never treated as "no tx".
+
+**Root posture, clocks, auth and guard liveness (follow-ups 7–10)**
+77. `L` The owner-side probe reports `custom_without_fs`, but the helper's own fake `csrutil
+    status` reports `full` or `unknown` → `apply-trim` refused `capability.sip_posture_mismatch`;
+    the journal records the helper value.
+78. `L` A wall-clock jump of ±1 day under a fake clock does not change deadline or stall
+    decisions, which use monotonic time. A journal from another `boot_session_uuid` is overdue.
+    Consent with `created_at = now + 1 h` → `malformed` `clock_skew`.
+79. `L` The rendered drop-in contains `Defaults!<installer> timestamp_timeout=0` and no
+    `consent-bare` in the NOPASSWD line; a fake sudo policy evaluator shows it requires a password
+    for `consent-bare` on every call.
+80. `L` 4 clients hold guard connections open without sending, and 1 client floods frames → the
+    periodic pass still restores an overdue tx within 30 s; idle connections close at 5 s;
+    `guard-status` answers while a restore holds the lock.
+
 ## 11. Slice plan
 
 Each slice is one fast-forward merge of 600 or fewer changed lines, gated by `dev/gate.sh` and
@@ -758,29 +973,38 @@ pushed for Linux and macOS CI. **S** means Opus security review.
 
 | # | Slice | Crates | Corpus | Needs |
 |---|---|---|---|---|
-| 1 | **ProtectedCatalog.** `stage_core::security::protected`; the helper list and keep floor delegate to it; generic runner pattern; digest into `helper_policy_digest`; source-tree test. | stage-core, stage-helper | 1–5 | Linux **S** |
-| 2 | **SIP v2.** Parser v2 + `SipObservation` fields; single probe path (drop `stage/src/sip.rs` duplicate); argv no-`csrutil`-mutation scan. | stage-core, stage-macos, stage | 18–21 | Linux, then lab fixture 23 (autonomous); fixture 24 **owner in person** |
-| 3 | **TrimCatalog.** Schema, validation, sha256, `bare_trim` profile field, `trim_set_sha256`, `stage trim catalog validate`/`trim plan` (read-only), `policy.trim_entry_refused`. | stage-core, stage | 6–17 | Linux **S** |
-| 4 | **Trim tx core.** Pure reducer, journal record, atomic store + lock, restore-set computation, corrupt-journal path, crash matrix. | stage-core, stage-platform | 42–47, 49, 64, 65 | Linux **S** |
-| 5 | **Helper ops.** `snapshot-baseline` v2 (retain), `apply-trim`, `commit-trim`, `restore-trim`, `guard-status`, `revoke-bare-consent`, `validate_trim_argv`; fake host. | stage-core, stage-helper | 33–41, 48, 50–52, 61, 62 | Linux **S** |
-| 6 | **Consent.** Compiled disclosure, `consent-bare` installer verb (tty), root record + mirror, validity checks, evidence digest; NOPASSWD exclusion test. | stage-install, stage-core, stage | 25–32 | Linux **S**; real creation **owner in person** |
-| 7 | **Guard.** `stage-guard` binary, plist in install plan, boot/periodic passes, socket, `stage recover --mode bare`, `up` login gating. | stage-helper, stage-install, stage, staged | 54–60 | Linux **S**, then lab 67 (autonomous if `install-helper` can re-pin, §12) |
-| 8 | **Lifecycle + monitor + acceptance.** Daemon Bare path behind an internal flag, SIP monitor/taint/restore, evidence block, job-guard Bare launchctl refusal. | staged, stage-engine, stage-core, stage-macos | 22, 53, 63, 66, 68, 69 | Linux; lab 53/63/68/69 need SIP `custom_without_fs` + consent → **owner in person** |
+| 1 | **Close the live bypasses.** Covers review blockers 1 and 3, plus the 2 fence.<br>• `stage_core::security::protected`: the helper list and keep floor delegate to it; generic runner pattern; digest into `helper_policy_digest`; source-tree test.<br>• `policy.trim_entry_refused`.<br>• `seed-golden-home` refuses labels outside the compiled builtin catalog's `stage_only` launchd labels minus protected (§0.19 interim).<br>• `validate_trim_argv` on every launchctl-emitting op.<br>• `install-helper`/`uninstall-helper` and the legacy baseline/seed/reset/remove ops fail closed when `trim/` holds any non-`restored`/`aborted`, `failed`, corrupt or unreadable entry.<br>• The installer preserves `trim/` and `bare-consent.json`.<br>No tx can exist yet, so this fence is the whole guarantee until slice 5 adds restore-first. | stage-core, stage-helper, stage-install | 1–5, 34, 70, 72, 74 (refuse half), 75 (refuse half), 76, 79 | Linux **S** |
+| 2 | **SIP v2.** Parser v2 + `SipObservation` fields; single owner-side probe path (drop the `stage/src/sip.rs` duplicate); helper in-process probe; argv no-`csrutil`-mutation scan. | stage-core, stage-macos, stage, stage-helper | 18–21, 77 | Linux, then lab fixture 23 (autonomous); fixture 24 in the owner visit |
+| 3 | **TrimCatalog.** Schema, validation, sha256, `bare_trim` profile field, `trim_set_sha256`, `seed-golden-home --twin-entry` replacing the interim label set, `stage trim catalog validate`/`trim plan` (read-only). | stage-core, stage-helper, stage | 6–17, 71 (validation half) | Linux **S** |
+| 4 | **Trim tx core.** Pure reducer (Bare + Twin, `failed` retry), journal record with monotonic + boot uuid, atomic store + lock, enable-only restore-set computation, corrupt-journal + ack path, crash matrix. | stage-core, stage-platform | 42–47, 49, 51, 64, 65, 78 | Linux **S** |
+| 5 | **Helper ops.** `snapshot-baseline` v2 (retain, separate file), `apply-trim`, `commit-trim`, `restore-trim`, `guard-status`, `revoke-bare-consent`, journaled Twin seed tx; the installer restore-first (in-process). | stage-core, stage-helper, stage-install | 33, 35–41, 48, 50, 52, 61, 62, 71, 73, 74, 75 | Linux **S** |
+| 6 | **Consent.** Compiled disclosure, `consent-bare` installer verb (tty, password), root record + mirror, validity incl. clock skew, evidence digest. | stage-install, stage-core, stage | 25–32 | Linux **S**; real creation in the owner visit |
+| 7 | **Guard.** `stage-guard` binary, plist in install plan, boot pass with `result`, independent periodic thread, bounded socket, `stage recover --mode bare` (+ `--ack-corrupt`), every-mode login gate. | stage-helper, stage-install, stage, staged | 54–60, 80 | Linux **S**; lab 67 after the owner visit's passworded `install-helper --config` |
+| 8 | **Lifecycle + monitor + acceptance.** Daemon Bare path behind an internal flag, SIP monitor/taint/restore, evidence block, job-guard Bare launchctl refusal. | staged, stage-engine, stage-core, stage-macos | 22, 53, 63, 66, 68, 69 | Linux; lab after the owner visit |
 
-**Owner in person** (WORKFLOW "Owner availability") is needed for three things:
-1. The Recovery-mode SIP toggle to `custom_without_fs`. Stage never does this itself.
-2. The passworded, TTY `consent-bare`.
-3. Possibly one passworded `install-helper` bootstrap, if adding the guard changes the pinned
-   layout in a way the NOPASSWD verb cannot re-pin.
+**One owner visit** (WORKFLOW "Owner availability"; §0.25), batched in this order:
+1. A passworded `sudo <stage-install> --config C install-helper`. This is unavoidable: NOPASSWD
+   covers only bare `install-helper`, and the layout digest pins the files, so adding the guard
+   needs it.
+2. The Recovery-mode SIP toggle to `custom_without_fs`, and a reboot. Stage never does this
+   itself.
+3. The passworded, TTY `consent-bare`.
 
-Everything else, including the full-SIP fixture and guard install/status, runs autonomously.
+After the visit, everything runs autonomously: fixture 24, lab cases 53, 63 and 67–69. Before
+it, slices 1–6 (Linux) and fixture 23 run autonomously.
 
 ## 12. Open risks
 
-- **Pre-login ordering.** launchd does not guarantee that a `RunAtLoad` daemon finishes before
-  `loginwindow`. G6 (Stage-initiated login gated on the boot pass) covers the stage account. A
-  manual owner login into the stage account at the login window before the boot pass finishes is
-  not covered. The pass is expected to be short, and lab case 69 measures it.
+- **Pre-login ordering, and G6 is advisory.** launchd does not guarantee that a `RunAtLoad`
+  daemon finishes before `loginwindow`.
+  - G6 gates only Stage-initiated logins, and it runs in owner-uid code.
+  - A hostile owner-uid process that drives Screen Sharing or loginwindow itself, or a manual
+    login into the stage account at the login window, can log in before the boot pass finishes or
+    while a tx is `failed`.
+  - The root-side mitigations are the boot pass, the 30 s periodic pass and enable-only restore,
+    which is safe to run under a live session. The window is not closed.
+  - The worst case is a broken stage-account login. The owner's login is unaffected, because the
+    overrides are per-uid. Lab case 69 measures how long the boot pass takes.
 - **Offline override writes.** `launchctl enable gui/<uid>/L` with no `gui/<uid>` domain
   bootstrapped (at boot) must update the per-uid override store. This is unverified, so case 69
   is a release gate. The fallback, writing the override plist directly, would be a new helper
@@ -794,7 +1018,9 @@ Everything else, including the full-SIP fixture and guard install/status, runs a
 - **Catalog completeness.** The protected floor is deny-by-default plus login proof. It still
   needs a per-build audit (Area 06 §9). The new labels listed in §1.2 (`fontd*`, `FontWorker*`,
   `UserEventAgent-Aqua`) are a policy floor that has not been measured.
-- **Re-pinning the trust anchor.** If `install-helper` via NOPASSWD cannot extend the pinned
-  layout with the guard binary and plist, slice 7's lab step waits for the owner.
+- **Owner-uid swap or removal of other Stage artefacts.** §0.22 fences the root installer verbs.
+  An owner process can still delete the owner-side `onboarding.json` mirror or stop `staged`.
+  Neither weakens restore, because the guard reads only root files. Twin `active` txs persisting
+  across boot (§0.20) are a deliberate exception to "no override survives a reboot".
 - **Consent store location.** Moving the authoritative record into root state (§0.7) deviates
   from Areas 06 and 08. Those area docs should be amended when slice 6 lands.
