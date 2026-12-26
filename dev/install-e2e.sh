@@ -6,7 +6,7 @@
 #   <work-dir>         scratch directory; logs land in <work-dir>/logs (uploaded by CI)
 #
 # This script modifies the machine as root (system account, /Library, sudoers, launchd), so it
-# refuses to run anywhere but a CI macOS runner. GitHub-hosted runners have passwordless sudo
+# refuses to run anywhere but a GitHub-hosted macOS runner. GitHub-hosted runners have passwordless sudo
 # and are discarded after the job.
 #
 # Known limit: the runner user already has blanket NOPASSWD sudo, so `sudo -n` succeeding does
@@ -14,8 +14,9 @@
 # its exact content check inside `status`, and by the owner/mode checks below.
 set -euo pipefail
 
-if [ "${CI:-}" != "true" ] || [ "${RUNNER_OS:-}" != "macOS" ]; then
-  echo "install-e2e: refusing to run: needs CI=true and RUNNER_OS=macOS (it modifies the machine as root)" >&2
+if [ "${CI:-}" != "true" ] || [ "${RUNNER_OS:-}" != "macOS" ] \
+  || [ "${RUNNER_ENVIRONMENT:-}" != "github-hosted" ]; then
+  echo "install-e2e: refusing to run: needs CI=true, RUNNER_OS=macOS and RUNNER_ENVIRONMENT=github-hosted (it modifies the machine as root and runs rm -rf cleanup; self-hosted runners set CI and RUNNER_OS too)" >&2
   exit 64
 fi
 if [ "$#" -ne 2 ]; then
