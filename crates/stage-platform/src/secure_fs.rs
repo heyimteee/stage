@@ -183,38 +183,6 @@ fn create_fresh_private_dir_inner(
     verify_private_child(&parent_fd, &name, owner_uid, path)
 }
 
-#[cfg(test)]
-mod fresh_dir_race_tests {
-    use super::*;
-    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-
-    #[test]
-    fn a_directory_created_between_check_and_create_is_refused_and_untouched() {
-        let root = stage_test_support::short_temp_root().unwrap();
-        let uid = crate::unix::current_uid().unwrap();
-        let state = root.path().join("state");
-        std::fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&state)
-            .unwrap();
-        let target = state.join("fresh");
-        let result = create_fresh_private_dir_inner(&target, uid, || {
-            // Another process wins the race with a perfectly private directory of its own.
-            std::fs::DirBuilder::new()
-                .mode(0o700)
-                .create(&target)
-                .unwrap();
-        });
-        let error = result.expect_err("fresh creation must not adopt a racing directory");
-        assert!(error.message.contains("already exists"), "{error:?}");
-        assert_eq!(std::fs::read_dir(&target).unwrap().count(), 0);
-        assert_eq!(
-            std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
-            0o700
-        );
-    }
-}
-
 fn verify_private_child(
     parent_fd: &OwnedFd,
     name: &Path,
@@ -750,4 +718,36 @@ pub fn lstat_identity(path: &Path) -> Result<(u32, u32, bool), StageError> {
         convert_width::<_, u32>(stat.st_mode & 0o777, "file mode")?,
         kind == SFlag::S_IFDIR,
     ))
+}
+
+#[cfg(test)]
+mod fresh_dir_race_tests {
+    use super::*;
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+    #[test]
+    fn a_directory_created_between_check_and_create_is_refused_and_untouched() {
+        let root = stage_test_support::short_temp_root().unwrap();
+        let uid = crate::unix::current_uid().unwrap();
+        let state = root.path().join("state");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&state)
+            .unwrap();
+        let target = state.join("fresh");
+        let result = create_fresh_private_dir_inner(&target, uid, || {
+            // Another process wins the race with a perfectly private directory of its own.
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&target)
+                .unwrap();
+        });
+        let error = result.expect_err("fresh creation must not adopt a racing directory");
+        assert!(error.message.contains("already exists"), "{error:?}");
+        assert_eq!(std::fs::read_dir(&target).unwrap().count(), 0);
+        assert_eq!(
+            std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+    }
 }
