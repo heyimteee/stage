@@ -9,6 +9,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use stage_core::error::{ErrorCode, Phase, StageError};
 use stage_platform::line_reader::{read_capped_line, CappedLine};
+use stage_platform::process::ProcessIdentity;
 use stage_platform::{store, unix};
 
 use crate::limits;
@@ -19,6 +20,8 @@ const READY_FILE: &str = "ready.json";
 
 pub struct Credentials {
     pub run_id: String,
+    pub pid: u32,
+    pub start_identity: String,
     pub token: DriverToken,
 }
 
@@ -29,6 +32,7 @@ struct Ready {
     run_id: String,
     protocol: ProtocolRange,
     pid: u32,
+    start_identity: String,
     euid: u32,
     socket: SocketId,
 }
@@ -104,6 +108,8 @@ pub fn read_credentials(
     })?;
     Ok(Credentials {
         run_id: ready.run_id,
+        pid: ready.pid,
+        start_identity: ready.start_identity,
         token,
     })
 }
@@ -168,6 +174,17 @@ impl Client {
                 limits::DEFAULT_WRITE_TIMEOUT_MS,
             )))
             .map_err(io)?;
+        // Verify the server before the token leaves this process (contract §2.3 step 4).
+        let cred = unix::peer_cred(&stream)?;
+        let actual = ProcessIdentity::of(credentials.pid);
+        crate::peer::verify_server(
+            &cred,
+            euid,
+            credentials.pid,
+            &credentials.start_identity,
+            actual.as_ref().map(ProcessIdentity::as_str),
+        )
+        .map_err(|reason| peer_denied(format!("the server was not verified: {reason}")))?;
         let mut client = Client {
             reader: BufReader::new(stream.try_clone().map_err(io)?),
             writer: stream,

@@ -58,6 +58,49 @@ fn peer_error(error: nix::errno::Errno) -> StageError {
     stage_error
 }
 
+/// Credentials of the process at the other end of a Unix socket. `pid` is `None` when the
+/// platform could not report it, which callers must treat as a denial, never as a match.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PeerCred {
+    pub uid: u32,
+    pub pid: Option<u32>,
+}
+
+/// Read the peer's uid and pid (`SO_PEERCRED` on Linux, `getpeereid` + `LOCAL_PEERPID` on macOS).
+pub fn peer_cred(stream: &UnixStream) -> Result<PeerCred, StageError> {
+    #[cfg(target_os = "linux")]
+    {
+        let credentials =
+            nix::sys::socket::getsockopt(stream, nix::sys::socket::sockopt::PeerCredentials)
+                .map_err(peer_error)?;
+        Ok(PeerCred {
+            uid: credentials.uid(),
+            pid: u32::try_from(credentials.pid())
+                .ok()
+                .filter(|pid| *pid != 0),
+        })
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let uid = peer_uid(stream)?;
+        let pid = nix::sys::socket::getsockopt(stream, nix::sys::socket::sockopt::LocalPeerPid)
+            .map_err(peer_error)?;
+        Ok(PeerCred {
+            uid,
+            pid: u32::try_from(pid).ok().filter(|pid| *pid != 0),
+        })
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = stream;
+        Err(StageError::new(
+            ErrorCode::PolicyPeerDenied,
+            Phase::Preflight,
+            "peer pid verification is unavailable on this platform",
+        ))
+    }
+}
+
 /// Decide whether a peer UID is allowed to drive the per-user daemon.
 pub fn peer_allowed(peer_uid: u32, owner_uid: u32) -> bool {
     peer_uid == owner_uid

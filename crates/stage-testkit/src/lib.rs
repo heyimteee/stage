@@ -1268,10 +1268,19 @@ impl Drop for TempRootGuard {
 }
 
 /// Fake driver backend: fixed display facts, counts every backend call so tests can assert that
-/// a refused or malformed request never reached the platform.
+/// a refused or malformed request never reached the platform, and can hold calls at a gate so
+/// tests can observe an op in flight, cancel it, or fill a connection's queue.
 pub struct FakeDriverBackend {
     info: stage_driver::backend::SessionInfo,
     calls: std::sync::atomic::AtomicU64,
+    gate: Mutex<FakeGate>,
+    entered: std::sync::Condvar,
+}
+
+#[derive(Default)]
+struct FakeGate {
+    closed: bool,
+    entered: u64,
 }
 
 impl FakeDriverBackend {
@@ -1279,17 +1288,61 @@ impl FakeDriverBackend {
         Self {
             info: stage_driver::backend::SessionInfo { display },
             calls: std::sync::atomic::AtomicU64::new(0),
+            gate: Mutex::new(FakeGate::default()),
+            entered: std::sync::Condvar::new(),
         }
     }
 
     pub fn calls(&self) -> u64 {
         self.calls.load(std::sync::atomic::Ordering::SeqCst)
     }
+
+    fn gate(&self) -> std::sync::MutexGuard<'_, FakeGate> {
+        self.gate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Hold every later `session.info` inside the backend until `open_gate`.
+    pub fn close_gate(&self) {
+        self.gate().closed = true;
+    }
+
+    pub fn open_gate(&self) {
+        self.gate().closed = false;
+    }
+
+    /// Block until `count` backend calls have been entered (no timing involved).
+    pub fn wait_entered(&self, count: u64) {
+        let mut gate = self.gate();
+        while gate.entered < count {
+            gate = self
+                .entered
+                .wait(gate)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+    }
 }
 
 impl stage_driver::backend::DriverBackend for FakeDriverBackend {
-    fn session_info(&self) -> Result<stage_driver::backend::SessionInfo, StageError> {
+    fn session_info(
+        &self,
+        ctx: &stage_driver::op::OpCtx,
+    ) -> Result<stage_driver::backend::SessionInfo, StageError> {
         self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Ok(self.info.clone())
+        {
+            let mut gate = self.gate();
+            gate.entered += 1;
+            self.entered.notify_all();
+        }
+        loop {
+            ctx.check()?;
+            if !self.gate().closed {
+                return Ok(self.info.clone());
+            }
+            ctx.park(std::time::Duration::from_millis(
+                stage_driver::limits::MIN_POLL_MS,
+            ));
+        }
     }
 }

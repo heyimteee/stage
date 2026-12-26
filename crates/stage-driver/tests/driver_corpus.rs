@@ -61,6 +61,7 @@ mod corpus {
             journal_path: run_root.join("artifacts/driver/journal.ndjson"),
             euid: euid(),
             redactor: Redactor::for_single_user("stage-test", "/tmp/stage-test-home").unwrap(),
+            timeouts: stage_driver::limits::Timeouts::v1_defaults(),
         }
     }
 
@@ -420,7 +421,7 @@ mod corpus {
         drop(std::os::unix::net::UnixListener::bind(dir.join("driver.sock")).unwrap());
         let socket = fs::symlink_metadata(dir.join("driver.sock")).unwrap();
         let ready = json!({"schema_version":1,"run_id":RUN_ID,"protocol":{"min":1,"max":1},
-            "pid":1,"euid":euid(),"socket":{"dev":socket.dev(),"ino":socket.ino()}});
+            "pid":1,"start_identity":"linux:test:1","euid":euid(),"socket":{"dev":socket.dev(),"ino":socket.ino()}});
         fs::write(dir.join("ready.json"), ready.to_string()).unwrap();
         fs::set_permissions(dir.join("ready.json"), fs::Permissions::from_mode(0o600)).unwrap();
         (dir.join("driver.sock"), dir.join("token"))
@@ -781,5 +782,168 @@ mod corpus {
         assert_eq!(stage_driver::client::accept_protocol(1, (1, 1)).unwrap(), 1);
         assert!(stage_driver::client::accept_protocol(7, (1, 1)).is_err());
         assert!(stage_driver::client::accept_protocol(0, (1, 3)).is_err());
+    }
+
+    fn cred(uid: u32, pid: Option<u32>) -> stage_platform::unix::PeerCred {
+        stage_platform::unix::PeerCred { uid, pid }
+    }
+
+    #[test]
+    fn corpus_23_peer_authorization_uses_synthetic_credentials() {
+        use stage_driver::peer::{authorize_client, verify_server};
+        assert_eq!(authorize_client(&cred(7, Some(42)), 7), Ok(42));
+        assert!(authorize_client(&cred(8, Some(42)), 7).is_err());
+        assert!(authorize_client(&cred(7, None), 7).is_err());
+        let ok = |c: &stage_platform::unix::PeerCred, pid, ident: &str, actual: Option<&str>| {
+            verify_server(c, 7, pid, ident, actual)
+        };
+        assert!(ok(&cred(7, Some(42)), 42, "id", Some("id")).is_ok());
+        assert!(ok(&cred(8, Some(42)), 42, "id", Some("id")).is_err());
+        assert!(ok(&cred(7, Some(43)), 42, "id", Some("id")).is_err());
+        assert!(ok(&cred(7, None), 42, "id", Some("id")).is_err());
+        assert!(ok(&cred(7, Some(42)), 42, "id", Some("other")).is_err());
+        assert!(ok(&cred(7, Some(42)), 42, "id", None).is_err());
+    }
+
+    fn forge_ready(fx: &Fixture, pid: u32, identity: &str) {
+        let path = fx.driver_dir.join("ready.json");
+        let mut ready: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        ready["pid"] = json!(pid);
+        ready["start_identity"] = json!(identity);
+        stage_platform::store::write_atomic_private(&path, ready.to_string().as_bytes(), 0o600)
+            .unwrap();
+    }
+
+    fn connects(fx: &Fixture) -> bool {
+        stage_driver::client::Client::connect(
+            &fx.driver_dir.join("driver.sock"),
+            &fx.driver_dir.join("token"),
+        )
+        .is_ok()
+    }
+
+    #[test]
+    fn corpus_22_a_server_that_is_not_the_recorded_process_gets_no_token() {
+        let fx = start_fixture();
+        assert!(connects(&fx), "the genuine agent must still be accepted");
+        let sleeper = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let mut sleeper = KillOnDrop(sleeper);
+        let other = sleeper.0.id();
+        let other_identity = stage_platform::process::ProcessIdentity::of(other).unwrap();
+        // The listener belongs to this process, ready.json names another pid.
+        forge_ready(&fx, other, other_identity.as_str());
+        assert!(!connects(&fx));
+        // Right pid, wrong start identity (a reused pid).
+        forge_ready(&fx, std::process::id(), "linux:forged:1");
+        assert!(!connects(&fx));
+        sleeper.0.kill().unwrap();
+        sleeper.0.wait().unwrap();
+    }
+
+    struct KillOnDrop(std::process::Child);
+
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            drop(self.0.kill());
+        }
+    }
+
+    #[test]
+    fn corpus_22_an_impostor_listener_reads_no_token_bytes() {
+        let fx = start_fixture();
+        let sock = fx.driver_dir.join("driver.sock");
+        fs::remove_file(&sock).unwrap();
+        let impostor = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        assert!(!connects(&fx));
+        // The identity check refuses before connecting, so nothing was ever accepted.
+        impostor.set_nonblocking(true).unwrap();
+        assert!(impostor.accept().is_err());
+    }
+
+    #[test]
+    fn corpus_29_unknown_process_identity_never_matches() {
+        use stage_platform::process::identity_matches;
+        assert!(!identity_matches(None, None));
+        assert!(!identity_matches(Some("a"), None));
+        assert!(identity_matches(Some("a"), Some("a")));
+    }
+
+    struct FailingEntropy;
+
+    impl stage_driver::token::Entropy for FailingEntropy {
+        fn fill(&self, _buf: &mut [u8]) -> Result<(), stage_core::error::StageError> {
+            Err(stage_core::error::StageError::new(
+                ErrorCode::HarnessInternalError,
+                stage_core::error::Phase::Execute,
+                "entropy source failed",
+            ))
+        }
+    }
+
+    #[test]
+    fn corpus_25_entropy_failure_leaves_no_token_and_no_driver_dir() {
+        let root = short_temp_root().unwrap();
+        let run_root = root.path().join("run");
+        private_dir(&run_root);
+        let backend = Arc::new(FakeDriverBackend::new(display()));
+        let error = match Agent::start(config(&run_root), backend, &FailingEntropy) {
+            Ok(_) => panic!("started without entropy"),
+            Err(error) => error,
+        };
+        assert_eq!(error.code, ErrorCode::HarnessInternalError);
+        assert!(!run_root.join("driver").exists());
+    }
+
+    #[test]
+    fn corpus_26_the_agent_opens_no_inet_socket() {
+        let fx = start_fixture();
+        let _conn = ready(&fx);
+        let mut inodes = std::collections::BTreeSet::new();
+        for entry in fs::read_dir("/proc/self/fd").unwrap() {
+            let target = fs::read_link(entry.unwrap().path());
+            if let Some(inode) = target
+                .ok()
+                .and_then(|t| t.to_str().map(str::to_owned))
+                .and_then(|t| {
+                    t.strip_prefix("socket:[")
+                        .map(|r| r.trim_end_matches(']').to_owned())
+                })
+            {
+                inodes.insert(inode);
+            }
+        }
+        assert!(!inodes.is_empty());
+        for table in ["tcp", "tcp6", "udp", "udp6"] {
+            let text = fs::read_to_string(format!("/proc/self/net/{table}")).unwrap();
+            for row in text.lines().skip(1) {
+                let inode = row.split_whitespace().nth(9).unwrap();
+                assert!(!inodes.contains(inode), "inet socket {inode} in {table}");
+            }
+        }
+    }
+
+    #[test]
+    fn corpus_18_tokens_are_not_replayable_across_runs_or_attempts() {
+        let first = start_fixture();
+        let old_token = first.token();
+        let second = start_fixture();
+        let mut conn = connect(&second);
+        conn.send_line(&hello(&old_token, RUN_ID, 1, 1));
+        assert_eq!(error_code(&conn.frame().unwrap()), "policy.peer_denied");
+        let mut again = ready(&second);
+        again.send_line(&session_info());
+        assert_eq!(again.frame().unwrap()["ok"], true);
+        let mut leaked = second.journal_text();
+        leaked.push_str(&first.journal_text());
+        for entry in fs::read_dir("/proc").unwrap().flatten() {
+            if let Ok(cmdline) = fs::read(entry.path().join("cmdline")) {
+                leaked.push_str(&String::from_utf8_lossy(&cmdline));
+            }
+        }
+        assert!(!leaked.contains(&old_token));
+        assert!(!leaked.contains(&second.token()));
     }
 }

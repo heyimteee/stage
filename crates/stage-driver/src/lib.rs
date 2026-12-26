@@ -8,5 +8,7 @@ pub mod exec_spec;
 mod hex;
 pub mod journal;
 pub mod limits;
+pub mod op;
+pub mod peer;
 pub mod token;
 pub mod wire;

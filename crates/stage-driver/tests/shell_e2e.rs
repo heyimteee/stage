@@ -41,6 +41,7 @@ mod shell_e2e {
                 journal_path: ctx.run_root.join("artifacts/driver/journal.ndjson"),
                 euid: stage_platform::unix::current_uid()?,
                 redactor: Redactor::for_single_user("stage-test", "/tmp/stage-test-home")?,
+                timeouts: stage_driver::limits::Timeouts::v1_defaults(),
             };
             let agent = Agent::start(config, self.backend.clone(), &OsEntropy)?;
             Ok(Box::new(AgentHandle(agent)))

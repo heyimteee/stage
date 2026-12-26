@@ -18,11 +18,14 @@ use serde_json::{json, Map, Value};
 use stage_core::error::{ErrorCode, Phase, StageError};
 use stage_core::redact::{redact_envelope_value, Redactor};
 use stage_platform::line_reader::{read_capped_line, CappedLine};
+use stage_platform::process::ProcessIdentity;
 use stage_platform::{paths, secure_fs, store, unix};
 
 use crate::backend::DriverBackend;
 use crate::journal::Journal;
-use crate::limits;
+use crate::limits::{self, Timeouts};
+use crate::op::OpCtx;
+use crate::peer;
 use crate::token::{DriverToken, Entropy};
 use crate::wire::{self, EnvelopeError, FrameFault, Request};
 
@@ -41,6 +44,7 @@ pub struct AgentConfig {
     pub journal_path: PathBuf,
     pub euid: u32,
     pub redactor: Redactor,
+    pub timeouts: Timeouts,
 }
 
 struct Shared {
@@ -51,6 +55,7 @@ struct Shared {
     backend: Arc<dyn DriverBackend>,
     journal: Journal,
     redactor: Redactor,
+    timeouts: Timeouts,
     shutdown: AtomicBool,
     accept_failed: AtomicBool,
     next_conn: AtomicU64,
@@ -150,11 +155,14 @@ impl Agent {
         unix::set_file_permissions(&socket, PRIVATE_FILE_MODE)?;
         let identity = unix::socket_identity(&socket)?
             .ok_or_else(|| invariant("driver socket vanished after bind"))?;
+        let start_identity = ProcessIdentity::of(std::process::id())
+            .ok_or_else(|| invariant("cannot read the agent's own process identity"))?;
         let ready = json!({
             "schema_version": READY_SCHEMA_VERSION,
             "run_id": config.run_id,
             "protocol": {"min": limits::PROTOCOL_MIN, "max": limits::PROTOCOL_MAX},
             "pid": std::process::id(),
+            "start_identity": start_identity.as_str(),
             "euid": config.euid,
             "socket": {"dev": identity.dev, "ino": identity.ino},
         });
@@ -173,6 +181,7 @@ impl Agent {
         }
         let shared = Arc::new(Shared {
             redactor,
+            timeouts: config.timeouts.validate()?,
             run_id: config.run_id,
             session_id: config.session_id,
             euid: config.euid,
@@ -309,14 +318,24 @@ fn serve_connection(shared: &Shared, stream: &UnixStream, conn_id: u64) -> Resul
     let mut writer = stream
         .try_clone()
         .map_err(|error| io_failure("clone connection", error))?;
-    let peer = unix::peer_uid(stream);
-    if !matches!(peer, Ok(uid) if uid == shared.euid) {
-        shared.journal.record(
-            "auth.denied",
-            json!({"conn_id": conn_id, "check": "peer_uid"}),
-        )?;
-        return send_error(shared, &mut writer, None, 1, &denied());
-    }
+    let authorized = unix::peer_cred(stream)
+        .map_err(|_| "peer credentials are unreadable")
+        .and_then(|cred| peer::authorize_client(&cred, shared.euid));
+    let peer_pid = match authorized {
+        Ok(pid) => pid,
+        Err(check) => {
+            shared.journal.record(
+                "auth.denied",
+                json!({"conn_id": conn_id, "check": "peer", "reason": check}),
+            )?;
+            return send_error(shared, &mut writer, None, 1, &denied());
+        }
+    };
+    // A failed journal write has set the failed flag, so the session is tainted: say so.
+    drop(shared.journal.record(
+        "conn.open",
+        json!({"conn_id": conn_id, "peer_pid": peer_pid}),
+    ));
     if shared.tainted() {
         return send_error(shared, &mut writer, None, 1, &tainted_error());
     }
@@ -542,7 +561,8 @@ fn dispatch(
                 "op.start",
                 json!({"conn_id": conn_id, "id": request.id, "op": request.op}),
             )?;
-            let info = shared.backend.session_info()?;
+            let ctx = OpCtx::new(Duration::from_millis(shared.timeouts.default_op_ms));
+            let info = shared.backend.session_info(&ctx)?;
             serde_json::to_value(info).map_err(|error| invariant(format!("encode info: {error}")))
         }),
         _ => Err(StageError::new(

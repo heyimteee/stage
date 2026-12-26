@@ -10,6 +10,7 @@ pub mod evidence_archive;
 pub mod evidence_ops;
 pub mod line_reader;
 pub mod paths;
+pub mod process;
 pub mod rpc;
 pub mod secret;
 pub mod secure_fs;

@@ -1,7 +1,9 @@
 //! Protocol v1 limits (contract §1.3). Constants are protocol-fixed; the defaults of the
 //! tunables are named here until `[driver]` config loading lands.
 
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use stage_core::error::{ErrorCode, Phase, StageError};
 
 pub const PROTOCOL_MIN: u64 = 1;
 pub const PROTOCOL_MAX: u64 = 1;
@@ -30,6 +32,58 @@ pub const DEFAULT_AGENT_READY_TIMEOUT_MS: u64 = 15_000;
 pub const DEFAULT_HANG_WINDOW_MS: u64 = 5_000;
 pub const DEFAULT_RELEASE_DEADLINE_MS: u64 = 500;
 pub const DEFAULT_CLEANUP_GRACE_MS: u64 = 10_000;
+
+/// Tunable timeouts with the ranges of §1.3; out-of-range values are `config.invalid_toml`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Timeouts {
+    pub handshake_ms: u64,
+    pub frame_read_ms: u64,
+    pub write_ms: u64,
+    pub idle_ms: u64,
+    pub default_op_ms: u64,
+}
+
+const HANDSHAKE_RANGE: (u64, u64) = (100, 10_000);
+const FRAME_READ_RANGE: (u64, u64) = (100, 60_000);
+const WRITE_RANGE: (u64, u64) = (100, 60_000);
+const IDLE_RANGE: (u64, u64) = (1_000, 3_600_000);
+const OP_RANGE: (u64, u64) = (1, 3_600_000);
+
+impl Timeouts {
+    pub fn v1_defaults() -> Self {
+        Self {
+            handshake_ms: DEFAULT_HANDSHAKE_TIMEOUT_MS,
+            frame_read_ms: DEFAULT_FRAME_READ_TIMEOUT_MS,
+            write_ms: DEFAULT_WRITE_TIMEOUT_MS,
+            idle_ms: DEFAULT_IDLE_TIMEOUT_MS,
+            default_op_ms: DEFAULT_OP_TIMEOUT_MS,
+        }
+    }
+
+    pub fn validate(self) -> Result<Self, StageError> {
+        for (name, value, (min, max)) in [
+            ("handshake_timeout_ms", self.handshake_ms, HANDSHAKE_RANGE),
+            (
+                "frame_read_timeout_ms",
+                self.frame_read_ms,
+                FRAME_READ_RANGE,
+            ),
+            ("write_timeout_ms", self.write_ms, WRITE_RANGE),
+            ("idle_timeout_ms", self.idle_ms, IDLE_RANGE),
+            ("default_op_timeout_ms", self.default_op_ms, OP_RANGE),
+        ] {
+            if !(min..=max).contains(&value) {
+                return Err(StageError::new(
+                    ErrorCode::ConfigInvalidToml,
+                    Phase::Validate,
+                    format!("[driver] {name} = {value} is outside {min}..={max}"),
+                ));
+            }
+        }
+        Ok(self)
+    }
+}
 
 /// Every §1.3 value, as advertised in the `hello` result.
 pub fn advertised() -> Value {

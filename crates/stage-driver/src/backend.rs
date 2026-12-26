@@ -3,6 +3,8 @@
 use serde::Serialize;
 use stage_core::error::StageError;
 
+use crate::op::OpCtx;
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct DisplayDescriptor {
     #[serde(rename = "ref")]
@@ -19,5 +21,5 @@ pub struct SessionInfo {
 }
 
 pub trait DriverBackend: Send + Sync {
-    fn session_info(&self) -> Result<SessionInfo, StageError>;
+    fn session_info(&self, ctx: &OpCtx) -> Result<SessionInfo, StageError>;
 }
