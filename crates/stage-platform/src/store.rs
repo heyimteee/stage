@@ -299,6 +299,10 @@ fn walk_private_dir(
             .map_err(|error| private_dir_io(path, path, "resolve current directory", error))?
             .join(path)
     };
+    // macOS keeps `/var`, `/tmp` and `/etc` as root-owned symlinks into `/private`: resolve
+    // exactly those trusted ancestor symlinks, then walk the real path with no-follow opens.
+    let absolute = resolve_trusted_ancestor_symlinks(&absolute, &lstat_entry)
+        .map_err(|violation| private_dir_violation(path, path, violation))?;
     let mut names: Vec<OsString> = Vec::new();
     let mut prefixes: Vec<PathBuf> = Vec::new();
     let mut current = PathBuf::new();
@@ -1593,6 +1597,204 @@ fn open_lock_file_inner(path: &Path) -> Result<File, StageError> {
             Phase::Preflight,
             "lock file operations require a Unix host",
         ))
+    }
+}
+
+/// Most ancestor symlinks followed while resolving one path.
+const MAX_ANCESTOR_SYMLINK_HOPS: usize = 8;
+
+/// What the ancestor resolver needs to know about one path (an `lstat`, never followed).
+#[cfg(unix)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AncestorEntry {
+    Directory { uid: u32, mode: u32 },
+    Symlink { uid: u32, target: PathBuf },
+    Other,
+}
+
+#[cfg(unix)]
+fn lstat_entry(path: &Path) -> Option<AncestorEntry> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let Ok(metadata) = fs::symlink_metadata(path) else {
+        return None;
+    };
+    if metadata.file_type().is_symlink() {
+        let Ok(target) = fs::read_link(path) else {
+            return None;
+        };
+        Some(AncestorEntry::Symlink {
+            uid: metadata.uid(),
+            target,
+        })
+    } else if metadata.is_dir() {
+        Some(AncestorEntry::Directory {
+            uid: metadata.uid(),
+            mode: metadata.permissions().mode(),
+        })
+    } else {
+        Some(AncestorEntry::Other)
+    }
+}
+
+/// Pure decision: an ancestor symlink may be followed only when the symlink is owned by root and
+/// the directory containing it is a root-owned directory that is not group/other-writable
+/// (sticky does not qualify), so no other user could have planted or replaced it.
+#[cfg(unix)]
+fn trusted_ancestor_symlink(link_uid: u32, container_uid: u32, container_mode: u32) -> bool {
+    link_uid == 0 && container_uid == 0 && container_mode & 0o022 == 0
+}
+
+/// Replace trusted ancestor symlinks (all but the final component) by their targets, up to
+/// `MAX_ANCESTOR_SYMLINK_HOPS`. Any other symlink, or a symlink in a writable or sticky
+/// directory, is left in place for the no-follow walk to refuse. The final component is never
+/// followed.
+#[cfg(unix)]
+fn resolve_trusted_ancestor_symlinks(
+    path: &Path,
+    lookup: &dyn Fn(&Path) -> Option<AncestorEntry>,
+) -> Result<PathBuf, String> {
+    use std::path::Component;
+    let mut current = path.to_path_buf();
+    let mut hops = 0;
+    'restart: loop {
+        let components: Vec<Component<'_>> = current.components().collect();
+        let mut resolved = PathBuf::new();
+        for (index, component) in components.iter().enumerate() {
+            let is_final = index + 1 == components.len();
+            match component {
+                Component::RootDir => resolved.push("/"),
+                Component::Normal(name) => {
+                    let candidate = resolved.join(name);
+                    if !is_final {
+                        if let Some(AncestorEntry::Symlink { uid, target }) = lookup(&candidate) {
+                            let trusted = matches!(
+                                lookup(&resolved),
+                                Some(AncestorEntry::Directory { uid: container_uid, mode })
+                                    if trusted_ancestor_symlink(uid, container_uid, mode)
+                            );
+                            if !trusted {
+                                // Left for the no-follow walk, which refuses it.
+                                resolved = candidate;
+                                continue;
+                            }
+                            hops += 1;
+                            if hops > MAX_ANCESTOR_SYMLINK_HOPS {
+                                return Err(format!(
+                                    "more than {MAX_ANCESTOR_SYMLINK_HOPS} ancestor symlinks (loop?) at '{}'",
+                                    candidate.display()
+                                ));
+                            }
+                            let mut next = if target.is_absolute() {
+                                target
+                            } else {
+                                resolved.join(target)
+                            };
+                            for rest in &components[index + 1..] {
+                                next.push(rest.as_os_str());
+                            }
+                            current = next;
+                            continue 'restart;
+                        }
+                    }
+                    resolved = candidate;
+                }
+                other => resolved.push(other.as_os_str()),
+            }
+        }
+        return Ok(current);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod ancestor_symlink_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn dir(uid: u32, mode: u32) -> AncestorEntry {
+        AncestorEntry::Directory { uid, mode }
+    }
+
+    fn link(uid: u32, target: &str) -> AncestorEntry {
+        AncestorEntry::Symlink {
+            uid,
+            target: PathBuf::from(target),
+        }
+    }
+
+    fn resolve(entries: &[(&str, AncestorEntry)], path: &str) -> Result<PathBuf, String> {
+        let map: BTreeMap<PathBuf, AncestorEntry> = entries
+            .iter()
+            .map(|(name, entry)| (PathBuf::from(name), entry.clone()))
+            .collect();
+        resolve_trusted_ancestor_symlinks(Path::new(path), &|candidate| map.get(candidate).cloned())
+    }
+
+    #[test]
+    fn root_symlink_in_a_root_dir_is_followed_like_macos_var() {
+        let entries = [
+            ("/", dir(0, 0o755)),
+            ("/var", link(0, "private/var")),
+            ("/private", dir(0, 0o755)),
+        ];
+        assert_eq!(
+            resolve(&entries, "/var/folders/T/stage").unwrap(),
+            PathBuf::from("/private/var/folders/T/stage")
+        );
+    }
+
+    #[test]
+    fn symlinks_in_writable_or_sticky_dirs_or_owned_by_others_are_not_followed() {
+        for (name, entries) in [
+            (
+                "sticky 1777 container",
+                vec![("/", dir(0, 0o1777)), ("/var", link(0, "private/var"))],
+            ),
+            (
+                "group-writable container",
+                vec![("/", dir(0, 0o775)), ("/var", link(0, "private/var"))],
+            ),
+            (
+                "user-owned container",
+                vec![("/", dir(501, 0o755)), ("/var", link(0, "private/var"))],
+            ),
+            (
+                "user-owned symlink",
+                vec![("/", dir(0, 0o755)), ("/var", link(501, "private/var"))],
+            ),
+        ] {
+            // Unchanged path: the no-follow walk then refuses the symlink component.
+            assert_eq!(
+                resolve(&entries, "/var/x/y").unwrap(),
+                PathBuf::from("/var/x/y"),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_symlink_loop_stops_at_the_hop_limit() {
+        let entries = [
+            ("/", dir(0, 0o755)),
+            ("/a", link(0, "/b")),
+            ("/b", link(0, "/a")),
+        ];
+        let error = resolve(&entries, "/a/x/y").unwrap_err();
+        assert!(error.contains("ancestor symlinks"), "{error}");
+    }
+
+    #[test]
+    fn the_final_component_is_never_followed() {
+        let entries = [("/", dir(0, 0o755)), ("/var", link(0, "private/var"))];
+        assert_eq!(resolve(&entries, "/var").unwrap(), PathBuf::from("/var"));
+    }
+
+    #[test]
+    fn the_decision_is_pure() {
+        assert!(trusted_ancestor_symlink(0, 0, 0o755));
+        assert!(!trusted_ancestor_symlink(0, 0, 0o1777));
+        assert!(!trusted_ancestor_symlink(0, 0, 0o775));
+        assert!(!trusted_ancestor_symlink(1, 0, 0o755));
+        assert!(!trusted_ancestor_symlink(0, 1, 0o755));
     }
 }
 
