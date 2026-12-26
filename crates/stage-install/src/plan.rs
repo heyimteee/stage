@@ -89,7 +89,20 @@ pub struct InstallPlan {
     pub removed_files: Vec<PathBuf>,
     pub launchd_labels: Vec<String>,
     pub steps: Vec<InstallPlanStep>,
+    /// Every observable execution check, with remediation for each would-fail one.
+    #[serde(default)]
+    pub checks: Vec<crate::preflight::PlanCheck>,
+    /// Shell steps to run before `bootstrap_command` (placing a root-owned config).
+    #[serde(default)]
+    pub prerequisite_commands: Vec<String>,
     pub bootstrap_command: String,
+}
+
+impl InstallPlan {
+    /// The checks that execution would fail on.
+    pub fn would_fail(&self) -> Vec<&crate::preflight::PlanCheck> {
+        self.checks.iter().filter(|check| !check.ok).collect()
+    }
 }
 
 fn plan_error(code: ErrorCode, message: impl Into<String>) -> StageError {
@@ -583,6 +596,8 @@ pub fn plan_install_with_hashes(
         removed_files: Vec::new(),
         launchd_labels: vec![config.helper_label.clone()],
         steps,
+        checks: Vec::new(),
+        prerequisite_commands: Vec::new(),
         bootstrap_command: format!(
             "sudo {} --config <install-config.json> install-helper",
             stage_core::shellquote::quote_arg(&installer_source_text)
@@ -732,6 +747,8 @@ pub fn plan_uninstall(config: &InstallConfig, dry_run: bool) -> Result<InstallPl
         removed_files,
         launchd_labels: vec![config.helper_label.clone()],
         steps,
+        checks: Vec::new(),
+        prerequisite_commands: Vec::new(),
         bootstrap_command: stage_core::shellquote::quote_argv(&[
             "sudo",
             &config.installer_path.display().to_string(),
@@ -904,6 +921,8 @@ pub fn plan_status(config: &InstallConfig, dry_run: bool) -> Result<InstallPlan,
         removed_files: Vec::new(),
         launchd_labels: vec![config.helper_label.clone()],
         steps,
+        checks: Vec::new(),
+        prerequisite_commands: Vec::new(),
         bootstrap_command: stage_core::shellquote::quote_argv(&[
             "sudo",
             &config.installer_path.display().to_string(),

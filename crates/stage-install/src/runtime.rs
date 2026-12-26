@@ -267,7 +267,7 @@ fn same_identity(left: &TrustAnchor, right: &TrustAnchor) -> Result<bool, StageE
         && l.designated_requirement == r.designated_requirement)
 }
 
-fn resolve_policy(
+pub(crate) fn resolve_policy(
     config: &InstallConfig,
     bootstrap: bool,
 ) -> Result<SignedArtifactPolicy, StageError> {
@@ -752,7 +752,10 @@ pub fn confirm_approval_on_tty(
     confirm_approval_at_path(request, Path::new("/dev/tty"))
 }
 
-fn create_temp_root_for_verify(config: &InstallConfig, label: &str) -> Result<PathBuf, StageError> {
+pub fn create_temp_root_for_verify(
+    config: &InstallConfig,
+    label: &str,
+) -> Result<PathBuf, StageError> {
     let uid = stage_platform::unix::current_uid()?;
     if uid == 0 {
         return create_private_staging_dir(config, label);

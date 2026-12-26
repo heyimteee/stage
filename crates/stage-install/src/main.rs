@@ -18,8 +18,9 @@ use stage_core::error::{
 use stage_engine::platform::SystemClock;
 use stage_install::plan::InstallVerb;
 use stage_install::{
-    check_privileged_invocation, execute_install, execute_status, execute_uninstall,
-    layout_path_for_installer, plan_for_verb, InstallConfig, InstallPlan,
+    bootstrap_placement, check_privileged_invocation, execute_install, execute_status,
+    execute_uninstall, layout_path_for_installer, plan_checks, plan_for_verb, InstallConfig,
+    InstallPlan, PlanInputs,
 };
 use stage_macos::signing::MacSignatureVerifier;
 use stage_macos::SystemProcessRunner;
@@ -98,6 +99,19 @@ fn render_plan_human(plan: &InstallPlan) {
         "stage-install {} plan (owner {} uid {}):",
         plan.verb, plan.owner, plan.owner_uid
     );
+    for check in &plan.checks {
+        if check.ok {
+            println!("check {}: ok", check.id);
+        } else {
+            println!("check {}: WOULD FAIL: {}", check.id, check.detail);
+            if let Some(remediation) = &check.remediation {
+                println!("  fix: {remediation}");
+            }
+        }
+    }
+    for command in &plan.prerequisite_commands {
+        println!("prerequisite: {command}");
+    }
     println!("bootstrap: {}", plan.bootstrap_command);
     println!("launchd labels: {}", plan.launchd_labels.join(", "));
     if let Some(sudoers) = &plan.sudoers_drop_in {
@@ -282,20 +296,40 @@ fn run(cli: &Cli) -> Result<Value, StageError> {
     let verb = verb_id(&cli.verb);
     if cli.plan {
         let mut plan = plan_for_verb(&config, &current_exe, verb, true)?;
+        let bootstrap = verb == InstallVerb::InstallHelper && current_exe != config.installer_path;
+        let explicit_path = if explicit_config {
+            cli.config.as_deref()
+        } else {
+            None
+        };
+        let temp_root = stage_install::runtime::create_temp_root_for_verify(&config, "plan")?;
+        let clock: Arc<dyn stage_engine::platform::Clock> = Arc::new(SystemClock);
+        let runner = Arc::new(SystemProcessRunner::new(clock));
+        let verifier = MacSignatureVerifier::new(runner, temp_root.clone());
+        plan.checks = plan_checks(&PlanInputs {
+            config: &config,
+            verb,
+            installer_source: &current_exe,
+            explicit_config: explicit_path,
+            bootstrap,
+            verifier: &verifier,
+        });
+        stage_install::remove_staging_dir(&temp_root)?;
         if verb == InstallVerb::InstallHelper {
-            if explicit_config {
-                let config_path = cli
-                    .config
-                    .as_ref()
-                    .map(|path| path.display().to_string())
-                    .unwrap_or_else(|| String::from("<install-config.json>"));
+            if let Some(path) = explicit_path {
+                let acceptable = plan
+                    .checks
+                    .iter()
+                    .any(|check| check.id == "config-file" && check.ok);
+                let placement = bootstrap_placement(path, acceptable);
                 plan.bootstrap_command = stage_core::shellquote::quote_argv(&[
                     "sudo",
                     &current_exe.display().to_string(),
                     "--config",
-                    &config_path,
+                    &placement.config_path.display().to_string(),
                     verb.as_str(),
                 ]);
+                plan.prerequisite_commands = placement.prerequisite_commands;
             } else {
                 plan.bootstrap_command = stage_core::shellquote::quote_argv(&[
                     "sudo",

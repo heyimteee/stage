@@ -970,9 +970,15 @@ fn write_atomic_trusted_file_inner(
             .map_err(|error| io_error("replace trusted file atomically", error.into()))
     })();
     if let Err(error) = outcome {
-        // Best effort: the primary error is what the caller needs; a leftover temp is hidden.
-        let _ = unlinkat(&dir, tmp_name.as_str(), UnlinkatFlags::NoRemoveDir);
-        return Err(error);
+        return Err(
+            match unlinkat(&dir, tmp_name.as_str(), UnlinkatFlags::NoRemoveDir) {
+                Ok(()) => error,
+                Err(cleanup) => io_error(
+                    &format!("{}; clean temp {tmp_name}", error.message),
+                    cleanup.into(),
+                ),
+            },
+        );
     }
     fsync(&dir).map_err(|error| io_error("sync trusted directory", error.into()))?;
     durable::observe(

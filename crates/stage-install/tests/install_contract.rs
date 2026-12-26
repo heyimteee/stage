@@ -1172,3 +1172,54 @@ fn printed_bootstrap_command_is_shell_quoted_and_round_trips_to_the_argv() {
         plan.bootstrap_command
     );
 }
+
+#[test]
+fn plan_reports_every_would_fail_check_and_the_root_copy_steps_for_an_owner_owned_config() {
+    let root = TempRoot::new("plan-checks");
+    let config = fixture_config(&root);
+    let config_path = write_config(&root, &config);
+    let (code, stdout, stderr) = run_bin(&[
+        "--json",
+        "--config",
+        &config_path.to_string_lossy(),
+        "--plan",
+        "install-helper",
+    ]);
+    assert_eq!(code, 0, "stdout={stdout} stderr={stderr}");
+    let envelope: Value = serde_json::from_str(stdout.trim()).unwrap();
+    let result = &envelope["result"];
+    let checks = result["checks"].as_array().unwrap();
+    let config_check = checks
+        .iter()
+        .find(|check| check["id"] == "config-file")
+        .expect("explicit config is checked");
+    assert_eq!(config_check["ok"], false, "{config_check}");
+    assert!(config_check["remediation"]
+        .as_str()
+        .unwrap()
+        .contains("sudo install -o root -g wheel -m 0444"));
+    let prerequisites: Vec<&str> = result["prerequisite_commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|value| value.as_str().unwrap())
+        .collect();
+    assert!(prerequisites
+        .iter()
+        .any(|line| line.starts_with("sudo install -d -o root -g wheel -m 0755 ")));
+    assert!(prerequisites
+        .last()
+        .unwrap()
+        .starts_with("sudo install -o root -g wheel -m 0444 "));
+    let bootstrap = result["bootstrap_command"].as_str().unwrap();
+    assert!(
+        bootstrap.contains("'/Library/Application Support/Stage/bootstrap/install-config.json'"),
+        "bootstrap must use the placed root-owned config: {bootstrap}"
+    );
+    for id in ["installer-source", "helper-source", "signature-helper"] {
+        assert!(
+            checks.iter().any(|check| check["id"] == id),
+            "missing check {id}"
+        );
+    }
+}

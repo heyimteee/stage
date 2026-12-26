@@ -9,12 +9,17 @@
 #![forbid(unsafe_code)]
 pub mod config;
 pub mod plan;
+pub mod preflight;
 pub mod runtime;
 
 pub use config::{check_root_owned_path, layout_path_for_installer, IdentityConfig, InstallConfig};
 pub use plan::{
     check_privileged_invocation, plan_for_verb, plan_install, plan_install_with_hashes,
     plan_status, plan_uninstall, InstallFileSpec, InstallPlan, InstallPlanStep, InstallVerb,
+};
+pub use preflight::{
+    bootstrap_placement, plan_checks, BootstrapPlacement, PlanCheck, PlanInputs,
+    DEFAULT_BOOTSTRAP_CONFIG_PATH,
 };
 pub use runtime::{
     approve_digest_in_state_dir, check_layout_file, check_layout_trust,
