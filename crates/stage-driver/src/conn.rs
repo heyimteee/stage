@@ -324,7 +324,7 @@ impl Read for Deadlined<'_> {
             return Err(std::io::ErrorKind::TimedOut.into());
         }
         self.stream.set_read_timeout(Some(budget))?;
-        let read = (&*self.stream).read(buf)?;
+        let read = stage_core::io_retry::read(&mut &*self.stream, buf)?;
         if read > 0 && self.timing.frame_started.get().is_none() {
             self.timing.frame_started.set(Some(Instant::now()));
         }

@@ -1775,4 +1775,39 @@ mod corpus {
             true
         );
     }
+
+    #[test]
+    fn corpus_21_racing_starters_all_lose_with_a_conflict_but_one() {
+        let root = short_temp_root().unwrap();
+        let run_root = root.path().join("run");
+        private_dir(&run_root);
+        let starters = 8;
+        let barrier = std::sync::Barrier::new(starters);
+        let results: Vec<Result<Agent, stage_core::error::StageError>> =
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = (0..starters)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            let backend = Arc::new(FakeDriverBackend::new(display()));
+                            barrier.wait();
+                            Agent::start(config(&run_root), backend, &OsEntropy)
+                        })
+                    })
+                    .collect();
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+        let winners = results.iter().filter(|result| result.is_ok()).count();
+        assert_eq!(winners, 1);
+        for result in &results {
+            if let Err(error) = result {
+                assert_eq!(error.code, ErrorCode::DriverConflict, "{}", error.message);
+            }
+        }
+        // The winner's directory was never touched by a loser's cleanup.
+        let winner = results.into_iter().find_map(Result::ok).unwrap();
+        let token = run_root.join("driver/token");
+        let sock = run_root.join("driver/driver.sock");
+        assert!(stage_driver::client::Client::connect(&sock, &token).is_ok());
+        winner.close().unwrap();
+    }
 }

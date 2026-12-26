@@ -106,18 +106,19 @@ impl Agent {
         entropy: &dyn Entropy,
     ) -> Result<Agent, StageError> {
         let driver_dir = config.driver_dir.clone();
-        match std::fs::symlink_metadata(&driver_dir) {
-            Ok(_) => {
-                return Err(StageError::new(
+        // Creation is exclusive: whatever already holds the name, planted or raced, is a
+        // conflict and is left untouched. Nothing is removed unless this call created it.
+        if let Err(error) = secure_fs::create_fresh_private_dir(&driver_dir, config.euid) {
+            return Err(if error.message.ends_with("already exists") {
+                StageError::new(
                     ErrorCode::DriverConflict,
                     Phase::SessionStart,
                     format!("driver directory {} already exists", driver_dir.display()),
-                ))
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(io_failure("stat driver directory", error)),
+                )
+            } else {
+                error
+            });
         }
-        secure_fs::create_fresh_private_dir(&driver_dir, config.euid)?;
         match Self::bring_up(config, backend, entropy) {
             Ok(agent) => Ok(agent),
             Err(error) => {
