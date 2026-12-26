@@ -441,21 +441,34 @@ fn finish_release(shared: &Shared, conn_id: u64, items: &[Held]) -> Result<(), S
 fn release_with_deadline(shared: &Shared, items: &[Held]) -> (usize, bool) {
     let backend = Arc::clone(&shared.backend);
     let owned = items.to_vec();
-    let (done, finished) = std::sync::mpsc::channel();
+    let outcome = Arc::new((Mutex::new(None::<usize>), Condvar::new()));
+    let reporter = Arc::clone(&outcome);
     std::thread::spawn(move || {
         let failed = owned
             .iter()
             .filter(|held| backend.release(held).is_err())
             .count();
-        // Err means the deadline already passed and the receiver is gone; that is journaled.
-        match done.send(failed) {
-            Ok(()) | Err(_) => {}
-        }
+        // The slot is plain data, so a poisoned lock is still safe to fill.
+        *reporter
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(failed);
+        reporter.1.notify_all();
     });
-    match finished.recv_timeout(Duration::from_millis(shared.timeouts.release_ms)) {
-        Ok(failed) => (failed, false),
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => (items.len(), true),
-        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => (items.len(), false),
+    let Ok(slot) = outcome.0.lock() else {
+        return (items.len(), true);
+    };
+    let waited = outcome.1.wait_timeout_while(
+        slot,
+        Duration::from_millis(shared.timeouts.release_ms),
+        |slot| slot.is_none(),
+    );
+    match waited {
+        Ok((slot, _)) => match *slot {
+            Some(failed) => (failed, false),
+            None => (items.len(), true),
+        },
+        Err(_) => (items.len(), true),
     }
 }
 

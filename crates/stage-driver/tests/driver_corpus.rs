@@ -1695,16 +1695,24 @@ mod corpus {
             true
         );
         drop(conn);
-        let (done, finished) = std::sync::mpsc::channel();
+        let finished = std::sync::Mutex::new(false);
+        let signal = std::sync::Condvar::new();
         std::thread::scope(|scope| {
             scope.spawn(|| {
                 fx.agent.as_ref().unwrap().wait_idle().unwrap();
-                done.send(()).unwrap();
+                *finished.lock().unwrap() = true;
+                signal.notify_all();
             });
-            let outcome = finished.recv_timeout(Duration::from_secs(5));
+            let (guard, _) = signal
+                .wait_timeout_while(finished.lock().unwrap(), Duration::from_secs(5), |done| {
+                    !*done
+                })
+                .unwrap();
+            let outcome = *guard;
+            drop(guard);
             // Let a hung release finish so the scope can end even when this assertion fails.
             fx.backend.unblock_release();
-            assert!(outcome.is_ok(), "the connection never finished releasing");
+            assert!(outcome, "the connection never finished releasing");
         });
         assert_eq!(journal_count(&fx, "release.late"), 1);
         let mut next = connect(&fx);
