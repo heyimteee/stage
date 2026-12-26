@@ -157,13 +157,19 @@ core only. Bare stays `available: false` until #10 records a login-safe validati
     - A legacy `--prelogin-disable-label` is refused with `policy.trim_entry_refused`, reason
       `raw_label`.
 
-    **Provisioning binding.** `create-account` records a root-owned
-    `trim/provisioning-<uid>.json` holding `{profile_hash, twin_entries_sha256, created_at}`.
-    `seed-golden-home` is accepted only inside the provisioning flow:
-    - it is the first seed after a `create-account` for that uid, with no golden home yet; or
+    **Provisioning binding (root state only).** `create-account` records a root-owned
+    `trim/provisioning-<uid>.json` holding `{schema_version, uid, created_at, seeded: false}`.
+    The first seed adds `profile_hash`, `twin_entries_sha256` and `seeded: true`. Eligibility rests
+    only on this root file, never on owner-visible or stage-writable state such as whether a
+    golden home exists. `seed-golden-home` is accepted only inside the provisioning flow:
+    - it is the first seed after a `create-account` for that uid (`seeded == false`), and it
+      consumes the flag atomically before the first `disable`; or
     - it is the re-seed step of `reset-home-from-golden`, which replays the recorded entries.
 
-    In both cases `--profile-hash` and the entry set must equal the recorded ones. Any other call
+    A missing, unreadable, malformed, non-root-owned or symlinked record refuses the seed.
+    `remove-account` deletes the record, and only after the account is verified absent.
+
+    On re-seed, `--profile-hash` and the entry set must equal the recorded ones. Any other call
     is refused with `lifecycle.invalid_transition`. That covers a second seed, a different hash,
     a different entry set, or a seed with no provisioning record. Changing Twin trims therefore
     requires `remove-account` (approval) and re-provisioning.
@@ -176,8 +182,9 @@ core only. Bare stays `available: false` until #10 records a login-safe validati
       `user`-domain label such as `com.apple.metadata.mdbulkimport` (`apply.rs:111`) is refused
       until seed emits its domain.
     - The builtin catalog has no Bare mode, so every interim entry is Twin-only by construction.
-    - The interim provisioning binding: seeding is refused when a golden home already exists for
-      the uid (`verify-golden-home`).
+    - The provisioning record and its `seeded` flag ship in slice 1, so the interim binding is
+      already the root-state rule above. On slice-1 re-seed, `reset-home-from-golden` does not
+      emit disables, so the entry-equality check starts in slice 5 with the journal.
 20. **Only `active` Twin-class txs persist across boot, and every boot re-validates them.**
     - A committed (`active`) `mode: twin` tx survives boot. Every other Twin state is restored by
       the guard exactly as Bare is.
@@ -191,8 +198,12 @@ core only. Bare stays `available: false` until #10 records a login-safe validati
       disabled, and any Stage-catalog label disabled without a journal entry, are reported in
       `residual_overrides` as drift. Drift alone does not fail the pass.
     - `remove-account`, `reset-home-from-golden` and `uninstall-helper` restore and verify the
-      `active` Twin tx first. `reset-home-from-golden` then re-seeds under the provisioning
-      binding. `install-helper` preserves an `active` Twin tx unchanged.
+      `active` Twin tx first.
+    - `reset-home-from-golden` then re-seeds only the recorded entries that still re-validate. It
+      lists the dropped ones in its result as `dropped_entries: [{id, reason}]` and never refuses
+      the reset on that account.
+    - `install-helper` preserves an `active` Twin tx that re-validates, and restores and verifies
+      one that does not (reason `revalidation_failed`) before replacing files.
 21. **The legacy baseline ops are fenced.** Today Twin `snapshot-baseline`, `restore-baseline` and
     `verify-baseline` share `baseline-<uid>.json` (`stage-helper/src/lib.rs:654`). A v1 snapshot
     taken during a Bare tx records the trimmed state, and a later restore replays its `disable`
@@ -218,8 +229,8 @@ core only. Bare stays `available: false` until #10 records a login-safe validati
     1. Take the tx lock in-process as root, linking the shared restore function from
        `stage-helper`'s lib.
     2. Run `restore-trim` for every pending tx (§0.21). `uninstall-helper` also restores the
-       `active` Twin tx. `install-helper` leaves the `active` Twin tx in place, does not restore
-       it, and only checks that it re-validates (§0.20).
+       `active` Twin tx. `install-helper` leaves an `active` Twin tx in place when it
+       re-validates, and restores one that fails re-validation (§0.20).
     3. Verify. If the restore cannot be verified, refuse with `cleanup.label_restore_failed` and
        make no other change.
 
@@ -1035,8 +1046,23 @@ using fakes over real sockets and files. `lab-only` means the lab Mac, using onl
 
     None of them is refused by the §0.21 fence. Legacy `snapshot-baseline`/`restore-baseline`/
     `verify-baseline` → refused `twin_tx_active`.
-86. `L` `install-helper` with an `active` Twin tx → the tx, `provisioning-<uid>.json` and the
-    disabled labels are unchanged (zero `enable` commands).
+86. `L` `install-helper` with an `active` Twin tx that re-validates → the tx,
+    `provisioning-<uid>.json` and the disabled labels are unchanged (zero `enable` commands).
+    With one that fails re-validation (entry removed or made protected in the new catalog) →
+    restored and verified before any file is replaced, state `restored`, reason
+    `revalidation_failed`.
+88. `L` `reset-home-from-golden` with an `active` Twin tx of 3 entries, 1 of which no longer
+    re-validates → the old tx is restored, and the reset succeeds and re-seeds the other 2. The
+    result lists `dropped_entries: [{id, reason}]`. The reset is never refused for this.
+89. `L` Seeding eligibility from root state only:
+    - seed without `provisioning-<uid>.json` → refused;
+    - seed with `seeded: true` → refused;
+    - a record that is owner-owned, 0644, a symlink or malformed → refused;
+    - the golden-home directory deleted by the owner, with the record still `seeded: true` →
+      still refused;
+    - after `remove-account` → the record is gone, and a new `create-account` re-arms it.
+    - `L` A crash between consuming `seeded` and the first `disable` → no second seed is possible
+      (the flag stays consumed).
 87. `L` Slice-1 interim rule:
     - `(user, com.apple.metadata.mdbulkimport)` → refused, because seed emits only `gui/`;
     - `com.apple.managedcorespotlightd.<UUID>` → refused;
@@ -1050,14 +1076,20 @@ pushed for Linux and macOS CI. **S** means Opus security review.
 
 | # | Slice | Crates | Corpus | Needs |
 |---|---|---|---|---|
-| 1 | **Close the live bypasses.** Covers review blockers 1 and 3, plus the 2 fence.<br>• `stage_core::security::protected`: the helper list and keep floor delegate to it; generic runner pattern; digest into `helper_policy_digest`; source-tree test.<br>• `policy.trim_entry_refused`.<br>• `seed-golden-home` accepts only the §0.19 interim set: builtin `stage_only` `(domain, label)` pairs, domain-bound to `gui`, minus protected labels and the UUID-suffixed `managedcorespotlightd.*`; it is refused when a golden home already exists.<br>• `validate_trim_argv` on every launchctl-emitting op.<br>• `install-helper`/`uninstall-helper` and the legacy baseline/seed/reset/remove ops fail closed on any pending entry in `trim/` (§0.21 definition: `active` Twin exempt), or a corrupt or unreadable one.<br>• The installer preserves `trim/` and `bare-consent.json`.<br>No tx can exist yet, so this fence is the whole guarantee until slice 5 adds restore-first. | stage-core, stage-helper, stage-install | 1–5, 34, 70, 72, 74 (refuse half), 75 (refuse half), 76, 79, 87 | Linux **S** |
+| 1 | **Close the live bypasses.** Covers review blockers 1 and 3, plus the 2 fence.<br>• `stage_core::security::protected`: the helper list and keep floor delegate to it; generic runner pattern; digest into `helper_policy_digest`; source-tree test.<br>• `policy.trim_entry_refused`.<br>• `seed-golden-home` accepts only the §0.19 interim set: builtin `stage_only` `(domain, label)` pairs, domain-bound to `gui`, minus protected labels and the UUID-suffixed `managedcorespotlightd.*`.<br>• Root `provisioning-<uid>.json` with the `seeded` flag: written by `create-account`, consumed by seed, deleted by `remove-account`.<br>• `validate_trim_argv` on every launchctl-emitting op.<br>• `install-helper`/`uninstall-helper` and the legacy baseline/seed/reset/remove ops fail closed on any pending entry in `trim/` (§0.21 definition: `active` Twin exempt), or a corrupt or unreadable one.<br>• The installer preserves `trim/` and `bare-consent.json`.<br>No tx can exist yet, so this fence is the whole guarantee until slice 5 adds restore-first. | stage-core, stage-helper, stage-install | 1–5, 34, 70, 72, 74 (refuse half), 75 (refuse half), 76, 79, 87, 89 | Linux **S** |
 | 2 | **SIP v2.** Parser v2 + `SipObservation` fields; single owner-side probe path (drop the `stage/src/sip.rs` duplicate); helper in-process probe; argv no-`csrutil`-mutation scan. | stage-core, stage-macos, stage, stage-helper | 18–21, 77 | Linux, then lab fixture 23 (autonomous); fixture 24 in the owner visit |
 | 3 | **TrimCatalog.** Schema, validation, sha256, `bare_trim` profile field, `trim_set_sha256`, `seed-golden-home --twin-entry` replacing the interim label set, `stage trim catalog validate`/`trim plan` (read-only). | stage-core, stage-helper, stage | 6–17, 71 (validation half) | Linux **S** |
 | 4 | **Trim tx core.** Pure reducer (Bare + Twin, `failed` retry), journal record with monotonic + boot uuid, atomic store + lock, enable-only restore-set computation, corrupt-journal + ack path, crash matrix. | stage-core, stage-platform | 42–47, 49, 51, 64, 65, 78 | Linux **S** |
-| 5 | **Helper ops.** `snapshot-baseline` v2 (retain, separate file), `apply-trim`, `commit-trim`, `restore-trim`, `guard-status`, `revoke-bare-consent`, journaled Twin seed tx; the installer restore-first (in-process). | stage-core, stage-helper, stage-install | 33, 35–41, 48, 50, 52, 61, 62, 71, 73, 74, 75, 81, 82, 85, 86 | Linux **S** |
+| 5 | **Helper ops.** `snapshot-baseline` v2 (retain, separate file), `apply-trim`, `commit-trim`, `restore-trim`, `guard-status`, `revoke-bare-consent`, journaled Twin seed tx; the installer restore-first (in-process). | stage-core, stage-helper, stage-install | 33, 35–41, 48, 50, 52, 61, 62, 71, 73, 74, 75, 81, 82, 85, 86, 88 | Linux **S** |
 | 6 | **Consent.** Compiled disclosure, `consent-bare` installer verb (tty, password), root record + mirror, validity incl. clock skew, evidence digest. | stage-install, stage-core, stage | 25–32 | Linux **S**; real creation in the owner visit |
 | 7 | **Guard.** `stage-guard` binary, plist in install plan, boot pass with `result`, independent periodic thread, bounded socket, `stage recover --mode bare` (+ `--ack-corrupt`), every-mode login gate. | stage-helper, stage-install, stage, staged | 54–60, 80, 83, 84 | Linux **S**; lab 67 after the owner visit's passworded `install-helper --config` |
 | 8 | **Lifecycle + monitor + acceptance.** Daemon Bare path behind an internal flag, SIP monitor/taint/restore, evidence block, job-guard Bare launchctl refusal. | staged, stage-engine, stage-core, stage-macos | 22, 53, 63, 66, 68, 69 | Linux; lab after the owner visit |
+
+**Execution order** (owner decision): 1 → 4 → 5 → 2 → 3 → 6 → 7 → 8. The journal (4) and the
+helper ops on it (5) come right after slice 1. In slice 5, the journaled Twin seed tx uses the
+interim builtin ids until slice 3 adds the TrimCatalog. Bare `apply-trim` and `commit-trim`
+refuse with `policy.trim_entry_refused` (`catalog_unavailable`) until slices 3 and 6 land, and
+`restore-trim`, the fences and the installer restore-first are live from slice 5.
 
 **One owner visit** (WORKFLOW "Owner availability"; §0.25), batched in this order:
 1. A passworded `sudo <stage-install> --config C install-helper`. This is unavoidable: NOPASSWD
