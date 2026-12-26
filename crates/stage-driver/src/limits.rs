@@ -14,7 +14,17 @@ pub const MAX_CONNECTIONS: usize = 16;
 pub const MAX_QUEUED_PER_CONN: usize = 8;
 /// Raw request bytes one connection may hold queued: two maximal frames. With
 /// `MAX_CONNECTIONS` this also bounds the agent's total queued bytes.
-pub const MAX_QUEUED_BYTES_PER_CONN: usize = 2 * MAX_REQUEST_FRAME_BYTES;
+pub const MAX_QUEUED_BYTES_PER_CONN: usize = 4 * MAX_REQUEST_FRAME_BYTES;
+/// Most heap one request may hold once parsed (estimated, `wire::estimate_value_bytes`).
+pub const MAX_REQUEST_PARSED_BYTES: usize = MAX_QUEUED_BYTES_PER_CONN / 2;
+/// Worst heap of the one frame being parsed: every 2 bytes of text a 32-byte `Value`. Parsing
+/// is serialized agent-wide, so this counts once, not per connection.
+pub const PARSE_PEAK_BYTES: usize = MAX_REQUEST_FRAME_BYTES / 2 * 32;
+/// Documented ceiling on request memory: per connection the held (queued plus in-flight,
+/// estimated) bytes and one line buffer, over every connection, plus the single parse in
+/// progress. 192 MiB with the v1 constants (contract §1.3).
+pub const REQUEST_MEMORY_CEILING_BYTES: usize =
+    MAX_CONNECTIONS * (MAX_QUEUED_BYTES_PER_CONN + MAX_REQUEST_FRAME_BYTES) + PARSE_PEAK_BYTES;
 pub const MAX_REFS: usize = 65_536;
 pub const EVENT_RING_CAPACITY: usize = 4_096;
 pub const CLIPBOARD_MAX_BYTES: usize = 1024 * 1024;
@@ -104,6 +114,8 @@ pub fn advertised() -> Value {
         "max_connections": MAX_CONNECTIONS,
         "max_queued_per_conn": MAX_QUEUED_PER_CONN,
         "max_queued_bytes_per_conn": MAX_QUEUED_BYTES_PER_CONN,
+        "max_request_parsed_bytes": MAX_REQUEST_PARSED_BYTES,
+        "request_memory_ceiling_bytes": REQUEST_MEMORY_CEILING_BYTES,
         "max_refs": MAX_REFS,
         "event_ring_capacity": EVENT_RING_CAPACITY,
         "clipboard_max_bytes": CLIPBOARD_MAX_BYTES,

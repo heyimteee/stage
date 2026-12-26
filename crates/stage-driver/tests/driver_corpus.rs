@@ -1592,7 +1592,7 @@ mod corpus {
         let mut conn = ready(&fx);
         fx.backend.close_gate();
         let pad = "p".repeat(limits::MAX_REQUEST_FRAME_BYTES * 3 / 4);
-        let total = 5;
+        let total = 8;
         let mut writer = conn.writer.try_clone().unwrap();
         // The client's own writes block once the agent stops reading, so send from a thread.
         let sender = std::thread::spawn(move || {
@@ -1826,5 +1826,79 @@ mod corpus {
         pause(Duration::from_millis(600));
         let reply = call(&mut conn, "after", "session.info", json!({}));
         assert_eq!(reply["ok"], true, "{reply}");
+    }
+
+    #[test]
+    fn followup_the_parsed_size_estimate_charges_small_nodes_their_real_weight() {
+        let numbers = format!("[{}0]", "0,".repeat(100_000));
+        let parsed: Value = serde_json::from_str(&numbers).unwrap();
+        // 100 001 numbers: far more than their two text bytes each.
+        assert!(stage_driver::wire::estimate_value_bytes(&parsed) >= 100_001 * 16);
+        let text = Value::String("p".repeat(10_000));
+        assert!(stage_driver::wire::estimate_value_bytes(&text) >= 10_000);
+    }
+
+    #[test]
+    fn followup_total_request_memory_stays_under_the_documented_ceiling() {
+        let fx = start_fixture();
+        fx.backend.close_gate();
+        let pad = "p".repeat(1024 * 1024);
+        let mut conns: Vec<Conn> = (0..limits::MAX_CONNECTIONS).map(|_| ready(&fx)).collect();
+        let senders: Vec<_> = conns
+            .iter()
+            .enumerate()
+            .map(|(conn_index, conn)| {
+                let mut writer = conn.writer.try_clone().unwrap();
+                let pad = pad.clone();
+                std::thread::spawn(move || {
+                    for index in 0..10 {
+                        let mut line = serde_json::to_vec(
+                            &json!({"v":1,"id":format!("m{conn_index}-{index}"),
+                            "op":"fake.read","args":{"tag":pad}}),
+                        )
+                        .unwrap();
+                        line.push(b'\n');
+                        if writer.write_all(&line).is_err() {
+                            return;
+                        }
+                    }
+                })
+            })
+            .collect();
+        // Every connection fills its budget and the agent says so before the gate opens.
+        for _ in 0..1500 {
+            if journal_count(&fx, "queue.full") >= limits::MAX_CONNECTIONS {
+                break;
+            }
+            pause(Duration::from_millis(20));
+        }
+        assert!(journal_count(&fx, "queue.full") >= limits::MAX_CONNECTIONS);
+        let high = fx.agent.as_ref().unwrap().request_memory_high_water();
+        fx.backend.open_gate();
+        // Read every connection at once: a client that drains one while the others stall would
+        // trip the agent's write timeout on the rest.
+        let readers: Vec<_> = conns
+            .drain(..)
+            .map(|mut conn| {
+                std::thread::spawn(move || {
+                    for _ in 0..10 {
+                        let reply = conn.frame().unwrap();
+                        assert_eq!(reply["ok"], true);
+                    }
+                })
+            })
+            .collect();
+        for reader in readers {
+            reader.join().unwrap();
+        }
+        for sender in senders {
+            sender.join().unwrap();
+        }
+        assert!(high > 0, "nothing was charged");
+        assert!(
+            high <= limits::MAX_CONNECTIONS * limits::MAX_QUEUED_BYTES_PER_CONN,
+            "{high}"
+        );
+        assert!(limits::REQUEST_MEMORY_CEILING_BYTES >= high);
     }
 }

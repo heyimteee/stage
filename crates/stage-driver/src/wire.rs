@@ -296,3 +296,37 @@ pub fn error_frame(
 pub fn ok_frame(id: &str, version: u64, result: Value, elapsed_ms: u64) -> Value {
     json!({"v": version, "id": id, "ok": true, "result": result, "elapsed_ms": elapsed_ms})
 }
+
+/// Heap one parsed JSON node costs: the `Value` itself.
+const NODE_BYTES: usize = 32;
+/// Extra heap per object entry (the map node and the key's allocation header).
+const ENTRY_OVERHEAD_BYTES: usize = 48;
+
+/// Conservative estimate of the heap a parsed request holds: every node costs a `Value`, strings
+/// and keys cost their bytes, objects pay for their map entries. Used to charge queued and
+/// in-flight requests (the raw line is freed once parsed; this tree is what stays).
+pub fn estimate_value_bytes(value: &Value) -> usize {
+    match value {
+        Value::String(text) => NODE_BYTES + text.len(),
+        Value::Array(items) => NODE_BYTES + items.iter().map(estimate_value_bytes).sum::<usize>(),
+        Value::Object(map) => NODE_BYTES + estimate_object_bytes(map),
+        Value::Null | Value::Bool(_) | Value::Number(_) => NODE_BYTES,
+    }
+}
+
+/// The estimate for an object's entries (a request's `args`).
+pub fn estimate_object_bytes(map: &Map<String, Value>) -> usize {
+    map.iter()
+        .map(|(key, value)| ENTRY_OVERHEAD_BYTES + key.len() + estimate_value_bytes(value))
+        .sum()
+}
+
+/// `request.invalid` for a request whose parsed form would hold too much memory.
+pub fn request_too_complex_error(limit: usize) -> StageError {
+    StageError::new(
+        ErrorCode::RequestInvalid,
+        Phase::Parse,
+        "request is too large once parsed",
+    )
+    .with_details(json!({"reason": "too_complex", "limit": limit}))
+}

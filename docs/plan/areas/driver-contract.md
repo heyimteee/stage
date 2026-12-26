@@ -98,6 +98,8 @@ config keys under `[driver]` in `stage.toml`, validated into the stated range at
 | `max_json_depth` | constant | 32 |
 | `max_connections` | constant | 16 |
 | `max_queued_per_conn` | constant | 8 |
+| `max_queued_bytes_per_conn` (queued plus in-flight requests, estimated parsed size) | constant | 8 MiB |
+| `max_request_parsed_bytes` (one request, estimated parsed size) | constant | 4 MiB |
 | `max_refs` (AX + window + display refs per run) | constant | 65 536 |
 | `event_ring_capacity` | constant | 4 096 |
 | `clipboard_max_bytes` (decoded UTF-8) | constant | 1 MiB |
@@ -112,6 +114,17 @@ config keys under `[driver]` in `stage.toml`, validated into the stated range at
 | `hang_window_ms` | config | 5 000 (500–60 000) |
 | `release_deadline_ms` (held state after disconnect) | config | 500 (50–5 000) |
 | `cleanup_grace_ms` (agent past deadline) | config | 10 000 (1 000–60 000) |
+
+**Request memory ceiling.** A request is charged its estimated parsed size (`wire::estimate_value_bytes`:
+32 bytes per JSON node, plus string and key bytes, plus 48 per object entry) from the moment it is
+queued until its response is written; a request estimated above `max_request_parsed_bytes` is
+`request.invalid` (`too_complex`). Parsing is serialized agent-wide, so at most one parse tree exists
+at a time (worst case 1 MiB of nodes × 32 bytes = 32 MiB for a 2 MiB frame of `0,`). The documented
+ceiling is `max_connections × (max_queued_bytes_per_conn + max_request_frame_bytes) + one parse peak`
+= 16 × (8 + 2) MiB + 32 MiB = **192 MiB** (`limits::REQUEST_MEMORY_CEILING_BYTES`, advertised in
+`hello`). It excludes responses, journal and backend state. `Agent::request_memory_high_water`
+reports the charged high-water mark; the corpus fills all 16 connections and asserts it stays under
+`max_connections × max_queued_bytes_per_conn`.
 
 ### 1.4 Shapes
 

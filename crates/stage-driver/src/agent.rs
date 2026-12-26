@@ -68,6 +68,8 @@ pub(crate) struct Shared {
     pub(crate) held: Arc<crate::held::HeldRegistry>,
     pub(crate) events: Arc<crate::events::EventRing>,
     pub(crate) lane: crate::lane::Lane,
+    pub(crate) meter: Arc<crate::conn::Meter>,
+    pub(crate) parse_gate: Mutex<()>,
     pub(crate) run_deadline: std::time::Instant,
     pub(crate) release_failed: AtomicBool,
     idle: Mutex<()>,
@@ -215,6 +217,8 @@ impl Agent {
             held: crate::held::HeldRegistry::new(),
             events,
             lane: crate::lane::Lane::default(),
+            meter: Arc::new(crate::conn::Meter::default()),
+            parse_gate: Mutex::new(()),
             run_deadline: config.run_deadline,
             release_failed: AtomicBool::new(false),
             idle: Mutex::new(()),
@@ -241,6 +245,11 @@ impl Agent {
                 .map_err(|_| invariant("driver idle lock poisoned"))?;
         }
         Ok(())
+    }
+
+    /// The most request memory (queued plus in-flight, estimated) held at once so far.
+    pub fn request_memory_high_water(&self) -> usize {
+        self.shared.meter.high_water()
     }
 
     /// Connection threads the agent still holds a handle to (running, or finished but not yet

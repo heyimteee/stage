@@ -5,7 +5,7 @@ use std::cell::Cell;
 use std::collections::VecDeque;
 use std::io::{BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -147,6 +147,29 @@ struct QueueState {
     closed: bool,
     input_done: bool,
     queued_bytes: usize,
+    in_flight_bytes: usize,
+}
+
+/// Agent-wide count of estimated request bytes held (queued or in flight), with its high water.
+#[derive(Default)]
+pub(crate) struct Meter {
+    current: AtomicUsize,
+    high: AtomicUsize,
+}
+
+impl Meter {
+    fn add(&self, bytes: usize) {
+        let now = self.current.fetch_add(bytes, Ordering::SeqCst) + bytes;
+        self.high.fetch_max(now, Ordering::SeqCst);
+    }
+
+    fn sub(&self, bytes: usize) {
+        self.current.fetch_sub(bytes, Ordering::SeqCst);
+    }
+
+    pub(crate) fn high_water(&self) -> usize {
+        self.high.load(Ordering::SeqCst)
+    }
 }
 
 /// When the connection last became idle (nothing queued or in flight); `None` while busy.
@@ -194,25 +217,26 @@ struct Queue {
     state: Mutex<QueueState>,
     changed: Condvar,
     clock: Arc<IdleClock>,
+    meter: Arc<Meter>,
 }
 
 impl Queue {
-    fn new(clock: Arc<IdleClock>) -> Self {
+    fn new(clock: Arc<IdleClock>, meter: Arc<Meter>) -> Self {
         Self {
             state: Mutex::new(QueueState::default()),
             changed: Condvar::new(),
             clock,
+            meter,
         }
     }
 
     /// Why an entry of `incoming` raw bytes cannot be queued right now, if it cannot. One
     /// maximal frame always fits an empty queue.
     fn blocked(state: &QueueState, incoming: usize) -> Option<&'static str> {
+        let held = state.queued_bytes + state.in_flight_bytes;
         if state.items.len() >= limits::MAX_QUEUED_PER_CONN {
             Some("count")
-        } else if state.queued_bytes > 0
-            && state.queued_bytes.saturating_add(incoming) > limits::MAX_QUEUED_BYTES_PER_CONN
-        {
+        } else if held > 0 && held.saturating_add(incoming) > limits::MAX_QUEUED_BYTES_PER_CONN {
             Some("bytes")
         } else {
             None
@@ -222,7 +246,8 @@ impl Queue {
     /// The reason (and queued bytes) if `incoming` would have to wait.
     fn full(&self, incoming: usize) -> Result<Option<(&'static str, usize)>, StageError> {
         let state = lock(&self.state)?;
-        Ok(Self::blocked(&state, incoming).map(|reason| (reason, state.queued_bytes)))
+        Ok(Self::blocked(&state, incoming)
+            .map(|reason| (reason, state.queued_bytes + state.in_flight_bytes)))
     }
 
     /// Queue an entry, blocking (so the reader stops reading) while the queue is full by count
@@ -240,6 +265,7 @@ impl Queue {
             return Ok(false);
         }
         state.queued_bytes += incoming;
+        self.meter.add(incoming);
         state.items.push_back(entry);
         self.clock.mark_busy();
         self.changed.notify_all();
@@ -253,7 +279,9 @@ impl Queue {
                 return Ok(None);
             }
             if let Some(entry) = state.items.pop_front() {
+                // The request moves from queued to in flight; it stays charged until it ends.
                 state.queued_bytes = state.queued_bytes.saturating_sub(entry.bytes());
+                state.in_flight_bytes = entry.bytes();
                 if let Entry::Run { request, ctx, .. } = &entry {
                     state.in_flight = Some((request.id.clone(), Arc::clone(ctx)));
                 }
@@ -273,6 +301,8 @@ impl Queue {
     fn finish(&self) -> Result<(), StageError> {
         let mut state = lock(&self.state)?;
         state.in_flight = None;
+        self.meter.sub(state.in_flight_bytes);
+        state.in_flight_bytes = 0;
         if state.items.is_empty() {
             self.clock.mark_idle();
         }
@@ -326,6 +356,7 @@ impl Queue {
                     fatal: false,
                 };
                 state.queued_bytes = state.queued_bytes.saturating_sub(freed);
+                self.meter.sub(freed);
                 Ok(true)
             }
             None => Ok(false),
@@ -352,6 +383,17 @@ impl Queue {
         }
         drop(state);
         self.changed.notify_all();
+    }
+}
+
+impl Drop for Queue {
+    fn drop(&mut self) {
+        // Whatever was still queued or running when the connection ended is no longer held.
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.meter.sub(state.queued_bytes + state.in_flight_bytes);
     }
 }
 
@@ -601,7 +643,7 @@ fn serve_connection(shared: &Shared, stream: &UnixStream, conn_id: u64) -> Resul
             }
             Next::Frame => {}
         }
-        let value = match wire::parse_frame(&line[..line.len() - 1]) {
+        let value = match parse_serialized(shared, &line[..line.len() - 1]) {
             Ok(value) => value,
             Err(fault) => return wire.send_error(None, 1, &wire::frame_fault_error(fault)),
         };
@@ -630,7 +672,7 @@ fn serve_connection(shared: &Shared, stream: &UnixStream, conn_id: u64) -> Resul
     timing.hello_deadline.set(None);
     timing.frame_started.set(None);
     clock.mark_idle();
-    let queue = Queue::new(Arc::clone(&clock));
+    let queue = Queue::new(Arc::clone(&clock), Arc::clone(&shared.meter));
     let outcome = std::thread::scope(|scope| {
         let executor = scope.spawn(|| execute(shared, &wire, &queue, stream, conn_id));
         let session = Session {
@@ -652,6 +694,16 @@ fn serve_connection(shared: &Shared, stream: &UnixStream, conn_id: u64) -> Resul
     });
     queue.close();
     outcome
+}
+
+/// Parse one frame; parsing is serialized agent-wide so only one parse tree is ever in flight
+/// (`limits::PARSE_PEAK_BYTES` counts once).
+fn parse_serialized(shared: &Shared, bytes: &[u8]) -> Result<Value, wire::FrameFault> {
+    let _gate = shared
+        .parse_gate
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    wire::parse_frame(bytes)
 }
 
 fn read_requests(
@@ -704,7 +756,7 @@ fn read_requests(
             }
             Next::Frame => {}
         }
-        let value = match wire::parse_frame(&line[..line.len() - 1]) {
+        let value = match parse_serialized(shared, &line[..line.len() - 1]) {
             Ok(value) => value,
             Err(fault) => {
                 queue.push(reject(None, wire::frame_fault_error(fault), true))?;
@@ -718,7 +770,7 @@ fn read_requests(
                 continue;
             }
         };
-        let entry = admit(session, request, line.len())?;
+        let entry = admit(session, request)?;
         if let Some(entry) = entry {
             if let Some((reason, queued_bytes)) = queue.full(entry.bytes())? {
                 shared.journal.record(
@@ -735,11 +787,7 @@ fn read_requests(
 
 /// Decide what a parsed request becomes: a runnable op, an immediate rejection (queued so the
 /// answer keeps its place), or nothing when it was answered inline (`cancel`).
-fn admit(
-    session: &Session<'_>,
-    request: Request,
-    bytes: usize,
-) -> Result<Option<Entry>, StageError> {
+fn admit(session: &Session<'_>, request: Request) -> Result<Option<Entry>, StageError> {
     let Session {
         shared,
         wire,
@@ -786,6 +834,11 @@ fn admit(
             "a request with this id is already queued or in flight",
         )
         .with_details(json!({"reason": "duplicate_id"}));
+        return reject(&request, error, false);
+    }
+    let bytes = wire::estimate_object_bytes(&request.args) + request.id.len() + request.op.len();
+    if bytes > limits::MAX_REQUEST_PARSED_BYTES {
+        let error = wire::request_too_complex_error(limits::MAX_REQUEST_PARSED_BYTES);
         return reject(&request, error, false);
     }
     let timeout = match request.timeout_ms {
