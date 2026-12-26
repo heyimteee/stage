@@ -66,4 +66,46 @@ mod tests {
             CappedLine::TooLong
         );
     }
+
+    /// An endless source of `a` that counts what the reader pulled and consumed.
+    struct Endless {
+        chunk: Vec<u8>,
+        fetched: usize,
+        consumed: usize,
+    }
+
+    impl std::io::Read for Endless {
+        fn read(&mut self, _buf: &mut [u8]) -> Result<usize> {
+            Err(std::io::Error::other("only fill_buf is used"))
+        }
+    }
+
+    impl BufRead for Endless {
+        fn fill_buf(&mut self) -> Result<&[u8]> {
+            self.fetched += self.chunk.len();
+            Ok(&self.chunk)
+        }
+        fn consume(&mut self, amount: usize) {
+            self.consumed += amount;
+        }
+    }
+
+    #[test]
+    fn an_oversize_line_is_rejected_after_at_most_cap_plus_one_chunk() {
+        const CAP: usize = 1000;
+        const CHUNK: usize = 64;
+        let mut source = Endless {
+            chunk: vec![b'a'; CHUNK],
+            fetched: 0,
+            consumed: 0,
+        };
+        let mut out = Vec::new();
+        assert_eq!(
+            read_capped_line(&mut source, CAP, &mut out).unwrap(),
+            CappedLine::TooLong
+        );
+        assert!(out.len() <= CAP, "retained {} bytes", out.len());
+        assert!(source.consumed <= CAP);
+        assert!(source.fetched <= CAP + CHUNK, "fetched {}", source.fetched);
+    }
 }
