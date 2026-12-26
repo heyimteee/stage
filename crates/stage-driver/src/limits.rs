@@ -12,6 +12,9 @@ pub const MAX_RESPONSE_FRAME_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_JSON_DEPTH: usize = 32;
 pub const MAX_CONNECTIONS: usize = 16;
 pub const MAX_QUEUED_PER_CONN: usize = 8;
+/// Raw request bytes one connection may hold queued: two maximal frames. With
+/// `MAX_CONNECTIONS` this also bounds the agent's total queued bytes.
+pub const MAX_QUEUED_BYTES_PER_CONN: usize = 2 * MAX_REQUEST_FRAME_BYTES;
 pub const MAX_REFS: usize = 65_536;
 pub const EVENT_RING_CAPACITY: usize = 4_096;
 pub const CLIPBOARD_MAX_BYTES: usize = 1024 * 1024;
@@ -100,6 +103,7 @@ pub fn advertised() -> Value {
         "max_json_depth": MAX_JSON_DEPTH,
         "max_connections": MAX_CONNECTIONS,
         "max_queued_per_conn": MAX_QUEUED_PER_CONN,
+        "max_queued_bytes_per_conn": MAX_QUEUED_BYTES_PER_CONN,
         "max_refs": MAX_REFS,
         "event_ring_capacity": EVENT_RING_CAPACITY,
         "clipboard_max_bytes": CLIPBOARD_MAX_BYTES,

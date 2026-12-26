@@ -113,6 +113,8 @@ enum Entry {
     Run {
         request: Request,
         ctx: Arc<OpCtx>,
+        /// Raw frame bytes this request holds while it waits in the queue.
+        bytes: usize,
     },
     Reject {
         id: Option<String>,
@@ -123,6 +125,13 @@ enum Entry {
 }
 
 impl Entry {
+    fn bytes(&self) -> usize {
+        match self {
+            Entry::Run { bytes, .. } => *bytes,
+            Entry::Reject { .. } => 0,
+        }
+    }
+
     fn id(&self) -> Option<&str> {
         match self {
             Entry::Run { request, .. } => Some(&request.id),
@@ -137,6 +146,7 @@ struct QueueState {
     in_flight: Option<(String, Arc<OpCtx>)>,
     closed: bool,
     input_done: bool,
+    queued_bytes: usize,
 }
 
 #[derive(Default)]
@@ -146,15 +156,32 @@ struct Queue {
 }
 
 impl Queue {
-    fn full(&self) -> Result<bool, StageError> {
-        Ok(lock(&self.state)?.items.len() >= limits::MAX_QUEUED_PER_CONN)
+    /// Why an entry of `incoming` raw bytes cannot be queued right now, if it cannot. One
+    /// maximal frame always fits an empty queue.
+    fn blocked(state: &QueueState, incoming: usize) -> Option<&'static str> {
+        if state.items.len() >= limits::MAX_QUEUED_PER_CONN {
+            Some("count")
+        } else if state.queued_bytes > 0
+            && state.queued_bytes.saturating_add(incoming) > limits::MAX_QUEUED_BYTES_PER_CONN
+        {
+            Some("bytes")
+        } else {
+            None
+        }
     }
 
-    /// Queue an entry, blocking (so the reader stops reading) while the queue is full.
-    /// `false` means the connection closed first.
+    /// The reason (and queued bytes) if `incoming` would have to wait.
+    fn full(&self, incoming: usize) -> Result<Option<(&'static str, usize)>, StageError> {
+        let state = lock(&self.state)?;
+        Ok(Self::blocked(&state, incoming).map(|reason| (reason, state.queued_bytes)))
+    }
+
+    /// Queue an entry, blocking (so the reader stops reading) while the queue is full by count
+    /// or by raw bytes. `false` means the connection closed first.
     fn push(&self, entry: Entry) -> Result<bool, StageError> {
+        let incoming = entry.bytes();
         let mut state = lock(&self.state)?;
-        while state.items.len() >= limits::MAX_QUEUED_PER_CONN && !state.closed {
+        while Self::blocked(&state, incoming).is_some() && !state.closed {
             state = self
                 .changed
                 .wait(state)
@@ -163,6 +190,7 @@ impl Queue {
         if state.closed {
             return Ok(false);
         }
+        state.queued_bytes += incoming;
         state.items.push_back(entry);
         self.changed.notify_all();
         Ok(true)
@@ -175,7 +203,8 @@ impl Queue {
                 return Ok(None);
             }
             if let Some(entry) = state.items.pop_front() {
-                if let Entry::Run { request, ctx } = &entry {
+                state.queued_bytes = state.queued_bytes.saturating_sub(entry.bytes());
+                if let Entry::Run { request, ctx, .. } = &entry {
                     state.in_flight = Some((request.id.clone(), Arc::clone(ctx)));
                 }
                 self.changed.notify_all();
@@ -222,6 +251,7 @@ impl Queue {
             .find(|entry| matches!(entry, Entry::Run { request, .. } if request.id == target));
         match slot {
             Some(entry) => {
+                let freed = entry.bytes();
                 let version = match entry {
                     Entry::Run { request, .. } => request.v,
                     Entry::Reject { version, .. } => *version,
@@ -236,6 +266,7 @@ impl Queue {
                     ),
                     fatal: false,
                 };
+                state.queued_bytes = state.queued_bytes.saturating_sub(freed);
                 Ok(true)
             }
             None => Ok(false),
@@ -576,12 +607,13 @@ fn read_requests(
                 continue;
             }
         };
-        let entry = admit(session, request)?;
+        let entry = admit(session, request, line.len())?;
         if let Some(entry) = entry {
-            if queue.full()? {
-                shared
-                    .journal
-                    .record("queue.full", json!({"conn_id": conn_id}))?;
+            if let Some((reason, queued_bytes)) = queue.full(entry.bytes())? {
+                shared.journal.record(
+                    "queue.full",
+                    json!({"conn_id": conn_id, "reason": reason, "queued_bytes": queued_bytes}),
+                )?;
             }
             if !queue.push(entry)? {
                 return Ok(());
@@ -592,7 +624,11 @@ fn read_requests(
 
 /// Decide what a parsed request becomes: a runnable op, an immediate rejection (queued so the
 /// answer keeps its place), or nothing when it was answered inline (`cancel`).
-fn admit(session: &Session<'_>, request: Request) -> Result<Option<Entry>, StageError> {
+fn admit(
+    session: &Session<'_>,
+    request: Request,
+    bytes: usize,
+) -> Result<Option<Entry>, StageError> {
     let Session {
         shared,
         wire,
@@ -651,6 +687,7 @@ fn admit(session: &Session<'_>, request: Request) -> Result<Option<Entry>, Stage
         None => shared.timeouts.default_op_ms,
     };
     Ok(Some(Entry::Run {
+        bytes,
         ctx: Arc::new(OpCtx::new(
             &request.id,
             Duration::from_millis(timeout),
@@ -690,7 +727,7 @@ fn execute(
                         return Ok(());
                     }
                 }
-                Entry::Run { request, ctx } => {
+                Entry::Run { request, ctx, .. } => {
                     let started = Instant::now();
                     let result = run_op(shared, &request, &ctx, conn_id);
                     queue.finish()?;

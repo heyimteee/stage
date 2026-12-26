@@ -777,14 +777,12 @@ mod corpus {
         cfg.journal_path = run_root.join("blocker/journal.ndjson");
         let backend = Arc::new(FakeDriverBackend::new(display()));
         let agent = Agent::start(cfg, backend, &OsEntropy).unwrap();
-        let token = fs::read_to_string(run_root.join("driver/token")).unwrap();
-        for attempt in 0..2 {
+        for _ in 0..2 {
+            // The journal fails at `conn.open`, so the agent speaks first and closes; the client
+            // sends nothing (a late write would race the close).
             let mut conn = connect_to(&run_root.join("driver/driver.sock"));
-            conn.send_line(&hello(token.trim_end(), RUN_ID, 1, 1));
             let reply = conn.frame().unwrap();
-            if attempt == 1 {
-                assert_eq!(error_code(&reply), "session.tainted");
-            }
+            assert_eq!(error_code(&reply), "session.tainted");
         }
         agent.close().unwrap();
     }
@@ -1579,5 +1577,65 @@ mod corpus {
         let mut conn = ready(&fx);
         conn.expect_closed();
         assert_eq!(journal_count(&fx, "idle.timeout"), 1);
+    }
+
+    #[test]
+    fn review_05_queued_raw_bytes_are_capped_and_the_cap_is_advertised() {
+        let fx = start_fixture();
+        let mut hello_conn = connect(&fx);
+        hello_conn.send_line(&hello(&fx.token(), RUN_ID, 1, 1));
+        let advertised = hello_conn.frame().unwrap();
+        assert_eq!(
+            advertised["result"]["limits"]["max_queued_bytes_per_conn"],
+            limits::MAX_QUEUED_BYTES_PER_CONN
+        );
+        let mut conn = ready(&fx);
+        fx.backend.close_gate();
+        let pad = "p".repeat(limits::MAX_REQUEST_FRAME_BYTES * 3 / 4);
+        let total = 5;
+        let mut writer = conn.writer.try_clone().unwrap();
+        // The client's own writes block once the agent stops reading, so send from a thread.
+        let sender = std::thread::spawn(move || {
+            for index in 0..total {
+                let mut line = serde_json::to_vec(
+                    &json!({"v":1,"id":format!("b{index}"),"op":"fake.read","args":{"tag":pad}}),
+                )
+                .unwrap();
+                line.push(b'\n');
+                writer.write_all(&line).unwrap();
+            }
+        });
+        fx.backend.wait_entered(1);
+        // The agent journals `queue.full` before it stops reading; wait for that, bounded.
+        let mut seen = false;
+        for _ in 0..500 {
+            if journal_count(&fx, "queue.full") > 0 {
+                seen = true;
+                break;
+            }
+            pause(Duration::from_millis(20));
+        }
+        assert!(
+            seen,
+            "the agent never reported a full queue: {}",
+            fx.journal_text()
+        );
+        fx.backend.open_gate();
+        for index in 0..total {
+            let reply = conn.frame().unwrap();
+            assert_eq!(reply["id"], format!("b{index}"));
+            assert_eq!(reply["ok"], true);
+        }
+        sender.join().unwrap();
+        let journal = fx.journal_events();
+        let full = journal
+            .iter()
+            .find(|entry| entry["event"] == "queue.full")
+            .expect("a queue.full entry");
+        assert_eq!(full["data"]["reason"], "bytes");
+        assert!(
+            full["data"]["queued_bytes"].as_u64().unwrap() as usize
+                <= limits::MAX_QUEUED_BYTES_PER_CONN
+        );
     }
 }
