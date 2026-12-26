@@ -582,4 +582,71 @@ mod trusted_file {
         );
         cleanup(&root);
     }
+
+    #[test]
+    fn stale_temps_are_removed_only_when_exact_regular_and_owned() {
+        let root = temp_root("trusted-stale");
+        let dir = root.join("d");
+        fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        let stale = ".drop-in.stage-tmp-123-456789-7";
+        fs::write(dir.join(stale), b"x").unwrap();
+        let keep = [
+            "drop-in",
+            ".drop-in.stage-tmp-1-2",
+            ".drop-in.stage-tmp-a-b-c",
+            "drop-in.stage-tmp-1-2-3",
+            ".stage-tmp-1-2-3",
+            ".drop-in.stage-tmp-1-2-3-4",
+        ];
+        for name in keep {
+            fs::write(dir.join(name), b"x").unwrap();
+        }
+        let victim = root.join("victim");
+        fs::write(&victim, b"keep").unwrap();
+        std::os::unix::fs::symlink(&victim, dir.join(".link.stage-tmp-1-2-3")).unwrap();
+        fs::create_dir(dir.join(".dir.stage-tmp-1-2-3")).unwrap();
+        let removed = store::remove_stale_trusted_temps(&dir, euid(), euid()).unwrap();
+        assert_eq!(removed, vec![stale.to_owned()]);
+        for name in keep {
+            assert!(dir.join(name).exists(), "{name} must stay");
+        }
+        assert_eq!(fs::read(&victim).unwrap(), b"keep");
+        assert!(fs::symlink_metadata(dir.join(".link.stage-tmp-1-2-3")).is_ok());
+        assert!(dir.join(".dir.stage-tmp-1-2-3").is_dir());
+        cleanup(&root);
+    }
+
+    #[test]
+    fn stale_temps_owned_by_someone_else_a_missing_dir_and_a_writable_dir_are_handled() {
+        let root = temp_root("trusted-stale-edge");
+        let dir = root.join("d");
+        fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(dir.join(".f.stage-tmp-1-2-3"), b"x").unwrap();
+        let removed =
+            store::remove_stale_trusted_temps(&dir, euid().wrapping_add(1), euid()).unwrap();
+        assert!(
+            removed.is_empty(),
+            "a file owned by another uid is left alone"
+        );
+        assert!(
+            store::remove_stale_trusted_temps(&root.join("none"), euid(), euid())
+                .unwrap()
+                .is_empty()
+        );
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(store::remove_stale_trusted_temps(&dir, euid(), euid()).is_err());
+        cleanup(&root);
+    }
+
+    #[test]
+    fn the_writers_own_temp_names_match_the_cleanup_pattern() {
+        assert!(store::is_trusted_temp_name(&format!(
+            ".stage-install.stage-tmp-{}-{}-{}",
+            std::process::id(),
+            1_700_000_000_123_456_789u128,
+            4
+        )));
+    }
 }

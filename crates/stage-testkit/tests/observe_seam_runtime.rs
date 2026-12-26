@@ -89,6 +89,15 @@ fn every_public_durable_primitive_observes_once_per_successful_write() {
         )
         .unwrap()
     });
+    fs::write(parent.join(".trusted.json.stage-tmp-1-2-3"), b"x").unwrap();
+    let euid = nix::unistd::geteuid().as_raw();
+    one_write("store.remove_stale_trusted_temps", || {
+        let removed = store::remove_stale_trusted_temps(&parent, euid, euid).unwrap();
+        assert_eq!(removed.len(), 1);
+    });
+    let (_, observed) =
+        boundaries(|| store::remove_stale_trusted_temps(&parent, euid, euid).unwrap());
+    assert!(observed.is_empty(), "nothing removed must not observe");
     fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
     let appended = parent.join("append.jsonl");
     one_write("store.append_bytes_private", || {

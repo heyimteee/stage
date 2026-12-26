@@ -1002,6 +1002,113 @@ fn write_atomic_trusted_file_inner(
     ))
 }
 
+/// True when `name` is exactly a temp name [`write_atomic_trusted_file`] creates:
+/// `.<final>.stage-tmp-<pid>-<nanos>-<seq>` with all three suffix fields decimal.
+pub fn is_trusted_temp_name(name: &str) -> bool {
+    const MARK: &str = ".stage-tmp-";
+    let Some(rest) = name.strip_prefix('.') else {
+        return false;
+    };
+    let Some(at) = rest.rfind(MARK) else {
+        return false;
+    };
+    let (final_name, suffix) = (&rest[..at], &rest[at + MARK.len()..]);
+    let fields: Vec<&str> = suffix.split('-').collect();
+    !final_name.is_empty()
+        && fields.len() == 3
+        && fields
+            .iter()
+            .all(|field| !field.is_empty() && field.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+/// Remove temp files a crashed [`write_atomic_trusted_file`] left in the trusted directory
+/// `dir`. Only names matching [`is_trusted_temp_name`] that are regular, non-symlink files owned
+/// by `file_owner_uid` are removed, through the verified directory fd. Returns the names
+/// removed; a missing directory has none.
+pub fn remove_stale_trusted_temps(
+    dir: &Path,
+    file_owner_uid: u32,
+    trusted_dir_uid: u32,
+) -> Result<Vec<String>, StageError> {
+    durable::tag(
+        "store.remove_stale_trusted_temps",
+        DurableWriteClass::Authoritative,
+        remove_stale_trusted_temps_inner(dir, file_owner_uid, trusted_dir_uid),
+    )
+}
+
+#[cfg(unix)]
+fn remove_stale_trusted_temps_inner(
+    dir: &Path,
+    file_owner_uid: u32,
+    trusted_dir_uid: u32,
+) -> Result<Vec<String>, StageError> {
+    use nix::dir::Dir;
+    use nix::fcntl::AtFlags;
+    use nix::sys::stat::{fstatat, SFlag};
+    use nix::unistd::{fsync, unlinkat, UnlinkatFlags};
+
+    match fs::symlink_metadata(dir) {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(io_error("stat install directory", error)),
+    }
+    let fd = open_trusted_parent(dir, trusted_dir_uid)?;
+    let iter_fd = fd
+        .try_clone()
+        .map_err(|error| io_error("duplicate install directory fd", error))?;
+    let mut listing =
+        Dir::from_fd(iter_fd).map_err(|error| io_error("list install directory", error.into()))?;
+    let mut names = Vec::new();
+    for entry in listing.iter() {
+        let entry =
+            entry.map_err(|error| io_error("read install directory entry", error.into()))?;
+        // A name that is not UTF-8 can never be one of the writer's temp names.
+        let Some(name) = entry.file_name().to_str().ok() else {
+            continue;
+        };
+        if is_trusted_temp_name(name) {
+            names.push(name.to_owned());
+        }
+    }
+    let mut removed = Vec::new();
+    for name in names {
+        let stat = match fstatat(&fd, name.as_str(), AtFlags::AT_SYMLINK_NOFOLLOW) {
+            Ok(stat) => stat,
+            Err(nix::errno::Errno::ENOENT) => continue,
+            Err(error) => return Err(io_error("stat stale temp", error.into())),
+        };
+        let kind = SFlag::from_bits_truncate(stat.st_mode & SFlag::S_IFMT.bits());
+        if kind != SFlag::S_IFREG || stat.st_uid != file_owner_uid {
+            continue;
+        }
+        unlinkat(&fd, name.as_str(), UnlinkatFlags::NoRemoveDir)
+            .map_err(|error| io_error("remove stale temp", error.into()))?;
+        removed.push(name);
+    }
+    if !removed.is_empty() {
+        fsync(&fd).map_err(|error| io_error("sync install directory", error.into()))?;
+        durable::observe(
+            "store.remove_stale_trusted_temps",
+            DurableWriteClass::Authoritative,
+        )
+        .map_err(|error| io_error("remove stale trusted temps", error))?;
+    }
+    Ok(removed)
+}
+
+#[cfg(not(unix))]
+fn remove_stale_trusted_temps_inner(
+    _dir: &Path,
+    _file_owner_uid: u32,
+    _trusted_dir_uid: u32,
+) -> Result<Vec<String>, StageError> {
+    Err(io_error(
+        "stale temp cleanup",
+        std::io::Error::new(std::io::ErrorKind::Unsupported, "requires a Unix host"),
+    ))
+}
+
 /// Atomically replace a user-requested output file without chmodding existing user directories.
 pub fn write_atomic_user(path: &Path, bytes: &[u8]) -> Result<(), StageError> {
     durable::tag(
@@ -2021,6 +2128,7 @@ pub const DURABLE_PRIMITIVES: &[&str] = &[
     "walk_private_dir",
     "write_atomic_private_inner",
     "write_atomic_trusted_file_inner",
+    "remove_stale_trusted_temps_inner",
     "write_atomic_private_stream_inner",
     "write_atomic_user_inner",
     "write_atomic_user_with_mode_inner",
