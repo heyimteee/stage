@@ -989,7 +989,9 @@ fn resolve_spawn_gate() -> Result<SpawnGate, StageError> {
         )
     })?;
     let mut candidates = vec![exe.clone()];
-    for dir in exe.ancestors().skip(1).take(2) {
+    // Test executables live under `target/<profile>/deps` or a build-script `out` dir; the gate
+    // host is built in `target/<profile>`. Search every ancestor so either layout is found.
+    for dir in exe.ancestors().skip(1) {
         candidates.push(dir.join("stage-spawn-gate"));
     }
     for candidate in candidates {
