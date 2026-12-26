@@ -95,6 +95,9 @@ pub struct InstallPlan {
     /// Shell steps to run before `bootstrap_command` (placing a root-owned config).
     #[serde(default)]
     pub prerequisite_commands: Vec<String>,
+    /// The same steps as argv arrays, so callers execute them without a shell.
+    #[serde(default)]
+    pub prerequisite_argv: Vec<Vec<String>>,
     pub bootstrap_command: String,
 }
 
@@ -598,6 +601,7 @@ pub fn plan_install_with_hashes(
         steps,
         checks: Vec::new(),
         prerequisite_commands: Vec::new(),
+        prerequisite_argv: Vec::new(),
         bootstrap_command: format!(
             "sudo {} --config <install-config.json> install-helper",
             stage_core::shellquote::quote_arg(&installer_source_text)
@@ -749,6 +753,7 @@ pub fn plan_uninstall(config: &InstallConfig, dry_run: bool) -> Result<InstallPl
         steps,
         checks: Vec::new(),
         prerequisite_commands: Vec::new(),
+        prerequisite_argv: Vec::new(),
         bootstrap_command: stage_core::shellquote::quote_argv(&[
             "sudo",
             &config.installer_path.display().to_string(),
@@ -923,6 +928,7 @@ pub fn plan_status(config: &InstallConfig, dry_run: bool) -> Result<InstallPlan,
         steps,
         checks: Vec::new(),
         prerequisite_commands: Vec::new(),
+        prerequisite_argv: Vec::new(),
         bootstrap_command: stage_core::shellquote::quote_argv(&[
             "sudo",
             &config.installer_path.display().to_string(),

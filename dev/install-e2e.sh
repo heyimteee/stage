@@ -216,7 +216,8 @@ verify_absent() {
 }
 
 cycle() {
-  local n=$1 plan fails prereq status_out
+  local n=$1 plan fails count i arg status_out
+  local -a argv
   log "=== bootstrap cycle $n ==="
   plan=$(plan_json "$CONFIG_SCRATCH")
   echo "$plan" >"$LOGS/plan-scratch-$n.json"
@@ -224,11 +225,14 @@ cycle() {
   # An owner-owned config is exactly what --plan must reject, with the copy steps.
   grep -qx config-file <<<"$fails" || fail "plan accepted the owner-owned config (would-fail: ${fails:-none})"
   [ "$(jq '.result.prerequisite_commands | length' <<<"$plan")" -gt 0 ] || fail "plan printed no copy steps"
-  while IFS= read -r prereq; do
-    log "prerequisite: $prereq"
-    bash -c "$prereq" 2>&1 | tee -a "$LOGS/steps.log"
-    [ "${PIPESTATUS[0]}" -eq 0 ] || fail "prerequisite failed: $prereq"
-  done < <(jq -r '.result.prerequisite_commands[]' <<<"$plan")
+  count=$(jq '.result.prerequisite_argv | length' <<<"$plan")
+  [ "$count" -gt 0 ] || fail "plan printed no copy argv"
+  for ((i = 0; i < count; i++)); do
+    argv=()
+    while IFS= read -r -d '' arg; do argv+=("$arg"); done \
+      < <(jq -j --argjson i "$i" '.result.prerequisite_argv[$i][] | ., "\u0000"' <<<"$plan")
+    run "${argv[@]}" || fail "prerequisite failed: ${argv[*]}"
+  done
 
   plan=$(plan_json "$CONFIG_ROOT")
   echo "$plan" >"$LOGS/plan-root-$n.json"

@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -337,6 +337,33 @@ pub fn create_private_staging_dir(
     ));
     stage_platform::store::create_private_dir_checked(&dir, uid)?;
     Ok(dir)
+}
+
+/// Build the `--plan` for `verb` and attach every observable execution check. Runs without
+/// root; the signature checks use a private scratch directory of the current user.
+pub fn plan_with_checks(
+    config: &InstallConfig,
+    current_exe: &Path,
+    verb: crate::plan::InstallVerb,
+    explicit_config: Option<&Path>,
+) -> Result<InstallPlan, StageError> {
+    let mut plan = crate::plan::plan_for_verb(config, current_exe, verb, true)?;
+    let bootstrap =
+        verb == crate::plan::InstallVerb::InstallHelper && current_exe != config.installer_path;
+    let scratch = create_temp_root_for_verify(config, "plan")?;
+    let clock: Arc<dyn stage_engine::platform::Clock> = Arc::new(SystemClock);
+    let runner = Arc::new(SystemProcessRunner::new(clock));
+    let verifier = MacSignatureVerifier::new(runner, scratch.clone());
+    plan.checks = crate::preflight::plan_checks(&crate::preflight::PlanInputs {
+        config,
+        verb,
+        installer_source: current_exe,
+        explicit_config,
+        bootstrap,
+        verifier: &verifier,
+    });
+    remove_staging_dir(&scratch)?;
+    Ok(plan)
 }
 
 pub fn remove_staging_dir(path: &Path) -> Result<(), StageError> {
@@ -752,10 +779,7 @@ pub fn confirm_approval_on_tty(
     confirm_approval_at_path(request, Path::new("/dev/tty"))
 }
 
-pub fn create_temp_root_for_verify(
-    config: &InstallConfig,
-    label: &str,
-) -> Result<PathBuf, StageError> {
+fn create_temp_root_for_verify(config: &InstallConfig, label: &str) -> Result<PathBuf, StageError> {
     let uid = stage_platform::unix::current_uid()?;
     if uid == 0 {
         return create_private_staging_dir(config, label);
@@ -786,6 +810,36 @@ fn verify_signatures(
     let helper =
         policy.verify_expected(verifier, helper_path, Some(&config.helper_identifier), None)?;
     Ok((installer, helper))
+}
+
+/// Every directory the installer writes a file into.
+fn install_dirs(config: &InstallConfig) -> BTreeSet<PathBuf> {
+    let layout = layout_path_for_installer(&config.installer_path);
+    [
+        &config.installer_path,
+        &config.helper_dest,
+        &config.helper_plist_path,
+        &config.sudoers_path,
+        &config.trust_anchor_path,
+        &layout,
+    ]
+    .into_iter()
+    .filter_map(|path| path.parent().map(Path::to_path_buf))
+    .collect()
+}
+
+/// Remove temp files a crashed trusted write left in an install directory: exact writer temp
+/// names, regular root-owned files only. Each removal is reported on stderr and returned.
+pub fn remove_stale_install_temps(config: &InstallConfig) -> Result<Vec<PathBuf>, StageError> {
+    let mut removed = Vec::new();
+    for dir in install_dirs(config) {
+        for name in stage_platform::store::remove_stale_trusted_temps(&dir, ROOT_UID, ROOT_UID)? {
+            let path = dir.join(name);
+            eprintln!("stage-install: removed stale temp file {}", path.display());
+            removed.push(path);
+        }
+    }
+    Ok(removed)
 }
 
 /// The only owner the installer writes: root:wheel (uid 0, gid 0 on macOS).
@@ -1097,6 +1151,7 @@ pub fn execute_install(
                 validate_argv(&step.argv)?;
             }
         }
+        let stale_temps = remove_stale_install_temps(config)?;
         let mut written: Vec<PathBuf> = Vec::new();
         for step in &plan.steps {
             let context = InstallStepContext {
@@ -1144,6 +1199,7 @@ pub fn execute_install(
             "trust_anchor": config.trust_anchor_path,
             "layout": layout_path_for_installer(&config.installer_path),
             "bootstrap": bootstrap,
+            "removed_stale_temps": stale_temps,
         }))
     })();
     let cleanup = remove_staging_dir(&staging);
@@ -1216,10 +1272,12 @@ pub fn execute_uninstall(
         return Err(error);
     }
     verify_removed_check(config, runner)?;
+    let stale_temps = remove_stale_install_temps(config)?;
     Ok(json!({
         "verb": "uninstall-helper",
         "removed": true,
         "removed_files": plan.removed_files,
+        "removed_stale_temps": stale_temps,
         "helper_label": config.helper_label,
     }))
 }

@@ -18,8 +18,8 @@ use stage_core::error::{
 use stage_engine::platform::SystemClock;
 use stage_install::plan::InstallVerb;
 use stage_install::{
-    bootstrap_placement, check_privileged_invocation, execute_install, execute_status,
-    execute_uninstall, layout_path_for_installer, plan_checks, plan_for_verb, InstallConfig,
+    bootstrap_placement, check_privileged_invocation, enforce_checks, execute_install,
+    execute_status, execute_uninstall, layout_path_for_installer, plan_for_verb, InstallConfig,
     InstallPlan, PlanInputs,
 };
 use stage_macos::signing::MacSignatureVerifier;
@@ -100,7 +100,9 @@ fn render_plan_human(plan: &InstallPlan) {
         plan.verb, plan.owner, plan.owner_uid
     );
     for check in &plan.checks {
-        if check.ok {
+        if let Some(reason) = &check.not_run_reason {
+            println!("check {}: not run (root-only): {reason}", check.id);
+        } else if check.ok {
             println!("check {}: ok", check.id);
         } else {
             println!("check {}: WOULD FAIL: {}", check.id, check.detail);
@@ -295,33 +297,20 @@ fn run(cli: &Cli) -> Result<Value, StageError> {
     }
     let verb = verb_id(&cli.verb);
     if cli.plan {
-        let mut plan = plan_for_verb(&config, &current_exe, verb, true)?;
-        let bootstrap = verb == InstallVerb::InstallHelper && current_exe != config.installer_path;
         let explicit_path = if explicit_config {
             cli.config.as_deref()
         } else {
             None
         };
-        let temp_root = stage_install::runtime::create_temp_root_for_verify(&config, "plan")?;
-        let clock: Arc<dyn stage_engine::platform::Clock> = Arc::new(SystemClock);
-        let runner = Arc::new(SystemProcessRunner::new(clock));
-        let verifier = MacSignatureVerifier::new(runner, temp_root.clone());
-        plan.checks = plan_checks(&PlanInputs {
-            config: &config,
-            verb,
-            installer_source: &current_exe,
-            explicit_config: explicit_path,
-            bootstrap,
-            verifier: &verifier,
-        });
-        stage_install::remove_staging_dir(&temp_root)?;
+        let mut plan = stage_install::plan_with_checks(&config, &current_exe, verb, explicit_path)?;
         if verb == InstallVerb::InstallHelper {
             if let Some(path) = explicit_path {
                 let acceptable = plan
                     .checks
                     .iter()
                     .any(|check| check.id == "config-file" && check.ok);
-                let placement = bootstrap_placement(path, acceptable, &|dir| dir.symlink_metadata().is_ok());
+                let placement =
+                    bootstrap_placement(path, acceptable, &|dir| dir.symlink_metadata().is_ok());
                 plan.bootstrap_command = stage_core::shellquote::quote_argv(&[
                     "sudo",
                     &current_exe.display().to_string(),
@@ -329,7 +318,8 @@ fn run(cli: &Cli) -> Result<Value, StageError> {
                     &placement.config_path.display().to_string(),
                     verb.as_str(),
                 ]);
-                plan.prerequisite_commands = placement.prerequisite_commands;
+                plan.prerequisite_commands = placement.prerequisite_commands();
+                plan.prerequisite_argv = placement.prerequisite_argv;
             } else {
                 plan.bootstrap_command = stage_core::shellquote::quote_argv(&[
                     "sudo",
@@ -376,6 +366,19 @@ fn run(cli: &Cli) -> Result<Value, StageError> {
     let temp_root = stage_install::create_private_staging_dir(&config, "verify")?;
     let verifier = MacSignatureVerifier::new(runner.clone(), temp_root.clone());
     let result = (|| -> Result<Value, StageError> {
+        // The same list `--plan` evaluated: execution refuses on the first would-fail check.
+        enforce_checks(&PlanInputs {
+            config: &config,
+            verb,
+            installer_source: &current_exe,
+            explicit_config: if explicit_config {
+                cli.config.as_deref()
+            } else {
+                None
+            },
+            bootstrap,
+            verifier: &verifier,
+        })?;
         match verb {
             InstallVerb::InstallHelper => {
                 plan_preflight_plan(&config, &current_exe, verb)?;

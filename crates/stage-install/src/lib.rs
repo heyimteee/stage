@@ -18,7 +18,7 @@ pub use plan::{
     plan_status, plan_uninstall, InstallFileSpec, InstallPlan, InstallPlanStep, InstallVerb,
 };
 pub use preflight::{
-    bootstrap_placement, plan_checks, BootstrapPlacement, PlanCheck, PlanInputs,
+    bootstrap_placement, enforce_checks, plan_checks, BootstrapPlacement, PlanCheck, PlanInputs,
     DEFAULT_BOOTSTRAP_CONFIG_PATH,
 };
 pub use runtime::{
@@ -26,6 +26,6 @@ pub use runtime::{
     check_layout_trust_with_verifier, confirm_approval_at_path, confirm_approval_on_tty,
     confirm_approval_with_io, create_private_staging_dir, execute_install, execute_status,
     execute_uninstall, installer_trust_doctor_check, load_pending_approval_request_in_state_dir,
-    load_pinned_layout, remove_staging_dir, validate_helper_ping_response, verify_install_trust,
-    verify_plan_files, verify_staged_bytes, verify_state_dir, StatusReport,
+    load_pinned_layout, plan_with_checks, remove_staging_dir, validate_helper_ping_response,
+    verify_install_trust, verify_plan_files, verify_staged_bytes, verify_state_dir, StatusReport,
 };
