@@ -27,8 +27,9 @@ found last, and self-reports that the gate then contradicted.
 
 ## Machine budget
 
-The dev machine overheats under sustained full load. Implementers run targeted tests only, at
-`nice -n 19` with `CARGO_BUILD_JOBS=2`; full gates run under `systemd-run --user --scope -p
+The dev machine overheats under sustained full load. Implementers run every build and targeted
+test through `dev/cargo-quiet.sh <cargo args>`, which waits while a full gate runs or the thermal
+watch reports warn/critical, then runs cargo at `nice -n 19` with `CARGO_BUILD_JOBS=2`; full gates run under `systemd-run --user --scope -p
 CPUQuota=300%`, one heavy job at a time. Never generate artificial CPU load (busy loops, burners)
 to reproduce a race: loop the single test, reason about the interleaving, and add a deterministic
 test that forces it; the lead's capped `--stress` gate is the only load test. Tests run with a
