@@ -25,6 +25,15 @@ found last, and self-reports that the gate then contradicted.
 6. **Merge.** Gate with stress passes, CI green on both OSes, real runs where the ticket touches
    the Mac; fast-forward into the integration branch; delete the worktree and branch.
 
+## Machine budget
+
+The dev machine overheats under sustained full load. Implementers run targeted tests only, at
+`nice -n 19` with `CARGO_BUILD_JOBS=2`; full gates run under `systemd-run --user --scope -p
+CPUQuota=300%`, one heavy job at a time. Never generate artificial CPU load (busy loops, burners)
+to reproduce a race: loop the single test, reason about the interleaving, and add a deterministic
+test that forces it; the lead's capped `--stress` gate is the only load test. Tests run with a
+TMPDIR whose ancestors satisfy the private-dir invariant (the gate refuses otherwise).
+
 ## Rules that became checks
 
 A correction made twice becomes a policy rule, a test, or a gate step — not a reminder. Current
