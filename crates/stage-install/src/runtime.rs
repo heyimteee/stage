@@ -785,6 +785,22 @@ fn verify_signatures(
     Ok((installer, helper))
 }
 
+/// The only owner the installer writes: root:wheel (uid 0, gid 0 on macOS).
+const ROOT_UID: u32 = 0;
+
+fn installed_file_owner(spec: &InstallFileSpec) -> Result<(u32, u32), StageError> {
+    match (spec.owner.as_str(), spec.group.as_str()) {
+        ("root", "wheel") => Ok((ROOT_UID, 0)),
+        (owner, group) => Err(runtime_error(
+            ErrorCode::HarnessInvariantViolation,
+            format!(
+                "install file {} has unsupported owner {owner}:{group}; only root:wheel is installed",
+                spec.path.display()
+            ),
+        )),
+    }
+}
+
 fn write_bytes_to(
     spec: &InstallFileSpec,
     bytes: &[u8],
@@ -801,7 +817,20 @@ fn write_bytes_to(
         )));
     }
     verify_path_ancestors("install_write", &spec.path, true)?;
-    stage_platform::store::write_atomic_private(&spec.path, bytes, spec.mode_u32()?)?;
+    // Installed files live in root-owned, non-private directories (0755); the private writer
+    // would reject those parents. The trusted writer pins the parent fd and sets owner and mode
+    // on the temp before the atomic rename.
+    let (uid, gid) = installed_file_owner(spec)?;
+    stage_platform::store::write_atomic_trusted_file(
+        &spec.path,
+        bytes,
+        stage_platform::store::TrustedFileSpec {
+            uid,
+            gid,
+            mode: spec.mode_u32()?,
+        },
+        ROOT_UID,
+    )?;
     verify_file_spec(spec, content_check)
 }
 
