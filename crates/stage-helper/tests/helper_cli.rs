@@ -1744,13 +1744,20 @@ fn bounded_channel_reads_reject_oversize_and_socket_is_owner_only() {
     );
     let _ = listener;
 
+    // Socket buffers are kernel-sized (a few KB on macOS), so the oversize frame is written
+    // from its own thread while the bounded reader drains it.
     let (mut writer, reader) = UnixStream::pair().expect("test fixture");
     let oversize = vec![b'x'; stage_helper::MAX_CHANNEL_LINE_BYTES + 64];
-    writer.write_all(&oversize).expect("test fixture");
-    writer.write_all(b"\n").expect("test fixture");
-    writer.flush().expect("test fixture");
+    let sender = std::thread::spawn(move || {
+        writer.write_all(&oversize)?;
+        writer.write_all(b"\n")?;
+        writer.flush()
+    });
     let error = read_channel_request_bounded(&reader).unwrap_err();
     assert!(format!("{error:#}").contains("size limit"));
+    // The reader stops at the limit; closing it releases a writer still holding bytes.
+    drop(reader);
+    let _sent = sender.join().expect("writer thread");
     cleanup(&root);
 }
 
