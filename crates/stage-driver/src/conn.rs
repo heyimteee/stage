@@ -196,6 +196,12 @@ impl Queue {
         Ok(())
     }
 
+    /// An op is queued or running: the connection is not idle (§1.3).
+    fn busy(&self) -> Result<bool, StageError> {
+        let state = lock(&self.state)?;
+        Ok(state.in_flight.is_some() || !state.items.is_empty())
+    }
+
     fn has_id(&self, id: &str) -> Result<bool, StageError> {
         let state = lock(&self.state)?;
         Ok(state.in_flight.as_ref().is_some_and(|(held, _)| held == id)
@@ -542,6 +548,8 @@ fn read_requests(
                 queue.close();
                 return recorded;
             }
+            // The idle clock only runs while nothing is queued or in flight.
+            Next::TimedOut("idle.timeout") if queue.busy()? => continue,
             Next::TimedOut(event) => {
                 let recorded = shared.journal.record(event, json!({"conn_id": conn_id}));
                 queue.close();

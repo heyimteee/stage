@@ -1551,4 +1551,33 @@ mod corpus {
         let reply = conn.frame().unwrap();
         assert_eq!(error_code(&reply), "timeout.operation");
     }
+
+    fn idle_timeouts(idle_ms: u64) -> stage_driver::limits::Timeouts {
+        stage_driver::limits::Timeouts {
+            idle_ms,
+            ..stage_driver::limits::Timeouts::v1_defaults()
+        }
+    }
+
+    #[test]
+    fn review_04_idle_time_does_not_run_while_an_op_is_in_flight() {
+        let fx = start_with(idle_timeouts(1_000));
+        let mut conn = ready(&fx);
+        fx.backend.close_gate();
+        conn.send_line(&info("long"));
+        fx.backend.wait_entered(1);
+        pause(Duration::from_millis(1_600));
+        fx.backend.open_gate();
+        let reply = conn.frame().unwrap();
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert_eq!(journal_count(&fx, "idle.timeout"), 0);
+    }
+
+    #[test]
+    fn review_04_a_connection_with_nothing_queued_still_idles_out() {
+        let fx = start_with(idle_timeouts(1_000));
+        let mut conn = ready(&fx);
+        conn.expect_closed();
+        assert_eq!(journal_count(&fx, "idle.timeout"), 1);
+    }
 }
