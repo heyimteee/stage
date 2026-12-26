@@ -321,7 +321,7 @@ fn run(cli: &Cli) -> Result<Value, StageError> {
                     .checks
                     .iter()
                     .any(|check| check.id == "config-file" && check.ok);
-                let placement = bootstrap_placement(path, acceptable);
+                let placement = bootstrap_placement(path, acceptable, &|dir| dir.symlink_metadata().is_ok());
                 plan.bootstrap_command = stage_core::shellquote::quote_argv(&[
                     "sudo",
                     &current_exe.display().to_string(),

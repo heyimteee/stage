@@ -65,7 +65,15 @@ pub struct BootstrapPlacement {
 
 /// Place `explicit` for bootstrap. A config that already passes [`check_layout_file`] is used
 /// in place; otherwise it is copied root-owned 0444 to [`DEFAULT_BOOTSTRAP_CONFIG_PATH`].
-pub fn bootstrap_placement(explicit: &Path, explicit_acceptable: bool) -> BootstrapPlacement {
+///
+/// Only directories that do not exist yet get an `install -d`: that command regroups and
+/// rechmods an existing directory, so an existing system directory is never rewritten. An
+/// existing ancestor that fails the trust rules is reported by [`bootstrap_location_check`].
+pub fn bootstrap_placement(
+    explicit: &Path,
+    explicit_acceptable: bool,
+    exists: &dyn Fn(&Path) -> bool,
+) -> BootstrapPlacement {
     if explicit_acceptable {
         return BootstrapPlacement {
             config_path: explicit.to_path_buf(),
@@ -82,7 +90,7 @@ pub fn bootstrap_placement(explicit: &Path, explicit_acceptable: bool) -> Bootst
         .take_while(|dir| dir.parent().is_some_and(|parent| parent != Path::new("/")))
         .collect();
     dirs.reverse();
-    for dir in dirs {
+    for dir in dirs.into_iter().filter(|dir| !exists(dir)) {
         commands.push(quote_argv(&[
             "sudo",
             "install",
@@ -137,7 +145,12 @@ pub fn plan_checks(inputs: &PlanInputs<'_>) -> Vec<PlanCheck> {
     let config = inputs.config;
     let mut checks = Vec::new();
     if let Some(path) = inputs.explicit_config {
-        checks.push(config_file_check(path));
+        let check = config_file_check(path);
+        let accepted = check.ok;
+        checks.push(check);
+        if !accepted {
+            checks.push(bootstrap_location_check());
+        }
     }
     let layout = crate::config::layout_path_for_installer(&config.installer_path);
     for (name, path) in [
@@ -170,6 +183,27 @@ pub fn plan_checks(inputs: &PlanInputs<'_>) -> Vec<PlanCheck> {
     checks
 }
 
+/// The default bootstrap location must itself sit under trusted ancestors; an existing ancestor
+/// that fails is reported, never rewritten.
+fn bootstrap_location_check() -> PlanCheck {
+    let dest = Path::new(DEFAULT_BOOTSTRAP_CONFIG_PATH);
+    match verify_path_ancestors("bootstrap_config_path", dest, false) {
+        Ok(()) => PlanCheck::pass(
+            "bootstrap-config-location",
+            format!("existing ancestors of {} are trusted", dest.display()),
+        ),
+        Err(error) => PlanCheck::fail(
+            "bootstrap-config-location",
+            error.message.clone(),
+            "an existing system directory on the bootstrap path is not root-owned or is group/other writable; fix it by hand (the installer never rewrites existing directories)",
+        ),
+    }
+}
+
+fn path_exists(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok()
+}
+
 fn config_file_check(path: &Path) -> PlanCheck {
     match check_layout_file(path) {
         Ok(_) => PlanCheck::pass(
@@ -180,7 +214,7 @@ fn config_file_check(path: &Path) -> PlanCheck {
             ),
         ),
         Err(error) => {
-            let placement = bootstrap_placement(path, false);
+            let placement = bootstrap_placement(path, false, &path_exists);
             PlanCheck::fail(
                 "config-file",
                 error.message.clone(),
@@ -282,7 +316,7 @@ mod tests {
 
     #[test]
     fn an_unacceptable_config_is_copied_to_the_default_location_with_quoted_steps() {
-        let placement = bootstrap_placement(Path::new("/Users/me/my config.json"), false);
+        let placement = bootstrap_placement(Path::new("/Users/me/my config.json"), false, &|_| false);
         assert_eq!(
             placement.config_path,
             PathBuf::from(DEFAULT_BOOTSTRAP_CONFIG_PATH)
@@ -303,8 +337,35 @@ mod tests {
     }
 
     #[test]
+    fn an_existing_ancestor_never_appears_in_the_emitted_commands() {
+        let existing = [
+            Path::new("/Library/Application Support"),
+            Path::new("/Library/Application Support/Stage"),
+        ];
+        let placement = bootstrap_placement(Path::new("/Users/me/c.json"), false, &|dir| {
+            existing.contains(&dir)
+        });
+        let joined = placement.prerequisite_commands.join("\n");
+        assert!(
+            !joined.contains("install -d -o root -g wheel -m 0755 '/Library/Application Support'")
+                && !joined.contains("-m 0755 '/Library/Application Support/Stage'\n"),
+            "{joined}"
+        );
+        assert_eq!(
+            placement
+                .prerequisite_commands
+                .iter()
+                .filter(|line| line.contains("install -d"))
+                .count(),
+            1,
+            "{joined}"
+        );
+        assert!(joined.contains("-m 0755 '/Library/Application Support/Stage/bootstrap'"));
+    }
+
+    #[test]
     fn an_acceptable_config_is_used_in_place() {
-        let placement = bootstrap_placement(Path::new("/Library/Stage/c.json"), true);
+        let placement = bootstrap_placement(Path::new("/Library/Stage/c.json"), true, &|_| false);
         assert_eq!(
             placement.config_path,
             PathBuf::from("/Library/Stage/c.json")
@@ -314,7 +375,7 @@ mod tests {
 
     #[test]
     fn a_config_already_at_the_default_location_is_chowned_not_copied_onto_itself() {
-        let placement = bootstrap_placement(Path::new(DEFAULT_BOOTSTRAP_CONFIG_PATH), false);
+        let placement = bootstrap_placement(Path::new(DEFAULT_BOOTSTRAP_CONFIG_PATH), false, &|_| false);
         let last = placement.prerequisite_commands.len();
         assert_eq!(
             &placement.prerequisite_commands[last - 2..],
