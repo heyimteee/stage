@@ -16,6 +16,7 @@
 # target dirs (target/, target-feature/) so neither overwrites the other's binaries.
 set -uo pipefail
 
+gate_args=("$@") # kept for the locked re-run below; parsing shifts them away
 stress=0 cross=1 rev="" parallel="" test_timeout=20 variant=both
 while [ $# -gt 0 ]; do
   case $1 in
@@ -36,6 +37,17 @@ fails=0
 bad() { echo "FAIL: $*"; fails=$((fails + 1)); }
 command -v cargo >/dev/null || { echo "REFUSED: cargo not on PATH"; exit 2; }
 renice -n 19 $$ >/dev/null 2>&1 || true # children inherit the lowest CPU priority
+# One full gate at a time, machine-wide: two concurrent gates from different worktrees took the
+# machine to 89°C. The gate re-runs itself under `flock -o`: flock holds the lock and closes it
+# before running the gate, so no child (or leftover test process) ever holds it; a second gate
+# waits. STAGE_GATE_LOCK overrides the lock path.
+if [ -z "${STAGE_GATE_LOCKED:-}" ] && command -v flock >/dev/null 2>&1; then
+  gate_lock=${STAGE_GATE_LOCK:-${XDG_RUNTIME_DIR:-/tmp}/stage-gate.lock}
+  if ! flock -n "$gate_lock" true; then
+    echo "gate: waiting for another gate to finish (lock $gate_lock)"
+  fi
+  exec flock -o "$gate_lock" env STAGE_GATE_LOCKED=1 bash "$0" "${gate_args[@]}"
+fi
 script_dir=$(cd "$(dirname "$0")" && pwd)
 export TMPDIR=${TMPDIR:-/tmp} CARGO_INCREMENTAL=0
 # Stage's private-dir invariant applies to every ancestor of a private dir, and tests create
