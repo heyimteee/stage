@@ -638,7 +638,7 @@ Bundles, partial writes, disk, symlinks, size
 21. `L` `runs/<mode>/<id>` itself a symlink to a private dir with a valid bundle; `staging/<id>` a
     symlink: list skips it (shipped: `evidence_v2.rs:2620-2622`) **and** reports it in
     `invalid_count`/doctor; `recover_staging` reports it as skipped and does not follow it
-    (§4.6; red until fixed).
+    (§4.6, #67: no `run.json` written into the target; red until fixed).
 22. `L` `runs/` contains a mode dir with a non-UTF-8 name, a dir named `..x`, a 255-char name, a
     `.hidden`: list neither panics nor includes them as runs; doctor `evidence.inventory` warns.
 23. `L` Oversize: artifact over `DEFAULT_SINGLE_ARTIFACT_BYTES`, bundle over
