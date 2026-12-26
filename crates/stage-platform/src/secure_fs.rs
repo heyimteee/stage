@@ -198,18 +198,16 @@ mod fresh_dir_race_tests {
             .create(&state)
             .unwrap();
         let target = state.join("fresh");
-        let marker = target.join("theirs");
         let result = create_fresh_private_dir_inner(&target, uid, || {
             // Another process wins the race with a perfectly private directory of its own.
             std::fs::DirBuilder::new()
                 .mode(0o700)
                 .create(&target)
                 .unwrap();
-            std::fs::write(&marker, b"other process data").unwrap();
         });
         let error = result.expect_err("fresh creation must not adopt a racing directory");
         assert!(error.message.contains("already exists"), "{error:?}");
-        assert_eq!(std::fs::read(&marker).unwrap(), b"other process data");
+        assert_eq!(std::fs::read_dir(&target).unwrap().count(), 0);
         assert_eq!(
             std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
             0o700

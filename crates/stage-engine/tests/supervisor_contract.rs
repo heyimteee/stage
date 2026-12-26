@@ -453,11 +453,8 @@ mod gate_parity {
     fn a_program_exiting_126_or_127_is_a_result_never_a_spawn_error() {
         let root = temp_root("gate-exit-codes");
         for code in [125, 126, 127] {
-            let script = write_script(
-                &root,
-                &format!("exit{code}.sh"),
-                &format!("#!/bin/sh\nexit {code}\n"),
-            );
+            let body = ["#!/bin/sh\nexit ", &code.to_string(), "\n"].concat();
+            let script = write_script(&root, &["exit", &code.to_string(), ".sh"].concat(), &body);
             let (direct, gated) = run_both(&root, vec![script.to_string_lossy().into_owned()]);
             assert_eq!(direct.unwrap().exit_code, Some(code));
             assert_eq!(gated.unwrap().exit_code, Some(code));

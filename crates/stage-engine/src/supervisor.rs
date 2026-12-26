@@ -772,11 +772,13 @@ fn resolve_program(
         check_executable(&anchored(&candidate))?;
         return Ok(candidate);
     }
-    let search = env
+    let Some(search) = env
         .get("PATH")
         .cloned()
         .or_else(|| std::env::var("PATH").ok())
-        .unwrap_or_default();
+    else {
+        return Err(std::io::Error::from_raw_os_error(2));
+    };
     let mut denied = false;
     for dir in search.split(':') {
         let dir = if dir.is_empty() { "." } else { dir };
@@ -814,10 +816,6 @@ fn argv_hash(argv: &[String]) -> String {
 }
 
 impl ProcessSupervisor for LocalSupervisor {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "process grace-period polling and ETXTBSY retry backoff"
-    )]
     fn run(
         &self,
         spec: &ProcessSpec,
@@ -851,7 +849,7 @@ impl ProcessSupervisor for LocalSupervisor {
             if spec.ledger.is_some() {
                 resolve_program(program, spec.cwd.as_deref(), &spec.env).map_err(spawn_error)?;
             }
-            match self.run_attempt(spec, cancel)? {
+            match self.run_attempt(spec, cancel, attempt)? {
                 Attempt::Done(result) => return Ok(result),
                 Attempt::ExecFailed(127) => {
                     return Err(spawn_error(std::io::Error::from_raw_os_error(2)));
@@ -870,7 +868,6 @@ impl ProcessSupervisor for LocalSupervisor {
                             "spawn process '{program}': executable remained busy"
                         )));
                     }
-                    std::thread::sleep(Duration::from_millis(5));
                 }
             }
         }
@@ -886,10 +883,15 @@ impl LocalSupervisor {
         &self,
         spec: &ProcessSpec,
         cancel: &dyn Fn() -> bool,
+        attempt: u32,
     ) -> Result<Attempt, StageError> {
         let Some((program, args)) = spec.argv.split_first() else {
             return Err(command_error("process argv must not be empty"));
         };
+        if attempt > 0 {
+            // Backoff between bounded exec retries (same 5 ms as the direct-spawn ETXTBSY loop).
+            std::thread::sleep(Duration::from_millis(5));
+        }
         let nonce = exec_nonce()?;
         // A ledgered process starts behind a gate: `sh` blocks reading its stdin and execs the
         // real program only once the parent has durably written the `started` record. If the
