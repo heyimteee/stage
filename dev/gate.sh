@@ -38,6 +38,23 @@ command -v cargo >/dev/null || { echo "REFUSED: cargo not on PATH"; exit 2; }
 renice -n 19 $$ >/dev/null 2>&1 || true # children inherit the lowest CPU priority
 script_dir=$(cd "$(dirname "$0")" && pwd)
 export TMPDIR=${TMPDIR:-/tmp} CARGO_INCREMENTAL=0
+# Stage's private-dir invariant applies to every ancestor of a private dir, and tests create
+# theirs under TMPDIR: an ancestor that is not owned by root or us, or is group/other writable
+# without the sticky bit, would fail those tests for an environmental reason. Refuse up front.
+tmp_unsafe=$(python3 -I - "$TMPDIR" <<'PY'
+import os, stat, sys
+path, euid = os.path.realpath(sys.argv[1]), os.geteuid()
+while True:
+    st = os.lstat(path)
+    if st.st_uid not in (0, euid) or (st.st_mode & 0o022 and not st.st_mode & stat.S_ISVTX):
+        print(f"{path} (uid {st.st_uid}, mode {stat.S_IMODE(st.st_mode):04o})")
+        break
+    if path == "/":
+        break
+    path = os.path.dirname(path)
+PY
+) || { echo "REFUSED: cannot inspect TMPDIR $TMPDIR"; exit 2; }
+[ -z "$tmp_unsafe" ] || { echo "REFUSED: TMPDIR ancestor $tmp_unsafe is not owned by root or you, or is group/other writable without the sticky bit; use a TMPDIR whose ancestors are safe (e.g. /tmp)"; exit 2; }
 export CARGO_HOME=${CARGO_HOME:-$HOME/.cargo} RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}
 [ -d /proc ] && [ -f "$script_dir/target-guard.py" ] && { python3 -I "$script_dir/target-guard.py" >/dev/null || echo "note: guard reports busy dirs over budget"; }
 
