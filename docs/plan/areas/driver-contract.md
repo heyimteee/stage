@@ -1196,7 +1196,8 @@ exercised through the fake backend's `fake.hold`.
 `proc_pidinfo(PROC_PIDTBSDINFO)` through `libc`, no `ps`). `ProcessProbe::start_identity` is
 implemented on it, so the engine ledger, the driver `ready.json` and `target::signal_if_current`
 all compare the same strings. The `unsafe` the macOS call needs lives in one module
-(`process::pidinfo`), allowlisted in the `unsafe-code` policy like the cursor module.
+(`stage-sys`'s `proc_start`), a tiny crate that is the workspace's only FFI; the `unsafe-code` policy
+allowlists exactly that module, and `stage-platform` forbids unsafe code unconditionally.
 
 Old ledger records carry `ps -o lstart=` text. That is not comparable exactly, so the rule is: a
 record whose identity is not in the new format is unverifiable and treated like an unknown identity

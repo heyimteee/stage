@@ -42,43 +42,9 @@ fn identity_of(pid: u32) -> Option<String> {
 
 #[cfg(target_os = "macos")]
 fn identity_of(pid: u32) -> Option<String> {
-    let (secs, micros) = pidinfo::start_time(pid)?;
-    Some(format!("macos:{secs}.{micros:06}"))
-}
-
-/// `proc_pidinfo(PROC_PIDTBSDINFO)`: the kernel's own start time of a process, to the
-/// microsecond. The only FFI in this crate; the policy allowlists exactly this module.
-#[cfg(target_os = "macos")]
-#[expect(
-    unsafe_code,
-    reason = "proc_pidinfo is the only exact process start time on macOS"
-)]
-mod pidinfo {
-    pub fn start_time(pid: u32) -> Option<(u64, u64)> {
-        let Ok(raw_pid) = i32::try_from(pid) else {
-            return None;
-        };
-        let size = std::mem::size_of::<libc::proc_bsdinfo>();
-        let Ok(size_arg) = i32::try_from(size) else {
-            return None;
-        };
-        // SAFETY: `proc_bsdinfo` is plain C data for which all-zero bytes are valid.
-        let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
-        // SAFETY: the buffer is `size` writable bytes and `proc_pidinfo` writes at most
-        // `size_arg` of them; a failure (process gone, no permission) returns less than `size`.
-        let written = unsafe {
-            libc::proc_pidinfo(
-                raw_pid,
-                libc::PROC_PIDTBSDINFO,
-                0,
-                (&raw mut info).cast::<libc::c_void>(),
-                size_arg,
-            )
-        };
-        if written != size_arg || info.pbi_pid != pid {
-            return None;
-        }
-        Some((info.pbi_start_tvsec, info.pbi_start_tvusec))
+    match stage_sys::process_start_time(pid) {
+        stage_sys::StartTime::Found { secs, micros } => Some(format!("macos:{secs}.{micros:06}")),
+        stage_sys::StartTime::Gone | stage_sys::StartTime::Unreadable => None,
     }
 }
 

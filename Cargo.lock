@@ -985,13 +985,13 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "flate2",
- "libc",
  "nix",
  "rustix",
  "serde",
  "serde_json",
  "sha2",
  "stage-core",
+ "stage-sys",
  "stage-test-support",
  "toml",
 ]
@@ -1028,6 +1028,13 @@ dependencies = [
  "png",
  "rand",
  "thiserror",
+]
+
+[[package]]
+name = "stage-sys"
+version = "0.1.0"
+dependencies = [
+ "libc",
 ]
 
 [[package]]

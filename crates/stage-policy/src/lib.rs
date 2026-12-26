@@ -704,7 +704,7 @@ pub fn match_unsafe(path: &str, text: &str) -> Vec<String> {
     // The only `unsafe` allowed: one named FFI module in each of these files.
     let allowed = match path {
         "crates/stage-input/src/main.rs" => module_ranges(text, "cursor"),
-        "crates/stage-platform/src/process.rs" => module_ranges(text, "pidinfo"),
+        "crates/stage-sys/src/lib.rs" => module_ranges(text, "proc_start"),
         _ => Vec::new(),
     };
     let mut findings = Vec::new();
@@ -4331,22 +4331,22 @@ mod tests {
             1
         );
         assert!(match_unsafe(
-            "crates/stage-platform/src/process.rs",
-            "mod pidinfo {\n    pub fn f() { unsafe {} }\n}\n"
+            "crates/stage-sys/src/lib.rs",
+            "mod proc_start {\n    pub fn f() { unsafe {} }\n}\n"
         )
         .is_empty());
         assert_eq!(
             match_unsafe(
-                "crates/stage-platform/src/process.rs",
-                "mod pidinfo {\n}\nfn g() { unsafe {} }\n"
+                "crates/stage-sys/src/lib.rs",
+                "mod proc_start {\n}\nfn g() { unsafe {} }\n"
             )
             .len(),
             1
         );
         assert_eq!(
             match_unsafe(
-                "crates/stage-platform/src/unix.rs",
-                "mod pidinfo {\n    fn f() { unsafe {} }\n}\n"
+                "crates/stage-platform/src/process.rs",
+                "mod proc_start {\n    fn f() { unsafe {} }\n}\n"
             )
             .len(),
             1
