@@ -966,6 +966,8 @@ pub const STAGE_ENV_ALLOWLIST: &[&str] = &[
     "STAGE_INPUT_SCALE",
     "STAGE_INPUT_POINTS_WIDE",
     "STAGE_INPUT_DEBUG",
+    "STAGE_DRIVER_SOCK",
+    "STAGE_DRIVER_TOKEN_FILE",
 ];
 
 static RE_STAGE_ENV_DIRECT: OnceLock<Option<Regex>> = OnceLock::new();

@@ -19,7 +19,8 @@ as. MUST/MUST NOT are binding; anything not listed as allowed is refused.
    **broker token** for its own channel (§2.5).
 2. The daemon writes a **policy file** the agent validates by ownership, not by signature (§3.2).
 3. `STAGE_DRIVER` points at the installed CLI, not a per-run copy: `RunPaths::driver_cli()`
-   changes. A per-run copy sits in a target-writable dir and cannot be integrity-checked.
+   changes. A per-run copy sits in a target-writable dir and cannot be integrity-checked. The installed path
+   is `EngineRoots::driver_cli` (`<stage home>/bin/stage-driver`, placed there by `stage-install`).
 4. Pointer/keyboard/text input, `notifications.dismiss`, recording and the in-app adapter are #7.
    Their op names are reserved; `capabilities.get` reports them `unavailable` with reason
    `not implemented by this agent`, never `unprobed` or `available`.
@@ -122,7 +123,9 @@ optional; absent means `default_op_timeout_ms`; every effective timeout is
 Success: `{"v":1,"id":"c17","ok":true,"result":{…},"elapsed_ms":14,
 "delivery":{"capability":"ax","fidelity":"native","mechanism":"AXUIElement",
 "observation_source":"agent AX query"}}`. `delivery` is required on every op that touches a
-capability and absent on protocol ops (`hello`, `cancel`, `events.poll`).
+capability and absent on protocol ops (`hello`, `cancel`, `events.poll`) and on `session.info`
+(display facts, not a capability delivery). `args` is required on every request and MUST be an
+object (absent or other → `request.invalid`, `reason:"bad_args"`); `hello.args.client` is optional.
 
 Failure: `{"v":1,"id":"c17","ok":false,"error":<Area 01 StageError JSON>}` produced by
 `StageError` serialization and passed through `Redactor::redact_envelope_value`. `context` carries
@@ -219,6 +222,9 @@ that first emits it:
 | `driver/driver.sock` | target uid / 0600 | agent `bind` | Unix stream socket |
 | `driver/ready.json` | target uid / 0600 | agent, `write_atomic_private` last | `{schema_version, run_id, protocol:{min,max}, pid, start_identity, euid, socket:{dev,ino}}` |
 
+- Slice 1 omits `start_identity` from `ready.json` (it needs `ProcessIdentity`, slice 2) and the
+  client does not yet verify the peer pid/identity (§2.3 step 4, slice 2). The agent does not dial the
+  broker until slice 3, so clients are served as soon as `ready.json` exists.
 - The full socket path MUST fit `stage_platform::paths::MAX_UNIX_SOCKET_PATH_BYTES`; otherwise the
   engine refuses before spawning the agent with `config.usage_invalid` naming path and limit.
 - There is no TCP/UDP/vsock listener, no SSH tunnel and no other socket. A test asserts the agent
@@ -228,12 +234,15 @@ that first emits it:
 
 1. Validate the policy file (§3.2) and own identity (§3.1). Any failure: exit without creating
    anything, exit code from the error class, one JSON error line on stderr.
-2. `setrlimit(RLIMIT_CORE, 0)`; `umask(0o077)`.
+2. `setrlimit(RLIMIT_CORE, 0)`; `umask(0o077)`. These are process-global, so the `stage-driverd`
+   process entry does them (slice 5) before calling `Agent::start`; the library never changes
+   process state, which keeps the in-process Linux fake honest.
 3. Create `driver/` with `secure_fs::create_fresh_private_dir(path, euid)`. If it exists for any
    reason → `driver.conflict`; the agent never unlinks or reuses anything it did not create in
    this process.
 4. Open `driver/` with `secure_fs::open_dir_path_nofollow`, `fstat`: owner = euid, mode 0700.
-5. Draw 32 bytes from the OS CSPRNG (`getentropy`/`getrandom`). Failure → `harness.internal_error`;
+5. Draw 32 bytes from the OS CSPRNG (`/dev/urandom` through `stage_platform::secret::os_random`;
+   `rustix::rand` has no macOS support, and the device is the kernel generator on both OSes). Failure → `harness.internal_error`;
    no fallback source.
 6. Write `token` via the dirfd (`openat` exclusive, nofollow, 0600), fsync file and dir.
 7. Bind `driver.sock` inside the verified dir; `chmod 0600`; `listen`. Record `{dev, ino}`.
@@ -650,7 +659,13 @@ prompt. The engine preflight (§5.2) refuses before the test starts when a requi
   argv, cwd and env live in the JSON spec. `stage-driver exec-spec` (internal subcommand)
   validates the spec, `env_clear`s, sets the env exactly, `setpgid(0,0)`, writes its pid and
   identity to the ledger file, and calls `execve(path, argv)`. No shell parses user bytes; the
-  kernel may honour a `#!` line.
+  kernel may honour a `#!` line. Spec v1 (`deny_unknown_fields`): `{schema_version, path, argv_hex[], cwd,
+  workspace, env{}, pid_file}`; every argv entry is lowercase hex so arbitrary bytes survive JSON.
+  `exec-spec` realpaths `path` and `cwd` and refuses (`policy.guard_refused`) anything outside the
+  realpath of `workspace`, then calls `execve` directly (`execvp` would hand a shebang-less file to
+  `/bin/sh`); `ENOEXEC` and every other exec failure is `test.adapter_failed`. Slice 1 writes only the
+  pid to `pid_file`; the identity joins it with `ProcessIdentity` (slice 2). The engine's local
+  supervisor still runs the argv directly until slice 3 renders the runner job line.
 - `path` MUST realpath inside the synced workspace and be a regular executable file; else
   `config.manifest_path_escape` at plan time, `policy.guard_refused` at run time.
 - Env = `workspace::build_test_env` output only. Manifest, profile, test or secret env keys that
@@ -1085,3 +1100,18 @@ baseline, no `driver/` or `broker/` under any run root, console snapshot diff em
 | Reserved exit codes without a matching driver error | `test.adapter_failed` | §5.3 |
 | Notifications identity | Signed `Stage Driver.app`; one-time grant by the owner through the viewer in the stage account | §4.6, slice 10 |
 | Broker channel | 0660 lab-group socket, broker-token authenticated, peer credentials checked on both ends | §2.5 |
+
+## 12. Slice 1 implementation notes
+
+Where the code differs from, or narrows, the text above:
+
+- `FakeViewer::start` no longer writes `driver/token`; the fake platform takes an optional
+  `FakeDriverLauncher` that starts a real `stage_driver::agent::Agent` per run. The engine no longer
+  pre-creates `driver/` (§2.2 step 3 needs it absent); `RunPaths::new` takes the installed CLI path.
+- `stage_engine::line_reader` moved to `stage_platform::line_reader` with `CappedLine::Partial`
+  (journal and ledger readers treat it as before).
+- `STAGE_DRIVER_SOCK` and `STAGE_DRIVER_TOKEN_FILE` are added to `STAGE_ENV_ALLOWLIST`: they are the
+  client's documented inputs (§2.3), not behaviour selectors.
+- Token minting takes an `Entropy` argument (`OsEntropy` in production); corpus 25 lands in slice 2.
+- Corpus 33's plan-time half (`config.manifest_path_escape`) was already enforced; only the run-time
+  half needed new code.
