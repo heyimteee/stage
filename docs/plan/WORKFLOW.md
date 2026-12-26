@@ -25,6 +25,14 @@ found last, and self-reports that the gate then contradicted.
 6. **Merge.** Gate with stress passes, CI green on both OSes, real runs where the ticket touches
    the Mac; fast-forward into the integration branch; delete the worktree and branch.
 
+## Owner availability
+
+From 2026-12-26 the owner has granted full autonomous authority while away: the lead decides
+engineering and architecture questions without asking. Hard boundaries are unchanged: never
+change SIP; never touch Discord, `/Applications/Glance.app` or the owner's apps, files or session;
+AGENTS.md and the SPEC R1–R8 safety rules hold. Steps that need the owner physically present
+(the Bare SIP toggle, the Shadow active-user run, any new password prompt) wait for their return.
+
 ## Machine budget
 
 The dev machine overheats under sustained full load. Implementers run every build and targeted
