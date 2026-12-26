@@ -71,57 +71,109 @@ pub fn parse_id_groups(output: &str) -> Result<Vec<String>, StageError> {
     Ok(groups)
 }
 
-pub fn console_uid_probe_argv() -> Vec<String> {
-    #[cfg(target_os = "macos")]
-    {
-        vec![
-            String::from("/usr/bin/stat"),
-            String::from("-f"),
-            String::from("%u"),
-            String::from("/dev/console"),
-        ]
+/// Read-only observation of the GUI sessions. `/dev/console` is NOT the source: it is owned by the
+/// most recent GUI login (fast user switching), not by the session on screen.
+pub fn console_sessions_probe_argv() -> Vec<String> {
+    vec![
+        String::from("/usr/sbin/ioreg"),
+        String::from("-n"),
+        String::from("Root"),
+        String::from("-d1"),
+        String::from("-a"),
+    ]
+}
+
+fn unobserved(message: impl Into<String>) -> StageError {
+    console_error("console_identity_unobserved", message)
+}
+
+/// Parse `ioreg -a` output and return the single session with `kCGSSessionOnConsoleKey == true`.
+/// Zero on-console sessions (login window), more than one, or any malformed/missing key is an
+/// error: the console identity is never guessed.
+pub fn parse_on_console_session(xml: &str) -> Result<(String, u32), StageError> {
+    let value =
+        plist::Value::from_reader_xml(std::io::Cursor::new(xml.as_bytes())).map_err(|error| {
+            unobserved(format!(
+                "ioreg output is not a valid property list: {error}"
+            ))
+        })?;
+    let roots: Vec<&plist::Dictionary> = match &value {
+        plist::Value::Array(items) => items
+            .iter()
+            .filter_map(plist::Value::as_dictionary)
+            .collect(),
+        plist::Value::Dictionary(dict) => vec![dict],
+        _ => Vec::new(),
+    };
+    let mut holders = roots
+        .iter()
+        .filter(|dict| dict.contains_key("IOConsoleUsers"));
+    let (Some(holder), None) = (holders.next(), holders.next()) else {
+        return Err(unobserved(
+            "ioreg output has no single IOConsoleUsers entry; the console session is unobserved",
+        ));
+    };
+    let sessions = holder
+        .get("IOConsoleUsers")
+        .and_then(plist::Value::as_array)
+        .ok_or_else(|| unobserved("IOConsoleUsers is not an array"))?;
+    let mut on_console: Vec<(String, u32)> = Vec::new();
+    for session in sessions {
+        let dict = session
+            .as_dictionary()
+            .ok_or_else(|| unobserved("IOConsoleUsers entry is not a dictionary"))?;
+        let on = dict
+            .get("kCGSSessionOnConsoleKey")
+            .and_then(plist::Value::as_boolean)
+            .ok_or_else(|| unobserved("session lacks a boolean kCGSSessionOnConsoleKey"))?;
+        if !on {
+            continue;
+        }
+        let name = dict
+            .get("kCGSSessionUserNameKey")
+            .and_then(plist::Value::as_string)
+            .filter(|name| !name.is_empty())
+            .ok_or_else(|| unobserved("on-console session lacks kCGSSessionUserNameKey"))?;
+        let uid = dict
+            .get("kCGSSessionUserIDKey")
+            .and_then(plist::Value::as_unsigned_integer)
+            .and_then(|uid| u32::try_from(uid).ok())
+            .ok_or_else(|| unobserved("on-console session lacks a valid kCGSSessionUserIDKey"))?;
+        on_console.push((name.to_owned(), uid));
     }
-    #[cfg(not(target_os = "macos"))]
-    {
-        vec![
-            String::from("/usr/bin/stat"),
-            String::from("-c"),
-            String::from("%u"),
-            String::from("/dev/console"),
-        ]
+    match on_console.len() {
+        1 => Ok(on_console.remove(0)),
+        0 => Err(unobserved(
+            "no on-console session (login window); console identity is unobserved",
+        )),
+        count => Err(unobserved(format!(
+            "{count} sessions claim the console; console identity is unobserved"
+        ))),
     }
 }
 
-/// Derive the console identity exclusively from read-only observation: owner uid of `/dev/console`
-/// plus directory-service lookup in both directions. Never accepts caller-supplied overrides and
-/// refuses when either observation is unavailable or inconsistent.
+/// Derive the console identity exclusively from read-only observation: the single
+/// `IOConsoleUsers` session with `kCGSSessionOnConsoleKey == true`, cross-checked name<->uid
+/// through the directory service. Never accepts caller-supplied overrides and refuses when an
+/// observation is unavailable, ambiguous or inconsistent.
 pub fn probe_console_identity(runner: &dyn ProcessRunner) -> Result<ConsoleIdentity, StageError> {
-    let uid_argv = console_uid_probe_argv();
-    let uid_refs: Vec<&str> = uid_argv.iter().map(String::as_str).collect();
-    let uid_text = run_text(runner, &uid_refs)?;
-    let uid = uid_text.parse::<u32>().map_err(|_| {
-        console_error(
-            "console_identity_unobserved",
-            format!("console uid observation returned non-numeric value '{uid_text}'"),
-        )
-    })?;
-    let account = run_text(runner, &["/usr/bin/id", "-un", &uid.to_string()])?;
-    if account.is_empty()
-        || account.contains('\n')
-        || account.contains(':')
-        || account.starts_with('-')
-    {
+    let argv = console_sessions_probe_argv();
+    let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+    let text = run_text(runner, &refs)?;
+    let (account, uid) = parse_on_console_session(&text)?;
+    if account.contains('\n') || account.contains(':') || account.starts_with('-') {
         return Err(console_error(
             "console_identity_unobserved",
-            "directory-service lookup returned an invalid console account name",
+            "on-console session has an invalid account name",
         ));
     }
-    let resolved = run_text(runner, &["/usr/bin/id", "-u", &account])?;
-    if resolved.parse::<u32>().ok() != Some(uid) {
+    let by_uid = run_text(runner, &["/usr/bin/id", "-un", &uid.to_string()])?;
+    let by_name = run_text(runner, &["/usr/bin/id", "-u", &account])?;
+    if by_uid != account || by_name.parse::<u32>().ok() != Some(uid) {
         return Err(console_error(
             "console_identity_inconsistent",
             format!(
-                "console account '{account}' uid lookup '{resolved}' does not match /dev/console owner {uid}"
+                "on-console session '{account}' (uid {uid}) does not match directory service (name for uid '{by_uid}', uid for name '{by_name}')"
             ),
         ));
     }

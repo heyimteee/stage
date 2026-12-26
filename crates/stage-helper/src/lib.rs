@@ -515,6 +515,13 @@ pub fn preflight_stage_target(
     console: &ConsoleIdentity,
 ) -> Result<()> {
     let uid = helper_op_uid(op);
+    // The configured owner is protected whatever the console observation says.
+    if uid == config.owner_uid {
+        return Err(failure(
+            ErrorCode::PolicyConsoleUserTarget,
+            "refusing to operate on the console user (configured owner)",
+        ));
+    }
     if uid != config.stage_uid {
         return Err(failure(
             ErrorCode::PolicyHelperOpUnapproved,
@@ -538,7 +545,6 @@ pub fn preflight_stage_target(
     if uid == console.uid
         || helper_op_account(op).is_some_and(|account| account == console.account)
         || config.stage_account == console.account
-        || uid == console.uid
     {
         return Err(failure(
             ErrorCode::PolicyConsoleUserTarget,

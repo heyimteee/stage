@@ -106,6 +106,8 @@ fn uid_below_502_exits_97() {
     assert!(value["error"].as_str().unwrap_or("").contains("below 502"));
 }
 
+// Runs the real binary, which observes the console session through `ioreg` (macOS only).
+#[cfg(target_os = "macos")]
 #[test]
 fn dry_run_remove_account_and_tcc_plan_without_caller_approvals_path() {
     let output = Command::new(binary())
@@ -334,6 +336,8 @@ fn refuses_reserved_account_protected_tcc_console_overrides_and_protected_labels
     );
 }
 
+// Runs the real binary, which observes the console session through `ioreg` (macOS only).
+#[cfg(target_os = "macos")]
 #[test]
 fn plan_alias_renders_verify_and_baseline_ops_shell_free_with_details() {
     let root = temp_root("plan-alias");
@@ -441,6 +445,8 @@ fn plan_alias_renders_verify_and_baseline_ops_shell_free_with_details() {
     cleanup(&root);
 }
 
+// Runs the real binary, which observes the console session through `ioreg` (macOS only).
+#[cfg(target_os = "macos")]
 #[test]
 fn every_planned_helper_argv_round_trips_through_real_helper_parser() {
     use stage_core::helper::{
@@ -3109,4 +3115,57 @@ fn concurrent_home_reset_for_one_account_refuses_the_second_caller() {
         )
         .expect("retry after release");
     });
+}
+
+#[test]
+fn ops_targeting_the_configured_owner_are_refused_whatever_the_console_observation_says() {
+    let root = temp_root("owner-protected");
+    let config = test_config(&root);
+    // The console observation names a third account; the configured owner is uid 1000.
+    let mut host = FakeHost::new(true, 0);
+    host.console = Some((String::from("someoneelse"), 777));
+    let console = stage_helper::HelperHost::console(&host).expect("console");
+    for op in [
+        HelperOp::VerifyStageAccount {
+            account: String::from("ownername"),
+            uid: config.owner_uid,
+        },
+        HelperOp::RemoveStageAccount {
+            account: String::from("ownername"),
+            uid: config.owner_uid,
+        },
+    ] {
+        let error = stage_helper::preflight_stage_target(&op, &config, &host, &console)
+            .expect_err("owner must be protected");
+        let failure = error
+            .downcast_ref::<stage_helper::HelperFailure>()
+            .expect("helper failure");
+        assert_eq!(
+            failure.code,
+            stage_core::error::ErrorCode::PolicyConsoleUserTarget,
+            "{op:?}"
+        );
+    }
+}
+
+/// Without `ioreg` the console session cannot be observed: the real binary refuses instead of
+/// guessing (`/dev/console` is never consulted).
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn real_binary_refuses_when_the_console_session_is_unobserved() {
+    let output = Command::new(binary())
+        .args([
+            "--json",
+            "--dry-run",
+            "remove-account",
+            "--account",
+            "smoke",
+            "--uid",
+            "502",
+        ])
+        .output()
+        .expect("run stage-helper");
+    assert_ne!(output.status.code(), Some(0));
+    let value: Value = serde_json::from_slice(&output.stdout).expect("json output");
+    assert_eq!(value["ok"], false);
 }

@@ -21,7 +21,8 @@ pub use backend::{
     DEFAULT_HELPER_SOCKET, DEFAULT_VIEWER_GRACE_MS,
 };
 pub use console::{
-    console_uid_probe_argv, observe_stage_account, probe_console_identity, StageAccountObservation,
+    console_sessions_probe_argv, observe_stage_account, probe_console_identity,
+    StageAccountObservation,
 };
 pub use helper::{
     helper_channel_execute, helper_channel_plan, send_helper_request, MacHelperClient,

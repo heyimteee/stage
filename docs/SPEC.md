@@ -179,6 +179,11 @@ worth (see `docs/plan/GRAND-PLAN.md`).
     Consequently the Twin hard floor on SIP-enabled macOS is ~1.8 GB active (0 MB active GUI at
     rest), while Shadow (`STAGE_SHADOW=1`) is the ~30-100 MB low-RAM path.
 
+31. `/dev/console` is owned by the most recent GUI login (fast user switching), not by the
+    on-console session; the on-console session is `IOConsoleUsers[kCGSSessionOnConsoleKey]`
+    (`ioreg -n Root -d1 -a`). Stage derives the console identity only from that single session,
+    and refuses (`console_identity_unobserved`) when there are zero or several.
+
 ## Rules (hard; enforced in code where possible)
 
 - R1 Never act on the console user's account, apps, files, or `/Applications/Glance.app`.
