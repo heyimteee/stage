@@ -496,19 +496,23 @@ mod gate_parity {
         let supervisor = supervisor();
         // Held open for writing: exec fails with ETXTBSY until the writer is dropped.
         let writer = fs::OpenOptions::new().append(true).open(&script).unwrap();
-        // The supervisor polls `cancel` while an attempt runs; once the ledger shows a failed
-        // exec attempt, that poll lets go of the writer so the next attempt can exec.
+        // A watcher lets go of the writer once the ledger shows a failed exec attempt, so the
+        // next attempt can exec. (The supervisor's `cancel` poll cannot do this reliably: under
+        // load the gate exits before the first poll of an attempt.)
         let ledger_path = root.join("gate-processes.jsonl");
-        let writer = std::cell::RefCell::new(Some(writer));
-        let release_after_failed_attempt = || {
-            if fs::read_to_string(&ledger_path)
-                .unwrap_or_default()
-                .contains("exec_failed")
-            {
-                writer.borrow_mut().take();
+        let watcher = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while std::time::Instant::now() < deadline {
+                if fs::read_to_string(&ledger_path)
+                    .is_ok_and(|ledger| ledger.contains("exec_failed"))
+                {
+                    drop(writer);
+                    return true;
+                }
+                std::thread::park_timeout(std::time::Duration::from_millis(1));
             }
             false
-        };
+        });
         let spec = spec_for(
             &root,
             vec![script.to_string_lossy().into_owned()],
@@ -516,10 +520,10 @@ mod gate_parity {
             BTreeMap::new(),
         );
         let result = supervisor
-            .run(&spec, &release_after_failed_attempt)
+            .run(&spec, &|| false)
             .expect("retry outlasts a short writer");
         assert_eq!(result.exit_code, Some(0));
-        assert!(writer.borrow().is_none(), "the busy window was exercised");
+        assert!(watcher.join().unwrap(), "the busy window was exercised");
 
         // A writer that outlives the bounded retries ends in the busy error.
         let writer = fs::OpenOptions::new().append(true).open(&script).unwrap();
