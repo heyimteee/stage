@@ -46,6 +46,8 @@ pub struct AgentConfig {
     pub redactor: Redactor,
     pub timeouts: Timeouts,
     pub broker: Arc<dyn BrokerLink>,
+    /// The test deadline as a monotonic instant; no op runs past it (§1.4).
+    pub run_deadline: std::time::Instant,
 }
 
 pub(crate) struct Shared {
@@ -66,6 +68,7 @@ pub(crate) struct Shared {
     pub(crate) held: Arc<crate::held::HeldRegistry>,
     pub(crate) events: Arc<crate::events::EventRing>,
     pub(crate) lane: crate::lane::Lane,
+    pub(crate) run_deadline: std::time::Instant,
     pub(crate) release_failed: AtomicBool,
     idle: Mutex<()>,
     idle_changed: std::sync::Condvar,
@@ -211,6 +214,7 @@ impl Agent {
             held: crate::held::HeldRegistry::new(),
             events,
             lane: crate::lane::Lane::default(),
+            run_deadline: config.run_deadline,
             release_failed: AtomicBool::new(false),
             idle: Mutex::new(()),
             idle_changed: std::sync::Condvar::new(),

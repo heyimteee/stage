@@ -43,6 +43,7 @@ mod shell_e2e {
                 redactor: Redactor::for_single_user("stage-test", "/tmp/stage-test-home")?,
                 timeouts: stage_driver::limits::Timeouts::v1_defaults(),
                 broker: Arc::new(stage_testkit::FakeBroker::ready()),
+                run_deadline: std::time::Instant::now() + std::time::Duration::from_secs(3600),
             };
             let agent = Agent::start(config, self.backend.clone(), &OsEntropy)?;
             Ok(Box::new(AgentHandle(agent)))

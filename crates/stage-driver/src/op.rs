@@ -16,11 +16,12 @@ pub struct OpCtx {
     parked: Mutex<()>,
     wake: Condvar,
     timeout: Duration,
+    run_deadline: Instant,
     deadline: Mutex<Option<Instant>>,
 }
 
 impl OpCtx {
-    pub fn new(id: &str, timeout: Duration, held: HeldScope) -> Self {
+    pub fn new(id: &str, timeout: Duration, held: HeldScope, run_deadline: Instant) -> Self {
         Self {
             id: id.to_owned(),
             held,
@@ -28,6 +29,7 @@ impl OpCtx {
             parked: Mutex::new(()),
             wake: Condvar::new(),
             timeout,
+            run_deadline,
             deadline: Mutex::new(None),
         }
     }
@@ -43,7 +45,9 @@ impl OpCtx {
     /// Start the deadline clock when the op begins executing (queue time does not count).
     pub fn start(&self) -> Result<(), StageError> {
         let mut deadline = self.deadline.lock().map_err(|_| poisoned())?;
-        *deadline = Some(Instant::now() + self.timeout);
+        // min(requested, remaining test deadline); an unrepresentable sum is the test deadline.
+        let own = Instant::now().checked_add(self.timeout);
+        *deadline = Some(own.map_or(self.run_deadline, |own| own.min(self.run_deadline)));
         Ok(())
     }
 
@@ -98,4 +102,27 @@ fn poisoned() -> StageError {
         Phase::Execute,
         "operation context lock poisoned",
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::held::HeldRegistry;
+
+    #[test]
+    fn an_unrepresentable_timeout_is_bounded_by_the_run_deadline_and_never_panics() {
+        let scope = HeldScope::new(HeldRegistry::new(), 1);
+        let run_deadline = Instant::now() + Duration::from_secs(3600);
+        let ctx = OpCtx::new("x", Duration::MAX, scope, run_deadline);
+        ctx.start().unwrap();
+        ctx.check().unwrap();
+        let past = OpCtx::new(
+            "y",
+            Duration::from_secs(60),
+            HeldScope::new(HeldRegistry::new(), 2),
+            Instant::now(),
+        );
+        past.start().unwrap();
+        assert_eq!(past.check().unwrap_err().code, ErrorCode::TimeoutOperation);
+    }
 }

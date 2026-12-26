@@ -48,7 +48,9 @@ const HANDSHAKE_RANGE: (u64, u64) = (100, 10_000);
 const FRAME_READ_RANGE: (u64, u64) = (100, 60_000);
 const WRITE_RANGE: (u64, u64) = (100, 60_000);
 const IDLE_RANGE: (u64, u64) = (1_000, 3_600_000);
-const OP_RANGE: (u64, u64) = (1, 3_600_000);
+/// Longest per-op timeout a request or the config may ask for.
+pub const MAX_OP_TIMEOUT_MS: u64 = 3_600_000;
+const OP_RANGE: (u64, u64) = (1, MAX_OP_TIMEOUT_MS);
 const RELEASE_RANGE: (u64, u64) = (50, 5_000);
 /// Most events one `events.poll` returns.
 pub const MAX_POLL_EVENTS: usize = 256;

@@ -63,6 +63,7 @@ mod corpus {
             redactor: Redactor::for_single_user("stage-test", "/tmp/stage-test-home").unwrap(),
             timeouts: stage_driver::limits::Timeouts::v1_defaults(),
             broker: Arc::new(stage_testkit::FakeBroker::ready()),
+            run_deadline: std::time::Instant::now() + std::time::Duration::from_secs(3600),
         }
     }
 
@@ -71,12 +72,16 @@ mod corpus {
     }
 
     fn start_with(timeouts: stage_driver::limits::Timeouts) -> Fixture {
+        start_cfg(|cfg| cfg.timeouts = timeouts)
+    }
+
+    fn start_cfg(adjust: impl FnOnce(&mut AgentConfig)) -> Fixture {
         let root = short_temp_root().unwrap();
         let run_root = root.path().join("run");
         private_dir(&run_root);
         let backend = Arc::new(FakeDriverBackend::new(display()));
         let mut cfg = config(&run_root);
-        cfg.timeouts = timeouts;
+        adjust(&mut cfg);
         let agent = Agent::start(cfg, backend.clone(), &OsEntropy).unwrap();
         Fixture {
             driver_dir: run_root.join("driver"),
@@ -1459,5 +1464,31 @@ mod corpus {
             tracked <= limits::MAX_CONNECTIONS,
             "{tracked} worker handles kept"
         );
+    }
+
+    #[test]
+    fn review_03_a_huge_timeout_is_clamped_and_never_panics() {
+        let fx = start_fixture();
+        let mut conn = ready(&fx);
+        let mut request = info("big");
+        request["timeout_ms"] = json!(u64::MAX);
+        conn.send_line(&request);
+        assert_eq!(conn.frame().unwrap()["ok"], true);
+        let again = call(&mut conn, "after", "session.info", json!({}));
+        assert_eq!(again["ok"], true, "the connection survived");
+    }
+
+    #[test]
+    fn review_03_an_op_never_outlives_the_test_deadline() {
+        let fx = start_cfg(|cfg| {
+            cfg.run_deadline = std::time::Instant::now() + std::time::Duration::from_millis(300);
+        });
+        let mut conn = ready(&fx);
+        fx.backend.close_gate();
+        let mut request = info("late");
+        request["timeout_ms"] = json!(600_000);
+        conn.send_line(&request);
+        let reply = conn.frame().unwrap();
+        assert_eq!(error_code(&reply), "timeout.operation");
     }
 }

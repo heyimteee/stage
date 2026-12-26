@@ -639,7 +639,7 @@ fn admit(session: &Session<'_>, request: Request) -> Result<Option<Entry>, Stage
                 wire::invalid_argument("/timeout_ms", "timeout_ms 0 is not valid for this op");
             return reject(&request, error, false);
         }
-        Some(millis) => millis,
+        Some(millis) => millis.min(limits::MAX_OP_TIMEOUT_MS),
         None => shared.timeouts.default_op_ms,
     };
     Ok(Some(Entry::Run {
@@ -647,6 +647,7 @@ fn admit(session: &Session<'_>, request: Request) -> Result<Option<Entry>, Stage
             &request.id,
             Duration::from_millis(timeout),
             HeldScope::new(Arc::clone(&shared.held), conn_id),
+            shared.run_deadline,
         )),
         request,
     }))
