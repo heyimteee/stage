@@ -92,3 +92,28 @@ jobs:
           path: dist/
           retention-days: 3
 
+
+  install-e2e:
+    # Real-root end-to-end bootstrap of stage-install on an ephemeral macOS runner (passwordless
+    # sudo, discarded after the job). All logic lives in dev/install-e2e.sh, which refuses to
+    # run unless CI=true and RUNNER_OS=macOS.
+    if: github.event_name == 'push'
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: install-e2e
+      - name: Build release stage-install and stage-helper
+        run: cargo build --release --locked -p stage-install -p stage-helper
+      - name: Real-root install end-to-end
+        run: dev/install-e2e.sh target/release "$RUNNER_TEMP/install-e2e"
+      - name: Upload install-e2e logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: install-e2e-logs-${{ github.sha }}
+          path: ${{ runner.temp }}/install-e2e/logs
+          if-no-files-found: ignore
+          retention-days: 3
