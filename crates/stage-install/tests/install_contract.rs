@@ -1145,16 +1145,16 @@ fn printed_bootstrap_command_is_shell_quoted_and_round_trips_to_the_argv() {
     let root = TempRoot::new("quoting");
     let config = fixture_config(&root);
     let source =
-        PathBuf::from("/Users/some owner/Library/Application Support/it's $HOME/stage-install");
+        PathBuf::from("/Volumes/some owner/Library/Application Support/it's $HOME/stage-install");
     let hash = "0".repeat(64);
     let plan = stage_install::plan::plan_install_with_hashes(&config, &source, &hash, &hash, true)
         .expect("plan");
     let command = plan
         .bootstrap_command
         .replace("<install-config.json>", "'/cfg dir/install-config.json'");
+    let script = ["printf '%s\\n' ", &command].concat();
     let output = Command::new("sh")
-        .arg("-c")
-        .arg(format!("printf '%s\\n' {command}"))
+        .args(["-c", &script])
         .output()
         .expect("run sh");
     let text = String::from_utf8(output.stdout).unwrap();
@@ -1163,7 +1163,7 @@ fn printed_bootstrap_command_is_shell_quoted_and_round_trips_to_the_argv() {
         echoed,
         [
             "sudo",
-            "/Users/some owner/Library/Application Support/it's $HOME/stage-install",
+            "/Volumes/some owner/Library/Application Support/it's $HOME/stage-install",
             "--config",
             "/cfg dir/install-config.json",
             "install-helper"

@@ -38,9 +38,9 @@ mod tests {
     #[test]
     fn quoted_argv_round_trips_through_a_posix_shell() {
         let argv = [
-            "/Users/some owner/Library/Application Support/Stage/releases/abc/stage-install",
+            "/Volumes/some owner/Library/Application Support/Stage/releases/abc/stage-install",
             "--config",
-            "/Users/o'brien/Library/App Support/it's $HOME `x` \"q\"/install-config.json",
+            "/Volumes/o'brien/Library/App Support/it's $HOME `x` \"q\"/install-config.json",
             "install-helper",
             "",
             "-n",
@@ -48,9 +48,9 @@ mod tests {
             "tab\there",
         ];
         let line = quote_argv(&argv);
+        let script = ["printf '%s\\n' ", &line].concat();
         let output = Command::new("sh")
-            .arg("-c")
-            .arg(format!("printf '%s\\n' {line}"))
+            .args(["-c", &script])
             .output()
             .expect("run sh");
         assert!(output.status.success());
