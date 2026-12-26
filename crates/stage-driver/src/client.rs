@@ -91,6 +91,14 @@ pub fn read_credentials(
     }
     let text = unix::read_private_secret_file_single_link(token_file, euid)
         .map_err(|error| peer_denied(format!("token file refused: {}", error.message)))?;
+    let bound = unix::socket_identity(sock)
+        .map_err(|error| peer_denied(format!("driver socket refused: {}", error.message)))?
+        .ok_or_else(|| not_up("the driver socket does not exist"))?;
+    if (bound.dev, bound.ino) != (ready.socket.dev, ready.socket.ino) || bound.uid != euid {
+        return Err(peer_denied(
+            "the socket is not the one the agent bound (ready.json mismatch)",
+        ));
+    }
     let token = DriverToken::parse_file_text(&text).ok_or_else(|| {
         peer_denied("token file is not 64 lowercase hex characters and a newline")
     })?;
@@ -98,6 +106,18 @@ pub fn read_credentials(
         run_id: ready.run_id,
         token,
     })
+}
+
+/// The negotiated version must lie inside the range this client offered.
+pub fn accept_protocol(negotiated: u64, offered: (u64, u64)) -> Result<u64, StageError> {
+    if (offered.0..=offered.1).contains(&negotiated) {
+        Ok(negotiated)
+    } else {
+        Err(peer_denied(format!(
+            "agent negotiated protocol {negotiated} outside the offered {}..={}",
+            offered.0, offered.1
+        )))
+    }
 }
 
 pub struct Client {
@@ -154,22 +174,27 @@ impl Client {
             version: limits::PROTOCOL_MIN,
             next_id: 1,
         };
-        let hello = json!({"protocol": {"min": protocol.0, "max": protocol.1},
+        let mut hello = json!({"protocol": {"min": protocol.0, "max": protocol.1},
             "run_id": credentials.run_id, "role": "client", "token": credentials.token.hex(),
             "client": {"name": "stage-driver", "version": env!("CARGO_PKG_VERSION")}});
-        let result = client.exchange("hello", hello)?;
-        client.version = result
+        let result = client.exchange("hello", &mut hello);
+        // The token string inside the hello value and the encoded frame are wiped after use;
+        // copies inside serde_json, the kernel socket buffers and the agent are out of reach.
+        wipe_hello(&mut hello);
+        let result = result?;
+        let negotiated = result
             .get("protocol")
             .and_then(Value::as_u64)
             .ok_or_else(|| peer_denied("hello result carries no protocol version"))?;
+        client.version = accept_protocol(negotiated, protocol)?;
         Ok(client)
     }
 
-    pub fn call(&mut self, op: &str, args: Value) -> Result<Value, StageError> {
-        self.exchange(op, args)
+    pub fn call(&mut self, op: &str, mut args: Value) -> Result<Value, StageError> {
+        self.exchange(op, &mut args)
     }
 
-    fn exchange(&mut self, op: &str, args: Value) -> Result<Value, StageError> {
+    fn exchange(&mut self, op: &str, args: &mut Value) -> Result<Value, StageError> {
         let id = format!("c{}", self.next_id);
         self.next_id += 1;
         let mut frame =
@@ -223,4 +248,10 @@ fn frame_error(message: impl Into<String>) -> StageError {
         Phase::Execute,
         message,
     )
+}
+
+fn wipe_hello(hello: &mut Value) {
+    if let Some(Value::String(token)) = hello.get_mut("token") {
+        crate::token::wipe_string(std::mem::take(token));
+    }
 }

@@ -2,7 +2,11 @@
 
 use std::collections::BTreeMap;
 use std::io::{BufReader, Write};
+use std::os::fd::AsFd;
 use std::os::unix::fs::MetadataExt;
+
+use nix::errno::Errno;
+use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -48,6 +52,7 @@ struct Shared {
     journal: Journal,
     redactor: Redactor,
     shutdown: AtomicBool,
+    accept_failed: AtomicBool,
     next_conn: AtomicU64,
     streams: Mutex<BTreeMap<u64, UnixStream>>,
     workers: Mutex<Vec<JoinHandle<()>>>,
@@ -56,7 +61,6 @@ struct Shared {
 pub struct Agent {
     shared: Arc<Shared>,
     driver_dir: PathBuf,
-    socket: PathBuf,
     accept: Option<JoinHandle<()>>,
 }
 
@@ -124,7 +128,11 @@ impl Agent {
             ));
         }
         let token = DriverToken::mint(entropy)?;
-        store::create_exclusive_private_file_at(&dir_fd, TOKEN_FILE, token.file_text().as_bytes())?;
+        let file_text = token.file_text();
+        let written =
+            store::create_exclusive_private_file_at(&dir_fd, TOKEN_FILE, file_text.as_bytes());
+        crate::token::wipe_string(file_text);
+        written?;
         let socket = config.driver_dir.join(SOCKET_FILE);
         if socket.as_os_str().len() > paths::MAX_UNIX_SOCKET_PATH_BYTES {
             return Err(StageError::new(
@@ -157,8 +165,14 @@ impl Agent {
             &ready_bytes,
             PRIVATE_FILE_MODE,
         )?;
+        let secrets = [token.hex()];
+        // The redactor keeps its own copy of the secret for the agent's life (not wipeable here).
+        let redactor = config.redactor.with_known_secrets(&secrets);
+        for secret in secrets {
+            crate::token::wipe_string(secret);
+        }
         let shared = Arc::new(Shared {
-            redactor: config.redactor.with_known_secrets(&[token.hex()]),
+            redactor,
             run_id: config.run_id,
             session_id: config.session_id,
             euid: config.euid,
@@ -166,6 +180,7 @@ impl Agent {
             backend,
             journal: Journal::new(config.journal_path),
             shutdown: AtomicBool::new(false),
+            accept_failed: AtomicBool::new(false),
             next_conn: AtomicU64::new(1),
             streams: Mutex::new(BTreeMap::new()),
             workers: Mutex::new(Vec::new()),
@@ -175,7 +190,6 @@ impl Agent {
         Ok(Agent {
             shared,
             driver_dir: config.driver_dir,
-            socket,
             accept: Some(accept),
         })
     }
@@ -183,8 +197,6 @@ impl Agent {
     /// Stop serving, drop every connection and remove `driver/` (the agent created all of it).
     pub fn close(mut self) -> Result<(), StageError> {
         self.shared.shutdown.store(true, Ordering::SeqCst);
-        // A throwaway connection wakes the blocking accept so it observes the shutdown flag.
-        drop(UnixStream::connect(&self.socket));
         if let Some(accept) = self.accept.take() {
             accept
                 .join()
@@ -210,22 +222,57 @@ fn lock<T>(mutex: &Mutex<T>) -> Result<std::sync::MutexGuard<'_, T>, StageError>
 }
 
 fn accept_loop(shared: &Arc<Shared>, listener: &UnixListener) {
-    for stream in listener.incoming() {
-        if shared.shutdown.load(Ordering::SeqCst) {
-            break;
+    if listener.set_nonblocking(true).is_err() {
+        shared.accept_failed.store(true, Ordering::SeqCst);
+        drop(shared.journal.record("accept.failed", json!({})));
+        return;
+    }
+    while !shared.shutdown.load(Ordering::SeqCst) {
+        let mut fds = [PollFd::new(listener.as_fd(), PollFlags::POLLIN)];
+        match poll(&mut fds, PollTimeout::from(limits::ACCEPT_POLL_MS)) {
+            Ok(0) | Err(Errno::EINTR) => continue,
+            Ok(_) => {}
+            Err(_) => {
+                shared.accept_failed.store(true, Ordering::SeqCst);
+                drop(shared.journal.record("accept.failed", json!({})));
+                return;
+            }
         }
-        let Ok(stream) = stream else {
-            // Fail closed: a listener that cannot accept stops serving.
-            break;
+        let stream = match listener.accept() {
+            Ok((stream, _)) => stream,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => continue,
+            Err(_) => {
+                // Fail closed and visibly: the session is tainted and the journal says why.
+                shared.accept_failed.store(true, Ordering::SeqCst);
+                drop(shared.journal.record("accept.failed", json!({})));
+                return;
+            }
         };
+        if stream.set_nonblocking(false).is_err() {
+            continue;
+        }
         let conn_id = shared.next_conn.fetch_add(1, Ordering::SeqCst);
         let worker_shared = Arc::clone(shared);
         let worker = std::thread::spawn(move || serve(&worker_shared, stream, conn_id));
         match shared.workers.lock() {
             Ok(mut workers) => workers.push(worker),
-            Err(_) => break,
+            Err(_) => return,
         }
     }
+}
+
+impl Shared {
+    fn tainted(&self) -> bool {
+        self.accept_failed.load(Ordering::SeqCst) || self.journal.failed()
+    }
+}
+
+fn tainted_error() -> StageError {
+    StageError::new(
+        ErrorCode::SessionTainted,
+        Phase::Execute,
+        "the driver session is tainted (journal or listener failure)",
+    )
 }
 
 enum Session {
@@ -239,7 +286,7 @@ fn serve(shared: &Shared, stream: UnixStream, conn_id: u64) {
     drop(stream.shutdown(std::net::Shutdown::Both));
     let failure = outcome.err().or_else(|| released.err());
     if let Some(error) = failure {
-        // Best effort: the journal itself may be what failed, and the connection is closed.
+        // If this write fails the journal's failed flag taints the session, so it is not silent.
         drop(shared.journal.record(
             "conn.error",
             json!({"conn_id": conn_id, "code": error.code.as_str()}),
@@ -270,6 +317,9 @@ fn serve_connection(shared: &Shared, stream: &UnixStream, conn_id: u64) -> Resul
         )?;
         return send_error(shared, &mut writer, None, 1, &denied());
     }
+    if shared.tainted() {
+        return send_error(shared, &mut writer, None, 1, &tainted_error());
+    }
     let mut reader = BufReader::new(stream);
     let mut line = Vec::new();
     let mut session = Session::AwaitHello;
@@ -299,6 +349,8 @@ fn serve_connection(shared: &Shared, stream: &UnixStream, conn_id: u64) -> Resul
             Ok(request) => request,
             Err(EnvelopeError { id, error }) => {
                 send_error(shared, &mut writer, id.as_deref(), 1, &error)?;
+                // Deviation from §1.2 (recorded in §12): before `hello` an envelope fault closes
+                // the connection instead of keeping it; an unauthenticated peer gets no retries.
                 if matches!(session, Session::AwaitHello) {
                     return Ok(());
                 }
@@ -481,6 +533,9 @@ fn dispatch(
 ) -> Result<(), StageError> {
     let started = Instant::now();
     let version = request.v;
+    if shared.tainted() {
+        return send_error(shared, writer, Some(&request.id), version, &tainted_error());
+    }
     let outcome = match request.op.as_str() {
         "session.info" => wire::check_keys(&request.args, &[]).and_then(|()| {
             shared.journal.record(

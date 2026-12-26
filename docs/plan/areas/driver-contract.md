@@ -1071,7 +1071,7 @@ Each slice is one fast-forward merge, ≤ 600 changed lines (tests included), ga
 | # | Slice | Crates | Corpus | Risk |
 |---|---|---|---|---|
 | 1 | **Protocol + transport skeleton + shell E2E on a fake agent.** `stage-driver` crate: envelope, limits, capped framing with `Partial`, `hello`/version, driver token mint/verify with `ct_eq_32`, private dir/ready file, server core with `session.info`, CLI `session info --json`, `exec-spec` trampoline; `FakeDriverBackend`; a Linux test runs a trivial `#!/bin/sh` test through the engine shell path calling `$STAGE_DRIVER session info` and passes. Adds `driver.protocol_unsupported`. | stage-driver, stage-platform, stage-core, stage-engine, stage-testkit | 1–3, 5–10, 17, 19–21, 32, 33 | high **S** |
-| 2 | **Transport hardening.** `peer_cred` (uid+pid), `ProcessIdentity`, client server-verification, timeouts, cancel, backpressure, connection caps, mutation lane, `events.poll`, held-state registry + disconnect release, journal + redaction. | stage-driver, stage-platform, stage-engine | 4, 11–16, 18, 22, 23, 25, 26, 28, 29, 37 | high **S** |
+| 2 | **Transport hardening (includes the four blockers in §12).** `peer_cred` (uid+pid), `ProcessIdentity`, client server-verification, timeouts, cancel, backpressure, connection caps, mutation lane, `events.poll`, held-state registry + disconnect release, journal + redaction. | stage-driver, stage-platform, stage-engine | 4, 11–16, 18, 22, 23, 25, 26, 28, 29, 37 | high **S** |
 | 3 | **Engine integration.** Per-attempt policy file, `spawn_session_process`, agent verification + ledger kind, broker dir/socket/token + bidirectional channel, `run.close`, preflight, §5.3 classification (incl. uncorroborated 7/97/98 → `test.adapter_failed`), `DriverRecord` skeleton, reserved env-key plan check. Lab: agent up/close on Twin with `session.info` only (78). | stage-engine, staged, stage-core, stage-platform, stage-macos, stage-testkit | 27, 30, 31, 34–36, 42, 44, 54–57, 78 | high **S**, lab |
 | 4 | **Declared-capability enforcement + residue.** §4.0 checks in the agent dispatch and the broker, `policy.capability_undeclared`; `cleanup.residual_processes` in the Stagefile schema/validate/canonical/JSON Schema; residue scan, always-reap, verdict rules, `test.residual_processes`; stale-run reaping (§2.7). | stage-driver, stage-engine, staged, stage-core, stage-testkit | 24, 58–63, 70–76 | high **S** |
 | 5 | **macOS agent bootstrap.** `stage-driverd` crate (Rust + `objc2`): session/asid check, display descriptor, `coords.convert`, `capabilities.get`, `permissions.status`; signed `Stage Driver.app` packaging and install layout for `stage-driverd`/`stage-driver`; the generic sample app `examples/notes-app` (window, text field, button, crash/hang flags) used by later lab steps. Lab: descriptor, permission states, stable signing identity across reinstall. | stage-driverd, stage-driver, stage-install, examples | 45–47 | medium, lab |
@@ -1115,3 +1115,33 @@ Where the code differs from, or narrows, the text above:
 - Token minting takes an `Entropy` argument (`OsEntropy` in production); corpus 25 lands in slice 2.
 - Corpus 33's plan-time half (`config.manifest_path_escape`) was already enforced; only the run-time
   half needed new code.
+- **Deviation from §1.2:** before `hello`, an envelope-level fault (bad id, unknown key, missing
+  `args`…) closes the connection after its error frame instead of keeping it. An unauthenticated peer
+  gets no retries; after `hello` §1.2 applies unchanged.
+- **Same-uid swap window (R2):** `exec-spec` canonicalizes the test path, then `execve`s it. A process
+  of the target uid could swap a path component in between. That is inside R2's boundary (the test
+  itself runs as that account); the realpath checks stop engine errors, symlink escapes and other
+  uids, not a hostile same-uid process.
+- `exec-spec` also refuses an environment carrying a value equal to or containing the driver token,
+  and any `STAGE_DRIVER*` key outside `STAGE_DRIVER`, `STAGE_DRIVER_SOCK`, `STAGE_DRIVER_TOKEN_FILE`;
+  it reads the spec `O_NOFOLLOW`, regular files only, at most `exec_spec::MAX_SPEC_BYTES` (1 MiB).
+- The entropy device is `fstat`ed and must be a character device. The client checks the socket's
+  `{dev,ino,uid}` against `ready.json` and the negotiated protocol against its own offered range.
+- A failed journal write or an `accept` error taints the session: every later connection and request
+  gets `session.tainted`. Token copies are wiped where the types allow (the `hello` value and frame,
+  the token-file text, the redactor input). Uncontrolled copies: the redactor's own secret, serde_json
+  and `BufReader` buffers, kernel socket buffers, and the agent's `DriverToken` until drop.
+- The two `STAGE_DRIVER_*` env names are allowed only in `crates/stage-driver/src/main.rs`
+  (`STAGE_ENV_PATH_SCOPED`).
+
+### Slice 2/3 blockers from the slice 1 security review
+
+These MUST land before the first slice that spawns a real agent or installs the CLI (slice 3
+installs/spawns; slice 2 must land first):
+
+1. Client-side server verification before the token is sent: peer uid, pid and `ProcessIdentity`
+   against `ready.json` (§2.3 step 4); `ready.json` gains `start_identity`.
+2. The agent validates the policy file (§3.2, §2.2 step 1) before creating anything.
+3. Clients are not served until the broker channel is up (§2.2 step 8).
+4. Handshake and frame-read timeouts plus the `max_connections`/`max_queued_per_conn` caps: today each
+   connection is a thread with a buffer up to 2 MiB and nothing bounds the number or the wait.

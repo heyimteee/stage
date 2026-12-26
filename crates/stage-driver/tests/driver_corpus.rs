@@ -114,7 +114,11 @@ mod corpus {
     }
 
     fn connect(fx: &Fixture) -> Conn {
-        let stream = UnixStream::connect(fx.driver_dir.join("driver.sock")).unwrap();
+        connect_to(&fx.driver_dir.join("driver.sock"))
+    }
+
+    fn connect_to(sock: &Path) -> Conn {
+        let stream = UnixStream::connect(sock).unwrap();
         stream.set_read_timeout(Some(IO_TIMEOUT)).unwrap();
         stream.set_write_timeout(Some(IO_TIMEOUT)).unwrap();
         Conn {
@@ -417,10 +421,14 @@ mod corpus {
     }
 
     fn craft_driver_dir(root: &Path, name: &str) -> (PathBuf, PathBuf) {
+        use std::os::unix::fs::MetadataExt;
         let dir = root.join(name);
         private_dir(&dir);
+        // The socket file outlives the dropped listener, which is all the client inspects.
+        drop(std::os::unix::net::UnixListener::bind(dir.join("driver.sock")).unwrap());
+        let socket = fs::symlink_metadata(dir.join("driver.sock")).unwrap();
         let ready = json!({"schema_version":1,"run_id":RUN_ID,"protocol":{"min":1,"max":1},
-        "pid":1,"euid":euid(),"socket":{"dev":1,"ino":1}});
+            "pid":1,"euid":euid(),"socket":{"dev":socket.dev(),"ino":socket.ino()}});
         fs::write(dir.join("ready.json"), ready.to_string()).unwrap();
         fs::set_permissions(dir.join("ready.json"), fs::Permissions::from_mode(0o600)).unwrap();
         (dir.join("driver.sock"), dir.join("token"))
@@ -541,13 +549,25 @@ mod corpus {
         }
 
         fn run(&self, path: &Path, args: &[&[u8]]) -> (std::process::Output, u32) {
+            self.run_env(path, args, &[])
+        }
+
+        fn run_env(
+            &self,
+            path: &Path,
+            args: &[&[u8]],
+            extra_env: &[(&str, &str)],
+        ) -> (std::process::Output, u32) {
             let mut argv = vec![hex(path.as_os_str().as_encoded_bytes())];
             argv.extend(args.iter().map(|arg| hex(arg)));
             let pid_file = self.root.path().join("pid");
+            let mut env = json!({"OUT":self.workspace.join("out.bin"),"PATH":"/usr/bin:/bin"});
+            for (key, value) in extra_env {
+                env[*key] = json!(value);
+            }
             let spec = json!({"schema_version":1,"path":path,"argv_hex":argv,
             "cwd":self.workspace,"workspace":self.workspace,
-            "env":{"OUT":self.workspace.join("out.bin"),"PATH":"/usr/bin:/bin"},
-            "pid_file":pid_file});
+            "env":env,"pid_file":pid_file});
             let spec_path = self.root.path().join("spec.json");
             fs::write(&spec_path, spec.to_string()).unwrap();
             let child = std::process::Command::new(env!("CARGO_BIN_EXE_stage-driver"))
@@ -670,5 +690,104 @@ mod corpus {
             };
             assert!(refused, "{run} was not refused at plan time");
         }
+    }
+
+    #[test]
+    fn followup_02_client_refuses_a_socket_that_is_not_the_one_the_agent_bound() {
+        let fx = start_fixture();
+        let sock = fx.driver_dir.join("driver.sock");
+        fs::remove_file(&sock).unwrap();
+        let _impostor = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        assert!(denied(&sock, &fx.driver_dir.join("token")));
+    }
+
+    #[test]
+    fn followup_04_exec_spec_is_read_nofollow_and_size_capped() {
+        let fx = exec_fixture();
+        let ok = fx.script("ok.sh", "#!/bin/sh\nexit 0\n");
+        let (output, _) = fx.run(&ok, &[]);
+        assert!(output.status.success());
+        let real = fx.root.path().join("spec.json");
+        let link = fx.root.path().join("link.json");
+        symlink(&real, &link).unwrap();
+        let run_spec = |spec: &Path| {
+            std::process::Command::new(env!("CARGO_BIN_EXE_stage-driver"))
+                .arg("exec-spec")
+                .arg(spec)
+                .output()
+                .unwrap()
+        };
+        let output = run_spec(&link);
+        assert_eq!(ExecFixture::stderr_code(&output), "driver.invalid_argument");
+        let big = fx.root.path().join("big.json");
+        let padding =
+            vec![b' '; usize::try_from(stage_driver::exec_spec::MAX_SPEC_BYTES).unwrap() + 1];
+        fs::write(&big, padding).unwrap();
+        let output = run_spec(&big);
+        let error: Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert!(error["message"].as_str().unwrap().contains("exceeds"));
+    }
+
+    #[test]
+    fn followup_06_exec_spec_refuses_token_values_and_reserved_driver_keys() {
+        let fx = exec_fixture();
+        let ok = fx.script("ok.sh", "#!/bin/sh\nexit 0\n");
+        let token_file = fx.root.path().join("token");
+        write_token(&token_file, &token_text(), 0o600);
+        let token_path = token_file.to_str().unwrap();
+        let token = "ab".repeat(32);
+        let leak = fx.run_env(
+            &ok,
+            &[],
+            &[
+                ("STAGE_DRIVER_TOKEN_FILE", token_path),
+                ("LEAK", token.as_str()),
+            ],
+        );
+        assert_eq!(ExecFixture::stderr_code(&leak.0), "policy.guard_refused");
+        let reserved = fx.run_env(&ok, &[], &[("STAGE_DRIVER_EVIL", "1")]);
+        assert_eq!(
+            ExecFixture::stderr_code(&reserved.0),
+            "policy.guard_refused"
+        );
+        let allowed = fx.run_env(
+            &ok,
+            &[],
+            &[
+                ("STAGE_DRIVER", "/x"),
+                ("STAGE_DRIVER_SOCK", "/y"),
+                ("STAGE_DRIVER_TOKEN_FILE", token_path),
+            ],
+        );
+        assert!(allowed.0.status.success(), "{:?}", allowed.0);
+    }
+
+    #[test]
+    fn followup_07_a_failed_journal_taints_the_session() {
+        let root = short_temp_root().unwrap();
+        let run_root = root.path().join("run");
+        private_dir(&run_root);
+        fs::write(run_root.join("blocker"), "file").unwrap();
+        let mut cfg = config(&run_root);
+        cfg.journal_path = run_root.join("blocker/journal.ndjson");
+        let backend = Arc::new(FakeDriverBackend::new(display()));
+        let agent = Agent::start(cfg, backend, &OsEntropy).unwrap();
+        let token = fs::read_to_string(run_root.join("driver/token")).unwrap();
+        for attempt in 0..2 {
+            let mut conn = connect_to(&run_root.join("driver/driver.sock"));
+            conn.send_line(&hello(token.trim_end(), RUN_ID, 1, 1));
+            let reply = conn.frame().unwrap();
+            if attempt == 1 {
+                assert_eq!(error_code(&reply), "session.tainted");
+            }
+        }
+        agent.close().unwrap();
+    }
+
+    #[test]
+    fn followup_08_a_negotiated_protocol_outside_the_offer_is_refused() {
+        assert_eq!(stage_driver::client::accept_protocol(1, (1, 1)).unwrap(), 1);
+        assert!(stage_driver::client::accept_protocol(7, (1, 1)).is_err());
+        assert!(stage_driver::client::accept_protocol(0, (1, 3)).is_err());
     }
 }

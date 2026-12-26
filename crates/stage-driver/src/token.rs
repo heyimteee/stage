@@ -66,3 +66,11 @@ impl Drop for DriverToken {
         std::hint::black_box(&mut self.0);
     }
 }
+
+/// Overwrite a string's bytes before it is freed (best effort: the allocator and any earlier
+/// copies of the contents are outside this function's reach).
+pub fn wipe_string(text: String) {
+    let mut bytes = text.into_bytes();
+    bytes.fill(0);
+    std::hint::black_box(&bytes);
+}

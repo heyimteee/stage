@@ -21,6 +21,8 @@ pub const DEFAULT_FRAME_READ_TIMEOUT_MS: u64 = 5_000;
 pub const DEFAULT_WRITE_TIMEOUT_MS: u64 = 5_000;
 pub const DEFAULT_IDLE_TIMEOUT_MS: u64 = 300_000;
 pub const DEFAULT_OP_TIMEOUT_MS: u64 = 10_000;
+/// How often the accept loop re-checks for shutdown (internal, not a protocol value).
+pub const ACCEPT_POLL_MS: u16 = 100;
 pub const DEFAULT_POLL_MS: u64 = 100;
 pub const MIN_POLL_MS: u64 = 20;
 pub const MAX_POLL_MS: u64 = 2_000;
