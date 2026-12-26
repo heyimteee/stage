@@ -112,7 +112,12 @@ fn ensure_private_dir_class(path: &Path, class: DurableWriteClass) -> Result<(),
 /// Re-validate an existing private directory and its full ancestor chain without creating,
 /// chmodding or observing anything. Used immediately before security-sensitive binds/writes.
 pub fn verify_private_dir(path: &Path) -> Result<(), StageError> {
-    walk_private_dir(path, DurableWriteClass::Authoritative, false, None)
+    walk_private_dir(
+        path,
+        DurableWriteClass::Authoritative,
+        false,
+        FinalCheck::Owner(None),
+    )
 }
 
 #[cfg(unix)]
@@ -262,7 +267,17 @@ fn open_component_error(
 
 #[cfg(unix)]
 fn ensure_private_dir_inner(path: &Path, class: DurableWriteClass) -> Result<(), StageError> {
-    walk_private_dir(path, class, true, None)
+    walk_private_dir(path, class, true, FinalCheck::Owner(None))
+}
+
+/// How the last component of a walk is judged.
+#[cfg(unix)]
+#[derive(Clone, Copy)]
+enum FinalCheck {
+    /// A private 0700 directory owned by this uid (default: the effective uid).
+    Owner(Option<u32>),
+    /// Only the ancestor invariant: the path is the parent of something about to be created.
+    Ancestor,
 }
 
 #[cfg(unix)]
@@ -270,7 +285,7 @@ fn walk_private_dir(
     path: &Path,
     class: DurableWriteClass,
     create_missing: bool,
-    final_owner: Option<u32>,
+    final_check: FinalCheck,
 ) -> Result<(), StageError> {
     use nix::fcntl::OFlag;
     use nix::sys::stat::{mkdirat, Mode};
@@ -387,8 +402,12 @@ fn walk_private_dir(
         let metadata = child
             .metadata()
             .map_err(|error| private_dir_io(path, component, "stat directory", error))?;
-        if created || is_final {
-            validate_private_dir(path, component, &metadata, final_owner.unwrap_or(euid))?;
+        if created || (is_final && !matches!(final_check, FinalCheck::Ancestor)) {
+            let owner = match final_check {
+                FinalCheck::Owner(Some(uid)) => uid,
+                _ => euid,
+            };
+            validate_private_dir(path, component, &metadata, owner)?;
         } else {
             validate_private_ancestor(path, component, &metadata, euid)?;
         }
@@ -464,7 +483,7 @@ fn verify_checked_dir(path: &Path, expected_uid: u32) -> Result<(), StageError> 
             path,
             DurableWriteClass::Authoritative,
             false,
-            Some(expected_uid),
+            FinalCheck::Owner(Some(expected_uid)),
         )
     }
     #[cfg(not(unix))]
@@ -475,6 +494,27 @@ fn verify_checked_dir(path: &Path, expected_uid: u32) -> Result<(), StageError> 
         } else {
             Err(private_dir_violation(path, path, "is not a directory"))
         }
+    }
+}
+
+/// Check that `parent` is a real directory whose whole chain satisfies the ancestor invariant.
+fn verify_creatable_parent(parent: &Path) -> Result<(), StageError> {
+    #[cfg(unix)]
+    {
+        if parent.as_os_str().is_empty() {
+            return Ok(());
+        }
+        walk_private_dir(
+            parent,
+            DurableWriteClass::Authoritative,
+            false,
+            FinalCheck::Ancestor,
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = parent;
+        Ok(())
     }
 }
 
@@ -493,6 +533,9 @@ fn create_private_dir_checked_inner(
                     std::io::Error::new(std::io::ErrorKind::InvalidInput, "path has no parent"),
                 )
             })?;
+            // The ancestor invariant must hold before anything is created, exactly as on the
+            // existing-directory branch.
+            verify_creatable_parent(parent)?;
             match create(path) {
                 Ok(()) => {}
                 // Another process created it after our existence check: validate what it
