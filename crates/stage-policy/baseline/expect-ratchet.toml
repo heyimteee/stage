@@ -124,6 +124,11 @@ pattern = "expect-attribute"
 count = 1
 
 [[finding]]
+path = "crates/stage-platform/src/process.rs"
+pattern = "expect-attribute"
+count = 1
+
+[[finding]]
 path = "crates/stage-platform/src/rpc.rs"
 pattern = "expect-attribute"
 count = 2

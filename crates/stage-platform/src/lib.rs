@@ -1,4 +1,5 @@
-#![forbid(unsafe_code)]
+// Only macOS builds may contain FFI, and the policy confines it to `process::pidinfo`.
+#![cfg_attr(not(target_os = "macos"), forbid(unsafe_code))]
 
 pub mod approvals;
 pub mod config;

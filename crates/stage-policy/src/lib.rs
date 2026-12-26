@@ -664,13 +664,14 @@ fn brace_delta(line: &str) -> i32 {
     delta
 }
 
-fn cursor_module_ranges(text: &str) -> Vec<(usize, usize)> {
+fn module_ranges(text: &str, module: &str) -> Vec<(usize, usize)> {
+    let header = format!("mod {module}");
     let mut ranges = Vec::new();
     let mut first_line = None;
     let mut depth = 0i32;
     for (index, line) in text.lines().enumerate() {
         if first_line.is_none() {
-            if line.contains("mod cursor") && line.contains('{') {
+            if line.contains(&header) && line.contains('{') {
                 first_line = Some(index);
                 depth = brace_delta(line);
                 if depth <= 0 {
@@ -700,10 +701,11 @@ pub fn match_unsafe(path: &str, text: &str) -> Vec<String> {
     let Some(re) = static_regex(&RE_UNSAFE, r"\bunsafe\b") else {
         return invalid_regex();
     };
-    let allowed = if path == "crates/stage-input/src/main.rs" {
-        cursor_module_ranges(text)
-    } else {
-        Vec::new()
+    // The only `unsafe` allowed: one named FFI module in each of these files.
+    let allowed = match path {
+        "crates/stage-input/src/main.rs" => module_ranges(text, "cursor"),
+        "crates/stage-platform/src/process.rs" => module_ranges(text, "pidinfo"),
+        _ => Vec::new(),
     };
     let mut findings = Vec::new();
     for (index, line) in text.lines().enumerate() {
@@ -4306,7 +4308,7 @@ mod tests {
     }
 
     #[test]
-    fn unsafe_matches_only_outside_the_cursor_module() {
+    fn unsafe_matches_only_outside_the_allowlisted_ffi_modules() {
         assert_eq!(
             match_unsafe(
                 "crates/stage-core/src/lib.rs",
@@ -4324,6 +4326,27 @@ mod tests {
             match_unsafe(
                 "crates/stage-input/src/main.rs",
                 "mod cursor {\n    unsafe extern \"C\" { fn f(); }\n}\nmod other { fn g() { unsafe {} } }\n"
+            )
+            .len(),
+            1
+        );
+        assert!(match_unsafe(
+            "crates/stage-platform/src/process.rs",
+            "mod pidinfo {\n    pub fn f() { unsafe {} }\n}\n"
+        )
+        .is_empty());
+        assert_eq!(
+            match_unsafe(
+                "crates/stage-platform/src/process.rs",
+                "mod pidinfo {\n}\nfn g() { unsafe {} }\n"
+            )
+            .len(),
+            1
+        );
+        assert_eq!(
+            match_unsafe(
+                "crates/stage-platform/src/unix.rs",
+                "mod pidinfo {\n    fn f() { unsafe {} }\n}\n"
             )
             .len(),
             1

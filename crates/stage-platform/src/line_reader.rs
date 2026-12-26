@@ -72,6 +72,7 @@ mod tests {
         chunk: Vec<u8>,
         fetched: usize,
         consumed: usize,
+        pending: bool,
     }
 
     impl std::io::Read for Endless {
@@ -82,11 +83,16 @@ mod tests {
 
     impl BufRead for Endless {
         fn fill_buf(&mut self) -> Result<&[u8]> {
-            self.fetched += self.chunk.len();
+            // A real reader serves its buffer again until it is consumed; count each chunk once.
+            if !self.pending {
+                self.fetched += self.chunk.len();
+                self.pending = true;
+            }
             Ok(&self.chunk)
         }
         fn consume(&mut self, amount: usize) {
             self.consumed += amount;
+            self.pending = false;
         }
     }
 
@@ -98,6 +104,7 @@ mod tests {
             chunk: vec![b'a'; CHUNK],
             fetched: 0,
             consumed: 0,
+            pending: false,
         };
         let mut out = Vec::new();
         assert_eq!(

@@ -1189,5 +1189,18 @@ journal entries (the fact, never the text), `Agent::wait_idle`, and `target::sig
 state), 16, 28, 37 are tests of these. There is no input op in v1 yet; the held registry is
 exercised through the fake backend's `fake.hold`.
 
-Deferred: reimplementing `ProcessProbe::start_identity` and every start-identity reader on one
-`ProcessIdentity` (part B, after the #5 hardening merge).
+### Part B: one `ProcessIdentity`
+
+`stage_platform::process::ProcessIdentity` is the only definition of a process start identity:
+`linux:<boot id>:<starttime ticks>` (from `/proc/<pid>/stat`) or `macos:<sec>.<usec>` (from
+`proc_pidinfo(PROC_PIDTBSDINFO)` through `libc`, no `ps`). `ProcessProbe::start_identity` is
+implemented on it, so the engine ledger, the driver `ready.json` and `target::signal_if_current`
+all compare the same strings. The `unsafe` the macOS call needs lives in one module
+(`process::pidinfo`), allowlisted in the `unsafe-code` policy like the cursor module.
+
+Old ledger records carry `ps -o lstart=` text. That is not comparable exactly, so the rule is: a
+record whose identity is not in the new format is unverifiable and treated like an unknown identity
+(never equal to anything): it is not adopted as live and no signal is sent to its pid. They are not
+migrated; ledgers are per run, so the only affected case is an engine upgraded mid-run.
+`stage-macos`'s `parse_ps_sessions` reads the loginwindow start time as a session login epoch, not a
+process identity; it is unchanged (its replacement needs a Mac to verify).
