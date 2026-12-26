@@ -909,32 +909,96 @@ mod corpus {
         assert!(!run_root.join("driver").exists());
     }
 
+    /// Platform probes for the two process-wide checks below; each fails the test when it
+    /// cannot run, so a check never silently passes.
+    mod probe {
+        #[cfg(target_os = "linux")]
+        pub fn inet_socket_count(pid: u32) -> usize {
+            let mut inodes = std::collections::BTreeSet::new();
+            for entry in std::fs::read_dir(format!("/proc/{pid}/fd")).unwrap() {
+                let target = std::fs::read_link(entry.unwrap().path());
+                if let Some(inode) = target
+                    .ok()
+                    .and_then(|t| t.to_str().map(str::to_owned))
+                    .and_then(|t| {
+                        t.strip_prefix("socket:[")
+                            .map(|r| r.trim_end_matches(']').to_owned())
+                    })
+                {
+                    inodes.insert(inode);
+                }
+            }
+            assert!(!inodes.is_empty(), "the probe saw no sockets at all");
+            let mut inet = 0;
+            for table in ["tcp", "tcp6", "udp", "udp6"] {
+                let text = std::fs::read_to_string(format!("/proc/{pid}/net/{table}")).unwrap();
+                for row in text.lines().skip(1) {
+                    let inode = row.split_whitespace().nth(9).unwrap();
+                    if inodes.contains(inode) {
+                        inet += 1;
+                    }
+                }
+            }
+            inet
+        }
+
+        #[cfg(target_os = "macos")]
+        pub fn inet_socket_count(pid: u32) -> usize {
+            let output = std::process::Command::new("/usr/sbin/lsof")
+                .args(["-nP", "-a", "-p", &pid.to_string(), "-i"])
+                .env("LC_ALL", "C")
+                .output()
+                .expect("lsof could not be run");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            // lsof exits 1 with no output when nothing matches; any other failure is a failure.
+            match output.status.code() {
+                Some(0) => String::from_utf8_lossy(&output.stdout)
+                    .lines()
+                    .skip(1)
+                    .count(),
+                Some(1) if output.stdout.is_empty() && stderr.is_empty() => 0,
+                code => panic!("lsof failed ({code:?}): {stderr}"),
+            }
+        }
+
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        pub fn inet_socket_count(_pid: u32) -> usize {
+            panic!("no inet-socket probe for this OS");
+        }
+
+        #[cfg(target_os = "linux")]
+        pub fn all_process_cmdlines() -> String {
+            let mut all = String::new();
+            for entry in std::fs::read_dir("/proc").unwrap().flatten() {
+                if let Ok(cmdline) = std::fs::read(entry.path().join("cmdline")) {
+                    all.push_str(&String::from_utf8_lossy(&cmdline));
+                }
+            }
+            all
+        }
+
+        #[cfg(target_os = "macos")]
+        pub fn all_process_cmdlines() -> String {
+            let output = std::process::Command::new("/bin/ps")
+                .args(["-axww", "-o", "command="])
+                .env("LC_ALL", "C")
+                .output()
+                .expect("ps could not be run");
+            assert!(output.status.success(), "ps failed: {:?}", output.status);
+            String::from_utf8_lossy(&output.stdout).into_owned()
+        }
+
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        pub fn all_process_cmdlines() -> String {
+            panic!("no process-list probe for this OS");
+        }
+    }
+
     #[test]
     fn corpus_26_the_agent_opens_no_inet_socket() {
         let fx = start_fixture();
         let _conn = ready(&fx);
-        let mut inodes = std::collections::BTreeSet::new();
-        for entry in fs::read_dir("/proc/self/fd").unwrap() {
-            let target = fs::read_link(entry.unwrap().path());
-            if let Some(inode) = target
-                .ok()
-                .and_then(|t| t.to_str().map(str::to_owned))
-                .and_then(|t| {
-                    t.strip_prefix("socket:[")
-                        .map(|r| r.trim_end_matches(']').to_owned())
-                })
-            {
-                inodes.insert(inode);
-            }
-        }
-        assert!(!inodes.is_empty());
-        for table in ["tcp", "tcp6", "udp", "udp6"] {
-            let text = fs::read_to_string(format!("/proc/self/net/{table}")).unwrap();
-            for row in text.lines().skip(1) {
-                let inode = row.split_whitespace().nth(9).unwrap();
-                assert!(!inodes.contains(inode), "inet socket {inode} in {table}");
-            }
-        }
+        assert_eq!(probe::inet_socket_count(std::process::id()), 0);
     }
 
     #[test]
@@ -950,11 +1014,7 @@ mod corpus {
         assert_eq!(again.frame().unwrap()["ok"], true);
         let mut leaked = second.journal_text();
         leaked.push_str(&first.journal_text());
-        for entry in fs::read_dir("/proc").unwrap().flatten() {
-            if let Ok(cmdline) = fs::read(entry.path().join("cmdline")) {
-                leaked.push_str(&String::from_utf8_lossy(&cmdline));
-            }
-        }
+        leaked.push_str(&probe::all_process_cmdlines());
         assert!(!leaked.contains(&old_token));
         assert!(!leaked.contains(&second.token()));
     }
