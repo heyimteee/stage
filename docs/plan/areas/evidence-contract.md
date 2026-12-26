@@ -244,12 +244,14 @@ names or raw tool output.
   proceeds. `raw_status_sha256` hashes the normalized probe output (Area 09 §4.5: raw `csrutil`
   text is never stored).
 - `host_key` stays an opaque locally generated id (`stage-macos/src/probe.rs:305`); it is a
-  **local-only** field: exports and doctor bundles replace `extensions.host_key.value` in
-  `fingerprint.json` with `"<HOST_KEY>"` (§5.1) **and** register the real value as an extra
-  literal needle so it is redacted wherever else it appears and is a verifier needle (§5.3).
-  Replacement happens **before** the second pass of the two-pass export, so the measured hash and
-  the written bytes agree. Import never reads the placeholder back as an observation (it is
-  rewritten to `{"state":"unprobed"}` in the imported copy: an imported bundle has no host key).
+  **local-only** field. Exports replace `extensions.host_key` in `fingerprint.json` with
+  `{"state":"unprobed"}` (an exported bundle has no installation id, and an importer never reads a
+  placeholder back as an observation), **and** register the real value as an extra redaction
+  literal (so it is scrubbed wherever else it appears) and as a verifier needle of class
+  `host_key` (§5.3). The replacement happens in the single export transform both passes of the
+  two-pass export run, so the measured hash and the written bytes agree. An `observed` host key
+  without a string value, or an unknown observation state, fails the export
+  (`harness.evidence_schema_invalid`): an unknown shape is never exported as "no host key".
 - Shadow consent: `consent_present`, `consent_chars_bucket`, `consent_sha256` salted with
   `run_id`; never the prose (Area 09 §4.5, Decision 2). The Twin v2 bundle has none of these.
 - Fingerprint equality across modes is *not* required; structure and file names are.
@@ -327,9 +329,11 @@ deleted**. `clean_trash` (`evidence_ops.rs:1921-1955`) today does `read_dir(root
 `remove_dir_all` on each entry with no lstat, so a `.trash -> /some/dir` symlink makes
 `doctor --fix` and prune delete the contents of an arbitrary directory; the entries are also
 removed via `store::remove_dir_all_if_exists` (`store.rs:1298-1302`), which calls
-`make_tree_writable` (chmod) on the target first. Fix: lstat `.trash`; per entry lstat and refuse
-a symlink entry (unlink the link itself only, never recurse through it); `remove_dir_all` runs on
-an `openat`-resolved directory under the root, never a path string re-resolved after the check.
+`make_tree_writable` (chmod) on the target first. Fix (S1, shipped): `lstat` `.trash`; validate
+**every** entry before deleting any; one symlink entry refuses the whole cleanup
+(`unsafe_control_path`, the entry stays in place, nothing is deleted, nothing is chmodded). A
+race between the `lstat` pass and the delete needs a same-uid attacker inside the 0700 root; the
+`openat`-relative delete that would close it is a recorded follow-up (R11), not a #11 blocker.
 Prune sequence per entry, inside the lock (intent+rename only; deletion outside, §4.4): (1) append the tombstone **intent** line
 `{type:"evidence.pruning", id, kind, bytes, reason, ts}` to `tombstones.jsonl` (fsync);
 (2) `rename` to `.trash/<kind>-<id>`; (3) recursive delete; (4) append the completion line
@@ -416,7 +420,7 @@ an overlap of `max_needle_len-1` bytes between chunks (carry state is O(needle),
 |---|---|---|
 | `known_secret` | `known_secrets` (per line) | literal, case-sensitive |
 | `home_path` | `home_paths` | literal, case-sensitive |
-| `account` | `users` (console, stage, names derived from home paths) | word-bounded, ASCII-case-insensitive — exactly the redactor's own `replace_word` rule (`redact.rs:385-420`, applied `:1158`) |
+| `account` | `users` (console, stage, names derived from home paths) | word-bounded, ASCII-case-insensitive — the redactor's own `replace_word` rule (`redact.rs:385-420`, applied `:1158`), implemented independently **on bytes** so binary entries need no UTF-8 decode; bytes ≥ 0x80 count as non-word (the gate errs towards reporting); only matches that end inside the *new* chunk count (a match wholly inside the carry was judged with its real context on the previous scan, so the result never depends on chunk geometry) |
 | `hostname` | `hosts` (`with_hostnames`) | word-bounded, ASCII-case-insensitive (`:1135`) |
 | `host_key` | the bundle's `fingerprint.extensions.host_key.value` (extra literal, §3.2) | literal |
 `literal_needles()` (`redact.rs:962-968`) covers only the first two classes and is **not** the
@@ -608,7 +612,7 @@ Secrets and redaction (inputs)
 10. `L` Account name appears *before* any home path in a streamed file: documented residual 1;
     export of a **seekable** bundle uses the two-pass discovered-name list (follow-up, case marked
     expected-fail until the follow-up lands; blocker bar says non-blocking).
-11. `L` `host_key` and other installation ids in `fingerprint.json`: exported as `<HOST_KEY>`.
+11. `L` `host_key` and other installation ids in `fingerprint.json`: exported as `{"state":"unprobed"}`.
 12. `L` Redactor construction with empty HOME/accounts: refused (`harness.evidence_redaction_
     failed`/`config`), never an identity-less redactor.
 13. `L` Redaction rule engine error mid-stream (inject failing rule via the compiled-rules seam):
@@ -758,7 +762,7 @@ Fault class (unknown must not become ok)
     scan) catches a name the sanitizer missed (inject via the path-map seam off) →
     `canary_detected` `entry:"<member-name>"`.
 65. `L` Export of a bundle whose `fingerprint.json` holds `host_key` `HK-cnry-1234`: uncompressed
-    `bundle/fingerprint.json` contains `<HOST_KEY>`; the literal `HK-cnry-1234` is absent from
+    `bundle/fingerprint.json` has `host_key.state == "unprobed"`; the literal `HK-cnry-1234` is absent from
     every uncompressed entry and name (scan by gunzip+untar in the test, **not** by grepping the
     gzip bytes); with the replacement disabled (fault seam off) the gate fails the export; account
     name, configured hostname, home path and known secret canaries each trip the gate the same way.
@@ -827,6 +831,7 @@ R8. **Residual 1 (account name before first home path)** remains for streaming e
 R9. **Source-grep no-bypass test (§5.2) is heuristic**; it will have false positives that need an
     allowlist, and it can be bypassed by a new module outside the listed paths. It guards the
     existing writers, not future ones; new writers need review.
+R11. **The `.trash` delete is path-based after an `lstat` pass** (S1). A same-uid attacker who can swap an entry inside the 0700 evidence root between the pass and the delete still wins; an `openat`-relative recursive delete closes it (follow-up in S2).
 R10. **Concurrency on network/odd filesystems** (flock semantics, rename atomicity) is assumed to
     be local APFS/ext4/tmpfs. The doctor `evidence.permissions` check does not verify the
     filesystem type.
