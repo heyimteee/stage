@@ -1039,6 +1039,48 @@ mod corpus {
             .count()
     }
 
+    /// Longest a test waits for the agent to reach a state it must reach. It is a failure bound,
+    /// not a pace: the wait ends the moment the journal shows the state, however slow the CPU.
+    const AGENT_PROGRESS_BOUND: Duration = Duration::from_secs(300);
+
+    fn wait_for_journal_count(fx: &Fixture, event: &str, count: usize) {
+        let started = std::time::Instant::now();
+        while journal_count(fx, event) < count {
+            assert!(
+                started.elapsed() < AGENT_PROGRESS_BOUND,
+                "the journal never showed {count} x {event}: {}",
+                fx.journal_text()
+            );
+            pause(Duration::from_millis(5));
+        }
+    }
+
+    /// Wait until the agent has charged more request memory than `before`: it has admitted a
+    /// further request, so everything the reader saw earlier on that connection is decided.
+    fn wait_for_high_water_above(fx: &Fixture, before: usize) {
+        let started = std::time::Instant::now();
+        while fx.agent.as_ref().unwrap().request_memory_high_water() <= before {
+            assert!(
+                started.elapsed() < AGENT_PROGRESS_BOUND,
+                "the agent never admitted another request: {}",
+                fx.journal_text()
+            );
+            pause(Duration::from_millis(5));
+        }
+    }
+
+    /// Timeouts that a held backend op and a slow client cannot trip: these tests hold the fake
+    /// gate closed and assert on queueing, not on any deadline.
+    fn patient_timeouts() -> stage_driver::limits::Timeouts {
+        stage_driver::limits::Timeouts {
+            frame_read_ms: 60_000,
+            write_ms: 60_000,
+            idle_ms: 3_600_000,
+            default_op_ms: limits::MAX_OP_TIMEOUT_MS,
+            ..stage_driver::limits::Timeouts::v1_defaults()
+        }
+    }
+
     fn info(id: &str) -> Value {
         json!({"v":1,"id":id,"op":"session.info","args":{}})
     }
@@ -1077,14 +1119,23 @@ mod corpus {
         fx.backend.close_gate();
         conn.send_line(&info("dup"));
         fx.backend.wait_entered(1);
+        let before = fx.agent.as_ref().unwrap().request_memory_high_water();
         conn.send_line(&info("dup"));
+        // Replies are in request order, so the conflict cannot be read while the first op is
+        // held. A request sent after it is charged only when admitted, which proves the reader
+        // has already judged the duplicate, with the first op still provably in flight.
+        conn.send_line(&info("probe"));
+        wait_for_high_water_above(&fx, before);
         fx.backend.open_gate();
         let first = conn.frame().unwrap();
-        assert_eq!(first["ok"], true);
         let second = conn.frame().unwrap();
+        let probe = conn.frame().unwrap();
+        assert_eq!(first["id"], "dup");
+        assert_eq!(first["ok"], true, "{first}");
+        assert_eq!(probe["ok"], true, "{probe}");
         assert_eq!(error_code(&second), "driver.conflict");
         assert_eq!(second["error"]["details"]["reason"], "duplicate_id");
-        assert_eq!(fx.backend.calls(), 1);
+        assert_eq!(fx.backend.calls(), 2);
     }
 
     #[test]
@@ -1149,9 +1200,14 @@ mod corpus {
         let cancel = |id: &str, target: &str| json!({"v":1,"id":id,"op":"cancel","args":{"target_id":target}});
         conn.send_line(&cancel("k1", "a3"));
         conn.send_line(&cancel("k2", "a1"));
-        fx.backend.open_gate();
         let mut frames = std::collections::BTreeMap::new();
-        for _ in 0..5 {
+        // Both cancels are answered while a1 is provably still held and a2/a3 still queued.
+        for _ in 0..2 {
+            let frame = conn.frame().unwrap();
+            frames.insert(frame["id"].as_str().unwrap().to_owned(), frame);
+        }
+        fx.backend.open_gate();
+        for _ in 0..3 {
             let frame = conn.frame().unwrap();
             frames.insert(frame["id"].as_str().unwrap().to_owned(), frame);
         }
@@ -1581,7 +1637,7 @@ mod corpus {
 
     #[test]
     fn review_05_queued_raw_bytes_are_capped_and_the_cap_is_advertised() {
-        let fx = start_fixture();
+        let fx = start_with(patient_timeouts());
         let mut hello_conn = connect(&fx);
         hello_conn.send_line(&hello(&fx.token(), RUN_ID, 1, 1));
         let advertised = hello_conn.frame().unwrap();
@@ -1606,20 +1662,8 @@ mod corpus {
             }
         });
         fx.backend.wait_entered(1);
-        // The agent journals `queue.full` before it stops reading; wait for that, bounded.
-        let mut seen = false;
-        for _ in 0..500 {
-            if journal_count(&fx, "queue.full") > 0 {
-                seen = true;
-                break;
-            }
-            pause(Duration::from_millis(20));
-        }
-        assert!(
-            seen,
-            "the agent never reported a full queue: {}",
-            fx.journal_text()
-        );
+        // The agent journals `queue.full` before it stops reading; wait for exactly that.
+        wait_for_journal_count(&fx, "queue.full", 1);
         fx.backend.open_gate();
         for index in 0..total {
             let reply = conn.frame().unwrap();
@@ -1840,7 +1884,7 @@ mod corpus {
 
     #[test]
     fn followup_total_request_memory_stays_under_the_documented_ceiling() {
-        let fx = start_fixture();
+        let fx = start_with(patient_timeouts());
         fx.backend.close_gate();
         let pad = "p".repeat(1024 * 1024);
         let mut conns: Vec<Conn> = (0..limits::MAX_CONNECTIONS).map(|_| ready(&fx)).collect();
@@ -1866,13 +1910,7 @@ mod corpus {
             })
             .collect();
         // Every connection fills its budget and the agent says so before the gate opens.
-        for _ in 0..1500 {
-            if journal_count(&fx, "queue.full") >= limits::MAX_CONNECTIONS {
-                break;
-            }
-            pause(Duration::from_millis(20));
-        }
-        assert!(journal_count(&fx, "queue.full") >= limits::MAX_CONNECTIONS);
+        wait_for_journal_count(&fx, "queue.full", limits::MAX_CONNECTIONS);
         let high = fx.agent.as_ref().unwrap().request_memory_high_water();
         fx.backend.open_gate();
         // Read every connection at once: a client that drains one while the others stall would
