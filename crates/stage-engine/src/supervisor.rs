@@ -715,8 +715,90 @@ fn capture_stream<R: Read>(
     Ok((output, truncated, total))
 }
 
-/// Gate for ledgered spawns: wait for the release byte, then exec with a closed stdin.
-const GATE_SCRIPT: &str = "IFS= read -r _ || exit 125; exec \"$@\" </dev/null";
+/// Gate for ledgered spawns. Positional arguments only (`"$@"`, never interpolated): `$1` is a
+/// per-attempt nonce, the rest is the exact argv. It waits for the release byte, then execs with
+/// stdin on /dev/null (the pre-gate configuration). If the exec itself fails, the EXIT trap prints
+/// `<nonce>:<status>` on stderr; the nonce is unknown to the program, so no program output can
+/// forge it and no program exit status is ever mistaken for an exec failure. `shopt -s execfail`
+/// makes bash fall through to `exit` (dash exits by itself); both run the trap.
+const GATE_SCRIPT: &str = "nonce=$1; shift; IFS= read -r _ || exit 125; \
+trap 'printf \"%s:%s\\n\" \"$nonce\" \"$?\" >&2' EXIT; \
+shopt -s execfail 2>/dev/null; exec \"$@\" </dev/null; exit $?";
+
+const EXEC_RETRY_ATTEMPTS: u32 = 20;
+
+fn exec_nonce() -> Result<String, StageError> {
+    let mut bytes = [0_u8; 16];
+    File::open("/dev/urandom")
+        .and_then(|mut file| file.read_exact(&mut bytes))
+        .map_err(|error| command_error(format!("read exec gate nonce: {error}")))?;
+    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+/// The status the gate reported for a failed exec, if the captured stderr carries this
+/// attempt's nonce line.
+fn exec_failure_status(stderr: &[u8], nonce: &str) -> Option<i32> {
+    let text = String::from_utf8_lossy(stderr);
+    let prefix = format!("{nonce}:");
+    text.lines()
+        .rev()
+        .find_map(|line| line.strip_prefix(&prefix))
+        .and_then(|status| status.trim().parse().ok())
+}
+
+fn check_executable(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let metadata = fs::metadata(path)?;
+    if !metadata.is_file() || metadata.permissions().mode() & 0o111 == 0 {
+        return Err(std::io::Error::from_raw_os_error(13));
+    }
+    Ok(())
+}
+
+/// Resolve and validate the program the way `execvp` would (relative paths against the child's
+/// cwd; bare names through the child's PATH, else the parent's). Errors carry the same OS error
+/// a direct spawn reports: ENOENT for missing, EACCES for a directory or non-executable file.
+fn resolve_program(
+    program: &str,
+    cwd: Option<&Path>,
+    env: &std::collections::BTreeMap<String, String>,
+) -> std::io::Result<PathBuf> {
+    let anchored = |path: &Path| match cwd {
+        Some(dir) if path.is_relative() => dir.join(path),
+        _ => path.to_path_buf(),
+    };
+    if program.contains('/') {
+        let candidate = PathBuf::from(program);
+        check_executable(&anchored(&candidate))?;
+        return Ok(candidate);
+    }
+    let search = env
+        .get("PATH")
+        .cloned()
+        .or_else(|| std::env::var("PATH").ok())
+        .unwrap_or_default();
+    let mut denied = false;
+    for dir in search.split(':') {
+        let dir = if dir.is_empty() { "." } else { dir };
+        let candidate = Path::new(dir).join(program);
+        match check_executable(&anchored(&candidate)) {
+            Ok(()) => return Ok(candidate),
+            Err(error) if error.raw_os_error() == Some(13) => denied = true,
+            Err(_) => {}
+        }
+    }
+    Err(std::io::Error::from_raw_os_error(if denied {
+        13
+    } else {
+        2
+    }))
+}
+
+enum Attempt {
+    Done(ProcessResult),
+    /// The gate reported that the exec itself failed with this shell status (126/127).
+    ExecFailed(i32),
+}
 
 fn argv_hash(argv: &[String]) -> String {
     let mut hasher = Sha256::new();
@@ -741,17 +823,91 @@ impl ProcessSupervisor for LocalSupervisor {
         spec: &ProcessSpec,
         cancel: &dyn Fn() -> bool,
     ) -> Result<ProcessResult, StageError> {
+        let Some((program, _)) = spec.argv.split_first() else {
+            return Err(command_error("process argv must not be empty"));
+        };
+        let hashed_argv = argv_hash(&spec.argv);
+        if let Some(config) = &spec.ledger {
+            let intent = ProcessLedgerRecord {
+                schema_version: PROCESS_LEDGER_SCHEMA_VERSION,
+                ts_unix: now_unix(),
+                event: String::from("intent"),
+                kind: config.kind,
+                pid: 0,
+                pgid: 0,
+                start_identity: None,
+                argv_hash: hashed_argv,
+                owner_op: config.owner_op.clone(),
+                stage: config.stage.clone(),
+                run_id: config.run_id.clone(),
+                outcome: Some(String::from("pending")),
+            };
+            ProcessLedger::new(&config.path).append(&intent)?;
+        }
+        let spawn_error =
+            |error: std::io::Error| command_error(format!("spawn process '{program}': {error}"));
+        let mut attempt = 0;
+        loop {
+            if spec.ledger.is_some() {
+                resolve_program(program, spec.cwd.as_deref(), &spec.env).map_err(spawn_error)?;
+            }
+            match self.run_attempt(spec, cancel)? {
+                Attempt::Done(result) => return Ok(result),
+                Attempt::ExecFailed(127) => {
+                    return Err(spawn_error(std::io::Error::from_raw_os_error(2)));
+                }
+                Attempt::ExecFailed(status) => {
+                    attempt += 1;
+                    // Validation passed, so a 126 is the residual busy/changed-file case: the same
+                    // bounded retry the direct spawn had for ETXTBSY.
+                    if status != 126 {
+                        return Err(command_error(format!(
+                            "spawn process '{program}': exec failed (status {status})"
+                        )));
+                    }
+                    if attempt >= EXEC_RETRY_ATTEMPTS {
+                        return Err(command_error(format!(
+                            "spawn process '{program}': executable remained busy"
+                        )));
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        }
+    }
+}
+
+impl LocalSupervisor {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "process grace-period polling and ETXTBSY retry backoff"
+    )]
+    fn run_attempt(
+        &self,
+        spec: &ProcessSpec,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<Attempt, StageError> {
         let Some((program, args)) = spec.argv.split_first() else {
             return Err(command_error("process argv must not be empty"));
         };
+        let nonce = exec_nonce()?;
         // A ledgered process starts behind a gate: `sh` blocks reading its stdin and execs the
         // real program only once the parent has durably written the `started` record. If the
         // parent dies first the pipe reaches EOF and the shell exits, so no ledgered program can
         // ever run without a ledger record (area 04: written before execution).
         let gated = spec.ledger.is_some();
         let mut command = if gated {
+            // With PATH in the child env the shell searches exactly as a direct spawn would;
+            // without it the parent's PATH was used, so hand over the resolved path.
+            let exec_program = if spec.env.contains_key("PATH") || program.contains('/') {
+                PathBuf::from(program)
+            } else {
+                resolve_program(program, spec.cwd.as_deref(), &spec.env)
+                    .map_err(|error| command_error(format!("spawn process '{program}': {error}")))?
+            };
             let mut gate = Command::new("/bin/sh");
-            gate.args(["-c", GATE_SCRIPT, "stage-gate", program])
+            gate.args(["-c", GATE_SCRIPT, "stage-gate", &nonce])
+                .arg(exec_program)
                 .args(args);
             gate
         } else {
@@ -778,24 +934,6 @@ impl ProcessSupervisor for LocalSupervisor {
         let started = Instant::now();
         let started_at = now_unix();
         let hashed_argv = argv_hash(&spec.argv);
-        if let Some(config) = &spec.ledger {
-            let ledger = ProcessLedger::new(&config.path);
-            let intent = ProcessLedgerRecord {
-                schema_version: PROCESS_LEDGER_SCHEMA_VERSION,
-                ts_unix: started_at,
-                event: String::from("intent"),
-                kind: config.kind,
-                pid: 0,
-                pgid: 0,
-                start_identity: None,
-                argv_hash: hashed_argv.clone(),
-                owner_op: config.owner_op.clone(),
-                stage: config.stage.clone(),
-                run_id: config.run_id.clone(),
-                outcome: Some(String::from("pending")),
-            };
-            ledger.append(&intent)?;
-        }
         let mut spawned: Option<Child> = None;
         for attempt in 0..20 {
             match command.spawn() {
@@ -918,10 +1056,19 @@ impl ProcessSupervisor for LocalSupervisor {
             .join()
             .map_err(|_| command_error("stderr capture thread panicked"))?
             .map_err(|error| command_error(format!("capture stderr: {error}")))?;
-        write_output(&spec.stdout_path, &joined_stdout.0)?;
-        write_output(&spec.stderr_path, &joined_stderr.0)?;
+        let exec_failure = if gated {
+            exec_failure_status(&joined_stderr.0, &nonce)
+        } else {
+            None
+        };
+        if exec_failure.is_none() {
+            write_output(&spec.stdout_path, &joined_stdout.0)?;
+            write_output(&spec.stderr_path, &joined_stderr.0)?;
+        }
         let (exit_code, signal) = status_parts(&status);
-        let outcome = if timed_out {
+        let outcome = if exec_failure.is_some() {
+            String::from("exec_failed")
+        } else if timed_out {
             String::from("timeout")
         } else if cancelled {
             String::from("cancelled")
@@ -948,7 +1095,10 @@ impl ProcessSupervisor for LocalSupervisor {
             };
             ledger.append(&record)?;
         }
-        Ok(ProcessResult {
+        if let Some(status) = exec_failure {
+            return Ok(Attempt::ExecFailed(status));
+        }
+        Ok(Attempt::Done(ProcessResult {
             exit_code,
             signal,
             timed_out,
@@ -959,7 +1109,7 @@ impl ProcessSupervisor for LocalSupervisor {
             stdout_total_bytes: joined_stdout.2,
             stderr_total_bytes: joined_stderr.2,
             residual_group_killed,
-        })
+        }))
     }
 }
 

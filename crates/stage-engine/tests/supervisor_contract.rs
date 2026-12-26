@@ -360,3 +360,191 @@ fn ledgered_process_never_runs_before_its_started_record_is_durable() {
         );
     }
 }
+
+mod gate_parity {
+    //! A ledgered spawn goes through the start gate; nothing the program or the caller can
+    //! observe may differ from a direct (unledgered) spawn.
+    use super::*;
+    use stage_core::error::StageError;
+    use stage_engine::supervisor::{ProcessKind, ProcessLedgerConfig, ProcessResult};
+
+    fn spec_for(
+        root: &Path,
+        argv: Vec<String>,
+        ledgered: bool,
+        env: BTreeMap<String, String>,
+    ) -> ProcessSpec {
+        ProcessSpec {
+            argv,
+            cwd: Some(root.to_path_buf()),
+            env,
+            timeout_ms: 10_000,
+            kill_grace_ms: 100,
+            stdout_path: root.join("gate.stdout"),
+            stderr_path: root.join("gate.stderr"),
+            ledger: ledgered.then(|| ProcessLedgerConfig {
+                path: root.join("gate-processes.jsonl"),
+                owner_op: String::from("op-1"),
+                stage: String::from("demo"),
+                run_id: String::from("run-gate"),
+                kind: ProcessKind::Job,
+            }),
+        }
+    }
+
+    fn run_both(
+        root: &Path,
+        argv: Vec<String>,
+    ) -> (
+        Result<ProcessResult, StageError>,
+        Result<ProcessResult, StageError>,
+    ) {
+        let supervisor = LocalSupervisor::new();
+        let direct = supervisor.run(
+            &spec_for(root, argv.clone(), false, BTreeMap::new()),
+            &|| false,
+        );
+        let gated = supervisor.run(&spec_for(root, argv, true, BTreeMap::new()), &|| false);
+        (direct, gated)
+    }
+
+    fn assert_same_spawn_error(root: &Path, argv: Vec<String>) {
+        let (direct, gated) = run_both(root, argv);
+        let direct = direct.unwrap_err();
+        let gated = gated.expect_err("gated spawn must fail like a direct spawn");
+        assert_eq!(gated.code, direct.code);
+        assert_eq!(gated.message, direct.message);
+        assert_eq!(gated.phase, direct.phase);
+    }
+
+    #[test]
+    fn missing_program_is_the_same_typed_spawn_error() {
+        let root = temp_root("gate-missing");
+        assert_same_spawn_error(
+            &root,
+            vec![root.join("nope").to_string_lossy().into_owned()],
+        );
+        assert_same_spawn_error(&root, vec![String::from("stage-no-such-program-xyz")]);
+    }
+
+    #[test]
+    fn non_executable_and_directory_programs_are_the_same_typed_spawn_error() {
+        let root = temp_root("gate-nonexec");
+        let plain = root.join("plain");
+        fs::write(&plain, "#!/bin/sh\n").unwrap();
+        assert_same_spawn_error(&root, vec![plain.to_string_lossy().into_owned()]);
+        let dir = root.join("adir");
+        fs::create_dir(&dir).unwrap();
+        assert_same_spawn_error(&root, vec![dir.to_string_lossy().into_owned()]);
+    }
+
+    #[test]
+    fn exec_failing_after_validation_is_the_same_typed_spawn_error_not_an_exit_status() {
+        // Validation passes (regular, executable) but the kernel cannot exec it: the shebang
+        // names an interpreter that does not exist.
+        let root = temp_root("gate-race");
+        let script = root.join("badinterp");
+        fs::write(&script, "#!/nonexistent/interpreter\n").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_same_spawn_error(&root, vec![script.to_string_lossy().into_owned()]);
+    }
+
+    #[test]
+    fn a_program_exiting_126_or_127_is_a_result_never_a_spawn_error() {
+        let root = temp_root("gate-exit-codes");
+        for code in [125, 126, 127] {
+            let script = write_script(
+                &root,
+                &format!("exit{code}.sh"),
+                &format!("#!/bin/sh\nexit {code}\n"),
+            );
+            let (direct, gated) = run_both(&root, vec![script.to_string_lossy().into_owned()]);
+            assert_eq!(direct.unwrap().exit_code, Some(code));
+            assert_eq!(gated.unwrap().exit_code, Some(code));
+        }
+    }
+
+    #[test]
+    fn etxtbsy_is_retried_within_the_same_bounds() {
+        let root = temp_root("gate-busy");
+        let script = write_script(&root, "busy.sh", "#!/bin/sh\nexit 0\n");
+        let supervisor = LocalSupervisor::new();
+        // Held open for writing: exec fails with ETXTBSY until the writer is dropped.
+        let writer = fs::OpenOptions::new().append(true).open(&script).unwrap();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            drop(writer);
+        });
+        let spec = spec_for(
+            &root,
+            vec![script.to_string_lossy().into_owned()],
+            true,
+            BTreeMap::new(),
+        );
+        let result = supervisor
+            .run(&spec, &|| false)
+            .expect("retry outlasts a short writer");
+        assert_eq!(result.exit_code, Some(0));
+        releaser.join().unwrap();
+
+        // A writer that outlives the bounded retries ends in the busy error.
+        let writer = fs::OpenOptions::new().append(true).open(&script).unwrap();
+        let error = supervisor.run(&spec, &|| false).unwrap_err();
+        drop(writer);
+        assert!(error.message.contains("busy"), "{error:?}");
+    }
+
+    #[test]
+    fn argv_env_cwd_stdin_and_fds_are_byte_identical_with_and_without_the_gate() {
+        let root = temp_root("gate-parity");
+        let probe = write_script(
+            &root,
+            "probe.sh",
+            "#!/bin/sh\n\
+             out=$1; shift\n\
+             { printf '%s\\0' \"$0\" \"$@\"; pwd; env | sort; \
+               if IFS= read -r _l; then echo STDIN-DATA; else echo STDIN-EOF; fi; \
+               ls /proc/self/fd | sort -n | tr '\\n' ' '; } > \"$out\" 2>&1\n",
+        );
+        let args: Vec<&str> = vec![
+            "plain",
+            "with space",
+            "quo\"te'd",
+            "dollar $HOME `x` $(y)",
+            "new\nline",
+            "-n",
+            "--",
+            "-e",
+            "",
+            "back\\slash",
+            "*glob*",
+        ];
+        let mut env = BTreeMap::new();
+        env.insert(String::from("PATH"), String::from("/usr/bin:/bin"));
+        env.insert(String::from("STAGE_PARITY"), String::from("a b\nc"));
+        let supervisor = LocalSupervisor::new();
+        let mut captured = Vec::new();
+        for ledgered in [false, true] {
+            let out = root.join(format!("out-{ledgered}"));
+            let mut argv = vec![
+                probe.to_string_lossy().into_owned(),
+                out.to_string_lossy().into_owned(),
+            ];
+            argv.extend(args.iter().map(|arg| (*arg).to_owned()));
+            let result = supervisor
+                .run(&spec_for(&root, argv, ledgered, env.clone()), &|| false)
+                .unwrap();
+            assert_eq!(result.exit_code, Some(0));
+            captured.push(fs::read(&out).unwrap());
+        }
+        let text = String::from_utf8_lossy(&captured[0]).into_owned();
+        assert!(text.contains("STDIN-EOF"), "stdin must be null: {text}");
+        assert_eq!(
+            captured[0],
+            captured[1],
+            "the gate changed what the program observes:\n{}\n---\n{}",
+            String::from_utf8_lossy(&captured[0]),
+            String::from_utf8_lossy(&captured[1])
+        );
+    }
+}
