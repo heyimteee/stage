@@ -121,6 +121,14 @@ fn accept_with_read_timeout(
 
 /// `ioreg -n Root -d1 -a` shape: a plist array holding the root entry with `IOConsoleUsers`.
 fn ioreg_sessions(sessions: &[(&str, u32, bool)]) -> String {
+    let rendered: Vec<(&str, String, bool)> = sessions
+        .iter()
+        .map(|(name, uid, on)| (*name, uid.to_string(), *on))
+        .collect();
+    ioreg_sessions_raw(&rendered)
+}
+
+fn ioreg_sessions_raw(sessions: &[(&str, String, bool)]) -> String {
     let mut body = String::new();
     for (name, uid, on_console) in sessions {
         body.push_str(&format!(
@@ -170,9 +178,9 @@ fn fixture_runner(panel: &str, id_output: &str, console_uid: &str) -> FakeRunner
         )
         .on_owned(
             &stage_macos::console_sessions_probe_argv(),
-            CommandOutput::succeed(ioreg_sessions(&[(
+            CommandOutput::succeed(ioreg_sessions_raw(&[(
                 "consoleowner",
-                console_uid.parse().unwrap(),
+                console_uid.to_owned(),
                 true,
             )])),
         )

@@ -11,6 +11,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(target_os = "macos")]
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use stage_core::helper::{
@@ -29,6 +30,7 @@ fn binary() -> &'static str {
     env!("CARGO_BIN_EXE_stage-helper")
 }
 
+#[cfg(target_os = "macos")]
 fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -50,6 +52,7 @@ fn cleanup(root: &Path) {
     let _ = std::fs::remove_dir_all(root);
 }
 
+#[cfg(target_os = "macos")]
 fn shell_free_commands(value: &Value) -> Vec<Vec<String>> {
     value["commands"]
         .as_array()
@@ -66,6 +69,7 @@ fn shell_free_commands(value: &Value) -> Vec<Vec<String>> {
         .collect()
 }
 
+#[cfg(target_os = "macos")]
 fn assert_shell_free(commands: &[Vec<String>]) {
     assert!(!commands.is_empty());
     for argv in commands {
