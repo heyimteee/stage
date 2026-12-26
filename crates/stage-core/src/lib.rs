@@ -28,6 +28,7 @@ pub mod profile;
 pub mod redact;
 pub mod registry;
 pub mod shadow;
+pub mod shellquote;
 pub mod sip;
 pub mod stagefile;
 

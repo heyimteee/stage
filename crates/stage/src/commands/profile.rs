@@ -174,7 +174,7 @@ pub(crate) fn format_provision_plan(plan: &ProvisionPlan) -> String {
             helper.summary,
             helper.requires_approval,
             helper.approval_id.as_deref().unwrap_or("-"),
-            helper.argv.join(" ")
+            stage_core::shellquote::quote_argv(&helper.argv)
         ));
     }
     lines.join("\n")

@@ -211,7 +211,7 @@ fn run_approve(
             "dry_run": true,
             "digest": digest,
             "state_dir": config.helper_state_dir.display().to_string(),
-            "bootstrap_command": format!("sudo {} approve {}", config.installer_path.display(), digest),
+            "bootstrap_command": stage_core::shellquote::quote_argv(&["sudo", &config.installer_path.display().to_string(), "approve", &digest]),
             "nopasswd_sudoers": false,
             "requires_human_password": true,
             "root_required": true,
@@ -289,15 +289,19 @@ fn run(cli: &Cli) -> Result<Value, StageError> {
                     .as_ref()
                     .map(|path| path.display().to_string())
                     .unwrap_or_else(|| String::from("<install-config.json>"));
-                plan.bootstrap_command = format!(
-                    "sudo {} --config {} {}",
-                    current_exe.display(),
-                    config_path,
-                    verb.as_str()
-                );
+                plan.bootstrap_command = stage_core::shellquote::quote_argv(&[
+                    "sudo",
+                    &current_exe.display().to_string(),
+                    "--config",
+                    &config_path,
+                    verb.as_str(),
+                ]);
             } else {
-                plan.bootstrap_command =
-                    format!("sudo {} {}", config.installer_path.display(), verb.as_str());
+                plan.bootstrap_command = stage_core::shellquote::quote_argv(&[
+                    "sudo",
+                    &config.installer_path.display().to_string(),
+                    verb.as_str(),
+                ]);
             }
         }
         return serde_json::to_value(plan).map_err(|error| {

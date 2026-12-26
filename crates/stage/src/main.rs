@@ -2088,7 +2088,11 @@ fn real_main(cli: &Cli) -> Result<i32> {
                 let plan = plan_helper_op(helper_op, loaded_approval.as_ref(), now_unix)?;
                 let v = serde_json::to_value(&plan)?;
                 out(cli, &v, || {
-                    format!("{}\nargv: {}", plan.summary, plan.argv.join(" "))
+                    format!(
+                        "{}\nargv: {}",
+                        plan.summary,
+                        stage_core::shellquote::quote_argv(&plan.argv)
+                    )
                 });
                 Ok(0)
             }
