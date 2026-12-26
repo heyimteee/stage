@@ -1174,9 +1174,7 @@ mod corpus {
     #[test]
     fn corpus_13_the_connection_after_the_cap_is_refused_with_a_conflict() {
         let fx = start_fixture();
-        let held: Vec<Conn> = (0..limits::MAX_CONNECTIONS)
-            .map(|_| ready_patient(&fx))
-            .collect();
+        let held: Vec<Conn> = (0..limits::MAX_CONNECTIONS).map(|_| ready(&fx)).collect();
         let mut extra = connect(&fx);
         let reply = extra.frame().unwrap();
         assert_eq!(error_code(&reply), "driver.conflict");
@@ -1899,11 +1897,14 @@ mod corpus {
     }
 
     #[test]
-    fn followup_total_request_memory_stays_under_the_documented_ceiling() {
+    fn followup_matrix_covers_total_request_memory_under_the_documented_ceiling_on_every_connection(
+    ) {
         let fx = start_with(patient_timeouts());
         fx.backend.close_gate();
         let pad = "p".repeat(1024 * 1024);
-        let mut conns: Vec<Conn> = (0..limits::MAX_CONNECTIONS).map(|_| ready(&fx)).collect();
+        let mut conns: Vec<Conn> = (0..limits::MAX_CONNECTIONS)
+            .map(|_| ready_patient(&fx))
+            .collect();
         let senders: Vec<_> = conns
             .iter()
             .enumerate()
