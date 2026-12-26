@@ -993,12 +993,14 @@ fn stage_logout_uses_scoped_helper_channel_and_never_osascript() {
                 "unexpected channel action",
             ),
         };
+        // The fake session ends when the op executes, before the reply is visible: the
+        // client's post-logout probe can then never observe the old session on a slow host.
+        logged_out_channel.store(true, std::sync::atomic::Ordering::SeqCst);
         stream
             .write_all(serde_json::to_string(&response).unwrap().as_bytes())
             .unwrap();
         stream.write_all(b"\n").unwrap();
         stream.flush().unwrap();
-        logged_out_channel.store(true, std::sync::atomic::Ordering::SeqCst);
         request
     });
     let mut config =
