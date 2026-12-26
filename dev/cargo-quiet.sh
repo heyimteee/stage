@@ -32,6 +32,16 @@ busy() { # prints why the machine is busy; silent when idle
   fi
 }
 
+# One implementer cargo command at a time, machine-wide (several worktrees running cargo at once
+# reached load 10 on six cores). The script re-runs itself under `flock -o`, so the budget check
+# below happens while holding the lock; flock closes the lock fd before running the script, so
+# no build or test process ever holds it. STAGE_QUIET_LOCK overrides the lock path.
+if [ -z "${STAGE_QUIET_LOCKED:-}" ]; then
+  command -v flock >/dev/null 2>&1 || { echo "cargo-quiet: flock not found" >&2; exit 2; }
+  lock=${STAGE_QUIET_LOCK:-${XDG_RUNTIME_DIR:-/tmp}/stage-cargo-quiet.lock}
+  flock -n "$lock" true || echo "cargo-quiet: waiting for another implementer cargo command" >&2
+  exec flock -o "$lock" env STAGE_QUIET_LOCKED=1 bash "$0" "$@"
+fi
 while reason=$(busy) && [ -n "$reason" ]; do
   echo "cargo-quiet: waiting, $reason (next check in ${poll}s)" >&2
   sleep "$poll"
