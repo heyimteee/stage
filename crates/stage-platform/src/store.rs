@@ -112,7 +112,7 @@ fn ensure_private_dir_class(path: &Path, class: DurableWriteClass) -> Result<(),
 /// Re-validate an existing private directory and its full ancestor chain without creating,
 /// chmodding or observing anything. Used immediately before security-sensitive binds/writes.
 pub fn verify_private_dir(path: &Path) -> Result<(), StageError> {
-    walk_private_dir(path, DurableWriteClass::Authoritative, false)
+    walk_private_dir(path, DurableWriteClass::Authoritative, false, None)
 }
 
 #[cfg(unix)]
@@ -262,7 +262,7 @@ fn open_component_error(
 
 #[cfg(unix)]
 fn ensure_private_dir_inner(path: &Path, class: DurableWriteClass) -> Result<(), StageError> {
-    walk_private_dir(path, class, true)
+    walk_private_dir(path, class, true, None)
 }
 
 #[cfg(unix)]
@@ -270,6 +270,7 @@ fn walk_private_dir(
     path: &Path,
     class: DurableWriteClass,
     create_missing: bool,
+    final_owner: Option<u32>,
 ) -> Result<(), StageError> {
     use nix::fcntl::OFlag;
     use nix::sys::stat::{mkdirat, Mode};
@@ -387,7 +388,7 @@ fn walk_private_dir(
             .metadata()
             .map_err(|error| private_dir_io(path, component, "stat directory", error))?;
         if created || is_final {
-            validate_private_dir(path, component, &metadata, euid)?;
+            validate_private_dir(path, component, &metadata, final_owner.unwrap_or(euid))?;
         } else {
             validate_private_ancestor(path, component, &metadata, euid)?;
         }
@@ -453,41 +454,28 @@ pub fn create_private_dir_checked(path: &Path, expected_uid: u32) -> Result<(), 
     )
 }
 
-/// Check that an existing path is a real (non-symlink) directory with mode 0700 owned by
-/// `expected_uid`, without chmodding it.
-fn validate_existing_checked_dir(path: &Path, expected_uid: u32) -> Result<(), StageError> {
-    let metadata = std::fs::symlink_metadata(path)
-        .map_err(|error| io_error("stat private directory", error))?;
-    if metadata.file_type().is_symlink() || !metadata.is_dir() {
-        return Err(io_error(
-            "create checked private directory",
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("'{}' is not a real directory", path.display()),
-            ),
-        ));
-    }
+/// Validate an existing path through file descriptors: no-follow open of every component,
+/// fstat owner + private mode on the final directory, and the ancestor invariant on every
+/// ancestor. Never chmods.
+fn verify_checked_dir(path: &Path, expected_uid: u32) -> Result<(), StageError> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        if metadata.uid() != expected_uid || metadata.permissions().mode() & 0o777 != 0o700 {
-            return Err(io_error(
-                "checked private directory ownership/mode",
-                std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    format!(
-                        "'{}' must be mode 0700 owned by uid {expected_uid} (found {:o} uid {})",
-                        path.display(),
-                        metadata.permissions().mode() & 0o777,
-                        metadata.uid()
-                    ),
-                ),
-            ));
-        }
+        walk_private_dir(
+            path,
+            DurableWriteClass::Authoritative,
+            false,
+            Some(expected_uid),
+        )
     }
     #[cfg(not(unix))]
-    let _ = expected_uid;
-    Ok(())
+    {
+        let _ = expected_uid;
+        if path.is_dir() {
+            Ok(())
+        } else {
+            Err(private_dir_violation(path, path, "is not a directory"))
+        }
+    }
 }
 
 /// `create` is the directory-creation step; tests substitute one that loses a race.
@@ -497,7 +485,7 @@ fn create_private_dir_checked_inner(
     create: impl FnOnce(&Path) -> std::io::Result<()>,
 ) -> Result<(), StageError> {
     match std::fs::symlink_metadata(path) {
-        Ok(_) => validate_existing_checked_dir(path, expected_uid),
+        Ok(_) => verify_checked_dir(path, expected_uid),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             let parent = path.parent().ok_or_else(|| {
                 io_error(
@@ -510,7 +498,7 @@ fn create_private_dir_checked_inner(
                 // Another process created it after our existence check: validate what it
                 // made (no-follow, owner, mode) and carry on.
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                    return validate_existing_checked_dir(path, expected_uid);
+                    return verify_checked_dir(path, expected_uid);
                 }
                 Err(error) => return Err(io_error("create private directory", error)),
             }
