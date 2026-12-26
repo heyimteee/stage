@@ -28,6 +28,12 @@ fn write_script(root: &Path, name: &str, body: &str) -> PathBuf {
     path
 }
 
+fn supervisor() -> LocalSupervisor {
+    let gate =
+        stage_engine::spawn_gate::SpawnGate::new(env!("CARGO_BIN_EXE_stage-spawn-gate")).unwrap();
+    LocalSupervisor::new(gate)
+}
+
 fn alive(pid: u32) -> bool {
     use stage_engine::platform::ProcessProbe;
     stage_engine::platform::SystemProcessProbe.alive(pid)
@@ -44,7 +50,7 @@ fn local_supervisor_runs_argv_exactly_captures_exit_and_bounds_timeout() {
     );
     let pid_file = root.join("child.pid");
     let _ignored = fs::remove_file(&pid_file);
-    let supervisor = LocalSupervisor::new();
+    let supervisor = supervisor();
     let spec = ProcessSpec {
         argv: vec![
             script.to_string_lossy().into_owned(),
@@ -115,7 +121,7 @@ fn local_supervisor_cancel_kills_process_group_and_sets_cancelled() {
     script_body.push_str(&ready.to_string_lossy());
     script_body.push_str("\"\nexec sleep 30\n");
     let script = write_script(&root, "sleep.sh", &script_body);
-    let supervisor = LocalSupervisor::new();
+    let supervisor = supervisor();
     let spec = ProcessSpec {
         argv: vec![
             script.to_string_lossy().into_owned(),
@@ -147,7 +153,7 @@ fn local_supervisor_drains_background_survivors_on_normal_exit() {
         "background.sh",
         "#!/bin/sh\nsleep 30 &\necho $! > \"$1\"\nexit 0\n",
     );
-    let supervisor = LocalSupervisor::new();
+    let supervisor = supervisor();
     let spec = ProcessSpec {
         argv: vec![
             script.to_string_lossy().into_owned(),
@@ -184,7 +190,7 @@ fn local_supervisor_bounds_head_and_tail_log_capture_with_truncation_marker() {
         "loud.sh",
         "#!/bin/sh\nhead -c 6000000 /dev/zero | tr '\\0' 'x'\nhead -c 6000000 /dev/zero | tr '\\0' 'y' >&2\nexit 0\n",
     );
-    let supervisor = LocalSupervisor::new();
+    let supervisor = supervisor();
     let stdout_path = root.join("loud.stdout");
     let stderr_path = root.join("loud.stderr");
     let spec = ProcessSpec {
@@ -245,7 +251,7 @@ fn supervisor_records_prespawn_intent_then_confirms_started_identity() {
             kind: ProcessKind::Job,
         }),
     };
-    let result = LocalSupervisor::new().run(&spec, &|| false).unwrap();
+    let result = supervisor().run(&spec, &|| false).unwrap();
     assert_eq!(result.exit_code, Some(0));
     let entries = ProcessLedger::new(&ledger_path).read_all().unwrap();
     let events: Vec<&str> = entries.iter().map(|entry| entry.event.as_str()).collect();
@@ -293,7 +299,10 @@ fn supervisor_refuses_to_run_ledgered_process_without_start_identity() {
             kind: ProcessKind::Job,
         }),
     };
-    let supervisor = LocalSupervisor::with_probe(Arc::new(NoIdentity));
+    let supervisor = LocalSupervisor::with_probe(
+        Arc::new(NoIdentity),
+        stage_engine::spawn_gate::SpawnGate::new(env!("CARGO_BIN_EXE_stage-spawn-gate")).unwrap(),
+    );
     let error = supervisor.run(&spec, &|| false).unwrap_err();
     assert_eq!(error.code, stage_core::error::ErrorCode::HostCommandFailed);
     if let Ok(text) = fs::read_to_string(&pid_file) {
@@ -323,7 +332,7 @@ fn ledgered_process_never_runs_before_its_started_record_is_durable() {
         "snapshot.sh",
         "#!/bin/sh\ncat \"$1\" > \"$2\"\necho \"$$\" > \"$3\"\n",
     );
-    let supervisor = LocalSupervisor::new();
+    let supervisor = supervisor();
     for round in 0..12 {
         let snapshot = root.join(format!("ledger-at-start-{round}"));
         let pid_file = root.join(format!("pid-{round}"));
@@ -399,7 +408,7 @@ mod gate_parity {
         Result<ProcessResult, StageError>,
         Result<ProcessResult, StageError>,
     ) {
-        let supervisor = LocalSupervisor::new();
+        let supervisor = supervisor();
         let direct = supervisor.run(
             &spec_for(root, argv.clone(), false, BTreeMap::new()),
             &|| false,
@@ -457,7 +466,7 @@ mod gate_parity {
         write_script(&root, "-dash.sh", "#!/bin/sh\nexit 7\n");
         let mut env = BTreeMap::new();
         env.insert(String::from("PATH"), root.to_string_lossy().into_owned());
-        let supervisor = LocalSupervisor::new();
+        let supervisor = supervisor();
         for ledgered in [false, true] {
             let spec = spec_for(&root, vec![String::from("-dash.sh")], ledgered, env.clone());
             let result = supervisor.run(&spec, &|| false).unwrap();
@@ -484,7 +493,7 @@ mod gate_parity {
     fn etxtbsy_is_retried_within_the_same_bounds() {
         let root = temp_root("gate-busy");
         let script = write_script(&root, "busy.sh", "#!/bin/sh\nexit 0\n");
-        let supervisor = LocalSupervisor::new();
+        let supervisor = supervisor();
         // Held open for writing: exec fails with ETXTBSY until the writer is dropped.
         let writer = fs::OpenOptions::new().append(true).open(&script).unwrap();
         // The supervisor polls `cancel` while an attempt runs; once the ledger shows a failed
@@ -547,7 +556,7 @@ mod gate_parity {
         let mut env = BTreeMap::new();
         env.insert(String::from("PATH"), String::from("/usr/bin:/bin"));
         env.insert(String::from("STAGE_PARITY"), String::from("a b\nc"));
-        let supervisor = LocalSupervisor::new();
+        let supervisor = supervisor();
         let mut captured = Vec::new();
         for ledgered in [false, true] {
             let out = root.join(format!("out-{ledgered}"));
@@ -571,5 +580,76 @@ mod gate_parity {
             String::from_utf8_lossy(&captured[0]),
             String::from_utf8_lossy(&captured[1])
         );
+    }
+}
+
+mod spawn_gate_config {
+    use super::*;
+    use stage_core::error::ErrorCode;
+    use stage_engine::spawn_gate::SpawnGate;
+    use stage_engine::supervisor::{ProcessKind, ProcessLedgerConfig};
+
+    #[test]
+    fn the_gate_path_must_be_absolute_regular_and_executable() {
+        let root = temp_root("gate-config");
+        for (name, path) in [
+            ("relative", PathBuf::from("stage-spawn-gate")),
+            ("missing", root.join("absent")),
+            ("directory", root.to_path_buf()),
+            ("not executable", {
+                let plain = root.join("plain");
+                fs::write(&plain, "x").unwrap();
+                plain
+            }),
+        ] {
+            let error = SpawnGate::new(path).expect_err(name);
+            assert_eq!(error.code, ErrorCode::ConfigUsageInvalid, "{name}");
+        }
+        assert!(SpawnGate::new(env!("CARGO_BIN_EXE_stage-spawn-gate")).is_ok());
+    }
+
+    fn ledgered_spec(root: &Path) -> ProcessSpec {
+        ProcessSpec {
+            argv: vec![String::from("/usr/bin/true")],
+            cwd: Some(root.to_path_buf()),
+            env: BTreeMap::new(),
+            timeout_ms: 5_000,
+            kill_grace_ms: 100,
+            stdout_path: root.join("o.stdout"),
+            stderr_path: root.join("o.stderr"),
+            ledger: Some(ProcessLedgerConfig {
+                path: root.join("processes.jsonl"),
+                owner_op: String::from("op-1"),
+                stage: String::from("demo"),
+                run_id: String::from("run-1"),
+                kind: ProcessKind::Job,
+            }),
+        }
+    }
+
+    #[test]
+    fn a_binary_that_does_not_host_the_gate_never_runs_the_program() {
+        let root = temp_root("gate-wrong-host");
+        // `true` is executable but never acknowledges: the spawn is refused, not run ungated.
+        let wrong = LocalSupervisor::new(SpawnGate::new("/usr/bin/true").unwrap());
+        let error = wrong.run(&ledgered_spec(&root), &|| false).unwrap_err();
+        assert_eq!(error.code, ErrorCode::ConfigUsageInvalid, "{error:?}");
+        let ledger = fs::read_to_string(root.join("processes.jsonl")).unwrap_or_default();
+        assert!(!ledger.contains("\"started\""), "{ledger}");
+    }
+
+    #[test]
+    fn a_misconfigured_supervisor_refuses_every_ledgered_spawn() {
+        let root = temp_root("gate-misconfigured");
+        let cause = SpawnGate::new(root.join("absent")).unwrap_err();
+        let supervisor = LocalSupervisor::misconfigured(
+            std::sync::Arc::new(stage_engine::platform::SystemProcessProbe),
+            cause.clone(),
+        );
+        let error = supervisor
+            .run(&ledgered_spec(&root), &|| false)
+            .unwrap_err();
+        assert_eq!(error.code, cause.code);
+        assert!(!root.join("o.stdout").exists());
     }
 }

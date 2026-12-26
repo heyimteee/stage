@@ -179,6 +179,7 @@ fn run(cli: Cli) -> Result<(), StageError> {
 }
 
 fn main() -> ExitCode {
+    stage_engine::spawn_gate::dispatch_if_gate_invocation();
     let cli = Cli::parse();
     match run(cli) {
         Ok(()) => ExitCode::SUCCESS,

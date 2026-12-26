@@ -21,6 +21,7 @@ use stage_engine::platform::{
     RecoveryPlan, SecretsProvider, SessionBinding, SessionProvider, SystemClock, TeardownReport,
     ViewerBinding, ViewerDriver,
 };
+use stage_engine::spawn_gate::SpawnGate;
 use stage_engine::supervisor::{LocalSupervisor, ProcessSupervisor};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -975,6 +976,37 @@ pub struct FakePlatform {
     fake_clock: Option<Arc<FakeClock>>,
 }
 
+/// The fake platform runs real processes through the real supervisor, so it needs a real gate
+/// host: the running executable if it hosts the gate (`staged`, `stage`), else the
+/// `stage-spawn-gate` binary built next to the test executables. Nothing found is a typed error
+/// on every ledgered spawn; there is no ungated fallback.
+fn resolve_spawn_gate() -> Result<SpawnGate, StageError> {
+    let exe = std::env::current_exe().map_err(|error| {
+        fake_error(
+            ErrorCode::ConfigUsageInvalid,
+            Phase::Preflight,
+            format!("cannot locate the running executable for the spawn gate: {error}"),
+        )
+    })?;
+    let mut candidates = vec![exe.clone()];
+    for dir in exe.ancestors().skip(1).take(2) {
+        candidates.push(dir.join("stage-spawn-gate"));
+    }
+    for candidate in candidates {
+        if SpawnGate::hosts_gate(&candidate) {
+            return SpawnGate::new(candidate);
+        }
+    }
+    Err(fake_error(
+        ErrorCode::ConfigUsageInvalid,
+        Phase::Preflight,
+        format!(
+            "no spawn gate host found for '{}': build `stage-spawn-gate` (cargo build -p stage-engine --bins)",
+            exe.display()
+        ),
+    ))
+}
+
 impl FakePlatform {
     pub fn new(start_unix: u64) -> Self {
         let clock = Arc::new(FakeClock::new(start_unix));
@@ -1055,8 +1087,10 @@ impl FakePlatform {
             matrix,
         });
         let probe: Arc<dyn ProcessProbe> = Arc::new(stage_engine::platform::SystemProcessProbe);
-        let processes: Arc<dyn ProcessSupervisor> =
-            Arc::new(LocalSupervisor::with_probe(probe.clone()));
+        let processes: Arc<dyn ProcessSupervisor> = Arc::new(match resolve_spawn_gate() {
+            Ok(gate) => LocalSupervisor::with_probe(probe.clone(), gate),
+            Err(error) => LocalSupervisor::misconfigured(probe.clone(), error),
+        });
         let info: Arc<dyn PlatformInfo> = Arc::new(FakeInfo {
             inner: inner.clone(),
             matrix,

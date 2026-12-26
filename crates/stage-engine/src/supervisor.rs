@@ -3,6 +3,7 @@ use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufReader, Read, Seek, SeekFrom, Write};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::Arc;
@@ -12,6 +13,7 @@ use stage_core::durable::{self, DurableWriteClass};
 use stage_core::error::{ErrorCode, Phase, StageError};
 
 use crate::platform::{ProcessProbe, SystemProcessProbe};
+use crate::spawn_gate::SpawnGate;
 
 pub const PROCESS_LEDGER_SCHEMA_VERSION: u32 = 1;
 pub const MAX_LOG_HEAD_BYTES: usize = 1024 * 1024;
@@ -500,23 +502,29 @@ pub trait ProcessSupervisor: Send + Sync {
 #[derive(Clone)]
 pub struct LocalSupervisor {
     probe: Arc<dyn ProcessProbe>,
-}
-
-impl Default for LocalSupervisor {
-    fn default() -> Self {
-        Self::new()
-    }
+    /// Ledgered spawns cannot start without a gate; a misconfigured one fails every ledgered run
+    /// with its typed config error and never falls back to an ungated spawn.
+    gate: Result<SpawnGate, StageError>,
 }
 
 impl LocalSupervisor {
-    pub fn new() -> Self {
+    pub fn new(gate: SpawnGate) -> Self {
+        Self::with_probe(Arc::new(SystemProcessProbe), gate)
+    }
+
+    pub fn with_probe(probe: Arc<dyn ProcessProbe>, gate: SpawnGate) -> Self {
         Self {
-            probe: Arc::new(SystemProcessProbe),
+            probe,
+            gate: Ok(gate),
         }
     }
 
-    pub fn with_probe(probe: Arc<dyn ProcessProbe>) -> Self {
-        Self { probe }
+    /// For platforms that could not resolve a gate: every ledgered spawn reports `error`.
+    pub fn misconfigured(probe: Arc<dyn ProcessProbe>, error: StageError) -> Self {
+        Self {
+            probe,
+            gate: Err(error),
+        }
     }
 }
 
@@ -715,39 +723,11 @@ fn capture_stream<R: Read>(
     Ok((output, truncated, total))
 }
 
-/// Gate for ledgered spawns, run by the system `perl` (present on macOS and Linux) so that the
-/// exec does not depend on any shell's exec semantics. `@ARGV` is `nonce, program-to-exec, argv0,
-/// args...`, all positional bytes (never interpolated into code). It waits for one release line on
-/// stdin, puts stdin on /dev/null (the pre-gate configuration) and `exec {PROGRAM} LIST`s, the
-/// indirect-object form that never goes through a shell and keeps `argv[0]` exact. Only if the
-/// exec itself fails does it print `<nonce>:<errno>` on stderr; the nonce is unknown to the
-/// program, so no program output or exit status can be mistaken for an exec failure, and the
-/// errno is exactly what a direct spawn would have reported.
-const GATE_PROGRAM: &str = "/usr/bin/perl";
-const GATE_SCRIPT: &str = r#"my ($nonce, $prog, $argv0, @args) = @ARGV; defined(my $line = <STDIN>) or exit 125; open(STDIN, "<", "/dev/null") or do { printf STDERR "%s:%d\n", $nonce, $! + 0; exit 126 }; { no warnings; exec {$prog} $argv0, @args; } printf STDERR "%s:%d\n", $nonce, $! + 0; exit 126;"#;
-
 const ETXTBSY: i32 = 26;
 
 const EXEC_RETRY_ATTEMPTS: u32 = 20;
-
-fn exec_nonce() -> Result<String, StageError> {
-    let mut bytes = [0_u8; 16];
-    File::open("/dev/urandom")
-        .and_then(|mut file| file.read_exact(&mut bytes))
-        .map_err(|error| command_error(format!("read exec gate nonce: {error}")))?;
-    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
-}
-
-/// The status the gate reported for a failed exec, if the captured stderr carries this
-/// attempt's nonce line.
-fn exec_failure_status(stderr: &[u8], nonce: &str) -> Option<i32> {
-    let text = String::from_utf8_lossy(stderr);
-    let prefix = format!("{nonce}:");
-    text.lines()
-        .rev()
-        .find_map(|line| line.strip_prefix(&prefix))
-        .and_then(|status| status.trim().parse().ok())
-}
+/// How long the parent waits for a gate host to acknowledge before declaring it misconfigured.
+const GATE_READY_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn check_executable(path: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
@@ -890,13 +870,20 @@ impl LocalSupervisor {
             // Backoff between bounded exec retries (same 5 ms as the direct-spawn ETXTBSY loop).
             std::thread::sleep(Duration::from_millis(5));
         }
-        let nonce = exec_nonce()?;
-        // A ledgered process starts behind a gate: the gate blocks reading its stdin and execs the
-        // real program only once the parent has durably written the `started` record. If the
-        // parent dies first the pipe reaches EOF and the gate exits, so no ledgered program can
-        // ever run without a ledger record (area 04: written before execution).
+        // A ledgered process starts behind the spawn gate (see `crate::spawn_gate`): a Stage-owned
+        // executable mode that waits for the parent's go byte, which is sent only once the
+        // `started` record is durable, and then `exec`s the exact program. If the parent dies
+        // first the gate sees EOF and exits, so no ledgered program can ever run without a ledger
+        // record (area 04: written before execution).
         let gated = spec.ledger.is_some();
+        let mut channel: Option<UnixStream> = None;
+        let mut gate_stdin: Option<UnixStream> = None;
         let mut command = if gated {
+            let gate = self.gate.as_ref().map_err(Clone::clone)?;
+            let (parent_end, child_end) = UnixStream::pair()
+                .map_err(|error| command_error(format!("create spawn gate channel: {error}")))?;
+            channel = Some(parent_end);
+            gate_stdin = Some(child_end);
             // With PATH in the child env the gate searches exactly as a direct spawn would;
             // without it the parent's PATH was used, so hand over the resolved path.
             let exec_program = if spec.env.contains_key("PATH") || program.contains('/') {
@@ -905,19 +892,23 @@ impl LocalSupervisor {
                 resolve_program(program, spec.cwd.as_deref(), &spec.env)
                     .map_err(|error| command_error(format!("spawn process '{program}': {error}")))?
             };
-            let mut gate = Command::new(GATE_PROGRAM);
-            gate.args(["-e", GATE_SCRIPT, &nonce])
+            let mut command = Command::new(gate.path());
+            command
+                .arg(crate::spawn_gate::SPAWN_GATE_ARG)
                 .arg(exec_program)
                 .arg(program)
                 .args(args);
-            gate
+            command
         } else {
             let mut direct = Command::new(program);
             direct.args(args);
             direct
         };
         command
-            .stdin(if gated { Stdio::piped() } else { Stdio::null() })
+            .stdin(match gate_stdin.take() {
+                Some(end) => Stdio::from(std::os::fd::OwnedFd::from(end)),
+                None => Stdio::null(),
+            })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .env_clear();
@@ -959,6 +950,9 @@ impl LocalSupervisor {
                 "spawn process '{program}': executable remained busy"
             )));
         };
+        // The command owns the gate's end of the channel; release it so that the parent sees EOF
+        // once the program has exec'd.
+        drop(command);
         let pid = child.id();
         let pgid = pid;
         let stdout_pipe = child
@@ -975,6 +969,27 @@ impl LocalSupervisor {
         let stderr_thread = std::thread::spawn(move || {
             capture_stream(stderr_pipe, MAX_LOG_HEAD_BYTES, MAX_LOG_TAIL_BYTES)
         });
+        // The gate must acknowledge before it is trusted with the start: a binary that does not
+        // host the gate never answers, and nothing has been started in that case.
+        if let Some(parent_end) = channel.as_mut() {
+            let ready = parent_end
+                .set_read_timeout(Some(GATE_READY_TIMEOUT))
+                .and_then(|()| {
+                    let mut byte = [0_u8; 1];
+                    std::io::Read::read_exact(parent_end, &mut byte).map(|()| byte[0])
+                });
+            if !matches!(ready, Ok(byte) if byte == crate::spawn_gate::READY) {
+                drop(terminate_group(&mut child, spec.kill_grace_ms));
+                let _drained = drain_group(pgid, spec.kill_grace_ms);
+                drop(stdout_thread.join());
+                drop(stderr_thread.join());
+                return Err(StageError::new(
+                    ErrorCode::ConfigUsageInvalid,
+                    Phase::Execute,
+                    "spawn gate did not acknowledge; stage.spawn_gate must name a Stage binary that hosts the gate",
+                ));
+            }
+        }
         let identity = self.probe.start_identity(pid);
         if let (Some(config), false) = (
             &spec.ledger,
@@ -1013,13 +1028,15 @@ impl LocalSupervisor {
                 return Err(error);
             }
         }
-        if gated {
-            // Release the gate: a newline lets the shell exec the program; dropping closes stdin.
-            let released = match child.stdin.take() {
-                Some(mut gate) => std::io::Write::write_all(&mut gate, b"\n"),
-                None => Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe)),
-            };
-            if let Err(error) = released {
+        let mut exec_failure: Option<i32> = None;
+        if let Some(mut parent_end) = channel.take() {
+            // Go byte, then wait for the status fd to close: EOF means the program was exec'd
+            // (the status fd is close-on-exec); four bytes are the errno of a failed exec.
+            let mut status = Vec::new();
+            let outcome = std::io::Write::write_all(&mut parent_end, &[crate::spawn_gate::GO])
+                .and_then(|()| parent_end.set_read_timeout(Some(GATE_READY_TIMEOUT)))
+                .and_then(|()| std::io::Read::read_to_end(&mut parent_end, &mut status));
+            if let Err(error) = outcome {
                 drop(terminate_group(&mut child, spec.kill_grace_ms));
                 let _drained = drain_group(pgid, spec.kill_grace_ms);
                 drop(stdout_thread.join());
@@ -1027,6 +1044,20 @@ impl LocalSupervisor {
                 return Err(command_error(format!(
                     "release process start gate: {error}"
                 )));
+            }
+            match status.as_slice() {
+                [] => {}
+                &[a, b, c, d] => exec_failure = Some(i32::from_le_bytes([a, b, c, d])),
+                other => {
+                    drop(terminate_group(&mut child, spec.kill_grace_ms));
+                    let _drained = drain_group(pgid, spec.kill_grace_ms);
+                    drop(stdout_thread.join());
+                    drop(stderr_thread.join());
+                    return Err(command_error(format!(
+                        "spawn gate sent a malformed status ({} bytes)",
+                        other.len()
+                    )));
+                }
             }
         }
         let timeout = Duration::from_millis(spec.timeout_ms);
@@ -1057,11 +1088,6 @@ impl LocalSupervisor {
             .join()
             .map_err(|_| command_error("stderr capture thread panicked"))?
             .map_err(|error| command_error(format!("capture stderr: {error}")))?;
-        let exec_failure = if gated {
-            exec_failure_status(&joined_stderr.0, &nonce)
-        } else {
-            None
-        };
         if exec_failure.is_none() {
             write_output(&spec.stdout_path, &joined_stdout.0)?;
             write_output(&spec.stderr_path, &joined_stderr.0)?;

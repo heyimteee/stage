@@ -1253,6 +1253,7 @@ fn command_failure_envelope(cli: &Cli, error: &anyhow::Error) -> ErrorEnvelope {
 }
 
 fn main() {
+    stage_engine::spawn_gate::dispatch_if_gate_invocation();
     let args: Vec<String> = std::env::args().collect();
     let json_requested = args.iter().any(|arg| arg == "--json");
     let ndjson_requested = args.iter().any(|arg| arg == "--ndjson");

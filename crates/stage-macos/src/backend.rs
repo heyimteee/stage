@@ -21,6 +21,7 @@ use stage_engine::platform::{
     ViewerBinding, ViewerDriver,
 };
 use stage_engine::roots::EngineRoots;
+use stage_engine::spawn_gate::SpawnGate;
 use stage_engine::supervisor::{LocalSupervisor, ProcessSupervisor};
 
 use crate::helper::MacHelperClient;
@@ -47,6 +48,8 @@ pub struct MacHostConfig {
     #[cfg(feature = "test-seams")]
     pub helper_expected_server_uid: u32,
     pub viewerd_bin: PathBuf,
+    /// Stage binary hosting the spawn gate; validated when the platform is built.
+    pub spawn_gate: PathBuf,
     pub golden_home_tag: Option<String>,
     pub profile_hash: Option<String>,
     pub prelogin_disable_labels: Vec<String>,
@@ -79,6 +82,7 @@ impl MacHostConfig {
             #[cfg(feature = "test-seams")]
             helper_expected_server_uid: 0,
             viewerd_bin: default_viewerd_bin(),
+            spawn_gate: default_spawn_gate(),
             golden_home_tag: None,
             profile_hash: None,
             prelogin_disable_labels: Vec::new(),
@@ -109,6 +113,9 @@ impl MacHostConfig {
         }
         if let Some(path) = &cfg.stage.viewerd_bin {
             config.viewerd_bin = PathBuf::from(path);
+        }
+        if let Some(path) = &cfg.stage.spawn_gate {
+            config.spawn_gate = PathBuf::from(path);
         }
         config.golden_home_tag = cfg.stage.golden_home_tag.clone();
         config.profile_hash = cfg.stage.profile_hash.clone();
@@ -179,6 +186,7 @@ impl MacHostConfig {
             ("stage.helper_bin", &self.helper_bin),
             ("stage.helper_socket", &self.helper_socket),
             ("stage.viewerd_bin", &self.viewerd_bin),
+            ("stage.spawn_gate", &self.spawn_gate),
         ] {
             let text = path.to_string_lossy();
             if !path.is_absolute()
@@ -264,6 +272,12 @@ impl MacHostConfig {
     }
 }
 
+/// The running executable hosts the gate (`staged` and `stage` dispatch it first thing in `main`)
+/// and is by construction installed wherever the engine runs.
+fn default_spawn_gate() -> PathBuf {
+    std::env::current_exe().unwrap_or_else(|_| PathBuf::new())
+}
+
 fn default_viewerd_bin() -> PathBuf {
     std::env::current_exe()
         .ok()
@@ -272,6 +286,7 @@ fn default_viewerd_bin() -> PathBuf {
 }
 
 pub struct MacPlatform {
+    spawn_gate: SpawnGate,
     config: Arc<MacHostConfig>,
     roots: EngineRoots,
     clock: Arc<dyn Clock>,
@@ -329,6 +344,7 @@ impl MacPlatform {
         spawner: Arc<dyn ViewerSpawner>,
     ) -> Result<Self, StageError> {
         config.validate()?;
+        let spawn_gate = SpawnGate::new(config.spawn_gate.clone())?;
         let config = Arc::new(config);
         let now = clock.now_unix();
         let probe_config = config.probe_config();
@@ -395,6 +411,7 @@ impl MacPlatform {
             runner: runner.clone(),
         });
         Ok(Self {
+            spawn_gate,
             config,
             roots,
             clock,
@@ -414,8 +431,10 @@ impl MacPlatform {
 
     pub fn bundle(&self) -> PlatformBundle {
         let process_probe: Arc<dyn ProcessProbe> = Arc::new(SystemProcessProbe);
-        let processes: Arc<dyn ProcessSupervisor> =
-            Arc::new(LocalSupervisor::with_probe(process_probe.clone()));
+        let processes: Arc<dyn ProcessSupervisor> = Arc::new(LocalSupervisor::with_probe(
+            process_probe.clone(),
+            self.spawn_gate.clone(),
+        ));
         PlatformBundle {
             mode: self.backend.clone(),
             account: self.account.clone(),

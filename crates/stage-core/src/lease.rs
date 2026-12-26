@@ -295,6 +295,7 @@ mod tests {
                 idle_down_minutes: None,
                 helper_bin: None,
                 viewerd_bin: None,
+                spawn_gate: None,
                 panel_probe: None,
                 golden_home_tag: None,
                 profile_hash: None,
