@@ -465,6 +465,11 @@ fn ensure_private_dir_inner(path: &Path, class: DurableWriteClass) -> Result<(),
 
 /// Create a private 0700 directory and verify it is a real directory owned by `expected_uid`
 /// with no group/other access. Existing paths are validated without chmodding.
+///
+/// This is for SHARED directories: losing the create race to another process that made the same
+/// directory is fine, so an existing directory (or the EEXIST winner) is validated and ADOPTED.
+/// Callers that need a directory nobody else created must use
+/// `secure_fs::create_fresh_private_dir`, which is exclusive and never adopts.
 pub fn create_private_dir_checked(path: &Path, expected_uid: u32) -> Result<(), StageError> {
     durable::tag(
         "store.create_private_dir_checked",
@@ -497,8 +502,78 @@ fn verify_checked_dir(path: &Path, expected_uid: u32) -> Result<(), StageError> 
     }
 }
 
+/// Create `name` EXCLUSIVELY under the already-verified `parent` fd (mode 0700, no adoption).
+/// Returns `false` when anything already exists at the name; the caller refuses.
+#[cfg(unix)]
+pub fn create_private_dir_exclusive_at(
+    parent: &std::os::fd::OwnedFd,
+    name: &std::ffi::OsStr,
+    display: &Path,
+) -> Result<bool, StageError> {
+    durable::tag(
+        "store.create_private_dir_exclusive_at",
+        DurableWriteClass::Authoritative,
+        create_private_dir_exclusive_at_inner(parent, name, display),
+    )
+}
+
+#[cfg(unix)]
+fn create_private_dir_exclusive_at_inner(
+    parent: &std::os::fd::OwnedFd,
+    name: &std::ffi::OsStr,
+    display: &Path,
+) -> Result<bool, StageError> {
+    use nix::sys::stat::{mkdirat, Mode};
+    match mkdirat(parent, name, Mode::from_bits_truncate(0o700)) {
+        Ok(()) => {}
+        Err(nix::errno::Errno::EEXIST) => return Ok(false),
+        Err(error) => {
+            return Err(private_dir_io(
+                display,
+                display,
+                "create directory",
+                std::io::Error::from(error),
+            ))
+        }
+    }
+    let Some(child) =
+        open_existing_component(parent_file(parent)?.as_ref(), name, display, display)?
+    else {
+        return Err(private_dir_io(
+            display,
+            display,
+            "open created directory",
+            std::io::Error::from_raw_os_error(nix::libc::ENOENT),
+        ));
+    };
+    nix::sys::stat::fchmod(&child, Mode::from_bits_truncate(0o700)).map_err(|error| {
+        private_dir_io(
+            display,
+            display,
+            "set private directory mode",
+            std::io::Error::from(error),
+        )
+    })?;
+    nix::unistd::fsync(parent)
+        .map_err(|error| io_error("sync directory", std::io::Error::from(error)))?;
+    durable::observe(
+        "store.create_private_dir_exclusive_at",
+        DurableWriteClass::Authoritative,
+    )
+    .map_err(|error| io_error("create exclusive private directory", error))?;
+    Ok(true)
+}
+
+#[cfg(unix)]
+fn parent_file(parent: &std::os::fd::OwnedFd) -> Result<Box<File>, StageError> {
+    parent
+        .try_clone()
+        .map(|fd| Box::new(File::from(fd)))
+        .map_err(|error| io_error("duplicate parent directory fd", error))
+}
+
 /// Check that `parent` is a real directory whose whole chain satisfies the ancestor invariant.
-fn verify_creatable_parent(parent: &Path) -> Result<(), StageError> {
+pub(crate) fn verify_creatable_parent(parent: &Path) -> Result<(), StageError> {
     #[cfg(unix)]
     {
         if parent.as_os_str().is_empty() {
@@ -1528,6 +1603,7 @@ fn open_lock_file_inner(path: &Path) -> Result<File, StageError> {
 pub const DURABLE_PRIMITIVES: &[&str] = &[
     "ensure_private_dir_inner",
     "create_private_dir_checked_inner",
+    "create_private_dir_exclusive_at_inner",
     "walk_private_dir",
     "write_atomic_private_inner",
     "write_atomic_private_stream_inner",
