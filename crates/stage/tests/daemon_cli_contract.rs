@@ -488,8 +488,10 @@ fn setup_plan_and_selftest_opt_in_contracts() {
     assert_eq!(uninstall["ok"], true, "{uninstall}");
     assert_eq!(uninstall["result"]["action"], "uninstall");
 
-    let account_plan = parse_envelope(
-        &run_cli(
+    // Account planning must observe the console session (ioreg); where it cannot, it refuses.
+    #[cfg(not(target_os = "macos"))]
+    {
+        let (code, stdout, _stderr) = run_cli(
             &h.root,
             &[
                 "setup",
@@ -501,54 +503,10 @@ fn setup_plan_and_selftest_opt_in_contracts() {
                 "502",
                 "--json",
             ],
-        )
-        .1,
-    );
-    assert_eq!(account_plan["ok"], true, "{account_plan}");
-    assert_eq!(account_plan["result"]["kind"], "account");
-    let steps = account_plan["result"]["steps"].as_array().unwrap();
-    assert_eq!(steps.len(), 4);
-    assert_eq!(steps[0]["id"], "create-account");
-    assert!(!account_plan["result"]["users"]
-        .as_array()
-        .unwrap()
-        .is_empty());
-    assert!(account_plan["result"]["files"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|file| file
-            .as_str()
-            .is_some_and(|value| value.starts_with("/Users/") || value == "<HOME>")));
-    assert!(account_plan["result"]["privileges"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|item| item
-            .as_str()
-            .is_some_and(|value| value.contains("standard"))));
-    let account_uninstall = parse_envelope(
-        &run_cli(
-            &h.root,
-            &[
-                "setup",
-                "account",
-                "--uninstall",
-                "--plan",
-                "--account",
-                "stageaccount",
-                "--uid",
-                "502",
-                "--json",
-            ],
-        )
-        .1,
-    );
-    assert_eq!(account_uninstall["ok"], true, "{account_uninstall}");
-    assert_eq!(
-        account_uninstall["result"]["steps"][0]["requires_approval"],
-        true
-    );
+        );
+        assert_ne!(code, 0, "{stdout}");
+        assert_eq!(parse_envelope(&stdout)["ok"], false, "{stdout}");
+    }
     let (code, stdout, _stderr) = run_cli(
         &h.root,
         &[
@@ -889,4 +847,71 @@ fn cli_evidence_doctor_logs_metrics_surface_through_daemon() {
         .unwrap()
         .iter()
         .any(|event| event["type"] == "evidence.pruned"));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn setup_account_plan_observes_the_console_session() {
+    let h = start("account-plan");
+    let account_plan = parse_envelope(
+        &run_cli(
+            &h.root,
+            &[
+                "setup",
+                "account",
+                "--plan",
+                "--account",
+                "stageaccount",
+                "--uid",
+                "502",
+                "--json",
+            ],
+        )
+        .1,
+    );
+    assert_eq!(account_plan["ok"], true, "{account_plan}");
+    assert_eq!(account_plan["result"]["kind"], "account");
+    let steps = account_plan["result"]["steps"].as_array().unwrap();
+    assert_eq!(steps.len(), 4);
+    assert_eq!(steps[0]["id"], "create-account");
+    assert!(!account_plan["result"]["users"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    assert!(account_plan["result"]["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|file| file
+            .as_str()
+            .is_some_and(|value| value.starts_with("/Users/") || value == "<HOME>")));
+    assert!(account_plan["result"]["privileges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|item| item
+            .as_str()
+            .is_some_and(|value| value.contains("standard"))));
+    let account_uninstall = parse_envelope(
+        &run_cli(
+            &h.root,
+            &[
+                "setup",
+                "account",
+                "--uninstall",
+                "--plan",
+                "--account",
+                "stageaccount",
+                "--uid",
+                "502",
+                "--json",
+            ],
+        )
+        .1,
+    );
+    assert_eq!(account_uninstall["ok"], true, "{account_uninstall}");
+    assert_eq!(
+        account_uninstall["result"]["steps"][0]["requires_approval"],
+        true
+    );
 }
