@@ -594,6 +594,7 @@ fn build_redactor(
     secrets: &BTreeMap<String, String>,
     identities: &stage_core::redact::ObservedIdentities,
     base: Option<&Redactor>,
+    process_home: Option<String>,
 ) -> Result<Redactor, StageError> {
     let mut homes = vec![
         paths.root.to_string_lossy().into_owned(),
@@ -606,16 +607,16 @@ fn build_redactor(
         paths.meta.to_string_lossy().into_owned(),
         loaded.root.to_string_lossy().into_owned(),
     ];
-    let home = match std::env::var("HOME") {
-        Ok(home) if !home.trim().is_empty() => home,
-        Ok(_) => {
+    let home = match process_home {
+        Some(home) if !home.trim().is_empty() => home,
+        Some(_) => {
             return Err(error(
                 ErrorCode::HostIoError,
                 Phase::Preflight,
                 "HOME is empty; refusing to build a redactor without home-path coverage",
             ))
         }
-        Err(_) => {
+        None => {
             return Err(error(
                 ErrorCode::HostIoError,
                 Phase::Preflight,
@@ -2291,6 +2292,7 @@ impl Engine {
             &secret_values,
             &observed_identities,
             self.redactor.as_ref(),
+            std::env::var("HOME").ok(),
         )
         .and_then(|redactor| {
             prepare_bundle_writer(
@@ -8206,19 +8208,6 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::ffi::OsString;
-
-    struct HomeRestore(Option<OsString>);
-
-    impl Drop for HomeRestore {
-        fn drop(&mut self) {
-            match self.0.take() {
-                Some(value) => std::env::set_var("HOME", value),
-                None => std::env::remove_var("HOME"),
-            }
-        }
-    }
-
     #[test]
     fn missing_home_fails_closed_when_building_redactor() {
         let root = stage_test_support::short_temp_root()
@@ -8236,12 +8225,19 @@ mod tests {
             stage_core::redact::ObservedIdentities::new("consoleowner", "stageaccount")
                 .expect("identities");
         let base = stage_platform::config::neutral_redactor().expect("neutral redactor");
-        let _restore = HomeRestore(std::env::var_os("HOME"));
-        std::env::remove_var("HOME");
-        let result = build_redactor(&loaded, &paths, &BTreeMap::new(), &identities, Some(&base));
-        assert!(
-            result.is_err(),
-            "unset HOME must fail closed instead of skipping home redaction: {result:?}"
-        );
+        for home in [None, Some(String::new()), Some(String::from("  "))] {
+            let result = build_redactor(
+                &loaded,
+                &paths,
+                &BTreeMap::new(),
+                &identities,
+                Some(&base),
+                home.clone(),
+            );
+            assert!(
+                result.is_err(),
+                "home {home:?} must fail closed instead of skipping home redaction: {result:?}"
+            );
+        }
     }
 }
