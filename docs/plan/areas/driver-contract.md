@@ -13,22 +13,36 @@ as. MUST/MUST NOT are binding; anything not listed as allowed is refused.
 
 ## 0. Decisions and deviations from Area 05
 
-1. The agent mints the token itself; the daemon never holds it (Area 05 §4.1 had the daemon issue
-   it). Reason: the daemon runs as the owner and cannot write a file only the target account can
-   read without root; the daemon does not need the token (it authenticates as broker by peer
-   identity, §2.5).
+1. The agent mints the driver token itself; the daemon never holds it (Area 05 §4.1 had the daemon
+   issue it). Reason: the daemon runs as the owner and cannot write a file only the target account
+   can read without root, and it never uses the driver socket. The daemon mints a separate
+   **broker token** for its own channel (§2.5).
 2. The daemon writes a **policy file** the agent validates by ownership, not by signature (§3.2).
 3. `STAGE_DRIVER` points at the installed CLI, not a per-run copy: `RunPaths::driver_cli()`
    changes. A per-run copy sits in a target-writable dir and cannot be integrity-checked.
 4. Pointer/keyboard/text input, `notifications.dismiss`, recording and the in-app adapter are #7.
    Their op names are reserved; `capabilities.get` reports them `unavailable` with reason
    `not implemented by this agent`, never `unprobed` or `available`.
-5. Screenshots in Twin come from the viewer framebuffer through the broker (SPEC: all screenshots
-   go through the viewer; fact 7: no Screen Recording grant). See open question Q2.
-6. One new error code: `driver.protocol_unsupported` (§1.6). Every other failure maps onto the
-   existing `stage_core::error::ErrorCode` catalog.
+5. Screenshots have two sources, selected by the Stagefile's fidelity requirement (§4.4): the
+   viewer framebuffer (default, `emulated`, no grant) and ScreenCaptureKit in the agent (opt-in
+   `fidelity: native`, Screen Recording grant). Area 05 labelled framebuffer capture `native`;
+   this contract labels it `emulated` because it is the session display re-encoded over RFB and
+   window capture is a crop, not window content.
+6. Three new error codes (§1.6): `driver.protocol_unsupported`, `policy.capability_undeclared`,
+   `test.residual_processes`. Every other failure maps onto the existing
+   `stage_core::error::ErrorCode` catalog.
 7. The broker channel is a second, engine-hosted socket the agent dials out to (§2.5). The owner
    uid cannot connect to the 0600 target-owned driver socket, and the driver socket stays 0600.
+8. The agent is Rust (Area 05 §6 had a Swift package): the protocol, auth, ref table, predicates
+   and dispatch are one implementation shared with the Linux fake; macOS frameworks are reached
+   through `objc2` in the `stage-driverd` crate, the only driver crate allowed `unsafe`.
+9. Undeclared capabilities are refused (§4.0): `requires` is the complete list of what a test may
+   use, enforced by the agent and the broker, not by the CLI.
+10. One agent instance per test or hook attempt (Area 05 said per run): each attempt has its own
+    declared capability set, token, ref table and residue baseline.
+11. The shipped agent is a signed `.app` bundle (`Stage Driver.app`) so TCC and notification
+    grants bind to a stable identity. Grants are obtained once, owner-initiated, through the viewer
+    in the stage account (§4.6, slice 9/10 lab acceptance).
 
 ## 1. Protocol
 
@@ -41,7 +55,8 @@ as. MUST/MUST NOT are binding; anything not listed as allowed is refused.
 - The first frame on every connection MUST be `hello`:
   `{"v":1,"id":"h","op":"hello","args":{"protocol":{"min":1,"max":1},"run_id":"run-…",
   "role":"client","token":"<64 lowercase hex>","client":{"name":"…","version":"…"}}}`.
-  On the broker channel (§2.5) the agent sends `hello` with `role:"agent"` and no token.
+  On the broker channel (§2.5) the agent sends `hello` with `role:"agent"` and the broker token;
+  the driver socket accepts only `role:"client"` and the broker socket only `role:"agent"`.
 - The agent selects the highest version in both ranges. No overlap → `driver.protocol_unsupported`
   with `details:{agent:{min,max}, client:{min,max}}`, then close.
 - `hello` result: `{protocol, agent:{version, build_sha}, session_id, limits:{…every §1.3 value…},
@@ -147,8 +162,10 @@ Event (only inside an `events.poll` result): `{"seq":42,"ts_mono_ms":…,"ts_uni
 | no version overlap | **new** `driver.protocol_unsupported` (harness_failure, 5, never retryable) |
 | missing/wrong hello, token, run_id, role, peer uid/pid | `policy.peer_denied` (97) |
 | launch/attach target refused by guard (console home, Glance.app, Discord, foreign uid, not allowlisted) | `policy.guard_refused` (97) |
+| op needs a capability the Stagefile entry did not declare | **new** `policy.capability_undeclared` (policy_refusal, 97, never retryable) |
 | capability unavailable, or `fidelity: native` required and not delivered | `capability.missing` (7) |
-| TCC permission not granted (preflight or dispatch) | `capability.tcc_grant_missing` (7) |
+| TCC/notification permission not granted (preflight or dispatch), including the opt-in ScreenCaptureKit source | `capability.tcc_grant_missing` (7, the catalog's permission error) |
+| leftover processes after an attempt with `cleanup.residual_processes: fail` | **new** `test.residual_processes` (product_failure, 1, never retryable) |
 | display pixel size ≠ frame × scale | `capability.display_geometry_mismatch` (7) |
 | element/window/app not found by query | `driver.not_found` (1) |
 | ref from another run, evicted, invalidated by relaunch/close/display change | `driver.stale_ref` (1) |
@@ -163,9 +180,18 @@ Event (only inside an `events.poll` result): `{"seq":42,"ts_mono_ms":…,"ts_uni
 | CLI: socket absent or connection refused | `session.not_up` (3) |
 | internal invariant broken (journal write failed, ref table corrupt) | `harness.invariant_violation` (5) |
 
-`driver.protocol_unsupported` is the only addition: `daemon.protocol_unsupported` names the
-control daemon and would point remediation at the wrong process. It is added to
-`define_error_codes!` with an Area 01 catalog row in the same slice.
+The three additions, each added to `define_error_codes!` with an Area 01 catalog row in the slice
+that first emits it:
+- `driver.protocol_unsupported` (slice 1): `daemon.protocol_unsupported` names the control daemon
+  and would point remediation at the wrong process.
+- `policy.capability_undeclared` (slice 4): `policy.guard_refused` cannot carry the precise
+  remediation (which capability, which Stagefile entry). `details:{capability, op, declared[],
+  entry:{kind:"test"|"hook"|"profile", name, pointer}}`; `remediation.steps[0]` is a `doc` step:
+  "add `<capability>` to `requires` at `<pointer>` in `Stagefile.yaml`" (`pointer` = the
+  attempt's own entry, e.g. `/tests/2/requires`).
+- `test.residual_processes` (slice 4): a leftover is the suite's failure, not a harness or cleanup
+  failure; `test.assertion_failed` would hide the cause. `details.processes[]` = pid, start,
+  argv sha256.
 
 ### 1.7 Cancellation and timeouts
 
@@ -241,21 +267,37 @@ control daemon and would point remediation at the wrong process. It is added to
    `policy.peer_denied` message; the journal records which check failed, never token material.
 4. Failures write one error frame and close. Denials are counted in the driver evidence record.
    No lockout (an attacker that can reach the socket already has the target uid).
-5. A token is valid for any number of connections for the life of this agent (one CLI invocation
-   = one connection). It is never valid in another run: every run mints a new one and the old
-   agent is gone or answers a different `run_id`.
+5. A token is valid for any number of connections for the life of this agent instance (one CLI
+   invocation = one connection). It is never valid for another attempt or run: every agent
+   instance mints a new one, and the previous instance is gone (it removed `driver/` before the
+   next attempt could create it) or answers a different `run_id`.
 
 ### 2.5 Broker
 
-- Socket: `<run_root>/broker/broker.sock`, created by the engine before spawning the agent, in a
-  dir owned by the owner uid, mode 0750, group = the configured lab group shared by owner and
-  target account (`glancelab` today); socket mode 0660. Group membership never authorizes by
-  itself: both ends check peer identity.
-- The agent dials it after `ready.json` (bring-up step 8) and verifies the server: peer uid =
+- Layout, all created by the engine before spawning the agent and owned by the owner uid, group =
+  the configured lab group shared by owner and target account (`glancelab` today), resolved with
+  `unix::group_gid`:
+
+  | Entry | Mode | Content |
+  |---|---|---|
+  | `broker/` | 0750 | nothing else lives here |
+  | `broker/broker.sock` | 0660 | Unix stream socket, bound to a temp name then renamed in |
+  | `broker/token` | 0640, nlink 1 | 64 lowercase hex + `\n`, 32 CSPRNG bytes minted by the engine per agent instance |
+
+  Group membership never authorizes by itself: every connection needs the broker token **and**
+  matching peer credentials. The lab group MUST contain only the owner and target accounts; the
+  engine verifies this at start (`policy.guard_refused` otherwise).
+- The agent reads `broker/token` through a nofollow dirfd and requires owner = `policy.owner_uid`,
+  group = lab gid, mode exactly 0640, regular file, nlink 1, exact format. It dials after
+  `ready.json` (bring-up step 8) and, **before sending the token**, verifies the server: peer uid =
   `policy.owner_uid`, peer pid = `policy.broker.pid`, `ProcessIdentity::of(pid)` =
-  `policy.broker.start_identity`. The engine verifies the caller: peer uid = target uid, peer pid
-  and identity = the agent it recorded in the ledger (§3.1). Exactly one agent connection per
-  run; a second, or any mismatch → `policy.peer_denied`, close. No token crosses this channel.
+  `policy.broker.start_identity`; any mismatch → `policy.peer_denied`, token never sent.
+- The engine verifies the caller: peer uid = target uid, peer pid and identity = the agent it
+  recorded in the ledger (§3.1), `hello` within `handshake_timeout_ms` with `role:"agent"`,
+  matching `run_id` and the broker token under `ct_eq_32`. Exactly one agent connection per
+  instance; a second, or any failed check → `policy.peer_denied` (identical message for token
+  format/value), close. The driver token is never accepted here and the broker token never on
+  the driver socket.
 - After `hello {role:"agent"}` the channel is bidirectional with the same envelope: engine
   requests use ids prefixed `b:` (`capabilities.get`, `permissions.status`, `session.info`,
   `run.close`, `session.taint`), agent requests use `a:` (`host.capture`). Each side answers its
@@ -271,8 +313,12 @@ control daemon and would point remediation at the wrong process. It is added to
 
 These defences stop other uids, stale or crashed runs, path collisions and accidental
 cross-run use. They do not stop malicious code already running as the target account: it can
-read the token file by design, exactly like the test itself. The target account is the trust
-boundary (SPEC R2); nothing in the agent may assume otherwise or widen what that account can do.
+read the token file by design, exactly like the test itself. It can also read `broker/token`
+(group read), so impersonating the agent on the broker channel is blocked by the peer pid +
+`ProcessIdentity` check, not by the token. The target account is the trust boundary (SPEC R2);
+nothing in the agent may assume otherwise or widen what that account can do. In particular the
+declared-capability check (§4.0) lives in the agent and broker, so a test that bypasses the CLI
+gains nothing.
 
 ### 2.7 Stale state from a crashed run
 
@@ -283,14 +329,17 @@ boundary (SPEC R2); nothing in the agent may assume otherwise or widen what that
   agent cleans itself up within `cleanup_grace_ms`), then SIGKILL if it remains; then remove
   `driver/` through the target-account session job path (`remove_tree_no_follow`); then verify
   absence. Unverifiable absence → `cleanup.verification_failed`, never "clean".
-- Within one run an existing `driver/` is never reused (§2.2 step 3).
+- Within one run an existing `driver/` is never reused (§2.2 step 3): if a previous attempt's
+  instance did not remove it, the next attempt fails `driver.conflict` until the engine has
+  reaped it as above.
 
 ## 3. In-session agent
 
 ### 3.1 Identity
 
-- Process: `stage-driverd`, installed binary (not in any run dir), one per run, running as the
-  target account inside the target GUI session. In Twin it is spawned by the runner launchd agent
+- Process: `stage-driverd`, a Rust binary shipped as the executable of the signed
+  `Stage Driver.app` bundle in the install layout (not in any run dir), one instance per test or
+  hook attempt, running as the target account inside the target GUI session. In Twin it is spawned by the runner launchd agent
   (`dev.glance.lab.twin-runner`, ProcessType Interactive) in `gui/<target uid>`; Shadow (#8) uses
   the same binary as the console user under its own contract.
 - Self-checks before bring-up: euid = `policy.target_uid`; real uid = euid; not setuid/setgid;
@@ -309,19 +358,27 @@ boundary (SPEC R2); nothing in the agent may assume otherwise or widen what that
 
 ### 3.2 Policy file
 
-`<run_root>/meta/driver-policy.json`, written by the engine with `write_atomic_private`, owner =
-owner uid, not writable by the target uid (mode 0644 or ACL read-only). The agent refuses to start
+`<run_root>/meta/driver-policy-<attempt_id>.json`, written by the engine with
+`write_atomic_private`, owner = owner uid, group = lab gid, mode 0640: readable by the target uid,
+writable only by the owner, unreadable by other uids. The agent refuses to start
 (`policy.guard_refused`) if the file is writable by its euid, is a symlink, or fails strict
-(`deny_unknown_fields`) parsing. Fields: `schema_version, run_id, target_uid, owner_uid,
-session:{asid}, broker:{pid, start_identity}, run_root, workspace, artifacts, deadline_unix_ms,
-launch:{allowed_paths[], allowed_bundle_ids[]}, attach:{allowed_bundle_ids[]},
-requirements[] (CapabilityRequirement), limits (§1.3 tunables), redaction:{known_secrets_sha256[]}`.
+(`deny_unknown_fields`) parsing. Fields: `schema_version, run_id, attempt_id, target_uid,
+owner_uid, lab_gid, session:{asid}, broker:{pid, start_identity}, run_root, workspace, artifacts,
+deadline_unix_ms, launch:{allowed_paths[], allowed_bundle_ids[]}, attach:{allowed_bundle_ids[]},
+declared:{requirements[] (CapabilityRequirement), entry:{kind, name, pointer}},
+limits (§1.3 tunables), redaction:{known_secrets_sha256[]}`.
+
+`declared.requirements` is the attempt's resolved set exactly as `stage_core::stagefile::plan`
+resolves it today: profile `requires` ∪ the test's (or hook's) own `requires`. `entry.pointer` is
+the JSON pointer of that test's or hook's `requires` in the normalized manifest. The test
+process cannot change it: the file is owner-written and the agent reads it once at start.
 
 ### 3.3 Lifetime
 
 The agent exits after `run.close`, SIGTERM, SIGINT, broker EOF, or
 `deadline_unix_ms + cleanup_grace_ms` (self-close), whichever is first, always through close
-semantics (§6). It never outlives its run and has no restart: agent death taints the run.
+semantics (§6). It never outlives its attempt and has no restart: agent death taints the attempt
+(test result `error`, `session.tainted`).
 
 ### 3.4 What the agent may and may not touch
 
@@ -337,19 +394,42 @@ semantics (§6). It never outlives its run and has no restart: agent death taint
 
 ## 4. Capability families
 
+### 4.0 Declared capabilities (enforcement)
+
+- Every op except the protocol/session set (`hello`, `cancel`, `events.poll`, `session.info`,
+  `capabilities.get`, `coords.convert`) names one or more capability IDs from
+  `stage_core::mode::CapabilityId` (the op tables below; `wait.for`/`assert.that` need `gui` plus
+  the condition's subject capability, §4.7).
+- Each named capability MUST be in `policy.declared.requirements`. Otherwise the op fails
+  `policy.capability_undeclared` (§1.6) before any probe, backend call or side effect.
+- Enforcement points, all authoritative:
+  1. **Agent dispatch** (`stage-driver` server core, shared by the real agent and the fake): the
+     check runs on the parsed request before it enters the queue or mutation lane, for every
+     connection, whatever the client. A test that writes raw NDJSON to the socket gets the same
+     refusal as the CLI.
+  2. **Broker**: the engine re-checks every agent→broker request (`host.capture` needs
+     `capture-screenshot`) against the declared set it wrote, and refuses with the same code. A
+     compromised or buggy agent cannot get host-side work for an undeclared capability.
+  3. **Engine preflight** (§5.2) checks only that declared capabilities are available; it does
+     not and cannot know which ops a script will call.
+  The CLI MAY pre-check for a faster message but is never the only check, and has no flag to
+  skip the agent's check.
+- Refusals are journaled and listed in `DriverRecord.undeclared_refusals[]` (op, capability).
+  A test that exits 0 after a refusal still passes only if §5.3 holds; the refusal itself is
+  visible in evidence.
+
 Common rules:
-- Every op names one capability ID from `stage_core::mode::CapabilityId`. At dispatch the agent
-  resolves its `CapabilityResult`: `Unavailable` → `capability.missing`; `Unprobed` → probe now,
-  never treat as available; delivered fidelity below a `fidelity: native` requirement in
-  `policy.requirements` → `capability.missing` before side effects. Ops whose capability is not
-  in `requires` are allowed and listed in evidence as `undeclared_capabilities_used` (Q3).
+- At dispatch (after §4.0) the agent resolves each capability's `CapabilityResult`:
+  `Unavailable` → `capability.missing`; `Unprobed` → probe now, never treat as available;
+  delivered fidelity below a declared `fidelity: native` → `capability.missing` before side
+  effects.
 - The Linux fake backend reports every delivery as `fidelity:"emulated"`,
   `mechanism:"fake:<name>"`, `observation_source:"fake backend"`; it can never satisfy a native
   requirement. It lives in `stage-testkit` only; `stage-driverd` has no flag, env var or feature
   that selects it.
-- Refs are run-scoped opaque strings `<kind>:<run8>:<n>` (`run8` = last 8 hex of the run id);
-  kinds `app`, `ax`, `win`, `d`. Parsing a ref of another run → `driver.stale_ref`
-  (`reason:"foreign_run"`). Table full → oldest refs evicted; an evicted ref → `driver.stale_ref`
+- Refs are instance-scoped opaque strings `<kind>:<inst8>:<n>` (`inst8` = 8 hex chars drawn
+  from the CSPRNG at agent start); kinds `app`, `ax`, `win`, `d`. A ref from another agent
+  instance (earlier attempt or other run) → `driver.stale_ref` (`reason:"foreign_instance"`). Table full → oldest refs evicted; an evicted ref → `driver.stale_ref`
   (`reason:"evicted"`).
 - Twin fidelity column is what the macOS backend must report on the lab Mac; evidence emission is
   always one journal `op.start`/`op.end` pair plus what the row lists.
@@ -391,12 +471,15 @@ Common rules:
 - stdio: when `capture_stdio`, stdout/stderr go to `artifacts/apps/<app_ref>/std{out,err}.log`
   through the LaunchServices stdio options used by `/usr/bin/open --stdout/--stderr`. If the host
   does not honour them, the result carries `stdio:{"status":"unavailable","reason":…}`; an empty
-  log file is never presented as "no output" (lab-verified in slice 5).
+  log file is never presented as "no output" (lab-verified in slice 6).
 - States: `launching, running, not_responding, exited, crashed, terminated`. Exit is observed with
-  `kqueue EVFILT_PROC NOTE_EXIT`. The agent is not the parent of an LS-launched app, so exit code
-  and signal are `{"status":"unknown","reason":"not parent"}` unless a crash report for that pid
+  `kqueue EVFILT_PROC NOTE_EXIT`. Launch stays on LaunchServices, and the agent is not the parent
+  of an LS-launched app, so exit code and signal are always
+  `{"status":"unknown","reason":"not parent"}`. They are never `0`, never `null`, and never
+  inferred from a clean quit. The state is `crashed` only when a crash report for that pid
   (target account `~/Library/Logs/DiagnosticReports`, matched by pid and start time, path +
-  sha256 only) proves `crashed` (Q4).
+  sha256 only) proves it. It is `terminated` when the agent's terminate sequence ended the
+  process, and `exited` otherwise.
 - `not_responding`: AX messaging to the app element fails with `kAXErrorCannotComplete` for
   `hang_window_ms`. Without AX trust, hang detection is reported `unavailable`, not "responsive".
 - `terminate`: verify identity → `NSRunningApplication.terminate` → wait `grace_ms` → re-verify →
@@ -432,15 +515,45 @@ Common rules:
 
 | Op | Preconditions | Failures | Twin fidelity | Evidence |
 |---|---|---|---|---|
-| `capture.screenshot {region_pt?\|window?, display, name?}` | broker connected; region inside display | `capability.missing` (no broker), `driver.invalid_argument`, `driver.stale_ref`, `viewer.capture_broken`, `capability.display_geometry_mismatch` | native (`viewer framebuffer`) | PNG artifact: path, sha256, pixel dims, scale, region |
+| `capture.screenshot {region_pt?\|window?, display, name?}` | `capture-screenshot` declared; source available (below); region inside display | `policy.capability_undeclared`, `capability.missing`, `capability.tcc_grant_missing` (ScreenCaptureKit source), `driver.invalid_argument`, `driver.stale_ref`, `viewer.capture_broken`, `capability.display_geometry_mismatch` | per source (below) | PNG artifact: path, sha256, pixel dims, scale, region, `source`, fidelity, mechanism |
 
-- The agent converts the region to pixels and calls `host.capture` on the broker; the broker
-  captures through `ViewerDriver::capture`, writes `artifacts/driver/shots/<n>.png` and returns
-  `{path, sha256, w, h}`; the agent re-hashes the file and fails `harness.invariant_violation` on
-  mismatch.
-- `window` capture is a framebuffer crop of the window's bounds; the result lists
-  `overlapping_windows` (refs above it intersecting the crop) and `off_screen` honestly.
-- An all-black frame on a connected viewer → `viewer.capture_broken` and session taint (R7).
+Two sources, selected by the Stagefile through the existing fidelity requirement on
+`capture-screenshot` (no new Stagefile key):
+
+| Stagefile (`requires`, resolved per attempt) | Source | Fidelity / mechanism | Grant |
+|---|---|---|---|
+| `capture-screenshot` (default) | `viewer_framebuffer`: broker `host.capture` → `ViewerDriver::capture` | `emulated` / `viewer framebuffer` (session display over RFB; window = crop) | none (SPEC fact 7) |
+| `{capability: capture-screenshot, fidelity: native}` | `screen_capture_kit`: ScreenCaptureKit in the agent (`SCScreenshotManager`, display or `SCContentFilter` window content) | `native` / `ScreenCaptureKit` | Screen Recording for `Stage Driver.app` in the target account |
+
+- The source is fixed for the attempt by the engine when it writes the policy file
+  (`declared.requirements`) and recorded in `DriverRecord.capture.source`. If a native
+  requirement appears anywhere in the attempt's resolved set (profile or test/hook), the source is
+  `screen_capture_kit` for every capture of that attempt.
+- **No fallback, ever.** With `screen_capture_kit` selected and the grant not `granted`, preflight
+  fails the attempt `not_run` with `capability.tcc_grant_missing`,
+  `details:{service:"screen_recording", requester:<agent bundle id>, source:"screen_capture_kit"}`
+  and the remediation "run `stage permissions` and grant Screen Recording to Stage Driver in the
+  stage account". The viewer is not called (`host.capture` count 0). A grant revoked mid-attempt
+  fails that op with the same error. With `viewer_framebuffer` selected and the viewer broken,
+  the op fails `viewer.capture_broken` even if Screen Recording happens to be granted.
+- Capability reporting (`stage_core::mode` expected delivery for `capture-screenshot` in Twin):
+  `available`/`emulated`/`viewer framebuffer` by default. Native is `available` only when the
+  agent's Screen Recording probe reads `granted`. It is `unavailable` with the remediation above
+  when the probe reads `denied`/`not_determined`, and `unprobed` until probed, never assumed.
+- `viewer_framebuffer`: the agent converts the region to pixels and calls `host.capture` on the
+  broker; the broker re-checks the declared set (§4.0), captures, writes
+  `artifacts/driver/shots/<n>.png` and returns `{path, sha256, w, h}`; the agent re-hashes the
+  file and fails `harness.invariant_violation` on mismatch. `window` capture is a crop of the
+  window's bounds; the result lists `overlapping_windows` and `off_screen`. An all-black frame on
+  a connected viewer → `viewer.capture_broken` and session taint (R7).
+- `screen_capture_kit`: the agent writes the PNG itself to `artifacts/driver/shots/<n>.png`
+  (`write_atomic_private`), hashing what it wrote. Window capture is window content (occlusion
+  does not apply). Pixel dims MUST equal region × `backing_scale`, else
+  `capability.display_geometry_mismatch`.
+- The Screen Recording grant is obtained once through the owner-initiated `stage permissions`
+  flow in the stage account through the viewer (§4.6 grant procedure). Stage never clicks a
+  prompt or toggle itself. If macOS requires admin credentials for the stage account, R6
+  approval applies.
 
 ### 4.5 Clipboard (`clipboard`)
 
@@ -462,7 +575,7 @@ Common rules:
 
 | Op | Preconditions | Failures | Twin fidelity | Evidence |
 |---|---|---|---|---|
-| `notifications.post {title, body, key}` | agent notification authorization granted | `capability.missing` (`reason:"authorization_…"`) | native (test-scoped) | key, title/body lengths |
+| `notifications.post {title, body, key}` | `notifications` declared; agent notification authorization `granted` | `capability.tcc_grant_missing` (`service:"notifications"`) | native (test-scoped) | key, title/body lengths |
 | `notifications.list {}` | same | same | native | count |
 | `notifications.clear {keys[]?}` | every key run-scoped | `policy.guard_refused` (nothing removed) | native | count |
 | `windows.list {app?, on_screen_only}` | — | `driver.stale_ref` | native | count |
@@ -476,6 +589,15 @@ Common rules:
   notifications (observing the app's own notifications needs the in-app adapter, #7:
   `notification.appears` on a non-run key → `capability.missing`). `run.close` clears all of
   this run's notifications.
+- **Grant procedure (one-time, per target account):** `stage permissions` runs the signed
+  `Stage Driver.app` in the stage account, which calls
+  `UNUserNotificationCenter.requestAuthorization` once. The owner clicks Allow **in the viewer**;
+  Stage never automates the click. `stage permissions` then reads the authorization state and
+  records `granted` or the actual state. Runs never request authorization (no mid-run prompt);
+  until the state is `granted`, `notifications` is `unavailable` with remediation
+  "run `stage permissions`". The Screen Recording grant (§4.4) uses the same flow. Both grants
+  bind to the bundle's signing identity: a re-signed agent with a different identity reads
+  `not_determined` and is reported, never assumed granted.
 - Windows come from `CGWindowListCopyWindowInfo` in the target session. `win:` refs map CGWindowIDs
   per run. Owner is an `app:` ref for owned apps, else `{"owner":"system"|"other"}` without name.
   Titles only for owned apps, read through AX. Bounds are display-local logical points; windows on
@@ -488,6 +610,11 @@ Conditions v1: `app.running`, `app.exited`, `app.frontmost`, `window.exists`, `w
 `ax.exists`, `ax.gone`, `ax.value {equals|contains}`, `ax.enabled`, `clipboard.equals {sha256}`,
 `notification.appears {key}`, `file.exists {path}` (inside workspace, nofollow),
 `screen.changed {region_pt, baseline_sha256, min_changed_fraction}`.
+
+Declared capabilities required (§4.0), always plus `gui`: `app.*` → `app-launch`;
+`window.*` → none extra; `ax.*` → `ax`; `clipboard.equals` → `clipboard`;
+`notification.appears` → `notifications`; `file.exists` → none extra; `screen.changed` →
+`capture-screenshot` (using the attempt's capture source, §4.4).
 
 - Each poll yields `true`, `false` or `unknown{code, reason}`. Only `true` succeeds. Negative
   conditions (`*.gone`, `app.exited`) are `true` only on a complete observation of absence; an
@@ -537,9 +664,11 @@ prompt. The engine preflight (§5.2) refuses before the test starts when a requi
 
 ### 5.2 Attempt lifecycle
 
-1. Engine preflight: write policy, create `broker/`, spawn agent (§3.1), wait up to
+1. Engine preflight: resolve the attempt's declared set and capture source (§4.4), write the
+   policy, create `broker/` with a fresh broker token, spawn the agent (§3.1), wait up to
    `agent_ready_timeout_ms` for its broker connection, verify identity, call `capabilities.get`
-   and `permissions.status`, check `TestSpec.requires`. Unmet → test `not_run` with
+   and `permissions.status`, check every declared requirement (including Screen Recording when
+   the source is `screen_capture_kit`). Unmet → test `not_run` with
    `capability.missing`/`capability.tcc_grant_missing`; the script is never executed.
 2. Snapshot the target account's processes (pid + identity) as the attempt baseline.
 3. Run the script under `ProcessSupervisor::run` semantics (timeout → `timeout.test`, cancel →
@@ -565,39 +694,69 @@ adapter. "Corroborated" = the driver journal for this attempt contains an error 
 | exit 0, any pass condition fails | `error`/`incomplete` | the failing condition's code |
 | exit 1, or any exit not listed | `fail` | last product-class driver error in the journal, else `test.assertion_failed` |
 | exit 7, corroborated | `not_run` if no mutating op succeeded this attempt, else `error` | the journal's `capability.*` code |
-| exit 97 / 98, corroborated | `error` / `timeout` | the journal's `policy.*` / `timeout.operation` |
-| exit 7 / 97 / 98 not corroborated | `error` | `test.adapter_failed` (Q5) |
+| exit 97 / 98, corroborated | `error` / `timeout` | the journal's `policy.*` (incl. `policy.capability_undeclared`) / `timeout.operation` |
+| exit 7 / 97 / 98 not corroborated by a matching driver error | `error` | `test.adapter_failed`: a script cannot turn a failure into "not run" or "refused" without evidence |
 | exit 70 | `error` | `cleanup.teardown_failed` (the script's own cleanup) |
+| a row that would be `pass`, then residue found with `cleanup.residual_processes: fail` | `fail` | `test.residual_processes` |
+| any other row, then residue found with `fail` | unchanged | unchanged; `test.residual_processes` added as a secondary error |
 
 Pass conditions: exit 0; not timed out or cancelled; the agent was alive and untainted at script
 end; `run.close` succeeded with a verified cleanup report; the journal is complete (`journal.end`
 present, line count and sha256 match); no `harness.invariant_violation` or
-`permission.prompt_seen` event. CLI exit codes are the class exits of §1.6, so `set -e` scripts
+`permission.prompt_seen` event; residue reaped and verified gone (§5.4), and none found when the
+suite sets `residual_processes: fail`. CLI exit codes are the class exits of §1.6, so `set -e` scripts
 propagate the right class.
 
 ### 5.4 Residue
 
-After the script and `run.close`, any target-account process absent from the baseline and started
-after the attempt began is residue (e.g. a daemon the script forked). The engine signals it with
-identity verification (R3: stage account), records `residual_processes[]` (pid, start, argv hash)
-and fails cleanup (`cleanup.incomplete`) only if one survives SIGKILL (Q1). This baseline method
-is valid only when `isolated-session` is `native` (a dedicated account); other presentations use
-the agent's launch records only.
+- **Definition.** After the script and `run.close`, residue is every target-account process that
+  is absent from the attempt baseline, started after the attempt began, and is either (a) still in
+  the script's process group or session, or (b) an orphan (parent = launchd/init) that is not a
+  launchd-managed job of the target domain (`launchctl print gui/<uid>` job pids, read-only,
+  through `ProcessTable`). A double-forked, `setsid` daemon is (b). An on-demand system agent that
+  launchd started for the account is not residue and is never signalled.
+- **Always reaped.** Stage ALWAYS kills residue, whatever the Stagefile says, so nothing leaks
+  into the next attempt or run. SIGTERM → `kill_grace_ms` → SIGKILL, each preceded by a
+  `ProcessIdentity` re-check (R3: stage account; never by name). Every residue process is
+  recorded in `DriverRecord.cleanup.residual_processes[]` (pid, start, argv sha256, signal that
+  ended it). A process that survives SIGKILL, or whose absence cannot be verified, is
+  `cleanup.incomplete` (70) in every setting.
+- **Verdict setting.** New Stagefile key, suite-wide, following the existing schema conventions
+  (snake_case key, snake_case enum values, `as_str`/`FromStr` like `AppInstall`, default omitted
+  from canonical form so existing plan hashes do not change):
+  ```yaml
+  cleanup:
+    residual_processes: warn   # default; or: fail
+  ```
+  `stage_core::stagefile::schema` gains `CleanupSpec { residual_processes: ResidualProcesses }`
+  on `NormalizedManifest` (`ResidualProcesses::{Warn, Fail}`); `validate.rs` rejects other values
+  with `config.manifest_schema_invalid` at `/cleanup/residual_processes`; the published
+  `stagefile-v1` JSON Schema adds it as an optional field (additive within v1, Area 03 §4.7).
+  - `warn`: the test verdict is unchanged; the attempt carries an evidence warning
+    `residual_processes_reaped {count}`, and the run summary lists it.
+  - `fail`: residue makes the test `fail` with `test.residual_processes` (§5.3), after it has
+    been reaped.
+- **Scope.** This baseline method is valid only when `isolated-session` is `native` (a dedicated
+  account). Other presentations reap only processes the agent launched (its fsynced launch
+  records) and report other residue detection as `not_run` with a reason, never as "none found".
 
 ## 6. Failure-path guarantees
 
 Every path below ends with: no held input, no in-flight op, no agent-launched app alive, clipboard
-restored or loudly not, run notifications cleared, `driver.sock`/`token`/`ready.json`/`driver/`
+restored or loudly not, run notifications cleared, `driver.sock`/`token`/`ready.json`/`driver/` and `broker/`
 removed, journal ended or marked incomplete, and a result that is never `pass` unless §5.3 holds.
 
 | Fault | Detection | Released / cleaned | Reported |
 |---|---|---|---|
+| capability undeclared | agent dispatch or broker re-check | nothing done yet | `policy.capability_undeclared` naming capability and Stagefile pointer |
 | capability missing | dispatch or preflight | nothing done yet | `capability.missing`; preflight → `not_run` |
+| opt-in capture source without grant | preflight or dispatch | nothing captured; no fallback | `capability.tcc_grant_missing` (`screen_recording`, `stage permissions` remediation) |
+| leftover processes | post-attempt residue scan | always killed and verified | warning (`warn`) or `test.residual_processes` (`fail`); survivor → `cleanup.incomplete` |
 | permission missing | preflight or dispatch | nothing done yet | `capability.tcc_grant_missing` with service, requester, setup remediation |
 | app crash | `NOTE_EXIT` + crash report | app refs stale; waits fail fast | `app.crashed` event, `test.app_crashed` on in-flight ops, crash report path/sha256 |
 | app hang | AX liveness | in-flight op cancelled | `test.app_hung`; `app.not_responding` event |
 | stale ref | ref table identity check | — | `driver.stale_ref` with reason |
-| client disconnect (EOF, error, partial frame, write timeout) | read/write error | that connection's in-flight op cancelled, its held state released within `release_deadline_ms` (`input.released`), its queue dropped | journal `conn.closed`; other connections unaffected; refs stay valid (run-scoped) |
+| client disconnect (EOF, error, partial frame, write timeout) | read/write error | that connection's in-flight op cancelled, its held state released within `release_deadline_ms` (`input.released`), its queue dropped | journal `conn.closed`; other connections unaffected; refs stay valid (instance-scoped) |
 | socket loss / agent crash | broker EOF on engine side; CLI connect error | engine: terminate script group, terminate apps from fsynced journal records (identity-verified), remove `driver/` via session job | running test `error` with `session.tainted`; CLI `session.not_up`; journal `complete:false` |
 | broker loss | agent sees broker EOF | agent runs close semantics | `session.tainted` to every later op |
 | op timeout | monotonic deadline | as cancel | `timeout.operation` with `last` |
@@ -619,18 +778,23 @@ a `Drop`-guarded scope so a panic in an op still releases. A failed release is
   {lines, sha256}`. Args are summarised (op, refs, lengths), never raw text, clipboard, values,
   titles or token.
 - `DriverRecord` (new, `stage_core::evidence_v2`, attached per test attempt): `protocol`,
-  `agent {version, build_sha}`, `capabilities`, `undeclared_capabilities_used`, `display`,
-  `permissions`, `apps[] {app_ref, bundle_id, attached, launch_ms, state, exit, crash_report}`,
+  `agent {version, build_sha, bundle_id, signing_identity_sha256}`, `declared {requirements,
+  entry}`, `undeclared_refusals[] {op, capability}`, `capabilities`, `display`, `permissions`,
+  `capture {source:"viewer_framebuffer"|"screen_capture_kit", fidelity, mechanism, shots[]}`,
+  `apps[] {app_ref, bundle_id, attached, launch_ms, state, exit, crash_report}`,
   `ops {by_op: {count, errors_by_code}}`, `assertions[]`, `auth {denials}`, `cleanup {held_released,
   apps_terminated, clipboard_restored, notifications_cleared, socket_removed, token_removed,
-  driver_dir_removed, residual_processes}`, `journal {path, sha256, lines, complete}`. Every field
-  that was not observed is `{"status":"unknown"|"not_run","reason":…}`.
+  driver_dir_removed, broker_dir_removed, residual_processes {setting:"warn"|"fail", reaped[],
+  survivors[], detection:"baseline"|"not_run"}}`, `journal {path, sha256, lines, complete}`.
+  Every field that was not observed is `{"status":"unknown"|"not_run","reason":…}`.
 
 ## 8. Reuse map
 
 | Part | Builds on |
 |---|---|
-| Error codes, envelopes, exit classes | `stage_core::error::{ErrorCode, StageError, Phase, Remediation}`; add `DriverProtocolUnsupported` to `define_error_codes!` |
+| Error codes, envelopes, exit classes | `stage_core::error::{ErrorCode, StageError, Phase, Remediation}`; add `DriverProtocolUnsupported`, `PolicyCapabilityUndeclared`, `TestResidualProcesses` to `define_error_codes!` |
+| Declared set, capture source, residue setting | `stage_core::stagefile::plan` requirement resolution (profile ∪ test/hook `requires`, `RequirementSet`); `stagefile::schema` + `validate.rs` + `canonical.rs` for `CleanupSpec`; `mode.rs` expected delivery for `capture-screenshot` (emulated viewer default, native ScreenCaptureKit) |
+| Residue scan | `stage_engine::platform::{ProcessTable, ProcessProbe}`, `supervisor::{drain_group, terminate_group}`; Linux tests run the harness as child subreaper so orphans stay observable |
 | Redaction of errors, journal, evidence | `stage_core::redact::Redactor` (`scrub_value`, `redact_envelope_value`, `with_known_secrets`) |
 | Capabilities, fidelity, requirements | `stage_core::mode::{CapabilityId, CapabilityFidelity, CapabilityResult, CapabilityRequirement, resolve_capability}` |
 | Run id, run paths, env | `evidence_v2::new_run_id`, `stage_engine::workspace::{RunPaths, build_test_env}`, `roots::EngineRoots::run_root` |
@@ -640,13 +804,14 @@ a `Drop`-guarded scope so a panic in an op still releases. A failed release is
 | Process identity, ledger, supervision | new `stage_platform::process::ProcessIdentity` behind `stage_engine::platform::ProcessProbe::start_identity`; `supervisor::{ProcessLedger, ProcessLedgerRecord, ProcessSupervisor}` + `ProcessKind::DriverAgent` |
 | Framing | `stage_engine::line_reader::read_capped_line` (+`Partial`); move to `stage-platform` so `stage-driver` need not depend on the engine |
 | Hello/auth flow | `staged::daemon::serve_connection` hello-first pattern; `stage-platform::rpc::DaemonClient` line client shape |
-| Broker socket (0660, lab group) | `unix::group_gid`, `secure_fs::chmod_dir_no_follow`, `stage-helper::bind_helper_socket` bind-to-temp-then-rename |
+| Broker socket + token (0660/0640, lab group) | `unix::group_gid`, `secure_fs::chmod_dir_no_follow`, `stage-helper::bind_helper_socket` bind-to-temp-then-rename; a group-readable variant of `unix::read_private_secret_file` (exact mode 0640, expected gid) |
 | Journal, bundle, verdict | `stage_engine::journal` conventions; `evidence_v2::{BundleWriter, TestResult, AttemptRecord}` + `DriverRecord` |
 | Broker capture | `stage_engine::platform::ViewerDriver::capture`, `stage_macos::viewer::MacViewerDriver`, `stage-viewerd` client |
 | Session spawn | `ModeBackend` gains `spawn_session_process`; Twin uses the runner queue (`mac/runner.sh`) |
 | Guard | `stage_core::guard` denylists for launch/attach paths |
 | Fakes | `stage-testkit::{FakePlatform, FakeClock, FakeFaults}` + new `FakeDriverBackend`; `stage-test-support::{short_temp_root, watchdog}`. `FakeViewer::start` stops writing `driver/token` (the agent owns that dir). |
-| Agent core | new `crates/stage-driver` (`#![forbid(unsafe_code)]`: wire types, limits, client, CLI, server core, ref table, predicate engine, `DriverBackend` trait); `stage-driverd` macOS backend in a separate crate (Q-lang) |
+| Agent core | new `crates/stage-driver` (Rust, `#![forbid(unsafe_code)]`: wire types, limits, client, CLI, server core incl. §4.0 enforcement, ref table, predicate engine, `DriverBackend` trait) |
+| macOS agent | new `crates/stage-driverd` (Rust binary + macOS `DriverBackend` through `objc2`; the only driver crate with `unsafe`, each block commented), packaged as signed `Stage Driver.app` by `stage-install` with the existing signing support in `stage_macos::signing` |
 
 ## 9. Adversarial corpus
 
@@ -684,8 +849,9 @@ Framing and protocol
 Token and socket
 17. `L` Wrong token (one bit flipped), wrong length, uppercase hex, wrong `run_id`: identical
     `policy.peer_denied` message; journal names the failed check; token absent from all output.
-18. `L` Replay: token of run A presented to run B's agent → denied. Token of the same run on a
-    second connection → accepted (documented). Token bytes never appear in journal, evidence,
+18. `L` Replay: token of run A presented to run B's agent → denied; token of attempt 1 presented
+    to attempt 2's agent in the same run → denied. Token of the same instance on a second
+    connection → accepted (documented). Token bytes never appear in journal, evidence,
     stderr or `ps` argv (canary scan of the bundle and `/proc/*/cmdline`).
 19. `L` Token file mode 0640, 0604; nlink 2 (hardlink); symlink to a valid token; FIFO; 66 bytes;
     and owner ≠ euid through the pure metadata validator with a synthetic stat value: client
@@ -719,9 +885,9 @@ Identity and processes
 29. `L` `ProcessIdentity` unknown for the target pid: treated as mismatch, no signal.
 30. `L` Agent identity check: `ready.json` names a pid of another uid or a start before the
     launch request: engine refuses, tears down, records `policy.peer_denied`.
-31. `L` Script forks a double-forked, `setsid` daemon and exits 0: daemon listed in
-    `residual_processes`, killed, verified gone; test status per Q1; no process of the target uid
-    started after the baseline survives.
+31. `L` Agent removed `driver/` but the engine's session-job verification cannot run (fake
+    fault): cleanup `cleanup.verification_failed`, `driver_dir_removed:{"status":"not_run"}`,
+    never "clean".
 32. `L` Argv with shell metacharacters (`$(touch /tmp/x)`, `;`, `|`, backticks, `*`, newline,
     `'`, `"`, empty string, non-UTF-8 bytes): the script receives them byte-exact in `$@`
     (it writes them NUL-separated to an artifact), the marker file is not created.
@@ -740,7 +906,8 @@ Input, refs and capabilities
     sees no held state.
 38. `L` Stale AX ref after relaunch: `ax:` ref from instance 1 used after `app.terminate` +
     `app.launch`: `driver.stale_ref` even though the fake would resolve the same path in instance
-    2. Ref from another run's prefix: `driver.stale_ref` `foreign_run`. Evicted ref:
+    2. Ref from another instance (previous attempt of the same run, or another run):
+    `driver.stale_ref` `foreign_instance`. Evicted ref:
     `driver.stale_ref` `evicted`.
 39. `L` `ax.query` truncated at `ax_max_nodes` with no match: `complete:false`; `wait.for
     ax.gone` on it never succeeds and times out with `last.unknown`.
@@ -779,65 +946,142 @@ Clipboard and notifications
 53. `L` `clipboard.read` on a pasteboard with no text type: `{present:false}`; on an unreadable
     pasteboard: error, never `""`.
 
+Broker channel
+54. `L` Broker token wrong (one bit), absent, wrong format; driver token presented on the broker
+    socket; broker token presented on the driver socket: `policy.peer_denied` with an identical
+    message per socket; the journal names the failed check; no token material anywhere.
+55. `L` A test process (target uid, can read the group-readable `broker/token`) dials
+    `broker.sock` with the correct broker token: the engine rejects on peer pid/identity ≠ the
+    recorded agent; the real agent's channel is unaffected. A second connection after the agent
+    connected is rejected too.
+56. `L` Impostor listener at the `broker.sock` path (other pid): the agent checks the server's
+    peer credentials before sending the token, sends 0 token bytes, removes its own `driver/`
+    and exits `policy.peer_denied`.
+57. `L` `broker/token` mode 0644, 0600, wrong group, symlink, nlink 2, 66 bytes: the agent refuses
+    start and removes what it created. Lab group with a third member (synthetic group data
+    through the pure validator): the engine refuses before spawning (`policy.guard_refused`).
+
+Declared capabilities (§4.0)
+58. `L` Undeclared via the CLI: test declares `[gui]`, calls `$STAGE_DRIVER clipboard write`:
+    `policy.capability_undeclared`, `details.capability:"clipboard"`,
+    `details.entry.pointer:"/tests/0/requires"`, remediation names the Stagefile entry to edit;
+    fake pasteboard untouched; CLI exit 97; the script's `exit $?` is corroborated → `error`.
+59. `L` **Direct-socket bypass:** the script reads the token and writes raw NDJSON to the socket:
+    `clipboard.write` alone; pipelined behind a declared op; on a second concurrent connection;
+    as `wait.for clipboard.equals`; with a duplicate-key trick hiding the op. Every variant is
+    refused with `policy.capability_undeclared` (or `request.invalid` for the duplicate key);
+    fake backend call count 0; every refusal is in `DriverRecord.undeclared_refusals`.
+60. `L` Agent started with a policy file writable by its euid (on Linux: a same-uid file),
+    a symlinked policy, or a policy with an unknown field: start refused `policy.guard_refused`;
+    no `driver/` created.
+61. `L` Broker re-check: a fake agent process, spawned and recorded by the engine in the Linux
+    harness, sends `host.capture` for an attempt that did not declare `capture-screenshot`: the
+    engine refuses `policy.capability_undeclared`; fake viewer capture count 0.
+62. `L` Scoping: profile declares `ax`, setup hook declares `[gui, clipboard]`, test declares
+    `[gui]`: `ax` works in both; clipboard works in the hook and is refused in the test with the
+    test's pointer.
+63. `L` Undeclared-free ops: a test declaring `[]` can call `session.info`, `capabilities.get`,
+    `coords.convert`, `events.poll`, `cancel`; `permissions.status` is refused naming `gui`.
+
+Screenshot sources (§4.4)
+64. `L` Default: test declares `capture-screenshot`, Screen Recording `denied` in the fake: the
+    preflight passes; the shot goes through `host.capture`; `capture.source:"viewer_framebuffer"`,
+    `fidelity:"emulated"`; fake ScreenCaptureKit call count 0.
+65. `L` Opt-in granted: `{capability: capture-screenshot, fidelity: native}` with the fake grant
+    `granted`: ScreenCaptureKit path, `fidelity:"native"`, `source:"screen_capture_kit"`;
+    `host.capture` count 0.
+66. `L` Opt-in without grant (`denied`, `not_determined`, `unknown` each): test `not_run`,
+    `capability.tcc_grant_missing`, `details.service:"screen_recording"`,
+    `details.source:"screen_capture_kit"`, remediation `stage permissions`; script never
+    spawned; viewer capture count 0.
+67. `L` Grant revoked mid-attempt (fake flips to `denied`): the next capture fails
+    `capability.tcc_grant_missing`; no viewer capture; earlier shots keep their `source` label.
+68. `L` Default source with the viewer returning black frames while Screen Recording is
+    granted: `viewer.capture_broken`, session tainted; ScreenCaptureKit count 0.
+69. `L` Native requirement only in the profile, default in the test: that test uses
+    `screen_capture_kit` for every shot, and the evidence says so.
+
+Residual processes (§5.4)
+70. `L` Setting absent (`warn`): the script double-forks a `setsid` daemon and exits 0: test
+    `pass` with evidence warning `residual_processes_reaped {count:1}`; the daemon is killed and
+    verified gone; the next attempt's baseline contains no process from this one.
+71. `L` `residual_processes: fail`, same script: test `fail`, `test.residual_processes` with the
+    daemon's pid/start/argv hash; the daemon is still killed and verified gone.
+72. `L` `fail`, script exits 1 and leaves a daemon: status `fail` with the script's primary code;
+    `test.residual_processes` is secondary; daemon killed.
+73. `L` A launchd-managed job started for the account during the test (fake `ProcessTable` marks
+    it managed): not residue, never signalled, in both settings.
+74. `L` Residue that survives SIGKILL or whose absence cannot be verified (fake fault): exit 70
+    `cleanup.incomplete` in both settings; never `pass`.
+75. `L` Schema: `cleanup: {residual_processes: kill}` → `config.manifest_schema_invalid` at
+    `/cleanup/residual_processes`; a Stagefile without `cleanup` produces the same canonical plan
+    hash as before the field existed (golden fixture).
+76. `L` Presentation without a dedicated account (fake `isolated-session` not native): residue
+    detection `not_run` with reason; only agent-launched apps are reaped; never reported as
+    "none found".
+
+Notifications grant
+77. `L` Notification authorization `not_determined`: a test declaring `notifications` is
+    `not_run` with `capability.tcc_grant_missing` (`service:"notifications"`); the agent never
+    calls `requestAuthorization` during a run (fake asserts 0 calls).
+
 Lab acceptance
-54. `lab-only` Agent spawned through the runner in `glance-stage`: asid matches, `lsof` shows only
-    the Unix socket, a second account cannot connect, `run.close` leaves no `driver/`.
-55. `lab-only` LaunchServices stdio capture of the sample app works or reports `unavailable`.
-56. `lab-only` Sample app crash flag: `app.crashed` with crash report path/sha256; terminate of a
+78. `lab-only` Agent spawned through the runner in `glance-stage`: asid matches, `lsof` shows only
+    Unix sockets, a second account cannot connect to `driver.sock`, broker channel authenticates,
+    `run.close` leaves no `driver/` or `broker/`.
+79. `lab-only` LaunchServices stdio capture of the sample app works or reports `unavailable`;
+    normal quit reports exit `unknown`, never `0`.
+80. `lab-only` Sample app crash flag: `app.crashed` with crash report path/sha256; terminate of a
     hung sample app escalates and leaves no process.
-57. `lab-only` Screenshot via broker matches the sample app's known pixel at a logical point at
-    scale 2; virtual-display facts labelled `emulated`.
-58. `lab-only` `stage test --mode twin` on the generic sample: pass, `DriverRecord` complete,
-    zero residual processes/sockets/tokens, console snapshot diff empty, watchdog clean.
+81. `lab-only` Default screenshot via the viewer matches the sample app's known pixel at a logical
+    point at scale 2, labelled `emulated`/`viewer_framebuffer`; virtual-display facts `emulated`.
+82. `lab-only` Before the Screen Recording grant, a native-capture test is `not_run` with the
+    `stage permissions` remediation. After the one-time grant to `Stage Driver.app` (owner acts in
+    the viewer; Stage never clicks), the same test passes with `screen_capture_kit`/`native`, and
+    the window capture shows window content under an overlapping window.
+83. `lab-only` One-time notification grant: `stage permissions` triggers the prompt in the stage
+    session; the owner clicks Allow in the viewer; the state reads `granted`; a scoped
+    post/list/clear run passes and leaves no notification of this run in Notification Center.
+84. `lab-only` `stage test --mode twin` on the generic sample: pass, `DriverRecord` complete, zero
+    residual processes/sockets/tokens, no `driver/`/`broker/` left, console snapshot diff empty,
+    watchdog clean; a variant leaving a daemon passes with the warning under `warn` and fails under
+    `fail`, both with the daemon gone.
 
 ## 10. Slice plan
 
 Each slice is one fast-forward merge, ≤ 600 changed lines (tests included), gated by
-`dev/gate.sh`, pushed for Linux + macOS CI. Opus security review = **S**.
+`dev/gate.sh`, pushed for Linux + macOS CI. Opus security review = **S**. Corpus numbers refer to
+§9.
 
 | # | Slice | Crates | Corpus | Risk |
 |---|---|---|---|---|
-| 1 | **Protocol + transport skeleton + shell E2E on a fake agent.** `stage-driver` crate: envelope, limits, capped framing with `Partial`, `hello`/version, token mint/verify with `ct_eq_32`, private dir/ready file, server core with `session.info`, CLI `session info --json`, `exec-spec` trampoline; `FakeDriverBackend`; Linux test runs a trivial `#!/bin/sh` test through the engine shell path calling `$STAGE_DRIVER session info` and passes. New error code. | stage-driver, stage-platform, stage-core, stage-engine, stage-testkit | 1–3, 5–10, 17, 19–21, 32, 33 | high **S** |
-| 2 | **Transport hardening.** `peer_cred` (uid+pid), `ProcessIdentity`, client server-verification, timeouts, cancel, backpressure, connection caps, mutation lane, `events.poll`, held-state registry + disconnect release, journal + redaction. | stage-driver, stage-platform, stage-engine | 4, 11–16, 18, 22, 23, 26, 28, 29, 37 | high **S** |
-| 3 | **Engine integration.** Policy file, `spawn_session_process`, agent verification + ledger kind, broker socket + channel, `run.close`, preflight, residue baseline/reap, stale-run reaping, §5.3 classification, `DriverRecord` skeleton, env reserved-key plan check. Lab: agent up/close on Twin with `session.info` only. | stage-engine, staged, stage-core, stage-macos, stage-testkit | 24, 27, 30, 31, 34–36, 42, 44, 54 | high **S**, lab |
-| 4 | **macOS agent bootstrap + coordinates.** macOS backend crate skeleton: session/asid check, display descriptor, `coords.convert`, `capabilities.get`, `permissions.status`; install layout for `stage-driverd`/`stage-driver`. Lab: descriptor and permission states on Twin. | stage-driverd (macOS backend), stage-driver, stage-install | 45–47 | medium, lab |
-| 5 | **App lifecycle.** launch/attach/terminate/state, identity, stdio, crash report lookup, hang probe, events; fake + macOS. Lab: 55, 56. | stage-driver, macOS backend, stage-testkit | 28, 43, 55, 56 | high **S** (signals), lab |
-| 6 | **AX + windows.** Ref table, tree/query/inspect/action/set_value/focus, windows list/get; fake + macOS. | stage-driver, macOS backend | 38, 39 | medium |
-| 7 | **Wait/assert.** Tri-state predicate engine, all v1 conditions, assertion records into `DriverRecord`. | stage-driver, stage-core | 15, 39, 40, 41 | medium |
-| 8 | **Screenshots, clipboard, notifications.** Broker `host.capture`, crop/hash, black frame; clipboard snapshot/restore; scoped notifications; fake + macOS. Lab: 57. | stage-driver, staged, stage-macos, macOS backend | 46–53, 57 | high **S** (privacy), lab |
-| 9 | **Generic sample + Twin acceptance.** `examples/notes-app` (window, text field, button, crash/hang flags) + `Stagefile.yaml` + `tests/smoke.sh`/`tests/interaction.sh`; lab run under `systemd-run --user --collect --unit=stage-driver-accept`: `stage test --mode twin` ×10 consecutive, each pass with zero residue. | examples, profiles, docs | 58 | medium, lab |
+| 1 | **Protocol + transport skeleton + shell E2E on a fake agent.** `stage-driver` crate: envelope, limits, capped framing with `Partial`, `hello`/version, driver token mint/verify with `ct_eq_32`, private dir/ready file, server core with `session.info`, CLI `session info --json`, `exec-spec` trampoline; `FakeDriverBackend`; a Linux test runs a trivial `#!/bin/sh` test through the engine shell path calling `$STAGE_DRIVER session info` and passes. Adds `driver.protocol_unsupported`. | stage-driver, stage-platform, stage-core, stage-engine, stage-testkit | 1–3, 5–10, 17, 19–21, 32, 33 | high **S** |
+| 2 | **Transport hardening.** `peer_cred` (uid+pid), `ProcessIdentity`, client server-verification, timeouts, cancel, backpressure, connection caps, mutation lane, `events.poll`, held-state registry + disconnect release, journal + redaction. | stage-driver, stage-platform, stage-engine | 4, 11–16, 18, 22, 23, 25, 26, 28, 29, 37 | high **S** |
+| 3 | **Engine integration.** Per-attempt policy file, `spawn_session_process`, agent verification + ledger kind, broker dir/socket/token + bidirectional channel, `run.close`, preflight, §5.3 classification (incl. uncorroborated 7/97/98 → `test.adapter_failed`), `DriverRecord` skeleton, reserved env-key plan check. Lab: agent up/close on Twin with `session.info` only (78). | stage-engine, staged, stage-core, stage-platform, stage-macos, stage-testkit | 27, 30, 31, 34–36, 42, 44, 54–57, 78 | high **S**, lab |
+| 4 | **Declared-capability enforcement + residue.** §4.0 checks in the agent dispatch and the broker, `policy.capability_undeclared`; `cleanup.residual_processes` in the Stagefile schema/validate/canonical/JSON Schema; residue scan, always-reap, verdict rules, `test.residual_processes`; stale-run reaping (§2.7). | stage-driver, stage-engine, staged, stage-core, stage-testkit | 24, 58–63, 70–76 | high **S** |
+| 5 | **macOS agent bootstrap.** `stage-driverd` crate (Rust + `objc2`): session/asid check, display descriptor, `coords.convert`, `capabilities.get`, `permissions.status`; signed `Stage Driver.app` packaging and install layout for `stage-driverd`/`stage-driver`; the generic sample app `examples/notes-app` (window, text field, button, crash/hang flags) used by later lab steps. Lab: descriptor, permission states, stable signing identity across reinstall. | stage-driverd, stage-driver, stage-install, examples | 45–47 | medium, lab |
+| 6 | **App lifecycle.** launch/attach/terminate/state on LaunchServices, identity, stdio, crash report lookup, hang probe, events; exit codes always `unknown`; fake + macOS. Lab: 79, 80. | stage-driver, stage-driverd, stage-testkit | 28, 43, 79, 80 | high **S** (signals), lab |
+| 7 | **AX + windows.** Ref table (instance-scoped), tree/query/inspect/action/set_value/focus, windows list/get; fake + macOS. | stage-driver, stage-driverd | 38, 39 | medium |
+| 8 | **Wait/assert.** Tri-state predicate engine, all v1 conditions with their declared-capability mapping, assertion records into `DriverRecord`. | stage-driver, stage-core | 15, 39–41 | medium |
+| 9 | **Screenshots, both sources.** Source selection from the declared fidelity, broker `host.capture` (viewer framebuffer, crop, hash, black frame), ScreenCaptureKit in the agent, no-fallback rules, `mode.rs` expected delivery, `DriverRecord.capture`. Lab: 81, and 82 including the one-time Screen Recording grant through the viewer. | stage-driver, stage-driverd, staged, stage-macos, stage-core | 46–48, 64–69, 81, 82 | high **S** (TCC, no fallback), lab |
+| 10 | **Clipboard, notifications, Twin acceptance.** Clipboard snapshot/restore; scoped notifications; `stage permissions` notification-grant step; sample `Stagefile.yaml` + `tests/smoke.sh`/`tests/interaction.sh` (+ a leftover-daemon variant). Lab: 83 (one-time notification grant through the viewer), then the acceptance run below (84). | stage-driver, stage-driverd, stage (CLI `permissions`), examples, profiles | 49–53, 77, 83, 84 | high **S** (privacy), lab |
 
-Lab acceptance run (slice 9): `stage up` → `stage test --mode twin` on the sample ×10 →
-`stage down`, all inside one systemd unit; quote the gate summary and each run's verdict path;
-residual check = no `glance-stage` process outside baseline, no `driver/` under any run root,
-console snapshot diff empty, `machine_state_changes=[]`.
+Lab acceptance run (slice 10), under `systemd-run --user --collect --unit=stage-driver-accept`:
+`stage up` → `stage test --mode twin` on the sample ×10 consecutive → the leftover-daemon variant
+once with `residual_processes: warn` and once with `fail` → `stage down`. Quote the gate summary
+and each run's verdict path. Residual check after every run: no `glance-stage` process outside the
+baseline, no `driver/` or `broker/` under any run root, console snapshot diff empty,
+`machine_state_changes=[]`.
 
-## 11. Open questions (owner decision)
+## 11. Decisions (owner, recorded)
 
-- **Q-lang Agent language.** Rust agent (protocol, auth, ref table, predicates shared with the
-  Linux fake; macOS frameworks through `objc2` in a separate crate where `unsafe` is confined) or
-  Area 05's Swift agent speaking the same protocol. *Recommend Rust*: one implementation of the
-  security-critical transport, Linux-testable, no Swift/Rust drift.
-- **Q1 Leaked processes.** A script that leaves a daemon behind: kill + record + warning with the
-  test verdict unchanged, or fail the test. *Recommend kill + record + warning*; fail only if the
-  kill does not take (`cleanup.incomplete`).
-- **Q2 Twin screenshot mechanism.** Viewer framebuffer through the broker (native, no TCC, needs
-  the owner-side broker connection) or ScreenCaptureKit in the agent (needs a Screen Recording
-  grant seeded for the agent in the stage account). *Recommend broker.*
-- **Q3 Undeclared capabilities.** Allow ops whose capability the test did not list in `requires`
-  (fail at op time if unavailable, record as undeclared) or refuse them. *Recommend allow and
-  record*; a strict flag can come later.
-- **Q4 App exit status.** Keep LaunchServices launches (app is its own TCC-responsible process,
-  exit code `unknown`, crash from crash reports) or `posix_spawn` (real exit codes, TCC requests
-  attributed to the agent). *Recommend LaunchServices.*
-- **Q5 Self-declared exit codes.** Scripts exiting 7/97/98 without a matching driver error:
-  `test.adapter_failed` (harness error) or plain `fail`. *Recommend `test.adapter_failed`*: a
-  script must not turn a failure into "not run" without evidence.
-- **Q6 Notification identity.** Test-scoped notifications require the agent to ship as a signed
-  `.app` with notification authorization granted once in the stage account during
-  `stage permissions` setup. Accept this setup step? *Recommend yes*; until granted,
-  `notifications` is `unavailable` with that remediation.
-- **Q7 Broker channel permissions.** The owner↔target broker socket needs a group both accounts
-  share (0660, dir 0750, the existing lab group) with peer-identity checks as the real auth.
-  The alternative is routing broker traffic through runner job files (no cross-uid socket, but
-  file-polling latency for every capture). *Recommend the group socket.*
+| Topic | Decision | Where |
+|---|---|---|
+| Agent language | Rust; macOS frameworks through `objc2` in `stage-driverd` | §0.8, §8 |
+| Leftover processes | Always killed and recorded; default verdict unchanged + evidence warning; `cleanup.residual_processes: fail` makes leftovers a test failure | §5.4, §5.3 |
+| Screenshot source | Both: viewer framebuffer by default (`emulated`, no grant); ScreenCaptureKit opt-in via `fidelity: native` (Screen Recording grant); evidence labels the source; missing grant → `capability.tcc_grant_missing` with remediation; never a fallback | §4.4 |
+| Undeclared capabilities | Refused with `policy.capability_undeclared` naming the capability and the Stagefile entry; enforced in the agent and the broker | §4.0 |
+| App exit status | LaunchServices; exit code `unknown`, never `0` | §4.2 |
+| Reserved exit codes without a matching driver error | `test.adapter_failed` | §5.3 |
+| Notifications identity | Signed `Stage Driver.app`; one-time grant by the owner through the viewer in the stage account | §4.6, slice 10 |
+| Broker channel | 0660 lab-group socket, broker-token authenticated, peer credentials checked on both ends | §2.5 |
