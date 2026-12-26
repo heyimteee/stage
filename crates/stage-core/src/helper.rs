@@ -1264,6 +1264,105 @@ struct HelperPlanContext<'a> {
     observed_disabled: Option<&'a [String]>,
 }
 
+/// Static argument validation (uid range, names, labels, tags, TCC service). It needs no
+/// host observation, so callers run it before any environment probe (console identity, root
+/// checks) and report a bad argument the same way on every platform.
+pub fn validate_helper_op_args(op: &HelperOp) -> Result<()> {
+    let uid = helper_op_uid(op);
+    if uid < 502 {
+        return Err(Error::Refused(vec![format!(
+            "uid {uid} is below 502 (console and system uids are protected by R1)"
+        )]));
+    }
+    if let Some(account) = helper_op_account(op) {
+        if !valid_account(account) {
+            return Err(Error::Refused(vec![format!(
+                "invalid stage account name '{account}' (must match [a-z0-9_-]{{1,{MAX_ACCOUNT_LEN}}})"
+            )]));
+        }
+        if RESERVED_ACCOUNTS.contains(&account) {
+            return Err(Error::Refused(vec![format!(
+                "reserved account '{account}' cannot be used for a stage"
+            )]));
+        }
+    }
+    match op {
+        HelperOp::CreateStageAccount { full_name, .. }
+            if !valid_account_display_name(full_name) =>
+        {
+            return Err(Error::Refused(vec![format!(
+                "invalid account full name {full_name:?} (1-128 printable ASCII letters/digits/spaces . ' - _)"
+            )]));
+        }
+        HelperOp::SeedGoldenHome { profile_hash, .. } if !valid_profile_hash(profile_hash) => {
+            return Err(Error::Refused(vec![format!(
+                "invalid profile hash {profile_hash:?} (1-128 ASCII letters/digits . - _)"
+            )]));
+        }
+        HelperOp::SeedTccApproval { bundle_id, .. } if !valid_tcc_bundle_id(bundle_id) => {
+            return Err(Error::Refused(vec![format!(
+                "invalid TCC bundle_id {bundle_id:?} (1-255 ASCII reverse-DNS letters/digits . -)"
+            )]));
+        }
+        _ => {}
+    }
+    if let HelperOp::SeedGoldenHome {
+        prelogin_disable_labels,
+        ..
+    } = op
+    {
+        if prelogin_disable_labels.len() > MAX_PRELOGIN_DISABLE_LABELS {
+            return Err(Error::Refused(vec![format!(
+                "too many prelogin disable labels ({} > {MAX_PRELOGIN_DISABLE_LABELS})",
+                prelogin_disable_labels.len()
+            )]));
+        }
+        for label in prelogin_disable_labels {
+            if !valid_label(label) {
+                return Err(Error::Refused(vec![format!(
+                    "invalid launchd label '{label}' for prelogin disable"
+                )]));
+            }
+            if is_protected_label(label) {
+                return Err(Error::Refused(vec![format!(
+                    "protected login/session/capture label '{label}' cannot be disabled"
+                )]));
+            }
+        }
+    }
+    if let Some(label) = match op {
+        HelperOp::ResetHomeFromGolden {
+            golden_home_tag, ..
+        }
+        | HelperOp::VerifyGoldenHome {
+            golden_home_tag, ..
+        } => Some(golden_home_tag),
+        _ => None,
+    } {
+        if !valid_golden_home_tag(label) {
+            return Err(Error::Refused(vec![format!(
+                "invalid golden-home tag '{label}'"
+            )]));
+        }
+    }
+    if let HelperOp::SeedTccApproval {
+        service, bundle_id, ..
+    } = op
+    {
+        if !TCC_SERVICES.contains(&service.as_str()) {
+            return Err(Error::Refused(vec![format!(
+                "unknown TCC service '{service}' (allowed: accessibility, listen_event, screen_capture)"
+            )]));
+        }
+        if PROTECTED_BUNDLES.contains(&bundle_id.as_str()) {
+            return Err(Error::Refused(vec![format!(
+                "protected bundle {bundle_id} is refused for TCC seeding"
+            )]));
+        }
+    }
+    Ok(())
+}
+
 fn build_helper_plan(
     op: HelperOp,
     now_unix: u64,
@@ -1288,97 +1387,7 @@ fn build_helper_plan(
             )]));
         }
     }
-    if uid < 502 {
-        return Err(Error::Refused(vec![format!(
-            "uid {uid} is below 502 (console and system uids are protected by R1)"
-        )]));
-    }
-    if let Some(account) = helper_op_account(&op) {
-        if !valid_account(account) {
-            return Err(Error::Refused(vec![format!(
-                "invalid stage account name '{account}' (must match [a-z0-9_-]{{1,{MAX_ACCOUNT_LEN}}})"
-            )]));
-        }
-        if RESERVED_ACCOUNTS.contains(&account) {
-            return Err(Error::Refused(vec![format!(
-                "reserved account '{account}' cannot be used for a stage"
-            )]));
-        }
-    }
-    match &op {
-        HelperOp::CreateStageAccount { full_name, .. }
-            if !valid_account_display_name(full_name) =>
-        {
-            return Err(Error::Refused(vec![format!(
-                "invalid account full name {full_name:?} (1-128 printable ASCII letters/digits/spaces . ' - _)"
-            )]));
-        }
-        HelperOp::SeedGoldenHome { profile_hash, .. } if !valid_profile_hash(profile_hash) => {
-            return Err(Error::Refused(vec![format!(
-                "invalid profile hash {profile_hash:?} (1-128 ASCII letters/digits . - _)"
-            )]));
-        }
-        HelperOp::SeedTccApproval { bundle_id, .. } if !valid_tcc_bundle_id(bundle_id) => {
-            return Err(Error::Refused(vec![format!(
-                "invalid TCC bundle_id {bundle_id:?} (1-255 ASCII reverse-DNS letters/digits . -)"
-            )]));
-        }
-        _ => {}
-    }
-    if let HelperOp::SeedGoldenHome {
-        prelogin_disable_labels,
-        ..
-    } = &op
-    {
-        if prelogin_disable_labels.len() > MAX_PRELOGIN_DISABLE_LABELS {
-            return Err(Error::Refused(vec![format!(
-                "too many prelogin disable labels ({} > {MAX_PRELOGIN_DISABLE_LABELS})",
-                prelogin_disable_labels.len()
-            )]));
-        }
-        for label in prelogin_disable_labels {
-            if !valid_label(label) {
-                return Err(Error::Refused(vec![format!(
-                    "invalid launchd label '{label}' for prelogin disable"
-                )]));
-            }
-            if is_protected_label(label) {
-                return Err(Error::Refused(vec![format!(
-                    "protected login/session/capture label '{label}' cannot be disabled"
-                )]));
-            }
-        }
-    }
-    if let Some(label) = match &op {
-        HelperOp::ResetHomeFromGolden {
-            golden_home_tag, ..
-        }
-        | HelperOp::VerifyGoldenHome {
-            golden_home_tag, ..
-        } => Some(golden_home_tag),
-        _ => None,
-    } {
-        if !valid_golden_home_tag(label) {
-            return Err(Error::Refused(vec![format!(
-                "invalid golden-home tag '{label}'"
-            )]));
-        }
-    }
-    if let HelperOp::SeedTccApproval {
-        service, bundle_id, ..
-    } = &op
-    {
-        if !TCC_SERVICES.contains(&service.as_str()) {
-            return Err(Error::Refused(vec![format!(
-                "unknown TCC service '{service}' (allowed: accessibility, listen_event, screen_capture)"
-            )]));
-        }
-        if PROTECTED_BUNDLES.contains(&bundle_id.as_str()) {
-            return Err(Error::Refused(vec![format!(
-                "protected bundle {bundle_id} is refused for TCC seeding"
-            )]));
-        }
-    }
+    validate_helper_op_args(&op)?;
 
     let (requires_approval, target) = match &op {
         HelperOp::CreateStageAccount { account, admin, .. } => (*admin, Some(account.as_str())),
@@ -1964,6 +1973,25 @@ pub fn plan_details(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn argument_validation_refuses_low_uid_without_any_console_observation() {
+        let op = HelperOp::CreateStageAccount {
+            account: String::from("smoke"),
+            uid: 501,
+            full_name: String::from("Smoke"),
+            admin: false,
+        };
+        let error = validate_helper_op_args(&op).unwrap_err().to_string();
+        assert!(error.contains("below 502"), "{error}");
+        let ok = HelperOp::CreateStageAccount {
+            account: String::from("smoke"),
+            uid: 502,
+            full_name: String::from("Smoke"),
+            admin: false,
+        };
+        validate_helper_op_args(&ok).unwrap();
+    }
+
     use super::*;
     use crate::approvals::ApprovalKind;
 

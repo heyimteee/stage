@@ -10,7 +10,8 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use stage_core::helper::{
-    parse_helper_op_args, preview_helper_op_with_context, HelperOp, DEFAULT_HELPER_STATE_DIR,
+    parse_helper_op_args, preview_helper_op_with_context, validate_helper_op_args, HelperOp,
+    DEFAULT_HELPER_STATE_DIR,
 };
 use stage_helper::{
     ensure_shell_free_pub as ensure_shell_free, failure, print_dry_run_plan,
@@ -75,6 +76,9 @@ fn run_one_shot(cli: Cli) -> Result<i32> {
         ));
     }
     let op = parse_helper_op_args(&cli.operation).map_err(refusal)?;
+    // Argument validation needs no host observation: do it before the console probe so a bad
+    // argument is refused identically on every platform, whatever the host session looks like.
+    validate_helper_op_args(&op).map_err(anyhow::Error::new)?;
     let default_state_dir = std::path::PathBuf::from(DEFAULT_HELPER_STATE_DIR);
     let state_dir = cli.state_dir.as_ref().unwrap_or(&default_state_dir);
     let baseline = match &op {
