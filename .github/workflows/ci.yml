@@ -34,17 +34,24 @@ jobs:
       - run: bash dev/test-target-guard.sh
 
   macos:
+    # The two build variants run as parallel jobs: together they no longer fit one job's limit.
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [default, fake-backend]
+    name: macos (${{ matrix.variant }})
     runs-on: macos-latest
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
         with:
+          key: ${{ matrix.variant }}
           cache-directories: target-feature
-      - run: bash dev/gate.sh --no-cross --test-timeout 25
+      - run: bash dev/gate.sh --no-cross --variant ${{ matrix.variant }} --test-timeout 25
       - if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: gate-logs-macos
+          name: gate-logs-macos-${{ matrix.variant }}
           path: target/gate-logs
           if-no-files-found: ignore

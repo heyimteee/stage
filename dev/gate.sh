@@ -5,6 +5,8 @@
 #   dev/gate.sh --stress        ... plus 36 parallel stress runs (lead, before merging)
 #   dev/gate.sh --rev <rev>     gate <rev> in a throwaway detached worktree with its own build dirs
 #   dev/gate.sh --no-cross      skip the macOS cross-check (CI's native macOS job)
+#   --variant <default|fake-backend>  run one build variant only (CI splits them into parallel
+#                               jobs); default: both
 #   --test-timeout <minutes>    deadline per full test run (default 20); a hang is a FAIL that
 #                               names the tests still running, instead of a silent job timeout
 #
@@ -14,15 +16,17 @@
 # target dirs (target/, target-feature/) so neither overwrites the other's binaries.
 set -uo pipefail
 
-stress=0 cross=1 rev="" parallel="" test_timeout=20
+stress=0 cross=1 rev="" parallel="" test_timeout=20 variant=both
 while [ $# -gt 0 ]; do
   case $1 in
     --stress) stress=1 ;;
     --no-cross) cross=0 ;;
     --rev) rev=${2:?--rev needs a revision}; shift ;;
     --parallel) parallel=${2:?--parallel needs a number}; shift ;;
+    --variant) variant=${2:?--variant needs default or fake-backend}; shift
+      case $variant in default | fake-backend) ;; *) echo "unknown variant: $variant" >&2; exit 2 ;; esac ;;
     --test-timeout) test_timeout=${2:?--test-timeout needs minutes}; shift ;;
-    -h | --help) sed -n '2,14p' "$0"; exit 0 ;;
+    -h | --help) sed -n '2,16p' "$0"; exit 0 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
   shift
@@ -92,12 +96,13 @@ step() { # <label> <log> <command...>: record ok/FAIL from the command's exit st
   if "$@" >"$logs/$log" 2>&1; then echo "ok   $label"; else bad "$label"; grep -E '^(error|warning)|-->|panicked' "$logs/$log" | head -8; fi
 }
 step "fmt" fmt.txt cargo fmt --all --check
-step "clippy default" clippy-default.txt D clippy -q --workspace --all-targets -- -D warnings
-step "clippy fake-backend" clippy-feature.txt X clippy -q --workspace --all-targets "${F[@]}" -- -D warnings
+want() { [ "$variant" = both ] || [ "$variant" = "$1" ]; } # <default|fake-backend>
+want default && step "clippy default" clippy-default.txt D clippy -q --workspace --all-targets -- -D warnings
+want fake-backend && step "clippy fake-backend" clippy-feature.txt X clippy -q --workspace --all-targets "${F[@]}" -- -D warnings
 if [ "$cross" = 1 ]; then
   # macOS compile check from Linux: catches cfg and type differences before CI does.
-  step "macos check default" mac-default.txt D check -q --workspace --all-targets --target aarch64-apple-darwin
-  step "macos check fake-backend" mac-feature.txt X check -q --workspace --all-targets --target aarch64-apple-darwin "${F[@]}"
+  want default && step "macos check default" mac-default.txt D check -q --workspace --all-targets --target aarch64-apple-darwin
+  want fake-backend && step "macos check fake-backend" mac-feature.txt X check -q --workspace --all-targets --target aarch64-apple-darwin "${F[@]}"
 fi
 
 with_deadline() { # <seconds> <log> <command...>: run in its own process group; 124 on timeout
@@ -131,11 +136,12 @@ tests() { # <name> <runner> [cargo args]: full --no-fail-fast run, counts summed
     grep -E 'panicked at|^    [A-Za-z0-9_:]+$|^error' "$log" | head -10
   fi
 }
-tests default DT
-tests fake-backend XT "${F[@]}"
+want default && tests default DT
+want fake-backend && tests fake-backend XT "${F[@]}"
 
 startup() { # CLI start-up budget: median of 5 runs of a read-only command in an empty HOME
   local bin=$target_default/debug/stage limit_ms=500 ms
+  want default || bin=$target_feature/debug/stage # a fake-backend-only run built only that variant
   [ -x "$bin" ] || { bad "startup: $bin was not built"; return; }
   if ! ms=$(python3 -I - "$bin" "$scrub_home" <<'PY'
 import os, statistics, subprocess, sys, time
@@ -184,9 +190,10 @@ if [ "$stress" = 1 ]; then
     wait
   }
   rm -f "$logs"/stress-*
-  for r in 1 2 3 4; do run_stress "d$r" DT; done
-  for r in 1 2; do run_stress "f$r" XT "${F[@]}"; done
-  for kind in d f; do
+  kinds=""
+  if want default; then for r in 1 2 3 4; do run_stress "d$r" DT; done; kinds="$kinds d"; fi
+  if want fake-backend; then for r in 1 2; do run_stress "f$r" XT "${F[@]}"; done; kinds="$kinds f"; fi
+  for kind in $kinds; do
     runs=$(ls "$logs"/stress-"$kind"*.rc 2>/dev/null | wc -l)
     failing=$(grep -Lx 0 "$logs"/stress-"$kind"*.rc 2>/dev/null | wc -l)
     echo "stress $kind: $failing/$runs failing"
