@@ -6,8 +6,12 @@ use std::time::{Duration, Instant};
 
 use stage_core::error::{ErrorCode, Phase, StageError};
 
+use crate::held::HeldScope;
+
 /// Shared between the executor running an op and the connection reader that may cancel it.
 pub struct OpCtx {
+    id: String,
+    held: HeldScope,
     cancelled: AtomicBool,
     parked: Mutex<()>,
     wake: Condvar,
@@ -16,14 +20,24 @@ pub struct OpCtx {
 }
 
 impl OpCtx {
-    pub fn new(timeout: Duration) -> Self {
+    pub fn new(id: &str, timeout: Duration, held: HeldScope) -> Self {
         Self {
+            id: id.to_owned(),
+            held,
             cancelled: AtomicBool::new(false),
             parked: Mutex::new(()),
             wake: Condvar::new(),
             timeout,
             deadline: Mutex::new(None),
         }
+    }
+
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    pub fn held(&self) -> &HeldScope {
+        &self.held
     }
 
     /// Start the deadline clock when the op begins executing (queue time does not count).

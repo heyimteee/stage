@@ -1163,6 +1163,18 @@ the listener together with a wake pipe; `Timeouts` (§1.3 ranges), connection ca
 Blocker 2 is half done: `policy::load_policy` validates the file (owner, mode, strict schema) and is
 tested, but `Agent::start` does not call it yet; slice 3 passes the loaded policy in `AgentConfig`.
 
-Deferred to the next slice: held-state registry with release on disconnect, mutation lane,
-`events.poll`, redaction-specific journal events, corpus 16, 28 and 37, and reimplementing
-`ProcessProbe::start_identity` on `ProcessIdentity`.
+Also landed (slice 2, part 2): the backend declares its own ops (`DriverBackend::op_class` and
+`call`; `None` is `request.unknown_op`), mutation ops pass one run-wide FIFO lane (`lane::Lane`; a
+cancel or deadline while waiting leaves the line), `events.poll {after_seq, max?}` over a bounded
+ring (`events::EventRing`; a poll below the floor gets one `events.gap` whose `seq` is the last
+dropped one; at most `MAX_POLL_EVENTS` per poll), held state per connection (`held::HeldScope`,
+released through `DriverBackend::release` when the connection ends; the journal and an
+`input.released` event carry `elapsed_ms`; a failed or late release (`release_deadline_ms`, now in
+`Timeouts`) taints the session with `release.late` and a `session.tainted` event), `redaction.applied`
+journal entries (the fact, never the text), `Agent::wait_idle`, and `target::signal_if_current`
+(`driver.stale_ref` and no signal when the recorded identity is unknown or differs). Corpus 14 (held
+state), 16, 28, 37 are tests of these. There is no input op in v1 yet; the held registry is
+exercised through the fake backend's `fake.hold`.
+
+Deferred: reimplementing `ProcessProbe::start_identity` and every start-identity reader on one
+`ProcessIdentity` (part B, after the #5 hardening merge).

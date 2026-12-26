@@ -16,6 +16,9 @@ use stage_platform::line_reader::{read_capped_line, CappedLine};
 use stage_platform::unix;
 
 use crate::agent::{invariant, io_failure, lock, Shared};
+use crate::backend::OpClass;
+use crate::events::EventKind;
+use crate::held::HeldScope;
 use crate::limits;
 use crate::op::OpCtx;
 use crate::peer;
@@ -24,6 +27,7 @@ use crate::wire::{self, EnvelopeError, Request};
 
 const DENIED_MESSAGE: &str = "driver connection denied";
 const CANCEL_OP: &str = "cancel";
+const EVENTS_POLL_OP: &str = "events.poll";
 
 pub(crate) fn denied() -> StageError {
     StageError::new(
@@ -58,7 +62,15 @@ impl<'a> Wire<'a> {
     }
 
     pub(crate) fn send(&self, frame: Value) -> Result<(), StageError> {
-        let frame = redact_envelope_value(&self.shared.redactor, frame);
+        let redacted = redact_envelope_value(&self.shared.redactor, frame.clone());
+        if redacted != frame {
+            // Say that something was masked, never what.
+            self.shared.journal.record(
+                "redaction.applied",
+                json!({"conn_id": self.conn_id, "id": frame.get("id")}),
+            )?;
+        }
+        let frame = redacted;
         let mut bytes = serde_json::to_vec(&frame)
             .map_err(|error| invariant(format!("encode response frame: {error}")))?;
         bytes.push(b'\n');
@@ -337,16 +349,48 @@ fn next_frame(
 /// Serve one accepted connection to completion and release its slot.
 pub(crate) fn serve(shared: &Shared, stream: UnixStream, conn_id: u64) {
     let outcome = serve_connection(shared, &stream, conn_id);
-    let released = lock(&shared.streams).map(|mut streams| streams.remove(&conn_id));
-    shared.active.fetch_sub(1, Ordering::SeqCst);
+    let removed = lock(&shared.streams).map(|mut streams| streams.remove(&conn_id));
     drop(stream.shutdown(std::net::Shutdown::Both));
-    if let Some(error) = outcome.err().or_else(|| released.err()) {
+    // The op loop has ended, so nothing can still be adding held state for this connection.
+    let released = release_held(shared, conn_id);
+    shared.connection_done();
+    if let Some(error) = outcome.err().or(removed.err()).or(released.err()) {
         // If this write fails the journal's failed flag taints the session, so it is not silent.
         drop(shared.journal.record(
             "conn.error",
             json!({"conn_id": conn_id, "code": error.code.as_str()}),
         ));
     }
+}
+
+/// Undo everything a finished connection still holds, within `release_deadline_ms` (§6).
+fn release_held(shared: &Shared, conn_id: u64) -> Result<(), StageError> {
+    let items = shared.held.take_conn(conn_id)?;
+    if items.is_empty() {
+        return Ok(());
+    }
+    let started = Instant::now();
+    let failed = items
+        .iter()
+        .filter(|held| shared.backend.release(held).is_err())
+        .count();
+    let elapsed = started.elapsed();
+    let elapsed_ms = u64::try_from(elapsed.as_millis())
+        .map_err(|_| invariant("release elapsed time overflow"))?;
+    let data = json!({
+        "conn_id": conn_id, "count": items.len(), "failed": failed, "elapsed_ms": elapsed_ms,
+    });
+    shared.journal.record("input.released", data.clone())?;
+    shared
+        .events
+        .emit(EventKind::InputReleased, None, data.clone())?;
+    if failed > 0 || elapsed > Duration::from_millis(shared.timeouts.release_ms) {
+        // Input may still be held on the platform: taint the session and say so.
+        shared.release_failed.store(true, Ordering::SeqCst);
+        shared.journal.record("release.late", data.clone())?;
+        shared.events.emit(EventKind::SessionTainted, None, data)?;
+    }
+    Ok(())
 }
 
 fn serve_connection(shared: &Shared, stream: &UnixStream, conn_id: u64) -> Result<(), StageError> {
@@ -600,7 +644,11 @@ fn admit(session: &Session<'_>, request: Request) -> Result<Option<Entry>, Stage
         None => shared.timeouts.default_op_ms,
     };
     Ok(Some(Entry::Run {
-        ctx: Arc::new(OpCtx::new(Duration::from_millis(timeout))),
+        ctx: Arc::new(OpCtx::new(
+            &request.id,
+            Duration::from_millis(timeout),
+            HeldScope::new(Arc::clone(&shared.held), conn_id),
+        )),
         request,
     }))
 }
@@ -667,26 +715,70 @@ fn run_op(
     if shared.tainted() {
         return Err(tainted_error());
     }
-    let outcome = match request.op.as_str() {
-        "session.info" => wire::check_keys(&request.args, &[]).and_then(|()| {
-            shared.journal.record(
-                "op.start",
-                json!({"conn_id": conn_id, "id": request.id, "op": request.op}),
-            )?;
-            let info = shared.backend.session_info(ctx)?;
-            serde_json::to_value(info).map_err(|error| invariant(format!("encode info: {error}")))
-        }),
-        _ => Err(StageError::new(
+    let class = match request.op.as_str() {
+        "session.info" | EVENTS_POLL_OP => Some(OpClass::Read),
+        other => shared.backend.op_class(other),
+    };
+    let outcome = match class {
+        None => Err(StageError::new(
             ErrorCode::RequestUnknownOp,
             Phase::Parse,
             format!("unknown op `{}`", request.op),
         )),
+        Some(class) => {
+            shared.journal.record(
+                "op.start",
+                json!({"conn_id": conn_id, "id": request.id, "op": request.op}),
+            )?;
+            // A mutation holds the run-wide lane for the whole op; reads never wait for it.
+            let lane = match class {
+                OpClass::Mutation => Some(shared.lane.enter(ctx)?),
+                OpClass::Read => None,
+            };
+            let result = dispatch(shared, request, ctx);
+            drop(lane);
+            result
+        }
     };
     shared.journal.record(
         "op.end",
         json!({"conn_id": conn_id, "id": request.id, "ok": outcome.is_ok()}),
     )?;
     outcome
+}
+
+fn dispatch(shared: &Shared, request: &Request, ctx: &OpCtx) -> Result<Value, StageError> {
+    match request.op.as_str() {
+        "session.info" => wire::check_keys(&request.args, &[]).and_then(|()| {
+            let info = shared.backend.session_info(ctx)?;
+            serde_json::to_value(info).map_err(|error| invariant(format!("encode info: {error}")))
+        }),
+        EVENTS_POLL_OP => events_poll(shared, &request.args),
+        other => shared.backend.call(other, &request.args, ctx),
+    }
+}
+
+fn events_poll(shared: &Shared, args: &Map<String, Value>) -> Result<Value, StageError> {
+    wire::check_keys(args, &["after_seq", "max"])?;
+    let after = args
+        .get("after_seq")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| wire::invalid_argument("/args/after_seq", "`after_seq` must be a number"))?;
+    let max = match args.get("max") {
+        None => limits::MAX_POLL_EVENTS,
+        Some(value) => value
+            .as_u64()
+            .and_then(|max| usize::try_from(max).ok())
+            .filter(|max| (1..=limits::MAX_POLL_EVENTS).contains(max))
+            .ok_or_else(|| {
+                wire::invalid_argument(
+                    "/args/max",
+                    &format!("`max` must be 1..={}", limits::MAX_POLL_EVENTS),
+                )
+            })?,
+    };
+    let polled = shared.events.poll(after, max)?;
+    Ok(json!({"events": polled.events, "next_after_seq": polled.next_after_seq}))
 }
 
 fn deny(

@@ -1267,20 +1267,24 @@ impl Drop for TempRootGuard {
     }
 }
 
-/// Fake driver backend: fixed display facts, counts every backend call so tests can assert that
-/// a refused or malformed request never reached the platform, and can hold calls at a gate so
-/// tests can observe an op in flight, cancel it, or fill a connection's queue.
+/// Fake driver backend: fixed display facts plus a handful of `fake.*` ops, counting every
+/// backend call so tests can assert that a refused request never reached the platform, holding
+/// calls at a gate so tests can observe an op in flight, and recording button state.
 pub struct FakeDriverBackend {
     info: stage_driver::backend::SessionInfo,
     calls: std::sync::atomic::AtomicU64,
-    gate: Mutex<FakeGate>,
-    entered: std::sync::Condvar,
+    state: Mutex<DriverFakeState>,
+    changed: std::sync::Condvar,
+    sink: Mutex<Option<stage_driver::events::EventSink>>,
 }
 
 #[derive(Default)]
-struct FakeGate {
+struct DriverFakeState {
     closed: bool,
     entered: u64,
+    log: Vec<String>,
+    buttons: std::collections::BTreeSet<String>,
+    button_ups: u64,
 }
 
 impl FakeDriverBackend {
@@ -1288,8 +1292,9 @@ impl FakeDriverBackend {
         Self {
             info: stage_driver::backend::SessionInfo { display },
             calls: std::sync::atomic::AtomicU64::new(0),
-            gate: Mutex::new(FakeGate::default()),
-            entered: std::sync::Condvar::new(),
+            state: Mutex::new(DriverFakeState::default()),
+            changed: std::sync::Condvar::new(),
+            sink: Mutex::new(None),
         }
     }
 
@@ -1297,30 +1302,83 @@ impl FakeDriverBackend {
         self.calls.load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    fn gate(&self) -> std::sync::MutexGuard<'_, FakeGate> {
-        self.gate
+    fn state(&self) -> std::sync::MutexGuard<'_, DriverFakeState> {
+        self.state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Hold every later `session.info` inside the backend until `open_gate`.
+    /// Hold every later gated backend call until `open_gate`.
     pub fn close_gate(&self) {
-        self.gate().closed = true;
+        self.state().closed = true;
     }
 
     pub fn open_gate(&self) {
-        self.gate().closed = false;
+        self.state().closed = false;
+        self.changed.notify_all();
     }
 
-    /// Block until `count` backend calls have been entered (no timing involved).
+    /// Block until `count` gated backend calls have been entered (no timing involved).
     pub fn wait_entered(&self, count: u64) {
-        let mut gate = self.gate();
-        while gate.entered < count {
-            gate = self
-                .entered
-                .wait(gate)
+        let mut state = self.state();
+        while state.entered < count {
+            state = self
+                .changed
+                .wait(state)
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
         }
+    }
+
+    /// The enter/exit log of `fake.mutate` and `fake.read` calls, in order.
+    pub fn log(&self) -> Vec<String> {
+        self.state().log.clone()
+    }
+
+    pub fn button_ups(&self) -> u64 {
+        self.state().button_ups
+    }
+
+    /// Block until `count` button-ups were recorded.
+    pub fn wait_button_ups(&self, count: u64) {
+        let mut state = self.state();
+        while state.button_ups < count {
+            state = self
+                .changed
+                .wait(state)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+    }
+
+    fn pass(&self, ctx: &stage_driver::op::OpCtx) -> Result<(), StageError> {
+        {
+            let mut state = self.state();
+            state.entered += 1;
+            self.changed.notify_all();
+        }
+        loop {
+            ctx.check()?;
+            if !self.state().closed {
+                return Ok(());
+            }
+            ctx.park(std::time::Duration::from_millis(
+                stage_driver::limits::MIN_POLL_MS,
+            ));
+        }
+    }
+
+    fn text_arg<'a>(
+        args: &'a serde_json::Map<String, serde_json::Value>,
+        key: &str,
+    ) -> Result<&'a str, StageError> {
+        args.get(key)
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| {
+                fake_error(
+                    ErrorCode::DriverInvalidArgument,
+                    Phase::Execute,
+                    format!("`{key}` must be a string"),
+                )
+            })
     }
 }
 
@@ -1330,20 +1388,101 @@ impl stage_driver::backend::DriverBackend for FakeDriverBackend {
         ctx: &stage_driver::op::OpCtx,
     ) -> Result<stage_driver::backend::SessionInfo, StageError> {
         self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        {
-            let mut gate = self.gate();
-            gate.entered += 1;
-            self.entered.notify_all();
+        self.pass(ctx)?;
+        Ok(self.info.clone())
+    }
+
+    fn op_class(&self, op: &str) -> Option<stage_driver::backend::OpClass> {
+        use stage_driver::backend::OpClass;
+        match op {
+            "fake.mutate" | "fake.hold" => Some(OpClass::Mutation),
+            "fake.read" | "fake.held" | "fake.echo" | "fake.emit" => Some(OpClass::Read),
+            _ => None,
         }
-        loop {
-            ctx.check()?;
-            if !self.gate().closed {
-                return Ok(self.info.clone());
+    }
+
+    fn call(
+        &self,
+        op: &str,
+        args: &serde_json::Map<String, serde_json::Value>,
+        ctx: &stage_driver::op::OpCtx,
+    ) -> Result<serde_json::Value, StageError> {
+        use serde_json::json;
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        match op {
+            "fake.mutate" | "fake.read" => {
+                let tag = Self::text_arg(args, "tag")?.to_owned();
+                self.state().log.push(format!("enter {tag}"));
+                let passed = self.pass(ctx);
+                self.state().log.push(format!("exit {tag}"));
+                passed?;
+                Ok(json!({"tag": tag}))
             }
-            ctx.park(std::time::Duration::from_millis(
-                stage_driver::limits::MIN_POLL_MS,
-            ));
+            "fake.hold" => {
+                let button = Self::text_arg(args, "button")?.to_owned();
+                self.state().buttons.insert(button.clone());
+                ctx.held().hold("mouse_button", &button)?;
+                Ok(json!({}))
+            }
+            "fake.held" => {
+                let buttons: Vec<String> = self.state().buttons.iter().cloned().collect();
+                Ok(json!({"buttons": buttons}))
+            }
+            "fake.echo" => Ok(json!({"text": Self::text_arg(args, "text")?})),
+            "fake.emit" => {
+                let count = args
+                    .get("count")
+                    .and_then(serde_json::Value::as_u64)
+                    .ok_or_else(|| {
+                        fake_error(
+                            ErrorCode::DriverInvalidArgument,
+                            Phase::Execute,
+                            "`count` must be a number",
+                        )
+                    })?;
+                let sink = self
+                    .sink
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clone()
+                    .ok_or_else(|| {
+                        fake_error(
+                            ErrorCode::HarnessInvariantViolation,
+                            Phase::Execute,
+                            "events were never bound",
+                        )
+                    })?;
+                for index in 0..count {
+                    sink.emit(
+                        stage_driver::events::EventKind::AppRunning,
+                        Some(ctx.id()),
+                        json!({"i": index}),
+                    )?;
+                }
+                Ok(json!({}))
+            }
+            _ => Err(fake_error(
+                ErrorCode::RequestUnknownOp,
+                Phase::Parse,
+                format!("fake backend has no op `{op}`"),
+            )),
         }
+    }
+
+    fn release(&self, held: &stage_driver::backend::Held) -> Result<(), StageError> {
+        let mut state = self.state();
+        if state.buttons.remove(&held.key) {
+            state.button_ups += 1;
+        }
+        self.changed.notify_all();
+        Ok(())
+    }
+
+    fn bind_events(&self, sink: stage_driver::events::EventSink) {
+        *self
+            .sink
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(sink);
     }
 }
 

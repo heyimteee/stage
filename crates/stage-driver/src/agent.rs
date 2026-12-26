@@ -63,6 +63,12 @@ pub(crate) struct Shared {
     pub(crate) streams: Mutex<BTreeMap<u64, UnixStream>>,
     pub(crate) workers: Mutex<Vec<JoinHandle<()>>>,
     pub(crate) active: AtomicUsize,
+    pub(crate) held: Arc<crate::held::HeldRegistry>,
+    pub(crate) events: Arc<crate::events::EventRing>,
+    pub(crate) lane: crate::lane::Lane,
+    pub(crate) release_failed: AtomicBool,
+    idle: Mutex<()>,
+    idle_changed: std::sync::Condvar,
     wake: std::os::fd::OwnedFd,
 }
 
@@ -185,6 +191,8 @@ impl Agent {
         for secret in secrets {
             crate::token::wipe_string(secret);
         }
+        let events = crate::events::EventRing::new();
+        backend.bind_events(crate::events::EventSink::new(Arc::clone(&events)));
         let shared = Arc::new(Shared {
             redactor,
             timeouts: config.timeouts.validate()?,
@@ -200,6 +208,12 @@ impl Agent {
             streams: Mutex::new(BTreeMap::new()),
             workers: Mutex::new(Vec::new()),
             active: AtomicUsize::new(0),
+            held: crate::held::HeldRegistry::new(),
+            events,
+            lane: crate::lane::Lane::default(),
+            release_failed: AtomicBool::new(false),
+            idle: Mutex::new(()),
+            idle_changed: std::sync::Condvar::new(),
             wake: wake_write,
         });
         let accept_shared = Arc::clone(&shared);
@@ -209,6 +223,19 @@ impl Agent {
             driver_dir: config.driver_dir,
             accept: Some(accept),
         })
+    }
+
+    /// Block until every connection has ended and its held state has been released.
+    pub fn wait_idle(&self) -> Result<(), StageError> {
+        let mut guard = lock(&self.shared.idle)?;
+        while self.shared.active.load(Ordering::SeqCst) > 0 {
+            guard = self
+                .shared
+                .idle_changed
+                .wait(guard)
+                .map_err(|_| invariant("driver idle lock poisoned"))?;
+        }
+        Ok(())
     }
 
     /// Stop serving, drop every connection and remove `driver/` (the agent created all of it).
@@ -290,7 +317,21 @@ fn accept_loop(shared: &Arc<Shared>, listener: &UnixListener, wake: &std::os::fd
 }
 
 impl Shared {
+    /// A connection is fully gone (its held state released): free its slot and wake `wait_idle`.
+    pub(crate) fn connection_done(&self) {
+        self.active.fetch_sub(1, Ordering::SeqCst);
+        // Taking the lock after the decrement means a waiter cannot miss this wake-up.
+        drop(
+            self.idle
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        );
+        self.idle_changed.notify_all();
+    }
+
     pub(crate) fn tainted(&self) -> bool {
-        self.accept_failed.load(Ordering::SeqCst) || self.journal.failed()
+        self.accept_failed.load(Ordering::SeqCst)
+            || self.release_failed.load(Ordering::SeqCst)
+            || self.journal.failed()
     }
 }

@@ -965,6 +965,7 @@ mod corpus {
             write_ms,
             idle_ms: 60_000,
             default_op_ms: 10_000,
+            release_ms: 500,
         }
     }
 
@@ -1126,7 +1127,7 @@ mod corpus {
             "deadline_unix_ms":1,"launch":{"allowed_paths":[],"allowed_bundle_ids":[]},
             "attach":{"allowed_bundle_ids":[]},
             "declared":{"requirements":[],"entry":{"kind":"test","name":"t","pointer":"/tests/0/requires"}},
-            "limits":{"handshake_ms":2000,"frame_read_ms":5000,"write_ms":5000,"idle_ms":300000,"default_op_ms":10000},
+            "limits":{"handshake_ms":2000,"frame_read_ms":5000,"write_ms":5000,"idle_ms":300000,"default_op_ms":10000,"release_ms":500},
             "redaction":{"known_secrets_sha256":[]}})
     }
 
@@ -1207,5 +1208,225 @@ mod corpus {
         };
         assert_eq!(error.code, ErrorCode::SessionNotUp);
         assert!(!run_root.join("driver").exists());
+    }
+
+    fn call(conn: &mut Conn, id: &str, op: &str, args: Value) -> Value {
+        conn.send_line(&json!({"v":1,"id":id,"op":op,"args":args}));
+        conn.frame().unwrap()
+    }
+
+    fn drain_events(conn: &mut Conn, mut after: u64) -> Vec<Value> {
+        let mut all = Vec::new();
+        for round in 0.. {
+            let reply = call(
+                conn,
+                &format!("poll{round}"),
+                "events.poll",
+                json!({"after_seq": after}),
+            );
+            assert_eq!(reply["ok"], true, "{reply}");
+            let events = reply["result"]["events"].as_array().unwrap().clone();
+            if events.is_empty() {
+                break;
+            }
+            after = reply["result"]["next_after_seq"].as_u64().unwrap();
+            all.extend(events);
+        }
+        all
+    }
+
+    #[test]
+    fn corpus_16_ring_overflow_reports_one_gap_then_strictly_increasing_events() {
+        let fx = start_fixture();
+        let mut conn = ready(&fx);
+        let extra = 10;
+        let count = limits::EVENT_RING_CAPACITY + extra;
+        assert_eq!(
+            call(&mut conn, "e", "fake.emit", json!({"count": count}))["ok"],
+            true
+        );
+        let events = drain_events(&mut conn, 0);
+        assert_eq!(events[0]["kind"], "events.gap");
+        assert_eq!(events[0]["data"], json!({"from": 1, "to": extra}));
+        assert_eq!(events.len(), limits::EVENT_RING_CAPACITY + 1);
+        let seqs: Vec<u64> = events.iter().map(|e| e["seq"].as_u64().unwrap()).collect();
+        assert!(seqs.windows(2).all(|pair| pair[0] < pair[1]));
+        assert_eq!(*seqs.last().unwrap(), count as u64);
+        assert_eq!(
+            events.iter().filter(|e| e["kind"] == "events.gap").count(),
+            1
+        );
+        // A poll that is already inside the ring sees no gap.
+        let inside = drain_events(&mut conn, count as u64 - 3);
+        assert_eq!(inside.len(), 3);
+        assert!(inside.iter().all(|e| e["kind"] != "events.gap"));
+    }
+
+    #[test]
+    fn slice2_events_poll_rejects_bad_arguments() {
+        let fx = start_fixture();
+        let mut conn = ready(&fx);
+        let reply = call(&mut conn, "a", "events.poll", json!({}));
+        assert_eq!(error_code(&reply), "driver.invalid_argument");
+        let reply = call(
+            &mut conn,
+            "b",
+            "events.poll",
+            json!({"after_seq": 0, "max": 100_000}),
+        );
+        assert_eq!(error_code(&reply), "driver.invalid_argument");
+        let reply = call(
+            &mut conn,
+            "c",
+            "events.poll",
+            json!({"after_seq": 0, "surprise": 1}),
+        );
+        assert_eq!(error_code(&reply), "driver.invalid_argument");
+    }
+
+    #[test]
+    fn corpus_37_a_vanished_client_has_its_held_button_released_exactly_once() {
+        let fx = start_fixture();
+        let mut doomed = ready(&fx);
+        assert_eq!(
+            call(&mut doomed, "h", "fake.hold", json!({"button": "1"}))["ok"],
+            true
+        );
+        assert_eq!(fx.backend.button_ups(), 0);
+        drop(doomed);
+        fx.backend.wait_button_ups(1);
+        fx.agent.as_ref().unwrap().wait_idle().unwrap();
+        let mut next = ready(&fx);
+        let held = call(&mut next, "q", "fake.held", json!({}));
+        assert_eq!(held["result"]["buttons"], json!([]));
+        let events = drain_events(&mut next, 0);
+        let released: Vec<&Value> = events
+            .iter()
+            .filter(|e| e["kind"] == "input.released")
+            .collect();
+        assert_eq!(released.len(), 1);
+        assert_eq!(fx.backend.button_ups(), 1);
+        let journal = fx.journal_events();
+        let entry = journal
+            .iter()
+            .find(|e| e["event"] == "input.released")
+            .unwrap();
+        assert!(entry["data"]["elapsed_ms"].as_u64().unwrap() <= 500);
+        assert_eq!(journal_count(&fx, "release.late"), 0);
+    }
+
+    #[test]
+    fn corpus_14_the_closed_slow_reader_also_has_its_held_state_released() {
+        let fx = start_with(short_timeouts(1_000, 5_000, 100));
+        let mut conn = ready(&fx);
+        assert_eq!(
+            call(&mut conn, "h", "fake.hold", json!({"button": "2"}))["ok"],
+            true
+        );
+        let mut writer = conn.writer.try_clone().unwrap();
+        let flood = std::thread::spawn(move || {
+            for index in 0..40_000 {
+                let mut line = serde_json::to_vec(&info(&format!("g{index}"))).unwrap();
+                line.push(b'\n');
+                if writer.write_all(&line).is_err() {
+                    return;
+                }
+            }
+        });
+        flood.join().unwrap();
+        fx.backend.wait_button_ups(1);
+        drop(conn);
+        fx.agent.as_ref().unwrap().wait_idle().unwrap();
+    }
+
+    #[test]
+    fn slice2_mutations_are_one_fifo_lane_while_reads_run_alongside() {
+        let fx = start_fixture();
+        let mut first = ready(&fx);
+        let mut second = ready(&fx);
+        let mut reader = ready(&fx);
+        fx.backend.close_gate();
+        first.send_line(&json!({"v":1,"id":"m1","op":"fake.mutate","args":{"tag":"m1"}}));
+        fx.backend.wait_entered(1);
+        second.send_line(&json!({"v":1,"id":"m2","op":"fake.mutate","args":{"tag":"m2"}}));
+        reader.send_line(&json!({"v":1,"id":"r1","op":"fake.read","args":{"tag":"r1"}}));
+        // m1 holds the lane and r1 is a read, so r1 enters while m1 is still inside.
+        fx.backend.wait_entered(2);
+        fx.backend.open_gate();
+        assert_eq!(first.frame().unwrap()["ok"], true);
+        assert_eq!(second.frame().unwrap()["ok"], true);
+        assert_eq!(reader.frame().unwrap()["ok"], true);
+        let log = fx.backend.log();
+        let at = |entry: &str| log.iter().position(|line| line == entry).unwrap();
+        assert!(at("enter r1") < at("exit m1"), "{log:?}");
+        assert!(at("exit m1") < at("enter m2"), "{log:?}");
+    }
+
+    #[test]
+    fn slice2_backend_op_classes_decide_unknown_ops() {
+        let fx = start_fixture();
+        let mut conn = ready(&fx);
+        let reply = call(&mut conn, "u", "fake.nothing", json!({}));
+        assert_eq!(error_code(&reply), "request.unknown_op");
+        assert_eq!(fx.backend.calls(), 0);
+    }
+
+    #[test]
+    fn slice2_a_response_that_needed_redaction_journals_that_it_did() {
+        let fx = start_fixture();
+        let mut conn = ready(&fx);
+        let token = fx.token();
+        let before = journal_count(&fx, "redaction.applied");
+        let reply = call(
+            &mut conn,
+            "r",
+            "fake.echo",
+            json!({"text": format!("leak {token}")}),
+        );
+        let text = reply.to_string();
+        assert!(!text.contains(&token), "{text}");
+        let journal = fx.journal_text();
+        assert!(!journal.contains(&token));
+        assert_eq!(journal_count(&fx, "redaction.applied"), before + 1);
+    }
+
+    #[test]
+    fn corpus_28_a_reused_pid_gets_no_signal() {
+        use stage_driver::target::{signal_if_current, AppRecord};
+        use stage_platform::process::ProcessIdentity;
+        let child = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let mut sleeper = KillOnDrop(child);
+        let pid = sleeper.0.id();
+        let real = ProcessIdentity::of(pid).unwrap();
+        let term = nix::sys::signal::Signal::SIGTERM;
+        let forged = AppRecord {
+            pid,
+            start_identity: Some("linux:forged:1".to_owned()),
+        };
+        assert_eq!(
+            signal_if_current(&forged, term).unwrap_err().code,
+            ErrorCode::DriverStaleRef
+        );
+        let unknown = AppRecord {
+            pid,
+            start_identity: None,
+        };
+        assert_eq!(
+            signal_if_current(&unknown, term).unwrap_err().code,
+            ErrorCode::DriverStaleRef
+        );
+        assert!(
+            sleeper.0.try_wait().unwrap().is_none(),
+            "the sleeper was signalled"
+        );
+        let genuine = AppRecord {
+            pid,
+            start_identity: Some(real.as_str().to_owned()),
+        };
+        signal_if_current(&genuine, term).unwrap();
+        sleeper.0.wait().unwrap();
     }
 }

@@ -41,6 +41,7 @@ pub struct Timeouts {
     pub write_ms: u64,
     pub idle_ms: u64,
     pub default_op_ms: u64,
+    pub release_ms: u64,
 }
 
 const HANDSHAKE_RANGE: (u64, u64) = (100, 10_000);
@@ -48,6 +49,9 @@ const FRAME_READ_RANGE: (u64, u64) = (100, 60_000);
 const WRITE_RANGE: (u64, u64) = (100, 60_000);
 const IDLE_RANGE: (u64, u64) = (1_000, 3_600_000);
 const OP_RANGE: (u64, u64) = (1, 3_600_000);
+const RELEASE_RANGE: (u64, u64) = (50, 5_000);
+/// Most events one `events.poll` returns.
+pub const MAX_POLL_EVENTS: usize = 256;
 
 impl Timeouts {
     pub fn v1_defaults() -> Self {
@@ -57,6 +61,7 @@ impl Timeouts {
             write_ms: DEFAULT_WRITE_TIMEOUT_MS,
             idle_ms: DEFAULT_IDLE_TIMEOUT_MS,
             default_op_ms: DEFAULT_OP_TIMEOUT_MS,
+            release_ms: DEFAULT_RELEASE_DEADLINE_MS,
         }
     }
 
@@ -71,6 +76,7 @@ impl Timeouts {
             ("write_timeout_ms", self.write_ms, WRITE_RANGE),
             ("idle_timeout_ms", self.idle_ms, IDLE_RANGE),
             ("default_op_timeout_ms", self.default_op_ms, OP_RANGE),
+            ("release_deadline_ms", self.release_ms, RELEASE_RANGE),
         ] {
             if !(min..=max).contains(&value) {
                 return Err(StageError::new(
