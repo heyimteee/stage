@@ -1346,3 +1346,86 @@ impl stage_driver::backend::DriverBackend for FakeDriverBackend {
         }
     }
 }
+
+/// Fake broker link: `ready` dials instantly; `gated` blocks the dial until released, so tests can
+/// connect while the agent is up but not yet brokered; `failing` refuses.
+pub struct FakeBroker {
+    state: Mutex<FakeBrokerState>,
+    changed: std::sync::Condvar,
+}
+
+#[derive(Default)]
+struct FakeBrokerState {
+    dialing: bool,
+    released: bool,
+    refuse: bool,
+}
+
+impl FakeBroker {
+    fn with(released: bool, refuse: bool) -> Self {
+        Self {
+            state: Mutex::new(FakeBrokerState {
+                dialing: false,
+                released,
+                refuse,
+            }),
+            changed: std::sync::Condvar::new(),
+        }
+    }
+
+    pub fn ready() -> Self {
+        Self::with(true, false)
+    }
+
+    pub fn gated() -> Self {
+        Self::with(false, false)
+    }
+
+    pub fn failing() -> Self {
+        Self::with(true, true)
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, FakeBrokerState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub fn release(&self) {
+        self.lock().released = true;
+        self.changed.notify_all();
+    }
+
+    /// Block until the agent has started dialing (no timing involved).
+    pub fn wait_dialing(&self) {
+        let mut state = self.lock();
+        while !state.dialing {
+            state = self
+                .changed
+                .wait(state)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+    }
+}
+
+impl stage_driver::agent::BrokerLink for FakeBroker {
+    fn dial(&self) -> Result<(), StageError> {
+        let mut state = self.lock();
+        state.dialing = true;
+        self.changed.notify_all();
+        while !state.released {
+            state = self
+                .changed
+                .wait(state)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+        if state.refuse {
+            return Err(fake_error(
+                ErrorCode::SessionNotUp,
+                Phase::SessionStart,
+                "fake broker refused the agent",
+            ));
+        }
+        Ok(())
+    }
+}

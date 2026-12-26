@@ -4,11 +4,13 @@
 pub mod agent;
 pub mod backend;
 pub mod client;
+mod conn;
 pub mod exec_spec;
 mod hex;
 pub mod journal;
 pub mod limits;
 pub mod op;
 pub mod peer;
+pub mod policy;
 pub mod token;
 pub mod wire;

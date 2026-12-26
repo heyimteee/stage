@@ -2,7 +2,7 @@
 
 /// Opaque identity string of a live process (`linux:<boot id>:<start ticks>` or
 /// `macos:<ps lstart>`). One-second resolution on macOS until the agent reads `proc_pidinfo`
-/// (needs `unsafe`, so it lives in `stage-driverd`).
+/// (the exact start time needs a syscall wrapper that lives in `stage-driverd`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcessIdentity(String);
 
@@ -25,13 +25,17 @@ pub fn identity_matches(expected: Option<&str>, actual: Option<&str>) -> bool {
 #[cfg(target_os = "linux")]
 fn identity_of(pid: u32) -> Option<String> {
     const START_TICKS_INDEX_AFTER_COMM: usize = 19;
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return None;
+    };
     // The command name may contain spaces and parentheses; the fields start after the last `)`.
     let after_comm = &stat[stat.rfind(')')? + 1..];
     let ticks = after_comm
         .split_whitespace()
         .nth(START_TICKS_INDEX_AFTER_COMM)?;
-    let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+    let Ok(boot) = std::fs::read_to_string("/proc/sys/kernel/random/boot_id") else {
+        return None;
+    };
     Some(format!("linux:{}:{ticks}", boot.trim()))
 }
 

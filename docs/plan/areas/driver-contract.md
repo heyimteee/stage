@@ -1148,3 +1148,21 @@ installs/spawns; slice 2 must land first):
    listener, so `close` is immediate and there are no idle wake-ups.
 5. Handshake and frame-read timeouts plus the `max_connections`/`max_queued_per_conn` caps: today each
    connection is a thread with a buffer up to 2 MiB and nothing bounds the number or the wait.
+
+### Slice 2 status (transport hardening)
+
+Landed: blockers 1, 3, 4 and 5 above. `unix::peer_cred` and `process::ProcessIdentity`
+(`linux:<boot id>:<start ticks>`, `macos:<ps lstart>`, one-second resolution on macOS until
+`stage-driverd` reads `proc_pidinfo`); the client verifies uid, pid and identity before the token is
+sent; the agent authorizes the peer uid and requires a readable pid; `BrokerLink::dial` runs before
+`ready.json` is written, so clients see `session.not_up` until the broker is up; the accept loop polls
+the listener together with a wake pipe; `Timeouts` (§1.3 ranges), connection cap with a
+`driver.conflict` refusal, per-connection reader/executor with a bounded queue, duplicate-id conflict,
+`cancel`, per-op deadlines that start at execution.
+
+Blocker 2 is half done: `policy::load_policy` validates the file (owner, mode, strict schema) and is
+tested, but `Agent::start` does not call it yet; slice 3 passes the loaded policy in `AgentConfig`.
+
+Deferred to the next slice: held-state registry with release on disconnect, mutation lane,
+`events.poll`, redaction-specific journal events, corpus 16, 28 and 37, and reimplementing
+`ProcessProbe::start_identity` on `ProcessIdentity`.

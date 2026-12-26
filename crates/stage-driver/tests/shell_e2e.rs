@@ -42,6 +42,7 @@ mod shell_e2e {
                 euid: stage_platform::unix::current_uid()?,
                 redactor: Redactor::for_single_user("stage-test", "/tmp/stage-test-home")?,
                 timeouts: stage_driver::limits::Timeouts::v1_defaults(),
+                broker: Arc::new(stage_testkit::FakeBroker::ready()),
             };
             let agent = Agent::start(config, self.backend.clone(), &OsEntropy)?;
             Ok(Box::new(AgentHandle(agent)))

@@ -62,15 +62,22 @@ mod corpus {
             euid: euid(),
             redactor: Redactor::for_single_user("stage-test", "/tmp/stage-test-home").unwrap(),
             timeouts: stage_driver::limits::Timeouts::v1_defaults(),
+            broker: Arc::new(stage_testkit::FakeBroker::ready()),
         }
     }
 
     fn start_fixture() -> Fixture {
+        start_with(stage_driver::limits::Timeouts::v1_defaults())
+    }
+
+    fn start_with(timeouts: stage_driver::limits::Timeouts) -> Fixture {
         let root = short_temp_root().unwrap();
         let run_root = root.path().join("run");
         private_dir(&run_root);
         let backend = Arc::new(FakeDriverBackend::new(display()));
-        let agent = Agent::start(config(&run_root), backend.clone(), &OsEntropy).unwrap();
+        let mut cfg = config(&run_root);
+        cfg.timeouts = timeouts;
+        let agent = Agent::start(cfg, backend.clone(), &OsEntropy).unwrap();
         Fixture {
             driver_dir: run_root.join("driver"),
             journal: run_root.join("artifacts/driver/journal.ndjson"),
@@ -945,5 +952,260 @@ mod corpus {
         }
         assert!(!leaked.contains(&old_token));
         assert!(!leaked.contains(&second.token()));
+    }
+
+    fn short_timeouts(
+        handshake_ms: u64,
+        frame_read_ms: u64,
+        write_ms: u64,
+    ) -> stage_driver::limits::Timeouts {
+        stage_driver::limits::Timeouts {
+            handshake_ms,
+            frame_read_ms,
+            write_ms,
+            idle_ms: 60_000,
+            default_op_ms: 10_000,
+        }
+    }
+
+    fn journal_count(fx: &Fixture, event: &str) -> usize {
+        fx.journal_events()
+            .iter()
+            .filter(|entry| entry["event"] == event)
+            .count()
+    }
+
+    fn info(id: &str) -> Value {
+        json!({"v":1,"id":id,"op":"session.info","args":{}})
+    }
+
+    #[test]
+    fn corpus_04_a_stalled_frame_is_closed_and_never_executed() {
+        let fx = start_with(short_timeouts(1_000, 100, 5_000));
+        let mut conn = ready(&fx);
+        let line = serde_json::to_string(&session_info()).unwrap();
+        conn.send(&line.as_bytes()[..line.len() / 2]);
+        conn.expect_closed();
+        assert_eq!(fx.backend.calls(), 0);
+        assert_eq!(journal_count(&fx, "frame.timeout"), 1);
+    }
+
+    #[test]
+    fn corpus_11_connections_that_never_say_hello_are_closed_and_free_their_slots() {
+        let fx = start_with(short_timeouts(100, 5_000, 5_000));
+        let mut idle: Vec<Conn> = (0..limits::MAX_CONNECTIONS).map(|_| connect(&fx)).collect();
+        for conn in &mut idle {
+            conn.expect_closed();
+        }
+        assert_eq!(
+            journal_count(&fx, "handshake.timeout"),
+            limits::MAX_CONNECTIONS
+        );
+        let mut real = ready(&fx);
+        real.send_line(&session_info());
+        assert_eq!(real.frame().unwrap()["ok"], true);
+    }
+
+    #[test]
+    fn corpus_12_a_duplicate_in_flight_id_conflicts_without_disturbing_the_first() {
+        let fx = start_fixture();
+        let mut conn = ready(&fx);
+        fx.backend.close_gate();
+        conn.send_line(&info("dup"));
+        fx.backend.wait_entered(1);
+        conn.send_line(&info("dup"));
+        fx.backend.open_gate();
+        let first = conn.frame().unwrap();
+        assert_eq!(first["ok"], true);
+        let second = conn.frame().unwrap();
+        assert_eq!(error_code(&second), "driver.conflict");
+        assert_eq!(second["error"]["details"]["reason"], "duplicate_id");
+        assert_eq!(fx.backend.calls(), 1);
+    }
+
+    #[test]
+    fn corpus_13_pipelined_requests_answer_in_order_and_a_full_queue_stops_reading() {
+        let fx = start_fixture();
+        let mut conn = ready(&fx);
+        fx.backend.close_gate();
+        let total = limits::MAX_QUEUED_PER_CONN + 2;
+        for index in 0..total {
+            conn.send_line(&info(&format!("p{index}")));
+        }
+        fx.backend.wait_entered(1);
+        fx.backend.open_gate();
+        for index in 0..total {
+            let reply = conn.frame().unwrap();
+            assert_eq!(reply["id"], format!("p{index}"));
+            assert_eq!(reply["ok"], true);
+        }
+        assert!(journal_count(&fx, "queue.full") >= 1);
+    }
+
+    #[test]
+    fn corpus_13_the_connection_after_the_cap_is_refused_with_a_conflict() {
+        let fx = start_fixture();
+        let held: Vec<Conn> = (0..limits::MAX_CONNECTIONS).map(|_| ready(&fx)).collect();
+        let mut extra = connect(&fx);
+        let reply = extra.frame().unwrap();
+        assert_eq!(error_code(&reply), "driver.conflict");
+        assert_eq!(reply["error"]["details"]["reason"], "too_many_connections");
+        extra.expect_closed();
+        drop(held);
+    }
+
+    #[test]
+    fn corpus_14_a_client_that_stops_reading_is_closed_after_the_write_timeout() {
+        let fx = start_with(short_timeouts(1_000, 5_000, 100));
+        let conn = ready(&fx);
+        let mut writer = conn.writer.try_clone().unwrap();
+        let flood = std::thread::spawn(move || {
+            for index in 0..40_000 {
+                let mut line = serde_json::to_vec(&info(&format!("f{index}"))).unwrap();
+                line.push(b'\n');
+                if writer.write_all(&line).is_err() {
+                    return;
+                }
+            }
+        });
+        flood.join().unwrap();
+        drop(conn);
+        assert_eq!(journal_count(&fx, "write.timeout"), 1);
+    }
+
+    #[test]
+    fn corpus_15_cancel_stops_in_flight_and_queued_requests_and_reports_unknown_ids() {
+        let fx = start_fixture();
+        let mut conn = ready(&fx);
+        fx.backend.close_gate();
+        conn.send_line(&info("a1"));
+        fx.backend.wait_entered(1);
+        conn.send_line(&info("a2"));
+        conn.send_line(&info("a3"));
+        let cancel = |id: &str, target: &str| json!({"v":1,"id":id,"op":"cancel","args":{"target_id":target}});
+        conn.send_line(&cancel("k1", "a3"));
+        conn.send_line(&cancel("k2", "a1"));
+        fx.backend.open_gate();
+        let mut frames = std::collections::BTreeMap::new();
+        for _ in 0..5 {
+            let frame = conn.frame().unwrap();
+            frames.insert(frame["id"].as_str().unwrap().to_owned(), frame);
+        }
+        assert_eq!(frames["k1"]["result"]["state"], "cancelled");
+        assert_eq!(frames["k2"]["result"]["state"], "cancelled");
+        assert_eq!(error_code(&frames["a1"]), "cancel.requested");
+        assert_eq!(frames["a2"]["ok"], true);
+        assert_eq!(error_code(&frames["a3"]), "cancel.requested");
+        conn.send_line(&cancel("k3", "a2"));
+        assert_eq!(conn.frame().unwrap()["result"]["state"], "not_found");
+        conn.send_line(&cancel("k4", "never-sent"));
+        assert_eq!(conn.frame().unwrap()["result"]["state"], "not_found");
+    }
+
+    #[test]
+    fn slice2_an_op_past_its_deadline_times_out_and_zero_timeout_is_invalid() {
+        let fx = start_fixture();
+        let mut conn = ready(&fx);
+        fx.backend.close_gate();
+        conn.send_line(&json!({"v":1,"id":"t1","op":"session.info","args":{},"timeout_ms":100}));
+        let reply = conn.frame().unwrap();
+        assert_eq!(error_code(&reply), "timeout.operation");
+        fx.backend.open_gate();
+        conn.send_line(&json!({"v":1,"id":"t2","op":"session.info","args":{},"timeout_ms":0}));
+        assert_eq!(
+            error_code(&conn.frame().unwrap()),
+            "driver.invalid_argument"
+        );
+    }
+
+    fn policy_value(euid: u32) -> Value {
+        json!({"schema_version":1,"run_id":RUN_ID,"attempt_id":"attempt-1","target_uid":euid,
+            "owner_uid":euid + 1,"lab_gid":1,"session":{"asid":7},
+            "broker":{"pid":1,"start_identity":"linux:x:1"},
+            "run_root":"/r","workspace":"/r/workspace","artifacts":"/r/artifacts",
+            "deadline_unix_ms":1,"launch":{"allowed_paths":[],"allowed_bundle_ids":[]},
+            "attach":{"allowed_bundle_ids":[]},
+            "declared":{"requirements":[],"entry":{"kind":"test","name":"t","pointer":"/tests/0/requires"}},
+            "limits":{"handshake_ms":2000,"frame_read_ms":5000,"write_ms":5000,"idle_ms":300000,"default_op_ms":10000},
+            "redaction":{"known_secrets_sha256":[]}})
+    }
+
+    #[test]
+    fn slice2_policy_text_is_parsed_strictly() {
+        use stage_driver::policy::parse_policy;
+        let good = policy_value(euid());
+        assert!(parse_policy(good.to_string().as_bytes(), euid()).is_ok());
+        let mut extra = good.clone();
+        extra["surprise"] = json!(1);
+        assert!(parse_policy(extra.to_string().as_bytes(), euid()).is_err());
+        let mut nested = good.clone();
+        nested["launch"]["surprise"] = json!(1);
+        assert!(parse_policy(nested.to_string().as_bytes(), euid()).is_err());
+        let mut other = good.clone();
+        other["target_uid"] = json!(euid() + 5);
+        assert!(parse_policy(other.to_string().as_bytes(), euid()).is_err());
+        let mut schema = good;
+        schema["schema_version"] = json!(2);
+        assert!(parse_policy(schema.to_string().as_bytes(), euid()).is_err());
+    }
+
+    #[test]
+    fn slice2_policy_file_must_not_be_writable_by_the_agent() {
+        use stage_driver::policy::{check_policy_meta, load_policy, PolicyFileMeta};
+        let meta = |is_file, uid, mode| PolicyFileMeta { is_file, uid, mode };
+        assert!(check_policy_meta(&meta(true, 1000, 0o640), 1000, 1001).is_ok());
+        assert!(check_policy_meta(&meta(true, 1000, 0o660), 1000, 1001).is_err());
+        assert!(check_policy_meta(&meta(true, 1000, 0o644), 1000, 1001).is_err());
+        assert!(check_policy_meta(&meta(true, 999, 0o640), 1000, 1001).is_err());
+        assert!(check_policy_meta(&meta(true, 1000, 0o640), 1000, 1000).is_err());
+        assert!(check_policy_meta(&meta(false, 1000, 0o640), 1000, 1001).is_err());
+        let root = short_temp_root().unwrap();
+        let path = root.path().join("policy.json");
+        let mut value = policy_value(euid());
+        value["owner_uid"] = json!(euid());
+        write_token(&path, &value.to_string(), 0o640);
+        let error = load_policy(&path, euid()).unwrap_err();
+        assert_eq!(error.code, ErrorCode::PolicyGuardRefused);
+        let link = root.path().join("link.json");
+        symlink(&path, &link).unwrap();
+        assert!(load_policy(&link, euid()).is_err());
+        assert!(!root.path().join("driver").exists());
+    }
+
+    #[test]
+    fn slice2_clients_are_not_served_until_the_broker_is_up() {
+        let root = short_temp_root().unwrap();
+        let run_root = root.path().join("run");
+        private_dir(&run_root);
+        let broker = Arc::new(stage_testkit::FakeBroker::gated());
+        let mut cfg = config(&run_root);
+        cfg.broker = broker.clone();
+        let backend = Arc::new(FakeDriverBackend::new(display()));
+        let starter = std::thread::spawn(move || Agent::start(cfg, backend, &OsEntropy));
+        broker.wait_dialing();
+        let sock = run_root.join("driver/driver.sock");
+        let token = run_root.join("driver/token");
+        let early = stage_driver::client::Client::connect(&sock, &token);
+        assert_eq!(early.err().unwrap().code, ErrorCode::SessionNotUp);
+        broker.release();
+        let agent = starter.join().unwrap().unwrap();
+        assert!(stage_driver::client::Client::connect(&sock, &token).is_ok());
+        agent.close().unwrap();
+    }
+
+    #[test]
+    fn slice2_a_refused_broker_fails_start_and_leaves_nothing_behind() {
+        let root = short_temp_root().unwrap();
+        let run_root = root.path().join("run");
+        private_dir(&run_root);
+        let mut cfg = config(&run_root);
+        cfg.broker = Arc::new(stage_testkit::FakeBroker::failing());
+        let backend = Arc::new(FakeDriverBackend::new(display()));
+        let error = match Agent::start(cfg, backend, &OsEntropy) {
+            Ok(_) => panic!("started without a broker"),
+            Err(error) => error,
+        };
+        assert_eq!(error.code, ErrorCode::SessionNotUp);
+        assert!(!run_root.join("driver").exists());
     }
 }

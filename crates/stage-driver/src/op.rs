@@ -11,7 +11,8 @@ pub struct OpCtx {
     cancelled: AtomicBool,
     parked: Mutex<()>,
     wake: Condvar,
-    deadline: Instant,
+    timeout: Duration,
+    deadline: Mutex<Option<Instant>>,
 }
 
 impl OpCtx {
@@ -20,8 +21,20 @@ impl OpCtx {
             cancelled: AtomicBool::new(false),
             parked: Mutex::new(()),
             wake: Condvar::new(),
-            deadline: Instant::now() + timeout,
+            timeout,
+            deadline: Mutex::new(None),
         }
+    }
+
+    /// Start the deadline clock when the op begins executing (queue time does not count).
+    pub fn start(&self) -> Result<(), StageError> {
+        let mut deadline = self.deadline.lock().map_err(|_| poisoned())?;
+        *deadline = Some(Instant::now() + self.timeout);
+        Ok(())
+    }
+
+    fn deadline(&self) -> Result<Option<Instant>, StageError> {
+        Ok(*self.deadline.lock().map_err(|_| poisoned())?)
     }
 
     pub fn cancel(&self) {
@@ -38,7 +51,10 @@ impl OpCtx {
                 "the operation was cancelled",
             ));
         }
-        if Instant::now() >= self.deadline {
+        if self
+            .deadline()?
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
             return Err(StageError::new(
                 ErrorCode::TimeoutOperation,
                 Phase::Execute,
@@ -50,9 +66,22 @@ impl OpCtx {
 
     /// Wait up to `step` (never past the deadline); returns early when cancelled.
     pub fn park(&self, step: Duration) {
-        let remaining = self.deadline.saturating_duration_since(Instant::now());
-        if let Ok(guard) = self.parked.lock() {
-            drop(self.wake.wait_timeout(guard, step.min(remaining)));
-        }
+        let remaining = match self.deadline() {
+            Ok(Some(deadline)) => deadline.saturating_duration_since(Instant::now()),
+            _ => step,
+        };
+        let guard = self
+            .parked
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        drop(self.wake.wait_timeout(guard, step.min(remaining)));
     }
+}
+
+fn poisoned() -> StageError {
+    StageError::new(
+        ErrorCode::HarnessInvariantViolation,
+        Phase::Execute,
+        "operation context lock poisoned",
+    )
 }

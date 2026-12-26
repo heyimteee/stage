@@ -79,6 +79,10 @@ pub fn read_credentials(
     }
     store::verify_private_dir(dir)
         .map_err(|error| peer_denied(format!("driver directory refused: {}", error.message)))?;
+    if matches!(std::fs::symlink_metadata(dir.join(READY_FILE)), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+    {
+        return Err(not_up("the driver agent has not finished starting"));
+    }
     let ready_text = unix::read_private_secret_file_single_link(&dir.join(READY_FILE), euid)
         .map_err(|error| peer_denied(format!("ready file refused: {}", error.message)))?;
     let ready: Ready = serde_json::from_str(&ready_text)
