@@ -15,16 +15,20 @@ pub const MAX_QUEUED_PER_CONN: usize = 8;
 /// Raw request bytes one connection may hold queued: two maximal frames. With
 /// `MAX_CONNECTIONS` this also bounds the agent's total queued bytes.
 pub const MAX_QUEUED_BYTES_PER_CONN: usize = 4 * MAX_REQUEST_FRAME_BYTES;
-/// Most heap one request may hold once parsed (estimated, `wire::estimate_value_bytes`).
+/// Most heap one request may hold once parsed (`wire::estimate_value_bytes`); the parser itself
+/// stops at this size, so a larger tree is never built.
 pub const MAX_REQUEST_PARSED_BYTES: usize = MAX_QUEUED_BYTES_PER_CONN / 2;
-/// Worst heap of the one frame being parsed: every 2 bytes of text a 32-byte `Value`. Parsing
-/// is serialized agent-wide, so this counts once, not per connection.
-pub const PARSE_PEAK_BYTES: usize = MAX_REQUEST_FRAME_BYTES / 2 * 32;
-/// Documented ceiling on request memory: per connection the held (queued plus in-flight,
-/// estimated) bytes and one line buffer, over every connection, plus the single parse in
-/// progress. 192 MiB with the v1 constants (contract §1.3).
-pub const REQUEST_MEMORY_CEILING_BYTES: usize =
-    MAX_CONNECTIONS * (MAX_QUEUED_BYTES_PER_CONN + MAX_REQUEST_FRAME_BYTES) + PARSE_PEAK_BYTES;
+/// Most heap a client builds for one response (4 times its frame limit).
+pub const MAX_RESPONSE_PARSED_BYTES: usize = 4 * MAX_RESPONSE_FRAME_BYTES;
+/// Documented ceiling on request memory, per connection and summed over all of them. One
+/// connection holds at most: its queued and in-flight requests (`MAX_QUEUED_BYTES_PER_CONN`),
+/// the line being read (one frame), the tree being parsed (`MAX_REQUEST_PARSED_BYTES`) and the
+/// parser's one scratch string (at most one frame). 256 MiB with the v1 constants (contract §1.3).
+pub const REQUEST_MEMORY_CEILING_BYTES: usize = MAX_CONNECTIONS
+    * (MAX_QUEUED_BYTES_PER_CONN
+        + MAX_REQUEST_FRAME_BYTES
+        + MAX_REQUEST_PARSED_BYTES
+        + MAX_REQUEST_FRAME_BYTES);
 pub const MAX_REFS: usize = 65_536;
 pub const EVENT_RING_CAPACITY: usize = 4_096;
 pub const CLIPBOARD_MAX_BYTES: usize = 1024 * 1024;

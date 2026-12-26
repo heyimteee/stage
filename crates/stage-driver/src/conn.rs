@@ -643,7 +643,7 @@ fn serve_connection(shared: &Shared, stream: &UnixStream, conn_id: u64) -> Resul
             }
             Next::Frame => {}
         }
-        let value = match parse_serialized(shared, &line[..line.len() - 1]) {
+        let value = match parse_request(&line[..line.len() - 1]) {
             Ok(value) => value,
             Err(fault) => return wire.send_error(None, 1, &wire::frame_fault_error(fault)),
         };
@@ -696,14 +696,9 @@ fn serve_connection(shared: &Shared, stream: &UnixStream, conn_id: u64) -> Resul
     outcome
 }
 
-/// Parse one frame; parsing is serialized agent-wide so only one parse tree is ever in flight
-/// (`limits::PARSE_PEAK_BYTES` counts once).
-fn parse_serialized(shared: &Shared, bytes: &[u8]) -> Result<Value, wire::FrameFault> {
-    let _gate = shared
-        .parse_gate
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    wire::parse_frame(bytes)
+/// Parse one frame; the parse itself stops at `MAX_REQUEST_PARSED_BYTES`.
+fn parse_request(bytes: &[u8]) -> Result<Value, wire::FrameFault> {
+    wire::parse_frame(bytes, limits::MAX_REQUEST_PARSED_BYTES)
 }
 
 fn read_requests(
@@ -756,7 +751,7 @@ fn read_requests(
             }
             Next::Frame => {}
         }
-        let value = match parse_serialized(shared, &line[..line.len() - 1]) {
+        let value = match parse_request(&line[..line.len() - 1]) {
             Ok(value) => value,
             Err(fault) => {
                 queue.push(reject(None, wire::frame_fault_error(fault), true))?;
@@ -837,10 +832,6 @@ fn admit(session: &Session<'_>, request: Request) -> Result<Option<Entry>, Stage
         return reject(&request, error, false);
     }
     let bytes = wire::estimate_object_bytes(&request.args) + request.id.len() + request.op.len();
-    if bytes > limits::MAX_REQUEST_PARSED_BYTES {
-        let error = wire::request_too_complex_error(limits::MAX_REQUEST_PARSED_BYTES);
-        return reject(&request, error, false);
-    }
     let timeout = match request.timeout_ms {
         Some(0) => {
             let error =

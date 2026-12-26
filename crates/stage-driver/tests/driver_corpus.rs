@@ -317,14 +317,14 @@ mod corpus {
             nested(limits::MAX_JSON_DEPTH - 1)
         );
         assert_eq!(
-            parse_frame(too_deep.as_bytes()).unwrap_err(),
+            parse_frame(too_deep.as_bytes(), limits::MAX_REQUEST_PARSED_BYTES).unwrap_err(),
             FrameFault::TooDeep
         );
         let at_limit = format!(
             r#"{{"v":1,"id":"d","op":"session.info","args":{{"a":{}}}}}"#,
             nested(limits::MAX_JSON_DEPTH - 2)
         );
-        assert!(parse_frame(at_limit.as_bytes()).is_ok());
+        assert!(parse_frame(at_limit.as_bytes(), limits::MAX_REQUEST_PARSED_BYTES).is_ok());
         let fx = start_fixture();
         let mut conn = ready(&fx);
         conn.send(too_deep.as_bytes());
@@ -1914,5 +1914,40 @@ mod corpus {
             let error = signal_if_current(&record, term).unwrap_err();
             assert_eq!(error.code, ErrorCode::DriverStaleRef, "pid {pid}");
         }
+    }
+
+    #[test]
+    fn followup_the_parser_aborts_at_the_parsed_size_limit_without_building_the_tree() {
+        use stage_driver::wire::{estimate_value_bytes, parse_frame, FrameFault};
+        // A flat array of n zeros costs exactly the estimate of its tree; the limit is inclusive.
+        let frame = |n: usize| format!("{{\"a\":[{}]}}", vec!["0"; n].join(","));
+        let cost =
+            |n: usize| estimate_value_bytes(&parse_frame(frame(n).as_bytes(), usize::MAX).unwrap());
+        let limit = cost(1_000);
+        assert!(parse_frame(frame(1_000).as_bytes(), limit).is_ok());
+        assert_eq!(
+            parse_frame(frame(1_001).as_bytes(), limit).unwrap_err(),
+            FrameFault::TooComplex
+        );
+        // A frame of the maximum size that is all small nodes is refused at the limit, not
+        // after its tree (up to 96 bytes per 2 bytes of text) exists.
+        let huge = frame(limits::MAX_REQUEST_FRAME_BYTES / 2 - 8);
+        assert!(huge.len() <= limits::MAX_REQUEST_FRAME_BYTES);
+        assert_eq!(
+            parse_frame(huge.as_bytes(), limits::MAX_REQUEST_PARSED_BYTES).unwrap_err(),
+            FrameFault::TooComplex
+        );
+    }
+
+    #[test]
+    fn followup_request_memory_ceiling_is_built_from_what_one_connection_can_hold() {
+        let per_connection = limits::MAX_QUEUED_BYTES_PER_CONN
+            + limits::MAX_REQUEST_FRAME_BYTES
+            + limits::MAX_REQUEST_PARSED_BYTES
+            + limits::MAX_REQUEST_FRAME_BYTES;
+        assert_eq!(
+            limits::REQUEST_MEMORY_CEILING_BYTES,
+            limits::MAX_CONNECTIONS * per_connection
+        );
     }
 }

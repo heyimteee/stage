@@ -241,7 +241,7 @@ impl Client {
             }
         }
         let body = &line[..line.len() - 1];
-        let mut reply = wire::parse_frame(body)
+        let mut reply = wire::parse_frame(body, limits::MAX_RESPONSE_PARSED_BYTES)
             .map_err(|fault| frame_error(format!("bad response frame: {}", fault.reason())))?;
         let ok = reply.get("ok").and_then(Value::as_bool);
         let reply_id = reply.get("id").cloned();

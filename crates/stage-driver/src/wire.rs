@@ -18,6 +18,8 @@ pub enum FrameFault {
     InvalidJson,
     DuplicateKey,
     TooDeep,
+    /// The parsed tree would hold more than the caller's byte limit; parsing stopped there.
+    TooComplex,
 }
 
 impl FrameFault {
@@ -27,6 +29,7 @@ impl FrameFault {
             FrameFault::InvalidJson => "invalid_json",
             FrameFault::DuplicateKey => "duplicate_key",
             FrameFault::TooDeep => "too_deep",
+            FrameFault::TooComplex => "too_complex",
         }
     }
 }
@@ -47,12 +50,39 @@ pub struct EnvelopeError {
     pub error: StageError,
 }
 
+/// The heap a parse may still build. Every node is charged before it is allocated, so a frame
+/// that would exceed the limit stops there and no oversized tree ever exists.
+struct Budget {
+    left: Cell<usize>,
+}
+
+impl Budget {
+    fn charge(&self, bytes: usize) -> bool {
+        match self.left.get().checked_sub(bytes) {
+            Some(left) => {
+                self.left.set(left);
+                true
+            }
+            None => false,
+        }
+    }
+}
+
 struct Strict<'a> {
     depth: usize,
     fault: &'a Cell<Option<FrameFault>>,
+    budget: &'a Budget,
 }
 
 impl Strict<'_> {
+    fn charge<E: serde::de::Error>(&self, bytes: usize) -> Result<(), E> {
+        if self.budget.charge(bytes) {
+            Ok(())
+        } else {
+            Err(self.fail(FrameFault::TooComplex))
+        }
+    }
+
     fn fail<E: serde::de::Error>(&self, fault: FrameFault) -> E {
         self.fault.set(Some(fault));
         E::custom(fault.reason())
@@ -62,6 +92,7 @@ impl Strict<'_> {
         Strict {
             depth: self.depth + 1,
             fault: self.fault,
+            budget: self.budget,
         }
     }
 }
@@ -81,28 +112,34 @@ impl<'de> Visitor<'de> for Strict<'_> {
     }
 
     fn visit_bool<E: serde::de::Error>(self, value: bool) -> Result<Value, E> {
+        self.charge(NODE_BYTES)?;
         Ok(Value::Bool(value))
     }
 
     fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<Value, E> {
+        self.charge(NODE_BYTES)?;
         Ok(Value::Number(value.into()))
     }
 
     fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<Value, E> {
+        self.charge(NODE_BYTES)?;
         Ok(Value::Number(value.into()))
     }
 
     fn visit_f64<E: serde::de::Error>(self, value: f64) -> Result<Value, E> {
+        self.charge(NODE_BYTES)?;
         Number::from_f64(value)
             .map(Value::Number)
             .ok_or_else(|| self.fail(FrameFault::InvalidJson))
     }
 
     fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Value, E> {
+        self.charge(NODE_BYTES + value.len())?;
         Ok(Value::String(value.to_owned()))
     }
 
     fn visit_unit<E: serde::de::Error>(self) -> Result<Value, E> {
+        self.charge(NODE_BYTES)?;
         Ok(Value::Null)
     }
 
@@ -110,6 +147,7 @@ impl<'de> Visitor<'de> for Strict<'_> {
         if self.depth > MAX_JSON_DEPTH {
             return Err(self.fail(FrameFault::TooDeep));
         }
+        self.charge(NODE_BYTES)?;
         let mut items = Vec::new();
         while let Some(item) = seq.next_element_seed(self.child())? {
             items.push(item);
@@ -121,11 +159,13 @@ impl<'de> Visitor<'de> for Strict<'_> {
         if self.depth > MAX_JSON_DEPTH {
             return Err(self.fail(FrameFault::TooDeep));
         }
+        self.charge(NODE_BYTES)?;
         let mut object = Map::new();
         while let Some(key) = access.next_key::<String>()? {
             if object.contains_key(&key) {
                 return Err(self.fail(FrameFault::DuplicateKey));
             }
+            self.charge(ENTRY_OVERHEAD_BYTES + key.len())?;
             let value = access.next_value_seed(self.child())?;
             object.insert(key, value);
         }
@@ -134,14 +174,20 @@ impl<'de> Visitor<'de> for Strict<'_> {
 }
 
 /// Parse one frame (without its newline) into a JSON object, strictly: UTF-8, no duplicate
-/// keys at any depth, nesting within `MAX_JSON_DEPTH`, nothing after the object.
-pub fn parse_frame(line: &[u8]) -> Result<Value, FrameFault> {
+/// keys at any depth, nesting within `MAX_JSON_DEPTH`, nothing after the object, and a tree
+/// whose estimated size (`estimate_value_bytes`) is at most `max_parsed_bytes`: the parse stops
+/// with `FrameFault::TooComplex` the moment the next node would not fit.
+pub fn parse_frame(line: &[u8], max_parsed_bytes: usize) -> Result<Value, FrameFault> {
     let text = std::str::from_utf8(line).map_err(|_| FrameFault::InvalidUtf8)?;
     let fault = Cell::new(None);
     let mut deserializer = serde_json::Deserializer::from_str(text);
+    let budget = Budget {
+        left: Cell::new(max_parsed_bytes),
+    };
     let parsed = Strict {
         depth: 1,
         fault: &fault,
+        budget: &budget,
     }
     .deserialize(&mut deserializer)
     .and_then(|value| deserializer.end().map(|()| value));
@@ -297,8 +343,10 @@ pub fn ok_frame(id: &str, version: u64, result: Value, elapsed_ms: u64) -> Value
     json!({"v": version, "id": id, "ok": true, "result": result, "elapsed_ms": elapsed_ms})
 }
 
-/// Heap one parsed JSON node costs: the `Value` itself.
-const NODE_BYTES: usize = 32;
+/// Heap one parsed JSON node is charged: its `Value` (32 bytes) three times over. A `Vec` or map
+/// grows by doubling, so its capacity can be twice its length, and while it reallocates the old
+/// buffer (half the new one) is still alive: at most 3 × the live length.
+const NODE_BYTES: usize = 3 * std::mem::size_of::<Value>();
 /// Extra heap per object entry (the map node and the key's allocation header).
 const ENTRY_OVERHEAD_BYTES: usize = 48;
 
