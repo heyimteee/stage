@@ -15,6 +15,8 @@ use stage_platform::store;
 use crate::hex;
 
 pub const SPEC_SCHEMA_VERSION: u32 = 1;
+/// An exec spec is a few KiB of engine-written JSON; anything larger is refused unread.
+pub const MAX_SPEC_BYTES: u64 = 1024 * 1024;
 const PID_FILE_MODE: u32 = 0o600;
 
 #[derive(Debug, Deserialize)]
@@ -51,6 +53,71 @@ fn c_string(bytes: &[u8], what: &str) -> Result<CString, StageError> {
     CString::new(bytes).map_err(|_| invalid(format!("{what} contains a NUL byte")))
 }
 
+/// Read the spec without following a symlink, regular files only, at most `MAX_SPEC_BYTES`.
+fn read_spec(path: &Path) -> Result<Vec<u8>, StageError> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let unreadable =
+        |error: std::io::Error| invalid(format!("read exec spec {}: {error}", path.display()));
+    // O_NONBLOCK keeps an open of a FIFO from blocking; the type check then refuses it.
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK | nix::libc::O_CLOEXEC)
+        .open(path)
+        .map_err(unreadable)?;
+    let metadata = file.metadata().map_err(unreadable)?;
+    if !metadata.is_file() || metadata.len() > MAX_SPEC_BYTES {
+        return Err(invalid(format!(
+            "exec spec {} is not a regular file within the {MAX_SPEC_BYTES} byte limit; it exceeds the cap or is not a file",
+            path.display()
+        )));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_SPEC_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(unreadable)?;
+    if bytes.len() as u64 > MAX_SPEC_BYTES {
+        return Err(invalid("exec spec exceeds the size limit"));
+    }
+    Ok(bytes)
+}
+
+/// The only `STAGE_DRIVER*` keys a test environment may carry (contract §5.1).
+const DRIVER_ENV_KEYS: [&str; 3] = [
+    "STAGE_DRIVER",
+    "STAGE_DRIVER_SOCK",
+    "STAGE_DRIVER_TOKEN_FILE",
+];
+const DRIVER_TOKEN_FILE_KEY: &str = "STAGE_DRIVER_TOKEN_FILE";
+
+/// Refuse reserved driver keys outside the §5.1 set, and any value carrying the driver token.
+fn check_env(env: &BTreeMap<String, String>) -> Result<(), StageError> {
+    for key in env.keys() {
+        if key.starts_with("STAGE_DRIVER") && !DRIVER_ENV_KEYS.contains(&key.as_str()) {
+            return Err(refused(format!("environment key `{key}` is reserved")));
+        }
+    }
+    let Some(token_file) = env.get(DRIVER_TOKEN_FILE_KEY) else {
+        return Ok(());
+    };
+    let euid = stage_platform::unix::current_uid()?;
+    let text =
+        stage_platform::unix::read_private_secret_file_single_link(Path::new(token_file), euid)?;
+    let Some(token) = crate::token::DriverToken::parse_file_text(&text) else {
+        return Err(refused("the driver token file is malformed"));
+    };
+    let secret = token.hex();
+    let leaked = env
+        .iter()
+        .any(|(key, value)| key != DRIVER_TOKEN_FILE_KEY && value.contains(&secret));
+    crate::token::wipe_string(secret);
+    crate::token::wipe_string(text);
+    if leaked {
+        return Err(refused("an environment value carries the driver token"));
+    }
+    Ok(())
+}
+
 /// Validate the spec at `spec_path` and replace this process with the test. Only returns on error.
 pub fn run(spec_path: &Path) -> StageError {
     match prepare_and_exec(spec_path) {
@@ -60,8 +127,7 @@ pub fn run(spec_path: &Path) -> StageError {
 }
 
 fn prepare_and_exec(spec_path: &Path) -> Result<std::convert::Infallible, StageError> {
-    let bytes = std::fs::read(spec_path)
-        .map_err(|error| invalid(format!("read exec spec {}: {error}", spec_path.display())))?;
+    let bytes = read_spec(spec_path)?;
     let spec: ExecSpec = serde_json::from_slice(&bytes)
         .map_err(|error| invalid(format!("exec spec is malformed: {error}")))?;
     if spec.schema_version != SPEC_SCHEMA_VERSION {
@@ -70,6 +136,11 @@ fn prepare_and_exec(spec_path: &Path) -> Result<std::convert::Infallible, StageE
             spec.schema_version
         )));
     }
+    check_env(&spec.env)?;
+    // Trust boundary (R2): between the realpath checks below and `execve` a process of the same
+    // uid can still swap a path component. The target account is the trust boundary and the test
+    // itself runs as that account, so the swap gains nothing; the checks stop engine mistakes
+    // and cross-uid or symlink escapes, not a hostile same-uid process.
     let workspace = real_path(&spec.workspace, "workspace")?;
     let program = real_path(&spec.path, "test path")?;
     if program == workspace || !program.starts_with(&workspace) {
