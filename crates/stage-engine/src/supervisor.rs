@@ -715,15 +715,18 @@ fn capture_stream<R: Read>(
     Ok((output, truncated, total))
 }
 
-/// Gate for ledgered spawns. Positional arguments only (`"$@"`, never interpolated): `$1` is a
-/// per-attempt nonce, the rest is the exact argv. It waits for the release byte, then execs with
-/// stdin on /dev/null (the pre-gate configuration). If the exec itself fails, the EXIT trap prints
-/// `<nonce>:<status>` on stderr; the nonce is unknown to the program, so no program output can
-/// forge it and no program exit status is ever mistaken for an exec failure. `shopt -s execfail`
-/// makes bash fall through to `exit` (dash exits by itself); both run the trap.
-const GATE_SCRIPT: &str = "nonce=$1; shift; IFS= read -r _ || exit 125; \
-trap 'printf \"%s:%s\\n\" \"$nonce\" \"$?\" >&2' EXIT; \
-shopt -s execfail 2>/dev/null; exec \"$@\" </dev/null; exit $?";
+/// Gate for ledgered spawns, run by the system `perl` (present on macOS and Linux) so that the
+/// exec does not depend on any shell's exec semantics. `@ARGV` is `nonce, program-to-exec, argv0,
+/// args...`, all positional bytes (never interpolated into code). It waits for one release line on
+/// stdin, puts stdin on /dev/null (the pre-gate configuration) and `exec {PROGRAM} LIST`s, the
+/// indirect-object form that never goes through a shell and keeps `argv[0]` exact. Only if the
+/// exec itself fails does it print `<nonce>:<errno>` on stderr; the nonce is unknown to the
+/// program, so no program output or exit status can be mistaken for an exec failure, and the
+/// errno is exactly what a direct spawn would have reported.
+const GATE_PROGRAM: &str = "/usr/bin/perl";
+const GATE_SCRIPT: &str = r#"my ($nonce, $prog, $argv0, @args) = @ARGV; defined(my $line = <STDIN>) or exit 125; open(STDIN, "<", "/dev/null") or do { printf STDERR "%s:%d\n", $nonce, $! + 0; exit 126 }; { no warnings; exec {$prog} $argv0, @args; } printf STDERR "%s:%d\n", $nonce, $! + 0; exit 126;"#;
+
+const ETXTBSY: i32 = 26;
 
 const EXEC_RETRY_ATTEMPTS: u32 = 20;
 
@@ -798,7 +801,7 @@ fn resolve_program(
 
 enum Attempt {
     Done(ProcessResult),
-    /// The gate reported that the exec itself failed with this shell status (126/127).
+    /// The gate reported that the exec itself failed with this errno.
     ExecFailed(i32),
 }
 
@@ -851,17 +854,12 @@ impl ProcessSupervisor for LocalSupervisor {
             }
             match self.run_attempt(spec, cancel, attempt)? {
                 Attempt::Done(result) => return Ok(result),
-                Attempt::ExecFailed(127) => {
-                    return Err(spawn_error(std::io::Error::from_raw_os_error(2)));
-                }
-                Attempt::ExecFailed(status) => {
+                Attempt::ExecFailed(errno) => {
+                    // The exec failed after validation passed: report exactly what a direct
+                    // spawn would. Only ETXTBSY is retried, with the direct spawn's bounds.
                     attempt += 1;
-                    // Validation passed, so a 126 is the residual busy/changed-file case: the same
-                    // bounded retry the direct spawn had for ETXTBSY.
-                    if status != 126 {
-                        return Err(command_error(format!(
-                            "spawn process '{program}': exec failed (status {status})"
-                        )));
+                    if errno != ETXTBSY {
+                        return Err(spawn_error(std::io::Error::from_raw_os_error(errno)));
                     }
                     if attempt >= EXEC_RETRY_ATTEMPTS {
                         return Err(command_error(format!(
@@ -893,13 +891,13 @@ impl LocalSupervisor {
             std::thread::sleep(Duration::from_millis(5));
         }
         let nonce = exec_nonce()?;
-        // A ledgered process starts behind a gate: `sh` blocks reading its stdin and execs the
+        // A ledgered process starts behind a gate: the gate blocks reading its stdin and execs the
         // real program only once the parent has durably written the `started` record. If the
-        // parent dies first the pipe reaches EOF and the shell exits, so no ledgered program can
+        // parent dies first the pipe reaches EOF and the gate exits, so no ledgered program can
         // ever run without a ledger record (area 04: written before execution).
         let gated = spec.ledger.is_some();
         let mut command = if gated {
-            // With PATH in the child env the shell searches exactly as a direct spawn would;
+            // With PATH in the child env the gate searches exactly as a direct spawn would;
             // without it the parent's PATH was used, so hand over the resolved path.
             let exec_program = if spec.env.contains_key("PATH") || program.contains('/') {
                 PathBuf::from(program)
@@ -907,9 +905,10 @@ impl LocalSupervisor {
                 resolve_program(program, spec.cwd.as_deref(), &spec.env)
                     .map_err(|error| command_error(format!("spawn process '{program}': {error}")))?
             };
-            let mut gate = Command::new("/bin/sh");
-            gate.args(["-c", GATE_SCRIPT, "stage-gate", &nonce])
+            let mut gate = Command::new(GATE_PROGRAM);
+            gate.args(["-e", GATE_SCRIPT, &nonce])
                 .arg(exec_program)
+                .arg(program)
                 .args(args);
             gate
         } else {

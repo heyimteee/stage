@@ -452,6 +452,20 @@ mod gate_parity {
     }
 
     #[test]
+    fn a_program_name_starting_with_a_dash_is_run_not_read_as_an_option() {
+        let root = temp_root("gate-dash");
+        write_script(&root, "-dash.sh", "#!/bin/sh\nexit 7\n");
+        let mut env = BTreeMap::new();
+        env.insert(String::from("PATH"), root.to_string_lossy().into_owned());
+        let supervisor = LocalSupervisor::new();
+        for ledgered in [false, true] {
+            let spec = spec_for(&root, vec![String::from("-dash.sh")], ledgered, env.clone());
+            let result = supervisor.run(&spec, &|| false).unwrap();
+            assert_eq!(result.exit_code, Some(7), "ledgered={ledgered}");
+        }
+    }
+
+    #[test]
     fn a_program_exiting_126_or_127_is_a_result_never_a_spawn_error() {
         let root = temp_root("gate-exit-codes");
         for code in [125, 126, 127] {
@@ -463,6 +477,9 @@ mod gate_parity {
         }
     }
 
+    // Linux only: macOS does not fail exec with ETXTBSY for a file open for writing, so the
+    // busy window cannot be produced there. The retry code itself is platform-neutral.
+    #[cfg(target_os = "linux")]
     #[test]
     fn etxtbsy_is_retried_within_the_same_bounds() {
         let root = temp_root("gate-busy");
