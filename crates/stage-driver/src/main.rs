@@ -21,8 +21,7 @@ fn env_path(key: &str) -> Result<PathBuf, StageError> {
 fn session_info() -> Result<String, StageError> {
     let mut client = Client::connect(&env_path(ENV_SOCK)?, &env_path(ENV_TOKEN_FILE)?)?;
     let result = client.call("session.info", serde_json::json!({}))?;
-    serde_json::to_string(&result)
-        .map_err(|error| usage(format!("encode session info: {error}")))
+    serde_json::to_string(&result).map_err(|error| usage(format!("encode session info: {error}")))
 }
 
 fn fail(error: &StageError) -> ExitCode {

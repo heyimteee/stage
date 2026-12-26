@@ -11,28 +11,24 @@ pub fn ct_eq_32(left: &[u8; 32], right: &[u8; 32]) -> bool {
     std::hint::black_box(difference) == 0
 }
 
-/// Fill `buf` from the operating system CSPRNG (`getrandom`). There is no fallback source.
+/// Fill `buf` from the operating system CSPRNG (`/dev/urandom`, the kernel generator on Linux
+/// and macOS). There is no fallback source: an unreadable device is an error.
 pub fn os_random(buf: &mut [u8]) -> Result<(), StageError> {
-    let wanted = buf.len();
-    let filled = rustix::rand::getrandom(buf, rustix::rand::GetRandomFlags::empty()).map_err(
-        |error| {
-            StageError::new(
-                ErrorCode::HarnessInternalError,
-                Phase::Execute,
-                format!("OS random source unavailable: {error}"),
-            )
-        },
-    )?;
-    if filled == wanted {
-        Ok(())
-    } else {
-        Err(StageError::new(
+    use std::io::Read;
+    let failure = |error: std::io::Error| {
+        StageError::new(
             ErrorCode::HarnessInternalError,
             Phase::Execute,
-            format!("OS random source returned {filled} of {wanted} bytes"),
-        ))
-    }
+            format!("OS random source unavailable: {error}"),
+        )
+    };
+    std::fs::File::open(OS_RANDOM_DEVICE)
+        .map_err(failure)?
+        .read_exact(buf)
+        .map_err(failure)
 }
+
+const OS_RANDOM_DEVICE: &str = "/dev/urandom";
 
 #[cfg(test)]
 mod tests {

@@ -156,6 +156,23 @@ struct FakeInner {
     clock: Arc<dyn Clock>,
     observation_policy: ObservationPolicy,
     metadata_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    driver: Mutex<FakeDriver>,
+}
+
+/// Starts a fake in-session driver agent for a run. The agent owns `<run_root>/driver`.
+pub trait FakeDriverLauncher: Send + Sync {
+    fn launch(&self, ctx: &OpContext) -> Result<Box<dyn FakeDriverAgent>, StageError>;
+}
+
+/// A running fake agent; closed when the viewer stops.
+pub trait FakeDriverAgent: Send {
+    fn close(self: Box<Self>) -> Result<(), StageError>;
+}
+
+#[derive(Default)]
+struct FakeDriver {
+    launcher: Option<Arc<dyn FakeDriverLauncher>>,
+    agent: Option<Box<dyn FakeDriverAgent>>,
 }
 
 impl FakeInner {
@@ -338,36 +355,15 @@ impl ViewerDriver for FakeViewer {
                 connected_since: self.inner.clock.now_unix(),
             })
         })?;
-        let driver_dir = ctx.run_root.join("driver");
-        stage_platform::store::ensure_private_dir(&driver_dir).map_err(|error| {
-            let mut mapped = fake_error(
-                ErrorCode::HostIoError,
-                Phase::Viewer,
-                format!("create fake driver directory: {}", error.message),
-            );
-            mapped.durable_write = error.durable_write.clone();
-            mapped
-        })?;
-        let token_path = driver_dir.join("token");
-        fs::write(&token_path, "fake-driver-token\n").map_err(|error| {
+        let mut driver = self.inner.driver.lock().map_err(|_| {
             fake_error(
-                ErrorCode::HostIoError,
+                ErrorCode::HarnessInternalError,
                 Phase::Viewer,
-                format!("write fake driver token: {error}"),
+                "fake driver lock poisoned",
             )
         })?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600)).map_err(
-                |error| {
-                    fake_error(
-                        ErrorCode::HostIoError,
-                        Phase::Viewer,
-                        format!("fake driver token permissions: {error}"),
-                    )
-                },
-            )?;
+        if let Some(launcher) = driver.launcher.clone() {
+            driver.agent = Some(launcher.launch(ctx)?);
         }
         Ok(binding)
     }
@@ -458,6 +454,22 @@ impl ViewerDriver for FakeViewer {
     }
 
     fn stop(&self, _ctx: &OpContext, _viewer: &ViewerBinding) -> Result<(), StageError> {
+        let agent = self
+            .inner
+            .driver
+            .lock()
+            .map_err(|_| {
+                fake_error(
+                    ErrorCode::HarnessInternalError,
+                    Phase::Cleanup,
+                    "fake driver lock poisoned",
+                )
+            })?
+            .agent
+            .take();
+        if let Some(agent) = agent {
+            agent.close()?;
+        }
         self.inner.with_state(|state| {
             if state.faults.fail_viewer_stop {
                 return Err(fake_error(
@@ -976,6 +988,25 @@ pub struct FakePlatform {
 }
 
 impl FakePlatform {
+    /// Start a fake driver agent for every run that brings the viewer up.
+    pub fn with_driver_launcher(
+        self,
+        launcher: Arc<dyn FakeDriverLauncher>,
+    ) -> Result<Self, StageError> {
+        self.inner
+            .driver
+            .lock()
+            .map_err(|_| {
+                fake_error(
+                    ErrorCode::HarnessInternalError,
+                    Phase::Preflight,
+                    "fake driver lock poisoned",
+                )
+            })?
+            .launcher = Some(launcher);
+        Ok(self)
+    }
+
     pub fn new(start_unix: u64) -> Self {
         let clock = Arc::new(FakeClock::new(start_unix));
         let fake_clock = Some(clock.clone());
@@ -1034,6 +1065,7 @@ impl FakePlatform {
             clock: clock.clone(),
             observation_policy: ObservationPolicy::Simulated,
             metadata_hook: Mutex::new(None),
+            driver: Mutex::new(FakeDriver::default()),
         });
         let session: Arc<dyn SessionProvider> = Arc::new(FakeSession {
             inner: inner.clone(),

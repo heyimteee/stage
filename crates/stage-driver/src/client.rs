@@ -85,12 +85,15 @@ pub fn read_credentials(
         || ready.pid == 0
         || (ready.socket.dev, ready.socket.ino) == (0, 0)
     {
-        return Err(peer_denied("ready file does not describe an agent of this user"));
+        return Err(peer_denied(
+            "ready file does not describe an agent of this user",
+        ));
     }
     let text = unix::read_private_secret_file_single_link(token_file, euid)
         .map_err(|error| peer_denied(format!("token file refused: {}", error.message)))?;
-    let token = DriverToken::parse_file_text(&text)
-        .ok_or_else(|| peer_denied("token file is not 64 lowercase hex characters and a newline"))?;
+    let token = DriverToken::parse_file_text(&text).ok_or_else(|| {
+        peer_denied("token file is not 64 lowercase hex characters and a newline")
+    })?;
     Ok(Credentials {
         run_id: ready.run_id,
         token,
@@ -106,7 +109,11 @@ pub struct Client {
 
 impl Client {
     pub fn connect(sock: &Path, token_file: &Path) -> Result<Client, StageError> {
-        Self::connect_with(sock, token_file, (limits::PROTOCOL_MIN, limits::PROTOCOL_MAX))
+        Self::connect_with(
+            sock,
+            token_file,
+            (limits::PROTOCOL_MIN, limits::PROTOCOL_MAX),
+        )
     }
 
     pub fn connect_with(
@@ -137,7 +144,9 @@ impl Client {
             .set_read_timeout(Some(Duration::from_millis(limits::DEFAULT_OP_TIMEOUT_MS)))
             .map_err(io)?;
         stream
-            .set_write_timeout(Some(Duration::from_millis(limits::DEFAULT_WRITE_TIMEOUT_MS)))
+            .set_write_timeout(Some(Duration::from_millis(
+                limits::DEFAULT_WRITE_TIMEOUT_MS,
+            )))
             .map_err(io)?;
         let mut client = Client {
             reader: BufReader::new(stream.try_clone().map_err(io)?),
@@ -163,18 +172,27 @@ impl Client {
     fn exchange(&mut self, op: &str, args: Value) -> Result<Value, StageError> {
         let id = format!("c{}", self.next_id);
         self.next_id += 1;
-        let mut frame = serde_json::to_vec(&json!({"v": self.version, "id": id, "op": op, "args": args}))
-            .map_err(|error| frame_error(format!("encode request: {error}")))?;
+        let mut frame =
+            serde_json::to_vec(&json!({"v": self.version, "id": id, "op": op, "args": args}))
+                .map_err(|error| frame_error(format!("encode request: {error}")))?;
         frame.push(b'\n');
         self.writer
             .write_all(&frame)
             .map_err(|error| frame_error(format!("write request: {error}")))?;
         let mut line = Vec::new();
-        match read_capped_line(&mut self.reader, limits::MAX_RESPONSE_FRAME_BYTES, &mut line)
-            .map_err(|error| frame_error(format!("read response: {error}")))?
+        match read_capped_line(
+            &mut self.reader,
+            limits::MAX_RESPONSE_FRAME_BYTES,
+            &mut line,
+        )
+        .map_err(|error| frame_error(format!("read response: {error}")))?
         {
             CappedLine::Line => {}
-            _ => return Err(frame_error("response frame is missing, partial or too large")),
+            _ => {
+                return Err(frame_error(
+                    "response frame is missing, partial or too large",
+                ))
+            }
         }
         let body = &line[..line.len() - 1];
         let mut reply = wire::parse_frame(body)
@@ -200,5 +218,9 @@ impl Client {
 }
 
 fn frame_error(message: impl Into<String>) -> StageError {
-    StageError::new(ErrorCode::HarnessInvariantViolation, Phase::Execute, message)
+    StageError::new(
+        ErrorCode::HarnessInvariantViolation,
+        Phase::Execute,
+        message,
+    )
 }

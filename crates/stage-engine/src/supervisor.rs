@@ -220,9 +220,12 @@ impl ProcessLedger {
         let mut pending_error: Option<StageError> = None;
         loop {
             let mut line = Vec::new();
-            let capped =
-                stage_platform::line_reader::read_capped_line(&mut reader, MAX_LEDGER_LINE_BYTES, &mut line)
-                    .map_err(|error| ledger_error(format!("read process ledger: {error}")))?;
+            let capped = stage_platform::line_reader::read_capped_line(
+                &mut reader,
+                MAX_LEDGER_LINE_BYTES,
+                &mut line,
+            )
+            .map_err(|error| ledger_error(format!("read process ledger: {error}")))?;
             match capped {
                 stage_platform::line_reader::CappedLine::Eof => break,
                 stage_platform::line_reader::CappedLine::TooLong => {

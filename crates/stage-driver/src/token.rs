@@ -41,8 +41,10 @@ impl DriverToken {
     /// Parse the 64-hex form used inside `hello` (no trailing newline).
     pub fn parse_hex(text: &str) -> Option<Self> {
         let bytes = hex::decode(text)?;
-        let array: [u8; TOKEN_BYTES] = bytes.try_into().ok()?;
-        Some(Self(array))
+        match <[u8; TOKEN_BYTES]>::try_from(bytes) {
+            Ok(array) => Some(Self(array)),
+            Err(_) => None,
+        }
     }
 
     pub fn hex(&self) -> String {

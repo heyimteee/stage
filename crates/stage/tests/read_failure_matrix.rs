@@ -160,6 +160,7 @@ tests:
                 runtime_root: self.runtime_root.clone(),
                 evidence_root: self.evidence_root.clone(),
                 run_root_base: self.state_root.join("runs"),
+                driver_cli: self.state_root.join("bin/stage-driver"),
             }
         }
     }

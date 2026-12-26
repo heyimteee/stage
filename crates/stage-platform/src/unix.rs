@@ -281,9 +281,9 @@ fn read_private_secret(
         ))
     })?;
     let mut file = std::fs::File::from(fd);
-    let metadata = file
-        .metadata()
-        .map_err(|error| secret_error(format!("stat private secret {}: {error}", path.display())))?;
+    let metadata = file.metadata().map_err(|error| {
+        secret_error(format!("stat private secret {}: {error}", path.display()))
+    })?;
     check_private_secret_meta(
         &SecretFileMeta {
             is_file: metadata.file_type().is_file(),
@@ -296,8 +296,9 @@ fn read_private_secret(
     )
     .map_err(|reason| secret_error(format!("private secret {} {reason}", path.display())))?;
     let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)
-        .map_err(|error| secret_error(format!("read private secret {}: {error}", path.display())))?;
+    file.read_to_end(&mut bytes).map_err(|error| {
+        secret_error(format!("read private secret {}: {error}", path.display()))
+    })?;
     String::from_utf8(bytes)
         .map_err(|_| secret_error(format!("private secret {} is not UTF-8", path.display())))
 }

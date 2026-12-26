@@ -2287,7 +2287,7 @@ impl Engine {
         // same release-and-finalize path as a writer that cannot be created.
         let prepared = build_redactor(
             &request.loaded,
-            &RunPaths::new(run_root.clone()),
+            &RunPaths::new(run_root.clone(), self.roots.driver_cli.clone()),
             &secret_values,
             &observed_identities,
             self.redactor.as_ref(),
@@ -2361,7 +2361,7 @@ impl Engine {
         let mut workspace_ready = false;
         let mut session: Option<SessionBinding> = None;
         let mut viewer: Option<ViewerBinding> = None;
-        let paths = RunPaths::new(run_root.clone());
+        let paths = RunPaths::new(run_root.clone(), self.roots.driver_cli.clone());
         let ctx = OpContext::new(&op_id, &run_id, &stage, mode, run_root.clone());
 
         let host_facts = self.platform.info.host_facts();
@@ -7856,7 +7856,7 @@ impl Engine {
                 return Err(merge_release_error(terminal, release()));
             }
         };
-        let paths = RunPaths::new(run_root.clone());
+        let paths = RunPaths::new(run_root.clone(), self.roots.driver_cli.clone());
         let secrets = match resolve_secrets(&self.platform, &request.loaded) {
             Ok(secrets) => secrets,
             Err(err) => {
@@ -8231,7 +8231,7 @@ mod tests {
             "Stagefile.yaml",
         )
         .expect("manifest");
-        let paths = RunPaths::new(root.join("run"));
+        let paths = RunPaths::new(root.join("run"), root.join("driver-cli"));
         let identities =
             stage_core::redact::ObservedIdentities::new("consoleowner", "stageaccount")
                 .expect("identities");

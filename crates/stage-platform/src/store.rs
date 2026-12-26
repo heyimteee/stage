@@ -1028,11 +1028,8 @@ fn create_exclusive_private_file_at_inner(
 ) -> Result<(), StageError> {
     use nix::fcntl::{openat, OFlag};
     use nix::sys::stat::Mode;
-    let flags = OFlag::O_WRONLY
-        | OFlag::O_CREAT
-        | OFlag::O_EXCL
-        | OFlag::O_NOFOLLOW
-        | OFlag::O_CLOEXEC;
+    let flags =
+        OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
     let fd = openat(dir, Path::new(name), flags, Mode::from_bits_truncate(0o600))
         .map_err(|error| io_error("create exclusive private file", error.into()))?;
     let mut file = File::from(fd);

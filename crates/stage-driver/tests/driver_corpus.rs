@@ -1,649 +1,674 @@
 //! Executable form of the slice-1 entries of the driver adversarial corpus
 //! (`docs/plan/areas/driver-contract.md` §9). Test names carry the corpus number.
-#![cfg_attr(
-    test,
-    expect(
-        clippy::unwrap_used,
-        clippy::panic,
-        reason = "integration test helpers unwrap fixture setup and panic on invariant failures"
-    )
-)]
+#[cfg(test)]
+mod corpus {
+    use std::fs;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    use std::os::unix::net::UnixStream;
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+    use std::time::Duration;
 
-use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::fs::{symlink, PermissionsExt};
-use std::os::unix::net::UnixStream;
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::Duration;
+    use serde_json::{json, Value};
+    use stage_core::error::ErrorCode;
+    use stage_core::redact::Redactor;
+    use stage_driver::agent::{Agent, AgentConfig};
+    use stage_driver::backend::DisplayDescriptor;
+    use stage_driver::limits;
+    use stage_driver::token::OsEntropy;
+    use stage_driver::wire::{parse_frame, FrameFault};
+    use stage_test_support::{short_temp_root, ShortTempRoot};
+    use stage_testkit::FakeDriverBackend;
 
-use serde_json::{json, Value};
-use stage_core::error::ErrorCode;
-use stage_core::redact::Redactor;
-use stage_driver::agent::{Agent, AgentConfig};
-use stage_driver::backend::DisplayDescriptor;
-use stage_driver::limits;
-use stage_driver::token::OsEntropy;
-use stage_driver::wire::{parse_frame, FrameFault};
-use stage_test_support::{short_temp_root, ShortTempRoot};
-use stage_testkit::FakeDriverBackend;
+    const RUN_ID: &str = "run-1790000000-a1b2c3d4";
+    const IO_TIMEOUT: Duration = Duration::from_secs(20);
+    const SPLIT_GAP: Duration = Duration::from_millis(10);
 
-const RUN_ID: &str = "run-1790000000-a1b2c3d4";
-const IO_TIMEOUT: Duration = Duration::from_secs(20);
-const SPLIT_GAP: Duration = Duration::from_millis(10);
-
-struct Fixture {
-    _root: ShortTempRoot,
-    run_root: PathBuf,
-    driver_dir: PathBuf,
-    journal: PathBuf,
-    backend: Arc<FakeDriverBackend>,
-    agent: Option<Agent>,
-}
-
-fn euid() -> u32 {
-    stage_platform::unix::current_uid().unwrap()
-}
-
-fn private_dir(path: &Path) {
-    fs::create_dir(path).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
-}
-
-fn display() -> DisplayDescriptor {
-    DisplayDescriptor {
-        reference: String::from("d:1"),
-        width_pt: 1280,
-        height_pt: 800,
-        scale: 2,
-        fidelity: String::from("emulated"),
-    }
-}
-
-fn config(run_root: &Path) -> AgentConfig {
-    AgentConfig {
-        run_id: RUN_ID.to_owned(),
-        session_id: String::from("session-test"),
-        driver_dir: run_root.join("driver"),
-        journal_path: run_root.join("artifacts/driver/journal.ndjson"),
-        euid: euid(),
-        redactor: Redactor::for_single_user("stage-test", "/tmp/stage-test-home").unwrap(),
-    }
-}
-
-fn start_fixture() -> Fixture {
-    let root = short_temp_root().unwrap();
-    let run_root = root.path().join("run");
-    private_dir(&run_root);
-    let backend = Arc::new(FakeDriverBackend::new(display()));
-    let agent = Agent::start(config(&run_root), backend.clone(), &OsEntropy).unwrap();
-    Fixture {
-        driver_dir: run_root.join("driver"),
-        journal: run_root.join("artifacts/driver/journal.ndjson"),
-        run_root,
-        _root: root,
-        backend,
-        agent: Some(agent),
-    }
-}
-
-impl Fixture {
-    fn token(&self) -> String {
-        fs::read_to_string(self.driver_dir.join("token"))
-            .unwrap()
-            .trim_end()
-            .to_owned()
+    struct Fixture {
+        _root: ShortTempRoot,
+        run_root: PathBuf,
+        driver_dir: PathBuf,
+        journal: PathBuf,
+        backend: Arc<FakeDriverBackend>,
+        agent: Option<Agent>,
     }
 
-    fn journal_text(&self) -> String {
-        fs::read_to_string(&self.journal).unwrap_or_default()
+    fn euid() -> u32 {
+        stage_platform::unix::current_uid().unwrap()
     }
 
-    fn journal_events(&self) -> Vec<Value> {
-        self.journal_text()
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect()
+    fn private_dir(path: &Path) {
+        fs::create_dir(path).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
     }
-}
 
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        if let Some(agent) = self.agent.take() {
-            agent.close().unwrap();
+    fn display() -> DisplayDescriptor {
+        DisplayDescriptor {
+            reference: String::from("d:1"),
+            width_pt: 1280,
+            height_pt: 800,
+            scale: 2,
+            fidelity: String::from("emulated"),
         }
     }
-}
 
-struct Conn {
-    reader: BufReader<UnixStream>,
-    writer: UnixStream,
-}
-
-fn connect(fx: &Fixture) -> Conn {
-    let stream = UnixStream::connect(fx.driver_dir.join("driver.sock")).unwrap();
-    stream.set_read_timeout(Some(IO_TIMEOUT)).unwrap();
-    stream.set_write_timeout(Some(IO_TIMEOUT)).unwrap();
-    Conn {
-        reader: BufReader::new(stream.try_clone().unwrap()),
-        writer: stream,
-    }
-}
-
-impl Conn {
-    fn send(&mut self, bytes: &[u8]) {
-        self.writer.write_all(bytes).unwrap();
-    }
-
-    fn send_line(&mut self, value: &Value) {
-        let mut text = serde_json::to_string(value).unwrap();
-        text.push('\n');
-        self.send(text.as_bytes());
-    }
-
-    fn frame(&mut self) -> Option<Value> {
-        let mut line = String::new();
-        let read = self.reader.read_line(&mut line).unwrap();
-        (read > 0).then(|| serde_json::from_str(line.trim_end()).unwrap())
-    }
-
-    fn expect_closed(&mut self) {
-        let mut rest = Vec::new();
-        // A close with unread input may surface as a reset instead of a clean EOF.
-        match self.reader.read_to_end(&mut rest) {
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {}
-            Err(error) => panic!("connection did not close: {error}"),
+    fn config(run_root: &Path) -> AgentConfig {
+        AgentConfig {
+            run_id: RUN_ID.to_owned(),
+            session_id: String::from("session-test"),
+            driver_dir: run_root.join("driver"),
+            journal_path: run_root.join("artifacts/driver/journal.ndjson"),
+            euid: euid(),
+            redactor: Redactor::for_single_user("stage-test", "/tmp/stage-test-home").unwrap(),
         }
-        assert!(rest.is_empty(), "unexpected bytes before close: {rest:?}");
     }
-}
 
-fn hello(token: &str, run_id: &str, min: u64, max: u64) -> Value {
-    json!({"v":1,"id":"h","op":"hello","args":{
+    fn start_fixture() -> Fixture {
+        let root = short_temp_root().unwrap();
+        let run_root = root.path().join("run");
+        private_dir(&run_root);
+        let backend = Arc::new(FakeDriverBackend::new(display()));
+        let agent = Agent::start(config(&run_root), backend.clone(), &OsEntropy).unwrap();
+        Fixture {
+            driver_dir: run_root.join("driver"),
+            journal: run_root.join("artifacts/driver/journal.ndjson"),
+            run_root,
+            _root: root,
+            backend,
+            agent: Some(agent),
+        }
+    }
+
+    impl Fixture {
+        fn token(&self) -> String {
+            fs::read_to_string(self.driver_dir.join("token"))
+                .unwrap()
+                .trim_end()
+                .to_owned()
+        }
+
+        fn journal_text(&self) -> String {
+            fs::read_to_string(&self.journal).unwrap_or_default()
+        }
+
+        fn journal_events(&self) -> Vec<Value> {
+            self.journal_text()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect()
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            if let Some(agent) = self.agent.take() {
+                agent.close().unwrap();
+            }
+        }
+    }
+
+    struct Conn {
+        reader: BufReader<UnixStream>,
+        writer: UnixStream,
+    }
+
+    fn connect(fx: &Fixture) -> Conn {
+        let stream = UnixStream::connect(fx.driver_dir.join("driver.sock")).unwrap();
+        stream.set_read_timeout(Some(IO_TIMEOUT)).unwrap();
+        stream.set_write_timeout(Some(IO_TIMEOUT)).unwrap();
+        Conn {
+            reader: BufReader::new(stream.try_clone().unwrap()),
+            writer: stream,
+        }
+    }
+
+    impl Conn {
+        fn send(&mut self, bytes: &[u8]) {
+            self.writer.write_all(bytes).unwrap();
+        }
+
+        fn send_line(&mut self, value: &Value) {
+            let mut text = serde_json::to_string(value).unwrap();
+            text.push('\n');
+            self.send(text.as_bytes());
+        }
+
+        fn frame(&mut self) -> Option<Value> {
+            let mut line = String::new();
+            let read = self.reader.read_line(&mut line).unwrap();
+            (read > 0).then(|| serde_json::from_str(line.trim_end()).unwrap())
+        }
+
+        fn expect_closed(&mut self) {
+            let mut rest = Vec::new();
+            // A close with unread input may surface as a reset instead of a clean EOF.
+            match self.reader.read_to_end(&mut rest) {
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {}
+                Err(error) => panic!("connection did not close: {error}"),
+            }
+            assert!(rest.is_empty(), "unexpected bytes before close: {rest:?}");
+        }
+    }
+
+    fn hello(token: &str, run_id: &str, min: u64, max: u64) -> Value {
+        json!({"v":1,"id":"h","op":"hello","args":{
         "protocol":{"min":min,"max":max},"run_id":run_id,"role":"client","token":token,
         "client":{"name":"corpus","version":"0"}}})
-}
-
-fn ready(fx: &Fixture) -> Conn {
-    let mut conn = connect(fx);
-    conn.send_line(&hello(&fx.token(), RUN_ID, 1, 1));
-    let reply = conn.frame().unwrap();
-    assert_eq!(reply["ok"], true, "{reply}");
-    conn
-}
-
-fn session_info() -> Value {
-    json!({"v":1,"id":"s1","op":"session.info","args":{}})
-}
-
-fn error_code(frame: &Value) -> &str {
-    assert_eq!(frame["ok"], false, "{frame}");
-    frame["error"]["code"].as_str().unwrap()
-}
-
-fn nested(levels: usize) -> String {
-    format!("{}{}", "[".repeat(levels), "]".repeat(levels))
-}
-
-#[test]
-fn corpus_01_oversize_frame_is_rejected_without_buffering() {
-    let fx = start_fixture();
-    let mut conn = ready(&fx);
-    let before = rss_kib();
-    let mut writer = conn.writer.try_clone().unwrap();
-    let flood = std::thread::spawn(move || {
-        // The agent closes after the cap; the tail of the write may fail, which is the point.
-        let chunk = vec![b'a'; 64 * 1024];
-        let mut sent = 0;
-        while sent <= limits::MAX_REQUEST_FRAME_BYTES {
-            if writer.write_all(&chunk).is_err() {
-                break;
-            }
-            sent += chunk.len();
-        }
-    });
-    let reply = conn.frame().unwrap();
-    assert_eq!(error_code(&reply), "request.invalid");
-    assert_eq!(reply["id"], Value::Null);
-    assert_eq!(reply["error"]["details"]["reason"], "frame_too_large");
-    assert_eq!(
-        reply["error"]["details"]["limit"],
-        limits::MAX_REQUEST_FRAME_BYTES
-    );
-    flood.join().unwrap();
-    assert!(rss_kib().saturating_sub(before) < 2 * limits::MAX_REQUEST_FRAME_BYTES / 1024);
-    let mut again = ready(&fx);
-    again.send_line(&session_info());
-    assert_eq!(again.frame().unwrap()["ok"], true);
-}
-
-fn rss_kib() -> usize {
-    let status = fs::read_to_string("/proc/self/status").unwrap();
-    let line = status.lines().find(|l| l.starts_with("VmRSS:")).unwrap();
-    line.split_whitespace().nth(1).unwrap().parse().unwrap()
-}
-
-/// A real-time gap between bytes is the behaviour under test (a frame arriving in slow pieces),
-/// so this waits on a condition nothing signals instead of sleeping.
-fn pause(gap: Duration) {
-    let gate = std::sync::Mutex::new(());
-    let never = std::sync::Condvar::new();
-    let guard = gate.lock().unwrap();
-    drop(never.wait_timeout(guard, gap).unwrap());
-}
-
-#[test]
-fn corpus_02_split_frame_executes_once() {
-    let fx = start_fixture();
-    let mut conn = ready(&fx);
-    let mut line = serde_json::to_string(&session_info()).unwrap();
-    line.push('\n');
-    for byte in line.bytes() {
-        conn.send(&[byte]);
-        pause(SPLIT_GAP);
     }
-    assert_eq!(conn.frame().unwrap()["ok"], true);
-    assert_eq!(fx.backend.calls(), 1);
-}
 
-#[test]
-fn corpus_03_partial_frame_at_eof_is_not_executed() {
-    let fx = start_fixture();
-    let mut conn = ready(&fx);
-    let line = serde_json::to_string(&session_info()).unwrap();
-    conn.send(&line.as_bytes()[..line.len() - 1]);
-    conn.writer.shutdown(std::net::Shutdown::Write).unwrap();
-    conn.expect_closed();
-    assert_eq!(fx.backend.calls(), 0);
-    assert!(fx
-        .journal_events()
-        .iter()
-        .any(|event| event["event"] == "frame.partial"));
-}
+    fn ready(fx: &Fixture) -> Conn {
+        let mut conn = connect(fx);
+        conn.send_line(&hello(&fx.token(), RUN_ID, 1, 1));
+        let reply = conn.frame().unwrap();
+        assert_eq!(reply["ok"], true, "{reply}");
+        conn
+    }
 
-#[test]
-fn corpus_05_invalid_utf8_and_surrogates_are_rejected() {
-    let fx = start_fixture();
-    let cases: [(&[u8], &str); 3] = [
-        (b"\xC3\x28", "invalid_utf8"),
-        (b"\xC0\xAF", "invalid_utf8"),
-        (b"\\ud800", "invalid_json"),
-    ];
-    for (payload, reason) in cases {
+    fn session_info() -> Value {
+        json!({"v":1,"id":"s1","op":"session.info","args":{}})
+    }
+
+    fn error_code(frame: &Value) -> &str {
+        assert_eq!(frame["ok"], false, "{frame}");
+        frame["error"]["code"].as_str().unwrap()
+    }
+
+    fn nested(levels: usize) -> String {
+        format!("{}{}", "[".repeat(levels), "]".repeat(levels))
+    }
+
+    #[test]
+    fn corpus_01_oversize_frame_is_rejected_without_buffering() {
+        let fx = start_fixture();
         let mut conn = ready(&fx);
-        let mut frame = br#"{"v":1,"id":"u","op":"session.info","args":{"x":""#.to_vec();
-        frame.extend_from_slice(payload);
-        frame.extend_from_slice(b"\"}}\n");
-        conn.send(&frame);
+        let before = rss_kib();
+        let mut writer = conn.writer.try_clone().unwrap();
+        let flood = std::thread::spawn(move || {
+            // The agent closes after the cap; the tail of the write may fail, which is the point.
+            let chunk = vec![b'a'; 64 * 1024];
+            let mut sent = 0;
+            while sent <= limits::MAX_REQUEST_FRAME_BYTES {
+                if writer.write_all(&chunk).is_err() {
+                    break;
+                }
+                sent += chunk.len();
+            }
+        });
         let reply = conn.frame().unwrap();
         assert_eq!(error_code(&reply), "request.invalid");
-        assert_eq!(reply["error"]["details"]["reason"], reason);
-        conn.expect_closed();
+        assert_eq!(reply["id"], Value::Null);
+        assert_eq!(reply["error"]["details"]["reason"], "frame_too_large");
+        assert_eq!(
+            reply["error"]["details"]["limit"],
+            limits::MAX_REQUEST_FRAME_BYTES
+        );
+        flood.join().unwrap();
+        assert!(rss_kib().saturating_sub(before) < 2 * limits::MAX_REQUEST_FRAME_BYTES / 1024);
+        let mut again = ready(&fx);
+        again.send_line(&session_info());
+        assert_eq!(again.frame().unwrap()["ok"], true);
     }
-    assert_eq!(fx.backend.calls(), 0);
-}
 
-#[test]
-fn corpus_06_duplicate_keys_never_execute() {
-    let fx = start_fixture();
-    let mut conn = ready(&fx);
-    conn.send(br#"{"v":1,"id":"d","op":"session.info","op":"run.close","args":{}}"#);
-    conn.send(b"\n");
-    let reply = conn.frame().unwrap();
-    assert_eq!(error_code(&reply), "request.invalid");
-    assert_eq!(reply["error"]["details"]["reason"], "duplicate_key");
-    conn.expect_closed();
-    let token = fx.token();
-    let mut anon = connect(&fx);
-    let frame = format!(
-        r#"{{"v":1,"id":"h","op":"hello","args":{{"protocol":{{"min":1,"max":1}},"run_id":"{RUN_ID}","role":"client","token":"x","token":"{token}"}}}}"#
-    );
-    anon.send(frame.as_bytes());
-    anon.send(b"\n");
-    let reply = anon.frame().unwrap();
-    assert_eq!(error_code(&reply), "request.invalid");
-    assert_eq!(reply["error"]["details"]["reason"], "duplicate_key");
-    anon.expect_closed();
-    assert_eq!(fx.backend.calls(), 0);
-}
+    fn rss_kib() -> usize {
+        let status = fs::read_to_string("/proc/self/status").unwrap();
+        let line = status.lines().find(|l| l.starts_with("VmRSS:")).unwrap();
+        line.split_whitespace().nth(1).unwrap().parse().unwrap()
+    }
 
-#[test]
-fn corpus_07_depth_above_the_limit_is_rejected() {
-    let too_deep = format!(
-        r#"{{"v":1,"id":"d","op":"session.info","args":{{"a":{}}}}}"#,
-        nested(limits::MAX_JSON_DEPTH - 1)
-    );
-    assert_eq!(
-        parse_frame(too_deep.as_bytes()).unwrap_err(),
-        FrameFault::TooDeep
-    );
-    let at_limit = format!(
-        r#"{{"v":1,"id":"d","op":"session.info","args":{{"a":{}}}}}"#,
-        nested(limits::MAX_JSON_DEPTH - 2)
-    );
-    assert!(parse_frame(at_limit.as_bytes()).is_ok());
-    let fx = start_fixture();
-    let mut conn = ready(&fx);
-    conn.send(too_deep.as_bytes());
-    conn.send(b"\n");
-    let reply = conn.frame().unwrap();
-    assert_eq!(error_code(&reply), "request.invalid");
-    assert_eq!(reply["error"]["details"]["reason"], "too_deep");
-    conn.expect_closed();
-}
+    /// A real-time gap between bytes is the behaviour under test (a frame arriving in slow pieces),
+    /// so this waits on a condition nothing signals instead of sleeping.
+    fn pause(gap: Duration) {
+        let gate = std::sync::Mutex::new(());
+        let never = std::sync::Condvar::new();
+        let guard = gate.lock().unwrap();
+        drop(never.wait_timeout(guard, gap).unwrap());
+    }
 
-#[test]
-fn corpus_08_unknown_op_and_unknown_arg_keep_the_connection() {
-    let fx = start_fixture();
-    let mut conn = ready(&fx);
-    conn.send_line(&json!({"v":1,"id":"u","op":"no.such.op","args":{}}));
-    assert_eq!(error_code(&conn.frame().unwrap()), "request.unknown_op");
-    conn.send_line(&json!({"v":1,"id":"a","op":"session.info","args":{"bogus":1}}));
-    let reply = conn.frame().unwrap();
-    assert_eq!(error_code(&reply), "driver.invalid_argument");
-    assert_eq!(reply["error"]["details"]["pointer"], "/args/bogus");
-    conn.send_line(&session_info());
-    let reply = conn.frame().unwrap();
-    assert_eq!(reply["ok"], true);
-    assert_eq!(reply["result"]["display"]["ref"], "d:1");
-    assert_eq!(fx.backend.calls(), 1);
-}
+    #[test]
+    fn corpus_02_split_frame_executes_once() {
+        let fx = start_fixture();
+        let mut conn = ready(&fx);
+        let mut line = serde_json::to_string(&session_info()).unwrap();
+        line.push('\n');
+        for byte in line.bytes() {
+            conn.send(&[byte]);
+            pause(SPLIT_GAP);
+        }
+        assert_eq!(conn.frame().unwrap()["ok"], true);
+        assert_eq!(fx.backend.calls(), 1);
+    }
 
-#[test]
-fn corpus_09_op_before_hello_and_second_hello_are_denied() {
-    let fx = start_fixture();
-    let mut early = connect(&fx);
-    early.send_line(&session_info());
-    assert_eq!(error_code(&early.frame().unwrap()), "policy.peer_denied");
-    early.expect_closed();
-    let mut again = ready(&fx);
-    again.send_line(&hello(&fx.token(), RUN_ID, 1, 1));
-    assert_eq!(error_code(&again.frame().unwrap()), "policy.peer_denied");
-    again.expect_closed();
-    assert_eq!(fx.backend.calls(), 0);
-}
+    #[test]
+    fn corpus_03_partial_frame_at_eof_is_not_executed() {
+        let fx = start_fixture();
+        let mut conn = ready(&fx);
+        let line = serde_json::to_string(&session_info()).unwrap();
+        conn.send(&line.as_bytes()[..line.len() - 1]);
+        conn.writer.shutdown(std::net::Shutdown::Write).unwrap();
+        conn.expect_closed();
+        assert_eq!(fx.backend.calls(), 0);
+        assert!(fx
+            .journal_events()
+            .iter()
+            .any(|event| event["event"] == "frame.partial"));
+    }
 
-#[test]
-fn corpus_10_protocol_without_overlap_is_unsupported() {
-    let fx = start_fixture();
-    let mut conn = connect(&fx);
-    conn.send_line(&hello(&fx.token(), RUN_ID, 2, 3));
-    let reply = conn.frame().unwrap();
-    assert_eq!(error_code(&reply), "driver.protocol_unsupported");
-    assert_eq!(
-        reply["error"]["details"],
-        json!({"agent":{"min":1,"max":1},"client":{"min":2,"max":3}})
-    );
-    assert_eq!(reply["error"]["class"], "harness_failure");
-    assert!(!reply["error"]["remediation"]["summary"]
-        .as_str()
-        .unwrap()
-        .is_empty());
-    conn.expect_closed();
-}
+    #[test]
+    fn corpus_05_invalid_utf8_and_surrogates_are_rejected() {
+        let fx = start_fixture();
+        let cases: [(&[u8], &str); 3] = [
+            (b"\xC3\x28", "invalid_utf8"),
+            (b"\xC0\xAF", "invalid_utf8"),
+            (b"\\ud800", "invalid_json"),
+        ];
+        for (payload, reason) in cases {
+            let mut conn = ready(&fx);
+            let mut frame = br#"{"v":1,"id":"u","op":"session.info","args":{"x":""#.to_vec();
+            frame.extend_from_slice(payload);
+            frame.extend_from_slice(b"\"}}\n");
+            conn.send(&frame);
+            let reply = conn.frame().unwrap();
+            assert_eq!(error_code(&reply), "request.invalid");
+            assert_eq!(reply["error"]["details"]["reason"], reason);
+            conn.expect_closed();
+        }
+        assert_eq!(fx.backend.calls(), 0);
+    }
 
-#[test]
-fn corpus_17_wrong_credentials_are_indistinguishable_and_leak_nothing() {
-    let fx = start_fixture();
-    let good = fx.token();
-    let mut flipped = good.clone().into_bytes();
-    flipped[0] = if flipped[0] == b'0' { b'1' } else { b'0' };
-    let flipped = String::from_utf8(flipped).unwrap();
-    let cases = [
-        (flipped, RUN_ID, "token_value"),
-        (good[..63].to_owned(), RUN_ID, "token_format"),
-        (good.to_uppercase(), RUN_ID, "token_format"),
-        (good.clone(), "run-1790000000-ffffffff", "run_id"),
-    ];
-    let mut messages = Vec::new();
-    let mut outputs = String::new();
-    for (token, run_id, _) in &cases {
-        let mut conn = connect(&fx);
-        conn.send_line(&hello(token, run_id, 1, 1));
+    #[test]
+    fn corpus_06_duplicate_keys_never_execute() {
+        let fx = start_fixture();
+        let mut conn = ready(&fx);
+        conn.send(br#"{"v":1,"id":"d","op":"session.info","op":"run.close","args":{}}"#);
+        conn.send(b"\n");
         let reply = conn.frame().unwrap();
-        assert_eq!(error_code(&reply), "policy.peer_denied");
-        messages.push(reply["error"]["message"].as_str().unwrap().to_owned());
-        outputs.push_str(&reply.to_string());
+        assert_eq!(error_code(&reply), "request.invalid");
+        assert_eq!(reply["error"]["details"]["reason"], "duplicate_key");
+        conn.expect_closed();
+        let token = fx.token();
+        let mut anon = connect(&fx);
+        let frame = format!(
+            r#"{{"v":1,"id":"h","op":"hello","args":{{"protocol":{{"min":1,"max":1}},"run_id":"{RUN_ID}","role":"client","token":"x","token":"{token}"}}}}"#
+        );
+        anon.send(frame.as_bytes());
+        anon.send(b"\n");
+        let reply = anon.frame().unwrap();
+        assert_eq!(error_code(&reply), "request.invalid");
+        assert_eq!(reply["error"]["details"]["reason"], "duplicate_key");
+        anon.expect_closed();
+        assert_eq!(fx.backend.calls(), 0);
+    }
+
+    #[test]
+    fn corpus_07_depth_above_the_limit_is_rejected() {
+        let too_deep = format!(
+            r#"{{"v":1,"id":"d","op":"session.info","args":{{"a":{}}}}}"#,
+            nested(limits::MAX_JSON_DEPTH - 1)
+        );
+        assert_eq!(
+            parse_frame(too_deep.as_bytes()).unwrap_err(),
+            FrameFault::TooDeep
+        );
+        let at_limit = format!(
+            r#"{{"v":1,"id":"d","op":"session.info","args":{{"a":{}}}}}"#,
+            nested(limits::MAX_JSON_DEPTH - 2)
+        );
+        assert!(parse_frame(at_limit.as_bytes()).is_ok());
+        let fx = start_fixture();
+        let mut conn = ready(&fx);
+        conn.send(too_deep.as_bytes());
+        conn.send(b"\n");
+        let reply = conn.frame().unwrap();
+        assert_eq!(error_code(&reply), "request.invalid");
+        assert_eq!(reply["error"]["details"]["reason"], "too_deep");
         conn.expect_closed();
     }
-    assert!(messages.windows(2).all(|pair| pair[0] == pair[1]));
-    let checks: Vec<String> = fx
-        .journal_events()
-        .iter()
-        .filter(|event| event["event"] == "auth.denied")
-        .map(|event| event["data"]["check"].as_str().unwrap().to_owned())
-        .collect();
-    let expected: Vec<String> = cases.iter().map(|case| case.2.to_owned()).collect();
-    assert_eq!(checks, expected);
-    outputs.push_str(&fx.journal_text());
-    for (token, _, _) in &cases {
-        assert!(!outputs.contains(token.as_str()));
-    }
-    assert!(!outputs.contains(&good));
-}
 
-fn craft_driver_dir(root: &Path, name: &str) -> (PathBuf, PathBuf) {
-    let dir = root.join(name);
-    private_dir(&dir);
-    let ready = json!({"schema_version":1,"run_id":RUN_ID,"protocol":{"min":1,"max":1},
+    #[test]
+    fn corpus_08_unknown_op_and_unknown_arg_keep_the_connection() {
+        let fx = start_fixture();
+        let mut conn = ready(&fx);
+        conn.send_line(&json!({"v":1,"id":"u","op":"no.such.op","args":{}}));
+        assert_eq!(error_code(&conn.frame().unwrap()), "request.unknown_op");
+        conn.send_line(&json!({"v":1,"id":"a","op":"session.info","args":{"bogus":1}}));
+        let reply = conn.frame().unwrap();
+        assert_eq!(error_code(&reply), "driver.invalid_argument");
+        assert_eq!(reply["error"]["details"]["pointer"], "/args/bogus");
+        conn.send_line(&session_info());
+        let reply = conn.frame().unwrap();
+        assert_eq!(reply["ok"], true);
+        assert_eq!(reply["result"]["display"]["ref"], "d:1");
+        assert_eq!(fx.backend.calls(), 1);
+    }
+
+    #[test]
+    fn corpus_09_op_before_hello_and_second_hello_are_denied() {
+        let fx = start_fixture();
+        let mut early = connect(&fx);
+        early.send_line(&session_info());
+        assert_eq!(error_code(&early.frame().unwrap()), "policy.peer_denied");
+        early.expect_closed();
+        let mut again = ready(&fx);
+        again.send_line(&hello(&fx.token(), RUN_ID, 1, 1));
+        assert_eq!(error_code(&again.frame().unwrap()), "policy.peer_denied");
+        again.expect_closed();
+        assert_eq!(fx.backend.calls(), 0);
+    }
+
+    #[test]
+    fn corpus_10_protocol_without_overlap_is_unsupported() {
+        let fx = start_fixture();
+        let mut conn = connect(&fx);
+        conn.send_line(&hello(&fx.token(), RUN_ID, 2, 3));
+        let reply = conn.frame().unwrap();
+        assert_eq!(error_code(&reply), "driver.protocol_unsupported");
+        assert_eq!(
+            reply["error"]["details"],
+            json!({"agent":{"min":1,"max":1},"client":{"min":2,"max":3}})
+        );
+        assert_eq!(reply["error"]["class"], "harness_failure");
+        assert!(!reply["error"]["remediation"]["summary"]
+            .as_str()
+            .unwrap()
+            .is_empty());
+        conn.expect_closed();
+    }
+
+    #[test]
+    fn corpus_17_wrong_credentials_are_indistinguishable_and_leak_nothing() {
+        let fx = start_fixture();
+        let good = fx.token();
+        let mut flipped = good.clone().into_bytes();
+        flipped[0] = if flipped[0] == b'0' { b'1' } else { b'0' };
+        let flipped = String::from_utf8(flipped).unwrap();
+        let cases = [
+            (flipped, RUN_ID, "token_value"),
+            (good[..63].to_owned(), RUN_ID, "token_format"),
+            (good.to_uppercase(), RUN_ID, "token_format"),
+            (good.clone(), "run-1790000000-ffffffff", "run_id"),
+        ];
+        let mut messages = Vec::new();
+        let mut outputs = String::new();
+        for (token, run_id, _) in &cases {
+            let mut conn = connect(&fx);
+            conn.send_line(&hello(token, run_id, 1, 1));
+            let reply = conn.frame().unwrap();
+            assert_eq!(error_code(&reply), "policy.peer_denied");
+            messages.push(reply["error"]["message"].as_str().unwrap().to_owned());
+            outputs.push_str(&reply.to_string());
+            conn.expect_closed();
+        }
+        assert!(messages.windows(2).all(|pair| pair[0] == pair[1]));
+        let checks: Vec<String> = fx
+            .journal_events()
+            .iter()
+            .filter(|event| event["event"] == "auth.denied")
+            .map(|event| event["data"]["check"].as_str().unwrap().to_owned())
+            .collect();
+        let expected: Vec<String> = cases.iter().map(|case| case.2.to_owned()).collect();
+        assert_eq!(checks, expected);
+        outputs.push_str(&fx.journal_text());
+        for (token, _, _) in &cases {
+            assert!(!outputs.contains(token.as_str()));
+        }
+        assert!(!outputs.contains(&good));
+    }
+
+    fn craft_driver_dir(root: &Path, name: &str) -> (PathBuf, PathBuf) {
+        let dir = root.join(name);
+        private_dir(&dir);
+        let ready = json!({"schema_version":1,"run_id":RUN_ID,"protocol":{"min":1,"max":1},
         "pid":1,"euid":euid(),"socket":{"dev":1,"ino":1}});
-    fs::write(dir.join("ready.json"), ready.to_string()).unwrap();
-    fs::set_permissions(dir.join("ready.json"), fs::Permissions::from_mode(0o600)).unwrap();
-    (dir.join("driver.sock"), dir.join("token"))
-}
-
-fn token_text() -> String {
-    format!("{}\n", "ab".repeat(32))
-}
-
-fn write_token(path: &Path, text: &str, mode: u32) {
-    fs::write(path, text).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
-}
-
-fn denied(sock: &Path, token: &Path) -> bool {
-    match stage_driver::client::read_credentials(sock, token, euid()) {
-        Ok(_) => false,
-        Err(error) => error.code == ErrorCode::PolicyPeerDenied,
-    }
-}
-
-#[test]
-fn corpus_19_unsafe_token_files_are_refused_before_connecting() {
-    let root = short_temp_root().unwrap();
-    let (sock, token) = craft_driver_dir(root.path(), "ok");
-    write_token(&token, &token_text(), 0o600);
-    let credentials = match stage_driver::client::read_credentials(&sock, &token, euid()) {
-        Ok(credentials) => credentials,
-        Err(error) => panic!("valid credentials were refused: {}", error.message),
-    };
-    assert_eq!(credentials.run_id, RUN_ID);
-    for (name, mode) in [("m0640", 0o640), ("m0604", 0o604)] {
-        let (sock, token) = craft_driver_dir(root.path(), name);
-        write_token(&token, &token_text(), mode);
-        assert!(denied(&sock, &token), "{name}");
-    }
-    let (sock, token) = craft_driver_dir(root.path(), "hardlink");
-    write_token(&token, &token_text(), 0o600);
-    fs::hard_link(&token, token.with_file_name("alias")).unwrap();
-    assert!(denied(&sock, &token));
-    let (sock, token) = craft_driver_dir(root.path(), "symlink");
-    write_token(&token.with_file_name("real"), &token_text(), 0o600);
-    symlink("real", &token).unwrap();
-    assert!(denied(&sock, &token));
-    let (sock, token) = craft_driver_dir(root.path(), "fifo");
-    nix::unistd::mkfifo(&token, nix::sys::stat::Mode::from_bits_truncate(0o600)).unwrap();
-    assert!(denied(&sock, &token));
-    let (sock, token) = craft_driver_dir(root.path(), "long");
-    write_token(&token, &format!("{}\r\n", "ab".repeat(32)), 0o600);
-    assert_eq!(fs::metadata(&token).unwrap().len(), 66);
-    assert!(denied(&sock, &token));
-    let foreign = stage_platform::unix::SecretFileMeta {
-        is_file: true,
-        uid: euid() + 1,
-        mode: 0o600,
-        nlink: 1,
-    };
-    assert!(stage_platform::unix::check_private_secret_meta(&foreign, euid(), true).is_err());
-}
-
-#[test]
-fn corpus_20_symlinked_driver_dir_is_refused() {
-    let fx = start_fixture();
-    let link = fx.run_root.join("driver-link");
-    symlink(&fx.driver_dir, &link).unwrap();
-    assert!(denied(&link.join("driver.sock"), &link.join("token")));
-    let (sock, _) = craft_driver_dir(&fx.run_root, "other");
-    assert!(denied(&sock, &fx.driver_dir.join("token")));
-}
-
-#[test]
-fn corpus_21_existing_driver_dir_is_a_conflict_and_is_left_alone() {
-    let root = short_temp_root().unwrap();
-    let run_root = root.path().join("run");
-    private_dir(&run_root);
-    private_dir(&run_root.join("driver"));
-    fs::write(run_root.join("driver/planted"), "keep").unwrap();
-    let backend = Arc::new(FakeDriverBackend::new(display()));
-    let error = match Agent::start(config(&run_root), backend, &OsEntropy) {
-        Ok(_) => panic!("agent started over an existing driver dir"),
-        Err(error) => error,
-    };
-    assert_eq!(error.code, ErrorCode::DriverConflict);
-    let mut entries: Vec<_> = fs::read_dir(run_root.join("driver"))
-        .unwrap()
-        .map(|entry| entry.unwrap().file_name())
-        .collect();
-    entries.sort();
-    assert_eq!(entries, vec![std::ffi::OsString::from("planted")]);
-    assert_eq!(
-        fs::read_to_string(run_root.join("driver/planted")).unwrap(),
-        "keep"
-    );
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
-struct ExecFixture {
-    root: ShortTempRoot,
-    workspace: PathBuf,
-}
-
-fn exec_fixture() -> ExecFixture {
-    let root = short_temp_root().unwrap();
-    let workspace = root.path().join("workspace");
-    private_dir(&workspace);
-    ExecFixture { root, workspace }
-}
-
-impl ExecFixture {
-    fn script(&self, name: &str, body: &str) -> PathBuf {
-        let path = self.workspace.join(name);
-        fs::write(&path, body).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
-        path
+        fs::write(dir.join("ready.json"), ready.to_string()).unwrap();
+        fs::set_permissions(dir.join("ready.json"), fs::Permissions::from_mode(0o600)).unwrap();
+        (dir.join("driver.sock"), dir.join("token"))
     }
 
-    fn run(&self, path: &Path, args: &[&[u8]]) -> (std::process::Output, u32) {
-        let mut argv = vec![hex(path.as_os_str().as_encoded_bytes())];
-        argv.extend(args.iter().map(|arg| hex(arg)));
-        let pid_file = self.root.path().join("pid");
-        let spec = json!({"schema_version":1,"path":path,"argv_hex":argv,
+    fn token_text() -> String {
+        format!("{}\n", "ab".repeat(32))
+    }
+
+    fn write_token(path: &Path, text: &str, mode: u32) {
+        fs::write(path, text).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    fn denied(sock: &Path, token: &Path) -> bool {
+        match stage_driver::client::read_credentials(sock, token, euid()) {
+            Ok(_) => false,
+            Err(error) => error.code == ErrorCode::PolicyPeerDenied,
+        }
+    }
+
+    #[test]
+    fn corpus_19_unsafe_token_files_are_refused_before_connecting() {
+        let root = short_temp_root().unwrap();
+        let (sock, token) = craft_driver_dir(root.path(), "ok");
+        write_token(&token, &token_text(), 0o600);
+        let credentials = match stage_driver::client::read_credentials(&sock, &token, euid()) {
+            Ok(credentials) => credentials,
+            Err(error) => panic!("valid credentials were refused: {}", error.message),
+        };
+        assert_eq!(credentials.run_id, RUN_ID);
+        for (name, mode) in [("m0640", 0o640), ("m0604", 0o604)] {
+            let (sock, token) = craft_driver_dir(root.path(), name);
+            write_token(&token, &token_text(), mode);
+            assert!(denied(&sock, &token), "{name}");
+        }
+        let (sock, token) = craft_driver_dir(root.path(), "hardlink");
+        write_token(&token, &token_text(), 0o600);
+        fs::hard_link(&token, token.with_file_name("alias")).unwrap();
+        assert!(denied(&sock, &token));
+        let (sock, token) = craft_driver_dir(root.path(), "symlink");
+        write_token(&token.with_file_name("real"), &token_text(), 0o600);
+        symlink("real", &token).unwrap();
+        assert!(denied(&sock, &token));
+        let (sock, token) = craft_driver_dir(root.path(), "fifo");
+        nix::unistd::mkfifo(&token, nix::sys::stat::Mode::from_bits_truncate(0o600)).unwrap();
+        assert!(denied(&sock, &token));
+        let (sock, token) = craft_driver_dir(root.path(), "long");
+        write_token(&token, &format!("{}\r\n", "ab".repeat(32)), 0o600);
+        assert_eq!(fs::metadata(&token).unwrap().len(), 66);
+        assert!(denied(&sock, &token));
+        let foreign = stage_platform::unix::SecretFileMeta {
+            is_file: true,
+            uid: euid() + 1,
+            mode: 0o600,
+            nlink: 1,
+        };
+        assert!(stage_platform::unix::check_private_secret_meta(&foreign, euid(), true).is_err());
+    }
+
+    #[test]
+    fn corpus_20_symlinked_driver_dir_is_refused() {
+        let fx = start_fixture();
+        let link = fx.run_root.join("driver-link");
+        symlink(&fx.driver_dir, &link).unwrap();
+        assert!(denied(&link.join("driver.sock"), &link.join("token")));
+        let (sock, _) = craft_driver_dir(&fx.run_root, "other");
+        assert!(denied(&sock, &fx.driver_dir.join("token")));
+    }
+
+    #[test]
+    fn corpus_21_existing_driver_dir_is_a_conflict_and_is_left_alone() {
+        let root = short_temp_root().unwrap();
+        let run_root = root.path().join("run");
+        private_dir(&run_root);
+        private_dir(&run_root.join("driver"));
+        fs::write(run_root.join("driver/planted"), "keep").unwrap();
+        let backend = Arc::new(FakeDriverBackend::new(display()));
+        let error = match Agent::start(config(&run_root), backend, &OsEntropy) {
+            Ok(_) => panic!("agent started over an existing driver dir"),
+            Err(error) => error,
+        };
+        assert_eq!(error.code, ErrorCode::DriverConflict);
+        let mut entries: Vec<_> = fs::read_dir(run_root.join("driver"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        entries.sort();
+        assert_eq!(entries, vec![std::ffi::OsString::from("planted")]);
+        assert_eq!(
+            fs::read_to_string(run_root.join("driver/planted")).unwrap(),
+            "keep"
+        );
+    }
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
+    struct ExecFixture {
+        root: ShortTempRoot,
+        workspace: PathBuf,
+    }
+
+    fn exec_fixture() -> ExecFixture {
+        let root = short_temp_root().unwrap();
+        let workspace = root.path().join("workspace");
+        private_dir(&workspace);
+        ExecFixture { root, workspace }
+    }
+
+    impl ExecFixture {
+        fn script(&self, name: &str, body: &str) -> PathBuf {
+            let path = self.workspace.join(name);
+            fs::write(&path, body).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        }
+
+        fn run(&self, path: &Path, args: &[&[u8]]) -> (std::process::Output, u32) {
+            let mut argv = vec![hex(path.as_os_str().as_encoded_bytes())];
+            argv.extend(args.iter().map(|arg| hex(arg)));
+            let pid_file = self.root.path().join("pid");
+            let spec = json!({"schema_version":1,"path":path,"argv_hex":argv,
             "cwd":self.workspace,"workspace":self.workspace,
             "env":{"OUT":self.workspace.join("out.bin"),"PATH":"/usr/bin:/bin"},
             "pid_file":pid_file});
-        let spec_path = self.root.path().join("spec.json");
-        fs::write(&spec_path, spec.to_string()).unwrap();
-        let child = std::process::Command::new(env!("CARGO_BIN_EXE_stage-driver"))
-            .arg("exec-spec")
-            .arg(&spec_path)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-        let child_pid = child.id();
-        (child.wait_with_output().unwrap(), child_pid)
+            let spec_path = self.root.path().join("spec.json");
+            fs::write(&spec_path, spec.to_string()).unwrap();
+            let child = std::process::Command::new(env!("CARGO_BIN_EXE_stage-driver"))
+                .arg("exec-spec")
+                .arg(&spec_path)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            let child_pid = child.id();
+            (child.wait_with_output().unwrap(), child_pid)
+        }
+
+        fn stderr_code(output: &std::process::Output) -> String {
+            let error: Value = serde_json::from_slice(&output.stderr).unwrap();
+            error["code"].as_str().unwrap().to_owned()
+        }
     }
 
-    fn stderr_code(output: &std::process::Output) -> String {
-        let error: Value = serde_json::from_slice(&output.stderr).unwrap();
-        error["code"].as_str().unwrap().to_owned()
-    }
-}
-
-#[test]
-fn corpus_32_argv_reaches_the_script_byte_exact() {
-    let fx = exec_fixture();
-    let marker = fx.workspace.join("MARK");
-    let script = fx.script(
-        "args.sh",
-        "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\0' \"$a\"; done > \"$OUT\"\n",
-    );
-    let inject = format!("$(touch {})", marker.display());
-    let backtick = format!("`touch {}`", marker.display());
-    let args: Vec<&[u8]> = vec![
-        inject.as_bytes(),
-        b";",
-        b"|",
-        backtick.as_bytes(),
-        b"*",
-        b"a\nb",
-        b"'",
-        b"\"",
-        b"",
-        b"\xff\xfe",
-    ];
-    let (output, child_pid) = fx.run(&script, &args);
-    assert!(output.status.success(), "{:?}", output);
-    let mut expected = Vec::new();
-    for arg in &args {
-        expected.extend_from_slice(arg);
-        expected.push(0);
-    }
-    assert_eq!(fs::read(fx.workspace.join("out.bin")).unwrap(), expected);
-    assert!(!marker.exists());
-    assert_eq!(
-        fs::read_to_string(fx.root.path().join("pid")).unwrap().trim(),
-        child_pid.to_string()
-    );
-}
-
-#[test]
-fn corpus_33_paths_outside_the_workspace_are_refused_at_run_time() {
-    let fx = exec_fixture();
-    let outside = fx.root.path().join("outside.sh");
-    fs::write(&outside, "#!/bin/sh\nexit 0\n").unwrap();
-    fs::set_permissions(&outside, fs::Permissions::from_mode(0o755)).unwrap();
-    let dotdot = fx.workspace.join("../outside.sh");
-    let link = fx.workspace.join("sh");
-    symlink("/bin/sh", &link).unwrap();
-    for path in [dotdot, PathBuf::from("/bin/sh"), link] {
-        let (output, _) = fx.run(&path, &[]);
-        assert_eq!(
-            ExecFixture::stderr_code(&output),
-            "policy.guard_refused",
-            "{}",
-            path.display()
+    #[test]
+    fn corpus_32_argv_reaches_the_script_byte_exact() {
+        let fx = exec_fixture();
+        let marker = fx.workspace.join("MARK");
+        let script = fx.script(
+            "args.sh",
+            "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\0' \"$a\"; done > \"$OUT\"\n",
         );
-        assert_eq!(output.status.code(), Some(97));
+        let marker_text = marker.display().to_string();
+        let inject = ["$(touch ", marker_text.as_str(), ")"].concat();
+        let backtick = ["`touch ", marker_text.as_str(), "`"].concat();
+        let args: Vec<&[u8]> = vec![
+            inject.as_bytes(),
+            b";",
+            b"|",
+            backtick.as_bytes(),
+            b"*",
+            b"a\nb",
+            b"'",
+            b"\"",
+            b"",
+            b"\xff\xfe",
+        ];
+        let (output, child_pid) = fx.run(&script, &args);
+        assert!(output.status.success(), "{:?}", output);
+        let mut expected = Vec::new();
+        for arg in &args {
+            expected.extend_from_slice(arg);
+            expected.push(0);
+        }
+        assert_eq!(fs::read(fx.workspace.join("out.bin")).unwrap(), expected);
+        assert!(!marker.exists());
+        assert_eq!(
+            fs::read_to_string(fx.root.path().join("pid"))
+                .unwrap()
+                .trim(),
+            child_pid.to_string()
+        );
     }
-}
 
-#[test]
-fn corpus_33_shebang_runs_and_shebangless_text_is_never_given_to_a_shell() {
-    let fx = exec_fixture();
-    let ok = fx.script("ok.sh", "#!/bin/sh\nprintf ran > \"$OUT\"\n");
-    let (output, _) = fx.run(&ok, &[]);
-    assert!(output.status.success(), "{output:?}");
-    assert_eq!(fs::read_to_string(fx.workspace.join("out.bin")).unwrap(), "ran");
-    let marker = fx.workspace.join("MARK");
-    let bare = fx.script("bare", &format!("touch {}\n", marker.display()));
-    let (output, _) = fx.run(&bare, &[]);
-    assert_eq!(ExecFixture::stderr_code(&output), "test.adapter_failed");
-    assert_eq!(output.status.code(), Some(5));
-    assert!(!marker.exists());
+    #[test]
+    fn corpus_33_paths_outside_the_workspace_are_refused_at_run_time() {
+        let fx = exec_fixture();
+        let outside = fx.root.path().join("outside.sh");
+        fs::write(&outside, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o755)).unwrap();
+        let dotdot = fx.workspace.join("../outside.sh");
+        let link = fx.workspace.join("sh");
+        symlink("/bin/sh", &link).unwrap();
+        for path in [dotdot, PathBuf::from("/bin/sh"), link] {
+            let (output, _) = fx.run(&path, &[]);
+            assert_eq!(
+                ExecFixture::stderr_code(&output),
+                "policy.guard_refused",
+                "{}",
+                path.display()
+            );
+            assert_eq!(output.status.code(), Some(97));
+        }
+    }
+
+    #[test]
+    fn corpus_33_shebang_runs_and_shebangless_text_is_never_given_to_a_shell() {
+        let fx = exec_fixture();
+        let ok = fx.script("ok.sh", "#!/bin/sh\nprintf ran > \"$OUT\"\n");
+        let (output, _) = fx.run(&ok, &[]);
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(
+            fs::read_to_string(fx.workspace.join("out.bin")).unwrap(),
+            "ran"
+        );
+        let marker = fx.workspace.join("MARK");
+        let bare = fx.script("bare", "echo not-run > MARK\n");
+        let (output, _) = fx.run(&bare, &[]);
+        assert_eq!(ExecFixture::stderr_code(&output), "test.adapter_failed");
+        assert_eq!(output.status.code(), Some(5));
+        assert!(!marker.exists());
+    }
+
+    #[test]
+    fn corpus_33_test_paths_outside_the_workspace_are_refused_at_plan_time() {
+        for run in ["../x", "/bin/sh", "./tests/../../x"] {
+            let root = short_temp_root().unwrap();
+            fs::write(
+                root.path().join("Stagefile.yaml"),
+                format!(
+                "version: 1\nname: escape\ntests:\n  - name: t\n    run: {run}\n    timeout: 5s\n"
+            ),
+            )
+            .unwrap();
+            let discovered =
+                stage_project::discover(Some(&root.path().join("Stagefile.yaml")), root.path())
+                    .unwrap();
+            let refused = match stage_project::load_discovered(discovered) {
+                Ok(_) => false,
+                Err(error) => error
+                    .errors
+                    .iter()
+                    .any(|error| error.code == ErrorCode::ConfigManifestPathEscape),
+            };
+            assert!(refused, "{run} was not refused at plan time");
+        }
+    }
 }

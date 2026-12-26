@@ -61,7 +61,11 @@ pub struct Agent {
 }
 
 fn invariant(message: impl Into<String>) -> StageError {
-    StageError::new(ErrorCode::HarnessInvariantViolation, Phase::Execute, message)
+    StageError::new(
+        ErrorCode::HarnessInvariantViolation,
+        Phase::Execute,
+        message,
+    )
 }
 
 fn io_failure(context: &str, error: impl std::fmt::Display) -> StageError {
@@ -108,9 +112,10 @@ impl Agent {
         entropy: &dyn Entropy,
     ) -> Result<Agent, StageError> {
         let dir_fd = secure_fs::open_dir_path_nofollow(&config.driver_dir)?;
-        let metadata = std::fs::File::from(dir_fd.try_clone().map_err(|e| io_failure("dup dir", e))?)
-            .metadata()
-            .map_err(|error| io_failure("stat driver directory", error))?;
+        let metadata =
+            std::fs::File::from(dir_fd.try_clone().map_err(|e| io_failure("dup dir", e))?)
+                .metadata()
+                .map_err(|error| io_failure("stat driver directory", error))?;
         if metadata.uid() != config.euid || metadata.mode() & 0o7777 != DRIVER_DIR_MODE {
             return Err(StageError::new(
                 ErrorCode::PolicyGuardRefused,
@@ -199,7 +204,9 @@ impl Agent {
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> Result<std::sync::MutexGuard<'_, T>, StageError> {
-    mutex.lock().map_err(|_| invariant("driver state lock poisoned"))
+    mutex
+        .lock()
+        .map_err(|_| invariant("driver state lock poisoned"))
 }
 
 fn accept_loop(shared: &Arc<Shared>, listener: &UnixListener) {
@@ -228,22 +235,23 @@ enum Session {
 
 fn serve(shared: &Shared, stream: UnixStream, conn_id: u64) {
     let outcome = serve_connection(shared, &stream, conn_id);
-    if let Some(error) = outcome.err() {
-        // Best effort: the journal itself may be what failed, and the connection is closing.
+    let released = lock(&shared.streams).map(|mut streams| streams.remove(&conn_id));
+    drop(stream.shutdown(std::net::Shutdown::Both));
+    let failure = outcome.err().or_else(|| released.err());
+    if let Some(error) = failure {
+        // Best effort: the journal itself may be what failed, and the connection is closed.
         drop(shared.journal.record(
             "conn.error",
             json!({"conn_id": conn_id, "code": error.code.as_str()}),
         ));
     }
-    if let Ok(mut streams) = shared.streams.lock() {
-        streams.remove(&conn_id);
-    }
-    drop(stream.shutdown(std::net::Shutdown::Both));
 }
 
 fn serve_connection(shared: &Shared, stream: &UnixStream, conn_id: u64) -> Result<(), StageError> {
     stream
-        .set_write_timeout(Some(Duration::from_millis(limits::DEFAULT_WRITE_TIMEOUT_MS)))
+        .set_write_timeout(Some(Duration::from_millis(
+            limits::DEFAULT_WRITE_TIMEOUT_MS,
+        )))
         .map_err(|error| io_failure("set write timeout", error))?;
     lock(&shared.streams)?.insert(
         conn_id,
@@ -256,9 +264,10 @@ fn serve_connection(shared: &Shared, stream: &UnixStream, conn_id: u64) -> Resul
         .map_err(|error| io_failure("clone connection", error))?;
     let peer = unix::peer_uid(stream);
     if !matches!(peer, Ok(uid) if uid == shared.euid) {
-        shared
-            .journal
-            .record("auth.denied", json!({"conn_id": conn_id, "check": "peer_uid"}))?;
+        shared.journal.record(
+            "auth.denied",
+            json!({"conn_id": conn_id, "check": "peer_uid"}),
+        )?;
         return send_error(shared, &mut writer, None, 1, &denied());
     }
     let mut reader = BufReader::new(stream);
@@ -270,9 +279,10 @@ fn serve_connection(shared: &Shared, stream: &UnixStream, conn_id: u64) -> Resul
         {
             CappedLine::Eof => return Ok(()),
             CappedLine::Partial => {
-                return shared
-                    .journal
-                    .record("frame.partial", json!({"conn_id": conn_id, "bytes": line.len()}))
+                return shared.journal.record(
+                    "frame.partial",
+                    json!({"conn_id": conn_id, "bytes": line.len()}),
+                )
             }
             CappedLine::TooLong => {
                 let error = wire::frame_too_large_error(limits::MAX_REQUEST_FRAME_BYTES);
@@ -309,7 +319,9 @@ fn serve_connection(shared: &Shared, stream: &UnixStream, conn_id: u64) -> Resul
                     Ok(HelloOutcome::Denied(check)) => {
                         return deny(shared, &mut writer, &request, conn_id, check)
                     }
-                    Err(error) => return send_error(shared, &mut writer, Some(&request.id), 1, &error),
+                    Err(error) => {
+                        return send_error(shared, &mut writer, Some(&request.id), 1, &error)
+                    }
                 }
             }
             Session::Ready { version } => {
@@ -328,7 +340,11 @@ fn serve_connection(shared: &Shared, stream: &UnixStream, conn_id: u64) -> Resul
 }
 
 fn denied() -> StageError {
-    StageError::new(ErrorCode::PolicyPeerDenied, Phase::Preflight, DENIED_MESSAGE)
+    StageError::new(
+        ErrorCode::PolicyPeerDenied,
+        Phase::Preflight,
+        DENIED_MESSAGE,
+    )
 }
 
 fn deny(
@@ -386,7 +402,10 @@ enum HelloOutcome {
 
 fn string_arg<'a>(args: &'a Map<String, Value>, key: &str) -> Result<&'a str, StageError> {
     args.get(key).and_then(Value::as_str).ok_or_else(|| {
-        wire::invalid_argument(&format!("/args/{key}"), &format!("`{key}` must be a string"))
+        wire::invalid_argument(
+            &format!("/args/{key}"),
+            &format!("`{key}` must be a string"),
+        )
     })
 }
 
@@ -405,7 +424,10 @@ fn range_arg(args: &Map<String, Value>) -> Result<(u64, u64), StageError> {
 }
 
 fn hello(shared: &Shared, request: &Request, conn_id: u64) -> Result<HelloOutcome, StageError> {
-    wire::check_keys(&request.args, &["protocol", "run_id", "role", "token", "client"])?;
+    wire::check_keys(
+        &request.args,
+        &["protocol", "run_id", "role", "token", "client"],
+    )?;
     let client = range_arg(&request.args)?;
     let run_id = string_arg(&request.args, "run_id")?;
     let role = string_arg(&request.args, "role")?;
@@ -430,7 +452,9 @@ fn hello(shared: &Shared, request: &Request, conn_id: u64) -> Result<HelloOutcom
             client,
         ));
     }
-    shared.journal.record("hello.ok", json!({"conn_id": conn_id, "protocol": high}))?;
+    shared
+        .journal
+        .record("hello.ok", json!({"conn_id": conn_id, "protocol": high}))?;
     Ok(HelloOutcome::Accepted {
         version: high,
         result: json!({
@@ -480,9 +504,12 @@ fn dispatch(
             )?;
             let elapsed = u64::try_from(started.elapsed().as_millis())
                 .map_err(|_| invariant("elapsed time overflow"))?;
-            send(shared, writer, wire::ok_frame(&request.id, version, result, elapsed))
+            send(
+                shared,
+                writer,
+                wire::ok_frame(&request.id, version, result, elapsed),
+            )
         }
         Err(error) => send_error(shared, writer, Some(&request.id), version, &error),
     }
 }
-

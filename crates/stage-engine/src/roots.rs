@@ -8,7 +8,12 @@ pub struct EngineRoots {
     pub runtime_root: PathBuf,
     pub evidence_root: PathBuf,
     pub run_root_base: PathBuf,
+    /// The installed `stage-driver` CLI handed to tests as `$STAGE_DRIVER`; never a per-run copy.
+    pub driver_cli: PathBuf,
 }
+
+/// Install location of the driver CLI under a stage home (placed there by `stage-install`).
+pub const DRIVER_CLI_RELATIVE: &str = "bin/stage-driver";
 
 fn env_path(key: &str) -> Option<PathBuf> {
     std::env::var_os(key)
@@ -24,6 +29,7 @@ impl EngineRoots {
                 runtime_root: home.join("runtime"),
                 evidence_root: home.join("evidence"),
                 run_root_base: home.join("runs"),
+                driver_cli: home.join(DRIVER_CLI_RELATIVE),
             };
         }
         let user_home = env_path("HOME").unwrap_or_else(|| PathBuf::from("."));
@@ -35,6 +41,7 @@ impl EngineRoots {
             run_root_base: state_root.join("runs"),
             runtime_root: stage_platform::paths::default_runtime_root(),
             evidence_root: data_base.join("stage/evidence"),
+            driver_cli: data_base.join("stage").join(DRIVER_CLI_RELATIVE),
             state_root,
         }
     }
@@ -45,6 +52,7 @@ impl EngineRoots {
             runtime_root: root.join("runtime"),
             evidence_root: root.join("evidence"),
             run_root_base: root.join("runs"),
+            driver_cli: root.join(DRIVER_CLI_RELATIVE),
         }
     }
 

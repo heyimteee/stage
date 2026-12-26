@@ -39,8 +39,12 @@ fn invalid(message: impl Into<String>) -> StageError {
 }
 
 fn real_path(path: &Path, what: &str) -> Result<PathBuf, StageError> {
-    std::fs::canonicalize(path)
-        .map_err(|error| refused(format!("{what} {} cannot be resolved: {error}", path.display())))
+    std::fs::canonicalize(path).map_err(|error| {
+        refused(format!(
+            "{what} {} cannot be resolved: {error}",
+            path.display()
+        ))
+    })
 }
 
 fn c_string(bytes: &[u8], what: &str) -> Result<CString, StageError> {
@@ -78,8 +82,8 @@ fn prepare_and_exec(spec_path: &Path) -> Result<std::convert::Infallible, StageE
     if !cwd.starts_with(&workspace) {
         return Err(refused("working directory resolves outside the workspace"));
     }
-    let metadata = std::fs::metadata(&program)
-        .map_err(|error| refused(format!("stat test file: {error}")))?;
+    let metadata =
+        std::fs::metadata(&program).map_err(|error| refused(format!("stat test file: {error}")))?;
     if !metadata.is_file() || access(&program, AccessFlags::X_OK).is_err() {
         return Err(refused("test path is not an executable regular file"));
     }
@@ -87,7 +91,8 @@ fn prepare_and_exec(spec_path: &Path) -> Result<std::convert::Infallible, StageE
         .argv_hex
         .iter()
         .map(|entry| {
-            let raw = hex::decode(entry).ok_or_else(|| invalid("argv entry is not lowercase hex"))?;
+            let raw =
+                hex::decode(entry).ok_or_else(|| invalid("argv entry is not lowercase hex"))?;
             c_string(&raw, "argv entry")
         })
         .collect::<Result<_, _>>()?;

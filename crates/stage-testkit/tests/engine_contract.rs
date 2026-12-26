@@ -194,7 +194,7 @@ tests:
     write_script(
         &project,
         "tests/first.sh",
-        "#!/bin/sh\nset -eu\ntest \"$STAGE_TEST_NAME\" = first\ncase \"$STAGE_RUN_ID\" in run-*-*) ;; *) exit 9;; esac\ntest -n \"$STAGE_DRIVER\"\ntest -f \"$STAGE_DRIVER_TOKEN_FILE\"\ntest \"$LANG\" = en_US.UTF-8\ntest \"$TZ\" = UTC\necho \"first token=$API_TOKEN home=$HOME\"\nprintf 'first\\n' >> \"$STAGE_WORKSPACE/reports/order.txt\"\nprintf 'first output\\n' > \"$STAGE_WORKSPACE/reports/first.txt\"\n",
+        "#!/bin/sh\nset -eu\ntest \"$STAGE_TEST_NAME\" = first\ncase \"$STAGE_RUN_ID\" in run-*-*) ;; *) exit 9;; esac\ntest -n \"$STAGE_DRIVER\"\ntest -n \"$STAGE_DRIVER_TOKEN_FILE\"\ntest ! -e \"$STAGE_DRIVER_TOKEN_FILE\"\ntest \"$LANG\" = en_US.UTF-8\ntest \"$TZ\" = UTC\necho \"first token=$API_TOKEN home=$HOME\"\nprintf 'first\\n' >> \"$STAGE_WORKSPACE/reports/order.txt\"\nprintf 'first output\\n' > \"$STAGE_WORKSPACE/reports/first.txt\"\n",
     );
     write_script(
         &project,
@@ -1403,6 +1403,7 @@ fn workspace_copy_inside_project_excludes_all_stage_roots_without_recursing() {
         runtime_root: stage_dir.join("runtime"),
         evidence_root: stage_dir.join("evidence"),
         run_root_base: stage_dir.join("runs"),
+        driver_cli: stage_dir.join("bin/stage-driver"),
     };
     let yaml = r#"
 version: 1
@@ -2689,6 +2690,7 @@ fn workspace_source_inside_stage_owned_root_is_refused_without_recursive_copy() 
         runtime_root: root.join("runtime"),
         evidence_root: root.join("evidence"),
         run_root_base: root.join("runs"),
+        driver_cli: root.join("bin/stage-driver"),
     };
     let loaded = load_project(&project, &simple_yaml(""));
     write_script(&project, "tests/smoke.sh", SMOKE_PASS);

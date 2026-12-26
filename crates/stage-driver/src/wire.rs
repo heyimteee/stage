@@ -193,7 +193,9 @@ impl Request {
         let Some(Value::Number(v)) = object.remove(ENVELOPE_VERSION_KEY) else {
             return Err(fault("bad_version", Value::Null));
         };
-        let v = v.as_u64().ok_or_else(|| fault("bad_version", Value::Null))?;
+        let v = v
+            .as_u64()
+            .ok_or_else(|| fault("bad_version", Value::Null))?;
         let Some(Value::String(op)) = object.remove("op") else {
             return Err(fault("bad_op", Value::Null));
         };
@@ -276,7 +278,11 @@ pub fn protocol_unsupported(agent: (u64, u64), client: (u64, u64)) -> StageError
 }
 
 /// A response frame for a failed request. The caller redacts the whole envelope.
-pub fn error_frame(id: Option<&str>, version: u64, error: &StageError) -> Result<Value, StageError> {
+pub fn error_frame(
+    id: Option<&str>,
+    version: u64,
+    error: &StageError,
+) -> Result<Value, StageError> {
     let error = serde_json::to_value(error).map_err(|error| {
         StageError::new(
             ErrorCode::HarnessInvariantViolation,
