@@ -312,14 +312,8 @@ tests:
     // restart. Recovery sweeps ledger-verified (pid + start identity) survivors of the killed
     // daemon, so the orphaned script must be gone without ever being released, and the
     // sweep must not have let it finish or start twice.
-    let mut gone = !orphan.is_alive();
-    for _ in 0..50 {
-        if gone {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(100));
-        gone = !orphan.is_alive();
-    }
+    // Recovery runs synchronously before the daemon answers events.list above.
+    let gone = !orphan.is_alive();
     assert!(
         gone,
         "orphan pid {} survived daemon restart; the recovery sweep must terminate it",

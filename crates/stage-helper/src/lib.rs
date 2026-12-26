@@ -1346,9 +1346,7 @@ fn lock_account_lifecycle(
         Some(guard) => Ok(Some(guard)),
         None => Err(failure(
             ErrorCode::DaemonBusy,
-            format!(
-                "another helper operation is changing stage uid {uid}; retry once it finishes"
-            ),
+            format!("another helper operation is changing stage uid {uid}; retry once it finishes"),
         )),
     }
 }
