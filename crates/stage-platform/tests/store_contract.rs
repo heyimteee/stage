@@ -454,3 +454,132 @@ fn lock_exclusive_requires_checked_private_parent_and_regular_owner_only_file() 
     );
     cleanup(&root);
 }
+
+mod trusted_file {
+    use super::*;
+    use std::os::unix::fs::MetadataExt;
+
+    fn spec(mode: u32) -> store::TrustedFileSpec {
+        store::TrustedFileSpec {
+            uid: nix::unistd::geteuid().as_raw(),
+            gid: nix::unistd::getegid().as_raw(),
+            mode,
+        }
+    }
+
+    fn euid() -> u32 {
+        nix::unistd::geteuid().as_raw()
+    }
+
+    #[test]
+    fn writes_into_a_public_0755_dir_with_target_mode_and_owner() {
+        let root = temp_root("trusted-ok");
+        let dir = root.join("etc");
+        fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        let target = dir.join("drop-in");
+        store::write_atomic_trusted_file(&target, b"one\n", spec(0o440), euid()).unwrap();
+        store::write_atomic_trusted_file(&target, b"two\n", spec(0o444), euid()).unwrap();
+        let meta = fs::metadata(&target).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"two\n");
+        assert_eq!(meta.mode() & 0o7777, 0o444);
+        assert_eq!(meta.uid(), euid());
+        let leftovers: Vec<_> = fs::read_dir(&dir).unwrap().collect();
+        assert_eq!(leftovers.len(), 1, "no temp file may remain");
+        assert_eq!(
+            fs::metadata(&dir).unwrap().mode() & 0o777,
+            0o755,
+            "the parent is never chmodded"
+        );
+        cleanup(&root);
+    }
+
+    #[test]
+    fn refuses_a_group_or_other_writable_parent() {
+        let root = temp_root("trusted-writable");
+        for mode in [0o775, 0o757, 0o777] {
+            let dir = root.join(format!("w{mode:o}"));
+            fs::create_dir_all(&dir).unwrap();
+            fs::set_permissions(&dir, fs::Permissions::from_mode(mode)).unwrap();
+            let error = store::write_atomic_trusted_file(&dir.join("f"), b"x", spec(0o444), euid())
+                .unwrap_err();
+            assert!(
+                error.message.contains("no group/other write"),
+                "{}",
+                error.message
+            );
+            assert!(!dir.join("f").exists());
+        }
+        cleanup(&root);
+    }
+
+    #[test]
+    fn refuses_a_parent_owned_by_someone_else() {
+        let root = temp_root("trusted-owner");
+        let dir = root.join("d");
+        fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        let error = store::write_atomic_trusted_file(
+            &dir.join("f"),
+            b"x",
+            spec(0o444),
+            euid().wrapping_add(1),
+        )
+        .unwrap_err();
+        assert!(!error.message.is_empty());
+        assert!(!dir.join("f").exists());
+        cleanup(&root);
+    }
+
+    #[test]
+    fn a_symlink_at_the_final_name_is_replaced_not_followed() {
+        let root = temp_root("trusted-final-link");
+        let dir = root.join("d");
+        fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        let victim = root.join("victim");
+        fs::write(&victim, b"keep").unwrap();
+        std::os::unix::fs::symlink(&victim, dir.join("f")).unwrap();
+        store::write_atomic_trusted_file(&dir.join("f"), b"new", spec(0o444), euid()).unwrap();
+        assert_eq!(fs::read(&victim).unwrap(), b"keep");
+        assert!(!fs::symlink_metadata(dir.join("f"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(fs::read(dir.join("f")).unwrap(), b"new");
+        cleanup(&root);
+    }
+
+    #[test]
+    fn a_symlinked_parent_is_refused() {
+        let root = temp_root("trusted-parent-link");
+        let real = root.join("real");
+        fs::create_dir_all(&real).unwrap();
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o755)).unwrap();
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let error = store::write_atomic_trusted_file(&link.join("f"), b"x", spec(0o444), euid())
+            .unwrap_err();
+        assert!(error.message.contains("symlink"), "{}", error.message);
+        assert!(!real.join("f").exists());
+        cleanup(&root);
+    }
+
+    #[test]
+    fn special_mode_bits_and_missing_parents_are_refused() {
+        let root = temp_root("trusted-bad");
+        let dir = root.join("d");
+        fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            store::write_atomic_trusted_file(&dir.join("f"), b"x", spec(0o4755), euid()).is_err()
+        );
+        assert!(
+            store::write_atomic_trusted_file(&dir.join("no/f"), b"x", spec(0o444), euid()).is_err()
+        );
+        assert!(
+            store::write_atomic_trusted_file(Path::new("rel"), b"x", spec(0o444), euid()).is_err()
+        );
+        cleanup(&root);
+    }
+}

@@ -790,6 +790,212 @@ fn write_atomic_private_inner(
     Ok(())
 }
 
+/// Ownership and mode of a file installed into a trusted (non-private) directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TrustedFileSpec {
+    pub uid: u32,
+    pub gid: u32,
+    pub mode: u32,
+}
+
+/// Atomically replace a root-owned installed file inside a TRUSTED, non-private directory
+/// (for example `/Library/LaunchDaemons` at 0755). Unlike [`write_atomic_private`] the parent
+/// need not be 0700: it must be a real directory owned by `trusted_dir_uid` (0 in production)
+/// without group/other write, and every ancestor must satisfy the ancestor invariant. All
+/// operations run through the verified parent fd: an exclusive `O_CREAT|O_EXCL|O_NOFOLLOW` temp
+/// at 0600, write, fsync, `fchown`, `fchmod`, `renameat` over the final name (a symlink there is
+/// replaced, never followed), then fsync of the directory.
+pub fn write_atomic_trusted_file(
+    path: &Path,
+    bytes: &[u8],
+    spec: TrustedFileSpec,
+    trusted_dir_uid: u32,
+) -> Result<(), StageError> {
+    durable::tag(
+        "store.write_atomic_trusted_file",
+        DurableWriteClass::Authoritative,
+        write_atomic_trusted_file_inner(path, bytes, spec, trusted_dir_uid),
+    )
+}
+
+#[cfg(unix)]
+fn open_trusted_parent(
+    parent: &Path,
+    trusted_dir_uid: u32,
+) -> Result<std::os::fd::OwnedFd, StageError> {
+    use nix::fcntl::OFlag;
+    use nix::sys::stat::{fstat, Mode};
+    use std::path::Component;
+
+    if !parent.is_absolute() {
+        return Err(private_dir_violation(
+            parent,
+            parent,
+            "trusted directory path must be absolute",
+        ));
+    }
+    let resolved = resolve_trusted_ancestor_symlinks(parent, &lstat_entry)
+        .map_err(|violation| private_dir_violation(parent, parent, violation))?;
+    let root_path = Path::new("/");
+    let root_fd = nix::fcntl::open(
+        root_path,
+        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|error| {
+        private_dir_io(
+            parent,
+            root_path,
+            "open filesystem root",
+            std::io::Error::from(error),
+        )
+    })?;
+    let mut dir = File::from(root_fd);
+    let mut walked = PathBuf::from("/");
+    let names: Vec<_> = resolved
+        .components()
+        .filter_map(|component| match component {
+            Component::Normal(name) => Some(Ok(name.to_os_string())),
+            Component::RootDir => None,
+            _ => Some(Err(private_dir_violation(
+                parent,
+                parent,
+                "contains a non-normal path component",
+            ))),
+        })
+        .collect::<Result<_, _>>()?;
+    let meta = dir
+        .metadata()
+        .map_err(|error| private_dir_io(parent, root_path, "stat filesystem root", error))?;
+    validate_private_ancestor(parent, root_path, &meta, trusted_dir_uid)?;
+    for (index, name) in names.iter().enumerate() {
+        walked.push(name);
+        let Some(child) = open_existing_component(&dir, name.as_os_str(), parent, &walked)? else {
+            return Err(private_dir_violation(parent, &walked, "does not exist"));
+        };
+        let metadata = child
+            .metadata()
+            .map_err(|error| private_dir_io(parent, &walked, "stat directory", error))?;
+        if index + 1 == names.len() {
+            use std::os::unix::fs::MetadataExt;
+            if metadata.uid() != trusted_dir_uid || metadata.mode() & 0o022 != 0 {
+                return Err(private_dir_violation(
+                    parent,
+                    &walked,
+                    format!(
+                        "trusted directory must be owned by uid {trusted_dir_uid} with no group/other write (uid {}, mode {:04o})",
+                        metadata.uid(),
+                        metadata.mode() & 0o7777
+                    ),
+                ));
+            }
+        } else {
+            validate_private_ancestor(parent, &walked, &metadata, trusted_dir_uid)?;
+        }
+        dir = child;
+    }
+    let fd = std::os::fd::OwnedFd::from(dir);
+    // The walk accepted the final fd by metadata; confirm it is still a directory.
+    fstat(&fd).map_err(|error| io_error("stat trusted directory", error.into()))?;
+    Ok(fd)
+}
+
+#[cfg(unix)]
+fn write_atomic_trusted_file_inner(
+    path: &Path,
+    bytes: &[u8],
+    spec: TrustedFileSpec,
+    trusted_dir_uid: u32,
+) -> Result<(), StageError> {
+    use nix::fcntl::{openat, renameat, OFlag};
+    use nix::sys::stat::{fchmod, Mode};
+    use nix::unistd::{fchown, fsync, unlinkat, Gid, Uid, UnlinkatFlags};
+
+    if spec.mode > 0o777 {
+        return Err(io_error(
+            "trusted file mode",
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("mode {:o} has special bits", spec.mode),
+            ),
+        ));
+    }
+    let mode_bits = nix::libc::mode_t::try_from(spec.mode).map_err(|_| {
+        io_error(
+            "trusted file mode",
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "mode out of range"),
+        )
+    })?;
+    let parent = path.parent().ok_or_else(|| {
+        io_error(
+            "trusted file path",
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "path has no parent"),
+        )
+    })?;
+    let file_name = path.file_name().ok_or_else(|| {
+        io_error(
+            "trusted file path",
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "path has no file name"),
+        )
+    })?;
+    let dir = open_trusted_parent(parent, trusted_dir_uid)?;
+    let tmp_name = format!(
+        ".{}.stage-tmp-{}-{}",
+        file_name.to_string_lossy(),
+        std::process::id(),
+        temp_suffix()
+    );
+    let fd = openat(
+        &dir,
+        tmp_name.as_str(),
+        OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        Mode::from_bits_truncate(0o600),
+    )
+    .map_err(|error| io_error("create trusted temp file", error.into()))?;
+    let outcome = (|| -> Result<(), StageError> {
+        let mut file = File::from(fd);
+        file.write_all(bytes)
+            .map_err(|error| io_error("write trusted temp file", error))?;
+        file.sync_all()
+            .map_err(|error| io_error("sync trusted temp file", error))?;
+        fchown(
+            &file,
+            Some(Uid::from_raw(spec.uid)),
+            Some(Gid::from_raw(spec.gid)),
+        )
+        .map_err(|error| io_error("chown trusted temp file", error.into()))?;
+        fchmod(&file, Mode::from_bits_truncate(mode_bits))
+            .map_err(|error| io_error("chmod trusted temp file", error.into()))?;
+        renameat(&dir, tmp_name.as_str(), &dir, file_name)
+            .map_err(|error| io_error("replace trusted file atomically", error.into()))
+    })();
+    if let Err(error) = outcome {
+        // Best effort: the primary error is what the caller needs; a leftover temp is hidden.
+        let _ = unlinkat(&dir, tmp_name.as_str(), UnlinkatFlags::NoRemoveDir);
+        return Err(error);
+    }
+    fsync(&dir).map_err(|error| io_error("sync trusted directory", error.into()))?;
+    durable::observe(
+        "store.write_atomic_trusted_file",
+        DurableWriteClass::Authoritative,
+    )
+    .map_err(|error| io_error("write trusted file", error))?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn write_atomic_trusted_file_inner(
+    _path: &Path,
+    _bytes: &[u8],
+    _spec: TrustedFileSpec,
+    _trusted_dir_uid: u32,
+) -> Result<(), StageError> {
+    Err(io_error(
+        "trusted file write",
+        std::io::Error::new(std::io::ErrorKind::Unsupported, "requires a Unix host"),
+    ))
+}
+
 /// Atomically replace a user-requested output file without chmodding existing user directories.
 pub fn write_atomic_user(path: &Path, bytes: &[u8]) -> Result<(), StageError> {
     durable::tag(
@@ -1808,6 +2014,7 @@ pub const DURABLE_PRIMITIVES: &[&str] = &[
     "create_private_dir_exclusive_at_inner",
     "walk_private_dir",
     "write_atomic_private_inner",
+    "write_atomic_trusted_file_inner",
     "write_atomic_private_stream_inner",
     "write_atomic_user_inner",
     "write_atomic_user_with_mode_inner",

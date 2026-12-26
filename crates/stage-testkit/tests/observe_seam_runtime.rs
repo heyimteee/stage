@@ -74,6 +74,22 @@ fn every_public_durable_primitive_observes_once_per_successful_write() {
     one_write("store.write_atomic_user", || {
         store::write_atomic_user(&atomic_user, b"{}\n").unwrap()
     });
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o755)).unwrap();
+    let trusted = parent.join("trusted.json");
+    one_write("store.write_atomic_trusted_file", || {
+        store::write_atomic_trusted_file(
+            &trusted,
+            b"{}\n",
+            store::TrustedFileSpec {
+                uid: nix::unistd::geteuid().as_raw(),
+                gid: nix::unistd::getegid().as_raw(),
+                mode: 0o444,
+            },
+            nix::unistd::geteuid().as_raw(),
+        )
+        .unwrap()
+    });
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
     let appended = parent.join("append.jsonl");
     one_write("store.append_bytes_private", || {
         store::append_bytes_private(&appended, b"{}\n", 0o600).unwrap()
