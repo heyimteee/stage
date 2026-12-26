@@ -966,8 +966,12 @@ pub const STAGE_ENV_ALLOWLIST: &[&str] = &[
     "STAGE_INPUT_SCALE",
     "STAGE_INPUT_POINTS_WIDE",
     "STAGE_INPUT_DEBUG",
-    "STAGE_DRIVER_SOCK",
-    "STAGE_DRIVER_TOKEN_FILE",
+];
+
+/// Client inputs of the driver contract (§2.3), allowed only in the CLI entry point.
+pub const STAGE_ENV_PATH_SCOPED: &[(&str, &str)] = &[
+    ("STAGE_DRIVER_SOCK", "crates/stage-driver/src/main.rs"),
+    ("STAGE_DRIVER_TOKEN_FILE", "crates/stage-driver/src/main.rs"),
 ];
 
 static RE_STAGE_ENV_DIRECT: OnceLock<Option<Regex>> = OnceLock::new();
@@ -994,7 +998,10 @@ pub fn match_stage_env_selection(path: &str, text: &str) -> Vec<String> {
         for caps in regex.captures_iter(text) {
             let Some(name) = caps.get(1) else { continue };
             let name = name.as_str();
-            if !STAGE_ENV_ALLOWLIST.contains(&name) {
+            let scoped = STAGE_ENV_PATH_SCOPED
+                .iter()
+                .any(|(scoped_name, scoped_path)| *scoped_name == name && *scoped_path == path);
+            if !STAGE_ENV_ALLOWLIST.contains(&name) && !scoped {
                 findings.push(name.to_owned());
             }
         }
@@ -5365,6 +5372,20 @@ mod stage_env_rule_tests {
             path: path.to_owned(),
             text: text.to_owned(),
         }
+    }
+
+    #[test]
+    fn driver_client_env_is_allowed_only_in_the_cli_entry_point() {
+        let read = r#"let a = env_path("STAGE_DRIVER_SOCK"); let b = std::env::var_os("STAGE_DRIVER_TOKEN_FILE");"#;
+        assert!(match_stage_env_selection("crates/stage-driver/src/main.rs", read).is_empty());
+        assert_eq!(
+            match_stage_env_selection("crates/stage-driver/src/agent.rs", read).len(),
+            2
+        );
+        assert_eq!(
+            match_stage_env_selection("crates/stage/src/main.rs", read).len(),
+            2
+        );
     }
 
     #[test]
