@@ -72,6 +72,14 @@ pub struct Polled {
     pub next_after_seq: u64,
 }
 
+fn exhausted() -> StageError {
+    StageError::new(
+        ErrorCode::HarnessInvariantViolation,
+        Phase::Execute,
+        "driver event sequence numbers are exhausted",
+    )
+}
+
 fn poisoned() -> StageError {
     StageError::new(
         ErrorCode::HarnessInvariantViolation,
@@ -103,8 +111,8 @@ impl EventRing {
         )
         .map_err(|_| poisoned())?;
         let mut state = self.state.lock().map_err(|_| poisoned())?;
-        state.last_seq += 1;
-        let seq = state.last_seq;
+        let seq = state.last_seq.checked_add(1).ok_or_else(exhausted)?;
+        state.last_seq = seq;
         if state.events.len() >= limits::EVENT_RING_CAPACITY {
             state.events.pop_front();
         }
@@ -125,11 +133,22 @@ impl EventRing {
         let state = self.state.lock().map_err(|_| poisoned())?;
         let mut events = Vec::new();
         let mut next = after_seq;
-        let floor = state.events.front().map_or(state.last_seq + 1, |e| e.seq);
-        if after_seq + 1 < floor && max > 0 {
-            let (from, to) = (after_seq + 1, floor - 1);
+        // No seq can follow the largest one, so there is nothing to return.
+        let Some(first_wanted) = after_seq.checked_add(1) else {
+            return Ok(Polled {
+                events,
+                next_after_seq: after_seq,
+            });
+        };
+        let floor = match state.events.front() {
+            Some(event) => event.seq,
+            None => state.last_seq.checked_add(1).ok_or_else(exhausted)?,
+        };
+        if first_wanted < floor && max > 0 {
+            let (from, to) = (first_wanted, floor - 1);
+            // The dropped events' times are unknown, so they are null, never 0.
             events.push(json!({
-                "seq": to, "ts_mono_ms": 0, "ts_unix_ms": 0,
+                "seq": to, "ts_mono_ms": null, "ts_unix_ms": null,
                 "kind": EventKind::EventsGap.as_str(), "op_id": null,
                 "data": {"from": from, "to": to},
             }));

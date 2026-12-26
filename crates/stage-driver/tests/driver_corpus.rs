@@ -1228,11 +1228,11 @@ mod corpus {
         let mut value = policy_value(euid());
         value["owner_uid"] = json!(euid());
         write_token(&path, &value.to_string(), 0o640);
-        let error = load_policy(&path, euid()).unwrap_err();
+        let error = load_policy(&path, euid(), euid()).unwrap_err();
         assert_eq!(error.code, ErrorCode::PolicyGuardRefused);
         let link = root.path().join("link.json");
         symlink(&path, &link).unwrap();
-        assert!(load_policy(&link, euid()).is_err());
+        assert!(load_policy(&link, euid(), euid()).is_err());
         assert!(!root.path().join("driver").exists());
     }
 
@@ -1709,5 +1709,62 @@ mod corpus {
         assert_eq!(journal_count(&fx, "release.late"), 1);
         let mut next = connect(&fx);
         assert_eq!(error_code(&next.frame().unwrap()), "session.tainted");
+    }
+
+    #[test]
+    fn review_07_policy_metadata_is_judged_before_the_content_is_parsed() {
+        use stage_driver::policy::load_policy;
+        let root = short_temp_root().unwrap();
+        let path = root.path().join("policy.json");
+        write_token(&path, "this is not json", 0o640);
+        // Not owned by the expected owner: refused for that, without a parse error.
+        let error = load_policy(&path, euid(), euid() + 1).unwrap_err();
+        assert!(error.message.contains("not owned"), "{}", error.message);
+        // Owned by the agent itself: refused for that.
+        let error = load_policy(&path, euid(), euid()).unwrap_err();
+        assert!(
+            error.message.contains("agent's own uid"),
+            "{}",
+            error.message
+        );
+    }
+
+    #[test]
+    fn review_07_a_gap_event_does_not_invent_timestamps() {
+        let fx = start_fixture();
+        let mut conn = ready(&fx);
+        let count = limits::EVENT_RING_CAPACITY + 3;
+        assert_eq!(
+            call(&mut conn, "e", "fake.emit", json!({"count": count}))["ok"],
+            true
+        );
+        let reply = call(
+            &mut conn,
+            "p",
+            "events.poll",
+            json!({"after_seq": 0, "max": 1}),
+        );
+        let gap = &reply["result"]["events"][0];
+        assert_eq!(gap["kind"], "events.gap");
+        assert!(gap["ts_mono_ms"].is_null(), "{gap}");
+        assert!(gap["ts_unix_ms"].is_null(), "{gap}");
+    }
+
+    #[test]
+    fn review_07_polling_after_the_largest_seq_is_empty_not_a_panic() {
+        let fx = start_fixture();
+        let mut conn = ready(&fx);
+        let reply = call(
+            &mut conn,
+            "p",
+            "events.poll",
+            json!({"after_seq": u64::MAX}),
+        );
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert_eq!(reply["result"]["events"], json!([]));
+        assert_eq!(
+            call(&mut conn, "q", "events.poll", json!({"after_seq": 0}))["ok"],
+            true
+        );
     }
 }

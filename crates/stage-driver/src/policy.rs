@@ -133,7 +133,13 @@ pub fn parse_policy(text: &[u8], euid: u32) -> Result<DriverPolicy, StageError> 
 }
 
 /// Read and validate the policy at `path` before the agent creates anything (§2.2 step 1).
-pub fn load_policy(path: &Path, euid: u32) -> Result<DriverPolicy, StageError> {
+/// `expected_owner` is the uid the engine runs as; the file's own claim is never trusted for it.
+/// The file's ownership and mode are judged before a byte of it is parsed.
+pub fn load_policy(
+    path: &Path,
+    euid: u32,
+    expected_owner: u32,
+) -> Result<DriverPolicy, StageError> {
     // O_NOFOLLOW refuses a symlink; O_NONBLOCK keeps a FIFO from blocking before the type check.
     let file = std::fs::OpenOptions::new()
         .read(true)
@@ -143,6 +149,16 @@ pub fn load_policy(path: &Path, euid: u32) -> Result<DriverPolicy, StageError> {
     let metadata = file
         .metadata()
         .map_err(|error| refused(format!("stat policy: {error}")))?;
+    check_policy_meta(
+        &PolicyFileMeta {
+            is_file: metadata.is_file(),
+            uid: metadata.uid(),
+            mode: metadata.mode(),
+        },
+        expected_owner,
+        euid,
+    )
+    .map_err(refused)?;
     if metadata.len() > MAX_POLICY_BYTES {
         return Err(refused("policy file exceeds the size limit"));
     }
@@ -151,15 +167,10 @@ pub fn load_policy(path: &Path, euid: u32) -> Result<DriverPolicy, StageError> {
         .read_to_end(&mut bytes)
         .map_err(|error| refused(format!("read policy: {error}")))?;
     let policy = parse_policy(&bytes, euid)?;
-    check_policy_meta(
-        &PolicyFileMeta {
-            is_file: metadata.is_file(),
-            uid: metadata.uid(),
-            mode: metadata.mode(),
-        },
-        policy.owner_uid,
-        euid,
-    )
-    .map_err(refused)?;
+    if policy.owner_uid != expected_owner {
+        return Err(refused(
+            "policy names a different owner uid than the engine's",
+        ));
+    }
     Ok(policy)
 }
