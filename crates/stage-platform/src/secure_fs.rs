@@ -146,7 +146,25 @@ pub fn ensure_private_dir(path: &Path, owner_uid: u32) -> Result<(), StageError>
 /// left untouched. It is never adopted; contrast `store::create_private_dir_checked`, which
 /// adopts a lost-race winner for shared directories.
 pub fn create_fresh_private_dir(path: &Path, owner_uid: u32) -> Result<(), StageError> {
+    if try_create_fresh_private_dir(path, owner_uid)? {
+        Ok(())
+    } else {
+        Err(already_exists_error(path))
+    }
+}
+
+/// Like [`create_fresh_private_dir`], but "something already holds the name" is the value
+/// `Ok(false)` (nothing was touched) so callers can tell a lost race from a real failure without
+/// reading an error message. `Ok(true)` means this call created the directory.
+pub fn try_create_fresh_private_dir(path: &Path, owner_uid: u32) -> Result<bool, StageError> {
     create_fresh_private_dir_inner(path, owner_uid, || {})
+}
+
+fn already_exists_error(path: &Path) -> StageError {
+    poly_error(
+        "create fresh private directory",
+        format!("'{}' already exists", path.display()),
+    )
 }
 
 /// `between_check_and_create` runs after the existence check and before the create; tests use it
@@ -155,16 +173,10 @@ fn create_fresh_private_dir_inner(
     path: &Path,
     owner_uid: u32,
     between_check_and_create: impl FnOnce(),
-) -> Result<(), StageError> {
+) -> Result<bool, StageError> {
     let (parent_fd, name) = open_parent_private(path, owner_uid)?;
-    let already_exists = || {
-        poly_error(
-            "create fresh private directory",
-            format!("'{}' already exists", path.display()),
-        )
-    };
     match fstatat(&parent_fd, &name, AtFlags::AT_SYMLINK_NOFOLLOW) {
-        Ok(_) => return Err(already_exists()),
+        Ok(_) => return Ok(false),
         Err(Errno::ENOENT) => {}
         Err(error) => {
             return Err(fs_error(
@@ -178,9 +190,10 @@ fn create_fresh_private_dir_inner(
     }
     between_check_and_create();
     if !crate::store::create_private_dir_exclusive_at(&parent_fd, name.as_os_str(), path)? {
-        return Err(already_exists());
+        return Ok(false);
     }
-    verify_private_child(&parent_fd, &name, owner_uid, path)
+    verify_private_child(&parent_fd, &name, owner_uid, path)?;
+    Ok(true)
 }
 
 fn verify_private_child(
@@ -742,8 +755,10 @@ mod fresh_dir_race_tests {
                 .create(&target)
                 .unwrap();
         });
-        let error = result.expect_err("fresh creation must not adopt a racing directory");
-        assert!(error.message.contains("already exists"), "{error:?}");
+        assert!(
+            !result.expect("losing the race is a value, not a failure"),
+            "fresh creation must not adopt a racing directory"
+        );
         assert_eq!(std::fs::read_dir(&target).unwrap().count(), 0);
         assert_eq!(
             std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,

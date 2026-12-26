@@ -110,16 +110,12 @@ impl Agent {
         let driver_dir = config.driver_dir.clone();
         // Creation is exclusive: whatever already holds the name, planted or raced, is a
         // conflict and is left untouched. Nothing is removed unless this call created it.
-        if let Err(error) = secure_fs::create_fresh_private_dir(&driver_dir, config.euid) {
-            return Err(if error.message.ends_with("already exists") {
-                StageError::new(
-                    ErrorCode::DriverConflict,
-                    Phase::SessionStart,
-                    format!("driver directory {} already exists", driver_dir.display()),
-                )
-            } else {
-                error
-            });
+        if !secure_fs::try_create_fresh_private_dir(&driver_dir, config.euid)? {
+            return Err(StageError::new(
+                ErrorCode::DriverConflict,
+                Phase::SessionStart,
+                format!("driver directory {} already exists", driver_dir.display()),
+            ));
         }
         match Self::bring_up(config, backend, entropy) {
             Ok(agent) => Ok(agent),

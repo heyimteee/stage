@@ -45,6 +45,12 @@ fn private_dirs_reject_existing_fresh_paths_and_symlinked_components() {
     let error =
         secure_fs::create_fresh_private_dir(&fresh, uid).expect_err("fresh refuses existing");
     assert!(error.message.contains("already exists"), "{error:?}");
+    // Callers that must tell "lost the race" from a real failure get it as a value, not text.
+    let second = quarantine.join("case-2");
+    assert!(secure_fs::try_create_fresh_private_dir(&second, uid).expect("create case-2"));
+    assert!(
+        !secure_fs::try_create_fresh_private_dir(&second, uid).expect("existing is not an error")
+    );
 
     let link = root.join("linked-state");
     symlink(&state, &link).expect("symlink dir");
