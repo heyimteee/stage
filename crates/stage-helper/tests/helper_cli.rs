@@ -603,6 +603,8 @@ fn every_planned_helper_argv_round_trips_through_real_helper_parser() {
 struct FakeHomeResetFs {
     events: std::sync::Arc<Mutex<Vec<String>>>,
     planted_touched: Mutex<Vec<String>>,
+    /// First `ensure_private_dir` reports on `.0`, then parks until `.1` fires.
+    gate: Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
 }
 
 impl FakeHomeResetFs {
@@ -625,6 +627,10 @@ impl FakeHomeResetFs {
 
 impl stage_helper::HomeResetFs for FakeHomeResetFs {
     fn ensure_private_dir(&self, path: &Path, owner_uid: u32) -> anyhow::Result<()> {
+        if let Some((entered, release)) = self.gate.lock().expect("test fixture").take() {
+            entered.send(()).expect("test fixture");
+            release.recv().expect("test fixture");
+        }
         self.record(
             "ensure-private-dir",
             &[
@@ -2234,6 +2240,7 @@ fn home_reset_executor_runs_exact_canonical_order_and_never_touches_planted_old_
     let fs = FakeHomeResetFs {
         events: events.clone(),
         planted_touched: Mutex::new(Vec::new()),
+        gate: Mutex::new(None),
     };
     stage_helper::execute_channel_op_with_fs(&host, &op, &plan, &state_dir, 1_000, &fs)
         .expect("execute reset");
@@ -3032,4 +3039,74 @@ fn home_reset_refuses_any_process_running_with_stage_uid() {
     );
     assert!(fs.events.lock().expect("test fixture").is_empty());
     cleanup(&root);
+}
+
+#[test]
+fn concurrent_home_reset_for_one_account_refuses_the_second_caller() {
+    use stage_core::helper::preview_helper_op_with_context;
+    let root = temp_root("reset-lock-race");
+    let state_dir = root.join("state");
+    stage_platform::store::create_private_dir_checked(
+        &state_dir,
+        stage_platform::unix::current_uid().expect("test fixture"),
+    )
+    .expect("test fixture");
+    let op = HelperOp::ResetHomeFromGolden {
+        account: String::from("stageaccount"),
+        uid: 502,
+        golden_home_tag: String::from("golden-1"),
+    };
+    let plan = preview_helper_op_with_context(op.clone(), 1_000, None, None, &state_dir, None)
+        .expect("plan");
+    let make_host = || {
+        let host = FakeHost::new(true, 0);
+        host.override_command("/bin/ps", "-axo", CommandOutput::succeed("0 /sbin/init\n"));
+        host
+    };
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let first_fs = FakeHomeResetFs::default();
+    *first_fs.gate.lock().expect("test fixture") = Some((entered_tx, release_rx));
+    std::thread::scope(|scope| {
+        // Moved in so a failing assertion drops it and unparks the first thread.
+        let release_tx = release_tx;
+        let first = scope.spawn(|| {
+            let host = make_host();
+            stage_helper::execute_channel_op_with_fs(
+                &host, &op, &plan, &state_dir, 1_000, &first_fs,
+            )
+        });
+        entered_rx.recv().expect("first reset reached the fs");
+        let host = make_host();
+        let second_fs = FakeHomeResetFs::default();
+        let error = stage_helper::execute_channel_op_with_fs(
+            &host, &op, &plan, &state_dir, 1_000, &second_fs,
+        )
+        .expect_err("second reset for the same account must be refused");
+        let failure = error
+            .downcast_ref::<stage_helper::HelperFailure>()
+            .expect("helper failure");
+        assert_eq!(failure.code, stage_core::error::ErrorCode::DaemonBusy);
+        assert!(failure.message.contains("retry"), "{}", failure.message);
+        assert!(
+            second_fs.events.lock().expect("test fixture").is_empty(),
+            "refused caller must not touch the filesystem"
+        );
+        release_tx.send(()).expect("test fixture");
+        first
+            .join()
+            .expect("first thread")
+            .expect("first reset completes");
+        // The lock is released with the first operation: a retry now succeeds.
+        let host = make_host();
+        stage_helper::execute_channel_op_with_fs(
+            &host,
+            &op,
+            &plan,
+            &state_dir,
+            1_000,
+            &FakeHomeResetFs::default(),
+        )
+        .expect("retry after release");
+    });
 }

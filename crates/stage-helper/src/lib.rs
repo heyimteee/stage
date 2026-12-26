@@ -1324,6 +1324,35 @@ fn execute_seed_golden_home(
     Ok(outputs)
 }
 
+/// Per-account helper lifecycle lock under the root-private helper state dir. Taken
+/// non-blocking: a second caller (for example one talking to the socket directly, bypassing the
+/// engine's `StageLock`) is refused with a retryable error instead of waiting.
+fn lock_account_lifecycle(
+    state_dir: &Path,
+    op: &HelperOp,
+) -> Result<Option<stage_platform::store::LockGuard>> {
+    if !matches!(
+        op,
+        HelperOp::CreateStageAccount { .. }
+            | HelperOp::RemoveStageAccount { .. }
+            | HelperOp::SeedGoldenHome { .. }
+            | HelperOp::ResetHomeFromGolden { .. }
+    ) {
+        return Ok(None);
+    }
+    let uid = helper_op_uid(op);
+    let path = state_dir.join(format!("helper-account-{uid}.lock"));
+    match stage_platform::store::try_lock_exclusive(&path).map_err(stage_failure)? {
+        Some(guard) => Ok(Some(guard)),
+        None => Err(failure(
+            ErrorCode::DaemonBusy,
+            format!(
+                "another helper operation is changing stage uid {uid}; retry once it finishes"
+            ),
+        )),
+    }
+}
+
 fn execute_channel_op_inner(
     host: &dyn HelperHost,
     op: &HelperOp,
@@ -1332,6 +1361,7 @@ fn execute_channel_op_inner(
     now_unix: u64,
     fs: &dyn HomeResetFs,
 ) -> Result<(Vec<String>, String)> {
+    let _account_lock = lock_account_lifecycle(state_dir, op)?;
     if matches!(
         op,
         HelperOp::SnapshotBaseline { .. }
