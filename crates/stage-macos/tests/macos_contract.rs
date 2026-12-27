@@ -416,7 +416,7 @@ fn daemon_and_account_setup_plans_render_exact_steps_and_refuse_console() {
         full_name: String::from("Stage Account"),
         profile_hash: String::from("abc123"),
         golden_home_tag: String::from("golden-abc123"),
-        prelogin_disable_labels: vec![String::from("com.example.noncritical")],
+        prelogin_disable_labels: vec![String::from("com.apple.mediaremoteagent")],
         console: Some(console.clone()),
         helper_binary: PathBuf::from("/Library/PrivilegedHelperTools/stage-helper"),
         now_unix: 1_000,
@@ -443,7 +443,13 @@ fn daemon_and_account_setup_plans_render_exact_steps_and_refuse_console() {
     assert!(account
         .launchd_labels
         .iter()
-        .any(|label| label.contains("com.example.noncritical")));
+        .any(|label| label.contains("com.apple.mediaremoteagent")));
+    let mut raw_label = inputs.clone();
+    raw_label.prelogin_disable_labels = vec![String::from("com.example.noncritical")];
+    assert_eq!(
+        plan_account_setup(&raw_label).unwrap_err().code,
+        ErrorCode::PolicyTrimEntryRefused
+    );
     assert!(account.steps[0]
         .privileges
         .iter()

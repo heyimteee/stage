@@ -487,6 +487,9 @@ pub fn plan_account_setup(inputs: &AccountPlanInputs) -> Result<SetupPlan, Stage
 }
 
 fn helper_error(error: stage_core::Error) -> StageError {
+    if let stage_core::Error::Stage(stage_error) = error {
+        return (*stage_error).clone();
+    }
     let message = error.to_string();
     let code = if message.contains("console user") {
         ErrorCode::PolicyConsoleUserTarget
