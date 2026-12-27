@@ -39,7 +39,7 @@ pub const OPERATOR_LOCK_BUDGET: std::time::Duration = std::time::Duration::from_
 
 fn unsafe_control_path_error(path: &Path, expected: &str) -> StageError {
     io_error(format!(
-        "unsafe evidence control path '{}': expected a {expected}",
+        "refused evidence control path '{}': expected a {expected}",
         path.display()
     ))
     .with_details(json!({"reason": "unsafe_control_path"}))

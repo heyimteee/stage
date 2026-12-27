@@ -2193,12 +2193,10 @@ fn write_export_plan<W: Write>(
         now_unix: plan.now_unix,
         max_pending: plan.max_pending,
     };
-    let extra_literals: Vec<(LeakClass, &str)> = plan
-        .host_key
-        .as_deref()
-        .filter(|hk| !hk.is_empty())
-        .map(|hk| vec![(LeakClass::HostKey, hk)])
-        .unwrap_or_default();
+    let extra_literals: Vec<(LeakClass, &str)> = match plan.host_key.as_deref() {
+        Some(hk) if !hk.is_empty() => vec![(LeakClass::HostKey, hk)],
+        _ => Vec::new(),
+    };
     let mut scanner = LeakScanner::new(redactor, &extra_literals);
     let mut seen = BTreeSet::new();
     for entry in &plan.entries {

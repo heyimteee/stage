@@ -2990,7 +2990,7 @@ pub fn recover_staging(
                 ErrorCode::HostIoError,
                 Phase::Report,
                 format!(
-                    "unsafe evidence control path '{}': expected a real directory",
+                    "refused evidence control path '{}': expected a real directory",
                     staging_root.display()
                 ),
             )

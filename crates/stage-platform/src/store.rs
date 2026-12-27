@@ -1508,7 +1508,7 @@ fn unsafe_lock_error(path: &Path, detail: &str) -> StageError {
         "verify lock file safety",
         std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
-            format!("unsafe lock path '{}': {detail}", path.display()),
+            format!("refused lock path '{}': {detail}", path.display()),
         ),
     )
     .with_details(serde_json::json!({"reason": "unsafe_lock"}))
