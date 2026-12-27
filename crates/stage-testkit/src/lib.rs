@@ -157,6 +157,23 @@ struct FakeInner {
     clock: Arc<dyn Clock>,
     observation_policy: ObservationPolicy,
     metadata_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    driver: Mutex<FakeDriver>,
+}
+
+/// Starts a fake in-session driver agent for a run. The agent owns `<run_root>/driver`.
+pub trait FakeDriverLauncher: Send + Sync {
+    fn launch(&self, ctx: &OpContext) -> Result<Box<dyn FakeDriverAgent>, StageError>;
+}
+
+/// A running fake agent; closed when the viewer stops.
+pub trait FakeDriverAgent: Send {
+    fn close(self: Box<Self>) -> Result<(), StageError>;
+}
+
+#[derive(Default)]
+struct FakeDriver {
+    launcher: Option<Arc<dyn FakeDriverLauncher>>,
+    agent: Option<Box<dyn FakeDriverAgent>>,
 }
 
 impl FakeInner {
@@ -339,36 +356,15 @@ impl ViewerDriver for FakeViewer {
                 connected_since: self.inner.clock.now_unix(),
             })
         })?;
-        let driver_dir = ctx.run_root.join("driver");
-        stage_platform::store::ensure_private_dir(&driver_dir).map_err(|error| {
-            let mut mapped = fake_error(
-                ErrorCode::HostIoError,
-                Phase::Viewer,
-                format!("create fake driver directory: {}", error.message),
-            );
-            mapped.durable_write = error.durable_write.clone();
-            mapped
-        })?;
-        let token_path = driver_dir.join("token");
-        fs::write(&token_path, "fake-driver-token\n").map_err(|error| {
+        let mut driver = self.inner.driver.lock().map_err(|_| {
             fake_error(
-                ErrorCode::HostIoError,
+                ErrorCode::HarnessInternalError,
                 Phase::Viewer,
-                format!("write fake driver token: {error}"),
+                "fake driver lock poisoned",
             )
         })?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600)).map_err(
-                |error| {
-                    fake_error(
-                        ErrorCode::HostIoError,
-                        Phase::Viewer,
-                        format!("fake driver token permissions: {error}"),
-                    )
-                },
-            )?;
+        if let Some(launcher) = driver.launcher.clone() {
+            driver.agent = Some(launcher.launch(ctx)?);
         }
         Ok(binding)
     }
@@ -459,6 +455,22 @@ impl ViewerDriver for FakeViewer {
     }
 
     fn stop(&self, _ctx: &OpContext, _viewer: &ViewerBinding) -> Result<(), StageError> {
+        let agent = self
+            .inner
+            .driver
+            .lock()
+            .map_err(|_| {
+                fake_error(
+                    ErrorCode::HarnessInternalError,
+                    Phase::Cleanup,
+                    "fake driver lock poisoned",
+                )
+            })?
+            .agent
+            .take();
+        if let Some(agent) = agent {
+            agent.close()?;
+        }
         self.inner.with_state(|state| {
             if state.faults.fail_viewer_stop {
                 return Err(fake_error(
@@ -1016,6 +1028,25 @@ fn find_spawn_gate() -> Result<SpawnGate, StageError> {
 }
 
 impl FakePlatform {
+    /// Start a fake driver agent for every run that brings the viewer up.
+    pub fn with_driver_launcher(
+        self,
+        launcher: Arc<dyn FakeDriverLauncher>,
+    ) -> Result<Self, StageError> {
+        self.inner
+            .driver
+            .lock()
+            .map_err(|_| {
+                fake_error(
+                    ErrorCode::HarnessInternalError,
+                    Phase::Preflight,
+                    "fake driver lock poisoned",
+                )
+            })?
+            .launcher = Some(launcher);
+        Ok(self)
+    }
+
     pub fn new(start_unix: u64) -> Self {
         let clock = Arc::new(FakeClock::new(start_unix));
         let fake_clock = Some(clock.clone());
@@ -1074,6 +1105,7 @@ impl FakePlatform {
             clock: clock.clone(),
             observation_policy: ObservationPolicy::Simulated,
             metadata_hook: Mutex::new(None),
+            driver: Mutex::new(FakeDriver::default()),
         });
         let session: Arc<dyn SessionProvider> = Arc::new(FakeSession {
             inner: inner.clone(),
@@ -1274,5 +1306,326 @@ impl Drop for TempRootGuard {
                 tracker.fetch_sub(1, Ordering::SeqCst);
             }
         }
+    }
+}
+
+/// Fake driver backend: fixed display facts plus a handful of `fake.*` ops, counting every
+/// backend call so tests can assert that a refused request never reached the platform, holding
+/// calls at a gate so tests can observe an op in flight, and recording button state.
+pub struct FakeDriverBackend {
+    info: stage_driver::backend::SessionInfo,
+    calls: std::sync::atomic::AtomicU64,
+    state: Mutex<DriverFakeState>,
+    changed: std::sync::Condvar,
+    sink: Mutex<Option<stage_driver::events::EventSink>>,
+}
+
+#[derive(Default)]
+struct DriverFakeState {
+    closed: bool,
+    entered: u64,
+    log: Vec<String>,
+    buttons: std::collections::BTreeSet<String>,
+    button_ups: u64,
+    release_blocked: bool,
+}
+
+impl FakeDriverBackend {
+    pub fn new(display: stage_driver::backend::DisplayDescriptor) -> Self {
+        Self {
+            info: stage_driver::backend::SessionInfo { display },
+            calls: std::sync::atomic::AtomicU64::new(0),
+            state: Mutex::new(DriverFakeState::default()),
+            changed: std::sync::Condvar::new(),
+            sink: Mutex::new(None),
+        }
+    }
+
+    pub fn calls(&self) -> u64 {
+        self.calls.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, DriverFakeState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Hold every later gated backend call until `open_gate`.
+    pub fn close_gate(&self) {
+        self.state().closed = true;
+    }
+
+    pub fn open_gate(&self) {
+        self.state().closed = false;
+        self.changed.notify_all();
+    }
+
+    /// Block until `count` gated backend calls have been entered (no timing involved).
+    pub fn wait_entered(&self, count: u64) {
+        let mut state = self.state();
+        while state.entered < count {
+            state = self
+                .changed
+                .wait(state)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+    }
+
+    /// Make `release` hang until `unblock_release` (a platform that will not let go).
+    pub fn block_release(&self) {
+        self.state().release_blocked = true;
+    }
+
+    pub fn unblock_release(&self) {
+        self.state().release_blocked = false;
+        self.changed.notify_all();
+    }
+
+    /// The enter/exit log of `fake.mutate` and `fake.read` calls, in order.
+    pub fn log(&self) -> Vec<String> {
+        self.state().log.clone()
+    }
+
+    pub fn button_ups(&self) -> u64 {
+        self.state().button_ups
+    }
+
+    /// Block until `count` button-ups were recorded.
+    pub fn wait_button_ups(&self, count: u64) {
+        let mut state = self.state();
+        while state.button_ups < count {
+            state = self
+                .changed
+                .wait(state)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+    }
+
+    fn pass(&self, ctx: &stage_driver::op::OpCtx) -> Result<(), StageError> {
+        {
+            let mut state = self.state();
+            state.entered += 1;
+            self.changed.notify_all();
+        }
+        loop {
+            ctx.check()?;
+            if !self.state().closed {
+                return Ok(());
+            }
+            ctx.park(std::time::Duration::from_millis(
+                stage_driver::limits::MIN_POLL_MS,
+            ));
+        }
+    }
+
+    fn text_arg<'a>(
+        args: &'a serde_json::Map<String, serde_json::Value>,
+        key: &str,
+    ) -> Result<&'a str, StageError> {
+        args.get(key)
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| {
+                fake_error(
+                    ErrorCode::DriverInvalidArgument,
+                    Phase::Execute,
+                    format!("`{key}` must be a string"),
+                )
+            })
+    }
+}
+
+impl stage_driver::backend::DriverBackend for FakeDriverBackend {
+    fn session_info(
+        &self,
+        ctx: &stage_driver::op::OpCtx,
+    ) -> Result<stage_driver::backend::SessionInfo, StageError> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.pass(ctx)?;
+        Ok(self.info.clone())
+    }
+
+    fn op_class(&self, op: &str) -> Option<stage_driver::backend::OpClass> {
+        use stage_driver::backend::OpClass;
+        match op {
+            "fake.mutate" | "fake.hold" => Some(OpClass::Mutation),
+            "fake.read" | "fake.held" | "fake.echo" | "fake.emit" => Some(OpClass::Read),
+            _ => None,
+        }
+    }
+
+    fn call(
+        &self,
+        op: &str,
+        args: &serde_json::Map<String, serde_json::Value>,
+        ctx: &stage_driver::op::OpCtx,
+    ) -> Result<serde_json::Value, StageError> {
+        use serde_json::json;
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        match op {
+            "fake.mutate" | "fake.read" => {
+                let tag = Self::text_arg(args, "tag")?.to_owned();
+                self.state().log.push(format!("enter {tag}"));
+                let passed = self.pass(ctx);
+                self.state().log.push(format!("exit {tag}"));
+                passed?;
+                Ok(json!({"tag": tag}))
+            }
+            "fake.hold" => {
+                let button = Self::text_arg(args, "button")?.to_owned();
+                self.state().buttons.insert(button.clone());
+                ctx.held().hold("mouse_button", &button)?;
+                // Wait at the gate with the button down, so a test can cancel or time out the op.
+                self.pass(ctx)?;
+                Ok(json!({}))
+            }
+            "fake.held" => {
+                let buttons: Vec<String> = self.state().buttons.iter().cloned().collect();
+                Ok(json!({"buttons": buttons}))
+            }
+            "fake.echo" => Ok(json!({"text": Self::text_arg(args, "text")?})),
+            "fake.emit" => {
+                let count = args
+                    .get("count")
+                    .and_then(serde_json::Value::as_u64)
+                    .ok_or_else(|| {
+                        fake_error(
+                            ErrorCode::DriverInvalidArgument,
+                            Phase::Execute,
+                            "`count` must be a number",
+                        )
+                    })?;
+                let sink = self
+                    .sink
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clone()
+                    .ok_or_else(|| {
+                        fake_error(
+                            ErrorCode::HarnessInvariantViolation,
+                            Phase::Execute,
+                            "events were never bound",
+                        )
+                    })?;
+                for index in 0..count {
+                    sink.emit(
+                        stage_driver::events::EventKind::AppRunning,
+                        Some(ctx.id()),
+                        json!({"i": index}),
+                    )?;
+                }
+                Ok(json!({}))
+            }
+            _ => Err(fake_error(
+                ErrorCode::RequestUnknownOp,
+                Phase::Parse,
+                format!("fake backend has no op `{op}`"),
+            )),
+        }
+    }
+
+    fn release(&self, held: &stage_driver::backend::Held) -> Result<(), StageError> {
+        let mut state = self.state();
+        while state.release_blocked {
+            state = self
+                .changed
+                .wait(state)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+        if state.buttons.remove(&held.key) {
+            state.button_ups += 1;
+        }
+        self.changed.notify_all();
+        Ok(())
+    }
+
+    fn bind_events(&self, sink: stage_driver::events::EventSink) {
+        *self
+            .sink
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(sink);
+    }
+}
+
+/// Fake broker link: `ready` dials instantly; `gated` blocks the dial until released, so tests can
+/// connect while the agent is up but not yet brokered; `failing` refuses.
+pub struct FakeBroker {
+    state: Mutex<FakeBrokerState>,
+    changed: std::sync::Condvar,
+}
+
+#[derive(Default)]
+struct FakeBrokerState {
+    dialing: bool,
+    released: bool,
+    refuse: bool,
+}
+
+impl FakeBroker {
+    fn with(released: bool, refuse: bool) -> Self {
+        Self {
+            state: Mutex::new(FakeBrokerState {
+                dialing: false,
+                released,
+                refuse,
+            }),
+            changed: std::sync::Condvar::new(),
+        }
+    }
+
+    pub fn ready() -> Self {
+        Self::with(true, false)
+    }
+
+    pub fn gated() -> Self {
+        Self::with(false, false)
+    }
+
+    pub fn failing() -> Self {
+        Self::with(true, true)
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, FakeBrokerState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub fn release(&self) {
+        self.lock().released = true;
+        self.changed.notify_all();
+    }
+
+    /// Block until the agent has started dialing (no timing involved).
+    pub fn wait_dialing(&self) {
+        let mut state = self.lock();
+        while !state.dialing {
+            state = self
+                .changed
+                .wait(state)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+    }
+}
+
+impl stage_driver::agent::BrokerLink for FakeBroker {
+    fn dial(&self) -> Result<(), StageError> {
+        let mut state = self.lock();
+        state.dialing = true;
+        self.changed.notify_all();
+        while !state.released {
+            state = self
+                .changed
+                .wait(state)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+        if state.refuse {
+            return Err(fake_error(
+                ErrorCode::SessionNotUp,
+                Phase::SessionStart,
+                "fake broker refused the agent",
+            ));
+        }
+        Ok(())
     }
 }

@@ -21,10 +21,11 @@ pub struct RunPaths {
     pub fixtures: PathBuf,
     pub driver: PathBuf,
     pub meta: PathBuf,
+    driver_cli: PathBuf,
 }
 
 impl RunPaths {
-    pub fn new(root: PathBuf) -> Self {
+    pub fn new(root: PathBuf, driver_cli: PathBuf) -> Self {
         let workspace = root.join("workspace");
         let artifacts = root.join("artifacts");
         let home = root.join("home");
@@ -43,6 +44,7 @@ impl RunPaths {
             fixtures,
             driver,
             meta,
+            driver_cli,
         }
     }
 
@@ -54,8 +56,9 @@ impl RunPaths {
         self.driver.join("token")
     }
 
+    /// The driver agent creates `driver/` itself (contract §2.2); the engine never pre-creates it.
     pub fn driver_cli(&self) -> PathBuf {
-        self.driver.join("stage-driver")
+        self.driver_cli.clone()
     }
 }
 
@@ -180,7 +183,7 @@ pub fn prepare_workspace(
     metadata: &ModeMetadata,
 ) -> Result<RunPaths, StageError> {
     let root = roots.run_root(run_id)?;
-    let paths = RunPaths::new(root);
+    let paths = RunPaths::new(root, roots.driver_cli.clone());
     if paths.root.exists() {
         return Err(workspace_error(format!(
             "run root already exists for {run_id}"
@@ -194,7 +197,6 @@ pub fn prepare_workspace(
         &paths.tmp,
         &paths.app_data,
         &paths.fixtures,
-        &paths.driver,
         &paths.meta,
     ] {
         stage_platform::store::ensure_private_dir(dir)?;

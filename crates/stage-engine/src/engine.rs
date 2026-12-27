@@ -1977,41 +1977,35 @@ impl Engine {
         Ok(stage_lock)
     }
 
-    fn pending_operation_locked_on_stage(&self, op: &PendingOperation) -> bool {
-        if let Ok(lock) = StageLock::new(&self.roots.runtime_root, &op.stage) {
+    /// Whether the stage or workspace lock records this operation as its holder. A lock that
+    /// cannot be probed is an error, never "not held": the caller would treat a live operation
+    /// as abandoned.
+    fn pending_operation_locked_on_stage(&self, op: &PendingOperation) -> Result<bool, StageError> {
+        let locks = [
+            StageLock::new(&self.roots.runtime_root, &op.stage)?,
+            StageLock::workspace(&self.roots.runtime_root, &op.stage)?,
+        ];
+        for lock in &locks {
             if lock
-                .holder()
-                .ok()
-                .flatten()
+                .holder()?
                 .is_some_and(|holder| holder.op_id == op.op_id)
             {
-                return true;
+                return Ok(true);
             }
         }
-        if let Ok(lock) = StageLock::workspace(&self.roots.runtime_root, &op.stage) {
-            if lock
-                .holder()
-                .ok()
-                .flatten()
-                .is_some_and(|holder| holder.op_id == op.op_id)
-            {
-                return true;
-            }
-        }
-        false
+        Ok(false)
     }
 
     /// Whether the pending journal operation still owns a live flock. A live claim
     /// flock belongs to an active in-process operation; a released flock means the
     /// recorded holder is stale even when the recorded pid is our own or still alive.
-    fn pending_operation_active(&self, op: &PendingOperation) -> bool {
+    /// A probe that fails is an error, not "inactive".
+    fn pending_operation_active(&self, op: &PendingOperation) -> Result<bool, StageError> {
         if HostLease::new(self.roots.host_lease_path())
-            .status(0)
-            .ok()
-            .flatten()
+            .status(0)?
             .is_some_and(|holder| holder.op_id == op.op_id)
         {
-            return true;
+            return Ok(true);
         }
         self.pending_operation_locked_on_stage(op)
     }
@@ -2022,10 +2016,14 @@ impl Engine {
         operation: &str,
     ) -> Result<(), StageError> {
         let pending = journal.pending_operations()?;
-        let Some(op) = pending
-            .into_iter()
-            .find(|op| !self.pending_operation_active(op))
-        else {
+        let mut inactive = None;
+        for op in pending {
+            if !self.pending_operation_active(&op)? {
+                inactive = Some(op);
+                break;
+            }
+        }
+        let Some(op) = inactive else {
             return Ok(());
         };
         let boundary = format!("operation.{}", op.last_phase);
@@ -2288,7 +2286,7 @@ impl Engine {
         // same release-and-finalize path as a writer that cannot be created.
         let prepared = build_redactor(
             &request.loaded,
-            &RunPaths::new(run_root.clone()),
+            &RunPaths::new(run_root.clone(), self.roots.driver_cli.clone()),
             &secret_values,
             &observed_identities,
             self.redactor.as_ref(),
@@ -2363,7 +2361,7 @@ impl Engine {
         let mut workspace_ready = false;
         let mut session: Option<SessionBinding> = None;
         let mut viewer: Option<ViewerBinding> = None;
-        let paths = RunPaths::new(run_root.clone());
+        let paths = RunPaths::new(run_root.clone(), self.roots.driver_cli.clone());
         let ctx = OpContext::new(&op_id, &run_id, &stage, mode, run_root.clone());
 
         let host_facts = self.platform.info.host_facts();
@@ -3473,29 +3471,26 @@ impl Engine {
                         }
                     }
                     match ledger_result {
-                        Ok(report) if report.remaining.is_empty() => {
+                        Ok(report)
+                            if report.remaining.is_empty() && report.unverified.is_empty() =>
+                        {
                             residual.jobs_running = Some(Vec::new());
                             cleanup_steps.push(CleanupStep::ok(step_name));
                         }
                         Ok(report) => {
-                            residual.jobs_running =
-                                Some(report.remaining.iter().map(|pid| pid.to_string()).collect());
-                            let detail = format!(
-                                "tracked job processes still alive: {:?}",
-                                report.remaining
+                            residual.jobs_running = Some(
+                                report
+                                    .remaining
+                                    .iter()
+                                    .chain(report.unverified.iter())
+                                    .map(|pid| pid.to_string())
+                                    .collect(),
                             );
+                            let (code, detail) = report.failure("job");
                             cleanup_failed = true;
                             safety_ok = false;
-                            cleanup_steps.push(CleanupStep::failed(
-                                step_name,
-                                ErrorCode::CleanupJobStopFailed,
-                                &detail,
-                            ));
-                            cleanup_errors.push(cleanup_step_error(
-                                step_name,
-                                ErrorCode::CleanupJobStopFailed,
-                                detail,
-                            ));
+                            cleanup_steps.push(CleanupStep::failed(step_name, code, &detail));
+                            cleanup_errors.push(cleanup_step_error(step_name, code, detail));
                         }
                         Err(err) => {
                             residual.jobs_running = None;
@@ -3652,26 +3647,17 @@ impl Engine {
                         }
                     }
                     match ledger_result {
-                        Ok(report) if report.remaining.is_empty() => {
+                        Ok(report)
+                            if report.remaining.is_empty() && report.unverified.is_empty() =>
+                        {
                             cleanup_steps.push(CleanupStep::ok(step_name));
                         }
                         Ok(report) => {
-                            let detail = format!(
-                                "tracked watchdog processes still alive: {:?}",
-                                report.remaining
-                            );
+                            let (code, detail) = report.failure("watchdog");
                             cleanup_failed = true;
                             safety_ok = false;
-                            cleanup_steps.push(CleanupStep::failed(
-                                step_name,
-                                ErrorCode::CleanupJobStopFailed,
-                                &detail,
-                            ));
-                            cleanup_errors.push(cleanup_step_error(
-                                step_name,
-                                ErrorCode::CleanupJobStopFailed,
-                                detail,
-                            ));
+                            cleanup_steps.push(CleanupStep::failed(step_name, code, &detail));
+                            cleanup_errors.push(cleanup_step_error(step_name, code, detail));
                         }
                         Err(err) => {
                             cleanup_failed = true;
@@ -4980,11 +4966,12 @@ impl Engine {
             }
         }
         let all_pending = journal.pending_operations()?;
-        let active_pending: BTreeSet<String> = all_pending
-            .iter()
-            .filter(|op| self.pending_operation_locked_on_stage(op))
-            .map(|op| op.op_id.clone())
-            .collect();
+        let mut active_pending: BTreeSet<String> = BTreeSet::new();
+        for op in &all_pending {
+            if self.pending_operation_locked_on_stage(op)? {
+                active_pending.insert(op.op_id.clone());
+            }
+        }
         let active_stages: BTreeSet<String> = all_pending
             .iter()
             .filter(|op| active_pending.contains(&op.op_id))
@@ -4996,18 +4983,17 @@ impl Engine {
             .collect();
         let process_ledger = ProcessLedger::new(self.roots.process_ledger_path());
         let idempotency_ledger = IdempotencyLedger::new(self.roots.idempotency_path());
-        let ledger_records = process_ledger.read_all();
+        // An unreadable ledger is not an empty one: stop before any sweep believes it is clean.
+        let ledger_records = process_ledger.read_all()?;
         let mut stages: BTreeSet<String> = pending.iter().map(|op| op.stage.clone()).collect();
         for stage in journal.known_stages()? {
             if !active_stages.contains(&stage) {
                 stages.insert(stage);
             }
         }
-        if let Ok(records) = &ledger_records {
-            for record in records {
-                if record.event == "started" && !active_stages.contains(&record.stage) {
-                    stages.insert(record.stage.clone());
-                }
+        for record in &ledger_records {
+            if record.event == "started" && !active_stages.contains(&record.stage) {
+                stages.insert(record.stage.clone());
             }
         }
         let recovery_owner = format!("recovery:{}", std::process::id());
@@ -5082,31 +5068,20 @@ impl Engine {
             held_locks.push((slot.clone(), stage_lock));
             held_locks.push((slot.clone(), workspace_lock));
         }
-        match &ledger_records {
-            Ok(records) => {
-                let sweep_records: Vec<_> = records
-                    .iter()
-                    .filter(|record| !skipped_stages.contains(&record.stage))
-                    .cloned()
-                    .collect();
-                let report = process_ledger.stop_live_records(
-                    &sweep_records,
-                    None,
-                    self.platform.probe.as_ref(),
-                    500,
-                )?;
-                if !report.remaining.is_empty() {
-                    return Err(error(
-                        ErrorCode::CleanupJobStopFailed,
-                        Phase::Restore,
-                        format!(
-                            "recovery global process sweep left processes alive: {:?}",
-                            report.remaining
-                        ),
-                    ));
-                }
-            }
-            Err(err) => return Err(err.clone()),
+        let sweep_records: Vec<_> = ledger_records
+            .iter()
+            .filter(|record| !skipped_stages.contains(&record.stage))
+            .cloned()
+            .collect();
+        let report = process_ledger.stop_live_records(
+            &sweep_records,
+            None,
+            self.platform.probe.as_ref(),
+            500,
+        )?;
+        if !report.remaining.is_empty() || !report.unverified.is_empty() {
+            let (code, detail) = report.failure("recovery sweep");
+            return Err(error(code, Phase::Restore, detail));
         }
         for stage in stages
             .iter()
@@ -6965,29 +6940,23 @@ impl Engine {
         let mut clean = true;
         // 1. stop jobs
         let ledger = ProcessLedger::new(self.roots.process_ledger_path());
+        // An unreadable ledger is not an empty ledger: refuse rather than report a clean stage.
         let stage_records: Vec<_> = ledger
-            .read_all()
-            .unwrap_or_default()
+            .read_all()?
             .into_iter()
             .filter(|record| record.stage == request.stage)
             .collect();
         let stop_result =
             ledger.stop_live_records(&stage_records, None, self.platform.probe.as_ref(), 500);
         match stop_result {
-            Ok(report) if report.remaining.is_empty() => steps.push(CleanupStep::ok("stop_jobs")),
+            Ok(report) if report.remaining.is_empty() && report.unverified.is_empty() => {
+                steps.push(CleanupStep::ok("stop_jobs"));
+            }
             Ok(report) => {
                 clean = false;
-                let message = format!("stage processes still alive: {:?}", report.remaining);
-                steps.push(CleanupStep::failed(
-                    "stop_jobs",
-                    ErrorCode::CleanupJobStopFailed,
-                    &message,
-                ));
-                cleanup_errors.push(error(
-                    ErrorCode::CleanupJobStopFailed,
-                    Phase::Cleanup,
-                    message,
-                ));
+                let (code, message) = report.failure("stage");
+                steps.push(CleanupStep::failed("stop_jobs", code, &message));
+                cleanup_errors.push(error(code, Phase::Cleanup, message));
             }
             Err(err) => {
                 if abort_on_durable_write(&err) {
@@ -7858,7 +7827,7 @@ impl Engine {
                 return Err(merge_release_error(terminal, release()));
             }
         };
-        let paths = RunPaths::new(run_root.clone());
+        let paths = RunPaths::new(run_root.clone(), self.roots.driver_cli.clone());
         let secrets = match resolve_secrets(&self.platform, &request.loaded) {
             Ok(secrets) => secrets,
             Err(err) => {
@@ -8220,7 +8189,7 @@ mod tests {
             "Stagefile.yaml",
         )
         .expect("manifest");
-        let paths = RunPaths::new(root.join("run"));
+        let paths = RunPaths::new(root.join("run"), root.join("driver-cli"));
         let identities =
             stage_core::redact::ObservedIdentities::new("consoleowner", "stageaccount")
                 .expect("identities");

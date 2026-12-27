@@ -299,6 +299,7 @@ or `declared` (manifest opt-in required).
 | `driver.not_found` / `driver.stale_ref` | product_failure | 1 | never | Target app/window/AX ref missing or stale after app/run change |
 | `driver.invalid_argument` | user_error | 2 | never | Malformed driver op/coordinate/timeout argument |
 | `driver.conflict` | environment_failure | 6 | never | Driver cannot proceed (e.g. permission sheet/system-owned modal or input conflict); no blind input |
+| `driver.protocol_unsupported` | harness_failure | 5 | never | Driver client and agent share no protocol version (no downgrade); update the CLI/client or the agent so their ranges overlap |
 | `harness.internal_error` / `.invariant_violation` / `.evidence_schema_invalid` / `.evidence_integrity_failed` / `.evidence_input_changed` / `.app_changed_mid_run` / `.evidence_redaction_failed` | harness_failure | 5 | never | Stage defect, R1–R8/ModeContract breach, invalid/tampered evidence, input/app drift mid-run, redaction failure |
 | `evidence.artifact_budget_exceeded` | harness_failure | — | never | Warning severity only; truncation marker, never changes exit/verdict |
 | `timeout.operation` / `timeout.test` | timeout | 98 | conditional/declared | Stage op deadline; test deadline only with explicit `retries.on` timeout |

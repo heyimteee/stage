@@ -3567,3 +3567,23 @@ fn persisted_inventory_is_loaded_on_restart_only_when_it_still_matches() {
     assert_eq!(h.inner().evidence_scan_count.load(Ordering::SeqCst), 1);
     assert_eq!(inventory_of(&h).bundles, 2);
 }
+
+#[test]
+fn an_unreadable_journal_is_not_an_unknown_stage() {
+    let h = start_harness("journal-unreadable-not-unknown");
+    let journal = h.roots.journal_path();
+    // Whatever the daemon holds open stays; the path is replaced so a fresh read cannot succeed.
+    if journal.is_file() {
+        std::fs::remove_file(&journal).unwrap();
+    }
+    std::fs::create_dir_all(&journal).unwrap();
+    let showed = call(
+        &h.socket,
+        json!({"op": "stages.show", "id": "show", "params": {"stage": "demo"}}),
+    );
+    assert_eq!(showed["ok"], false, "{showed}");
+    assert_ne!(
+        showed["errors"][0]["code"], "config.stage_not_found",
+        "an unreadable journal must not read as an unregistered stage: {showed}"
+    );
+}

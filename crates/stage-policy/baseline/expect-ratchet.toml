@@ -169,6 +169,11 @@ pattern = "expect-attribute"
 count = 1
 
 [[finding]]
+path = "crates/stage-sys/src/lib.rs"
+pattern = "expect-attribute"
+count = 1
+
+[[finding]]
 path = "crates/stage-testkit/tests/engine_contract.rs"
 pattern = "expect-attribute"
 count = 2

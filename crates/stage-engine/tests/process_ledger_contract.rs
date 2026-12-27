@@ -279,3 +279,84 @@ fn stop_live_owned_records_uses_provided_snapshot_without_reread() {
     drop(child.wait());
     let _ignored = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn start_identity_has_one_definition_the_platform_process_identity() {
+    let mut child = spawn_group_sleeper();
+    let pid = child.id();
+    let expected = stage_platform::process::ProcessIdentity::of(pid)
+        .map(|identity| identity.as_str().to_owned());
+    assert!(expected.is_some());
+    assert_eq!(SystemProcessProbe.start_identity(pid), expected);
+    drop(child.kill());
+    drop(child.wait());
+}
+
+/// Records written by the engine before `ProcessIdentity` carry `ps -o lstart=` text. They cannot
+/// be compared exactly, so they count as unknown: never adopted, never signalled.
+#[test]
+fn a_ledger_record_in_the_old_lstart_format_is_never_adopted_or_signalled() {
+    let root = temp_root("legacy");
+    let ledger = ProcessLedger::new(root.join("processes.jsonl"));
+    let mut child = spawn_group_sleeper();
+    let pid = child.id();
+    ledger
+        .append(&record(
+            pid,
+            pid,
+            Some(String::from("Thu Dec 26 10:00:00 2026")),
+            ProcessKind::Job,
+        ))
+        .unwrap();
+    assert!(ledger
+        .live_processes(&SystemProcessProbe)
+        .unwrap()
+        .is_empty());
+    let report = ledger
+        .stop_live(Some(ProcessKind::Job), &SystemProcessProbe, 150)
+        .unwrap();
+    assert!(report.stopped.is_empty(), "{report:?}");
+    assert!(alive(pid), "an unverifiable record must not be signalled");
+    drop(child.kill());
+    drop(child.wait());
+}
+
+/// A live pid with a current-format identity that no longer matches is a different process (pid
+/// reuse): it is not ours and not a verification failure.
+#[test]
+fn a_reused_pid_with_a_current_format_identity_is_dropped_not_unverified() {
+    let root = temp_root("reused");
+    let ledger = ProcessLedger::new(root.join("processes.jsonl"));
+    let mut child = spawn_group_sleeper();
+    let pid = child.id();
+    ledger
+        .append(&record(
+            pid,
+            pid,
+            Some(String::from("linux:other-boot:1")),
+            ProcessKind::Job,
+        ))
+        .unwrap();
+    let report = ledger
+        .stop_live(Some(ProcessKind::Job), &SystemProcessProbe, 150)
+        .unwrap();
+    assert!(report.unverified.is_empty(), "{report:?}");
+    assert!(report.stopped.is_empty() && report.remaining.is_empty());
+    assert!(alive(pid));
+    drop(child.kill());
+    drop(child.wait());
+}
+
+#[test]
+fn stop_report_names_unverified_pids_in_a_verification_failure() {
+    let report = stage_engine::supervisor::StopReport {
+        unverified: vec![7, 9],
+        ..Default::default()
+    };
+    let (code, message) = report.failure("job");
+    assert_eq!(
+        code,
+        stage_core::error::ErrorCode::CleanupVerificationFailed
+    );
+    assert!(message.contains('7') && message.contains('9'), "{message}");
+}

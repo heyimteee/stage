@@ -2,7 +2,6 @@
 
 pub mod engine;
 pub mod journal;
-mod line_reader;
 pub mod locks;
 pub mod platform;
 pub mod roots;

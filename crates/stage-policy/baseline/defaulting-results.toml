@@ -116,17 +116,17 @@ count = 1
 [[finding]]
 path = "crates/stage-engine/src/engine.rs"
 pattern = "if_let_ok_without_else"
-count = 6
+count = 3
 
 [[finding]]
 path = "crates/stage-engine/src/engine.rs"
 pattern = "ok_flatten"
-count = 6
+count = 3
 
 [[finding]]
 path = "crates/stage-engine/src/engine.rs"
 pattern = "unwrap_or_default"
-count = 2
+count = 1
 
 [[finding]]
 path = "crates/stage-engine/src/engine.rs"
@@ -176,7 +176,7 @@ count = 1
 [[finding]]
 path = "crates/stage-engine/src/platform.rs"
 pattern = "ok_try"
-count = 4
+count = 3
 
 [[finding]]
 path = "crates/stage-engine/src/platform.rs"
@@ -451,17 +451,12 @@ count = 1
 [[finding]]
 path = "crates/staged/src/ops/lifecycle.rs"
 pattern = "if_let_ok_without_else"
-count = 7
-
-[[finding]]
-path = "crates/staged/src/ops/lifecycle.rs"
-pattern = "ok_flatten"
-count = 3
+count = 5
 
 [[finding]]
 path = "crates/staged/src/ops/lifecycle.rs"
 pattern = "unwrap_or_default"
-count = 5
+count = 3
 
 [[finding]]
 path = "crates/staged/src/ops/mod.rs"

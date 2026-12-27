@@ -197,7 +197,8 @@ fn local_supervisor_bounds_head_and_tail_log_capture_with_truncation_marker() {
         argv: vec![script.to_string_lossy().into_owned()],
         cwd: Some(root.to_path_buf()),
         env: BTreeMap::new(),
-        timeout_ms: 10_000,
+        // A failure bound, not a pace: 12 MB through two pipelines is slow under 36 parallel runs.
+        timeout_ms: 300_000,
         kill_grace_ms: 100,
         stdout_path: stdout_path.clone(),
         stderr_path: stderr_path.clone(),

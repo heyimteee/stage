@@ -194,7 +194,7 @@ tests:
     write_script(
         &project,
         "tests/first.sh",
-        "#!/bin/sh\nset -eu\ntest \"$STAGE_TEST_NAME\" = first\ncase \"$STAGE_RUN_ID\" in run-*-*) ;; *) exit 9;; esac\ntest -n \"$STAGE_DRIVER\"\ntest -f \"$STAGE_DRIVER_TOKEN_FILE\"\ntest \"$LANG\" = en_US.UTF-8\ntest \"$TZ\" = UTC\necho \"first token=$API_TOKEN home=$HOME\"\nprintf 'first\\n' >> \"$STAGE_WORKSPACE/reports/order.txt\"\nprintf 'first output\\n' > \"$STAGE_WORKSPACE/reports/first.txt\"\n",
+        "#!/bin/sh\nset -eu\ntest \"$STAGE_TEST_NAME\" = first\ncase \"$STAGE_RUN_ID\" in run-*-*) ;; *) exit 9;; esac\ntest -n \"$STAGE_DRIVER\"\ntest -n \"$STAGE_DRIVER_TOKEN_FILE\"\ntest ! -e \"$STAGE_DRIVER_TOKEN_FILE\"\ntest \"$LANG\" = en_US.UTF-8\ntest \"$TZ\" = UTC\necho \"first token=$API_TOKEN home=$HOME\"\nprintf 'first\\n' >> \"$STAGE_WORKSPACE/reports/order.txt\"\nprintf 'first output\\n' > \"$STAGE_WORKSPACE/reports/first.txt\"\n",
     );
     write_script(
         &project,
@@ -1403,6 +1403,7 @@ fn workspace_copy_inside_project_excludes_all_stage_roots_without_recursing() {
         runtime_root: stage_dir.join("runtime"),
         evidence_root: stage_dir.join("evidence"),
         run_root_base: stage_dir.join("runs"),
+        driver_cli: stage_dir.join("bin/stage-driver"),
     };
     let yaml = r#"
 version: 1
@@ -2689,6 +2690,7 @@ fn workspace_source_inside_stage_owned_root_is_refused_without_recursive_copy() 
         runtime_root: root.join("runtime"),
         evidence_root: root.join("evidence"),
         run_root_base: root.join("runs"),
+        driver_cli: root.join("bin/stage-driver"),
     };
     let loaded = load_project(&project, &simple_yaml(""));
     write_script(&project, "tests/smoke.sh", SMOKE_PASS);
@@ -6902,4 +6904,119 @@ fn create_bundle_writer(
         })?;
     }
     stage_core::evidence_v2::BundleWriter::create(root, run_id, mode, run, redactor)
+}
+
+fn lifecycle_request(op: &str) -> stage_engine::engine::LifecycleRequest {
+    stage_engine::engine::LifecycleRequest {
+        op_id: op.to_owned(),
+        stage: String::from("demo"),
+        mode: ModeId::Twin,
+        owner: String::from("tester"),
+        idempotency_scope: None,
+        params_hash: String::from("hash"),
+        lease_ttl_secs: 60,
+    }
+}
+
+#[test]
+fn lifecycle_down_does_not_treat_an_unreadable_process_ledger_as_empty() {
+    use stage_core::lifecycle::StageState;
+    let root = temp_root("down-bad-ledger");
+    let platform = FakePlatform::new(1_790_008_000);
+    let roots = EngineRoots::under(&root);
+    let engine = Engine::new(roots.clone(), platform.bundle());
+    engine.lifecycle_up(&lifecycle_request("op-up")).unwrap();
+    // A ledger that cannot be read at all (here: a directory in its place).
+    if roots.process_ledger_path().exists() {
+        fs::remove_file(roots.process_ledger_path()).unwrap();
+    }
+    fs::create_dir(roots.process_ledger_path()).unwrap();
+    let down = engine.lifecycle_down(&lifecycle_request("op-down"));
+    assert!(
+        down.as_ref()
+            .map_or(true, |outcome| outcome.state != StageState::Down),
+        "an unreadable ledger must not end in a clean down: {down:?}"
+    );
+    stage_testkit::cleanup_temp_root(&root);
+}
+
+#[test]
+fn lifecycle_down_fails_verification_when_a_live_process_cannot_be_checked() {
+    use stage_core::lifecycle::StageState;
+    use stage_engine::supervisor::{ProcessKind, ProcessLedger, ProcessLedgerRecord};
+    let root = temp_root("down-unverified");
+    let platform = FakePlatform::new(1_790_008_000);
+    let roots = EngineRoots::under(&root);
+    let engine = Engine::new(roots.clone(), platform.bundle());
+    engine.lifecycle_up(&lifecycle_request("op-up")).unwrap();
+    let mut sleeper = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    ProcessLedger::new(roots.process_ledger_path())
+        .append(&ProcessLedgerRecord {
+            schema_version: 1,
+            ts_unix: 100,
+            event: String::from("started"),
+            kind: ProcessKind::Job,
+            pid: sleeper.id(),
+            pgid: sleeper.id(),
+            // The pre-`ProcessIdentity` format: not comparable, so the process is unverifiable.
+            start_identity: Some(String::from("Thu Dec 26 10:00:00 2026")),
+            argv_hash: String::from("sha256:test"),
+            owner_op: String::from("op-old"),
+            stage: String::from("demo"),
+            run_id: String::from("run-old"),
+            outcome: None,
+        })
+        .unwrap();
+    let down = engine.lifecycle_down(&lifecycle_request("op-down"));
+    let clean = down
+        .as_ref()
+        .is_ok_and(|outcome| outcome.state == StageState::Down);
+    let still_running = sleeper.try_wait().unwrap().is_none();
+    drop(sleeper.kill());
+    drop(sleeper.wait());
+    assert!(
+        still_running,
+        "an unverifiable process must not be signalled"
+    );
+    assert!(
+        !clean,
+        "reported clean with an unverifiable live process: {down:?}"
+    );
+    stage_testkit::cleanup_temp_root(&root);
+}
+
+#[test]
+fn recovery_does_not_treat_an_unprobeable_lock_as_proof_the_operation_is_inactive() {
+    use std::os::unix::fs::PermissionsExt;
+    let now = 1_790_006_300;
+    let (root, roots, loaded, plan, _counter, platform) =
+        crash_fixture("recovery-unprobeable", now);
+    let run_id = "run-20261220T165002Z-c1b2c3d4";
+    let hook = Arc::new(
+        |boundary: &str, _class: stage_core::durable::DurableWriteClass| {
+            if boundary == "journal.append_synced.phase.execute" {
+                stage_core::durable::inject_crash();
+            }
+        },
+    );
+    let engine = Engine::new(roots.clone(), platform.bundle()).with_durable_write_hook(hook);
+    let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        engine.run_test(&request(run_id, &loaded, plan, ModeId::Twin))
+    }));
+    assert!(crashed.is_err());
+    let lock = stage_engine::locks::StageLock::new(&roots.runtime_root, "demo").unwrap();
+    create_private_dir_all(lock.path().parent().unwrap());
+    fs::write(lock.path(), "").unwrap();
+    fs::set_permissions(lock.path(), fs::Permissions::from_mode(0o000)).unwrap();
+    let result = Engine::new(roots.clone(), platform.bundle()).recover(now + 1000, 600);
+    fs::set_permissions(lock.path(), fs::Permissions::from_mode(0o600)).unwrap();
+    // The probe failed, so whether the operation is live is unknown: nothing may be recovered.
+    assert!(
+        result.as_ref().is_err() || result.as_ref().unwrap().recovered_operations.is_empty(),
+        "recovered an operation whose liveness could not be probed: {result:?}"
+    );
+    stage_testkit::cleanup_temp_root(&root);
 }

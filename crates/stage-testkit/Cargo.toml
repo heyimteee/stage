@@ -13,6 +13,7 @@ workspace = true
 stage-core = { path = "../stage-core" }
 stage-engine = { path = "../stage-engine" }
 stage-platform = { path = "../stage-platform" }
+stage-driver = { path = "../stage-driver" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 

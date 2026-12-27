@@ -354,19 +354,9 @@ impl ProcessProbe for SystemProcessProbe {
     }
 
     fn start_identity(&self, pid: u32) -> Option<String> {
-        let output = std::process::Command::new("ps")
-            .args(["-o", "lstart=", "-p", &pid.to_string()])
-            .output()
-            .ok()?;
-        if !output.status.success() {
-            return None;
-        }
-        let text = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-        if text.is_empty() {
-            None
-        } else {
-            Some(text)
-        }
+        // One definition for every start-identity reader: `stage_platform::process`.
+        stage_platform::process::ProcessIdentity::of(pid)
+            .map(|identity| identity.as_str().to_owned())
     }
 }
 
