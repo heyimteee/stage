@@ -1101,7 +1101,9 @@ fn append_bytes_private_inner(path: &Path, bytes: &[u8], mode: u32) -> Result<()
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.mode(mode);
+        options
+            .mode(mode)
+            .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits());
     }
     crate::test_io::record_open();
     let mut file = options
@@ -1128,8 +1130,14 @@ pub fn sync_file(path: &Path) -> Result<(), StageError> {
 
 fn sync_file_inner(path: &Path) -> Result<(), StageError> {
     crate::test_io::record_open();
-    let file = OpenOptions::new()
-        .append(true)
+    let mut options = OpenOptions::new();
+    options.append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits());
+    }
+    let file = options
         .open(path)
         .map_err(|error| io_error("open file for sync", error))?;
     file.sync_all()
@@ -1418,6 +1426,26 @@ fn try_lock_exclusive_inner(path: &Path) -> Result<Option<LockGuard>, StageError
     }
 }
 
+/// Try to acquire an exclusive advisory lock, retrying with a bounded 10 ms back-off up to
+/// `budget`. Returns `Ok(None)` when the budget expires before the lock becomes available.
+pub fn lock_exclusive_timeout(
+    path: &Path,
+    budget: std::time::Duration,
+) -> Result<Option<LockGuard>, StageError> {
+    let deadline = std::time::Instant::now() + budget;
+    loop {
+        if let Some(guard) = try_lock_exclusive(path)? {
+            return Ok(Some(guard));
+        }
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return Ok(None);
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        std::thread::sleep(remaining.min(std::time::Duration::from_millis(10)));
+    }
+}
+
 /// Acquire a shared advisory lock on `path`, creating a private lock file if needed.
 pub fn lock_shared(path: &Path) -> Result<LockGuard, StageError> {
     durable::tag(
@@ -1475,6 +1503,17 @@ fn ensure_checked_private_dir_tree(path: &Path, expected_uid: u32) -> Result<(),
     create_private_dir_checked(path, expected_uid)
 }
 
+fn unsafe_lock_error(path: &Path, detail: &str) -> StageError {
+    io_error(
+        "verify lock file safety",
+        std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("unsafe lock path '{}': {detail}", path.display()),
+        ),
+    )
+    .with_details(serde_json::json!({"reason": "unsafe_lock"}))
+}
+
 fn open_lock_file_inner(path: &Path) -> Result<File, StageError> {
     let parent = path
         .parent()
@@ -1482,6 +1521,18 @@ fn open_lock_file_inner(path: &Path) -> Result<File, StageError> {
         .unwrap_or_else(|| Path::new("."));
     let expected_uid = crate::unix::current_uid()?;
     ensure_checked_private_dir_tree(parent, expected_uid)?;
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(unsafe_lock_error(
+                    path,
+                    "expected a regular non-symlink file",
+                ));
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(io_error("stat lock file", error)),
+    }
     let file_name = path
         .file_name()
         .filter(|name| !name.is_empty())
@@ -1564,13 +1615,19 @@ fn open_lock_file_inner(path: &Path) -> Result<File, StageError> {
                     }
                 }
             }
+            Err(nix::errno::Errno::ELOOP) => {
+                return Err(unsafe_lock_error(path, "lock path is a symlink"));
+            }
             Err(error) => return Err(io_error("open lock file", std::io::Error::from(error))),
         };
         let metadata = file
             .metadata()
             .map_err(|error| io_error("fstat lock file", error))?;
         let mode = metadata.permissions().mode() & 0o777;
-        if !metadata.file_type().is_file() || metadata.uid() != expected_uid || mode != 0o600 {
+        if !metadata.file_type().is_file() {
+            return Err(unsafe_lock_error(path, "expected a regular file"));
+        }
+        if metadata.uid() != expected_uid || mode != 0o600 {
             return Err(io_error(
                 "verify lock file ownership/mode",
                 std::io::Error::new(

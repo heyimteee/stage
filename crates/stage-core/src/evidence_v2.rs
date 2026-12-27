@@ -2984,6 +2984,22 @@ pub fn recover_staging(
     ensure_dir: &dyn Fn(&Path) -> Result<(), StageError>,
 ) -> Result<Vec<RecoveredStaging>, StageError> {
     let staging_root = evidence_root.join("staging");
+    match fs::symlink_metadata(&staging_root) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_dir() => {
+            return Err(StageError::new(
+                ErrorCode::HostIoError,
+                Phase::Report,
+                format!(
+                    "unsafe evidence control path '{}': expected a real directory",
+                    staging_root.display()
+                ),
+            )
+            .with_details(serde_json::json!({"reason": "unsafe_control_path"})));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(write_error(format!("stat staging directory: {error}"))),
+    }
     let entries = match fs::read_dir(&staging_root) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),

@@ -28,6 +28,69 @@ pub const RETENTION_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 pub const RETENTION_DOCTOR_BUNDLES: usize = 10;
 pub const RETENTION_STAGING_GRACE_SECS: u64 = 24 * 60 * 60;
 
+/// Evidence mutation lock file inside the evidence root.
+///
+/// Global acyclic lock order (docs/plan/areas/evidence-contract.md §4.4):
+/// stage/lease -> journal -> evidence -> events.
+/// Code holding this lock must never acquire an earlier lock, wait on daemon mutexes,
+/// recursively delete `.trash`, or emit events.
+pub const EVIDENCE_LOCK_FILE: &str = ".evidence.lock";
+pub const OPERATOR_LOCK_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
+
+fn unsafe_control_path_error(path: &Path, expected: &str) -> StageError {
+    io_error(format!(
+        "unsafe evidence control path '{}': expected a {expected}",
+        path.display()
+    ))
+    .with_details(json!({"reason": "unsafe_control_path"}))
+}
+
+/// `lstat` a control directory before `NotFound` or `ensure_private_dir`. Returns `Ok(false)` when
+/// absent, `Ok(true)` for a real non-symlink directory, and `unsafe_control_path` otherwise.
+fn check_control_dir_nofollow(path: &Path) -> Result<bool, StageError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_dir() => {
+            Err(unsafe_control_path_error(path, "non-symlink directory"))
+        }
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(io_error(format!(
+            "stat evidence control directory {}: {error}",
+            path.display()
+        ))),
+    }
+}
+
+/// `lstat` a control file before reading or writing. Returns `Ok(false)` when absent, `Ok(true)`
+/// for a real non-symlink regular file, and `unsafe_control_path` otherwise.
+fn check_control_file_nofollow(path: &Path) -> Result<bool, StageError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_file() => {
+            Err(unsafe_control_path_error(path, "non-symlink regular file"))
+        }
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(io_error(format!(
+            "stat evidence control file {}: {error}",
+            path.display()
+        ))),
+    }
+}
+
+/// Acquire the root-level evidence mutation lock with a bounded wait.
+fn evidence_lock(root: &Path, budget: std::time::Duration) -> Result<store::LockGuard, StageError> {
+    let lock_path = root.join(EVIDENCE_LOCK_FILE);
+    match store::lock_exclusive_timeout(&lock_path, budget)? {
+        Some(guard) => Ok(guard),
+        None => Err(StageError::new(
+            ErrorCode::DaemonBusy,
+            Phase::Report,
+            "evidence mutation lock is held by another operation",
+        )
+        .with_details(json!({"reason": "evidence_lock"}))),
+    }
+}
+
 fn query_error(message: impl Into<String>) -> StageError {
     StageError::new(ErrorCode::RequestInvalid, Phase::Parse, message.into())
 }
@@ -1385,6 +1448,9 @@ pub fn pins_path(root: &Path) -> PathBuf {
 
 pub fn load_pins(root: &Path) -> Result<PinsFile, StageError> {
     let path = pins_path(root);
+    if !check_control_file_nofollow(&path)? {
+        return Ok(PinsFile::default());
+    }
     let text = match fs::read_to_string(&path) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -1408,13 +1474,14 @@ pub fn load_pins(root: &Path) -> Result<PinsFile, StageError> {
 }
 
 fn write_pins(root: &Path, pins: &PinsFile) -> Result<(), StageError> {
+    let path = pins_path(root);
+    check_control_file_nofollow(&path)?;
     let mut sorted = pins.clone();
     sorted.pins.sort_by(|a, b| a.run_id.cmp(&b.run_id));
     sorted.pins.dedup_by(|a, b| a.run_id == b.run_id);
     let mut text = serde_json::to_string_pretty(&sorted)
         .map_err(|error| schema_error(format!("serialize pins.json: {error}")))?;
     text.push('\n');
-    let path = pins_path(root);
     store::write_atomic_private(&path, text.as_bytes(), 0o600)
 }
 
@@ -1445,7 +1512,9 @@ pub fn pin_evidence(
     if reason.trim().is_empty() {
         return Err(query_error("pin requires a non-empty --reason"));
     }
-    // Confirm the target exists (v2 or legacy readable bundle).
+    let _guard = evidence_lock(root, OPERATOR_LOCK_BUDGET)?;
+    // Confirm the target exists (v2 or legacy readable bundle) while holding the lock so a
+    // concurrent prune cannot delete it between resolve and pin write.
     let resolved = resolve_bundle(root, run_id)?;
     let canonical_id = match &resolved {
         ResolvedBundle::V2 { verified, .. } => verified.run_id.clone(),
@@ -1482,6 +1551,7 @@ pub fn pin_evidence(
 }
 
 pub fn unpin_evidence(root: &Path, run_id: &str) -> Result<Value, StageError> {
+    let _guard = evidence_lock(root, OPERATOR_LOCK_BUDGET)?;
     let mut pins = load_pins(root)?;
     let before = pins.pins.len();
     pins.pins.retain(|pin| pin.run_id != run_id);
@@ -1663,10 +1733,22 @@ fn composite_references_excluding(
 fn pending_cleanup_ids(root: &Path) -> Result<BTreeSet<String>, StageError> {
     let mut ids = BTreeSet::new();
     let dir = root.join("pending-cleanup");
+    if !check_control_dir_nofollow(&dir)? {
+        return Ok(ids);
+    }
     if let Some(entries) = read_dir_if_present(&dir)? {
         for entry in entries {
             let path = entry.path();
-            if !entry_is_file(&path)? {
+            let meta = fs::symlink_metadata(&path).map_err(|error| {
+                io_error(format!(
+                    "stat pending cleanup marker {}: {error}",
+                    path.display()
+                ))
+            })?;
+            if meta.file_type().is_symlink() {
+                return Err(unsafe_control_path_error(&path, "non-symlink regular file"));
+            }
+            if !meta.file_type().is_file() {
                 continue;
             }
             if let Some(stem) = path.file_stem().and_then(|value| value.to_str()) {
@@ -1900,29 +1982,25 @@ fn tombstone_path(root: &Path) -> PathBuf {
 
 fn append_tombstone(root: &Path, entry: &Value) -> Result<(), StageError> {
     let path = tombstone_path(root);
-    let mut next = match fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(error) => {
-            return Err(io_error(format!(
-                "read tombstone log {}: {error}",
-                path.display()
-            )))
-        }
-    };
-    next.push_str(
-        &serde_json::to_string(entry)
-            .map_err(|error| schema_error(format!("serialize prune tombstone: {error}")))?,
-    );
-    next.push('\n');
-    store::write_atomic_private(&path, next.as_bytes(), 0o600)
+    check_control_file_nofollow(&path)?;
+    let mut line = serde_json::to_string(entry)
+        .map_err(|error| schema_error(format!("serialize prune tombstone: {error}")))?;
+    line.push('\n');
+    store::append_bytes_private(&path, line.as_bytes(), 0o600)?;
+    store::sync_file(&path)
 }
 
-fn clean_trash(root: &Path) -> Result<usize, StageError> {
+/// Validate `.trash` and every entry inside it using `lstat` before any entry is deleted.
+/// Refuses the whole cleanup with `unsafe_control_path` if `.trash` or any child is a symlink
+/// or unexpected file type.
+fn collect_trash_entries_nofollow(root: &Path) -> Result<Vec<(PathBuf, bool)>, StageError> {
     let trash = root.join(".trash");
+    if !check_control_dir_nofollow(&trash)? {
+        return Ok(Vec::new());
+    }
     let entries = match fs::read_dir(&trash) {
         Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => {
             return Err(io_error(format!(
                 "read evidence trash {}: {error}",
@@ -1938,7 +2016,7 @@ fn clean_trash(root: &Path) -> Result<usize, StageError> {
         paths.push(entry.path());
     }
     paths.sort();
-    let mut cleaned = 0usize;
+    let mut validated = Vec::with_capacity(paths.len());
     for path in paths {
         let meta = fs::symlink_metadata(&path).map_err(|error| {
             io_error(format!(
@@ -1946,7 +2024,41 @@ fn clean_trash(root: &Path) -> Result<usize, StageError> {
                 path.display()
             ))
         })?;
-        if meta.is_dir() {
+        if meta.file_type().is_symlink()
+            || !(meta.file_type().is_dir() || meta.file_type().is_file())
+        {
+            return Err(unsafe_control_path_error(
+                &path,
+                "non-symlink directory or regular file",
+            ));
+        }
+        validated.push((path, meta.file_type().is_dir()));
+    }
+    Ok(validated)
+}
+
+/// Delete trash entries already validated by [`collect_trash_entries_nofollow`] or
+/// [`move_to_trash_nofollow`]. Call outside the evidence mutation lock (§4.4).
+fn delete_validated_trash_entries(entries: Vec<(PathBuf, bool)>) -> Result<usize, StageError> {
+    let mut cleaned = 0usize;
+    for (path, is_dir) in entries {
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(io_error(format!(
+                    "stat evidence trash entry {}: {error}",
+                    path.display()
+                )))
+            }
+        };
+        if meta.file_type().is_symlink() || meta.file_type().is_dir() != is_dir {
+            return Err(unsafe_control_path_error(
+                &path,
+                "non-symlink directory or regular file",
+            ));
+        }
+        if is_dir {
             store::remove_dir_all_if_exists(&path)?;
         } else {
             store::remove_file_if_exists(&path)?;
@@ -1970,8 +2082,12 @@ fn trash_name(kind: &str, id: &str) -> String {
     cleaned.trim_matches('.').chars().take(120).collect()
 }
 
-fn prune_one(root: &Path, candidate: &Candidate) -> Result<(), StageError> {
+fn move_to_trash_nofollow(
+    root: &Path,
+    candidate: &Candidate,
+) -> Result<(PathBuf, bool), StageError> {
     let trash_dir = root.join(".trash");
+    check_control_dir_nofollow(&trash_dir)?;
     store::ensure_private_dir(&trash_dir)?;
     let mut name = trash_name(&candidate.kind, &candidate.id);
     let mut target = trash_dir.join(&name);
@@ -1986,12 +2102,7 @@ fn prune_one(root: &Path, candidate: &Candidate) -> Result<(), StageError> {
         store::make_tree_writable(&candidate.path)?;
     }
     store::rename_file(&candidate.path, &target)?;
-    if was_dir {
-        store::remove_dir_all_if_exists(&target)?;
-    } else {
-        store::remove_file_if_exists(&target)?;
-    }
-    Ok(())
+    Ok((target, was_dir))
 }
 
 pub fn prune_evidence(
@@ -2028,6 +2139,21 @@ pub fn prune_evidence(
     }
     let mut effective_options = options.clone();
     effective_options.kind = Some(kind.to_owned());
+    let mut lock_guard = if options.dry_run {
+        None
+    } else {
+        check_control_dir_nofollow(root)?;
+        Some(evidence_lock(root, OPERATOR_LOCK_BUDGET)?)
+    };
+    let existing_trash = if options.dry_run {
+        Vec::new()
+    } else {
+        let trash = collect_trash_entries_nofollow(root)?;
+        check_control_file_nofollow(&tombstone_path(root))?;
+        check_control_dir_nofollow(&root.join("pending-cleanup"))?;
+        check_control_file_nofollow(&pins_path(root))?;
+        trash
+    };
     let mut pins = load_pins(root)?;
     let now_text = format_timestamp(now_unix);
     let pinned: BTreeSet<String> = pins
@@ -2211,8 +2337,8 @@ pub fn prune_evidence(
         .collect();
 
     let mut trash_cleaned = 0usize;
+    let mut trashed_targets: Vec<(PathBuf, bool)> = Vec::new();
     if !options.dry_run {
-        trash_cleaned = clean_trash(root)?;
         for (_, candidate, reason) in &selected {
             // Tombstone entry does not include paths or content.
             let tombstone = json!({
@@ -2229,13 +2355,17 @@ pub fn prune_evidence(
                 "ts_unix": now_unix,
             });
             append_tombstone(root, &tombstone)?;
-            prune_one(root, candidate)?;
+            trashed_targets.push(move_to_trash_nofollow(root, candidate)?);
         }
         // Remove expired pins and write control metadata.
         if !expired_pins.is_empty() {
             pins.pins.retain(|pin| !expired_pins.contains(&pin.run_id));
             write_pins(root, &pins)?;
         }
+        // Release the evidence mutation lock before recursively deleting `.trash` (§4.4).
+        drop(lock_guard.take());
+        trash_cleaned = delete_validated_trash_entries(existing_trash)?;
+        delete_validated_trash_entries(trashed_targets)?;
     }
     let policy_json = json!({
         "keep_completed": policy.keep_completed,
@@ -2333,6 +2463,18 @@ where
 
 pub fn prune_doctor_bundles(root: &Path, keep: usize) -> Result<usize, StageError> {
     let dir = root.join("doctor-bundles");
+    if !check_control_dir_nofollow(&dir)? {
+        return Ok(0);
+    }
+    let _guard = evidence_lock(root, OPERATOR_LOCK_BUDGET)?;
+    prune_doctor_bundles_unlocked(root, keep)
+}
+
+fn prune_doctor_bundles_unlocked(root: &Path, keep: usize) -> Result<usize, StageError> {
+    let dir = root.join("doctor-bundles");
+    if !check_control_dir_nofollow(&dir)? {
+        return Ok(0);
+    }
     let entries = match fs::read_dir(&dir) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
@@ -2376,14 +2518,13 @@ pub fn prune_doctor_bundles(root: &Path, keep: usize) -> Result<usize, StageErro
 /// expired pins and trim doctor bundles. Never touches config, SIP, sessions, labels or accounts.
 pub fn safe_user_scope_fixes(root: &Path, now_unix: u64) -> Result<Vec<Value>, StageError> {
     let mut fixes = Vec::new();
-    if !root.exists() {
+    let root_existed = check_control_dir_nofollow(root)?;
+    let guard = evidence_lock(root, OPERATOR_LOCK_BUDGET)?;
+    if !root_existed {
         store::ensure_private_dir(root)?;
         fixes.push(json!({"action": "ensure_evidence_root", "path": "evidence"}));
     }
-    let trash_cleaned = clean_trash(root)?;
-    if trash_cleaned > 0 {
-        fixes.push(json!({"action": "clean_evidence_trash", "count": trash_cleaned}));
-    }
+    let trash_entries = collect_trash_entries_nofollow(root)?;
     let mut pins = load_pins(root)?;
     let expired: Vec<String> = pins
         .pins
@@ -2401,9 +2542,15 @@ pub fn safe_user_scope_fixes(root: &Path, now_unix: u64) -> Result<Vec<Value>, S
         write_pins(root, &pins)?;
         fixes.push(json!({"action": "remove_expired_pins", "count": expired.len()}));
     }
-    let removed = prune_doctor_bundles(root, RETENTION_DOCTOR_BUNDLES)?;
+    let removed = prune_doctor_bundles_unlocked(root, RETENTION_DOCTOR_BUNDLES)?;
     if removed > 0 {
         fixes.push(json!({"action": "prune_doctor_bundles", "count": removed}));
+    }
+    // Release the evidence mutation lock before recursively deleting `.trash` (§4.4).
+    drop(guard);
+    let trash_cleaned = delete_validated_trash_entries(trash_entries)?;
+    if trash_cleaned > 0 {
+        fixes.push(json!({"action": "clean_evidence_trash", "count": trash_cleaned}));
     }
     Ok(fixes)
 }
