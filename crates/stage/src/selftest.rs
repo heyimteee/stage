@@ -64,7 +64,12 @@ fn selftest_machine_snapshot() -> std::result::Result<Value, StageError> {
     }))
 }
 
-fn selftest_verify_provision(stage: &str) -> std::result::Result<Value, StageError> {
+fn selftest_verify_provision(
+    config: Option<&std::path::Path>,
+    stage: &str,
+) -> std::result::Result<Value, StageError> {
+    #[cfg(not(target_os = "macos"))]
+    let _ = config;
     #[cfg(target_os = "macos")]
     {
         use stage_core::helper::HelperOp;
@@ -72,7 +77,7 @@ fn selftest_verify_provision(stage: &str) -> std::result::Result<Value, StageErr
         let roots = stage_engine::roots::EngineRoots::from_env();
         let clock: std::sync::Arc<dyn stage_engine::platform::Clock> =
             std::sync::Arc::new(stage_engine::platform::SystemClock);
-        let platform = stage_macos::MacPlatform::from_env(roots, clock)?;
+        let platform = stage_macos::MacPlatform::from_config_path(config, roots, clock)?;
         let run_root = platform.roots().run_root("selftest-verify")?;
         let ctx = stage_engine::platform::OpContext::new(
             "selftest-verify",
@@ -405,7 +410,7 @@ pub(crate) fn run_selftest(
         "mode": mode_text,
         "steps": [],
     });
-    let provision = match selftest_verify_provision(&stage_name) {
+    let provision = match selftest_verify_provision(cli.config.as_deref(), &stage_name) {
         Ok(value) => value,
         Err(error) => {
             partial["failed_step"] = json!("provision_verify");
