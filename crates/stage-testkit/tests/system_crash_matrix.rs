@@ -620,7 +620,7 @@ fn crash_matrix_covers_prune_tombstone_before_delete() {
     let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         durable::with_observer(
             Some(Arc::new(|boundary: &str, _class| {
-                if boundary == "store.write_atomic_private" {
+                if boundary == "store.sync_file" {
                     durable::inject_crash();
                 }
             })),
