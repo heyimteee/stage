@@ -499,7 +499,7 @@ fn every_planned_helper_argv_round_trips_through_real_helper_parser() {
             account: account.clone(),
             uid: 502,
             profile_hash: String::from("abc123"),
-            prelogin_disable_labels: vec![String::from("com.example.stage.prelogin")],
+            prelogin_disable_labels: vec![String::from("com.apple.mediaremoteagent")],
         },
         HelperOp::ResetHomeFromGolden {
             account: account.clone(),
@@ -1810,7 +1810,7 @@ fn every_op_rendered_actions_equal_executor_commands_and_approval_render() {
             account: account.clone(),
             uid,
             profile_hash: String::from("abc123"),
-            prelogin_disable_labels: vec![String::from("com.example.prelogin")],
+            prelogin_disable_labels: vec![String::from("com.apple.mediaremoteagent")],
         },
         HelperOp::ResetHomeFromGolden {
             account: account.clone(),
@@ -1899,7 +1899,7 @@ fn every_op_rendered_actions_equal_executor_commands_and_approval_render() {
             HelperOp::SeedGoldenHome { uid, .. } => {
                 assert_eq!(
                     plan.details.launchd_labels,
-                    vec![format!("gui/{uid}/com.example.prelogin")],
+                    vec![format!("gui/{uid}/com.apple.mediaremoteagent")],
                     "seed labels must render the executed uid domain"
                 );
             }
@@ -1950,6 +1950,29 @@ fn every_op_rendered_actions_equal_executor_commands_and_approval_render() {
             std::fs::write(
                 state_dir.join(format!("baseline-{uid}.json")),
                 serde_json::to_string_pretty(&record).expect("test fixture"),
+            )
+            .expect("test fixture");
+        }
+        if matches!(op, HelperOp::SeedGoldenHome { .. }) {
+            let trim = stage_core::security::trim_state::trim_dir(&state_dir);
+            stage_platform::store::create_private_dir_checked(
+                &trim,
+                stage_platform::unix::current_uid().expect("test fixture"),
+            )
+            .expect("test fixture");
+            let prov = stage_core::security::trim_state::ProvisioningRecord {
+                schema_version: stage_core::security::trim_state::PROVISIONING_SCHEMA_VERSION,
+                uid,
+                created_at: now,
+                seeded: false,
+                profile_hash: None,
+                twin_entries_sha256: None,
+            };
+            let prov_path = stage_core::security::trim_state::provisioning_path(&state_dir, uid);
+            stage_platform::store::write_atomic_private(
+                &prov_path,
+                serde_json::to_vec(&prov).expect("test fixture").as_slice(),
+                0o600,
             )
             .expect("test fixture");
         }

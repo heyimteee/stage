@@ -207,6 +207,10 @@ fn main() -> ExitCode {
                 error.downcast_ref::<stage_core::Error>()
             {
                 97
+            } else if let Some(stage_core::Error::Stage(stage_error)) =
+                error.downcast_ref::<stage_core::Error>()
+            {
+                stage_error.code.exit()
             } else if let Some(stage_core::Error::Timeout(_)) =
                 error.downcast_ref::<stage_core::Error>()
             {

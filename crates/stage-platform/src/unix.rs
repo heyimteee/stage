@@ -278,3 +278,123 @@ pub fn read_private_secret_file(
         )
     })
 }
+
+/// Verify an existing private directory without following symlinks (`O_DIRECTORY | O_NOFOLLOW`),
+/// confirming via `fstat` that it is owned by `owner` and has exact permission bits `exact_mode`.
+pub fn check_private_dir_exact_mode(
+    path: &std::path::Path,
+    owner: u32,
+    exact_mode: u32,
+) -> Result<(), StageError> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let flags = nix::fcntl::OFlag::O_RDONLY
+        | nix::fcntl::OFlag::O_DIRECTORY
+        | nix::fcntl::OFlag::O_CLOEXEC
+        | nix::fcntl::OFlag::O_NOFOLLOW;
+    let fd = nix::fcntl::open(path, flags, nix::sys::stat::Mode::empty()).map_err(|error| {
+        StageError::new(
+            ErrorCode::HostIoError,
+            Phase::Preflight,
+            format!(
+                "open private directory {} without following symlinks: {error}",
+                path.display()
+            ),
+        )
+    })?;
+    let file = std::fs::File::from(fd);
+    let metadata = file.metadata().map_err(|error| {
+        StageError::new(
+            ErrorCode::HostIoError,
+            Phase::Preflight,
+            format!("stat private directory {}: {error}", path.display()),
+        )
+    })?;
+    if !metadata.is_dir() {
+        return Err(StageError::new(
+            ErrorCode::HostIoError,
+            Phase::Preflight,
+            format!("{} is not a directory", path.display()),
+        ));
+    }
+    let mode = metadata.permissions().mode() & 0o777;
+    if metadata.uid() != owner || mode != exact_mode {
+        return Err(StageError::new(
+            ErrorCode::HostIoError,
+            Phase::Preflight,
+            format!(
+                "private directory {} must be owned by uid {owner} mode {exact_mode:04o} (found uid {} mode {mode:04o})",
+                path.display(),
+                metadata.uid()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Read a private state file opened without following symlinks (`O_NOFOLLOW`), confirming via
+/// `fstat` on the opened descriptor that it is a regular file owned by `owner` with exact mode
+/// `exact_mode`.
+pub fn read_private_file_exact_mode(
+    path: &std::path::Path,
+    owner: u32,
+    exact_mode: u32,
+) -> Result<String, StageError> {
+    use std::io::Read;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let flags =
+        nix::fcntl::OFlag::O_RDONLY | nix::fcntl::OFlag::O_CLOEXEC | nix::fcntl::OFlag::O_NOFOLLOW;
+    let fd = nix::fcntl::open(path, flags, nix::sys::stat::Mode::empty()).map_err(|error| {
+        StageError::new(
+            ErrorCode::HostIoError,
+            Phase::Preflight,
+            format!(
+                "open private file {} without following symlinks: {error}",
+                path.display()
+            ),
+        )
+    })?;
+    let mut file = std::fs::File::from(fd);
+    let metadata = file.metadata().map_err(|error| {
+        StageError::new(
+            ErrorCode::HostIoError,
+            Phase::Preflight,
+            format!("stat private file {}: {error}", path.display()),
+        )
+    })?;
+    if !metadata.file_type().is_file() {
+        return Err(StageError::new(
+            ErrorCode::HostIoError,
+            Phase::Preflight,
+            format!("private file {} must be a regular file", path.display()),
+        ));
+    }
+    let mode = metadata.permissions().mode() & 0o777;
+    if metadata.uid() != owner || mode != exact_mode {
+        return Err(StageError::new(
+            ErrorCode::HostIoError,
+            Phase::Preflight,
+            format!(
+                "private file {} must be owned by uid {owner} mode {exact_mode:04o} (found uid {} mode {mode:04o})",
+                path.display(),
+                metadata.uid()
+            ),
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).map_err(|error| {
+        StageError::new(
+            ErrorCode::HostIoError,
+            Phase::Preflight,
+            format!("read private file {}: {error}", path.display()),
+        )
+    })?;
+    String::from_utf8(bytes).map_err(|_| {
+        StageError::new(
+            ErrorCode::HostIoError,
+            Phase::Preflight,
+            format!("private file {} is not UTF-8", path.display()),
+        )
+    })
+}

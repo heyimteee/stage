@@ -708,6 +708,97 @@ fn write_baseline(path: &Path, record: &HelperBaselineRecord) -> Result<()> {
     Ok(())
 }
 
+/// Enforce the §0.21 `trim/` state fence on legacy baseline, seed, reset and remove operations.
+fn check_trim_fence(op: &HelperOp, state_dir: &Path) -> Result<()> {
+    let op_name = helper_op_kind(op);
+    match op {
+        HelperOp::SnapshotBaseline { .. }
+        | HelperOp::RestoreBaseline { .. }
+        | HelperOp::VerifyBaseline { .. } => {
+            stage_core::security::trim_state::ensure_legacy_baseline_allowed(state_dir, op_name)
+                .map_err(stage_failure)
+        }
+        HelperOp::SeedGoldenHome { .. }
+        | HelperOp::ResetHomeFromGolden { .. }
+        | HelperOp::RemoveStageAccount { .. } => {
+            stage_core::security::trim_state::ensure_no_pending_trim(state_dir, op_name)
+                .map_err(stage_failure)
+        }
+        _ => Ok(()),
+    }
+}
+
+fn write_provisioning_record(
+    state_dir: &Path,
+    record: &stage_core::security::trim_state::ProvisioningRecord,
+) -> Result<()> {
+    let owner = stage_platform::unix::current_uid().map_err(stage_failure)?;
+    let dir = stage_core::security::trim_state::trim_dir(state_dir);
+    stage_platform::store::create_private_dir_checked(state_dir, owner).map_err(stage_failure)?;
+    stage_platform::store::create_private_dir_checked(&dir, owner).map_err(stage_failure)?;
+    let path = stage_core::security::trim_state::provisioning_path(state_dir, record.uid);
+    let mut text = serde_json::to_string_pretty(record)?;
+    text.push('\n');
+    stage_platform::store::write_atomic_private(&path, text.as_bytes(), 0o600)
+        .map_err(stage_failure)?;
+    Ok(())
+}
+
+/// Validate `trim/provisioning-<uid>.json` (real root-owned 0700 `trim/`, regular non-symlink
+/// 0600 file, valid schema, `seeded == false`) and atomically consume the `seeded` flag before
+/// any `prepare-golden-home` or `launchctl disable` runs (bare-security contract §0.19).
+fn consume_provisioning_for_seed(
+    state_dir: &Path,
+    uid: u32,
+    profile_hash: &str,
+    labels: &[String],
+) -> Result<()> {
+    let owner = stage_platform::unix::current_uid().map_err(stage_failure)?;
+    let dir = stage_core::security::trim_state::trim_dir(state_dir);
+    stage_platform::unix::check_private_dir_exact_mode(&dir, owner, 0o700).map_err(|error| {
+        failure(
+            ErrorCode::LifecycleInvalidTransition,
+            format!(
+                "seed-golden-home refused: provisioning directory unavailable ({})",
+                error.message
+            ),
+        )
+    })?;
+    let path = stage_core::security::trim_state::provisioning_path(state_dir, uid);
+    let text = stage_platform::unix::read_private_file_exact_mode(&path, owner, 0o600).map_err(
+        |error| {
+            failure(
+                ErrorCode::LifecycleInvalidTransition,
+                format!(
+                    "seed-golden-home refused: provisioning record unavailable or insecure ({})",
+                    error.message
+                ),
+            )
+        },
+    )?;
+    let record = stage_core::security::trim_state::parse_provisioning_record(&text, uid)
+        .map_err(stage_failure)?;
+    if record.seeded {
+        return Err(failure(
+            ErrorCode::LifecycleInvalidTransition,
+            format!(
+                "seed-golden-home refused: stage uid {uid} is already seeded; remove-account and re-provision to re-arm"
+            ),
+        ));
+    }
+    let consumed = stage_core::security::trim_state::ProvisioningRecord {
+        schema_version: stage_core::security::trim_state::PROVISIONING_SCHEMA_VERSION,
+        uid: record.uid,
+        created_at: record.created_at,
+        seeded: true,
+        profile_hash: Some(profile_hash.to_owned()),
+        twin_entries_sha256: Some(
+            stage_core::security::trim_state::interim_twin_entries_sha256(labels),
+        ),
+    };
+    write_provisioning_record(state_dir, &consumed)
+}
+
 fn execute_run_as_uid_action(host: &dyn HelperHost, argv: &[String]) -> Result<CommandOutput> {
     if argv.len() < 9 || argv[2] != "--uid" || argv[4] != "--group" || argv[6] != "--" {
         return Err(refusal(format!(
@@ -780,6 +871,9 @@ fn execute_baseline_op(
         .ok_or_else(|| refusal("baseline helper plan missing its launchctl observation command"))?;
     match op {
         HelperOp::SnapshotBaseline { uid, .. } => {
+            let deny_disable = |_: &str, _: &str| false;
+            stage_core::security::trim_argv::validate_trim_argv(initial, *uid, &deny_disable)
+                .map_err(stage_failure)?;
             ensure_shell_free(std::slice::from_ref(initial))?;
             let outputs = execute_commands(host, std::slice::from_ref(initial))?;
             let raw = match outputs.first() {
@@ -813,6 +907,17 @@ fn execute_baseline_op(
         HelperOp::RestoreBaseline { uid, .. } => {
             let path = baseline_path(state_dir, *uid);
             let baseline = read_baseline(&path)?;
+            let allow_baseline = |domain: &str, label: &str| {
+                domain == "gui"
+                    && baseline
+                        .disabled_labels
+                        .iter()
+                        .any(|candidate| candidate == label)
+            };
+            for argv in commands {
+                stage_core::security::trim_argv::validate_trim_argv(argv, *uid, &allow_baseline)
+                    .map_err(stage_failure)?;
+            }
             ensure_shell_free(commands)?;
             let outputs = execute_commands(host, commands)?;
             let observed =
@@ -837,6 +942,9 @@ fn execute_baseline_op(
         HelperOp::VerifyBaseline { uid, .. } => {
             let path = baseline_path(state_dir, *uid);
             let baseline = read_baseline(&path)?;
+            let deny_disable = |_: &str, _: &str| false;
+            stage_core::security::trim_argv::validate_trim_argv(initial, *uid, &deny_disable)
+                .map_err(stage_failure)?;
             ensure_shell_free(std::slice::from_ref(initial))?;
             let outputs = execute_commands(host, std::slice::from_ref(initial))?;
             let observed =
@@ -1282,6 +1390,15 @@ fn execute_seed_golden_home(
     state_dir: &Path,
     fs: &dyn HomeResetFs,
 ) -> Result<Vec<String>> {
+    let HelperOp::SeedGoldenHome {
+        uid,
+        profile_hash,
+        prelogin_disable_labels,
+        ..
+    } = op
+    else {
+        return Err(refusal("not a seed-golden-home operation"));
+    };
     let expected = helper_actions_with_context(op, None, state_dir, None)?;
     if plan.details.commands != expected.commands {
         return Err(refusal(
@@ -1290,6 +1407,23 @@ fn execute_seed_golden_home(
     }
     let commands = &plan.details.commands;
     ensure_shell_free(commands)?;
+    let allow_seed = |domain: &str, label: &str| {
+        domain == "gui"
+            && prelogin_disable_labels.iter().any(|item| item == label)
+            && stage_core::apply::is_allowed_interim_seed_label(
+                stage_core::apply::LaunchdDomain::Gui,
+                label,
+            )
+    };
+    for argv in commands {
+        if argv.first().map(String::as_str) != Some(HELPER_INTERNAL_PROGRAM) {
+            stage_core::security::trim_argv::validate_trim_argv(argv, *uid, &allow_seed)
+                .map_err(stage_failure)?;
+        }
+    }
+    // Consume the root provisioning `seeded` flag atomically before preparing the golden home or
+    // emitting the first `launchctl disable` (§0.19).
+    consume_provisioning_for_seed(state_dir, *uid, profile_hash, prelogin_disable_labels)?;
     let mut outputs = Vec::new();
     for argv in commands {
         if argv.first().map(String::as_str) == Some(HELPER_INTERNAL_PROGRAM) {
@@ -1378,6 +1512,7 @@ fn execute_channel_op_locked(
     now_unix: u64,
     fs: &dyn HomeResetFs,
 ) -> Result<(Vec<String>, String)> {
+    check_trim_fence(op, state_dir)?;
     if matches!(
         op,
         HelperOp::SnapshotBaseline { .. }
@@ -1427,6 +1562,9 @@ pub fn execute_channel_op_with_fs(
 }
 
 fn core_error_response(error: stage_core::Error) -> HelperChannelResponse {
+    if let stage_core::Error::Stage(stage_error) = error {
+        return HelperChannelResponse::failure(stage_error.code, stage_error.message.clone());
+    }
     let message = error.to_string();
     let code = if message.contains("console user") {
         ErrorCode::PolicyConsoleUserTarget
@@ -1444,6 +1582,8 @@ fn preview_for_channel(
     host: &dyn HelperHost,
     now_unix: u64,
 ) -> std::result::Result<(HelperPlan, ConsoleIdentity), Box<HelperChannelResponse>> {
+    check_trim_fence(op, state_dir_for(config))
+        .map_err(|error| Box::new(failure_from_error(error)))?;
     let console = host
         .console()
         .map_err(|error| Box::new(failure_from_error(error)))?;
@@ -1461,6 +1601,9 @@ fn preview_for_channel(
                 String::from("print-disabled"),
                 format!("gui/{uid}"),
             ];
+            let deny_disable = |_: &str, _: &str| false;
+            stage_core::security::trim_argv::validate_trim_argv(&argv, *uid, &deny_disable)
+                .map_err(|error| Box::new(failure_from_error(stage_failure(error))))?;
             let output = host
                 .run(&argv, 5_000)
                 .map_err(|error| Box::new(failure_from_error(error)))?;
@@ -1687,6 +1830,34 @@ pub fn handle_channel_request(
             };
             if let Err(error) = post_verify_stage_target(&op, config, host, &console_before) {
                 return failure_from_error(error);
+            }
+            match &op {
+                HelperOp::CreateStageAccount { uid, .. } => {
+                    let record = stage_core::security::trim_state::ProvisioningRecord {
+                        schema_version:
+                            stage_core::security::trim_state::PROVISIONING_SCHEMA_VERSION,
+                        uid: *uid,
+                        created_at: now,
+                        seeded: false,
+                        profile_hash: None,
+                        twin_entries_sha256: None,
+                    };
+                    if let Err(error) = write_provisioning_record(state_dir_for(config), &record) {
+                        return failure_from_error(error);
+                    }
+                }
+                HelperOp::RemoveStageAccount { uid, .. } => {
+                    let path = stage_core::security::trim_state::provisioning_path(
+                        state_dir_for(config),
+                        *uid,
+                    );
+                    if let Err(error) =
+                        stage_platform::store::remove_file_if_exists(&path).map_err(stage_failure)
+                    {
+                        return failure_from_error(error);
+                    }
+                }
+                _ => {}
             }
             let console_after = match host.console() {
                 Ok(console) => console,
