@@ -94,10 +94,13 @@ pub fn redactor_for_config(cfg: &Config) -> std::result::Result<Redactor, StageE
             ))));
         }
     }
-    let mut hosts = vec![cfg.mac.vnc_host.clone()];
-    if let Some(host) = cfg.mac.ssh_host.as_ref() {
-        hosts.push(host.clone());
-    }
+    // An unset host (local v2 topology has an empty `vnc_host`) is not a hostname to scrub: an
+    // empty needle would match everywhere.
+    let hosts: Vec<String> = std::iter::once(&cfg.mac.vnc_host)
+        .chain(cfg.mac.ssh_host.as_ref())
+        .filter(|host| !host.trim().is_empty())
+        .cloned()
+        .collect();
     Ok(Redactor::new(homes, users)?
         .with_hostnames(hosts)
         .with_known_secrets(&secrets))

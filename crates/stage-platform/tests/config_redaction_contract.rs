@@ -256,3 +256,24 @@ fn a_missing_named_config_is_not_initialized_not_an_io_error() {
     );
     assert!(error.message.contains("absent.toml"), "{}", error.message);
 }
+
+#[test]
+fn local_topology_with_no_hostnames_scrubs_nothing_extra() -> Result<(), Box<dyn std::error::Error>>
+{
+    let root =
+        TempRoot(std::env::temp_dir().join(format!("stage-config-hosts-{}", std::process::id())));
+    fs::create_dir_all(&root.0)?;
+    let mut cfg = plain_config(
+        root.0.join("absent-secret").display().to_string(),
+        root.0.join("evidence").display().to_string(),
+    );
+    cfg.mac.ssh_host = None;
+    cfg.mac.vnc_host = String::new();
+    let text = "stage is ready on the local topology: 12 steps";
+    assert_eq!(redactor_for_config(&cfg)?.scrub_str(text), text);
+    // A configured host is still scrubbed.
+    cfg.mac.ssh_host = Some(String::from("lab-host"));
+    let scrubbed = redactor_for_config(&cfg)?.scrub_str("connect lab-host now");
+    assert!(!scrubbed.contains("lab-host"), "{scrubbed}");
+    Ok(())
+}
