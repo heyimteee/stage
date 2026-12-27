@@ -18,10 +18,11 @@ mod tests {
         SipPosture,
     };
     use stage_core::observe::{Observation, ObservationSource};
-    use stage_core::redact::Redactor;
+    use stage_core::redact::{LeakClass, LeakScanner, Redactor};
     use stage_platform::evidence_archive::{read_tar_gz, write_export_file, ExportOptions};
     use stage_platform::evidence_ops::{
-        pin_evidence, prune_evidence, safe_user_scope_fixes, PruneOptions,
+        pin_evidence, prune_doctor_bundles, prune_evidence, safe_user_scope_fixes, unpin_evidence,
+        PruneOptions,
     };
     use std::fs;
     use std::os::unix::fs::{symlink, DirBuilderExt, PermissionsExt};
@@ -81,6 +82,7 @@ mod tests {
         Redactor::for_single_user("local-user", "/tmp/local-home")
             .expect("redactor")
             .with_hostnames(vec![String::from("build-host-01")])
+            .with_known_secrets(&[String::from("cnry-known-secret-42")])
     }
 
     fn metadata(run_id: &str) -> stage_core::mode::ModeMetadata {
@@ -115,9 +117,48 @@ mod tests {
             .unwrap();
     }
 
-    /// A sealed Twin bundle whose fingerprint holds `HOST_KEY` and, when `visual` is given, one
-    /// screenshot with exactly those bytes.
+    struct BundleCustom<'a> {
+        visual: Option<&'a [u8]>,
+        log_line: &'a str,
+        artifact_rel: &'a str,
+        artifact_bytes: &'a [u8],
+        host_key: Observation<String>,
+    }
+
     fn make_bundle(root: &Path, run_id: &str, created: u64, visual: Option<&[u8]>) -> PathBuf {
+        make_bundle_custom(
+            root,
+            run_id,
+            created,
+            BundleCustom {
+                visual,
+                log_line: "plain log line\n",
+                artifact_rel: "reports/out.txt",
+                artifact_bytes: b"artifact body\n",
+                host_key: Observation::observed(
+                    String::from(HOST_KEY),
+                    ObservationSource::HostProbe,
+                    1_790_000_000,
+                ),
+            },
+        )
+    }
+
+    /// A sealed Twin bundle with caller-supplied log text, public artifact name/body, `host_key`
+    /// observation, and optional screenshot bytes.
+    fn make_bundle_custom(
+        root: &Path,
+        run_id: &str,
+        created: u64,
+        custom: BundleCustom<'_>,
+    ) -> PathBuf {
+        let BundleCustom {
+            visual,
+            log_line,
+            artifact_rel,
+            artifact_bytes,
+            host_key,
+        } = custom;
         let staging = stage_core::evidence_v2::staging_path(root, run_id);
         for dir in [
             staging.clone(),
@@ -152,18 +193,14 @@ mod tests {
                 backend: BackendIdentity::unknown(),
                 os: Observation::unprobed(),
                 display_identity: Value::String(String::from("virtual")),
-                host_key: Observation::observed(
-                    String::from(HOST_KEY),
-                    ObservationSource::HostProbe,
-                    1_790_000_000,
-                ),
+                host_key,
                 sip: Observation::unprobed(),
             },
         );
         writer.write_provenance(&provenance).unwrap();
         writer.write_fingerprint(&fingerprint).unwrap();
         writer
-            .write_text("logs/tests/smoke.stdout.log", "plain log line\n")
+            .write_text("logs/tests/smoke.stdout.log", log_line)
             .unwrap();
         let mut artifact_ids = Vec::new();
         if let Some(bytes) = visual {
@@ -179,15 +216,19 @@ mod tests {
                 .unwrap();
             artifact_ids.push(record.artifact_id);
         }
+        let artifact_name = artifact_rel
+            .rsplit('/')
+            .next()
+            .unwrap_or(artifact_rel);
         let public = writer
             .add_artifact(
                 Some("smoke"),
                 Some(1),
-                Some("reports/out.txt"),
-                "out.txt",
+                Some(artifact_rel),
+                artifact_name,
                 "text/plain",
                 ArtifactPrivacy::Public,
-                b"artifact body\n".as_slice(),
+                artifact_bytes,
                 ArtifactWriteOptions::default(),
             )
             .unwrap();
@@ -314,7 +355,67 @@ mod tests {
         );
     }
 
-    // Corpus #63 (lock file and pins.json).
+    #[test]
+    fn fix_and_prune_refuse_a_dangling_trash_symlink() {
+        let root = Tmp::new();
+        let missing = root.join("does-not-exist");
+        symlink(&missing, root.join(".trash")).unwrap();
+        let error = safe_user_scope_fixes(&root, NOW).unwrap_err();
+        assert_unsafe_control_path(&error);
+        assert!(
+            fs::symlink_metadata(root.join(".trash"))
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "dangling symlink stays untouched"
+        );
+        let options = PruneOptions {
+            dry_run: false,
+            ..PruneOptions::default()
+        };
+        let error = prune_evidence(&root, &options, NOW).unwrap_err();
+        assert_unsafe_control_path(&error);
+    }
+
+    #[test]
+    fn prune_doctor_bundles_refuses_a_symlinked_directory() {
+        let root = Tmp::new();
+        let outside = outside_with_canaries();
+        fs::write(outside.join("0001.stage-diag.tar.gz"), b"keep").unwrap();
+        symlink(&outside.path, root.join("doctor-bundles")).unwrap();
+        let error = prune_doctor_bundles(&root, 0).unwrap_err();
+        assert_unsafe_control_path(&error);
+        assert_canaries_intact(&outside);
+        assert_eq!(
+            fs::read(outside.join("0001.stage-diag.tar.gz")).unwrap(),
+            b"keep"
+        );
+    }
+
+    #[test]
+    fn recover_staging_refuses_a_symlinked_staging_root() {
+        let root = Tmp::new();
+        let outside = outside_with_canaries();
+        symlink(&outside.path, root.join("staging")).unwrap();
+        let error = stage_core::evidence_v2::recover_staging(&root, NOW, 1, &|dir| {
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(dir)
+                .map_err(|error| {
+                    StageError::new(
+                        ErrorCode::HostIoError,
+                        stage_core::error::Phase::Report,
+                        error.to_string(),
+                    )
+                })
+        })
+        .unwrap_err();
+        assert_unsafe_control_path(&error);
+        assert_canaries_intact(&outside);
+    }
+
+    // Corpus #63 (lock file, pins.json, tombstones.jsonl, pending-cleanup/).
     #[test]
     fn a_symlinked_lock_file_or_pins_file_is_never_written_through() {
         let root = Tmp::new();
@@ -339,6 +440,35 @@ mod tests {
             .expect_err("a symlinked pins.json must be refused");
         assert_unsafe_control_path(&error);
         assert_eq!(fs::read(outside.join("target")).unwrap(), b"");
+    }
+
+    #[test]
+    fn prune_refuses_symlinked_tombstones_or_pending_cleanup_dir() {
+        let root = Tmp::new();
+        let id = "run-20261114T100000Z-00000009";
+        let bundle = make_bundle(&root, id, NOW - 10_000, None);
+        let outside = outside_with_canaries();
+        let target_file = outside.join("tomb.jsonl");
+        fs::write(&target_file, b"untouched\n").unwrap();
+        symlink(&target_file, root.join("tombstones.jsonl")).unwrap();
+        let options = PruneOptions {
+            dry_run: false,
+            keep_completed: Some(1),
+            keep_failed: Some(1),
+            max_age_secs: Some(1),
+            ..PruneOptions::default()
+        };
+        let error = prune_evidence(&root, &options, NOW).unwrap_err();
+        assert_unsafe_control_path(&error);
+        assert_eq!(fs::read(&target_file).unwrap(), b"untouched\n");
+        assert!(bundle.exists());
+
+        fs::remove_file(root.join("tombstones.jsonl")).unwrap();
+        symlink(&outside.path, root.join("pending-cleanup")).unwrap();
+        let error = prune_evidence(&root, &options, NOW).unwrap_err();
+        assert_unsafe_control_path(&error);
+        assert_canaries_intact(&outside);
+        assert!(bundle.exists());
     }
 
     // Lock: another holder blocks every mutation within the operator budget (daemon.busy) and
@@ -416,6 +546,10 @@ mod tests {
         text.encode_utf16().flat_map(u16::to_le_bytes).collect()
     }
 
+    fn utf16be(text: &str) -> Vec<u8> {
+        text.encode_utf16().flat_map(u16::to_be_bytes).collect()
+    }
+
     fn export_visual(blob: &[u8]) -> (Tmp, PathBuf, Result<Value, StageError>) {
         let root = Tmp::new();
         let id = "run-20261220T100000Z-00000004";
@@ -454,12 +588,13 @@ mod tests {
     // thing between a literal identity and the archive.
     #[test]
     fn the_leak_gate_stops_identity_literals_in_raw_streams() {
-        let cases: [(&str, &[u8], &str); 5] = [
+        let cases: [(&str, &[u8], &str); 6] = [
             ("home_path", b"/tmp/local-home/secret", "/tmp/local-home"),
             ("account", b" local-user ", "local-user"),
             ("hostname", b"-build-host-01.", "build-host-01"),
             ("host_key", HOST_KEY.as_bytes(), HOST_KEY),
-            ("account", b"LOCAL-USER", "LOCAL-USER"),
+            ("account", b" LOCAL-USER ", "LOCAL-USER"),
+            ("known_secret", b"cnry-known-secret-42", "cnry-known-secret-42"),
         ];
         for (class, needle, shown) in cases {
             let (root, out, result) = export_visual(&blob_with(needle, 100, 4096));
@@ -473,6 +608,10 @@ mod tests {
                 .collect();
             assert!(leftovers.is_empty(), "no temp file is left behind");
         }
+        // Negative assertion: word-bounded matching must not trip when surrounded by ASCII word bytes.
+        let (_root, out, result) = export_visual(&blob_with(b"AAAAALOCAL-USERAAAAA", 100, 4096));
+        result.expect("word-embedded LOCAL-USER must not trip the gate");
+        assert!(out.exists());
     }
 
     #[test]
@@ -482,13 +621,42 @@ mod tests {
         let error = result.expect_err("a straddling needle must fail the gate");
         assert_gate_failure(&error, "home_path", "/tmp/local-home");
         assert!(!out.exists());
+
+        // Encoded literal (\uXXXX) straddling the 64 KiB boundary by more than raw UTF-8 length (15).
+        let escaped = b"\\u002f\\u0074\\u006d\\u0070\\u002f\\u006c\\u006f\\u0063\\u0061\\u006c\\u002d\\u0068\\u006f\\u006d\\u0065";
+        let (_root, out, result) = export_visual(&blob_with(escaped, 64 * 1024 - 45, 200_000));
+        let error = result.expect_err("a straddling \\uXXXX needle must fail the gate");
+        assert_gate_failure(&error, "home_path", "/tmp/local-home");
+        assert!(!out.exists());
+
+        // Word needle ending exactly at the 64 KiB boundary followed by delimiter -> MUST trip.
+        let (_root, out, result) = export_visual(&blob_with(b" local-user ", 64 * 1024 - 11, 200_000));
+        let error = result.expect_err("a word needle ending at chunk boundary + space must trip");
+        assert_gate_failure(&error, "account", "local-user");
+        assert!(!out.exists());
+
+        // Word needle ending exactly at the 64 KiB boundary followed by ASCII word byte -> MUST NOT trip.
+        let (_root, out, result) = export_visual(&blob_with(b" local-users", 64 * 1024 - 11, 200_000));
+        result.expect("a word needle ending at chunk boundary + 's' must not trip");
+        assert!(out.exists());
+
+        // Word needle ending at EOF -> MUST trip.
+        let at_eof = b" local-user";
+        let (_root, out, result) = export_visual(&blob_with(at_eof, 4096 - at_eof.len(), 4096));
+        let error = result.expect_err("a word needle at EOF must trip");
+        assert_gate_failure(&error, "account", "local-user");
+        assert!(!out.exists());
     }
 
     #[test]
     fn the_leak_gate_sees_utf16_and_percent_and_unicode_escaped_literals() {
-        let encoded: [Vec<u8>; 3] = [
+        let encoded: [Vec<u8>; 7] = [
             utf16le("/tmp/local-home/x"),
+            utf16be("/tmp/local-home/x"),
             b"%2Ftmp%2Flocal-home%2Fx".to_vec(),
+            b"%2ftmp%2flocal-home%2fx".to_vec(),
+            b"%2F%74%6D%70%2F%6C%6F%63%61%6C%2D%68%6F%6D%65".to_vec(),
+            b"%2f%74%6d%70%2f%6c%6f%63%61%6c%2d%68%6f%6d%65".to_vec(),
             b"\\u002f\\u0074\\u006d\\u0070\\u002f\\u006c\\u006f\\u0063\\u0061\\u006c\\u002d\\u0068\\u006f\\u006d\\u0065"
                 .to_vec(),
         ];
@@ -497,6 +665,244 @@ mod tests {
             let error = result.expect_err("an encoded literal must fail the gate");
             assert_gate_failure(&error, "home_path", "/tmp/local-home");
             assert!(!out.exists());
+        }
+    }
+
+    // Corpus #64: member-name leak gate catches unredacted name; sanitizer handles account name.
+    #[test]
+    fn the_leak_gate_stops_host_key_in_tar_member_name_and_sanitizes_account_names() {
+        let root = Tmp::new();
+        let id = "run-20261220T100000Z-00000005";
+        make_bundle_custom(
+            &root,
+            id,
+            1_790_000_000,
+            BundleCustom {
+                visual: None,
+                log_line: "plain log\n",
+                artifact_rel: &format!("reports/report-{HOST_KEY}.txt"),
+                artifact_bytes: b"clean body\n",
+                host_key: Observation::observed(
+                    String::from(HOST_KEY),
+                    ObservationSource::HostProbe,
+                    1_790_000_000,
+                ),
+            },
+        );
+        let out = root.join("member-leak.stage-export.tar.gz");
+        let options = ExportOptions {
+            include_artifacts: true,
+            ..ExportOptions::default()
+        };
+        let error = write_export_file(&root, id, &out, &options, &redactor(), 100)
+            .expect_err("host_key in tar member name must fail the gate");
+        assert_gate_failure(&error, "host_key", HOST_KEY);
+        assert_eq!(
+            error.details.get("entry").and_then(Value::as_str),
+            Some("<member-name>")
+        );
+        assert!(!out.exists());
+
+        let root2 = Tmp::new();
+        let id2 = "run-20261220T100000Z-00000006";
+        make_bundle_custom(
+            &root2,
+            id2,
+            1_790_000_000,
+            BundleCustom {
+                visual: None,
+                log_line: "plain log\n",
+                artifact_rel: "reports/report-local-user.txt",
+                artifact_bytes: b"clean body\n",
+                host_key: Observation::observed(
+                    String::from(HOST_KEY),
+                    ObservationSource::HostProbe,
+                    1_790_000_000,
+                ),
+            },
+        );
+        let out2 = root2.join("sanitized.stage-export.tar.gz");
+        write_export_file(&root2, id2, &out2, &options, &redactor(), 100).unwrap();
+        let entries = read_tar_gz(&out2).unwrap();
+        assert!(entries.iter().all(|(name, _)| !name.contains("local-user")));
+    }
+
+    #[test]
+    fn export_scrubs_host_key_from_non_fingerprint_text_entries() {
+        let root = Tmp::new();
+        let id = "run-20261220T100000Z-00000007";
+        let log = format!("host_id={HOST_KEY}\n");
+        let art = format!("artifact saw {HOST_KEY}\n");
+        make_bundle_custom(
+            &root,
+            id,
+            1_790_000_000,
+            BundleCustom {
+                visual: None,
+                log_line: &log,
+                artifact_rel: "reports/out.txt",
+                artifact_bytes: art.as_bytes(),
+                host_key: Observation::observed(
+                    String::from(HOST_KEY),
+                    ObservationSource::HostProbe,
+                    1_790_000_000,
+                ),
+            },
+        );
+        let out = root.join("scrubbed.stage-export.tar.gz");
+        let options = ExportOptions {
+            include_logs: true,
+            include_artifacts: true,
+            ..ExportOptions::default()
+        };
+        write_export_file(&root, id, &out, &options, &redactor(), 100).unwrap();
+        let entries = read_tar_gz(&out).unwrap();
+        for (name, bytes) in &entries {
+            assert!(
+                !String::from_utf8_lossy(bytes).contains(HOST_KEY),
+                "{name} leaked host_key"
+            );
+        }
+        assert!(entries.iter().any(|(name, _)| name.ends_with("smoke.stdout.log")));
+        assert!(entries.iter().any(|(name, _)| name.ends_with("reports/out.txt")));
+    }
+
+    #[test]
+    fn export_rejects_malformed_empty_or_whitespace_host_key() {
+        for bad_value in [
+            serde_json::json!({"state": "observed", "value": "", "source": "host_probe", "observed_at_unix": 1}),
+            serde_json::json!({"state": "observed", "value": "   ", "source": "host_probe", "observed_at_unix": 1}),
+            serde_json::json!({"state": "observed", "value": 123, "source": "host_probe", "observed_at_unix": 1}),
+            serde_json::json!({"state": "unknown_state"}),
+        ] {
+            let root = Tmp::new();
+            let id = "run-20261220T100000Z-00000008";
+            let bundle = make_bundle(&root, id, 1_790_000_000, None);
+            let fp_path = bundle.join("fingerprint.json");
+            let mut fp: Value = serde_json::from_slice(&fs::read(&fp_path).unwrap()).unwrap();
+            fp["extensions"]["host_key"] = bad_value.clone();
+            let updated = serde_json::to_vec_pretty(&fp).unwrap();
+            make_writable(&bundle);
+            fs::write(&fp_path, &updated).unwrap();
+            let integrity_path = bundle.join("integrity.json");
+            let mut integrity: Value =
+                serde_json::from_slice(&fs::read(&integrity_path).unwrap()).unwrap();
+            if let Some(files) = integrity["files"].as_array_mut() {
+                for entry in files {
+                    if entry["path"] == "fingerprint.json" {
+                        entry["bytes"] = serde_json::json!(updated.len());
+                        entry["sha256"] = serde_json::json!(stage_core::evidence_v2::sha256_hex(&updated));
+                    }
+                }
+            }
+            fs::write(&integrity_path, serde_json::to_vec_pretty(&integrity).unwrap()).unwrap();
+            let out = root.join("bad-hk.stage-export.tar.gz");
+            let error = write_export_file(&root, id, &out, &ExportOptions::default(), &redactor(), 100)
+                .expect_err(&format!("bad host_key {bad_value} must be rejected"));
+            assert_eq!(error.code, ErrorCode::HarnessEvidenceSchemaInvalid, "{error:?}");
+            assert!(!out.exists());
+        }
+    }
+
+    #[test]
+    fn byte_level_find_leak_handles_high_bytes_and_chunk_boundaries() {
+        let r = redactor();
+        assert_eq!(r.find_leak(b"\xc3\xa9local-user\xc3\xa9"), Some(LeakClass::Account));
+        assert_eq!(r.find_leak(b"AAAAALOCAL-USERAAAAA"), None);
+        assert_eq!(r.find_leak(b"LOCAL-USER"), Some(LeakClass::Account));
+        assert_eq!(r.find_leak(&utf16be("/tmp/local-home")), Some(LeakClass::HomePath));
+        assert_eq!(
+            r.find_leak_with_extra(HOST_KEY.as_bytes(), &[(LeakClass::HostKey, HOST_KEY)]),
+            Some(LeakClass::HostKey)
+        );
+        let mut scanner = LeakScanner::new(&r, &[(LeakClass::HostKey, HOST_KEY)]);
+        assert!(scanner.carry_len() >= 89);
+        assert_eq!(scanner.push(b"prefix local-user"), None);
+        assert_eq!(scanner.push(b" "), Some(LeakClass::Account));
+        scanner.reset();
+        assert_eq!(scanner.push(b"prefix local-user"), None);
+        assert_eq!(scanner.push(b"s"), None);
+        assert_eq!(scanner.finish(), None);
+        scanner.reset();
+        assert_eq!(scanner.push(b"prefix local-user"), None);
+        assert_eq!(scanner.finish(), Some(LeakClass::Account));
+    }
+
+    // Corpus #37-#38: concurrent pin/prune and concurrent prune/prune serialize under the lock.
+    #[test]
+    fn concurrent_pin_and_prune_never_corrupts_or_deletes_pinned_bundle() {
+        let root = Tmp::new();
+        let target_id = "run-20261114T100000Z-00000010";
+        let target_bundle = make_bundle(&root, target_id, NOW - 10_000, None);
+        for i in 11..16 {
+            let id = format!("run-20261114T100000Z-000000{i:02}");
+            make_bundle(&root, &id, NOW - 10_000, None);
+        }
+        // Pin first inside concurrent contention: two threads racing pin/unpin and prune.
+        let r1 = root.path.clone();
+        let r2 = root.path.clone();
+        let t_pin = std::thread::spawn(move || {
+            let res = pin_evidence(&r1, target_id, "keep-me", None, NOW);
+            match res {
+                Ok(_) => true,
+                Err(error) => {
+                    assert_eq!(error.code, ErrorCode::DaemonBusy, "{error:?}");
+                    false
+                }
+            }
+        });
+        let t_prune = std::thread::spawn(move || {
+            let options = PruneOptions {
+                dry_run: false,
+                keep_completed: Some(1),
+                keep_failed: Some(1),
+                max_age_secs: Some(1),
+                ..PruneOptions::default()
+            };
+            let res = prune_evidence(&r2, &options, NOW);
+            if let Err(error) = res {
+                assert_eq!(error.code, ErrorCode::DaemonBusy, "{error:?}");
+            }
+        });
+        let pinned = t_pin.join().unwrap();
+        t_prune.join().unwrap();
+        if pinned {
+            assert!(
+                target_bundle.exists(),
+                "a bundle whose pin succeeded must not be deleted by concurrent prune"
+            );
+            unpin_evidence(&root, target_id).unwrap();
+        }
+        // Now two concurrent prunes on the remaining expired bundles.
+        let r3 = root.path.clone();
+        let r4 = root.path.clone();
+        let run_prune = |p: PathBuf| {
+            std::thread::spawn(move || {
+                let options = PruneOptions {
+                    dry_run: false,
+                    keep_completed: Some(1),
+                    keep_failed: Some(1),
+                    max_age_secs: Some(1),
+                    ..PruneOptions::default()
+                };
+                if let Err(error) = prune_evidence(&p, &options, NOW) {
+                    assert_eq!(error.code, ErrorCode::DaemonBusy, "{error:?}");
+                }
+            })
+        };
+        let p1 = run_prune(r3);
+        let p2 = run_prune(r4);
+        p1.join().unwrap();
+        p2.join().unwrap();
+        if root.join("tombstones.jsonl").exists() {
+            let text = fs::read_to_string(root.join("tombstones.jsonl")).unwrap();
+            for line in text.lines() {
+                if !line.trim().is_empty() {
+                    let parsed: Value = serde_json::from_str(line)
+                        .expect("every tombstone line must be valid JSON");
+                    assert!(parsed.is_object());
+                }
+            }
         }
     }
 

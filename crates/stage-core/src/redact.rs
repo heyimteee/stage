@@ -457,6 +457,369 @@ fn contains_word(text: &str, word: &str) -> bool {
     false
 }
 
+/// ASCII-only word-byte predicate for the byte-level leak gate (§5.3): bytes `>= 0x80` count as
+/// non-word so the gate errs toward reporting.
+fn is_ascii_word_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
+fn is_rfc3986_unreserved(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~')
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Maximum byte length of `needle` under any encoding checked by the §5.3 leak gate: UTF-8,
+/// UTF-16LE/BE (2 bytes per UTF-16 code unit), percent-encoding (up to 3 bytes per UTF-8 byte),
+/// and `\uXXXX` escaping (6 bytes per UTF-16 code unit).
+pub fn encoded_literal_max_len(needle: &str) -> usize {
+    let utf8 = needle.len();
+    let utf16_units = needle.encode_utf16().count();
+    utf8.max(utf16_units.saturating_mul(2))
+        .max(utf8.saturating_mul(3))
+        .max(utf16_units.saturating_mul(6))
+}
+
+struct EncodedLiteral {
+    class: LeakClass,
+    utf8: Vec<u8>,
+    utf16_le: Vec<u8>,
+    utf16_be: Vec<u8>,
+    chars: Vec<(Option<u8>, Vec<u16>)>,
+}
+
+impl EncodedLiteral {
+    fn new(class: LeakClass, needle: &str) -> Self {
+        let mut utf16_buf = [0u16; 2];
+        let chars = needle
+            .chars()
+            .map(|ch| {
+                let ascii = if ch.is_ascii() { Some(ch as u8) } else { None };
+                let units = ch.encode_utf16(&mut utf16_buf).to_vec();
+                (ascii, units)
+            })
+            .collect();
+        let utf16_le = needle
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let utf16_be = needle
+            .encode_utf16()
+            .flat_map(u16::to_be_bytes)
+            .collect();
+        Self {
+            class,
+            utf8: needle.as_bytes().to_vec(),
+            utf16_le,
+            utf16_be,
+            chars,
+        }
+    }
+
+    fn matches_percent_at(&self, hay: &[u8], start: usize) -> Option<usize> {
+        let mut pos = start;
+        for &byte in &self.utf8 {
+            if pos >= hay.len() {
+                return None;
+            }
+            if is_rfc3986_unreserved(byte) && hay[pos] == byte {
+                pos += 1;
+                continue;
+            }
+            if hay[pos] == b'%' && pos + 2 < hay.len() {
+                let hi = hex_nibble(hay[pos + 1])?;
+                let lo = hex_nibble(hay[pos + 2])?;
+                if (hi << 4) | lo == byte {
+                    pos += 3;
+                    continue;
+                }
+            }
+            return None;
+        }
+        Some(pos)
+    }
+
+    fn matches_unicode_escape_at(&self, hay: &[u8], start: usize) -> Option<usize> {
+        let mut pos = start;
+        for (ascii, units) in &self.chars {
+            if pos >= hay.len() {
+                return None;
+            }
+            if let Some(byte) = ascii {
+                if hay[pos] == *byte {
+                    pos += 1;
+                    continue;
+                }
+            }
+            for &unit in units {
+                if pos + 6 > hay.len() || hay[pos] != b'\\' || hay[pos + 1] != b'u' {
+                    return None;
+                }
+                let h0 = u16::from(hex_nibble(hay[pos + 2])?);
+                let h1 = u16::from(hex_nibble(hay[pos + 3])?);
+                let h2 = u16::from(hex_nibble(hay[pos + 4])?);
+                let h3 = u16::from(hex_nibble(hay[pos + 5])?);
+                let decoded = (h0 << 12) | (h1 << 8) | (h2 << 4) | h3;
+                if decoded != unit {
+                    return None;
+                }
+                pos += 6;
+            }
+        }
+        Some(pos)
+    }
+
+    fn found_in(&self, hay: &[u8], min_end: usize) -> bool {
+        let first_utf8 = match self.utf8.first().copied() {
+            Some(byte) => byte,
+            None => return false,
+        };
+        let first_le = self.utf16_le.first().copied();
+        let first_be = self.utf16_be.first().copied();
+        let first_unreserved = is_rfc3986_unreserved(first_utf8);
+        let first_ascii = self.chars.first().and_then(|(ascii, _)| *ascii);
+        for start in 0..hay.len() {
+            let byte = hay[start];
+            if byte == first_utf8
+                && start + self.utf8.len() <= hay.len()
+                && start + self.utf8.len() >= min_end
+                && hay[start..start + self.utf8.len()] == self.utf8[..]
+            {
+                return true;
+            }
+            if first_le == Some(byte)
+                && start + self.utf16_le.len() <= hay.len()
+                && start + self.utf16_le.len() >= min_end
+                && hay[start..start + self.utf16_le.len()] == self.utf16_le[..]
+            {
+                return true;
+            }
+            if first_be == Some(byte)
+                && start + self.utf16_be.len() <= hay.len()
+                && start + self.utf16_be.len() >= min_end
+                && hay[start..start + self.utf16_be.len()] == self.utf16_be[..]
+            {
+                return true;
+            }
+            if byte == b'%' || (first_unreserved && byte == first_utf8) {
+                if let Some(end) = self.matches_percent_at(hay, start) {
+                    if end >= min_end {
+                        return true;
+                    }
+                }
+            }
+            if byte == b'\\' || first_ascii == Some(byte) {
+                if let Some(end) = self.matches_unicode_escape_at(hay, start) {
+                    if end >= min_end {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+}
+
+fn contains_word_bytes(
+    hay: &[u8],
+    word: &[u8],
+    carry_len: usize,
+    has_prev: bool,
+    is_final: bool,
+) -> bool {
+    let (Some(&first), Some(&last)) = (word.first(), word.last()) else {
+        return false;
+    };
+    if hay.len() < word.len() {
+        return false;
+    }
+    let first_is_word = is_ascii_word_byte(first);
+    let last_is_word = is_ascii_word_byte(last);
+    let limit = hay.len() - word.len();
+    for start in 0..=limit {
+        let end = start + word.len();
+        // Matches ending strictly before `carry_len` were already judged with their full
+        // right-hand boundary byte on the previous chunk.
+        if end < carry_len {
+            continue;
+        }
+        // Matches touching the end of a non-final chunk are deferred until the next chunk or EOF
+        // so the right-hand boundary byte is known.
+        if !is_final && end == hay.len() {
+            continue;
+        }
+        if !hay[start..end].eq_ignore_ascii_case(word) {
+            continue;
+        }
+        let prev_is_word = if start > 0 {
+            is_ascii_word_byte(hay[start - 1])
+        } else if has_prev {
+            continue;
+        } else {
+            false
+        };
+        if prev_is_word == first_is_word {
+            continue;
+        }
+        let next_is_word = if end < hay.len() {
+            is_ascii_word_byte(hay[end])
+        } else {
+            false
+        };
+        if next_is_word == last_is_word {
+            continue;
+        }
+        return true;
+    }
+    false
+}
+
+/// Chunk-independent streaming leak scanner implementing the §5.3 output gate.
+///
+/// Retains an overlap carry of `max(max_encoded_literal_len - 1, max_word_len + 1)` bytes
+/// between chunks so encoded literals and word-bounded needles straddling chunk cuts are judged
+/// identically to whole-entry scanning. Call [`LeakScanner::reset`] between archive entries.
+pub struct LeakScanner {
+    literals: Vec<EncodedLiteral>,
+    words: Vec<(LeakClass, Vec<u8>)>,
+    carry_cap: usize,
+    carry: Vec<u8>,
+    has_prev: bool,
+}
+
+impl LeakScanner {
+    pub fn new(redactor: &Redactor, extra_literals: &[(LeakClass, &str)]) -> Self {
+        let mut literals = Vec::new();
+        let mut max_encoded_literal = 0usize;
+        for (class, needle) in redactor
+            .leak_literals()
+            .into_iter()
+            .chain(extra_literals.iter().copied())
+        {
+            if needle.is_empty() {
+                continue;
+            }
+            max_encoded_literal = max_encoded_literal.max(encoded_literal_max_len(needle));
+            literals.push(EncodedLiteral::new(class, needle));
+        }
+        let mut words = Vec::new();
+        let mut max_word = 0usize;
+        for user in &redactor.users {
+            if !user.is_empty() {
+                max_word = max_word.max(user.len());
+                words.push((LeakClass::Account, user.as_bytes().to_vec()));
+            }
+        }
+        for host in &redactor.hosts {
+            if !host.is_empty() {
+                max_word = max_word.max(host.len());
+                words.push((LeakClass::Hostname, host.as_bytes().to_vec()));
+            }
+        }
+        let literal_carry = max_encoded_literal.saturating_sub(1);
+        let word_carry = if max_word > 0 {
+            max_word.saturating_add(1)
+        } else {
+            0
+        };
+        let carry_cap = literal_carry.max(word_carry);
+        Self {
+            literals,
+            words,
+            carry_cap,
+            carry: Vec::with_capacity(carry_cap),
+            has_prev: false,
+        }
+    }
+
+    pub fn carry_len(&self) -> usize {
+        self.carry_cap
+    }
+
+    pub fn has_needles(&self) -> bool {
+        !self.literals.is_empty() || !self.words.is_empty()
+    }
+
+    pub fn reset(&mut self) {
+        self.carry.clear();
+        self.has_prev = false;
+    }
+
+    pub fn push(&mut self, chunk: &[u8]) -> Option<LeakClass> {
+        if chunk.is_empty() {
+            return None;
+        }
+        let prior_len = self.carry.len();
+        let prior_has_prev = self.has_prev;
+        let combined: Vec<u8>;
+        let hay: &[u8] = if prior_len == 0 {
+            chunk
+        } else {
+            let mut buf = Vec::with_capacity(prior_len + chunk.len());
+            buf.extend_from_slice(&self.carry);
+            buf.extend_from_slice(chunk);
+            combined = buf;
+            &combined
+        };
+        if let Some(class) = self.scan(hay, prior_len, prior_has_prev, false) {
+            return Some(class);
+        }
+        if self.carry_cap > 0 {
+            if hay.len() > self.carry_cap {
+                let start = hay.len() - self.carry_cap;
+                let tail = hay[start..].to_vec();
+                self.carry = tail;
+                self.has_prev = true;
+            } else {
+                self.carry = hay.to_vec();
+                self.has_prev = prior_has_prev;
+            }
+        }
+        None
+    }
+
+    pub fn finish(&mut self) -> Option<LeakClass> {
+        if self.carry.is_empty() {
+            return None;
+        }
+        let prior_len = self.carry.len();
+        let prior_has_prev = self.has_prev;
+        let found = self.scan(&self.carry, prior_len, prior_has_prev, true);
+        self.reset();
+        found
+    }
+
+    fn scan(
+        &self,
+        hay: &[u8],
+        carry_len: usize,
+        has_prev: bool,
+        is_final: bool,
+    ) -> Option<LeakClass> {
+        if !is_final {
+            let min_end = carry_len.saturating_add(1);
+            for literal in &self.literals {
+                if literal.found_in(hay, min_end) {
+                    return Some(literal.class);
+                }
+            }
+        }
+        for (class, word) in &self.words {
+            if contains_word_bytes(hay, word, carry_len, has_prev, is_final) {
+                return Some(*class);
+            }
+        }
+        None
+    }
+}
+
 fn sensitive_key(key: &str) -> bool {
     let lower = key.to_ascii_lowercase();
     // Schema/provenance metadata containers list secret *names* or cleanup flags, not values.
@@ -1045,7 +1408,42 @@ impl Redactor {
         None
     }
 
-    /// Longest needle of the whole leak gate (literals, account names, hostnames), in bytes.
+    /// Byte-level §5.3 leak gate over a complete slice: checks encoded literal needles
+    /// (`known_secrets`, `home_paths`) and ASCII-case-insensitive word-bounded needles (`users`,
+    /// `hosts`) with bytes `>= 0x80` treated as non-word.
+    pub fn find_leak(&self, bytes: &[u8]) -> Option<LeakClass> {
+        self.find_leak_with_extra(bytes, &[])
+    }
+
+    /// Like [`Redactor::find_leak`], plus caller-supplied extra literal needles (for example,
+    /// `LeakClass::HostKey`).
+    pub fn find_leak_with_extra(
+        &self,
+        bytes: &[u8],
+        extra_literals: &[(LeakClass, &str)],
+    ) -> Option<LeakClass> {
+        let scanner = LeakScanner::new(self, extra_literals);
+        for literal in &scanner.literals {
+            if literal.found_in(bytes, 1) {
+                return Some(literal.class);
+            }
+        }
+        for (class, word) in &scanner.words {
+            if contains_word_bytes(bytes, word, 0, false, true) {
+                return Some(*class);
+            }
+        }
+        None
+    }
+
+    /// Minimum carry overlap in bytes required by chunked §5.3 leak scanning:
+    /// `max(max_encoded_literal_len - 1, max_word_len + 1)`.
+    pub fn leak_carry_len(&self, extra_literals: &[(LeakClass, &str)]) -> usize {
+        LeakScanner::new(self, extra_literals).carry_len()
+    }
+
+    /// Longest needle of the whole leak gate (literals, account names, hostnames), in raw UTF-8
+    /// bytes. For chunk-overlap sizing use [`Redactor::leak_carry_len`].
     pub fn max_leak_needle_len(&self) -> usize {
         self.leak_literals()
             .iter()

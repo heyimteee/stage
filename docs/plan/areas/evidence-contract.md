@@ -241,8 +241,8 @@ names or raw tool output.
   (`reason:"end_unprobed"`) because Bare's safety claim depends on it. For Shadow/Twin an unprobed
   end is recorded as `null` + a `degraded[]` entry.
 - `changed_mid_run:true` → error `host.sip_posture_changed` (exit 6), result `error`, cleanup
-  proceeds. `raw_status_sha256` hashes the normalized probe output (Area 09 §4.5: raw `csrutil`
-  text is never stored).
+  proceeds. `raw_status_sha256` hashes the normalized probe output (Area 09 §4.5: raw SIP status
+  probe output is never stored).
 - `host_key` stays an opaque locally generated id (`stage-macos/src/probe.rs:305`); it is a
   **local-only** field. Exports replace `extensions.host_key` in `fingerprint.json` with
   `{"state":"unprobed"}` (an exported bundle has no installation id, and an importer never reads a
@@ -251,7 +251,12 @@ names or raw tool output.
   `host_key` (§5.3). The replacement happens in the single export transform both passes of the
   two-pass export run, so the measured hash and the written bytes agree. An `observed` host key
   without a string value, or an unknown observation state, fails the export
-  (`harness.evidence_schema_invalid`): an unknown shape is never exported as "no host key".
+  (`harness.evidence_schema_invalid`, including an empty or whitespace-only observed value): an
+  unknown shape is never exported as "no host key". Doctor bundles (§6.4) never carry
+  `fingerprint.json` or raw bundle files; they hold only `doctor.json`, `manifest.json`,
+  `redaction.json`, a bounded redacted log tail, and `evidence-state.json` counts. If a caller
+  supplies a `host_key` needle when producing a doctor bundle, the §5.3 leak gate checks for it as
+  well.
 - Shadow consent: `consent_present`, `consent_chars_bucket`, `consent_sha256` salted with
   `run_id`; never the prose (Area 09 §4.5, Decision 2). The Twin v2 bundle has none of these.
 - Fingerprint equality across modes is *not* required; structure and file names are.
@@ -322,18 +327,23 @@ list) so a caller can assert equality.
 
 ### 4.5 Trash and crash safety
 **No-follow rule (all control paths).** Before reading, listing, deleting or writing any of
-`.trash`, `.trash-orphans`, `pins.json`, `tombstones.jsonl`, `pending-cleanup/`,
-`evidence-failures/`, `.evidence.lock`, the code `lstat`s it: a symlink, or an entry of the wrong
-type, is `host.io_error` (`reason:"unsafe_control_path"`) and **nothing under it is read or
-deleted**. `clean_trash` (`evidence_ops.rs:1921-1955`) today does `read_dir(root/.trash)` and
-`remove_dir_all` on each entry with no lstat, so a `.trash -> /some/dir` symlink makes
-`doctor --fix` and prune delete the contents of an arbitrary directory; the entries are also
-removed via `store::remove_dir_all_if_exists` (`store.rs:1298-1302`), which calls
-`make_tree_writable` (chmod) on the target first. Fix (S1, shipped): `lstat` `.trash`; validate
-**every** entry before deleting any; one symlink entry refuses the whole cleanup
-(`unsafe_control_path`, the entry stays in place, nothing is deleted, nothing is chmodded). A
-race between the `lstat` pass and the delete needs a same-uid attacker inside the 0700 root; the
-`openat`-relative delete that would close it is a recorded follow-up (R11), not a #11 blocker.
+`.trash`, `.trash-orphans`, `doctor-bundles/`, `staging/` (root directory itself), `pins.json`,
+`tombstones.jsonl`, `pending-cleanup/`, `evidence-failures/`, `.evidence.lock`, the code `lstat`s
+it: a symlink (including a dangling symlink), or an entry of the wrong type, is `host.io_error`
+(`reason:"unsafe_control_path"`) and **nothing under it is read or deleted**. `clean_trash`
+(`evidence_ops.rs:1921-1955`) today does `read_dir(root/.trash)` and `remove_dir_all` on each entry
+with no lstat, so a `.trash -> /some/dir` symlink makes `doctor --fix` and prune delete the
+contents of an arbitrary directory; the entries are also removed via
+`store::remove_dir_all_if_exists` (`store.rs:1298-1302`), which calls `make_tree_writable` (chmod)
+on the target first. Likewise `prune_doctor_bundles` (`evidence_ops.rs:2335,2407`) calls `read_dir`
+on `doctor-bundles/` without an `lstat` check on the root directory, and `recover_staging`
+(`evidence_v2.rs:2986`) calls `read_dir` on `staging/` without an `lstat` check on the root
+directory. Fix (S1): `lstat` `.trash`, `doctor-bundles/`, `staging/`, `tombstones.jsonl`, and
+`pending-cleanup/` before `NotFound` or `ensure_private_dir`; for `.trash`, validate **every**
+entry before deleting any; one symlink entry refuses the whole cleanup (`unsafe_control_path`, the
+entry stays in place, nothing is deleted, nothing is chmodded). A race between the `lstat` pass and
+the delete needs a same-uid attacker inside the 0700 root; the `openat`-relative delete that would
+close it is a recorded follow-up (R11), not a #11 blocker.
 Prune sequence per entry, inside the lock (intent+rename only; deletion outside, §4.4): (1) append the tombstone **intent** line
 `{type:"evidence.pruning", id, kind, bytes, reason, ts}` to `tombstones.jsonl` (fsync);
 (2) `rename` to `.trash/<kind>-<id>`; (3) recursive delete; (4) append the completion line
@@ -347,24 +357,39 @@ Event floor: after a non-dry-run prune the page's `retained_from_seq` is returne
 decreases across calls (`events_v2.rs` already enforces monotonic floor; the corpus pins it).
 
 ### 4.6 Staging recovery
+- **Root check.** `recover_staging` MUST `lstat` the `staging/` root directory itself before
+  `read_dir` (`evidence_v2.rs:2986`). If `staging/` is a symlink (including a dangling symlink) or
+  not a directory, return `host.io_error` (`reason:"unsafe_control_path"`) without reading or
+  modifying anything under it.
 - Entries are enumerated with `symlink_metadata`; a symlink, non-directory, or entry whose
   `read_dir` item errors is **reported** (`RecoveredStaging.skipped` with reason) and never
   followed or silently dropped (today `filter_map(Result::ok)` + `is_dir()` do both,
   `evidence_v2.rs:2992-2995`).
+- **Sibling `.owner` files.** `staging/<run_id>.owner` files sit beside the staging dirs, so
+  `recover_staging` MUST recognize `*.owner` entries: `lstat` them (refuse symlinks or non-regular
+  files as `skipped:{reason:"symlink"|"not_file"}`), never report valid regular `.owner` files as
+  `not_dir`, and unlink the matching `<run_id>.owner` file on successful seal or recovery.
 - **Owner check (specified; today there is none).** The only staleness test shipped is age
   (`recover_one_staging_inner`, `evidence_v2.rs:2731-2737`), and an unreadable mtime defaults to
   `0` (`file_mtime_unix`, `:2681-2687`), so a staging dir of *unknown* age is sealed `incomplete`.
   New: `BundleWriter::create` writes an owner record **beside** the staging dir, at
   `staging/<run_id>.owner` (atomic, 0600, never inside the bundle so it cannot enter
   `integrity.json`): `{pid, start_identity, boot_id, created_at}` where `start_identity` is
-  `ProcessProbe::start_identity(pid)` (`stage-engine/src/platform.rs:226,356`). Recovery decision,
-  in order: (1) owner record readable and `pid` alive with the *same* `start_identity` → **live,
-  untouched**, whatever the age; (2) owner record unreadable/absent, or liveness unknowable
-  (`start_identity` returns `None`) → **unknown owner: never recovered**, reported as
-  `skipped:{reason:"owner_unknown"}` and doctor `evidence.staging` **warn**; (3) owner dead and
-  `now ≥ created_at + grace` where `created_at` came from `run.json` or the owner record →
-  recover; (4) any age that cannot be established from those two sources (mtime fallback is
-  removed) → `owner_unknown`, not recovered. Unknown never becomes "stale".
+  `ProcessProbe::start_identity(pid)` (`stage-engine/src/platform.rs:226,356`). Because
+  `stage-core` has no OS process probe, callers inject a tri-state liveness probe
+  `Fn(pid, start_identity, boot_id) -> OwnerLiveness` where
+  `enum OwnerLiveness { Alive(start_identity), Dead, Unknown }`: a `boot_id` mismatch yields
+  `Dead`, a confirmed absent process yields `Dead`, a live process with matching identity yields
+  `Alive`, and an unreadable/inconclusive probe yields `Unknown` (never conflating dead PIDs with
+  unknown liveness). Recovery decision, in order: (1) owner record readable and probe returns
+  `Alive(start_identity)` matching the record → **live, untouched**, whatever the age; (2) owner
+  record unreadable/absent, or probe returns `Unknown` → **unknown owner: never recovered**,
+  reported as `skipped:{reason:"owner_unknown"}` and doctor `evidence.staging` **warn**; (3) probe
+  returns `Dead` (including PID reuse where live identity differs from the record, or `boot_id`
+  mismatch) and `now ≥ created_at + grace` where `created_at` came from `run.json` or the owner
+  record → recover and unlink `<run_id>.owner`; (4) any age that cannot be established from those
+  two sources (mtime fallback is removed) → `owner_unknown`, not recovered. Unknown never becomes
+  "stale".
 - **Symlinked staging dir is never written through.** `run.json` today is written into the
   symlink's *target* (`evidence_v2.rs:2850-2856`) before `mark_read_only_tree` refuses it. New
   order: `symlink_metadata` first; a symlink, non-directory or foreign-owner entry returns
@@ -392,7 +417,7 @@ consent prose; `secret_file` contents. The rules, classes and residuals are thos
 | capture/write: run logs, stdout/stderr tails into `logs/` | engine capture path (verify exact site in slice S5) | `read_file_limited` + redact | logs MUST be redacted **before** hashing into `integrity.json`; a log that fails redaction is dropped with a `capture.json` `failed` entry (`reason:"redaction_failed"`), never stored raw |
 | daemon log, health, metrics, API responses | `daemon_log.rs:108`; `health.rs` `redact_response_value`; `logs.rs` | write-time redact | metrics snapshot goes through `redact_response_value` too (today labels are closed sets; belt and braces) |
 | events | `events_v2.rs:615` `scrub_event`, scrub before lock | write-time | unchanged |
-| export | `evidence_archive.rs:1537-2068` | streaming redact, rules report | second leak gate (§5.3); `host_key`→`<HOST_KEY>` |
+| export | `evidence_archive.rs:1537-2068` | streaming redact, rules report | second leak gate (§5.3); `host_key`→`{"state":"unprobed"}` (and scrubbed from non-fingerprint text entries) |
 | import | `:2543-2776` | re-run current rules whatever the bundle's rules version | second leak gate; rejects bundle whose `import.json`/`trust` claims are present in the archive (an archive may not pre-declare trust) |
 | doctor bundle | `evidence_ops.rs:2431`, `evidence_archive.rs:2987` | redacted tails, no visuals | second leak gate; no raw logs beyond the bounded tail |
 
@@ -412,21 +437,26 @@ the single place every byte and name passes: for exports `write_export_plan`
 scanning `Write` wrapper that sits between the redacting writers and the encoder); for diagnostics
 `write_diagnostic_entries` (`:2867`); for import, each member's uncompressed bytes after the
 re-redaction pass and each member name. The scanned unit is therefore (a) **every tar member name**
-and (b) **each entry's uncompressed payload**, never the compressed file. Chunked scanning keeps
-an overlap of `max_needle_len-1` bytes between chunks (carry state is O(needle), reset per entry).
+and (b) **each entry's uncompressed payload**, never the compressed file. Chunked scanning keeps an overlap carry of at least
+`max(max_encoded_literal_len - 1, max_word_len + 1)` bytes between chunks (carry state is
+O(encoded needle), reset per entry), where `max_encoded_literal_len` measures the longest *encoded*
+representation of any literal needle (UTF-8, UTF-16LE/BE = 2× UTF-16 code units, percent-encoding
+up to 3× UTF-8 bytes, `\uXXXX` up to 6× UTF-16 code units), never just raw UTF-8 byte length.
 
-**Needle set** (`Redactor::find_leak(text) -> Option<LeakClass>` + `extra_literals`):
+**Needle set** (`Redactor::find_leak(bytes) -> Option<LeakClass>` + `extra_literals`):
 | Class | Needles | Match |
 |---|---|---|
 | `known_secret` | `known_secrets` (per line) | literal, case-sensitive |
 | `home_path` | `home_paths` | literal, case-sensitive |
-| `account` | `users` (console, stage, names derived from home paths) | word-bounded, ASCII-case-insensitive — the redactor's own `replace_word` rule (`redact.rs:385-420`, applied `:1158`), implemented independently **on bytes** so binary entries need no UTF-8 decode; bytes ≥ 0x80 count as non-word (the gate errs towards reporting); only matches that end inside the *new* chunk count (a match wholly inside the carry was judged with its real context on the previous scan, so the result never depends on chunk geometry) |
+| `account` | `users` (console, stage, names derived from home paths) | word-bounded, ASCII-case-insensitive — the redactor's own `replace_word` rule (`redact.rs:385-420`, applied `:1158`), implemented independently **on bytes** so binary entries need no UTF-8 decode; bytes ≥ 0x80 count as non-word (the gate errs towards reporting); matches touching the end of a non-final chunk are deferred until the next chunk (or EOF) so the right-hand boundary byte is known (`" local-user" \| " "` matches, `" local-user" \| "s"` does not), and matches wholly before the carry end were already judged on the previous chunk so the result never depends on chunk geometry |
 | `hostname` | `hosts` (`with_hostnames`) | word-bounded, ASCII-case-insensitive (`:1135`) |
-| `host_key` | the bundle's `fingerprint.extensions.host_key.value` (extra literal, §3.2) | literal |
+| `host_key` | the bundle's `fingerprint.extensions.host_key.value` (extra literal, §3.2; never fed into `with_known_secrets`) | literal |
 `literal_needles()` (`redact.rs:962-968`) covers only the first two classes and is **not** the
-verifier's input; `max_literal_len()` is extended to the whole set. Each of the four encodings
-below is applied to the literal classes: UTF-8, UTF-16LE/BE, percent-encoded, backslash-`u`-
-escaped. A hit → `harness.evidence_redaction_failed` (`details.reason:"canary_detected"`,
+verifier's input; the leak gate measures encoded lengths across the whole set. Each of the four
+encodings below is applied to the literal classes: UTF-8, UTF-16LE/BE, percent-encoded (both
+RFC-3986 unreserved-preserving and full percent-encoding, case-insensitive hex), and
+backslash-`u`-escaped (`\uXXXX`, case-insensitive hex). A hit → `harness.evidence_redaction_failed`
+(`details.reason:"canary_detected"`,
 `details.class` = the class above, `details.entry` = the archive member's *sanitized* name,
 **never the needle and never the matching text**; a leak found in a member *name* reports
 `entry:"<member-name>"`). The output is removed (never published) and nothing is imported.
@@ -490,9 +520,11 @@ is **never** `not_checked` and never `pass`). The Linux fake implements all thre
 - Exit = exit code of the highest-precedence **failing** check (`core/doctor.rs:227`); warnings,
   `not_checked`, `not_run` never change exit alone. To avoid the false "all clear", the result
   carries `summary:{pass,warn,fail,not_checked,not_run,not_applicable}` and
-  `coverage:"full"|"partial"|"none"`, computed over *applicable* checks only: `full` = every
-  applicable check is `pass|warn|fail`; `none` = **no** applicable check produced `pass|warn|fail`;
-  otherwise `partial`. CLI text prints `partial`/`none` on the first line; `--json` exposes it.
+  `coverage:"full"|"partial"|"none"`, computed over *applicable* checks only (evaluating `none`
+  before `full` so `applicable == 0` yields `"none"`, never `"full"`): `none` = `applicable == 0`
+  or **no** applicable check produced `pass|warn|fail`; `full` = every applicable check is
+  `pass|warn|fail`; otherwise `partial`. CLI text prints `partial`/`none` on the first line;
+  `--json` exposes it.
   **`coverage:"none"` is not a pass: it exits non-zero.** The exit is 6
   (`daemon.recovery_required`, `EnvironmentFailure`, `error.rs:373`) and the envelope carries a
   failure entry with `details.reason:"no_probes_ran"`.
@@ -569,7 +601,7 @@ No new codes. Mapping (exit from catalog `error.rs:387-412`):
 | Import archive rejected | `harness.evidence_integrity_failed` / `…schema_invalid` | `path_traversal`, `symlink_entry`, `too_large`, `too_many_files`, `hash_mismatch`, `bad_manifest`, `pre_declared_trust`, `duplicate_entry`, `zip_bomb` |
 | Doctor probe failed / unavailable | probe's own code / `not_checked` (no code) | n/a |
 | Doctor checked nothing | `daemon.recovery_required` (6) | `no_probes_ran` |
-| Unsafe control path (symlink/wrong type for `.trash`, `pins.json`, `tombstones.jsonl`, lock, `pending-cleanup/`) | `host.io_error` (6) | `unsafe_control_path` (alias of `unsafe_lock` for the lock file) |
+| Unsafe control path (symlink/wrong type for `.trash`, `.trash-orphans`, `doctor-bundles/`, `staging/`, `pins.json`, `tombstones.jsonl`, lock, `pending-cleanup/`, `evidence-failures/`) | `host.io_error` (6) | `unsafe_control_path` (alias of `unsafe_lock` for the lock file) |
 | Ambiguous id (matches legacy + v2, or two modes) | `request.invalid` (2) | `ambiguous` |
 | Redaction failed on one captured file (dropped, entry in `capture.json`) | `harness.evidence_redaction_failed` (5) | `redaction_failed` |
 | Prune skipped a candidate | (result entry, not an error) | `protected_since_selection`, `pending_cleanup`, `pinned`, `referenced`, `live_staging` |
@@ -725,8 +757,9 @@ Fault class (unknown must not become ok)
 52. `L` Health file absent / stale / unparsable: doctor `daemon.health` is `not_checked`/`fail`/
     `fail`, never `pass`.
 53. `L` Doctor with every probe `Failed` → statuses `fail` (not `not_checked`); with every probe
-    `NotAvailable` → `coverage:"none"`, warning `no_probes_ran`, exit 0 but not printed as healthy;
-    with one `not_run` (cancelled) → `coverage:"partial"`.
+    `NotAvailable` (or zero applicable checks) → `coverage:"none"`, exit 6
+    (`daemon.recovery_required`, `details.reason:"no_probes_ran"`); with one `not_run` (cancelled)
+    → `coverage:"partial"`.
 54. `L` Re-hash of app/lockfile at finalize fails (file deleted mid-run) → `harness.evidence_input_
     changed` `unverifiable`, run `error`, never `pass`.
 55. `L` Bare run whose end SIP probe fails → `host.sip_posture_changed` `end_unprobed`; Twin run
@@ -741,7 +774,7 @@ Fault class (unknown must not become ok)
     `fail host.helper_unavailable`.
 59. `lab-only` Real Twin/Bare run on the lab Mac: bundle fingerprint has `sip_observed.start/end`,
     app hash block, `profile_canonical_sha256`; export/import roundtrip of that real bundle
-    passes §5.3 with the real account name and `/Users/glance-stage` as canaries.
+    passes §5.3 with the real account name and `/Users/<stage-account>` as canaries.
 60. `lab-only` Daemon killed mid-run: next `doctor`/status shows recovered `incomplete` bundle,
     `pending-cleanup` marker if applicable, `evidence.staging` clean, exit reflects cleanup
     failure (70) with the work result preserved.
@@ -831,7 +864,7 @@ R8. **Residual 1 (account name before first home path)** remains for streaming e
 R9. **Source-grep no-bypass test (§5.2) is heuristic**; it will have false positives that need an
     allowlist, and it can be bypassed by a new module outside the listed paths. It guards the
     existing writers, not future ones; new writers need review.
-R11. **The `.trash` delete is path-based after an `lstat` pass** (S1). A same-uid attacker who can swap an entry inside the 0700 evidence root between the pass and the delete still wins; an `openat`-relative recursive delete closes it (follow-up in S2).
 R10. **Concurrency on network/odd filesystems** (flock semantics, rename atomicity) is assumed to
     be local APFS/ext4/tmpfs. The doctor `evidence.permissions` check does not verify the
     filesystem type.
+R11. **The `.trash` delete is path-based after an `lstat` pass** (S1). A same-uid attacker who can swap an entry inside the 0700 evidence root between the pass and the delete still wins; an `openat`-relative recursive delete closes it (follow-up in S2).
