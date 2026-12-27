@@ -1442,6 +1442,10 @@ pub fn lock_exclusive_timeout(
             return Ok(None);
         }
         let remaining = deadline.saturating_duration_since(now);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "bounded 10 ms flock retry backoff in lock_exclusive_timeout"
+        )]
         std::thread::sleep(remaining.min(std::time::Duration::from_millis(10)));
     }
 }

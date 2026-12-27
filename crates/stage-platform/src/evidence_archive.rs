@@ -1384,10 +1384,7 @@ fn stream_text_redacted_with_host_key<R: Read, W: Write>(
 fn stream_ndjson_export<R: Read, W: Write>(
     reader: &mut R,
     writer: &mut W,
-    redactor: &Redactor,
-    paths: &BTreeMap<String, String>,
-    host_key: Option<&str>,
-    now_unix: u64,
+    ctx: &ExportStreamContext<'_>,
     skip_lines: usize,
     counts: &mut BTreeMap<String, u64>,
 ) -> Result<(), StageError> {
@@ -1444,10 +1441,10 @@ fn stream_ndjson_export<R: Read, W: Write>(
         }
     }
     let mut processor = Processor {
-        redactor,
-        paths,
-        host_key,
-        now_unix,
+        redactor: ctx.redactor,
+        paths: ctx.path_map,
+        host_key: ctx.host_key,
+        now_unix: ctx.now_unix,
         skip_lines,
         seen_lines: 0,
         pending: Vec::new(),
@@ -1690,16 +1687,7 @@ fn measure_export_stream(
             let file = fs::File::open(&entry.source_path)
                 .map_err(|error| integrity_error(format!("read bundle file '{label}': {error}")))?;
             let mut reader = BufReader::new(file);
-            stream_ndjson_export(
-                &mut reader,
-                &mut sink,
-                ctx.redactor,
-                ctx.path_map,
-                ctx.host_key,
-                ctx.now_unix,
-                skip_lines,
-                counts,
-            )?;
+            stream_ndjson_export(&mut reader, &mut sink, ctx, skip_lines, counts)?;
         }
         ExportStreamKind::Json => {
             let bytes = export_json_transformed(&entry.source_path, label, ctx, counts)?;
@@ -1764,10 +1752,7 @@ fn write_export_stream<W: Write>(
             stream_ndjson_export(
                 &mut reader,
                 &mut counted,
-                ctx.redactor,
-                ctx.path_map,
-                ctx.host_key,
-                ctx.now_unix,
+                ctx,
                 skip_lines,
                 &mut ignored_counts,
             )?;
