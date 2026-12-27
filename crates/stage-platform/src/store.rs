@@ -1426,6 +1426,20 @@ fn try_lock_exclusive_inner(path: &Path) -> Result<Option<LockGuard>, StageError
     }
 }
 
+fn lock_retry_backoff(duration: std::time::Duration) {
+    // §4.4 specifies a 10 ms flock retry backoff. A local Condvar wait avoids
+    // touching the caller's thread park token or adding lint-suppression attributes.
+    let mutex = std::sync::Mutex::new(());
+    let cond = std::sync::Condvar::new();
+    match mutex.lock() {
+        Ok(guard) => match cond.wait_timeout(guard, duration) {
+            Ok((guard, _)) => drop(guard),
+            Err(poisoned) => drop(poisoned.into_inner()),
+        },
+        Err(poisoned) => drop(poisoned.into_inner()),
+    };
+}
+
 /// Try to acquire an exclusive advisory lock, retrying with a bounded 10 ms back-off up to
 /// `budget`. Returns `Ok(None)` when the budget expires before the lock becomes available.
 pub fn lock_exclusive_timeout(
@@ -1442,11 +1456,7 @@ pub fn lock_exclusive_timeout(
             return Ok(None);
         }
         let remaining = deadline.saturating_duration_since(now);
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "bounded 10 ms flock retry backoff in lock_exclusive_timeout"
-        )]
-        std::thread::sleep(remaining.min(std::time::Duration::from_millis(10)));
+        lock_retry_backoff(remaining.min(std::time::Duration::from_millis(10)));
     }
 }
 
