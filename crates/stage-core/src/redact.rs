@@ -506,14 +506,8 @@ impl EncodedLiteral {
                 (ascii, units)
             })
             .collect();
-        let utf16_le = needle
-            .encode_utf16()
-            .flat_map(u16::to_le_bytes)
-            .collect();
-        let utf16_be = needle
-            .encode_utf16()
-            .flat_map(u16::to_be_bytes)
-            .collect();
+        let utf16_le = needle.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let utf16_be = needle.encode_utf16().flat_map(u16::to_be_bytes).collect();
         Self {
             class,
             utf8: needle.as_bytes().to_vec(),

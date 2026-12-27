@@ -15,7 +15,9 @@ use stage_core::evidence_v2::{
     self, format_run_id, format_timestamp, parse_timestamp, verify_bundle, ArtifactManifest,
     ArtifactPrivacy, ImportRecord, RunRecord, EVIDENCE_SCHEMA_VERSION,
 };
-use stage_core::redact::{RedactionReport, Redactor, ScrubCarry, REDACTION_RULES_VERSION};
+use stage_core::redact::{
+    LeakClass, LeakScanner, RedactionReport, Redactor, ScrubCarry, REDACTION_RULES_VERSION,
+};
 
 use crate::store;
 
@@ -1062,6 +1064,7 @@ impl CutScan {
 struct StreamTextRedactor<'a> {
     redactor: &'a Redactor,
     paths: Option<&'a BTreeMap<String, String>>,
+    host_key: Option<&'a str>,
     pending: Vec<u8>,
     scan: CutScan,
     carry: ScrubCarry,
@@ -1080,6 +1083,7 @@ impl<'a> StreamTextRedactor<'a> {
         Self {
             redactor,
             paths,
+            host_key: None,
             pending: Vec::new(),
             scan: CutScan::default(),
             carry: ScrubCarry::new(),
@@ -1087,6 +1091,14 @@ impl<'a> StreamTextRedactor<'a> {
             needle_window: redactor.max_literal_len().max(path_needle),
             sizes: StreamSizes::PRODUCTION,
         }
+    }
+
+    fn with_host_key(mut self, host_key: Option<&'a str>) -> Self {
+        self.host_key = host_key.filter(|s| !s.is_empty());
+        if let Some(hk) = self.host_key {
+            self.needle_window = self.needle_window.max(hk.len());
+        }
+        self
     }
 
     #[cfg(test)]
@@ -1100,9 +1112,10 @@ impl<'a> StreamTextRedactor<'a> {
             Some(map) => rewrite_paths_in_text(text, map),
             None => text.to_owned(),
         };
+        let without_host_key = scrub_host_key_text(&rewritten, self.host_key, counts);
         let (out, local) = self
             .redactor
-            .scrub_str_counted_carrying(&rewritten, &mut self.carry);
+            .scrub_str_counted_carrying(&without_host_key, &mut self.carry);
         merge_counts(counts, local);
         out
     }
@@ -1119,6 +1132,9 @@ impl<'a> StreamTextRedactor<'a> {
         let window = &self.pending[start..end];
         let split = cut - start;
         let mut needles: Vec<&str> = self.redactor.literal_needles();
+        if let Some(hk) = self.host_key {
+            needles.push(hk);
+        }
         if let Some(map) = self.paths {
             needles.extend(map.keys().map(String::as_str));
         }
@@ -1196,6 +1212,141 @@ impl<'a> StreamTextRedactor<'a> {
     }
 }
 
+fn scrub_host_key_text(
+    text: &str,
+    host_key: Option<&str>,
+    counts: &mut BTreeMap<String, u64>,
+) -> String {
+    let Some(hk) = host_key.filter(|s| !s.is_empty()) else {
+        return text.to_owned();
+    };
+    if !text.contains(hk) {
+        return text.to_owned();
+    }
+    let occurrences = text.matches(hk).count() as u64;
+    *counts.entry(String::from("host_key")).or_insert(0) += occurrences;
+    text.replace(hk, "<REDACTED>")
+}
+
+fn scrub_host_key_value(
+    value: &mut Value,
+    host_key: Option<&str>,
+    counts: &mut BTreeMap<String, u64>,
+) {
+    let Some(hk) = host_key.filter(|s| !s.is_empty()) else {
+        return;
+    };
+    match value {
+        Value::String(text) => {
+            if text.contains(hk) {
+                let occurrences = text.matches(hk).count() as u64;
+                *counts.entry(String::from("host_key")).or_insert(0) += occurrences;
+                *text = text.replace(hk, "<REDACTED>");
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                scrub_host_key_value(item, Some(hk), counts);
+            }
+        }
+        Value::Object(map) => {
+            for item in map.values_mut() {
+                scrub_host_key_value(item, Some(hk), counts);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn extract_host_key(bundle_dir: &Path) -> Result<Option<String>, StageError> {
+    let fp_path = bundle_dir.join("fingerprint.json");
+    let bytes = read_json_bounded(&fp_path, "fingerprint.json")?;
+    let value: Value = serde_json::from_slice(&bytes).map_err(|error| {
+        schema_error(format!(
+            "export json file 'fingerprint.json' is invalid: {error}"
+        ))
+        .with_details(json!({"reason": "malformed"}))
+    })?;
+    let host_key = value
+        .get("extensions")
+        .and_then(|ext| ext.get("host_key"))
+        .ok_or_else(|| {
+            schema_error("fingerprint.json is missing extensions.host_key")
+                .with_details(json!({"reason": "malformed"}))
+        })?;
+    let Some(obj) = host_key.as_object() else {
+        return Err(
+            schema_error("fingerprint.json extensions.host_key must be an object")
+                .with_details(json!({"reason": "malformed"})),
+        );
+    };
+    let Some(state) = obj.get("state").and_then(Value::as_str) else {
+        return Err(
+            schema_error("fingerprint.json extensions.host_key is missing string state")
+                .with_details(json!({"reason": "malformed"})),
+        );
+    };
+    match state {
+        "unprobed" => Ok(None),
+        "observed" => {
+            let Some(raw) = obj.get("value").and_then(Value::as_str) else {
+                return Err(schema_error(
+                    "fingerprint.json extensions.host_key observed value must be a string",
+                )
+                .with_details(json!({"reason": "malformed"})));
+            };
+            if raw.trim().is_empty() {
+                return Err(schema_error(
+                    "fingerprint.json extensions.host_key observed value must not be empty",
+                )
+                .with_details(json!({"reason": "malformed"})));
+            }
+            Ok(Some(raw.to_owned()))
+        }
+        other => Err(schema_error(format!(
+            "fingerprint.json extensions.host_key has unknown state '{other}'"
+        ))
+        .with_details(json!({"reason": "malformed"}))),
+    }
+}
+
+fn leak_gate_error(class: LeakClass, entry: &str) -> StageError {
+    StageError::new(
+        ErrorCode::HarnessEvidenceRedactionFailed,
+        Phase::Report,
+        format!("output leak gate rejected export ({})", class.as_str()),
+    )
+    .with_details(json!({
+        "reason": "canary_detected",
+        "class": class.as_str(),
+        "entry": entry,
+    }))
+}
+
+struct LeakGateWriter<'a, W: Write> {
+    inner: &'a mut W,
+    scanner: &'a mut LeakScanner,
+    hit: Option<LeakClass>,
+}
+
+impl<W: Write> Write for LeakGateWriter<'_, W> {
+    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+        if let Some(class) = self.scanner.push(buffer) {
+            self.hit = Some(class);
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "output leak gate rejected entry",
+            ));
+        }
+        self.inner.write(buffer)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+#[cfg(test)]
 fn stream_text_redacted<R: Read, W: Write>(
     reader: &mut R,
     writer: &mut W,
@@ -1204,7 +1355,19 @@ fn stream_text_redacted<R: Read, W: Write>(
     max_pending: usize,
     counts: &mut BTreeMap<String, u64>,
 ) -> Result<(), StageError> {
-    let mut state = StreamTextRedactor::new(redactor, paths, max_pending);
+    stream_text_redacted_with_host_key(reader, writer, redactor, paths, None, max_pending, counts)
+}
+
+fn stream_text_redacted_with_host_key<R: Read, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    redactor: &Redactor,
+    paths: Option<&BTreeMap<String, String>>,
+    host_key: Option<&str>,
+    max_pending: usize,
+    counts: &mut BTreeMap<String, u64>,
+) -> Result<(), StageError> {
+    let mut state = StreamTextRedactor::new(redactor, paths, max_pending).with_host_key(host_key);
     let mut buffer = [0u8; STREAM_READ_CHUNK_BYTES];
     loop {
         let read = reader
@@ -1223,6 +1386,7 @@ fn stream_ndjson_export<R: Read, W: Write>(
     writer: &mut W,
     redactor: &Redactor,
     paths: &BTreeMap<String, String>,
+    host_key: Option<&str>,
     now_unix: u64,
     skip_lines: usize,
     counts: &mut BTreeMap<String, u64>,
@@ -1230,6 +1394,7 @@ fn stream_ndjson_export<R: Read, W: Write>(
     struct Processor<'a> {
         redactor: &'a Redactor,
         paths: &'a BTreeMap<String, String>,
+        host_key: Option<&'a str>,
         now_unix: u64,
         skip_lines: usize,
         seen_lines: usize,
@@ -1265,6 +1430,7 @@ fn stream_ndjson_export<R: Read, W: Write>(
             })?;
             let mut value: Value = serde_json::from_str(text)
                 .map_err(|error| schema_error(format!("export ndjson line: {error}")))?;
+            scrub_host_key_value(&mut value, self.host_key, counts);
             rewrite_path_refs(&mut value, self.paths);
             let (scrubbed, report) = self.redactor.scrub_with_report(&value, self.now_unix);
             merge_counts(counts, report.counts_by_rule);
@@ -1280,6 +1446,7 @@ fn stream_ndjson_export<R: Read, W: Write>(
     let mut processor = Processor {
         redactor,
         paths,
+        host_key,
         now_unix,
         skip_lines,
         seen_lines: 0,
@@ -1363,6 +1530,7 @@ fn count_nonempty_lines(path: &Path) -> Result<usize, StageError> {
 struct ExportStreamContext<'a> {
     redactor: &'a Redactor,
     path_map: &'a BTreeMap<String, String>,
+    host_key: Option<&'a str>,
     now_unix: u64,
     max_pending: usize,
 }
@@ -1395,6 +1563,7 @@ struct ExportPlan {
     entries: Vec<PlannedEntry>,
     export_json: Value,
     path_map: BTreeMap<String, String>,
+    host_key: Option<String>,
     now_unix: u64,
     max_pending: usize,
 }
@@ -1463,6 +1632,12 @@ fn export_json_transformed(
     let bytes = read_json_bounded(path, label)?;
     let mut value: Value = serde_json::from_slice(&bytes)
         .map_err(|error| schema_error(format!("export json file '{label}' is invalid: {error}")))?;
+    if label == "bundle/fingerprint.json" || label == "fingerprint.json" {
+        if let Some(extensions) = value.get_mut("extensions").and_then(Value::as_object_mut) {
+            extensions.insert(String::from("host_key"), json!({"state": "unprobed"}));
+        }
+    }
+    scrub_host_key_value(&mut value, ctx.host_key, counts);
     rewrite_path_refs(&mut value, ctx.path_map);
     let (scrubbed, report) = ctx.redactor.scrub_with_report(&value, ctx.now_unix);
     merge_counts(counts, report.counts_by_rule);
@@ -1501,11 +1676,12 @@ fn measure_export_stream(
             let file = fs::File::open(&entry.source_path)
                 .map_err(|error| integrity_error(format!("read bundle file '{label}': {error}")))?;
             let mut reader = BufReader::new(file);
-            stream_text_redacted(
+            stream_text_redacted_with_host_key(
                 &mut reader,
                 &mut sink,
                 ctx.redactor,
                 Some(ctx.path_map),
+                ctx.host_key,
                 ctx.max_pending,
                 counts,
             )?;
@@ -1519,6 +1695,7 @@ fn measure_export_stream(
                 &mut sink,
                 ctx.redactor,
                 ctx.path_map,
+                ctx.host_key,
                 ctx.now_unix,
                 skip_lines,
                 counts,
@@ -1570,11 +1747,12 @@ fn write_export_stream<W: Write>(
             let file = fs::File::open(&entry.source_path)
                 .map_err(|error| integrity_error(format!("read bundle file '{label}': {error}")))?;
             let mut reader = BufReader::new(file);
-            stream_text_redacted(
+            stream_text_redacted_with_host_key(
                 &mut reader,
                 &mut counted,
                 ctx.redactor,
                 Some(ctx.path_map),
+                ctx.host_key,
                 ctx.max_pending,
                 &mut ignored_counts,
             )?;
@@ -1588,6 +1766,7 @@ fn write_export_stream<W: Write>(
                 &mut counted,
                 ctx.redactor,
                 ctx.path_map,
+                ctx.host_key,
                 ctx.now_unix,
                 skip_lines,
                 &mut ignored_counts,
@@ -1798,9 +1977,11 @@ fn build_export_plan(
         );
     }
 
+    let host_key = extract_host_key(&bundle_dir)?;
     let ctx = ExportStreamContext {
         redactor,
         path_map: &path_map,
+        host_key: host_key.as_deref(),
         now_unix: source_timestamp,
         max_pending: options.stream_max_pending_bytes,
     };
@@ -1843,8 +2024,9 @@ fn build_export_plan(
         updated_artifacts.push(updated);
     }
     let final_manifest = ArtifactManifest::new(&original_run_id, updated_artifacts);
-    let manifest_value = serde_json::to_value(&final_manifest)
+    let mut manifest_value = serde_json::to_value(&final_manifest)
         .map_err(|error| schema_error(format!("serialize filtered artifacts: {error}")))?;
+    scrub_host_key_value(&mut manifest_value, host_key.as_deref(), &mut counts);
     let (manifest_bytes, local) =
         redact_json_value_bytes(redactor, &manifest_value, source_timestamp)?;
     merge_counts(&mut counts, local);
@@ -1976,6 +2158,7 @@ fn build_export_plan(
         entries: planned_entries,
         export_json,
         path_map,
+        host_key,
         now_unix: source_timestamp,
         max_pending: options.stream_max_pending_bytes,
     })
@@ -2006,9 +2189,17 @@ fn write_export_plan<W: Write>(
     let ctx = ExportStreamContext {
         redactor,
         path_map: &plan.path_map,
+        host_key: plan.host_key.as_deref(),
         now_unix: plan.now_unix,
         max_pending: plan.max_pending,
     };
+    let extra_literals: Vec<(LeakClass, &str)> = plan
+        .host_key
+        .as_deref()
+        .filter(|hk| !hk.is_empty())
+        .map(|hk| vec![(LeakClass::HostKey, hk)])
+        .unwrap_or_default();
+    let mut scanner = LeakScanner::new(redactor, &extra_literals);
     let mut seen = BTreeSet::new();
     for entry in &plan.entries {
         if !seen.insert(entry.archive_path.as_str()) {
@@ -2016,6 +2207,18 @@ fn write_export_plan<W: Write>(
                 "duplicate archive path '{}'",
                 entry.archive_path
             )));
+        }
+    }
+    // Second independent leak gate (§5.3): scan every tar member name before writing any entry
+    // so member-name leaks are always reported as `entry: "<member-name>"` rather than shadowed
+    // by manifest entries listing the same path.
+    for entry in &plan.entries {
+        scanner.reset();
+        if let Some(class) = scanner
+            .push(entry.archive_path.as_bytes())
+            .or_else(|| scanner.finish())
+        {
+            return Err(leak_gate_error(class, "<member-name>"));
         }
     }
     let mut encoder = flate2::GzBuilder::new()
@@ -2026,16 +2229,29 @@ fn write_export_plan<W: Write>(
         encoder
             .write_all(&header)
             .map_err(|error| archive_io_error("write archive header", error))?;
+        scanner.reset();
         match &entry.source {
             PlannedSource::Stream(stream) => {
-                write_export_stream(
+                let mut gate = LeakGateWriter {
+                    inner: &mut encoder,
+                    scanner: &mut scanner,
+                    hit: None,
+                };
+                let result = write_export_stream(
                     &ctx,
                     stream,
                     &entry.archive_path,
                     entry.size,
                     &entry.sha256,
-                    &mut encoder,
-                )?;
+                    &mut gate,
+                );
+                if let Some(class) = gate.hit {
+                    return Err(leak_gate_error(class, &entry.archive_path));
+                }
+                result?;
+                if let Some(class) = scanner.finish() {
+                    return Err(leak_gate_error(class, &entry.archive_path));
+                }
             }
             PlannedSource::Generated(bytes) => {
                 if bytes.len() as u64 != entry.size {
@@ -2044,9 +2260,19 @@ fn write_export_plan<W: Write>(
                         entry.archive_path
                     )));
                 }
-                encoder
-                    .write_all(bytes)
-                    .map_err(|error| archive_io_error("write generated archive entry", error))?;
+                let mut gate = LeakGateWriter {
+                    inner: &mut encoder,
+                    scanner: &mut scanner,
+                    hit: None,
+                };
+                let result = gate.write_all(bytes);
+                if let Some(class) = gate.hit {
+                    return Err(leak_gate_error(class, &entry.archive_path));
+                }
+                result.map_err(|error| archive_io_error("write generated archive entry", error))?;
+                if let Some(class) = scanner.finish() {
+                    return Err(leak_gate_error(class, &entry.archive_path));
+                }
             }
         }
         let pad = ((512 - (entry.size % 512)) % 512) as usize;

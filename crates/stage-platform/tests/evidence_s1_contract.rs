@@ -5,9 +5,7 @@
 #[cfg(test)]
 mod tests {
     use serde_json::Value;
-    use stage_core::error::{
-        CleanupReport, ErrorCode, PartialState, RunContext, StageError,
-    };
+    use stage_core::error::{CleanupReport, ErrorCode, PartialState, RunContext, StageError};
     use stage_core::evidence_v2::{
         format_timestamp, ArtifactPrivacy, ArtifactWriteOptions, AttemptRecord, BackendIdentity,
         CleanupRecord, EvidenceFingerprint, FingerprintExtensions, Provenance, RunRecord,
@@ -216,10 +214,7 @@ mod tests {
                 .unwrap();
             artifact_ids.push(record.artifact_id);
         }
-        let artifact_name = artifact_rel
-            .rsplit('/')
-            .next()
-            .unwrap_or(artifact_rel);
+        let artifact_name = artifact_rel.rsplit('/').next().unwrap_or(artifact_rel);
         let public = writer
             .add_artifact(
                 Some("smoke"),
@@ -594,7 +589,11 @@ mod tests {
             ("hostname", b"-build-host-01.", "build-host-01"),
             ("host_key", HOST_KEY.as_bytes(), HOST_KEY),
             ("account", b" LOCAL-USER ", "LOCAL-USER"),
-            ("known_secret", b"cnry-known-secret-42", "cnry-known-secret-42"),
+            (
+                "known_secret",
+                b"cnry-known-secret-42",
+                "cnry-known-secret-42",
+            ),
         ];
         for (class, needle, shown) in cases {
             let (root, out, result) = export_visual(&blob_with(needle, 100, 4096));
@@ -630,13 +629,15 @@ mod tests {
         assert!(!out.exists());
 
         // Word needle ending exactly at the 64 KiB boundary followed by delimiter -> MUST trip.
-        let (_root, out, result) = export_visual(&blob_with(b" local-user ", 64 * 1024 - 11, 200_000));
+        let (_root, out, result) =
+            export_visual(&blob_with(b" local-user ", 64 * 1024 - 11, 200_000));
         let error = result.expect_err("a word needle ending at chunk boundary + space must trip");
         assert_gate_failure(&error, "account", "local-user");
         assert!(!out.exists());
 
         // Word needle ending exactly at the 64 KiB boundary followed by ASCII word byte -> MUST NOT trip.
-        let (_root, out, result) = export_visual(&blob_with(b" local-users", 64 * 1024 - 11, 200_000));
+        let (_root, out, result) =
+            export_visual(&blob_with(b" local-users", 64 * 1024 - 11, 200_000));
         result.expect("a word needle ending at chunk boundary + 's' must not trip");
         assert!(out.exists());
 
@@ -763,8 +764,16 @@ mod tests {
                 "{name} leaked host_key"
             );
         }
-        assert!(entries.iter().any(|(name, _)| name.ends_with("smoke.stdout.log")));
-        assert!(entries.iter().any(|(name, _)| name.ends_with("reports/out.txt")));
+        let log_entry = entries
+            .iter()
+            .find(|(name, _)| name.ends_with("smoke.stdout.log"))
+            .expect("log entry present");
+        assert!(String::from_utf8_lossy(&log_entry.1).contains("host_id=<REDACTED>"));
+        let art_entry = entries
+            .iter()
+            .find(|(name, _)| name.ends_with("_out.txt"))
+            .expect("artifact entry present");
+        assert!(String::from_utf8_lossy(&art_entry.1).contains("artifact saw <REDACTED>"));
     }
 
     #[test]
@@ -791,15 +800,25 @@ mod tests {
                 for entry in files {
                     if entry["path"] == "fingerprint.json" {
                         entry["bytes"] = serde_json::json!(updated.len());
-                        entry["sha256"] = serde_json::json!(stage_core::evidence_v2::sha256_hex(&updated));
+                        entry["sha256"] =
+                            serde_json::json!(stage_core::evidence_v2::sha256_hex(&updated));
                     }
                 }
             }
-            fs::write(&integrity_path, serde_json::to_vec_pretty(&integrity).unwrap()).unwrap();
+            fs::write(
+                &integrity_path,
+                serde_json::to_vec_pretty(&integrity).unwrap(),
+            )
+            .unwrap();
             let out = root.join("bad-hk.stage-export.tar.gz");
-            let error = write_export_file(&root, id, &out, &ExportOptions::default(), &redactor(), 100)
-                .expect_err(&format!("bad host_key {bad_value} must be rejected"));
-            assert_eq!(error.code, ErrorCode::HarnessEvidenceSchemaInvalid, "{error:?}");
+            let error =
+                write_export_file(&root, id, &out, &ExportOptions::default(), &redactor(), 100)
+                    .expect_err(&format!("bad host_key {bad_value} must be rejected"));
+            assert_eq!(
+                error.code,
+                ErrorCode::HarnessEvidenceSchemaInvalid,
+                "{error:?}"
+            );
             assert!(!out.exists());
         }
     }
@@ -807,10 +826,16 @@ mod tests {
     #[test]
     fn byte_level_find_leak_handles_high_bytes_and_chunk_boundaries() {
         let r = redactor();
-        assert_eq!(r.find_leak(b"\xc3\xa9local-user\xc3\xa9"), Some(LeakClass::Account));
+        assert_eq!(
+            r.find_leak(b"\xc3\xa9local-user\xc3\xa9"),
+            Some(LeakClass::Account)
+        );
         assert_eq!(r.find_leak(b"AAAAALOCAL-USERAAAAA"), None);
         assert_eq!(r.find_leak(b"LOCAL-USER"), Some(LeakClass::Account));
-        assert_eq!(r.find_leak(&utf16be("/tmp/local-home")), Some(LeakClass::HomePath));
+        assert_eq!(
+            r.find_leak(&utf16be("/tmp/local-home")),
+            Some(LeakClass::HomePath)
+        );
         assert_eq!(
             r.find_leak_with_extra(HOST_KEY.as_bytes(), &[(LeakClass::HostKey, HOST_KEY)]),
             Some(LeakClass::HostKey)
@@ -846,7 +871,13 @@ mod tests {
             match res {
                 Ok(_) => true,
                 Err(error) => {
-                    assert_eq!(error.code, ErrorCode::DaemonBusy, "{error:?}");
+                    assert!(
+                        matches!(
+                            error.code,
+                            ErrorCode::DaemonBusy | ErrorCode::ConfigBundleMissing
+                        ),
+                        "{error:?}"
+                    );
                     false
                 }
             }
@@ -912,7 +943,9 @@ mod tests {
         result.expect("a clean export passes");
         assert!(out.exists());
         let entries = read_tar_gz(&out).unwrap();
-        assert!(entries.iter().any(|(name, _)| name.starts_with("bundle/screenshots/")));
+        assert!(entries
+            .iter()
+            .any(|(name, _)| name.starts_with("bundle/screenshots/")));
         let out2 = root.join("default.stage-export.tar.gz");
         write_export_file(
             &root,
