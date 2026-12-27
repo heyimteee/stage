@@ -540,11 +540,36 @@ impl EncodedLiteral {
         Some(pos)
     }
 
+    fn match_unicode_units(hay: &[u8], start: usize, units: &[u16]) -> Option<usize> {
+        let mut pos = start;
+        for &unit in units {
+            if pos + 6 > hay.len() || hay[pos] != b'\\' || hay[pos + 1] != b'u' {
+                return None;
+            }
+            let h0 = u16::from(hex_nibble(hay[pos + 2])?);
+            let h1 = u16::from(hex_nibble(hay[pos + 3])?);
+            let h2 = u16::from(hex_nibble(hay[pos + 4])?);
+            let h3 = u16::from(hex_nibble(hay[pos + 5])?);
+            let decoded = (h0 << 12) | (h1 << 8) | (h2 << 4) | h3;
+            if decoded != unit {
+                return None;
+            }
+            pos += 6;
+        }
+        Some(pos)
+    }
+
     fn matches_unicode_escape_at(&self, hay: &[u8], start: usize) -> Option<usize> {
         let mut pos = start;
         for (ascii, units) in &self.chars {
             if pos >= hay.len() {
                 return None;
+            }
+            // Try `\uXXXX` before raw ASCII fallback so literals containing `\` match
+            // escapes like `\u005c` instead of consuming the leading backslash as a literal.
+            if let Some(next_pos) = Self::match_unicode_units(hay, pos, units) {
+                pos = next_pos;
+                continue;
             }
             if let Some(byte) = ascii {
                 if hay[pos] == *byte {
@@ -552,20 +577,7 @@ impl EncodedLiteral {
                     continue;
                 }
             }
-            for &unit in units {
-                if pos + 6 > hay.len() || hay[pos] != b'\\' || hay[pos + 1] != b'u' {
-                    return None;
-                }
-                let h0 = u16::from(hex_nibble(hay[pos + 2])?);
-                let h1 = u16::from(hex_nibble(hay[pos + 3])?);
-                let h2 = u16::from(hex_nibble(hay[pos + 4])?);
-                let h3 = u16::from(hex_nibble(hay[pos + 5])?);
-                let decoded = (h0 << 12) | (h1 << 8) | (h2 << 4) | h3;
-                if decoded != unit {
-                    return None;
-                }
-                pos += 6;
-            }
+            return None;
         }
         Some(pos)
     }
@@ -2082,5 +2094,25 @@ mod tests {
         assert!(homes.iter().any(|home| home == &foreign_fixture_path));
         assert!(users.iter().any(|user| user == "fixture-account"));
         assert!(users.iter().any(|user| user == "stage-account"));
+    }
+
+    #[test]
+    fn find_leak_catches_unicode_escaped_backslash_literals() {
+        let redactor = Redactor::for_single_user("local-user", "/tmp/local-home")
+            .expect("redactor")
+            .with_known_secrets(&[String::from("a\\b")]);
+        assert_eq!(
+            redactor.find_leak(br"\u0061\u005c\u0062"),
+            Some(LeakClass::KnownSecret)
+        );
+        assert_eq!(
+            redactor.find_leak(br"a\u005cb"),
+            Some(LeakClass::KnownSecret)
+        );
+        assert_eq!(
+            redactor.find_leak(br"a\\u0062"),
+            Some(LeakClass::KnownSecret)
+        );
+        assert_eq!(redactor.find_leak(br"a\u0062"), None);
     }
 }
