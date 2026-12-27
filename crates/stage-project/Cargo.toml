@@ -1,0 +1,18 @@
+[package]
+name = "stage-project"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+stage-core = { path = "../stage-core" }
+serde_json = "1"
+sha2 = "0.10"
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+stage-test-support = { path = "../stage-test-support" }

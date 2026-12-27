@@ -5,54 +5,7 @@ Stage v0 deliberately proves one macOS stage (the Glance hidden background GUI a
 Linux-side CLI and daemon. The standalone product generalises the same model to multiple stages,
 profiles, a Rune GUI and a privileged helper without weakening the v0 safety rules.
 
-## 1. Current v0 foundation
-
-Stage v0 is a working reference implementation, not a mock-up:
-
-- **Twin stage**: a dedicated non-admin macOS account (`glance-stage`, uid 502) logged in as a
-  hidden background GUI session through Screen Sharing, with a virtual 120 Hz display
-  (1800x1169 pt, no notch) when it is a Stage Host. The console user's session, apps, files and
-  `/Applications/Glance.app` are never touched.
-- **Linux-side daemon**: `stage daemon` is a systemd user unit (`stage-daemon@glance`) that holds
-  one persistent Screen Sharing/RFB connection to the stage from up to down (SPEC fact 24). Long
-  flows must be started under `systemd-run --user` so an OpenCode restart cannot kill them before
-  their `stage down` cleanup (SPEC fact 27).
-- **Mac-side lab**: a WatchPaths runner, console watchdog (`watchprobe`), `consolestate`,
-  snapshots/diffs, `panelprobe.swift` (SPEC fact 28), `hidden-watch`, and the job guard/audit.
-- **Leases (R18)**: `mac.lease.json` under the evidence root is an atomic tmp+rename lease with
-  owner/reason/acquired/expires, same-owner renewal, expired-lease reclaim and conflict exit 97.
-  `profiles/glance/run-gates.sh` acquires a lease before `stage up`, releases it after `stage down`
-  and fails fast on conflict without touching the stage.
-- **Evidence**: Twin bundles under `evidence/runs/<stamp>-<name>/verdict.json`, Shadow bundles under
-  `evidence/shadow/<stamp>-<name>/verdict.json`, composite certification verdicts at
-  `evidence/composite-*.json`, and `stage evidence list|show|prune` with newest-first ordering.
-- **Shadow Phase 1–3** (`docs/SHADOW-SPEC.md`): Shadow runs on the console user's real physical
-  panel, hidden below the wallpaper; it is off by default, needs per-run consent (>= 4 trimmed
-  chars), is badged `hidden, not isolated`, and is controlled by a preflight/script guard with a
-  Shadow lock and clean evidence bundle. `stage shadow run` enforces guards, snapshots machine
-  state, runs the payload with the `STAGE_SHADOW` contract environment, and records
-  `ShadowVerdict`. `stage compose` certifies only when both Twin and Shadow evidence are clean for
-  the same app commit and binary sha256 within the max age; neither half certifies alone.
-- **Phase 3 live proof (2026-12-19)**: the Shadow runner proved the real Mac panel cleanly
-  (built-in 1800x1169 @ 120 Hz, notch 38/790/790, four physical checks, watcher clean, frontmost
-  clean, `machine_state_changes=[]`). The Glance payload through `scripts/gate-settings.sh --hidden`
-  failed because its harness injects `libvsession.dylib`: ~10 MB baseline memory overhead and exit
-  75 inconclusive under load (Fact 29). This confirms Shadow Phase 2 needs a native
-  `STAGE_SHADOW=1` hook in the app without dylib injection for real-panel certification.
-- **Twin footprint floor (Fact 30, macOS 27.2.1 build 26B131)**: measured `stage status
-  --footprint` fell from 2309 MB untrimmed (360 procs, 4213.5 MB RSS) to 1961 MB (-348 MB /
-  -15 percent, 302 procs) with 33-label Lean overrides, and 1811 MB (-498 MB / -22 percent, 297
-  procs) with Finder and Dock unloaded. Under SIP, 44 of 46 Apple launch agents refused
-  `launchctl bootout` with exit 150 and respawned via MachServices/XPC after re-login despite
-  `launchctl disable` returning 0; only Finder and Dock accepted bootout and stayed absent across
-  re-login (needing `launchctl bootstrap`, not `kickstart`, to revive). The Twin hard floor on
-  SIP-enabled macOS is therefore ~1.8 GB active (0 MB active GUI at rest); Shadow
-  (`STAGE_SHADOW=1`) is the ~30-100 MB low-RAM path.
-- **Profiles (new foundation)**: `crates/stage-core/src/profile.rs` defines the measured toggle
-  catalog, presets (Lean/Realistic/Custom), resource budgets, validation badges/warnings/errors,
-  deterministic 128-bit FNV-1a profile hashes and profile diffs, all pure and Linux-testable.
-
-## 2. Workspace and component boundaries
+## 1. Workspace and component boundaries
 
 | Component | Platform | Responsibility | Must never |
 |---|---|---|---|
@@ -67,39 +20,21 @@ Stage v0 is a working reference implementation, not a mock-up:
 listing/pruning and Shadow/composite composition are testable on Linux with temp directories and
 no Mac SSH. Platform code stays behind the Mac backend.
 
-## 3. Daemon and socket protocol
+Distribution/signing: Stage is signed with a local stable self-signed code-signing identity
+created or reused at install (in the owner's login keychain or a Stage-owned keychain) so TCC
+grants persist across Stage updates; there is no Developer ID and no notarization. Upgrade
+re-signs with the same identity, uninstall offers to remove it, and `doctor` reports identity
+presence/validity and grant state.
 
-The CLI and GUI are both clients of `staged`. The v0 socket is
-`$XDG_RUNTIME_DIR/stage/<name>.sock` with one JSON object per line each way; every response carries
-`ok` and, on failure, `error`. Current ops: `status`, `shot`, `click`, `move`, `drag`, `type`,
-`key`, `combo`, `connect`, `disconnect`.
+## 2. Daemon and socket protocol
 
-Complete v1 read+write control-plane protocol (same JSON-lines envelope, versioned handshake,
-local peer authentication, no network listener by default, all handled before the `want_up` viewer
-gate and emitting best-effort `events.jsonl` records on state mutations):
+The CLI and GUI are both clients of `staged` over a local JSON-lines socket (no network listener by
+default). Policy refusals (`Error::Refused`) are distinguishable from I/O/protocol errors, and state
+mutations emit best-effort event records. The daemon owns viewer lifetime (hold from up to down,
+reconnect/reset once if capture is broken), leases and stage locks. CLI and GUI commands are thin
+RPC calls plus local pure `stage-core` operations.
 
-- `hello` (`protocol_version=1`, stage, full ops list), `profiles.catalog`,
-  `profiles.validate {profile}`, `profiles.plan {profile, uid, account?, full_name?, approval_id?}`
-  (`profiles.diff`/`profiles.hash` remain pure core/CLI helpers in v1).
-- `leases.status|acquire|release` with the same atomic semantics as the CLI.
-- `stages.list`, `stages.create {profile, account, uid}`, `stages.clone {source, name, account, uid}`,
-  `stages.transition {name, to, reason}` (start/stop/reset/destroy later map onto transitions).
-- `approvals.list|request|approve|deny|expire` (R21).
-- `evidence.list` and `events.list` with cursor/category/stage/limit filters.
-- Policy refusals (`Error::Refused`) return `ok:false` with `error_code:"refused"` alongside the
-  error text; I/O/protocol failures use `error_code:"error"`. `stage_core::rpc::DaemonClient`
-  exposes typed methods (`hello`, `status`, `profiles_catalog`, `validate_profile`, `plan_profile`,
-  `leases_status`, `lease_acquire`, `lease_release`, `stages_list`, `stage_create`, `stage_clone`,
-  `stage_transition`, `approvals_list`, `approval_request`, `approval_decide`, `approval_expire`,
-  `evidence_list`, `events_list`) and maps `error_code:"refused"` back to `Error::Refused`.
-- Future additions (not in v1): `stages.start|stop|reset|destroy`, `stages.health`, `evidence.show/prune`
-  daemon ops, `jobs.run/status/cancel`, subscriptions/stream events for a live GUI timeline.
-
-The daemon owns viewer lifetime (hold from up to down, reconnect/reset once if capture is broken),
-leases and stage locks. CLI and GUI commands are thin RPC calls plus local pure `stage-core`
-operations.
-
-## 4. Multi-stage lifecycle
+## 3. Multi-stage lifecycle
 
 Stages are declarative objects built from a validated profile; no mutation happens outside explicit
 lifecycle operations.
@@ -131,7 +66,7 @@ lifecycle operations.
 All stage transitions are policy-checked, rate-limited and audited with evidence bundles. Concurrent
 stages are bounded by free RAM (16 GB Mac → 1–2 stages in v0 measurements) and lease/lock rules.
 
-## 5. R21 approvals queue
+## 4. R21 approvals queue
 
 Some operations cannot be automated safely or at all without human presence (Accessibility/Input
 Monitoring TCC grants on non-admin stages, GUI-only settings, admin escalation, login-item/BTM
@@ -149,18 +84,29 @@ changes, privileged helper actions beyond the allowlist). R21 defines a durable 
 - Requests are visible in the same daemon event stream as stage lifecycle and evidence, so the GUI
   approvals panel and CLI agree.
 
-## 6. Profiles and Glance `stage.toml` integration
+Separately, shared-session macOS TCC permissions use an owner-initiated setup step (`stage
+permissions`, onboarding or `stage doctor` remediation) that triggers prompts for Stage's own
+Accessibility, Screen Recording and Input Monitoring (listen-only owner-input detector) and the
+app under test's declared permissions; approvals yield real (`native`) grants. Real runs preflight
+all required grants and never prompt (missing grants refuse before launch with "run the permission
+setup"; a prompt during a run fails the run). Shared-session denied/not-determined `tcc-isolated`
+states are emulated through the in-app adapter for app-handling tests (none for non-cooperating
+apps; OS enforcement requires `fidelity: native`); isolated accounts keep native helper seeding.
+Apps launch via LaunchServices as their own responsible process, and setup warns on ad-hoc-signed
+apps (grants reset each rebuild) recommending a stable signing identity.
+
+## 5. Profiles and Glance `stage.toml` integration
 
 A standalone profile is a validated, hashed document:
 
 - `StageProfile`: name (`[a-z0-9_-]+`), `kind` (`twin`/`shadow`), `preset`
   (`lean`/`realistic`/`custom`), `admin`, `budget` (`max_rss_mb`, `max_idle_cpu_pct`, both
   optional), `enabled_toggles`, `protected_apps`.
-- `builtin_catalog()` carries measured entries (macOS 26B131 from
-  `prototypes/trim-proposal.md`) with scope (`stage_only` / `machine_wide_blocked`), mechanism
-  (`launchd` / `defaults` / `scripted_gui` / `needs_admin`), effect (`live` / `after_relogin` /
-  `creation_only`), estimated RSS, dependencies and default off. Machine-wide entries (Night Shift,
-  True Tone, Wi-Fi, Bluetooth, system volume, display sleep assertions) are always rejected.
+- `builtin_catalog()` carries measured entries (macOS 26B131) with scope (`stage_only` /
+  `machine_wide_blocked`), mechanism (`launchd` / `defaults` / `scripted_gui` / `needs_admin`),
+  effect (`live` / `after_relogin` / `creation_only`), estimated RSS, dependencies and default
+  off. Machine-wide entries (Night Shift, True Tone, Wi-Fi, Bluetooth, system volume, display
+  sleep assertions) are always rejected.
 - Presets: Lean (no toggles, 2500 MB RSS cap, 5% idle CPU cap), Realistic (`now_playing`,
   `batteries`, `finder_quicklook`, `notifications`, `spotlight`, 3800 MB, 10% CPU), Custom (no
   toggles, no caps). Validation computes estimated RSS (Twin base 1650 MB, Shadow base 0 MB, plus
@@ -179,41 +125,30 @@ A standalone profile is a validated, hashed document:
   binary sha256 and console/machine-state facts so certification and regression claims stay
   tied to an exact measured artifact.
 
-## 7. Shadow implementation constraints for standalone
+## 6. Shadow implementation constraints for standalone
 
 From Phase 1–3 and Fact 29:
 
 - Twin and Shadow are distinct kinds: Twin measures in a hidden test account (regression
-  detection only); Shadow runs hidden below the wallpaper on the console real panel (physical
-  checks only: built-in panel, >= 120 Hz, hardware notch geometry, dock/menu-bar visible frame via
-  read-only `panelprobe.swift`). Composite certification requires both clean for the same app
-  commit + binary sha256 within the configured max age.
+  detection only); Shadow runs in the console session while the owner is active on the real
+  built-in panel, never taking the cursor or keyboard focus and never showing on screen (a
+  below-wallpaper window level is an implementation detail). Shadow supplies the real-panel
+  checks (built-in panel, observed refresh, hardware notch geometry, dock/menu-bar visible frame
+  via read-only `panelprobe.swift`); a virtual-display mechanism can only yield emulated
+  panel/notch fidelity. Composite certification requires both clean for the same app commit +
+  binary sha256 within the configured max age.
 - Shadow is off by default and local-first: disabled config or missing per-run consent refuses
   with exit 97 before any SSH; the script guard rejects display assertions, machine-wide writes,
   name-based kills, privilege escalation, protected apps and Discord; a Shadow lock prevents
   concurrent runs; the hidden watcher must be running with no `VIOLATION`; a Glance dev bundle
   prefix (`com.heyimteee.glance.dev`) winning frontmost is a hijack while ordinary user app
   switching is recorded and allowed.
-- Native `STAGE_SHADOW=1` support in the app (hidden below wallpaper, never activate, heartbeat)
-  is required for the first genuinely clean real-panel memory certification. Dylib-injected
-  harness runs (`scripts/gate-settings.sh --hidden` injecting `libvsession.dylib`) add ~10 MB
-  baseline overhead and exit 75 inconclusive under load; standalone Shadow verification must not
-  reuse that injection path.
+- Support for the mode-neutral in-app adapter contract (the three coexistence guarantees in the
+  console presentation, heartbeat, and the authenticated in-process adapter for native
+  click/typing plus emulated foreground/real-cursor) is required for the first genuinely clean
+  real-panel memory certification; below-wallpaper window level is the reference technique, not
+  the contract. Dylib-injected harness runs (`scripts/gate-settings.sh --hidden`
+  injecting `libvsession.dylib`) add ~10 MB baseline overhead and exit 75 inconclusive under load;
+  standalone Shadow verification must not reuse that injection path.
 - Panel/geometry and machine-state readings come from read-only probes; Shadow never edits the
   console's protected preferences or leaves hidden watchers running after cleanup.
-
-## 8. Safety and verification invariants
-
-- Hard rules R1–R8 remain binding in every component: never touch the console user, run guarded
-  jobs only as the stage account, kill only checked PIDs Stage started, attach the watchdog
-  verdict to every run, snapshot console processes before/after transitions, ask for admin only
-  when needed, keep the viewer connected, and never report a check that did not run as pass.
-- Leases serialise Mac use between agents; conflicts exit 97; a flow that failed to acquire a
-  lease never starts or stops a stage and never releases another owner's lease. Release failures
-  warn on stderr without clobbering a gate exit code.
-- Evidence is append-only per run under the evidence root; listing/pruning degrades gracefully
-  when a kind directory is missing; composite verdicts enumerate what Twin proved, what Shadow
-  proved and what remains unproved.
-- Core logic (profile catalog/presets/validation/hash/diff, evidence listing/show/prune, leases,
-  Shadow policy/composition) is verified in Linux unit tests and offline temp-config smokes;
-  only real Mac panel runs (probe/live Shadow/Twin gates) require the owner's Mac and its lease.

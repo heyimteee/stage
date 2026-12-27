@@ -32,6 +32,18 @@ const CLIENT_VERSION: &[u8; 12] = b"RFB 003.889\n";
 /// the target; deliberately not Meta).
 const KEYSYM_SHIFT_L: u32 = 0xFFE1;
 
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn set_stream_timeouts(stream: &TcpStream, timeout: Option<Duration>) -> Result<(), Error> {
+    stream.set_read_timeout(timeout).map_err(Error::Io)?;
+    stream.set_write_timeout(timeout).map_err(Error::Io)?;
+    Ok(())
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("io: {0}")]
@@ -301,7 +313,8 @@ fn md5_key(shared: &[u8]) -> [u8; 16] {
 }
 
 fn aes128_ecb_encrypt(key: &[u8; 16], data: &[u8]) -> Vec<u8> {
-    let cipher = Aes128::new_from_slice(key).expect("16-byte AES key");
+    let key = aes::cipher::generic_array::GenericArray::from_slice(key);
+    let cipher = Aes128::new(key);
     let mut out = data.to_vec();
     for chunk in out.as_chunks_mut::<16>().0 {
         let mut block = aes::cipher::generic_array::GenericArray::clone_from_slice(chunk);
@@ -447,7 +460,7 @@ impl Shared {
     }
 
     fn register_watcher(&self) -> u64 {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = lock(&self.inner);
         let id = inner.next_watcher;
         inner.next_watcher += 1;
         let begun_seq = inner.begun_seq;
@@ -634,6 +647,28 @@ pub struct Viewer {
     reader: Option<thread::JoinHandle<()>>,
 }
 
+fn validate_credentials(creds: &Credentials) -> Result<(), Error> {
+    if creds.user.len() >= 64 {
+        return Err(Error::Protocol(
+            "username too long for ARD auth".to_string(),
+        ));
+    }
+    if creds.password.len() >= 64 {
+        return Err(Error::Protocol(
+            "password too long for ARD auth".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn effective_timeout(timeout: Duration) -> Duration {
+    if timeout.is_zero() {
+        Duration::from_millis(1)
+    } else {
+        timeout
+    }
+}
+
 impl Viewer {
     pub fn connect(
         host: &str,
@@ -641,21 +676,8 @@ impl Viewer {
         creds: &Credentials,
         timeout: Duration,
     ) -> Result<Viewer, Error> {
-        if creds.user.len() >= 64 {
-            return Err(Error::Protocol(
-                "username too long for ARD auth".to_string(),
-            ));
-        }
-        if creds.password.len() >= 64 {
-            return Err(Error::Protocol(
-                "password too long for ARD auth".to_string(),
-            ));
-        }
-        let effective = if timeout.is_zero() {
-            Duration::from_millis(1)
-        } else {
-            timeout
-        };
+        validate_credentials(creds)?;
+        let effective = effective_timeout(timeout);
         let addrs: Vec<_> = (host, port).to_socket_addrs().map_err(Error::Io)?.collect();
         if addrs.is_empty() {
             return Err(Error::Protocol(format!("cannot resolve {host}:{port}")));
@@ -671,7 +693,7 @@ impl Viewer {
                 Err(e) => last_err = Some(e),
             }
         }
-        let mut stream = match stream {
+        let stream = match stream {
             Some(s) => s,
             None => {
                 return Err(match last_err {
@@ -688,8 +710,27 @@ impl Viewer {
                 })
             }
         };
-        let _ = stream.set_read_timeout(Some(effective));
-        let _ = stream.set_write_timeout(Some(effective));
+        Self::handshake(stream, creds, effective)
+    }
+
+    /// Complete the RFB/ARD handshake over an already-connected TCP stream. Callers that
+    /// validate/parse the endpoint themselves can connect with `TcpStream::connect_timeout`
+    /// and pass the exact connected stream here without any re-resolution.
+    pub fn from_tcp_stream(
+        stream: TcpStream,
+        creds: &Credentials,
+        timeout: Duration,
+    ) -> Result<Viewer, Error> {
+        validate_credentials(creds)?;
+        Self::handshake(stream, creds, effective_timeout(timeout))
+    }
+
+    fn handshake(
+        mut stream: TcpStream,
+        creds: &Credentials,
+        effective: Duration,
+    ) -> Result<Viewer, Error> {
+        set_stream_timeouts(&stream, Some(effective))?;
 
         // ProtocolVersion: read the server's, announce ours (003.889).
         let mut version = [0u8; 12];
@@ -770,8 +811,7 @@ impl Viewer {
         write_all(&mut stream, &encode_set_pixel_format(), "set-pixel-format")?;
         write_all(&mut stream, &encode_set_encodings(), "set-encodings")?;
 
-        let _ = stream.set_read_timeout(None);
-        let _ = stream.set_write_timeout(None);
+        set_stream_timeouts(&stream, None)?;
 
         let shared = Arc::new(Shared {
             width,
@@ -828,7 +868,7 @@ impl Viewer {
         let total = u64::from(self.width) * u64::from(self.height);
         let deadline = Instant::now() + timeout;
         loop {
-            let mut inner = self.shared.inner.lock().unwrap();
+            let mut inner = lock(&self.shared.inner);
             if let Some(w) = inner.watchers.get(&watcher_id).cloned() {
                 if w.saw_completion && w.pixels >= total {
                     let rgb = inner.fb.clone();
@@ -858,7 +898,10 @@ impl Viewer {
                 return Err(Error::Timeout("capture"));
             }
             let remaining = deadline - now;
-            let (guard, _) = self.shared.cond.wait_timeout(inner, remaining).unwrap();
+            let (guard, _) = match self.shared.cond.wait_timeout(inner, remaining) {
+                Ok(result) => result,
+                Err(poisoned) => poisoned.into_inner(),
+            };
             inner = guard;
         }
     }
@@ -884,6 +927,10 @@ impl Viewer {
     }
 
     /// Move, wait 150 ms, button 1 down, wait 80 ms, button up.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "RFB input gesture pacing requires inter-event timing"
+    )]
     pub fn click(&self, x: u16, y: u16) -> Result<(), Error> {
         self.pointer(x, y, 0)?;
         thread::sleep(Duration::from_millis(150));
@@ -894,6 +941,10 @@ impl Viewer {
 
     /// Button 1 down at (x1,y1), `steps` interpolated moves with button 1
     /// held (~16 ms apart), then button up at (x2,y2).
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "RFB input gesture pacing requires inter-event timing"
+    )]
     pub fn drag(&self, x1: u16, y1: u16, x2: u16, y2: u16, steps: u32) -> Result<(), Error> {
         let steps = steps.max(1);
         self.pointer(x1, y1, 1)?;
@@ -907,6 +958,10 @@ impl Viewer {
     }
 
     /// Press and release a keysym with 30 ms gaps.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "RFB input gesture pacing requires inter-event timing"
+    )]
     pub fn key(&self, keysym: u32) -> Result<(), Error> {
         self.send_key(true, keysym)?;
         thread::sleep(Duration::from_millis(30));
@@ -916,6 +971,10 @@ impl Viewer {
     }
 
     /// Type ASCII text; shifted characters are wrapped in Shift_L down/up.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "RFB input gesture pacing requires inter-event timing"
+    )]
     pub fn type_text(&self, text: &str) -> Result<(), Error> {
         if !text.is_ascii() {
             return Err(Error::Protocol("type_text expects ASCII text".to_string()));
@@ -936,6 +995,10 @@ impl Viewer {
 
     /// E.g. "Command+space", "Command+Shift+4", "Control+a": hold the
     /// modifiers (in order), tap the last key, release modifiers reversed.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "RFB input gesture pacing requires inter-event timing"
+    )]
     pub fn combo(&self, spec: &str) -> Result<(), Error> {
         let parts: Vec<&str> = spec.split('+').map(str::trim).collect();
         if parts.is_empty() || parts.iter().any(|p| p.is_empty()) {
@@ -985,9 +1048,17 @@ impl Viewer {
         }
         self.shared.cond.notify_all();
         if let Ok(stream) = self.writer.lock() {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "close is infallible and the socket is being torn down; a shutdown error cannot change the outcome"
+            )]
             let _ = stream.shutdown(Shutdown::Both);
         }
         if let Some(handle) = self.reader.take() {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "close is infallible; a panicked reader thread is already recorded as a failure on the shared state"
+            )]
             let _ = handle.join();
         }
     }
@@ -996,7 +1067,7 @@ impl Viewer {
         if !self.shared.is_alive() {
             return Err(Error::Closed);
         }
-        let mut stream = self.writer.lock().unwrap();
+        let mut stream = lock(&self.writer);
         match stream.write_all(bytes) {
             Ok(()) => Ok(()),
             Err(e) => {
@@ -1243,5 +1314,16 @@ mod tests {
         assert_eq!(interpolate(10, 20, 2, 4), 15);
         assert_eq!(interpolate(10, 20, 4, 4), 20);
         assert_eq!(interpolate(20, 10, 4, 4), 10);
+    }
+
+    #[test]
+    fn stream_timeout_errors_are_propagated() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let client = TcpStream::connect(addr).expect("connect");
+        let (_server, _) = listener.accept().expect("accept");
+        let error = set_stream_timeouts(&client, Some(Duration::ZERO))
+            .expect_err("zero timeout is rejected by the OS");
+        assert!(matches!(error, Error::Io(_)), "{error:?}");
     }
 }

@@ -52,11 +52,6 @@ pub fn status(path: &Path, now_unix: u64) -> Result<Option<(Lease, LeaseState)>>
 }
 
 fn write_atomic(path: &Path, lease: &Lease) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-        }
-    }
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_nanos())
@@ -73,6 +68,10 @@ fn write_atomic(path: &Path, lease: &Lease) -> Result<()> {
         .map_err(|error| Error::Config(format!("lease json: {error}")))?;
     std::fs::write(&tmp, json)?;
     if let Err(error) = std::fs::rename(&tmp, path) {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "returns the rename error; failing to clean up the temp file is secondary and cannot displace it"
+        )]
         let _ = std::fs::remove_file(&tmp);
         return Err(Error::Io(error));
     }
@@ -164,6 +163,10 @@ mod tests {
 
     fn cleanup(path: &Path) {
         if let Some(parent) = path.parent() {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "test cleanup of the temporary directory is best-effort and has no error channel"
+            )]
             let _ = std::fs::remove_dir_all(parent);
         }
     }
@@ -275,12 +278,13 @@ mod tests {
         let root = std::env::temp_dir().join(format!("stage-lease-cfg-{}", std::process::id()));
         let cfg = Config {
             mac: crate::config::Mac {
-                ssh_host: String::from("macbook"),
+                ssh_host: Some(String::from("macbook")),
                 vnc_host: String::from("127.0.0.1"),
                 vnc_port: 5900,
                 console_user: String::from("alice"),
                 lab_dir: String::from("dev/stage-lab"),
             },
+            local: crate::config::Local::default(),
             stage: crate::config::Stage {
                 name: String::from("glance"),
                 account: String::from("glance-stage"),
@@ -289,6 +293,14 @@ mod tests {
                 shared: String::from("/Users/Shared/glance-lab"),
                 evidence: root.to_string_lossy().into_owned(),
                 idle_down_minutes: None,
+                helper_bin: None,
+                viewerd_bin: None,
+                panel_probe: None,
+                golden_home_tag: None,
+                profile_hash: None,
+                prelogin_disable_labels: Vec::new(),
+                viewer_grace_ms: None,
+                install_layout: None,
             },
             shadow: crate::config::ShadowConfig::default(),
         };

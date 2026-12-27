@@ -25,7 +25,7 @@ fn valid_name(name: &str) -> bool {
         && !name.starts_with('-')
 }
 
-fn audit_dir(cfg: &Config) -> PathBuf {
+pub fn audit_dir(cfg: &Config) -> PathBuf {
     cfg.evidence_root().join("joblog")
 }
 
@@ -44,7 +44,6 @@ pub fn run(
     }
     let id = format!("{}-{}", stamp(), name);
     let dir = audit_dir(cfg);
-    std::fs::create_dir_all(&dir)?;
     let mode_s = if mode == Mode::Apply {
         "apply"
     } else {
@@ -83,20 +82,24 @@ pub fn run(
          else rm -f {jobs}/{id}.job; echo 'STAGE: timeout waiting for job result'; exit 98; fi",
         uid = cfg.stage.uid
     );
+    let host = cfg.mac.ssh_target().ok_or_else(|| {
+        Error::Config(
+            "remote-controller command requires [mac].ssh_host (local v2 uses the daemon)".into(),
+        )
+    })?;
     let mut child = Command::new("ssh")
         .arg("-o")
         .arg("BatchMode=yes")
-        .arg(&cfg.mac.ssh_host)
+        .arg(host)
         .arg(remote)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
-    child
-        .stdin
-        .take()
-        .expect("stdin")
-        .write_all(format!("{header}{script}").as_bytes())?;
+    let Some(mut stdin) = child.stdin.take() else {
+        return Err(Error::Command(String::from("ssh stdin is not piped")));
+    };
+    stdin.write_all(format!("{header}{script}").as_bytes())?;
     let out = child.wait_with_output()?;
     let mut output = String::from_utf8_lossy(&out.stdout).into_owned();
     let err = String::from_utf8_lossy(&out.stderr);

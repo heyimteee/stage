@@ -132,28 +132,30 @@ Protocol v1 clients are accepted for one major release on legacy v1 ops only.
     "class": "capability_failure",
     "severity": "error",
     "phase": "preflight",
-    "message": "mode twin cannot satisfy required capability physical-panel",
+    "message": "physical-panel requires native fidelity, but the delivered mechanism in this run yields emulated",
     "retryable": false,
     "retry": {"eligible": false, "max_attempts": 0, "backoff": "none",
               "requires": [], "reason": "capability_absent"},
     "remediation": {
-      "summary": "Select a mode that declares physical-panel.",
+      "summary": "Drop the native-fidelity requirement, accept recorded emulated fidelity, or run where a real built-in panel probe delivers native facts.",
       "agent_action": "stop",
       "human_required": false, "requires_sudo": false, "requires_reboot": false,
       "docs_ref": "docs/modes.md#capabilities",
       "steps": [{"id": "modes", "kind": "stage_command", "argv": ["stage", "modes", "--json"]},
-                {"id": "shadow", "kind": "stage_command", "argv": ["stage", "plan", "--mode", "shadow"]}],
-      "do_not": ["switch mode silently"]
+                {"id": "plan", "kind": "stage_command", "argv": ["stage", "plan", "--mode", "twin"]}],
+      "do_not": ["switch mode silently", "treat emulation as native"]
     },
     "context": {"mode": "twin", "operation": "tests.run"},
-    "details": {"required": ["physical-panel"], "available_modes": ["shadow"]}
+    "details": {"required": [{"capability": "physical-panel", "fidelity": "native"}],
+                "observed": {"available": true, "fidelity": "emulated", "mechanism": "virtual display matching built-in panel",
+                             "observation_source": "display descriptor probe"}}
   }],
   "primary_error_id": "e1",
   "warnings": [],
   "cleanup": {"required": false, "status": "not_required", "verified": true, "steps": [], "residual": {}},
   "partial_state": {"present": false, "safe_to_retry": true, "blocks": [], "summary": "No host state modified.", "recovery": []},
   "evidence": {"bundle_id": null, "redacted": true},
-  "error": "mode twin cannot satisfy required capability physical-panel",
+  "error": "physical-panel requires native fidelity, but the delivered mechanism in this run yields emulated",
   "error_code": "error"
 }
 ```
@@ -166,6 +168,7 @@ Relevant RPC/MCP mappings:
 | `request.invalid`, `request.unknown_op`, `config.mode_ambiguous`, `config.mode_not_allowed`, `config.run_not_found`, `config.usage_invalid` | 2 | no | malformed/unsupported request or explicit mode/selector missing |
 | `daemon.unavailable`, `daemon.restarted`, `daemon.state_stale`, `daemon.busy` | 6 | conditional | socket absent/restarting/state drift; reconcile/recovers per retry eligibility |
 | `daemon.protocol_unsupported`, `daemon.event_log_unavailable` | 6 | no | version mismatch / fail-closed event append |
+| `daemon.recovery_required` | 6 | conditional | pending failed op needs in-process recovery; details name op and failing boundary; restore write access then retry |
 | `daemon.idempotency_conflict` | 2 | no | same key, different payload |
 | `policy.peer_denied`, `policy.mode_conflict`, `policy.lease_conflict`, `policy.approval_required`/`denied`/`expired`, `policy.self_approval`, `policy.guard_refused`, `lifecycle.invalid_transition` | 97 | no | ownership/policy/approval/lease/precondition gate; lease conflict carries holder/expiry + wait remediation |
 | `capability.missing`, `capability.mode_unavailable`, `capability.sip_posture_mismatch` | 7 | no | capability/mode/SIP prerequisite absent before side effects |
@@ -194,9 +197,11 @@ All carry `schema_version`. Key shapes:
 ```json
 // Mode (modes.list item)
 {"mode":"bare","isolation":"dedicated_account","sip":"custom_without_fs","display":"virtual",
+ "display_fidelity":"emulated","display_mechanism":"virtual display matching built-in panel",
  "memory_class":"low","capabilities":["gui","app-launch","ax","virtual-display","bare-trim"],
+ "capability_results":{"gui":{"status":"available","fidelity":"native","expected_fidelity":null,"mechanism":"dedicated Aqua session","observation_source":"session probe","reason":null}},
  "available":false,"blockers":["policy.consent_missing"],
- "badges":["low-memory","bare-opt-in"],"missing_capabilities":["physical-panel"]}
+ "badges":["low-memory","bare-opt-in"],"missing_capabilities":[]}
 
 // Plan (plan.resolve result — Area 03 plan-v1 schema embedded/wrapped)
 {"plan_version":1,"plan_hash":"sha256:...","manifest":{"path":"Stagefile.yaml","sha256":"..."},
@@ -224,7 +229,9 @@ All carry `schema_version`. Key shapes:
 | Human-only | `approvals.approve`, `approvals.deny`, `leases.acquire --force`, `stages.down --force`, `helper.apply*` | excluded from MCP/RPC agent calls; local interactive TTY confirmation bound to action digest (Area 06/08) |
 
 `plan.resolve` accepts an inline Stagefile or path plus optional `mode`/`stage`; it never mutates.
-If a capability is missing it returns `ok:false` with `capability.missing` and available modes.
+If a capability is unavailable from observed host facts or requires `fidelity: native` while the
+run delivers only emulation, it returns `ok:false` with `capability.missing`, required/observed
+fidelity, mechanism, observation source and clear reason (never passes on emulation).
 `stages.up` with a different mode than the running session refuses (`policy.mode_conflict`) rather
 than reconfiguring silently. Optional `matrix compare` consumes evidence (Area 09), not a
 separate hidden state.
@@ -300,8 +307,13 @@ info, `tools` capability only), `notifications/initialized`, `ping`, `tools/list
   `stage_key`, `stage_logs`, `stage_events`, `stage_evidence_list`, `stage_evidence_show`,
   `stage_approvals_list`, `stage_approvals_request`. `stage_test` uses `tests.run` managed
   lifecycle (defaults detached via MCP and returns a `run_id`); agents poll/reconnect with
-  `stage_runs_show`/`stage_run_wait`. `stage_click`/`stage_type`/`stage_key` require declared
-  capabilities and fail early with `capability.missing` in Shadow for pointer/keyboard.
+  `stage_runs_show`/`stage_run_wait`. `stage_click`/`stage_type`/`stage_key` require observed
+  capability results and fidelity: they use the mode-neutral in-app adapter when the app honors
+  it (native click/typing; emulated foreground/real-cursor state where needed), viewer HID in a
+  viewer-owned session, and Accessibility actions (emulated for pointer/keyboard/text) otherwise;
+  where no non-intrusive mechanism exists the result is `none`, and an opt-in requirement for
+  `fidelity: native` when only emulation is available fails with `capability.missing` and a clear
+  reason (never system-wide or private per-process event injection; never passes on emulation).
 - Input schemas are generated from the same Rust/serde types as RPC and snapshot-tested; every
   tool declares `annotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`,
   `openWorldHint:false`). `stage_down`/`stage_cancel` are destructive; discovery tools read-only.
@@ -309,7 +321,8 @@ info, `tools` capability only), `notifications/initialized`, `ping`, `tools/list
   result envelope; failures return `isError:true` with the same Area 01 error envelope in
   structured content and a text summary. JSON-RPC protocol errors are reserved for bad JSON,
   unknown method/tool (-32601) and schema-invalid params (-32602).
-- `exec`, `apply:true`, `force`, approval decisions and helper/SIP operations are not MCP tools.
+- `exec`, `apply:true`, `force`, permission setup (`stage permissions`), approval decisions and
+  helper/SIP operations are not MCP tools.
   `stage_test` references Stagefile test names; arbitrary scripts are not accepted through MCP
   in v1. Bare runs require an existing valid operator consent recorded through local setup;
   MCP cannot create consent.
@@ -334,7 +347,7 @@ bounded idempotency ledger and event ring. Overload returns `daemon.rate_limited
 | Cursor older than retention | `since_seq < retained_from_seq` | `events.cursor_expired` (exit 6) with current cursor + list snapshot |
 | Duplicate request / lost reply | same idempotency key | replay stored result with `replayed:true`; differing params → `daemon.idempotency_conflict` (2) |
 | Concurrent agents | active lease/stage lock | `policy.lease_conflict`/`daemon.busy` with holder and wait guidance; no force |
-| Mode/capability mismatch | plan/start preflight | `capability.missing`/`config.mode_not_allowed`/`capability.mode_unavailable` before login/apply; remediation lists viable modes |
+| Mode/capability mismatch | plan/start preflight | `capability.missing`/`capability.tcc_grant_missing`/`config.mode_not_allowed`/`capability.mode_unavailable` before login/apply; details include required/observed fidelity, mechanism, observation source; remediation lists viable options/host facts or "run the permission setup" (`stage permissions`), never passes on emulation |
 | Bare selected but SIP not custom | read-only SIP probe in `doctor`/preflight | `capability.sip_posture_mismatch` (7) or `policy.consent_missing` (97), manual remediation only; never invokes SIP changes |
 | Tainted session / capture broken | viewer/session health | `session.tainted`/`viewer.capture_broken` (exit 6/4); remediation explicit `stages.reset` |
 | Timeout / cancel during cleanup | worker deadline/signal | `timeout.*` (98) / `cancel.*` (9) plus cleanup block; if children/labels/lease remain → `cleanup.incomplete` (70), run not passed |
@@ -389,7 +402,7 @@ Linux unit/integration (temp dirs and Unix sockets, no Mac/SSH):
   discover → plan → managed `tests.run` or up → runs.start → shot/logs → evidence → down, with
   one injected failure recovery (`policy.lease_conflict`, `capability.missing`, timeout +
   `cleanup.incomplete`) and cursor resume; zero prompts, stable JSON envelope, identical results
-  across modes except declared capability fields.
+  across modes except recorded capability fidelity/mechanism and host-fact results.
 
 Exit criteria: all protocol/MCP tests pass on Linux; every op has schema + error + idempotency (if
 mutating) coverage; an MCP client can complete the sample workflow without human interaction or

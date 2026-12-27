@@ -11,8 +11,8 @@ Own:
 
 - The **run evidence bundle** written for every run in every mode (Shadow, Twin, Bare), one schema
   and directory layout, with per-test results distinct from the run result and error/cleanup state.
-- **Provenance and fingerprinting**: immutable input hashes/lockfile identity, app artifact identity,
-  Stage build identity, mode/isolation/SIP/capability/display fingerprints.
+- **Provenance and fingerprinting**: immutable input hashes/lockfile identity, app artifact/code-signing identity,
+  Stage build and local self-signed signing identity, TCC grant state, mode/isolation/SIP/capability/display fingerprints.
 - **Measurements** (memory, processes, timing) with method/unit/quality metadata so values remain
   comparable and "not measured" is never confused with zero/pass.
 - **Atomic, immutable, integrity-checked writes**; artifact capture policy; failure evidence when
@@ -49,7 +49,8 @@ Outcomes:
 ## 3. Normative requirements
 
 - **MUST** write one v2 bundle per accepted run in every mode with identical schemas and fields;
-  only fingerprint values and declared capability availability differ by mode.
+  only fingerprint values and recorded capability availability/fidelity/mechanism/observation
+  source/host-fact results differ by run.
 - **MUST** finalize a bundle atomically; a reader never sees a partially written `verdict.json`.
 - **MUST** make finalized bundles immutable: no post-seal writes; changes are new events/records.
 - **MUST** record the work `result` from explicit test results (Area 1/2 semantics) separately from
@@ -174,7 +175,9 @@ Minimal `run.json`:
     "status": "fail", "exit_code": 1, "signal": null,
     "started_at": "…Z", "ended_at": "…Z", "duration_ms": 41200,
     "requirements": ["gui", "clipboard"],
-    "capability_results": [{"id": "gui", "status": "available"}],
+    "capability_results": [{"id": "gui", "status": "available", "fidelity": "native",
+                            "expected_fidelity": null, "mechanism": "Aqua GUI session",
+                            "observation_source": "host_probe", "reason": null}],
     "attempts": [{"attempt": 1, "status": "fail", "exit_code": 1,
                   "artifact_ids": ["a-001"], "errors": ["e1"]}],
     "flake": false, "passed_after_retry": false,
@@ -200,8 +203,9 @@ Minimal `run.json`:
 
 Test status enum: `pass`, `fail`, `error`, `timeout`, `skipped`, `not_run`, `interrupted`. Only a
 test that actually executed and met its assertions is `pass`; `skipped` is permitted only for a
-declared dependency/capability skip allowed by the Stagefile policy (recorded with
-`skipped_reason`, e.g. `capability.missing`, `dependency_failed`, `test.setup_failed`); `not_run` occurs
+declared dependency skip allowed by the Stagefile policy (recorded with
+`skipped_reason`, e.g. `dependency_failed`, `test.setup_failed`); host-fact capability or
+native-fidelity refusals are `not_run`; `not_run` occurs
 after an earlier infrastructure abort. Attempts are recorded individually; a pass after an earlier
 failure sets `flake: true`/`passed_after_retry: true` while the final test status uses the last
 attempt (Area 3).
@@ -270,11 +274,16 @@ shape) plus Stage provenance extensions:
     "sip": {"posture": "custom_without_fs", "required": "csrutil enable --without fs", "observed": true, "parser_version": 1},
     "memory": {"class": "low", "target_active_mb": 550, "estimated_active_mb": null, "at_rest_mb": 0},
     "display": {"width_pt": 1800, "height_pt": 1169, "backing_scale": 2, "refresh_hz": 120,
-                "physical": false, "safe_area_top_pt": 0, "notch": false},
+                "fidelity": "emulated", "mechanism": "virtual display matching built-in panel",
+                "observation_source": "display descriptor probe",
+                "physical": false, "safe_area_top_pt": 38, "notch": true},
     "capabilities": {
-      "gui": {"available": true, "observed": true},
-      "physical-panel": {"available": false, "observed": false,
-                         "reason_code": "capability.missing", "detail": "virtual display"}
+      "gui": {"status": "available", "fidelity": "native", "expected_fidelity": null,
+              "mechanism": "dedicated Aqua session", "observation_source": "session probe",
+              "reason": null},
+      "physical-panel": {"status": "available", "fidelity": "emulated", "expected_fidelity": null,
+                         "mechanism": "virtual display matching built-in panel geometry, scale, 120 Hz and notch safe area",
+                         "observation_source": "display descriptor probe", "reason": null}
     },
     "environment": {"workspace": "<STAGE_WORKSPACE>", "artifacts": "<STAGE_ARTIFACTS>",
                     "locale": "en_US.UTF-8"},
@@ -299,8 +308,11 @@ shape) plus Stage provenance extensions:
 }
 ```
 
-`mode_metadata` is authoritative for behavior parity and contains no personal identifiers or
-secrets (Area 2). Never record raw `csrutil` output if it can vary with host config; record
+Every capability result records `{status, fidelity, expected_fidelity, mechanism, observation_source,
+reason}`; when the mechanism varies within a run (e.g. in-app dispatch vs AX fallback), driver
+events record per-operation fidelity, mechanism and observation source. `mode_metadata` is
+authoritative for behavior parity and contains no personal identifiers or secrets (Area 2). Never
+record raw `csrutil` output if it can vary with host config; record
 normalized fields and a hash. `host_key` is a random locally generated installation identifier
 stored outside evidence, not a hostname, serial, MAC address or account name. Shadow records
 `kind: "shadow"` and badge metadata through the existing ShadowVerdict adapter; v2 consent is
@@ -460,7 +472,8 @@ summary; daemon socket/health/log tail; lease state; stage registry/budget/appro
 inventory, permissions, free space, stale staging/partial bundles, orphaned cleanup markers; events
 parse health/seq continuity/retention floor; lockfile/provenance consistency; mode contract and
 capability probes; Bare SIP posture + protected login-quorum profile validation; restore-guard
-state; display probe; helper/install version/signature; recent failed-run summaries.
+state; display probe; Stage local self-signed identity presence/validity and TCC grant state;
+helper/install version/signature; recent failed-run summaries.
 `--offline` performs local checks only and marks Mac checks `not_checked`; `--deep` runs the deeper
 integrity/read-only checks (Area 10). `--bundle OUT` writes a deterministic, redacted
 `.stage-diag.tar.gz` (staged + atomic rename) containing `doctor.json`, `manifest.json` (hashes) and
@@ -519,6 +532,16 @@ three points: capture/write (structured fields, logs, events, health, metrics me
   from shareable artifacts by default with an explicit acknowledgement required to include them.
 - Directory permissions: evidence root and bundles default 0700 dirs / 0600 files (no group/world
   read); control files preserve atomic-write behavior.
+
+Rules version 2 threads bounded carry state (`ScrubCarry`: a pending key, an open quoted value
+and discovered account names) through consecutive lines, so `key:\nvalue`, `Authorization:
+Bearer\n<token>` and quoted values spanning lines are redacted exactly as whole-text redaction
+does, and a streamed export equals whole-text redaction by construction. An unterminated quote
+keeps redacting to the end of the text (no cap).
+
+The redaction guarantees, streaming rules and documented residuals (including the account-name
+residual) are fixed in [redaction-contract.md](redaction-contract.md); its executable form is
+`crates/stage-core/tests/redaction_corpus.rs`.
 
 ### 4.14 Retention, prune, pin, export and import
 
@@ -651,12 +674,13 @@ fixture bundles list/show/compose unchanged; Area 2 matrix evidence parity.
 macOS acceptance and measurable exit criteria:
 
 - A generic sample suite runs in Shadow, Twin and Bare and produces identical v2 bundle structure
-  and file names; differences appear only in fingerprint values/capability availability; per-mode
-  suite verifies schema fields.
-- Shadow bundle fingerprint shows built-in physical panel and `kind=shadow` badge compatibility;
-  Twin/Bare show virtual display; Bare fingerprint records custom SIP (`custom_without_fs`,
-  filesystem protections disabled, opt-in acknowledged, login-safe profile hash) and no raw
-  personal identifiers.
+  and file names; differences appear only in fingerprint values and capability
+  availability/fidelity/mechanism/observation source; per-mode suite verifies schema fields.
+- Fingerprints record panel/notch/refresh facts with fidelity, mechanism and observation source
+  (real-panel probe yields native; virtual-display/synthesized geometry yields emulated),
+  including `kind=shadow` badge compatibility; Bare fingerprint records custom SIP
+  (`custom_without_fs`, filesystem protections disabled, opt-in acknowledged, login-safe profile
+  hash) and no raw personal identifiers.
 - `stage evidence verify` passes after a real run; mutating one byte of any bundle file causes
   `evidence verify` non-zero with specific code; list never shows staging/partial as completed.
 - Export from a run containing canary personal paths/usernames/tokens/emails has zero canary hits

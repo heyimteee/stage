@@ -1,0 +1,40 @@
+[[finding]]
+path = "crates/stage-core/src/job.rs"
+pattern = "format!-remote-script"
+count = 2
+
+[[finding]]
+path = "crates/stage-core/src/mac.rs"
+pattern = "bash -s"
+count = 2
+
+[[finding]]
+path = "crates/stage-core/src/mac.rs"
+pattern = "format!-remote-script"
+count = 10
+
+[[finding]]
+path = "crates/stage/src/main.rs"
+pattern = "format!-remote-script"
+count = 5
+
+[[finding]]
+path = "crates/stage/src/commands/lifecycle.rs"
+pattern = "format!-remote-script"
+count = 12
+
+[[finding]]
+path = "crates/stage/src/commands/shadow.rs"
+pattern = "format!-remote-script"
+count = 1
+
+[[finding]]
+path = "mac/lab.sh"
+pattern = "os.system"
+count = 1
+
+[[finding]]
+path = "profiles/glance/run-gates.sh"
+pattern = "eval"
+count = 1
+

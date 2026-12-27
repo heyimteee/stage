@@ -29,6 +29,10 @@ fn die(msg: &str) -> ! {
     std::process::exit(2)
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "input timing pacing and settle waits"
+)]
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() {
@@ -176,6 +180,10 @@ fn main() {
 
 /// The line protocol behind `serve`. Every answer is written after the event went out, so the
 /// caller can time down/up and key transitions exactly as it would with CGEventPost.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "input timing pacing and settle waits"
+)]
 fn serve(v: &Viewer, scale: f64) {
     use std::io::{BufRead, Write};
     let stdin = std::io::stdin();
@@ -265,15 +273,26 @@ fn serve(v: &Viewer, scale: f64) {
     }
     // Never leave a button or key held in the session.
     for k in held_keys {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "final key release during input-loop shutdown has no error channel; the session is ending"
+        )]
         let _ = v.key_event(false, k);
     }
     if buttons != 0 {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "final button release during input-loop shutdown has no error channel; the session is ending"
+        )]
         let _ = v.pointer(last.0, last.1, 0);
     }
 }
 
 #[cfg(target_os = "macos")]
-#[allow(unsafe_code)] // CoreGraphics FFI: the only way to read this session's cursor
+#[expect(
+    unsafe_code,
+    reason = "CoreGraphics FFI is the only way to read this session's cursor"
+)]
 mod cursor {
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -316,6 +335,10 @@ mod cursor {
 
 /// Nudge the cursor one point and wait until this session reports it there, re-sending for up to
 /// 5 s; then put it back. Proves the connection's input reaches the session.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "input timing pacing and settle waits"
+)]
 fn warm_input(v: &Viewer, scale: f64) -> Result<(), String> {
     let Some((x, y)) = cursor::location() else {
         if std::env::var_os("STAGE_INPUT_DEBUG").is_some() {

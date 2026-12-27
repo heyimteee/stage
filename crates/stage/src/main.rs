@@ -1,4 +1,6 @@
+#![forbid(unsafe_code)]
 //! `stage`: CLI + viewer daemon for Stage v0 (see docs/SPEC.md).
+
 use anyhow::{anyhow, bail, Context, Result};
 use clap::{Parser, Subcommand};
 use serde_json::{json, Value};
@@ -6,7 +8,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use stage_core::apply::{compile_apply_plan, compile_provision_plan, ApplyPlan, ProvisionPlan};
@@ -17,20 +19,26 @@ use stage_core::approvals::{
 use stage_core::composite::{
     compose, load_twin_evidence, ComposePolicy, CompositeOverall, TwinEvidence,
 };
-use stage_core::events::{append_event, events_path, read_events, EventCategory};
-use stage_core::evidence::{
-    list_evidence, read_evidence_verdict, Bundle, EvidenceKind, EvidenceSummary,
+use stage_core::doctor::{DoctorCheck, DoctorReport};
+use stage_core::error::{
+    from_legacy_error, CleanupReport, ErrorCode, ErrorEnvelope, EvidenceRef, PartialState, Phase,
+    Remediation, RemediationStep, RunContext, StageError,
 };
+use stage_core::events::{append_event, events_path, read_events, EventCategory};
+use stage_core::evidence::Bundle;
 use stage_core::export::{build_export_bundle, write_export_bundle};
 use stage_core::guard::Mode;
 use stage_core::helper::{plan_helper_op, HelperOp};
 use stage_core::lease::{
     acquire as lease_acquire, lease_path, release as lease_release, status as lease_status,
+    LeaseState,
 };
+use stage_core::mode::{self as mode_contract, CapabilityId, ModeId, SipPosture};
 use stage_core::profile::{
-    builtin_catalog, diff_profiles, load_profile, preset_profile, save_profile, validate_profile,
+    builtin_catalog, diff_profiles, load_profile, preset_profile, render_profile, validate_profile,
     Preset, StageKind,
 };
+use stage_core::redact::{redact_envelope_value, Redactor};
 use stage_core::registry::{
     check_concurrency_budget, clone_stage, get_stage, list_stages, register_stage, registry_path,
     transition_stage, StageLifecycleState,
@@ -40,9 +48,19 @@ use stage_core::shadow::{
     valid_consent, validate_shadow_preflight, PanelCheck, PanelGeometry, ShadowPreflightInput,
     ShadowVerdict, SHADOW_BADGE, SHADOW_KIND,
 };
+use stage_core::stagefile::{
+    LoadedStagefile, OverrideSource, PlanOptions, PlanOverride, StagefileError,
+};
 use stage_core::{job, mac, Config};
 
-mod daemon;
+mod client;
+mod commands;
+mod doctor;
+mod selftest;
+mod setup;
+mod sip;
+
+use commands::*;
 
 #[derive(Parser)]
 #[command(
@@ -56,6 +74,15 @@ struct Cli {
     /// Machine-readable output
     #[arg(long, global = true)]
     json: bool,
+    /// NDJSON event stream ending in a shared result envelope
+    #[arg(long, global = true)]
+    ndjson: bool,
+    /// Local daemon control socket (default $XDG_RUNTIME_DIR/stage/control.sock)
+    #[arg(long, global = true)]
+    socket: Option<PathBuf>,
+    /// Owner identity for mutating daemon operations
+    #[arg(long, global = true)]
+    owner: Option<String>,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -68,8 +95,15 @@ enum Cmd {
         #[arg(long)]
         footprint: bool,
     },
+    /// Local-only low-cardinality daemon metrics snapshot
+    Metrics,
     /// Bring the stage up (log in if needed) with snapshots and watchdog
-    Up,
+    Up {
+        #[arg(long)]
+        mode: Option<String>,
+        #[arg(long)]
+        stage: Option<String>,
+    },
     /// Viewer control without logging the stage in or out: `connect` or `release`
     Viewer {
         #[arg(value_parser = ["connect", "release"])]
@@ -82,11 +116,15 @@ enum Cmd {
     Down {
         #[arg(long)]
         force: bool,
+        #[arg(long)]
+        stage: Option<String>,
     },
     /// down + up (refuses while a stage job runs, unless --force)
     Reset {
         #[arg(long)]
         force: bool,
+        #[arg(long)]
+        stage: Option<String>,
     },
     /// Run a job as the stage account (readonly unless --apply)
     Exec {
@@ -106,29 +144,43 @@ enum Cmd {
         out: PathBuf,
         #[arg(long, default_value_t = 1)]
         scale: u32,
+        #[arg(long)]
+        stage: Option<String>,
     },
     Click {
         x: u16,
         y: u16,
+        #[arg(long)]
+        stage: Option<String>,
     },
     Move {
         x: u16,
         y: u16,
+        #[arg(long)]
+        stage: Option<String>,
     },
     Drag {
         x1: u16,
         y1: u16,
         x2: u16,
         y2: u16,
+        #[arg(long)]
+        stage: Option<String>,
     },
     Type {
         text: String,
+        #[arg(long)]
+        stage: Option<String>,
     },
     Key {
         name: String,
+        #[arg(long)]
+        stage: Option<String>,
     },
     Combo {
         keys: String,
+        #[arg(long)]
+        stage: Option<String>,
     },
     /// Unlock the stage's lock screen with the stored stage password (never printed)
     Unlock,
@@ -145,14 +197,9 @@ enum Cmd {
         since_min: Option<i64>,
     },
     /// Console + stage process snapshot
-    Snap {
-        label: String,
-    },
+    Snap { label: String },
     /// Console changes between two snapshots
-    Diff {
-        a: String,
-        b: String,
-    },
+    Diff { a: String, b: String },
     /// Evidence-wrapped job (apply mode unless --readonly)
     Run {
         name: String,
@@ -242,11 +289,39 @@ enum Cmd {
         since: Option<u64>,
         #[arg(
             long,
-            value_parser = ["lease", "stage", "approval", "shadow", "evidence", "helper"]
+            value_parser = ["lease", "stage", "run", "approval", "evidence", "mode", "shadow", "helper", "system"]
         )]
         category: Option<String>,
         #[arg(long)]
         stage: Option<String>,
+        #[arg(long)]
+        run_id: Option<String>,
+        #[arg(long)]
+        limit: Option<usize>,
+        #[arg(long)]
+        follow: bool,
+        #[arg(long)]
+        wait_ms: Option<u64>,
+    },
+    /// Low-level run list/show/wait/cancel through the local daemon
+    Runs {
+        #[command(subcommand)]
+        action: RunsCmd,
+    },
+    /// Bounded local log tail (daemon NDJSON logs or run/event stream)
+    Logs {
+        #[arg(long, value_parser = ["daemon", "run"])]
+        component: Option<String>,
+        #[arg(long)]
+        run_id: Option<String>,
+        #[arg(long)]
+        stage: Option<String>,
+        #[arg(long)]
+        test: Option<String>,
+        #[arg(long, value_parser = ["json", "ndjson"])]
+        format: Option<String>,
+        #[arg(long)]
+        follow: bool,
         #[arg(long)]
         limit: Option<usize>,
     },
@@ -255,13 +330,184 @@ enum Cmd {
         #[command(subcommand)]
         action: HelperCmd,
     },
-    /// Local diagnostics (config, shadow safety, lease, registry, approvals, evidence, events)
+    /// Local diagnostics (read-only by default; canonical doctor report with --json)
     Doctor {
-        #[arg(long)]
+        #[arg(long, conflicts_with = "online")]
         offline: bool,
+        #[arg(long, conflicts_with = "offline")]
+        online: bool,
+        #[arg(long)]
+        deep: bool,
+        #[arg(long)]
+        mode: Option<String>,
+        /// Root-owned install layout JSON to verify for installer trust
+        #[arg(long)]
+        install_layout: Option<PathBuf>,
+        /// Write a deterministic redacted .stage-diag.tar.gz diagnostic bundle
+        #[arg(long)]
+        bundle: Option<PathBuf>,
+        /// Apply only safe user-scope repairs (trash, expired pins, doctor bundle trim)
+        #[arg(long)]
+        fix: bool,
     },
-    /// Run the viewer daemon in the foreground
-    Daemon,
+    /// Report closed capability catalog, modes metadata and availability
+    Modes {
+        #[arg(long)]
+        mode: Option<String>,
+    },
+    /// Deterministic offline plan for a Stagefile
+    Plan {
+        #[arg(short = 'f', long)]
+        file: Option<PathBuf>,
+        #[arg(long)]
+        mode: Option<String>,
+        #[arg(long)]
+        modes: Option<String>,
+        #[arg(long)]
+        all: bool,
+        #[arg(long)]
+        profile: Option<String>,
+        #[arg(long)]
+        probe: bool,
+        #[arg(long)]
+        frozen: bool,
+    },
+    /// Validate a Stagefile without touching the host
+    Validate {
+        #[arg(short = 'f', long)]
+        file: Option<PathBuf>,
+    },
+    /// Write Stagefile.lock with deterministic hashes
+    Lock {
+        #[arg(short = 'f', long)]
+        file: Option<PathBuf>,
+        #[arg(long)]
+        mode: Option<String>,
+        #[arg(long)]
+        profile: Option<String>,
+    },
+    /// Run a managed test lifecycle through a mode backend and seal evidence v2
+    Test {
+        #[arg(short = 'f', long)]
+        file: Option<PathBuf>,
+        #[arg(long)]
+        mode: Option<String>,
+        #[arg(long)]
+        profile: Option<String>,
+        #[arg(long)]
+        idempotency_key: Option<String>,
+        /// Platform backend selection (explicit; fake requires the dev fake-backend feature)
+        #[arg(long)]
+        backend: Option<String>,
+        /// Optional test names to run (defaults to all tests in plan order)
+        tests: Vec<String>,
+        /// Comma-separated modes for a managed matrix run
+        #[arg(long)]
+        modes: Option<String>,
+        /// Detach and print the run id without waiting
+        #[arg(long)]
+        detach: bool,
+    },
+    /// Provision local setup artifacts: per-user daemon LaunchAgent or stage account
+    Setup {
+        #[command(subcommand)]
+        action: SetupCmd,
+    },
+    /// Opt-in lab-Mac acceptance selftest: provision(verify) -> up -> shot -> input -> down
+    Selftest {
+        /// Explicit opt-in required to run acceptance side effects
+        #[arg(long)]
+        enable_selftest: bool,
+        /// Stage name to use (defaults to host config / manifest name)
+        #[arg(long)]
+        stage: Option<String>,
+        /// Mode to exercise (lab acceptance requires twin)
+        #[arg(long, default_value = "twin")]
+        mode: String,
+    },
+    /// Legacy hidden alias for the local staged daemon
+    #[command(hide = true)]
+    Daemon {
+        /// Explicit platform backend selection (required; fail closed when omitted)
+        #[arg(long)]
+        backend: Option<String>,
+        /// Forwarded: subscription heartbeat interval override in milliseconds
+        #[arg(long)]
+        heartbeat_ms: Option<u64>,
+        /// Forwarded: maximum concurrent subscriptions override
+        #[arg(long)]
+        max_subscriptions: Option<usize>,
+        /// Forwarded: subscriber queue frame bound override
+        #[arg(long)]
+        subscriber_queue: Option<usize>,
+        /// Forwarded: maximum wait_ms bound override
+        #[arg(long)]
+        max_wait_ms: Option<u64>,
+        /// Forwarded: input ops/sec rate limit override
+        #[arg(long)]
+        max_input_ops_per_sec: Option<u32>,
+    },
+}
+
+#[derive(Subcommand)]
+enum SetupCmd {
+    /// Install, plan or remove the per-user `staged` LaunchAgent
+    Daemon {
+        /// Render the exact plan without executing (dry-run)
+        #[arg(long)]
+        plan: bool,
+        /// Alias for --plan
+        #[arg(long)]
+        dry_run: bool,
+        /// Remove the LaunchAgent and socket plan
+        #[arg(long)]
+        uninstall: bool,
+        /// Remove artifacts from a failed install (rollback)
+        #[arg(long)]
+        rollback: bool,
+        /// Launchd label (from config/env when omitted)
+        #[arg(long)]
+        label: Option<String>,
+        /// Backend passed to `staged`
+        #[arg(long)]
+        backend: Option<String>,
+        /// Path to the staged binary
+        #[arg(long)]
+        program: Option<PathBuf>,
+        /// Control socket path
+        #[arg(long)]
+        socket: Option<PathBuf>,
+        /// LaunchAgents directory override
+        #[arg(long)]
+        launch_agents_dir: Option<PathBuf>,
+    },
+    /// Provision, plan, verify or remove the stage account and golden home via helper plans
+    Account {
+        /// Render the exact helper steps without executing (dry-run)
+        #[arg(long)]
+        plan: bool,
+        /// Alias for --plan
+        #[arg(long)]
+        dry_run: bool,
+        /// Remove/rollback the stage account (requires helper approval)
+        #[arg(long)]
+        uninstall: bool,
+        /// Roll back a failed provision by removing the created account
+        #[arg(long)]
+        rollback: bool,
+        #[arg(long)]
+        account: Option<String>,
+        #[arg(long)]
+        uid: Option<u32>,
+        #[arg(long)]
+        full_name: Option<String>,
+        #[arg(long)]
+        profile_hash: Option<String>,
+        #[arg(long)]
+        golden_tag: Option<String>,
+        #[arg(long = "disable-label")]
+        disable_label: Vec<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -270,7 +516,21 @@ enum HelperCmd {
     Plan {
         #[arg(
             long,
-            value_parser = ["create", "remove", "seed-golden", "reset-home", "firewall", "tcc"]
+            value_parser = [
+                "create",
+                "remove",
+                "seed-golden",
+                "reset-home",
+                "verify-account",
+                "verify-account-absent",
+                "verify-golden",
+                "snapshot-baseline",
+                "restore-baseline",
+                "verify-baseline",
+                "logout-stage-session",
+                "firewall",
+                "tcc"
+            ]
         )]
         op: String,
         #[arg(long)]
@@ -295,6 +555,35 @@ enum HelperCmd {
         bundle_id: Option<String>,
         #[arg(long)]
         approval: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum RunsCmd {
+    /// List persisted and live runs newest-first
+    List {
+        #[arg(long)]
+        stage: Option<String>,
+        #[arg(long)]
+        mode: Option<String>,
+        #[arg(long)]
+        limit: Option<usize>,
+        #[arg(long)]
+        cursor: Option<String>,
+    },
+    /// Show one run record
+    Show { run_id: String },
+    /// Wait for a run within bounds
+    Wait {
+        run_id: String,
+        #[arg(long)]
+        timeout_ms: Option<u64>,
+    },
+    /// Request cancellation of a run owned by this owner
+    Cancel {
+        run_id: String,
+        #[arg(long)]
+        reason: Option<String>,
     },
 }
 
@@ -436,32 +725,93 @@ enum ProfileCmd {
 
 #[derive(Subcommand)]
 enum EvidenceCmd {
-    /// List evidence verdicts newest-first
+    /// List evidence summaries newest-first (v2 sealed + legacy v1 read-only)
     List {
-        #[arg(long, value_parser = ["all", "twin", "shadow", "composite"], default_value = "all")]
+        #[arg(long, value_parser = ["all", "run", "twin", "shadow", "bare", "composite", "legacy"], default_value = "all")]
         kind: String,
+        #[arg(long, value_parser = ["shadow", "twin", "bare"])]
+        mode: Option<String>,
+        #[arg(long)]
+        result: Option<String>,
+        #[arg(long)]
+        since: Option<String>,
         #[arg(long, default_value_t = 20)]
         limit: usize,
-    },
-    /// Show one verdict JSON by path, bundle directory, or listed id
-    Show { id_or_path: String },
-    /// Prune one evidence kind to the newest N entries
-    Prune {
-        #[arg(long, value_parser = ["twin", "shadow", "composite"])]
-        kind: String,
         #[arg(long)]
-        keep: usize,
+        cursor: Option<String>,
     },
-    /// Export one evidence artifact as a redacted R23 bundle
+    /// Show one evidence bundle or section
+    Show {
+        id_or_path: String,
+        #[arg(long, value_parser = ["summary", "verdict", "tests", "measurements", "events", "artifacts", "cleanup", "all"], default_value = "summary")]
+        section: String,
+    },
+    /// Verify schema, integrity and path safety of one bundle
+    Verify { id_or_path: String },
+    /// List artifacts and optionally rehash stored bytes
+    Artifacts {
+        id_or_path: String,
+        #[arg(long)]
+        verify: bool,
+    },
+    /// Show measurement records and quality/not_measured metadata
+    Measurements {
+        id_or_path: String,
+        #[arg(long)]
+        test: Option<String>,
+    },
+    /// Protect one bundle from automatic prune
+    Pin {
+        id_or_path: String,
+        #[arg(long)]
+        reason: String,
+        #[arg(long)]
+        until: Option<String>,
+    },
+    /// Remove a retention pin
+    Unpin { id_or_path: String },
+    /// Prune evidence beyond retention (pins/composites/pending-cleanup protected)
+    Prune {
+        #[arg(long, value_parser = ["all", "run", "twin", "shadow", "bare", "composite", "legacy"])]
+        kind: Option<String>,
+        #[arg(long)]
+        keep: Option<usize>,
+        #[arg(long)]
+        keep_completed: Option<usize>,
+        #[arg(long)]
+        keep_failed: Option<usize>,
+        #[arg(long)]
+        older_than: Option<String>,
+        #[arg(long)]
+        max_bytes: Option<String>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        force: bool,
+    },
+    /// Export a deterministic redacted evidence bundle (default) or legacy v1 JSON
     Export {
         id_or_path: String,
         #[arg(long)]
         out: PathBuf,
+        #[arg(long, value_parser = ["json", "bundle"])]
+        format: Option<String>,
+        #[arg(long)]
+        include_logs: bool,
+        #[arg(long)]
+        include_artifacts: bool,
+        #[arg(long)]
+        include_visual: bool,
         #[arg(long, default_value_t = 50)]
         include_events: usize,
     },
+    /// Import a redacted export archive as untrusted imported evidence
+    Import {
+        file: PathBuf,
+        #[arg(long)]
+        target: Option<PathBuf>,
+    },
 }
-
 #[derive(Subcommand)]
 enum ShadowCmd {
     /// Print the STAGE_SHADOW app contract environment and badge
@@ -526,490 +876,33 @@ enum LeaseCmd {
     },
 }
 
-struct ShadowLockGuard<'a> {
-    cfg: &'a Config,
-    active: bool,
-}
-
-impl Drop for ShadowLockGuard<'_> {
-    fn drop(&mut self) {
-        if self.active {
-            if let Err(error) = mac::shadow_lock_release(self.cfg) {
-                eprintln!("stage: shadow lock release failed: {error:#}");
-            }
+fn ensure_private_parent(path: &Path) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            stage_platform::store::ensure_private_dir(parent)?;
         }
     }
+    Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn cmd_shadow_run(
+fn create_bundle(cfg: &Config, name: &str, shadow: bool) -> Result<Bundle> {
+    let root = cfg
+        .evidence_root()
+        .join(if shadow { "shadow" } else { "runs" });
+    let dir = root.join(format!("{}-{}", stage_core::stamp(), name));
+    stage_platform::store::ensure_private_dir(&dir)?;
+    Ok(Bundle { dir })
+}
+
+fn run_job(
     cfg: &Config,
-    cli: &Cli,
+    mode: Mode,
     name: &str,
-    consent: &str,
-    app_commit: &str,
-    app_sha256: &str,
-    timeout: u64,
-    band_top: Option<f64>,
-    file: &Option<PathBuf>,
-    script: &[String],
-) -> Result<i32> {
-    let script_text = script_from(file, script)?;
-    if let Err(problems) = check_shadow_script(&script_text) {
-        let v = json!({
-            "ok": false,
-            "refused": true,
-            "stage": "shadow",
-            "reason": "script_guard",
-            "problems": problems,
-        });
-        out(cli, &v, || {
-            format!(
-                "shadow run {name}: REFUSED (script guard)\n  {}",
-                problems.join("\n  ")
-            )
-        });
-        return Ok(97);
-    }
-
-    // Local-first refusal: a disabled config or missing consent must never reach SSH.
-    let mut local_problems = Vec::new();
-    if !cfg.shadow.enabled {
-        local_problems.push(String::from(
-            "shadow.enabled is false (Shadow is off by default)",
-        ));
-    }
-    if !valid_consent(consent) {
-        local_problems.push(String::from(
-            "per-run consent is required (at least 4 non-whitespace characters)",
-        ));
-    }
-    if !local_problems.is_empty() {
-        let v = json!({
-            "ok": false,
-            "refused": true,
-            "stage": "shadow",
-            "reason": "local_preflight",
-            "problems": local_problems,
-        });
-        out(cli, &v, || {
-            format!(
-                "shadow run {name}: REFUSED (local preflight)\n  {}",
-                local_problems.join("\n  ")
-            )
-        });
-        return Ok(97);
-    }
-
-    let preflight = mac::shadow_preflight(cfg)?;
-    let input = ShadowPreflightInput {
-        config_enabled: true,
-        consent: consent.to_owned(),
-        watcher_running: preflight["watcher_running"].as_bool().unwrap_or(false),
-        watcher_violation: preflight["watcher_violation"].as_bool().unwrap_or(true),
-        console_watchdog_alive: preflight["watch_alive"].as_bool().unwrap_or(false),
-        active_call_or_device: preflight["active_call_or_device"].as_bool().unwrap_or(true),
-        existing_shadow_running: preflight["shadow_lock_present"].as_bool().unwrap_or(true),
-    };
-    if let Err(problems) = validate_shadow_preflight(&input) {
-        let v = json!({
-            "ok": false,
-            "refused": true,
-            "stage": "shadow",
-            "reason": "preflight",
-            "problems": problems,
-            "preflight": preflight,
-        });
-        out(cli, &v, || {
-            format!(
-                "shadow run {name}: REFUSED (preflight)\n  {}",
-                problems.join("\n  ")
-            )
-        });
-        return Ok(97);
-    }
-
-    mac::shadow_lock_acquire(cfg)?;
-    let _lock = ShadowLockGuard { cfg, active: true };
-    let safe = safe_name(name);
-    let bundle = Bundle::create_shadow(cfg, &safe)?;
-    bundle.write("script.sh", &script_text)?;
-    bundle.write_json("preflight.json", &preflight)?;
-
-    let run_id = format!("shadow-{}-{safe}", stage_core::stamp());
-    let (_, home_out) = stage_core::mac::ssh(cfg, "echo $HOME\n")?;
-    let home = home_out.trim().to_owned();
-    if home.is_empty() {
-        bail!("could not read the Mac console user's home");
-    }
-    let heartbeat = format!("{home}/{}/shadow-heartbeat-{run_id}.txt", cfg.mac.lab_dir);
-    let env = shadow_contract_env(&run_id, &heartbeat, band_top);
-    let mut remote = String::from("set -u\n");
-    for (key, value) in &env {
-        remote.push_str(&format!("export {key}={}\n", shell_single_quote(value)));
-    }
-    remote.push_str(&script_text);
-
-    let tag = format!("shadow-{}-{safe}", stage_core::stamp());
-    let before_label = format!("{tag}-a");
-    let after_label = format!("{tag}-b");
-    let state_before = machine_state(cfg)?;
-    let before = mac::snap(cfg, &before_label)?;
-    let t0 = now();
-    let (script_rc, script_out) = mac::ssh_timeout(cfg, &remote, timeout)?;
-    let t1 = now();
-    let after = mac::snap(cfg, &after_label)?;
-    let diff = mac::diff(cfg, &before_label, &after_label)?;
-    let state_after = machine_state(cfg)?;
-    let changes = machine_state_changes(&state_before, &state_after);
-    let post = mac::shadow_preflight(cfg)?;
-    let watch = mac::report(
-        cfg,
-        Some(t0.saturating_sub(10)),
-        Some(t1.saturating_add(10)),
-    )?;
-
-    bundle.write("script.out", &script_out)?;
-    bundle.write_json("before-snap.json", &before)?;
-    bundle.write_json("after-snap.json", &after)?;
-    bundle.write_json("console-diff.json", &diff)?;
-    bundle.write_json(
-        "machine-state.json",
-        &json!({"before": &state_before, "after": &state_after, "changes": &changes}),
-    )?;
-    bundle.write_json("watchdog.json", &watch)?;
-    bundle.write_json("post-preflight.json", &post)?;
-
-    let frontmost_hijacked = is_shadow_frontmost_hijack(post["frontmost"]["bundle"].as_str());
-    let watcher_violations = u64::from(post["watcher_violation"].as_bool().unwrap_or(true));
-    let console_problems: Vec<Value> = watch["problems"]
-        .as_array()
-        .cloned()
-        .unwrap_or_else(|| vec![json!("console watchdog report missing problems")]);
-    let watchdog_clean = console_problems.is_empty()
-        && watch["verdict"].as_str() == Some("clean")
-        && post["watch_alive"].as_bool().unwrap_or(false);
-    let console_verdict = if watchdog_clean { "clean" } else { "attention" };
-    let panel_checks = match post.get("panel").filter(|value| !value.is_null()) {
-        Some(panel) => match serde_json::from_value::<PanelGeometry>(panel.clone()) {
-            Ok(geometry) => evaluate_panel_geometry(&geometry),
-            Err(error) => vec![PanelCheck {
-                name: String::from("panelprobe"),
-                passed: false,
-                detail: format!("panelprobe JSON: {error}"),
-            }],
-        },
-        None => vec![PanelCheck {
-            name: String::from("panelprobe"),
-            passed: false,
-            detail: post["panel_error"]
-                .as_str()
-                .unwrap_or("panelprobe returned no panel")
-                .to_owned(),
-        }],
-    };
-    let all_panel_ok = !panel_checks.is_empty() && panel_checks.iter().all(|check| check.passed);
-    let machine_clean = changes.is_empty();
-    let identity_ok = !app_commit.trim().is_empty() && !app_sha256.trim().is_empty();
-    let script_ok = script_rc == 0;
-    let clean = script_ok
-        && watcher_violations == 0
-        && !frontmost_hijacked
-        && watchdog_clean
-        && all_panel_ok
-        && machine_clean
-        && identity_ok;
-
-    let mut notes = vec![format!(
-        "script_rc={script_rc} timeout_s={timeout} heartbeat={heartbeat}"
-    )];
-    if !identity_ok {
-        notes.push(String::from("app_commit or app_binary_sha256 is empty"));
-    }
-    if !changes.is_empty() {
-        notes.push(format!(
-            "machine_state_changes={}",
-            serde_json::to_string(&changes)?
-        ));
-    }
-    if !console_problems.is_empty() {
-        notes.push(format!(
-            "console_watchdog_problems={}",
-            serde_json::to_string(&console_problems)?
-        ));
-    }
-    notes.push(format!(
-        "frontmost_before={} frontmost_after={}",
-        preflight["frontmost"], post["frontmost"]
-    ));
-    if frontmost_hijacked {
-        notes.push(format!(
-            "shadow frontmost hijack: {}",
-            post["frontmost"]["bundle"].as_str().unwrap_or("?")
-        ));
-    }
-    if watcher_violations > 0 {
-        notes.push(String::from("hidden watcher reported VIOLATION"));
-    }
-    if !all_panel_ok {
-        notes.push(format!(
-            "physical panel checks failed: {}",
-            panel_checks
-                .iter()
-                .filter(|check| !check.passed)
-                .map(|check| check.name.as_str())
-                .collect::<Vec<_>>()
-                .join(", ")
-        ));
-    }
-
-    let finished_at_unix_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_millis() as u64)
-        .unwrap_or(0);
-    let verdict = ShadowVerdict {
-        kind: SHADOW_KIND.to_owned(),
-        run_id,
-        app_commit: app_commit.trim().to_owned(),
-        app_binary_sha256: app_sha256.trim().to_owned(),
-        consent: consent.trim().to_owned(),
-        badge: SHADOW_BADGE.to_owned(),
-        rc: if clean { 0 } else { 1 },
-        console_verdict: console_verdict.to_owned(),
-        watcher_violations,
-        frontmost_hijacked,
-        physical_panel_checks: panel_checks,
-        finished_at_unix_ms,
-        notes,
-    };
-    let verdict_value = serde_json::to_value(&verdict)?;
-    bundle.write_json("verdict.json", &verdict_value)?;
-    let v = json!({
-        "ok": clean,
-        "exit": if clean { 0 } else { 1 },
-        "bundle": bundle.dir,
-        "verdict": verdict_value,
-    });
-    out(cli, &v, || {
-        format!(
-            "shadow run {name}: {} (exit {})\nbundle: {}\nconsole_verdict={} frontmost_hijacked={} watcher_violations={} physical_panel_checks={}/{}\nnotes: {}",
-            if clean { "clean" } else { "FAILED" },
-            if clean { 0 } else { 1 },
-            bundle.dir.display(),
-            verdict.console_verdict,
-            verdict.frontmost_hijacked,
-            verdict.watcher_violations,
-            verdict.physical_panel_checks.iter().filter(|c| c.passed).count(),
-            verdict.physical_panel_checks.len(),
-            verdict.notes.join("; "),
-        )
-    });
-    Ok(if clean { 0 } else { 1 })
-}
-
-fn cmd_profile(cli: &Cli, action: &ProfileCmd, config_path: Option<&Path>) -> Result<i32> {
-    match action {
-        ProfileCmd::Catalog => {
-            let catalog = builtin_catalog();
-            let v = serde_json::to_value(&catalog)?;
-            out(cli, &v, || {
-                catalog
-                    .iter()
-                    .map(|entry| {
-                        format!(
-                            "{:<24} {:>5} MB  {:<20} {:<12} {:<14} deps={} build={} enabled={} {}",
-                            entry.id,
-                            entry.estimated_rss_mb,
-                            entry.scope,
-                            entry.mechanism,
-                            entry.effect,
-                            if entry.dependencies.is_empty() {
-                                "-".to_owned()
-                            } else {
-                                entry.dependencies.join(",")
-                            },
-                            entry.verified_macos_build,
-                            entry.default_enabled,
-                            entry.description
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            });
-            Ok(0)
-        }
-        ProfileCmd::Preset {
-            preset,
-            name,
-            kind,
-            out: out_path,
-        } => {
-            let preset = preset.parse::<Preset>().map_err(|error| anyhow!(error))?;
-            let kind = kind.parse::<StageKind>().map_err(|error| anyhow!(error))?;
-            let profile = preset_profile(name, kind, preset);
-            let validation = validate_profile(&profile);
-            save_profile(out_path, &profile).map_err(|error| anyhow!(error))?;
-            let v = json!({
-                "profile": profile,
-                "validation": validation,
-                "path": out_path,
-            });
-            out(cli, &v, || {
-                format!(
-                    "wrote {} [{}, preset={}]\nvalidation: ok={} estimated_rss_mb={} hash={}\nbadges: {}\nwarnings: {}\nerrors: {}",
-                    out_path.display(),
-                    profile.kind,
-                    profile.preset,
-                    validation.ok,
-                    validation.estimated_rss_mb,
-                    validation.profile_hash,
-                    validation.badges.join("; "),
-                    validation.warnings.join("; "),
-                    validation.errors.join("; "),
-                )
-            });
-            Ok(0)
-        }
-        ProfileCmd::Validate { file } => {
-            let profile = load_profile(file).map_err(|error| anyhow!(error))?;
-            let validation = validate_profile(&profile);
-            if !validation.ok {
-                return Err(stage_core::Error::Refused(validation.errors.clone()).into());
-            }
-            let v = serde_json::to_value(&validation)?;
-            out(cli, &v, || {
-                format!(
-                    "profile ok: {}\nbadges: {}\nwarnings: {}\nerrors: {}\nestimated_rss_mb: {}\nprofile_hash: {}",
-                    validation.ok,
-                    validation.badges.join("; "),
-                    validation.warnings.join("; "),
-                    validation.errors.join("; "),
-                    validation.estimated_rss_mb,
-                    validation.profile_hash,
-                )
-            });
-            Ok(0)
-        }
-        ProfileCmd::Diff { file_a, file_b } => {
-            let a = load_profile(file_a).map_err(|error| anyhow!(error))?;
-            let b = load_profile(file_b).map_err(|error| anyhow!(error))?;
-            let diff = diff_profiles(&a, &b);
-            let v = serde_json::to_value(&diff)?;
-            out(cli, &v, || {
-                format!(
-                    "hash_a: {}\nhash_b: {}\nchanged_fields: {}\ntoggles_added: {}\ntoggles_removed: {}\nrss_delta_mb: {}",
-                    diff.hash_a,
-                    diff.hash_b,
-                    diff.changed_fields.join("; "),
-                    diff.toggles_added.join("; "),
-                    diff.toggles_removed.join("; "),
-                    diff.rss_delta_mb,
-                )
-            });
-            Ok(0)
-        }
-        ProfileCmd::Plan {
-            file,
-            uid,
-            account,
-            full_name,
-            approval,
-        } => {
-            let profile = load_profile(file).map_err(|error| anyhow!(error))?;
-            if let Some(account) = account {
-                let now_unix = now().max(0) as u64;
-                let approval_request = match approval {
-                    Some(id) => {
-                        let cfg = Config::load(config_path)?;
-                        Some(load_approval_by_id(&approvals_path(&cfg), id, now_unix)?)
-                    }
-                    None => None,
-                };
-                let provision = compile_provision_plan(
-                    &profile,
-                    account,
-                    *uid,
-                    full_name.as_deref().unwrap_or(""),
-                    approval_request.as_ref(),
-                    now_unix,
-                )?;
-                let v = serde_json::to_value(&provision)?;
-                out(cli, &v, || format_provision_plan(&provision));
-                Ok(0)
-            } else {
-                if approval.is_some() || full_name.is_some() {
-                    bail!("--account is required to include helper steps");
-                }
-                let plan = compile_apply_plan(&profile, *uid)?;
-                let v = serde_json::to_value(&plan)?;
-                out(cli, &v, || format_apply_plan(&plan));
-                Ok(0)
-            }
-        }
-    }
-}
-
-fn format_apply_plan(plan: &ApplyPlan) -> String {
-    format!(
-        "profile={} hash={} uid={} kind={} estimated_rss_mb={}\nbadges: {}\nwarnings: {}\ndisable_labels ({}): {}\nenable_labels ({}): {}\nsteps: {} manual_steps: {}",
-        plan.profile_name,
-        plan.profile_hash,
-        plan.uid,
-        plan.kind,
-        plan.estimated_rss_mb,
-        plan.badges.join("; "),
-        plan.warnings.join("; "),
-        plan.disable_labels.len(),
-        plan.disable_labels.join(", "),
-        plan.enable_labels.len(),
-        plan.enable_labels.join(", "),
-        plan.steps.len(),
-        plan.manual_steps.len(),
-    )
-}
-
-fn format_provision_plan(plan: &ProvisionPlan) -> String {
-    let mut lines = vec![format_apply_plan(&plan.apply_plan)];
-    for helper in &plan.helper_plans {
-        lines.push(format!(
-            "helper: {} (requires_approval={} approval_id={})\nargv: {}",
-            helper.summary,
-            helper.requires_approval,
-            helper.approval_id.as_deref().unwrap_or("-"),
-            helper.argv.join(" ")
-        ));
-    }
-    lines.join("\n")
-}
-
-fn load_approval_by_id(
-    path: &Path,
-    id: &str,
-    now_unix: u64,
-) -> Result<stage_core::approvals::ApprovalRequest> {
-    let requests = list_requests(path, None, None, now_unix)?;
-    match requests.into_iter().find(|request| request.id == id) {
-        Some(request) => Ok(request),
-        None => {
-            Err(stage_core::Error::Refused(vec![format!("approval request {id} not found")]).into())
-        }
-    }
-}
-
-fn format_evidence_line(summary: &EvidenceSummary) -> String {
-    format!(
-        "{:<9} {:<44} stamp={} rc={} console={} overall={} {}",
-        summary.kind,
-        summary.id,
-        summary.stamp,
-        summary
-            .rc
-            .map(|value| value.to_string())
-            .unwrap_or_else(|| String::from("-")),
-        summary.console_verdict.as_deref().unwrap_or("-"),
-        summary.overall.as_deref().unwrap_or("-"),
-        summary.path.display(),
-    )
+    script: &str,
+    timeout_s: u64,
+) -> Result<job::JobResult> {
+    stage_platform::store::ensure_private_dir(&job::audit_dir(cfg))?;
+    Ok(job::run(cfg, mode, name, script, timeout_s)?)
 }
 
 fn record_event(
@@ -1020,18 +913,12 @@ fn record_event(
     actor: Option<&str>,
     ok: bool,
     detail: Value,
-) {
+) -> Result<()> {
+    let path = events_path(cfg);
+    ensure_private_parent(&path)?;
     let now_unix = now().max(0) as u64;
-    let _ = append_event(
-        &events_path(cfg),
-        category,
-        stage,
-        action,
-        actor,
-        ok,
-        detail,
-        now_unix,
-    );
+    append_event(&path, category, stage, action, actor, ok, detail, now_unix)?;
+    Ok(())
 }
 
 fn required_helper_arg(value: &Option<String>, flag: &str) -> Result<String> {
@@ -1041,217 +928,241 @@ fn required_helper_arg(value: &Option<String>, flag: &str) -> Result<String> {
     }
 }
 
-fn cmd_doctor(cli: &Cli, config_path: Option<&Path>, offline: bool) -> Result<i32> {
-    let mut warnings: Vec<String> = Vec::new();
-    let mut errors: Vec<String> = Vec::new();
-    let cfg = match Config::load(config_path) {
-        Ok(cfg) => cfg,
-        Err(error) => {
-            let message = format!("{error:#}");
-            let v = json!({
-                "ok": false,
-                "offline": offline,
-                "config": {"ok": false, "error": message},
-                "warnings": warnings,
-                "errors": [message],
-            });
-            out(cli, &v, || format!("doctor: config invalid: {message}"));
-            return Ok(1);
-        }
-    };
-    let now_unix = now().max(0) as u64;
-    let shadow_enabled = cfg.shadow.enabled;
-    if shadow_enabled {
-        warnings.push(String::from(
-            "shadow.enabled is true (opt-in; requires per-run consent)",
-        ));
+fn deterministic_ctx(operation: &str, mode: Option<String>) -> RunContext {
+    RunContext::deterministic(operation).with_mode(mode)
+}
+
+static CLI_CONFIG: OnceLock<Config> = OnceLock::new();
+static CLI_REDACTOR: OnceLock<Redactor> = OnceLock::new();
+static EMERGENCY_REDACTOR: OnceLock<Redactor> = OnceLock::new();
+
+fn configured_config() -> Option<&'static Config> {
+    CLI_CONFIG.get()
+}
+
+fn configured_redactor() -> &'static Redactor {
+    if let Some(redactor) = CLI_REDACTOR.get() {
+        return redactor;
     }
-    let shadow_json = json!({
-        "ok": true,
-        "enabled": shadow_enabled,
-        "default_off_safe": !shadow_enabled,
-    });
+    EMERGENCY_REDACTOR.get_or_init(|| {
+        // No redactor means nothing may be printed: exit with the code only (fail closed).
+        stage_platform::config::neutral_redactor().unwrap_or_else(|error| {
+            eprintln!("stage: {}", error.code);
+            std::process::exit(i32::from(error.code.exit()))
+        })
+    })
+}
 
-    let lease_path_value = lease_path(&cfg);
-    let lease_json = match lease_status(&lease_path_value, now_unix) {
-        Ok(None) => json!({
-            "ok": true,
-            "held": false,
-            "state": null,
-            "path": lease_path_value,
-        }),
-        Ok(Some((lease, state))) => json!({
-            "ok": true,
-            "held": state == stage_core::lease::LeaseState::Active,
-            "state": state,
-            "path": lease_path_value,
-            "owner": lease.owner,
-            "reason": lease.reason,
-            "expires_at_unix": lease.expires_at_unix,
-        }),
-        Err(error) => {
-            let message = format!("{error:#}");
-            errors.push(format!("lease: {message}"));
-            json!({"ok": false, "error": message, "path": lease_path_value})
-        }
+enum InitFailure {
+    Config(Box<StageError>),
+    Stagefile(StagefileError),
+}
+
+fn init_cli_process(cli: &Cli) -> std::result::Result<(), InitFailure> {
+    let loaded = stage_platform::config::load_optional_with_redactor(cli.config.as_deref())
+        .map_err(|e| InitFailure::Config(Box::new(e)))?;
+    // Fresh install: no configured identities yet, so only generic rules (and any Stagefile
+    // identities below) apply; commands that need a stage config report that themselves.
+    let (cfg, mut redactor) = match loaded {
+        Some((cfg, redactor)) => (Some(cfg), redactor),
+        None => (
+            None,
+            stage_platform::config::neutral_redactor()
+                .map_err(|e| InitFailure::Config(Box::new(e)))?,
+        ),
     };
-
-    let registry = registry_path(&cfg);
-    let stages_json = match list_stages(&registry, true) {
-        Ok(stages) => {
-            let destroyed = stages
+    // Commands that consume the Stagefile report its failure in their own result shape; every
+    // other command fails here rather than silently running with a weaker redactor.
+    let owns_manifest = matches!(
+        cli.cmd,
+        Cmd::Modes { .. }
+            | Cmd::Plan { .. }
+            | Cmd::Validate { .. }
+            | Cmd::Lock { .. }
+            | Cmd::Test { .. }
+            | Cmd::Doctor { .. }
+    );
+    match discover_manifest(None) {
+        // No Stagefile in scope: nothing to layer onto the redactor.
+        Err(error)
+            if error
+                .errors
                 .iter()
-                .filter(|stage| stage.state == StageLifecycleState::Destroyed)
-                .count();
-            match check_concurrency_budget(&registry, 16) {
-                Ok(budget) => {
-                    let ok = budget.ok;
-                    if !ok {
-                        errors.push(String::from(
-                            "stages registry exceeds the 16 GB concurrency budget",
-                        ));
-                    }
-                    json!({
-                        "ok": ok,
-                        "path": registry,
-                        "count": stages.len(),
-                        "destroyed": destroyed,
-                        "concurrency_budget_16gb": budget,
-                    })
-                }
-                Err(error) => {
-                    let message = format!("{error:#}");
-                    errors.push(format!("stages: {message}"));
-                    json!({
-                        "ok": false,
-                        "path": registry,
-                        "count": stages.len(),
-                        "destroyed": destroyed,
-                        "error": message,
-                    })
+                .all(|e| e.code == ErrorCode::ConfigManifestNotFound) => {}
+        Err(_) if owns_manifest => {}
+        Err(error) => return Err(InitFailure::Stagefile(error)),
+        Ok(discovered) => match stage_project::load_discovered(discovered) {
+            Ok(loaded) => {
+                match stage_platform::config::redactor_with_manifest(
+                    redactor.clone(),
+                    &loaded.manifest,
+                    &loaded.root,
+                ) {
+                    Ok(layered) => redactor = layered,
+                    // An unreadable configured secret is never a weaker redactor, whichever
+                    // command owns the manifest.
+                    Err(error) => return Err(InitFailure::Config(Box::new(error))),
                 }
             }
-        }
-        Err(error) => {
-            let message = format!("{error:#}");
-            errors.push(format!("stages: {message}"));
-            json!({"ok": false, "path": registry, "error": message})
-        }
-    };
+            Err(_) if owns_manifest => {}
+            Err(error) => return Err(InitFailure::Stagefile(error)),
+        },
+    }
+    if let Some(cfg) = cfg {
+        CLI_CONFIG.get_or_init(|| cfg);
+    }
+    CLI_REDACTOR.get_or_init(|| redactor);
+    Ok(())
+}
 
-    let approvals_json = match list_requests(&approvals_path(&cfg), None, None, now_unix) {
-        Ok(requests) => {
-            let pending = requests
-                .iter()
-                .filter(|request| request.status == ApprovalStatus::Pending)
-                .count();
-            let expired = requests
-                .iter()
-                .filter(|request| request.status == ApprovalStatus::Expired)
-                .count();
-            json!({
-                "ok": true,
-                "pending": pending,
-                "expired": expired,
-                "total": requests.len(),
-            })
-        }
-        Err(error) => {
-            let message = format!("{error:#}");
-            errors.push(format!("approvals: {message}"));
-            json!({"ok": false, "error": message})
-        }
-    };
+fn emit_envelope(
+    json: bool,
+    ndjson: bool,
+    envelope: &ErrorEnvelope,
+    human: impl FnOnce(&Value) -> String,
+) -> i32 {
+    emit_envelope_with_redactor(configured_redactor(), json, ndjson, envelope, human)
+}
 
-    let evidence_json = match list_evidence(&cfg, None, None) {
-        Ok(items) => {
-            let twin = items
-                .iter()
-                .filter(|item| item.kind == EvidenceKind::Twin)
-                .count();
-            let shadow = items
-                .iter()
-                .filter(|item| item.kind == EvidenceKind::Shadow)
-                .count();
-            let composite = items
-                .iter()
-                .filter(|item| item.kind == EvidenceKind::Composite)
-                .count();
-            json!({
-                "ok": true,
-                "total": items.len(),
-                "twin": twin,
-                "shadow": shadow,
-                "composite": composite,
-            })
+fn emit_envelope_with_redactor(
+    redactor: &Redactor,
+    json: bool,
+    ndjson: bool,
+    envelope: &ErrorEnvelope,
+    human: impl FnOnce(&Value) -> String,
+) -> i32 {
+    let code = i32::from(envelope.exit_code());
+    let value = redact_envelope_value(redactor, envelope.to_json());
+    if ndjson {
+        let mut value = value;
+        if let Value::Object(ref mut body) = value {
+            body.insert(String::from("type"), Value::String(String::from("result")));
         }
-        Err(error) => {
-            let message = format!("{error:#}");
-            errors.push(format!("evidence: {message}"));
-            json!({"ok": false, "error": message})
+        println!("{}", serde_json::to_string(&value).unwrap_or_default());
+        return code;
+    }
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&value).unwrap_or_default()
+        );
+    } else if envelope.ok {
+        if let Some(result) = value.get("result") {
+            println!("{}", human(result));
         }
-    };
+    } else if let Some(primary) = value
+        .get("errors")
+        .and_then(Value::as_array)
+        .and_then(|errors| errors.first())
+    {
+        if let Some(code) = primary.get("code").and_then(Value::as_str) {
+            eprintln!(
+                "stage: [{}] run {}: {}",
+                code,
+                value.get("run_id").and_then(Value::as_str).unwrap_or("-"),
+                primary.get("message").and_then(Value::as_str).unwrap_or("")
+            );
+        }
+        if let Some(summary) = primary
+            .get("remediation")
+            .and_then(|remediation| remediation.get("summary"))
+            .and_then(Value::as_str)
+        {
+            if !summary.is_empty() {
+                eprintln!("  {summary}");
+            }
+        }
+    }
+    code
+}
 
-    let events_file = events_path(&cfg);
-    let events_json = match read_events(&events_file, None, None, None, None) {
-        Ok(events) => json!({
-            "ok": true,
-            "count": events.len(),
-            "path": events_file,
-        }),
-        Err(error) => {
-            let message = format!("{error:#}");
-            errors.push(format!("events: {message}"));
-            json!({"ok": false, "error": message, "path": events_file})
-        }
-    };
+fn print_envelope(
+    cli: &Cli,
+    envelope: &ErrorEnvelope,
+    human: impl FnOnce(&Value) -> String,
+) -> i32 {
+    emit_envelope(cli.json, cli.ndjson, envelope, human)
+}
 
-    let socket = cfg.socket_path();
-    let socket_present = socket.exists();
-    if !socket_present {
-        warnings.push(format!(
-            "daemon socket not present at {} (daemon not running)",
-            socket.display()
+fn failure_envelope(
+    operation: &str,
+    mode: Option<String>,
+    errors: Vec<StageError>,
+    result: Option<Value>,
+) -> ErrorEnvelope {
+    ErrorEnvelope::failure_with(
+        deterministic_ctx(operation, mode),
+        errors,
+        CleanupReport::not_required(),
+        PartialState::none(),
+        Vec::new(),
+        EvidenceRef::default(),
+        result,
+    )
+}
+
+fn stagefile_failure_envelope(
+    operation: &str,
+    mode: Option<String>,
+    error: StagefileError,
+) -> ErrorEnvelope {
+    failure_envelope(operation, mode, error.errors, error.result)
+}
+
+fn parse_mode_arg(text: &str, pointer: &str) -> std::result::Result<ModeId, StagefileError> {
+    text.trim().parse::<ModeId>().map_err(|_| {
+        StagefileError::single(
+            ErrorCode::ConfigModeUnknown,
+            pointer,
+            format!(
+                "unknown mode '{}' (expected shadow, twin or bare)",
+                text.trim()
+            ),
+        )
+    })
+}
+
+fn parse_mode_list(text: &str) -> std::result::Result<Vec<ModeId>, StagefileError> {
+    let parts: Vec<&str> = text
+        .split(',')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .collect();
+    if parts.is_empty() {
+        return Err(StagefileError::single(
+            ErrorCode::ConfigOptionConflict,
+            "/modes",
+            "--modes requires at least one mode",
         ));
     }
-    let socket_json = json!({
-        "ok": true,
-        "present": socket_present,
-        "path": socket,
-    });
+    let mut modes = Vec::new();
+    for part in parts {
+        let mode = parse_mode_arg(part, "/modes")?;
+        if !modes.contains(&mode) {
+            modes.push(mode);
+        }
+    }
+    Ok(modes)
+}
 
-    let ok = errors.is_empty();
-    let config_display = config_path
-        .map(|path| path.display().to_string())
-        .unwrap_or_else(|| Config::default_path().display().to_string());
-    let v = json!({
-        "ok": ok,
-        "offline": offline,
-        "config": {"ok": true, "path": config_display, "stage": cfg.stage.name},
-        "shadow": shadow_json,
-        "lease": lease_json,
-        "stages": stages_json,
-        "approvals": approvals_json,
-        "evidence": evidence_json,
-        "events": events_json,
-        "daemon_socket": socket_json,
-        "warnings": warnings,
-        "errors": errors,
+fn plan_manifest_failure(
+    operation: &str,
+    mode: Option<String>,
+    error: StagefileError,
+) -> ErrorEnvelope {
+    let result = error.result.map(|value| {
+        if let Some(diagnostics) = value.get("diagnostics").cloned() {
+            json!({
+                "plan_version": stage_core::stagefile::PLAN_VERSION,
+                "plan_hash": null,
+                "valid": false,
+                "diagnostics": diagnostics,
+            })
+        } else {
+            value
+        }
     });
-    out(cli, &v, || {
-        format!(
-            "doctor offline: ok={ok}\nconfig: {config_display} (stage {})\nshadow.enabled={shadow_enabled}\nlease: {}\nstages: {}\napprovals: {}\nevidence: {}\nevents: {}\ndaemon socket present: {socket_present}\nwarnings: {}\nerrors: {}",
-            cfg.stage.name,
-            lease_json,
-            stages_json,
-            approvals_json,
-            evidence_json,
-            events_json,
-            warnings.join("; "),
-            errors.join("; "),
-        )
-    });
-    Ok(if ok { 0 } else { 1 })
+    failure_envelope(operation, mode, error.errors, result)
 }
 
 fn now() -> i64 {
@@ -1270,13 +1181,14 @@ fn out(cli: &Cli, v: &Value, human: impl FnOnce() -> String) {
 }
 
 pub fn request(cfg: &Config, req: &Value, timeout: Duration) -> Result<Value> {
-    let path = cfg.socket_path();
+    let path = stage_platform::config::socket_path(cfg);
     let mut s = UnixStream::connect(&path).with_context(|| {
         format!(
             "daemon not reachable at {} (is `stage daemon` running?)",
             path.display()
         )
     })?;
+    client::verify_daemon_peer(&s, &path)?;
     s.set_read_timeout(Some(timeout))?;
     s.write_all(format!("{req}\n").as_bytes())?;
     let mut line = String::new();
@@ -1288,594 +1200,508 @@ pub fn request(cfg: &Config, req: &Value, timeout: Duration) -> Result<Value> {
     Ok(v)
 }
 
-fn shell_single_quote(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "'\\''"))
+fn command_operation(cmd: &Cmd) -> &'static str {
+    match cmd {
+        Cmd::Modes { .. } => "stage.modes",
+        Cmd::Plan { .. } => "stage.plan",
+        Cmd::Validate { .. } => "stage.validate",
+        Cmd::Lock { .. } => "stage.lock",
+        Cmd::Test { .. } => "stage.test",
+        Cmd::Doctor { .. } => "stage.doctor",
+        Cmd::Setup { .. } => "stage.setup",
+        Cmd::Selftest { .. } => "stage.selftest",
+        _ => "stage",
+    }
 }
 
-fn script_from(file: &Option<PathBuf>, script: &[String]) -> Result<String> {
-    if let Some(f) = file {
-        return expand_includes(f, 0);
-    }
-    if script.is_empty() {
-        let mut s = String::new();
-        std::io::stdin().read_to_string(&mut s)?;
-        return Ok(s);
-    }
-    Ok(script.join(" ") + "\n")
-}
-
-/// A job file may pull shared setup in with `# stage-include: NAME` (resolved next to the file;
-/// plain file names only, nesting up to 4 deep). The job still ships as one script.
-fn expand_includes(f: &std::path::Path, depth: u32) -> Result<String> {
-    let text = std::fs::read_to_string(f).with_context(|| format!("read {}", f.display()))?;
-    let mut out = String::new();
-    for line in text.lines() {
-        if let Some(name) = line.trim().strip_prefix("# stage-include:") {
-            let name = name.trim();
-            if depth >= 4 || name.is_empty() || name.contains('/') || name.starts_with('.') {
-                bail!("{}: bad stage-include `{name}`", f.display());
-            }
-            let inc = f.parent().unwrap_or(std::path::Path::new(".")).join(name);
-            out.push_str(&format!("# --- begin {name}\n"));
-            out.push_str(&expand_includes(&inc, depth + 1)?);
-            out.push_str(&format!("# --- end {name}\n"));
+fn command_failure_envelope(cli: &Cli, error: &anyhow::Error) -> ErrorEnvelope {
+    let (errors, result) = if let Some(stagefile_error) = error.downcast_ref::<StagefileError>() {
+        (
+            stagefile_error.errors.clone(),
+            stagefile_error.result.clone(),
+        )
+    } else if let Some(legacy_error) = error.downcast_ref::<stage_core::Error>() {
+        (vec![from_legacy_error(legacy_error)], None)
+    } else if let Some(stage_error) = error.chain().find_map(|cause| {
+        cause
+            .downcast_ref::<stage_core::error::StageError>()
+            .cloned()
+    }) {
+        (vec![stage_error], None)
+    } else {
+        let message = format!("{error:#}");
+        let stage_error = if message.contains("capture-broken") {
+            StageError::new(ErrorCode::ViewerCaptureBroken, Phase::Viewer, message)
+        } else if message.contains("not_up") || message.contains("not up") {
+            StageError::new(ErrorCode::SessionNotUp, Phase::Preflight, message)
+        } else if message.contains("daemon not reachable") {
+            StageError::new(ErrorCode::DaemonUnavailable, Phase::Preflight, message)
         } else {
-            out.push_str(line);
-            out.push('\n');
-        }
-    }
-    Ok(out)
-}
-
-fn wait_runner(cfg: &Config, secs: u64) -> Result<()> {
-    let start = Instant::now();
-    loop {
-        match job::run(cfg, Mode::Readonly, "ping", "id -un\n", 20) {
-            Ok(r) if r.rc == 0 && r.output.contains(&cfg.stage.account) => return Ok(()),
-            _ if start.elapsed().as_secs() > secs => bail!("runner did not answer within {secs}s"),
-            _ => std::thread::sleep(Duration::from_secs(3)),
-        }
-    }
-}
-
-/// Whether the stage's GUI session is locked (sleep/wake or idle locks it).
-fn stage_locked(cfg: &Config) -> Result<bool> {
-    let r = job::run(
-        cfg,
-        Mode::Readonly,
-        "lockcheck",
-        &format!("{}/sessioninfo\n", cfg.apps_dir()),
-        30,
-    )?;
-    Ok(r.output.contains("\"CGSSessionScreenIsLocked\" : \"1\""))
-}
-
-/// Unlock the stage if it is locked; verified afterwards.
-fn ensure_unlocked(cfg: &Config) -> Result<bool> {
-    if !stage_locked(cfg)? {
-        return Ok(false);
-    }
-    for _ in 0..3 {
-        request(cfg, &json!({"op":"unlock"}), Duration::from_secs(60))?;
-        std::thread::sleep(Duration::from_secs(4));
-        if !stage_locked(cfg)? {
-            return Ok(true);
-        }
-    }
-    bail!("stage is still locked after 3 unlock attempts")
-}
-
-/// Privacy prompts ("X would like to control this Mac") in the stage's foreground change which
-/// app owns the menu bar and disturb focus-sensitive tests. Deny every queued one (they cascade
-/// 29 pt apart; Deny sits at +413,+149 pt from the dialog's origin) and report how many.
-fn clear_prompts(cfg: &Config) -> Result<u32> {
-    let mut denied = 0;
-    for _ in 0..60 {
-        let r = job::run(
-            cfg,
-            Mode::Readonly,
-            "prompts",
-            &format!(
-                "{}/sessioninfo | grep universalAccessAuthWarn | head -1\n",
-                cfg.apps_dir()
-            ),
-            30,
-        )?;
-        let Some(at) = r.output.split('@').nth(1) else {
-            break;
+            StageError::new(ErrorCode::HarnessInternalError, Phase::Report, message)
         };
-        let mut it = at
-            .trim()
-            .trim_end_matches('"')
-            .trim_end_matches(',')
-            .split(',')
-            .map(|v| v.trim().trim_matches('"').parse::<i64>().unwrap_or(-1));
-        let (Some(x), Some(y)) = (it.next(), it.next()) else {
-            break;
-        };
-        if x < 0 || y < 0 {
-            break;
-        }
-        request(
-            cfg,
-            &json!({"op":"click","x":(x + 413) * 2,"y":(y + 149) * 2}),
-            Duration::from_secs(30),
-        )?;
-        std::thread::sleep(Duration::from_millis(1500));
-        denied += 1;
-    }
-    restore_front(cfg)?;
-    Ok(denied)
-}
-
-/// Persistent system alerts (Login Items & Extensions) stay on the stage's screen even under Do
-/// Not Disturb; Notification Center then holds a full-screen layer-23 window whose banners cover
-/// the top right and answer WindowServer hit tests there (SPEC fact 19).
-fn notifications_onscreen(cfg: &Config) -> Result<bool> {
-    let r = job::run(
-        cfg,
-        Mode::Readonly,
-        "notifications",
-        &format!(
-            "{}/sessioninfo | grep -c 'Notification Center L23 '\n",
-            cfg.apps_dir()
-        ),
-        30,
-    )?;
-    Ok(r.output.trim().parse::<u32>().unwrap_or(0) > 0)
-}
-
-/// When the stage session logged in (its loginwindow's start), as a Unix time.
-fn stage_login_epoch(cfg: &Config) -> Result<Option<u64>> {
-    let (_, out) = stage_core::mac::ssh(
-        cfg,
-        &format!(
-            // Effective uid: the session's loginwindow has real uid 0 (`ps -U` would miss it).
-            "ps -axo uid=,etime=,comm= | awk -v u={} '$1==u && $3 ~ /\\/loginwindow$/ {{print $2; exit}}'\n",
-            cfg.stage.uid
-        ),
-    )?;
-    let e = out.trim();
-    if e.is_empty() {
-        return Ok(None);
-    }
-    // [[dd-]hh:]mm:ss
-    let (days, rest) = match e.split_once('-') {
-        Some((d, r)) => (d.parse::<u64>().unwrap_or(0), r),
-        None => (0, e),
+        (vec![stage_error], None)
     };
-    let parts: Vec<u64> = rest.split(':').filter_map(|p| p.parse().ok()).collect();
-    let secs = match parts.as_slice() {
-        [h, m, s] => h * 3600 + m * 60 + s,
-        [m, s] => m * 60 + s,
-        _ => return Ok(None),
-    } + days * 86_400;
-    Ok(Some((now().max(0) as u64).saturating_sub(secs)))
-}
-
-/// Dismiss the system alerts a stage login re-posts ("App Background Activity", "Extensions
-/// Added": they persist even under Do Not Disturb; SPEC fact 19): hover the top alert and click its
-/// close button, which sits at the same place for each next alert. Verified by the window list.
-fn clear_notifications(cfg: &Config) -> Result<u32> {
-    let mut dismissed = 0;
-    for _ in 0..25 {
-        if !notifications_onscreen(cfg)? {
-            break;
-        }
-        request(
-            cfg,
-            &json!({"op":"move","x":3200,"y":170}),
-            Duration::from_secs(30),
-        )?;
-        std::thread::sleep(Duration::from_millis(700));
-        request(
-            cfg,
-            &json!({"op":"click","x":2888,"y":96}),
-            Duration::from_secs(30),
-        )?;
-        std::thread::sleep(Duration::from_millis(1200));
-        dismissed += 1;
-    }
-    // Park the pointer away from the notch and the alerts.
-    let _ = request(
-        cfg,
-        &json!({"op":"move","x":1800,"y":1500}),
-        Duration::from_secs(30),
-    );
-    Ok(dismissed)
-}
-
-/// A denied or timed-out prompt can leave its windowless server app (AccessibilityUIServer,
-/// UserNotificationCenter) as the stage's front app, a false baseline for focus checks. Hand the
-/// front back to Finder through LaunchServices (`open -a`; AppleScript would raise an Automation
-/// prompt of its own).
-fn restore_front(cfg: &Config) -> Result<()> {
-    let r = job::run(
-        cfg,
-        Mode::Apply,
-        "front",
-        concat!(
-            // JXA's ObjC bridge reads NSWorkspace in-process: no Apple events, so no prompt.
-            "f=$(osascript -l JavaScript -e 'ObjC.import(\"AppKit\"); ",
-            "$.NSWorkspace.sharedWorkspace.frontmostApplication.bundleIdentifier.js' 2>/dev/null)\n",
-            "case \"$f\" in *AccessibilityUIServer*|*UserNotificationCenter*|*SecurityAgent*|*CoreServicesUIAgent*)\n",
-            "  open -a Finder && echo \"front-restored from $f\";;\nesac\n",
-        ),
-        30,
-    )?;
-    if r.output.contains("front-restored") {
-        eprintln!("stage: {}", r.output.trim());
-    }
-    Ok(())
-}
-
-fn cmd_up(cfg: &Config) -> Result<Value> {
-    let tag = stage_core::stamp();
-    let state_before = machine_state(cfg)?;
-    let before = mac::snap(cfg, &format!("up-{tag}-a"))?;
-    if !mac::watch_alive(cfg)? {
-        mac::watch_start(cfg, 7 * 86400)?;
-    }
-    let had_session = mac::stage_session(cfg)?;
-    if !had_session {
-        mac::event(cfg, "stage-login")?;
-    }
-    request(cfg, &json!({"op":"connect"}), Duration::from_secs(60))?;
-    wait_runner(cfg, 120)?;
-    let unlocked = ensure_unlocked(cfg)?;
-    // A login pushes the stage's own input settings into the machine-wide HID driver, which
-    // changes the console user's trackpad (tap to click, three-finger drag). Mirror theirs and
-    // re-apply, every time (they may have changed their settings since the last up).
-    let input = mirror_input(cfg).unwrap_or_else(|e| json!({"error": format!("{e:#}")}));
-    let notifications = clear_notifications(cfg).unwrap_or(0);
-    std::thread::sleep(Duration::from_secs(if had_session { 1 } else { 20 }));
-    let after = mac::snap(cfg, &format!("up-{tag}-b"))?;
-    let diff = mac::diff(cfg, &format!("up-{tag}-a"), &format!("up-{tag}-b"))?;
-    let st = request(cfg, &json!({"op":"status"}), Duration::from_secs(10))?;
-    let state_after = machine_state(cfg)?;
-    let changes = machine_state_changes(&state_before, &state_after);
-    report_machine_state("stage up", &changes);
-    Ok(
-        json!({"logged_in_now": !had_session, "unlocked": unlocked, "input_settings": input, "notifications_dismissed": notifications, "machine_state_changes": changes, "machine_state": state_after, "before": before, "after": after, "console_diff": diff, "viewer": st}),
+    ErrorEnvelope::failure_with(
+        RunContext::deterministic(command_operation(&cli.cmd)),
+        errors,
+        CleanupReport::not_required(),
+        PartialState::none(),
+        Vec::new(),
+        EvidenceRef::default(),
+        result,
     )
-}
-
-/// Machine-wide state a stage login, logout or job could change for the console user, read
-/// read-only from the console side (SPEC fact 23). Keys whose value differs before/after an
-/// operation are reported as `machine_state_changes`. Brightness is recorded, not compared
-/// (auto-brightness follows ambient light); Night Shift/True Tone are not readable without a
-/// private API and are not monitored.
-fn machine_state(cfg: &Config) -> Result<std::collections::BTreeMap<String, String>> {
-    let script = format!(
-        "set +e\n\
-         echo \"volume=$(osascript -e 'get volume settings' 2>/dev/null)\"\n\
-         echo \"audio_out=$(system_profiler SPAudioDataType 2>/dev/null | awk '/^        [^ ].*:$/ {{d=$0}} /Default Output Device: Yes/ {{gsub(/^ +|:$/,\"\",d); print d}}')\"\n\
-         echo \"audio_in=$(system_profiler SPAudioDataType 2>/dev/null | awk '/^        [^ ].*:$/ {{d=$0}} /Default Input Device: Yes/ {{gsub(/^ +|:$/,\"\",d); print d}}')\"\n\
-         echo \"key_mapping=$(hidutil property --get UserKeyMapping 2>/dev/null | awk 'NR>1 {{print $3}}' | sort -u | tr '\\n' ' ')\"\n\
-         echo \"trackpad_driver=$(ioreg -l -w0 2>/dev/null | grep -v ApplePreferencesDefaultPreferences | grep -oE '\"(Clicking|TrackpadThreeFingerDrag|TrackpadRightClick|Dragging|DragLock|TrackpadScroll|TrackpadMomentumScroll)\"=[A-Za-z0-9]+' | sort -u | tr '\\n' ' ')\"\n\
-         echo \"keyboard_backlight=$(ioreg -l -w0 2>/dev/null | grep -oE '\"KeyboardBacklight\" = [A-Za-z]+' | sort -u | tr '\\n' ' ')\"\n\
-         echo \"stage_display_assertions=$(pmset -g assertions | sed -nE 's/.*pid ([0-9]+)\\(([^)]*)\\).*(PreventUserIdleDisplaySleep|PreventDisplaySleep|NoDisplaySleep).*/\\1 \\2 \\3/p' | while read p n a; do [ \"$(ps -o uid= -p $p 2>/dev/null | tr -d ' ')\" = {uid} ] && echo \"$n:$a\"; done | tr '\\n' ' ')\"\n\
-         echo \"~brightness_millinits=$(ioreg -r -c AppleARMBacklight -w0 2>/dev/null | grep -oE '\"BrightnessMilliNits\"=\\{{[^}}]*\\}}' | grep -oE '\"value\"=[0-9]+' | head -1)\"\n",
-        uid = cfg.stage.uid
-    );
-    let (_, out) = stage_core::mac::ssh(cfg, &script)?;
-    Ok(out
-        .lines()
-        .filter_map(|l| l.split_once('='))
-        .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
-        .collect())
-}
-
-/// Keys that changed between two machine-state snapshots (keys starting with `~` are recorded
-/// only).
-fn machine_state_changes(
-    before: &std::collections::BTreeMap<String, String>,
-    after: &std::collections::BTreeMap<String, String>,
-) -> Vec<Value> {
-    before
-        .iter()
-        .filter(|(k, _)| !k.starts_with('~'))
-        .filter_map(|(k, b)| {
-            let a = after.get(k).cloned().unwrap_or_default();
-            (a != *b).then(|| json!({"key": k, "before": b, "after": a}))
-        })
-        .collect()
-}
-
-fn report_machine_state(op: &str, changes: &[Value]) {
-    for c in changes {
-        eprintln!(
-            "stage: WARNING {op} changed machine-wide state {}: {} -> {}",
-            c["key"].as_str().unwrap_or("?"),
-            c["before"].as_str().unwrap_or(""),
-            c["after"].as_str().unwrap_or("")
-        );
-    }
-}
-
-/// Input preference domains copied whole, and global keys copied one by one.
-const INPUT_DOMAINS: &[&str] = &[
-    "com.apple.AppleMultitouchTrackpad",
-    "com.apple.driver.AppleBluetoothMultitouch.trackpad",
-    "com.apple.AppleMultitouchMouse",
-    "com.apple.driver.AppleBluetoothMultitouch.mouse",
-];
-const INPUT_GLOBAL_KEYS: &[&str] = &[
-    "com.apple.mouse.tapBehavior",
-    "com.apple.trackpad.scaling",
-    "com.apple.trackpad.forceClick",
-    "com.apple.swipescrolldirection",
-    "com.apple.mouse.scaling",
-    "com.apple.mouse.doubleClickThreshold",
-    "com.apple.keyboard.fnState",
-    "KeyRepeat",
-    "InitialKeyRepeat",
-];
-
-/// Read the console user's input settings (over ssh, read-only), write the same into the stage
-/// account, and re-apply them from inside the stage session with activateSettings, so the shared
-/// HID driver ends up with the console user's values again.
-fn mirror_input(cfg: &Config) -> Result<Value> {
-    // Console side: one line per item. D <domain> <hex plist> | G <scope> <key> <type> <value> | U ...
-    let mut read = String::from("set -u\n");
-    for d in INPUT_DOMAINS {
-        read.push_str(&format!(
-            "if defaults read {d} >/dev/null 2>&1; then printf 'D {d} %s\\n' \"$(defaults export {d} - | xxd -p | tr -d '\\n')\"; else echo 'U {d}'; fi\n"
-        ));
-    }
-    for (scope, flag) in [("g", ""), ("h", "-currentHost ")] {
-        for k in INPUT_GLOBAL_KEYS {
-            read.push_str(&format!(
-                "t=$(defaults {flag}read-type -g {k} 2>/dev/null | awk '{{print $NF}}'); if [ -n \"$t\" ]; then printf 'G {scope} {k} %s %s\\n' \"$t\" \"$(defaults {flag}read -g {k})\"; else echo 'N {scope} {k}'; fi\n"
-            ));
-        }
-    }
-    let (_, out) = stage_core::mac::ssh(cfg, &read)?;
-    let mut job = String::from("set -u\n");
-    let (mut domains, mut keys) = (0, 0);
-    for line in out.lines() {
-        let f: Vec<&str> = line.split_whitespace().collect();
-        match f.as_slice() {
-            ["D", d, hex]
-                if INPUT_DOMAINS.contains(d) && hex.chars().all(|c| c.is_ascii_hexdigit()) =>
-            {
-                job.push_str(&format!("echo {hex} | xxd -r -p | defaults import {d} -\n"));
-                domains += 1;
-            }
-            ["U", d] if INPUT_DOMAINS.contains(d) => {
-                job.push_str(&format!("defaults delete {d} 2>/dev/null\n"))
-            }
-            ["G", scope, k, t, v] if INPUT_GLOBAL_KEYS.contains(k) => {
-                let flag = if *scope == "h" { "-currentHost " } else { "" };
-                let ty = match *t {
-                    "integer" => "-int",
-                    "float" => "-float",
-                    "boolean" => "-bool",
-                    _ => continue,
-                };
-                let v = if ty == "-bool" {
-                    if *v == "1" {
-                        "true"
-                    } else {
-                        "false"
-                    }
-                } else {
-                    v
-                };
-                if !v
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
-                {
-                    continue;
-                }
-                job.push_str(&format!("defaults {flag}write -g {k} {ty} {v}\n"));
-                keys += 1;
-            }
-            ["N", scope, k] if INPUT_GLOBAL_KEYS.contains(k) => {
-                let flag = if *scope == "h" { "-currentHost " } else { "" };
-                job.push_str(&format!("defaults {flag}delete -g {k} 2>/dev/null\n"));
-            }
-            _ => {}
-        }
-    }
-    job.push_str("/System/Library/PrivateFrameworks/SystemAdministration.framework/Resources/activateSettings -u >/dev/null 2>&1; echo \"activate rc=$?\"\n");
-    job.push_str("defaults read com.apple.AppleMultitouchTrackpad Clicking 2>/dev/null | sed 's/^/stage Clicking=/'\n");
-    job.push_str("defaults read com.apple.AppleMultitouchTrackpad TrackpadThreeFingerDrag 2>/dev/null | sed 's/^/stage TrackpadThreeFingerDrag=/'\n");
-    let r = job::run(cfg, Mode::Apply, "mirror-input", &job, 60)?;
-    // Verify on the driver itself: its active values (not the factory defaults dictionary) must
-    // equal the console user's preferences.
-    let check = "set -u\n\
-        want_tap=$(defaults read com.apple.AppleMultitouchTrackpad Clicking 2>/dev/null || echo 0)\n\
-        want_drag=$(defaults read com.apple.AppleMultitouchTrackpad TrackpadThreeFingerDrag 2>/dev/null || echo 0)\n\
-        act=$(ioreg -l -w0 2>/dev/null | grep -v ApplePreferencesDefaultPreferences | grep -oE '\"(Clicking|TrackpadThreeFingerDrag)\"=[A-Za-z0-9]+' | sort -u | tr '\\n' ' ')\n\
-        echo \"want Clicking=$want_tap TrackpadThreeFingerDrag=$want_drag; driver $act\"\n";
-    let (_, verify) = stage_core::mac::ssh(cfg, check)?;
-    let verify = verify.trim().to_string();
-    let want = |k: &str| verify.contains(&format!("{k}=1"));
-    let has = |k: &str, v: &str| verify.contains(&format!("\"{k}\"={v}"));
-    let matches = ["Clicking", "TrackpadThreeFingerDrag"].iter().all(|k| {
-        let (yes, no) = (has(k, "Yes") || has(k, "1"), has(k, "No") || has(k, "0"));
-        if want(k) {
-            yes && !no
-        } else {
-            no && !yes
-        }
-    });
-    if !matches {
-        eprintln!("stage: WARNING the trackpad driver does not match the console user's settings: {verify}");
-    }
-    Ok(
-        json!({"domains": domains, "global_keys": keys, "stage": r.output.trim(), "driver_matches_console": matches, "driver": verify}),
-    )
-}
-
-/// Stage jobs still running (the runner's per-job shells), by pid. Read from the console side
-/// with ps, so it works whatever state the stage session is in.
-pub fn running_jobs(cfg: &Config) -> Result<Vec<String>> {
-    let (_, out) = stage_core::mac::ssh(
-        cfg,
-        &format!(
-            "ps -U {} -o pid=,command= | awk '$2==\"/bin/sh\" && $3 ~ /glance-lab\\/results\\/.*\\.sh$/ {{print $1\" \"$3}}'\n",
-            cfg.stage.uid
-        ),
-    )?;
-    Ok(out
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .map(str::to_owned)
-        .collect())
-}
-
-fn cmd_down(cfg: &Config, force: bool) -> Result<Value> {
-    if !force {
-        let jobs = running_jobs(cfg)?;
-        if !jobs.is_empty() {
-            bail!(
-                "refusing to log the stage out: {} job(s) still running ({}); wait, or --force",
-                jobs.len(),
-                jobs.join(", ")
-            );
-        }
-    }
-    let tag = stage_core::stamp();
-    let state_before = machine_state(cfg)?;
-    let before = mac::snap(cfg, &format!("down-{tag}-a"))?;
-    let _ = request(cfg, &json!({"op":"disconnect"}), Duration::from_secs(20));
-    if mac::stage_session(cfg)? {
-        mac::event(cfg, "stage-logout")?;
-        let script = "( sleep 2; osascript -e 'tell application \"loginwindow\" to «event aevtrlgo»' ) >/dev/null 2>&1 &\necho logout-scheduled\n";
-        job::run(cfg, Mode::Apply, "logout", script, 30)?;
-        let t = Instant::now();
-        while mac::stage_session(cfg)? {
-            if t.elapsed().as_secs() > 90 {
-                bail!("stage session still present 90 s after logout");
-            }
-            std::thread::sleep(Duration::from_secs(3));
-        }
-    }
-    std::thread::sleep(Duration::from_secs(5));
-    let after = mac::snap(cfg, &format!("down-{tag}-b"))?;
-    let diff = mac::diff(cfg, &format!("down-{tag}-a"), &format!("down-{tag}-b"))?;
-    let changes = machine_state_changes(&state_before, &machine_state(cfg)?);
-    report_machine_state("stage down", &changes);
-    Ok(
-        json!({"before": before, "after": after, "console_diff": diff, "machine_state_changes": changes}),
-    )
-}
-
-fn footprint(cfg: &Config) -> Result<Value> {
-    let s = format!(
-        "P=$(ps -axo uid=,pid= | awk '$1=={}{{print $2}}' | tr '\\n' ' ')\nfootprint --noCategories $P 2>/dev/null | awk '/Summary Footprint/{{print $3, $4}}'\n",
-        cfg.stage.uid
-    );
-    let r = job::run(cfg, Mode::Readonly, "footprint", &s, 120)?;
-    Ok(json!(r.output.trim()))
 }
 
 fn main() {
-    let cli = Cli::parse();
-    let code = match real_main(&cli) {
-        Ok(c) => c,
-        Err(e) => {
-            let code = if let Some(se) = e.downcast_ref::<stage_core::Error>() {
-                match se {
-                    stage_core::Error::Refused(_) => 97,
-                    stage_core::Error::Timeout(_) => 98,
-                    _ => 1,
+    stage_engine::spawn_gate::dispatch_if_gate_invocation();
+    let args: Vec<String> = std::env::args().collect();
+    let json_requested = args.iter().any(|arg| arg == "--json");
+    let ndjson_requested = args.iter().any(|arg| arg == "--ndjson");
+    let cli = match Cli::try_parse_from(&args) {
+        Ok(cli) => cli,
+        Err(error) => {
+            use clap::error::ErrorKind;
+            if matches!(
+                error.kind(),
+                ErrorKind::DisplayHelp | ErrorKind::DisplayVersion
+            ) {
+                if let Err(print_error) = error.print() {
+                    eprintln!("failed to print CLI output: {print_error}");
+                    std::process::exit(1);
                 }
-            } else if e.to_string().contains("capture-broken") {
-                4
-            } else {
-                1
-            };
-            if cli.json {
-                println!("{}", json!({"ok": false, "error": format!("{e:#}")}));
-            } else {
-                eprintln!("stage: {e:#}");
+                std::process::exit(if error.use_stderr() { 2 } else { 0 });
             }
-            code
+            let message = error.to_string();
+            let stage_error =
+                StageError::new(ErrorCode::ConfigUsageInvalid, Phase::Parse, message).with_id("e1");
+            let envelope = ErrorEnvelope::failure(
+                RunContext::deterministic("stage.cli"),
+                vec![stage_error],
+                CleanupReport::not_required(),
+                PartialState::none(),
+            );
+            let code = emit_envelope(json_requested, ndjson_requested, &envelope, |_| {
+                String::new()
+            });
+            std::process::exit(code);
+        }
+    };
+    let code = match real_main(&cli) {
+        Ok(code) => code,
+        Err(error) => {
+            let envelope = command_failure_envelope(&cli, &error);
+            emit_envelope(cli.json, cli.ndjson, &envelope, |_| String::new())
         }
     };
     std::process::exit(code);
 }
 
+fn daemon_errors(response: &Value) -> Vec<StageError> {
+    if let Some(errors) = response.get("errors").and_then(Value::as_array) {
+        let parsed: Vec<StageError> = errors
+            .iter()
+            .filter_map(|value| serde_json::from_value::<StageError>(value.clone()).ok())
+            .collect();
+        if !parsed.is_empty() {
+            return parsed;
+        }
+        if let Some(first) = errors.first() {
+            let code = first
+                .get("code")
+                .and_then(Value::as_str)
+                .and_then(ErrorCode::from_code)
+                .unwrap_or(ErrorCode::HarnessInternalError);
+            let message = first
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("daemon operation failed")
+                .to_owned();
+            return vec![StageError::new(code, Phase::Report, message)];
+        }
+    }
+    vec![StageError::new(
+        ErrorCode::HarnessInternalError,
+        Phase::Report,
+        "daemon operation failed without a canonical error",
+    )]
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CommandTopologyClass {
+    /// Offline/local utility or an operation with a local state path; daemon preferred when present.
+    Local,
+    /// Host transport/lifecycle: remote-controller config uses v0, local v2 uses the daemon.
+    HostTransport,
+    /// Meaningful only against the local v2 daemon; invalid with remote-controller config.
+    LocalDaemonOnly,
+}
+
+fn command_topology_class(cmd: &Cmd) -> CommandTopologyClass {
+    match cmd {
+        Cmd::Runs { .. } | Cmd::Logs { .. } | Cmd::Selftest { .. } | Cmd::Daemon { .. } => {
+            CommandTopologyClass::LocalDaemonOnly
+        }
+        Cmd::Status { .. }
+        | Cmd::Up { .. }
+        | Cmd::Viewer { .. }
+        | Cmd::MirrorInput
+        | Cmd::Down { .. }
+        | Cmd::Reset { .. }
+        | Cmd::Exec { .. }
+        | Cmd::Shot { .. }
+        | Cmd::Click { .. }
+        | Cmd::Move { .. }
+        | Cmd::Drag { .. }
+        | Cmd::Type { .. }
+        | Cmd::Key { .. }
+        | Cmd::Combo { .. }
+        | Cmd::Unlock
+        | Cmd::Deploy { .. }
+        | Cmd::Watch { .. }
+        | Cmd::Snap { .. }
+        | Cmd::Diff { .. }
+        | Cmd::Run { .. }
+        | Cmd::Push { .. }
+        | Cmd::SyncSrc { .. }
+        | Cmd::Install { .. } => CommandTopologyClass::HostTransport,
+        Cmd::Shadow {
+            action: ShadowCmd::Run { .. },
+        } => CommandTopologyClass::HostTransport,
+        _ => CommandTopologyClass::Local,
+    }
+}
+
+fn load_optional_topology_config(cli: &Cli) -> Result<Option<Config>> {
+    let path = cli
+        .config
+        .clone()
+        .unwrap_or_else(stage_platform::config::default_path);
+    if !path.is_file() && cli.config.is_none() {
+        return Ok(None);
+    }
+    Ok(configured_config().cloned())
+}
+
+fn topology_error_envelope(cli: &Cli, code: ErrorCode, message: String) -> i32 {
+    let operation = command_operation(&cli.cmd);
+    let error = StageError::new(code, Phase::Preflight, message);
+    let envelope = failure_envelope(operation, None, vec![error], None);
+    print_envelope(cli, &envelope, |_| String::new())
+}
+
+fn daemon_unavailable_exit(cli: &Cli) -> i32 {
+    topology_error_envelope(
+        cli,
+        ErrorCode::DaemonUnavailable,
+        format!(
+            "staged daemon is unavailable for {}; start the local v2 daemon (`staged` via `stage setup daemon`) or configure remote-controller [mac].ssh_host",
+            command_operation(&cli.cmd)
+        ),
+    )
+}
+
+fn config_conflict_exit(cli: &Cli, message: String) -> i32 {
+    topology_error_envelope(cli, ErrorCode::ConfigOptionConflict, message)
+}
+
+fn reject_remote_local_daemon_only(cli: &Cli) -> Result<Option<i32>> {
+    let Some(cfg) = load_optional_topology_config(cli)? else {
+        return Ok(None);
+    };
+    if cfg.host_topology() == stage_core::config::HostTopology::RemoteControllerV0 {
+        return Ok(Some(config_conflict_exit(
+            cli,
+            format!(
+                "{} is a local-v2-daemon operation but host config selects remote-controller [mac].ssh_host; remove ssh_host for local v2 or use the remote-controller command",
+                command_operation(&cli.cmd)
+            ),
+        )));
+    }
+    Ok(None)
+}
+
 fn real_main(cli: &Cli) -> Result<i32> {
-    // Profile commands are pure/offline and work without a stage.toml config.
+    if let Err(failure) = init_cli_process(cli) {
+        let operation = command_operation(&cli.cmd);
+        let envelope = match failure {
+            InitFailure::Config(error) => failure_envelope(operation, None, vec![*error], None),
+            InitFailure::Stagefile(error) => stagefile_failure_envelope(operation, None, error),
+        };
+        return Ok(print_envelope(cli, &envelope, |_| String::new()));
+    }
+    let topology_class = command_topology_class(&cli.cmd);
+    let mut preloaded_config: Option<Config> = None;
+    if topology_class == CommandTopologyClass::LocalDaemonOnly {
+        if let Some(code) = reject_remote_local_daemon_only(cli)? {
+            return Ok(code);
+        }
+    }
+    if matches!(cli.cmd, Cmd::Daemon { .. }) {
+        return match run_staged_alias(cli) {
+            Ok(code) => Ok(code),
+            Err(error) => {
+                let message = format!("{error:#}");
+                let stage_error =
+                    StageError::new(ErrorCode::ConfigUsageInvalid, Phase::Parse, message);
+                let envelope = failure_envelope("stage.daemon", None, vec![stage_error], None);
+                Ok(print_envelope(cli, &envelope, |_| String::new()))
+            }
+        };
+    }
+    if topology_class == CommandTopologyClass::HostTransport {
+        let loaded = load_optional_topology_config(cli)?;
+        let topology = loaded
+            .as_ref()
+            .map(Config::host_topology)
+            .unwrap_or(stage_core::config::HostTopology::LocalV2);
+        match topology {
+            stage_core::config::HostTopology::RemoteControllerV0 => {
+                // Topology is derived from config, never from daemon reachability: v0 transport
+                // commands run legacy paths even if a local daemon happens to be present.
+                preloaded_config = loaded;
+            }
+            stage_core::config::HostTopology::LocalV2 => match try_daemon_command(cli)? {
+                Some(code) => return Ok(code),
+                None => {
+                    if client::DaemonClient::connect(cli.socket.as_deref(), cli.owner.as_deref())?
+                        .is_none()
+                    {
+                        return Ok(daemon_unavailable_exit(cli));
+                    }
+                    return Ok(config_conflict_exit(
+                            cli,
+                            format!(
+                                "{} has no local-v2 daemon operation; configure remote-controller [mac].ssh_host or use the v2 test/daemon workflow",
+                                command_operation(&cli.cmd)
+                            ),
+                        ));
+                }
+            },
+        }
+    } else if topology_class == CommandTopologyClass::LocalDaemonOnly
+        && matches!(cli.cmd, Cmd::Runs { .. })
+    {
+        if let Some(code) = try_daemon_command(cli)? {
+            return Ok(code);
+        }
+        return Ok(daemon_unavailable_exit(cli));
+    } else if let Some(code) = try_daemon_command(cli)? {
+        return Ok(code);
+    }
+    if let Cmd::Evidence { action } = &cli.cmd {
+        return cmd_evidence(cli, action, cli.config.as_deref());
+    }
+    if matches!(cli.cmd, Cmd::Metrics) {
+        let error = StageError::new(
+            ErrorCode::DaemonUnavailable,
+            Phase::Preflight,
+            "daemon metrics require the local daemon (start staged)",
+        );
+        let envelope = failure_envelope("stage.metrics", None, vec![error], None);
+        return Ok(print_envelope(cli, &envelope, |_| String::new()));
+    }
+    if let Cmd::Logs {
+        component,
+        run_id,
+        stage,
+        test,
+        format,
+        follow,
+        limit,
+    } = &cli.cmd
+    {
+        if *follow {
+            let error = StageError::new(
+                ErrorCode::RequestInvalid,
+                Phase::Parse,
+                "logs --follow is not implemented; use `stage events --follow` for live events",
+            );
+            let envelope = failure_envelope("stage.logs", None, vec![error], None);
+            return Ok(print_envelope(cli, &envelope, |_| String::new()));
+        }
+        let component = component
+            .as_deref()
+            .unwrap_or(stage_core::api::DEFAULT_LOG_COMPONENT);
+        if component == "daemon" {
+            let state_root = stage_engine::roots::EngineRoots::from_env().state_root;
+            let path = state_root.join("logs").join("daemon.ndjson");
+            let lines =
+                match stage_platform::evidence_ops::read_ndjson_tail(&path, limit.unwrap_or(50)) {
+                    Ok(lines) => lines,
+                    Err(error) => {
+                        let envelope = failure_envelope("stage.logs", None, vec![error], None);
+                        return Ok(print_envelope(cli, &envelope, |_| String::new()));
+                    }
+                };
+            let ctx = deterministic_ctx("stage.logs", None);
+            let value = json!({
+                "schema_version": 1,
+                "component": "daemon",
+                "lines": lines,
+                "count": lines.len(),
+                "redacted": true,
+            });
+            let envelope = ErrorEnvelope::success(ctx, value, CleanupReport::not_required());
+            if format.as_deref() == Some("ndjson") {
+                let redacted = redact_envelope_value(configured_redactor(), envelope.to_json());
+                if let Some(lines) = redacted
+                    .get("result")
+                    .and_then(|result| result.get("lines"))
+                    .and_then(Value::as_array)
+                {
+                    for line in lines {
+                        println!("{}", serde_json::to_string(line).unwrap_or_default());
+                    }
+                }
+                return Ok(0);
+            }
+            return Ok(print_envelope(cli, &envelope, |value| {
+                value["lines"]
+                    .as_array()
+                    .map(|lines| {
+                        lines
+                            .iter()
+                            .map(|line| {
+                                line["message"]
+                                    .as_str()
+                                    .map(str::to_owned)
+                                    .unwrap_or_else(|| {
+                                        serde_json::to_string(line).unwrap_or_default()
+                                    })
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    })
+                    .unwrap_or_default()
+            }));
+        }
+        let _ = (run_id, stage, test);
+        let error = StageError::new(
+            ErrorCode::DaemonUnavailable,
+            Phase::Preflight,
+            "run logs require the local daemon",
+        );
+        let envelope = failure_envelope("stage.logs", None, vec![error], None);
+        return Ok(print_envelope(cli, &envelope, |_| String::new()));
+    }
     if let Cmd::Profile { action } = &cli.cmd {
         return cmd_profile(cli, action, cli.config.as_deref());
     }
-    if let Cmd::Doctor { offline } = &cli.cmd {
-        return cmd_doctor(cli, cli.config.as_deref(), *offline);
+    if let Cmd::Doctor {
+        offline,
+        online,
+        deep,
+        mode,
+        install_layout,
+        bundle,
+        fix,
+    } = &cli.cmd
+    {
+        return cmd_doctor(
+            cli,
+            DoctorArgs {
+                offline: *offline,
+                online: *online,
+                deep: *deep,
+                mode_arg: mode.as_deref(),
+                install_layout_arg: install_layout.as_deref(),
+                bundle_out: bundle.as_deref(),
+                fix: *fix,
+            },
+        );
     }
-    let cfg = Config::load(cli.config.as_deref())?;
+    if let Cmd::Modes { mode } = &cli.cmd {
+        return cmd_modes(cli, mode.as_deref());
+    }
+    if let Cmd::Validate { file } = &cli.cmd {
+        return cmd_validate(cli, file.as_deref());
+    }
+    if let Cmd::Lock {
+        file,
+        mode,
+        profile,
+    } = &cli.cmd
+    {
+        return cmd_lock(cli, file.as_deref(), mode.as_deref(), profile.as_deref());
+    }
+    if let Cmd::Test {
+        file,
+        mode,
+        profile,
+        idempotency_key,
+        backend,
+        tests,
+        ..
+    } = &cli.cmd
+    {
+        return cmd_test(
+            cli,
+            TestArgs {
+                file: file.as_deref(),
+                mode: mode.as_deref(),
+                profile: profile.as_deref(),
+                idempotency_key: idempotency_key.as_deref(),
+                backend: backend.as_deref(),
+                tests,
+            },
+        );
+    }
+    if let Cmd::Setup { action } = &cli.cmd {
+        return Ok(setup::cmd_setup(cli, action));
+    }
+    if let Cmd::Selftest {
+        enable_selftest,
+        stage,
+        mode,
+    } = &cli.cmd
+    {
+        return Ok(selftest::run_selftest(
+            cli,
+            *enable_selftest,
+            stage.as_deref(),
+            mode,
+        ));
+    }
+    if let Cmd::Plan {
+        file,
+        mode,
+        modes,
+        all,
+        profile,
+        probe,
+        frozen,
+    } = &cli.cmd
+    {
+        return cmd_plan(
+            cli,
+            &PlanArgs {
+                file: file.as_deref(),
+                mode: mode.as_deref(),
+                modes: modes.as_deref(),
+                all: *all,
+                profile: profile.as_deref(),
+                probe: *probe,
+                frozen: *frozen,
+            },
+        );
+    }
+    let cfg = match preloaded_config {
+        Some(cfg) => cfg,
+        None => configured_config()
+            .cloned()
+            .ok_or_else(|| anyhow!("CLI config state not initialized"))?,
+    };
     match &cli.cmd {
         Cmd::Profile { .. } => bail!("profile command must be handled before loading config"),
         Cmd::Doctor { .. } => bail!("doctor command must be handled before loading config"),
-        Cmd::Evidence { action } => match action {
-            EvidenceCmd::List { kind, limit } => {
-                let filter = match kind.as_str() {
-                    "all" => None,
-                    "twin" => Some(EvidenceKind::Twin),
-                    "shadow" => Some(EvidenceKind::Shadow),
-                    "composite" => Some(EvidenceKind::Composite),
-                    other => bail!("unknown evidence kind: {other}"),
-                };
-                let summaries = list_evidence(&cfg, filter, Some(*limit))?;
-                let v = serde_json::to_value(&summaries)?;
-                out(cli, &v, || {
-                    summaries
-                        .iter()
-                        .map(format_evidence_line)
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                });
-                Ok(0)
-            }
-            EvidenceCmd::Show { id_or_path } => {
-                let value = read_evidence_verdict(&cfg, id_or_path).map_err(|e| anyhow!(e))?;
-                out(cli, &value, || {
-                    serde_json::to_string_pretty(&value).unwrap_or_default()
-                });
-                Ok(0)
-            }
-            EvidenceCmd::Prune { kind, keep } => {
-                let evidence_kind = match kind.as_str() {
-                    "twin" => EvidenceKind::Twin,
-                    "shadow" => EvidenceKind::Shadow,
-                    "composite" => EvidenceKind::Composite,
-                    other => bail!("unknown evidence kind: {other}"),
-                };
-                let pruned = Bundle::prune_kind(&cfg, evidence_kind, *keep)?;
-                let v = json!({
-                    "ok": true,
-                    "kind": evidence_kind,
-                    "keep": keep,
-                    "pruned": pruned,
-                });
-                out(cli, &v, || {
-                    format!("pruned {pruned} {evidence_kind} evidence entries (kept newest {keep})")
-                });
-                Ok(0)
-            }
-            EvidenceCmd::Export {
-                id_or_path,
-                out: out_path,
-                include_events,
-            } => {
-                let now_unix = now().max(0) as u64;
-                let bundle = build_export_bundle(&cfg, id_or_path, *include_events, now_unix)?;
-                write_export_bundle(out_path, &bundle)?;
-                out(cli, &bundle, || {
-                    format!(
-                        "exported {id_or_path} -> {} (schema_version=1, recent_events={})",
-                        out_path.display(),
-                        include_events
-                    )
-                });
-                Ok(0)
-            }
-        },
+        Cmd::Modes { .. } => bail!("modes command must be handled before loading config"),
+        Cmd::Plan { .. } => bail!("plan command must be handled before loading config"),
+        Cmd::Validate { .. } => bail!("validate command must be handled before loading config"),
+        Cmd::Lock { .. } => bail!("lock command must be handled before loading config"),
+        Cmd::Test { .. } => bail!("test command must be handled before loading config"),
+        Cmd::Setup { .. } => bail!("setup command must be handled before loading config"),
+        Cmd::Selftest { .. } => bail!("selftest command must be handled before loading config"),
+        Cmd::Evidence { .. } => bail!("evidence command must be handled before loading config"),
         Cmd::Approvals { action } => {
             let path = approvals_path(&cfg);
             let now_unix = now().max(0) as u64;
@@ -1905,6 +1731,7 @@ fn real_main(cli: &Cli) -> Result<i32> {
                     command,
                     ttl_mins,
                 } => {
+                    ensure_private_parent(&path)?;
                     let kind = kind
                         .parse::<ApprovalKind>()
                         .map_err(|error| anyhow!(error))?;
@@ -1926,7 +1753,7 @@ fn real_main(cli: &Cli) -> Result<i32> {
                         Some(request.requested_by.as_str()),
                         true,
                         json!({"request": &request}),
-                    );
+                    )?;
                     let v = serde_json::to_value(&request)?;
                     out(cli, &v, || {
                         serde_json::to_string_pretty(&v).unwrap_or_default()
@@ -1934,6 +1761,7 @@ fn real_main(cli: &Cli) -> Result<i32> {
                     Ok(0)
                 }
                 ApprovalsCmd::Approve { id, by, note } => {
+                    ensure_private_parent(&path)?;
                     let request = decide_request(&path, id, true, by, note, now_unix)?;
                     record_event(
                         &cfg,
@@ -1943,7 +1771,7 @@ fn real_main(cli: &Cli) -> Result<i32> {
                         request.decided_by.as_deref().or(Some(by.as_str())),
                         true,
                         json!({"request": &request}),
-                    );
+                    )?;
                     let v = serde_json::to_value(&request)?;
                     out(cli, &v, || {
                         serde_json::to_string_pretty(&v).unwrap_or_default()
@@ -1951,6 +1779,7 @@ fn real_main(cli: &Cli) -> Result<i32> {
                     Ok(0)
                 }
                 ApprovalsCmd::Deny { id, by, note } => {
+                    ensure_private_parent(&path)?;
                     let request = decide_request(&path, id, false, by, note, now_unix)?;
                     record_event(
                         &cfg,
@@ -1960,7 +1789,7 @@ fn real_main(cli: &Cli) -> Result<i32> {
                         request.decided_by.as_deref().or(Some(by.as_str())),
                         true,
                         json!({"request": &request}),
-                    );
+                    )?;
                     let v = serde_json::to_value(&request)?;
                     out(cli, &v, || {
                         serde_json::to_string_pretty(&v).unwrap_or_default()
@@ -1968,6 +1797,7 @@ fn real_main(cli: &Cli) -> Result<i32> {
                     Ok(0)
                 }
                 ApprovalsCmd::Expire => {
+                    ensure_private_parent(&path)?;
                     let expired = expire_stale(&path, now_unix)?;
                     record_event(
                         &cfg,
@@ -1977,7 +1807,7 @@ fn real_main(cli: &Cli) -> Result<i32> {
                         None,
                         true,
                         json!({"expired": expired}),
-                    );
+                    )?;
                     let v = json!({"expired": expired, "path": path});
                     out(cli, &v, || {
                         serde_json::to_string_pretty(&v).unwrap_or_default()
@@ -2011,6 +1841,7 @@ fn real_main(cli: &Cli) -> Result<i32> {
                     account,
                     uid,
                 } => {
+                    ensure_private_parent(&path)?;
                     let profile = load_profile(profile)?;
                     let stage = register_stage(&path, &profile, account, *uid, now_unix)?;
                     record_event(
@@ -2021,7 +1852,7 @@ fn real_main(cli: &Cli) -> Result<i32> {
                         None,
                         true,
                         json!({"stage": &stage}),
-                    );
+                    )?;
                     let v = serde_json::to_value(&stage)?;
                     out(cli, &v, || {
                         serde_json::to_string_pretty(&v).unwrap_or_default()
@@ -2034,6 +1865,7 @@ fn real_main(cli: &Cli) -> Result<i32> {
                     account,
                     uid,
                 } => {
+                    ensure_private_parent(&path)?;
                     let stage = clone_stage(&path, src, name, account, *uid, now_unix)?;
                     record_event(
                         &cfg,
@@ -2043,7 +1875,7 @@ fn real_main(cli: &Cli) -> Result<i32> {
                         None,
                         true,
                         json!({"stage": &stage, "source": src}),
-                    );
+                    )?;
                     let v = serde_json::to_value(&stage)?;
                     out(cli, &v, || {
                         serde_json::to_string_pretty(&v).unwrap_or_default()
@@ -2051,6 +1883,7 @@ fn real_main(cli: &Cli) -> Result<i32> {
                     Ok(0)
                 }
                 StagesCmd::Transition { name, to, reason } => {
+                    ensure_private_parent(&path)?;
                     let target = to
                         .parse::<StageLifecycleState>()
                         .map_err(|error| anyhow!(error))?;
@@ -2063,7 +1896,7 @@ fn real_main(cli: &Cli) -> Result<i32> {
                         None,
                         true,
                         json!({"stage": &stage, "to": target.as_str(), "reason": reason}),
-                    );
+                    )?;
                     let v = serde_json::to_value(&stage)?;
                     out(cli, &v, || {
                         serde_json::to_string_pretty(&v).unwrap_or_default()
@@ -2120,6 +1953,7 @@ fn real_main(cli: &Cli) -> Result<i32> {
                     ttl_mins,
                     force,
                 } => {
+                    ensure_private_parent(&path)?;
                     let lease = lease_acquire(
                         &path,
                         owner,
@@ -2136,7 +1970,7 @@ fn real_main(cli: &Cli) -> Result<i32> {
                         Some(owner.as_str()),
                         true,
                         json!({"lease": &lease, "ttl_mins": ttl_mins}),
-                    );
+                    )?;
                     let v = json!({"ok": true, "path": path, "lease": lease});
                     out(cli, &v, || {
                         format!(
@@ -2159,7 +1993,7 @@ fn real_main(cli: &Cli) -> Result<i32> {
                         Some(owner.as_str()),
                         true,
                         json!({"owner": owner}),
-                    );
+                    )?;
                     let v = json!({"ok": true, "path": path, "released": true});
                     out(cli, &v, || {
                         format!("Mac lease released ({})", path.display())
@@ -2207,6 +2041,35 @@ fn real_main(cli: &Cli) -> Result<i32> {
                         uid,
                         golden_home_tag: required_helper_arg(golden_tag, "--golden-tag")?,
                     },
+                    "verify-account" => HelperOp::VerifyStageAccount {
+                        account: required_helper_arg(account, "--account")?,
+                        uid,
+                    },
+                    "verify-account-absent" => HelperOp::VerifyStageAccountAbsent {
+                        account: required_helper_arg(account, "--account")?,
+                        uid,
+                    },
+                    "verify-golden" => HelperOp::VerifyGoldenHome {
+                        account: required_helper_arg(account, "--account")?,
+                        uid,
+                        golden_home_tag: required_helper_arg(golden_tag, "--golden-tag")?,
+                    },
+                    "snapshot-baseline" => HelperOp::SnapshotBaseline {
+                        account: required_helper_arg(account, "--account")?,
+                        uid,
+                    },
+                    "restore-baseline" => HelperOp::RestoreBaseline {
+                        account: required_helper_arg(account, "--account")?,
+                        uid,
+                    },
+                    "verify-baseline" => HelperOp::VerifyBaseline {
+                        account: required_helper_arg(account, "--account")?,
+                        uid,
+                    },
+                    "logout-stage-session" => HelperOp::LogoutStageSession {
+                        account: required_helper_arg(account, "--account")?,
+                        uid,
+                    },
                     "firewall" => HelperOp::ApplyFirewallRules {
                         uid,
                         allow_localhost_only: *allow_localhost_only,
@@ -2226,7 +2089,11 @@ fn real_main(cli: &Cli) -> Result<i32> {
                 let plan = plan_helper_op(helper_op, loaded_approval.as_ref(), now_unix)?;
                 let v = serde_json::to_value(&plan)?;
                 out(cli, &v, || {
-                    format!("{}\nargv: {}", plan.summary, plan.argv.join(" "))
+                    format!(
+                        "{}\nargv: {}",
+                        plan.summary,
+                        stage_core::shellquote::quote_argv(&plan.argv)
+                    )
                 });
                 Ok(0)
             }
@@ -2236,6 +2103,7 @@ fn real_main(cli: &Cli) -> Result<i32> {
             category,
             stage,
             limit,
+            ..
         } => {
             let category_filter = match category {
                 Some(value) => Some(
@@ -2373,13 +2241,8 @@ fn real_main(cli: &Cli) -> Result<i32> {
             };
             let verdict = compose(twin_ev.as_ref(), shadow_ev.as_ref(), &policy);
             if let Some(path) = out_path {
-                if let Some(parent) = path.parent() {
-                    if !parent.as_os_str().is_empty() {
-                        std::fs::create_dir_all(parent)?;
-                    }
-                }
-                std::fs::write(path, serde_json::to_string_pretty(&verdict)?)
-                    .with_context(|| format!("write {}", path.display()))?;
+                let text = serde_json::to_string_pretty(&verdict)?;
+                stage_platform::store::write_atomic_user(path, text.as_bytes())?;
             }
             let v = serde_json::to_value(&verdict)?;
             out(cli, &v, || {
@@ -2406,10 +2269,10 @@ fn real_main(cli: &Cli) -> Result<i32> {
                 1
             })
         }
-        Cmd::Daemon => {
-            daemon::run(cfg)?;
-            Ok(0)
-        }
+        Cmd::Daemon { .. } => bail!("stage daemon alias is handled before command dispatch"),
+        Cmd::Runs { .. } => bail!("runs command requires the local daemon"),
+        Cmd::Logs { .. } => bail!("logs command requires the local daemon"),
+        Cmd::Metrics => bail!("metrics command requires the local daemon"),
         Cmd::Status { footprint: fp } => {
             let viewer = request(&cfg, &json!({"op":"status"}), Duration::from_secs(10))
                 .unwrap_or_else(|e| json!({"error": format!("{e:#}")}));
@@ -2427,21 +2290,21 @@ fn real_main(cli: &Cli) -> Result<i32> {
             });
             Ok(0)
         }
-        Cmd::Up => {
+        Cmd::Up { .. } => {
             let v = cmd_up(&cfg)?;
             out(cli, &v, || {
                 serde_json::to_string_pretty(&v).unwrap_or_default()
             });
             Ok(0)
         }
-        Cmd::Down { force } => {
+        Cmd::Down { force, .. } => {
             let v = cmd_down(&cfg, *force)?;
             out(cli, &v, || {
                 serde_json::to_string_pretty(&v).unwrap_or_default()
             });
             Ok(0)
         }
-        Cmd::Reset { force } => {
+        Cmd::Reset { force, .. } => {
             let d = cmd_down(&cfg, *force)?;
             let u = cmd_up(&cfg)?;
             let v = json!({"down": d, "up": u});
@@ -2458,7 +2321,7 @@ fn real_main(cli: &Cli) -> Result<i32> {
             script,
         } => {
             let s = script_from(file, script)?;
-            let r = job::run(
+            let r = run_job(
                 &cfg,
                 if *apply { Mode::Apply } else { Mode::Readonly },
                 name,
@@ -2475,7 +2338,9 @@ fn real_main(cli: &Cli) -> Result<i32> {
             }
             Ok(r.rc.clamp(0, 255))
         }
-        Cmd::Shot { out: path, scale } => {
+        Cmd::Shot {
+            out: path, scale, ..
+        } => {
             let abs = std::path::absolute(path)?;
             let req = json!({"op":"shot","scale":scale,"path":abs});
             // Connect (up to ~50 s on a cold agent) plus one capture.
@@ -2501,16 +2366,16 @@ fn real_main(cli: &Cli) -> Result<i32> {
             });
             Ok(0)
         }
-        Cmd::Click { x, y } => simple(cli, &cfg, json!({"op":"click","x":x,"y":y})),
-        Cmd::Move { x, y } => simple(cli, &cfg, json!({"op":"move","x":x,"y":y})),
-        Cmd::Drag { x1, y1, x2, y2 } => simple(
+        Cmd::Click { x, y, .. } => simple(cli, &cfg, json!({"op":"click","x":x,"y":y})),
+        Cmd::Move { x, y, .. } => simple(cli, &cfg, json!({"op":"move","x":x,"y":y})),
+        Cmd::Drag { x1, y1, x2, y2, .. } => simple(
             cli,
             &cfg,
             json!({"op":"drag","x1":x1,"y1":y1,"x2":x2,"y2":y2}),
         ),
-        Cmd::Type { text } => simple(cli, &cfg, json!({"op":"type","text":text})),
-        Cmd::Key { name } => simple(cli, &cfg, json!({"op":"key","name":name})),
-        Cmd::Combo { keys } => simple(cli, &cfg, json!({"op":"combo","keys":keys})),
+        Cmd::Type { text, .. } => simple(cli, &cfg, json!({"op":"type","text":text})),
+        Cmd::Key { name, .. } => simple(cli, &cfg, json!({"op":"key","name":name})),
+        Cmd::Combo { keys, .. } => simple(cli, &cfg, json!({"op":"combo","keys":keys})),
         Cmd::Unlock => simple(cli, &cfg, json!({"op":"unlock"})),
         Cmd::Deploy { mac_path, name } => {
             let n = name.clone().unwrap_or_else(|| {
@@ -2586,7 +2451,7 @@ fn real_main(cli: &Cli) -> Result<i32> {
                 cmd_down(&cfg, false)?;
                 cmd_up(&cfg)?;
             }
-            let b = Bundle::create(&cfg, name)?;
+            let b = create_bundle(&cfg, name, false)?;
             b.write("script.sh", &s)?;
             if ensure_unlocked(&cfg)? {
                 b.write(
@@ -2613,7 +2478,7 @@ fn real_main(cli: &Cli) -> Result<i32> {
                 .unwrap_or_default();
             mac::snap(&cfg, &format!("{tag}-a"))?;
             let t0 = now();
-            let r = job::run(
+            let r = run_job(
                 &cfg,
                 if *readonly {
                     Mode::Readonly
@@ -2663,6 +2528,10 @@ fn real_main(cli: &Cli) -> Result<i32> {
                            "machine_state_changes": state_changes,
                            "bundle": b.dir});
             b.write_json("verdict.json", &v)?;
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "best-effort retention cleanup after the verdict was written; failing the run now would hide its result"
+            )]
             let _ = Bundle::prune(&cfg, 30);
             out(cli, &v, || {
                 format!(
@@ -2715,6 +2584,10 @@ fn real_main(cli: &Cli) -> Result<i32> {
                 // .git (HEAD at the worktree's commit) so git works inside the stage.
                 let tmp =
                     std::env::temp_dir().join(format!("stage-gitclone-{}", std::process::id()));
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "best-effort removal of a stale temp clone; a leftover directory makes the following git clone fail with its own error"
+                )]
                 let _ = std::fs::remove_dir_all(&tmp);
                 let st = std::process::Command::new("git")
                     .args(["clone", "-q", "--no-checkout", "--no-hardlinks"])
@@ -2730,19 +2603,15 @@ fn real_main(cli: &Cli) -> Result<i32> {
                     .args(["rev-parse", "HEAD"])
                     .output()?;
                 let head = String::from_utf8_lossy(&head.stdout).trim().to_string();
-                let _ = std::process::Command::new("git")
-                    .arg("-C")
-                    .arg(&tmp)
-                    .args(["update-ref", "HEAD", &head])
-                    .status();
-                let _ = std::process::Command::new("git")
-                    .arg("-C")
-                    .arg(&tmp)
-                    .args(["read-tree", "HEAD"])
-                    .status();
+                run_git_in(&tmp, &["update-ref", "HEAD", &head])?;
+                run_git_in(&tmp, &["read-tree", "HEAD"])?;
                 mac::ssh(&cfg, &format!("g=\"$HOME/{mac_dest}/.git\"; [ -f \"$g\" ] && rm -f \"$g\"; mkdir -p \"$g\"\n"))?;
                 let r =
                     mac::rsync_to_mac(&cfg, &tmp.join(".git"), &format!("{mac_dest}/.git"), &[]);
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "best-effort cleanup of the temporary clone; the rsync result is returned separately"
+                )]
                 let _ = std::fs::remove_dir_all(&tmp);
                 r?;
             }
@@ -2775,7 +2644,7 @@ fn real_main(cli: &Cli) -> Result<i32> {
                 "cp {apps}/runner.sh \"$HOME/Library/glance-lab/runner.sh.new\" && chmod 700 \"$HOME/Library/glance-lab/runner.sh.new\" && mv \"$HOME/Library/glance-lab/runner.sh.new\" \"$HOME/Library/glance-lab/runner.sh\" && echo runner-updated\n",
                 apps = cfg.apps_dir()
             );
-            let j = job::run(&cfg, Mode::Apply, "install-runner", &s, 60);
+            let j = run_job(&cfg, Mode::Apply, "install-runner", &s, 60);
             let v = json!({"mac": r.trim(), "runner": j.map(|j| j.output.trim().to_string()).unwrap_or_else(|e| format!("not updated: {e}"))});
             out(cli, &v, || {
                 serde_json::to_string_pretty(&v).unwrap_or_default()
@@ -2797,6 +2666,23 @@ fn safe_name(dest: &str) -> String {
         .collect()
 }
 
+fn run_git_in(repo: &Path, args: &[&str]) -> Result<()> {
+    let status = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .status()
+        .with_context(|| format!("run git {} in {}", args.join(" "), repo.display()))?;
+    if !status.success() {
+        bail!(
+            "git {} in {} failed ({status})",
+            args.join(" "),
+            repo.display()
+        );
+    }
+    Ok(())
+}
+
 /// xfer + stage-side atomic replace of $HOME/<dest>.
 fn push(cfg: &Config, mac_src: &str, dest: &str, timeout: u64) -> Result<Value> {
     if dest.is_empty()
@@ -2814,7 +2700,11 @@ fn push(cfg: &Config, mac_src: &str, dest: &str, timeout: u64) -> Result<Value> 
          if [ -n \"$busy\" ]; then echo \"refusing to replace $d: in use by pid(s) $busy(a running job works in it)\" >&2; exit 75; fi\n\
          mkdir -p \"$(dirname \"$d\")\"\nrm -rf \"$d.tmp\"\nditto '{x}' \"$d.tmp\"\nfor k in dist dist-quick target tools/vsession/build tools/vsession/peer/dist tools/vsession/dylib/build tools/vsession/user-input/build; do if [ -d \"$d/$k\" ] && [ ! -e \"$d.tmp/$k\" ]; then mkdir -p \"$(dirname \"$d.tmp/$k\")\"; mv \"$d/$k\" \"$d.tmp/$k\"; fi; done\nrm -rf \"$d\"\nmv \"$d.tmp\" \"$d\"\necho \"pushed $d ($(du -sh \"$d\" | cut -f1))\"\n"
     );
-    let r = job::run(cfg, Mode::Apply, "push", &script, timeout);
+    let r = run_job(cfg, Mode::Apply, "push", &script, timeout);
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "best-effort transfer cleanup; the push job result (including failure) is returned separately"
+    )]
     let _ = mac::clear_xfer(cfg, &name);
     let r = r?;
     if r.rc != 0 {
@@ -2850,8 +2740,11 @@ pub fn shared() -> Arc<Shared> {
 }
 
 pub fn listener(path: &Path) -> Result<UnixListener> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let has_parent = !parent.as_os_str().is_empty();
+    if has_parent {
+        stage_platform::store::ensure_private_dir(parent)
+            .map_err(|error| anyhow!("{}: {}", error.code.as_str(), error.message))?;
     }
     if path.exists() {
         if UnixStream::connect(path).is_ok() {
@@ -2860,7 +2753,15 @@ pub fn listener(path: &Path) -> Result<UnixListener> {
                 path.display()
             ));
         }
+        if has_parent {
+            stage_platform::store::verify_private_dir(parent)
+                .map_err(|error| anyhow!("{}: {}", error.code.as_str(), error.message))?;
+        }
         std::fs::remove_file(path)?;
+    }
+    if has_parent {
+        stage_platform::store::verify_private_dir(parent)
+            .map_err(|error| anyhow!("{}: {}", error.code.as_str(), error.message))?;
     }
     Ok(UnixListener::bind(path)?)
 }
@@ -2891,6 +2792,177 @@ mod include_tests {
         assert!(s.contains("export A=1") && s.contains("echo $A"));
         std::fs::write(d.join("bad.sh"), "# stage-include: ../x\n").unwrap();
         assert!(super::expand_includes(&d.join("bad.sh"), 0).is_err());
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "test cleanup of the temporary directory is best-effort and has no error channel"
+        )]
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn git_in_reports_nonzero_exit() {
+        let d = std::env::temp_dir().join(format!(
+            "stage-git-in-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&d).unwrap();
+        let error = super::run_git_in(
+            &d,
+            &[
+                "update-ref",
+                "HEAD",
+                "0000000000000000000000000000000000000000",
+            ],
+        )
+        .expect_err("not a git repository");
+        assert!(error.to_string().contains("update-ref"), "{error}");
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "test cleanup of the temporary directory is best-effort and has no error channel"
+        )]
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn machine_state_parser_rejects_empty_malformed_and_truncated_outputs() {
+        let valid = "volume=50\naudio_out=Built-in\naudio_in=BuiltIn\nkey_mapping=\ntrackpad_driver=\nkeyboard_backlight=1\nstage_display_assertions=\n~brightness_millinits=500\n";
+        let parsed = super::parse_machine_state_output(valid).expect("valid machine state");
+        assert_eq!(parsed.get("volume").map(String::as_str), Some("50"));
+        for (name, output) in [
+            ("empty", ""),
+            ("truncated", "volume=50\naudio_out=BuiltIn\n"),
+            ("malformed", "volume=50\nnot-a-key-value\n"),
+            ("unknown", format!("{valid}extra=1\n").as_str()),
+        ] {
+            assert!(
+                super::parse_machine_state_output(output).is_err(),
+                "machine state {name} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn record_event_reports_append_failure() {
+        let base = if cfg!(target_os = "macos") {
+            std::path::PathBuf::from("/private/tmp")
+        } else {
+            std::path::PathBuf::from("/tmp")
+        };
+        let root = base.join(format!(
+            "stage-record-event-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let blocker = root.join("not-a-directory");
+        std::fs::write(&blocker, "x").unwrap();
+        let mut cfg = stage_platform::config::load(Some(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../stage.example.toml"),
+        ))
+        .expect("load example config");
+        cfg.stage.evidence = blocker.to_string_lossy().into_owned();
+        let error = super::record_event(
+            &cfg,
+            stage_core::events::EventCategory::Stage,
+            None,
+            "create",
+            None,
+            true,
+            serde_json::json!({}),
+        )
+        .expect_err("unwritable events path");
+        assert!(
+            error
+                .chain()
+                .find_map(|cause| cause.downcast_ref::<stage_core::error::StageError>())
+                .is_some(),
+            "{error}"
+        );
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "test cleanup of the temporary directory is best-effort and has no error channel"
+        )]
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod peer_tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    fn accept_with_timeouts(listener: &UnixListener) -> Option<UnixStream> {
+        let (stream, _) = listener.accept().ok()?;
+        // Configure timeouts immediately after accept, before any request or read.
+        stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
+        stream
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .ok()?;
+        Some(stream)
+    }
+
+    #[test]
+    fn foreign_daemon_peer_is_canonical_policy_peer_denied_without_local_fallback() {
+        let root = stage_test_support::short_temp_root().unwrap();
+        let socket = root.join("control.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let received: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+        let server_received = Arc::clone(&received);
+        let server = std::thread::spawn(move || {
+            let Some(mut stream) = accept_with_timeouts(&listener) else {
+                return;
+            };
+            let mut buffer = [0u8; 64];
+            let read = stage_core::io_retry::read(&mut stream, &mut buffer).unwrap_or(0);
+            server_received
+                .lock()
+                .unwrap()
+                .extend_from_slice(&buffer[..read]);
+        });
+        // The test owns its config: it never reads the developer's HOME or STAGE_CONFIG.
+        let config = root.join("stage.toml");
+        std::fs::write(
+            &config,
+            format!(
+                "[mac]\nssh_host = \"lab-host\"\nvnc_host = \"192.0.2.10\"\nvnc_port = 5900\nconsole_user = \"console-user\"\nlab_dir = \"dev/stage-lab\"\n[stage]\nname = \"demo\"\naccount = \"stage-user\"\nuid = 502\nsecret_file = \"{secret}\"\nshared = \"/Users/Shared/demo-lab\"\nevidence = \"{evidence}\"\n[shadow]\nenabled = false\n",
+                secret = root.join("secret").display(),
+                evidence = root.join("evidence").display(),
+            ),
+        )
+        .unwrap();
+        let expected = stage_platform::unix::current_uid().unwrap().wrapping_add(1);
+        client::set_expected_uid_override(Some(expected));
+        let cli = Cli::try_parse_from([
+            "stage",
+            "--json",
+            "--config",
+            config.to_str().unwrap(),
+            "--socket",
+            socket.to_str().unwrap(),
+            "modes",
+        ])
+        .unwrap();
+        let result = real_main(&cli);
+        client::set_expected_uid_override(None);
+        let error = result.expect_err("foreign daemon must fail instead of running offline modes");
+        let envelope = command_failure_envelope(&cli, &error);
+        assert!(!envelope.ok);
+        assert_eq!(envelope.errors[0].code, ErrorCode::PolicyPeerDenied);
+        assert_eq!(envelope.exit_code(), 97);
+        assert_eq!(envelope.operation, "stage.modes");
+        assert!(envelope.errors[0].message.contains("peer uid"));
+        server.join().unwrap();
+        assert!(
+            received.lock().unwrap().is_empty(),
+            "foreign daemon must receive no hello or request bytes"
+        );
+        drop(root);
     }
 }

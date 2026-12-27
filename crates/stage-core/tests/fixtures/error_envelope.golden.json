@@ -1,0 +1,179 @@
+{
+  "schema_version": 1,
+  "ok": false,
+  "protocol_version": 2,
+  "id": "req-1",
+  "replayed": true,
+  "backend": {
+    "kind": "fake",
+    "version": "0.1.0"
+  },
+  "backend_kind": "fake",
+  "run_id": "run-20261220T101502Z-a1b2c3d4",
+  "parent_run_id": "run-parent",
+  "correlation_id": "corr-1",
+  "operation": "stage.test",
+  "stage_version": "0.1.0",
+  "mode": "twin",
+  "attempt": 2,
+  "result": {
+    "result": "timeout"
+  },
+  "errors": [
+    {
+      "id": "e1",
+      "code": "timeout.operation",
+      "class": "timeout",
+      "severity": "error",
+      "phase": "execute",
+      "ts_unix_ms": 1790000001234,
+      "message": "operation timed out",
+      "retryable": true,
+      "retry": {
+        "eligible": true,
+        "max_attempts": 2,
+        "backoff": "bounded_exponential",
+        "requires": [
+          "cleanup_verified",
+          "no_partial_state"
+        ],
+        "reason": "transient timeout after cleanup verification"
+      },
+      "remediation": {
+        "summary": "free space and retry",
+        "agent_action": "retry_after_backoff",
+        "human_required": false,
+        "requires_sudo": false,
+        "requires_reboot": false,
+        "docs_ref": "docs/recovery.md#timeout",
+        "steps": [
+          {
+            "id": "doctor",
+            "kind": "stage_command",
+            "argv": [
+              "stage",
+              "doctor",
+              "--json"
+            ],
+            "mutates": true
+          },
+          {
+            "id": "retry",
+            "kind": "human",
+            "instruction": "Retry the operation after cleanup.",
+            "mutates": true
+          }
+        ],
+        "do_not": [
+          "do not delete the journal"
+        ]
+      },
+      "context": {
+        "stage": {
+          "name": "demo"
+        }
+      },
+      "details": {
+        "boundary": "runtime.view.save",
+        "nested": [
+          1,
+          true,
+          null
+        ],
+        "retry_after_ms": 500
+      },
+      "durable_write": {
+        "boundary": "runtime.view.save",
+        "class": "derived_view"
+      }
+    }
+  ],
+  "primary_error_id": "e1",
+  "warnings": [
+    {
+      "id": "w1",
+      "code": "evidence.artifact_budget_exceeded",
+      "class": "harness_failure",
+      "severity": "warning",
+      "phase": "artifact",
+      "ts_unix_ms": 0,
+      "message": "artifact truncated",
+      "retryable": false,
+      "retry": {
+        "eligible": false,
+        "max_attempts": 0,
+        "backoff": "none",
+        "requires": [],
+        "reason": "warnings never affect retry or exit"
+      },
+      "remediation": {
+        "summary": "Resolve `evidence.artifact_budget_exceeded`: artifact truncated",
+        "agent_action": "escalate_human",
+        "human_required": false,
+        "requires_sudo": false,
+        "requires_reboot": false,
+        "steps": [],
+        "do_not": []
+      },
+      "context": {
+        "artifact": "capture.png"
+      },
+      "details": {}
+    }
+  ],
+  "cleanup": {
+    "required": true,
+    "status": "clean",
+    "verified": true,
+    "steps": [
+      {
+        "step": "restore_labels",
+        "status": "ok"
+      }
+    ],
+    "residual": {
+      "session_present": false,
+      "viewer_connected": false,
+      "lease_held": false,
+      "jobs_running": [],
+      "labels_restored": true,
+      "temp_secrets_removed": true,
+      "machine_state_drift": []
+    }
+  },
+  "partial_state": {
+    "present": true,
+    "safe_to_retry": false,
+    "blocks": [
+      "stage.test"
+    ],
+    "summary": "retry after cleanup verification",
+    "recovery": [
+      {
+        "id": "recover",
+        "kind": "stage_command",
+        "argv": [
+          "stage",
+          "recover"
+        ],
+        "mutates": true
+      },
+      {
+        "id": "doctor",
+        "kind": "stage_command",
+        "argv": [
+          "stage",
+          "doctor",
+          "--json"
+        ],
+        "mutates": true
+      }
+    ]
+  },
+  "evidence": {
+    "bundle_id": "bundle-1",
+    "redacted": false
+  },
+  "error": "operation timed out",
+  "error_code": "error"
+}

@@ -2,16 +2,35 @@
 name = "stage"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
+
+[lints]
+workspace = true
 
 [[bin]]
 name = "stage"
 path = "src/main.rs"
 
+[features]
+default = []
+fake-backend = ["dep:stage-testkit", "staged/fake-backend"]
+
 [dependencies]
 stage-core = { path = "../stage-core" }
+stage-platform = { path = "../stage-platform" }
+stage-engine = { path = "../stage-engine" }
+staged = { path = "../staged" }
+stage-project = { path = "../stage-project" }
 stage-rfb = { path = "../stage-rfb" }
+stage-macos = { path = "../stage-macos" }
+stage-install = { path = "../stage-install" }
+stage-testkit = { path = "../stage-testkit", optional = true }
 serde_json = "1"
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
+signal-hook = "0.3"
+
+[dev-dependencies]
+stage-test-support = { path = "../stage-test-support" }

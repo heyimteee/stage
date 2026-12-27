@@ -2,8 +2,16 @@
 name = "stage-helper"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+test-seams = []
 
 [[bin]]
 name = "stage-helper"
@@ -11,6 +19,13 @@ path = "src/main.rs"
 
 [dependencies]
 stage-core = { path = "../stage-core" }
+stage-macos = { path = "../stage-macos" }
+stage-engine = { path = "../stage-engine" }
+stage-platform = { path = "../stage-platform" }
 serde_json = "1"
 clap = { version = "4", features = ["derive"] }
 anyhow = "1"
+
+[dev-dependencies]
+stage-test-support = { path = "../stage-test-support" }
+stage-helper = { path = ".", features = ["test-seams"] }

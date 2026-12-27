@@ -1,0 +1,94 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - "spec/**"
+      - "ticket/**"
+  pull_request:
+    branches:
+      - main
+      - "spec/**"
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-directories: target-feature
+      # The same gate implementers and the lead run locally (dev/gate.sh).
+      - run: bash dev/gate.sh --test-timeout 10
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gate-logs-linux
+          path: target/gate-logs
+          if-no-files-found: ignore
+      - run: bash dev/test-target-guard.sh
+
+  macos:
+    # The two build variants run as parallel jobs: together they no longer fit one job's limit.
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [default, fake-backend]
+    name: macos (${{ matrix.variant }})
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.variant }}
+          cache-directories: target-feature
+      - run: bash dev/gate.sh --no-cross --variant ${{ matrix.variant }} --test-timeout 25
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gate-logs-macos-${{ matrix.variant }}
+          path: target/gate-logs
+          if-no-files-found: ignore
+
+  lab-artifacts:
+    # Unsigned release binaries for the lab Mac: its own job so the gate matrix is not extended
+    # and the build runs once per push, not once per matrix variant.
+    if: github.event_name == 'push' && (startsWith(github.ref, 'refs/heads/ticket/') || startsWith(github.ref, 'refs/heads/spec/'))
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: lab-artifacts
+      - name: Build unsigned release lab binaries (aarch64-apple-darwin)
+        run: |
+          rustup target add aarch64-apple-darwin
+          cargo build --release --locked --target aarch64-apple-darwin \
+            -p stage -p staged -p stage-mcp -p stage-helper -p stage-install -p stage-viewerd
+          mkdir -p dist
+          for bin in stage staged stage-mcp stage-helper stage-install stage-viewerd; do
+            cp "target/aarch64-apple-darwin/release/$bin" "dist/$bin"
+          done
+          (
+            cd dist
+            shasum -a 256 stage staged stage-mcp stage-helper stage-install stage-viewerd > SHA256SUMS
+          )
+          cat > dist/README.txt <<'EOF'
+          Unsigned CI release binaries for the Stage lab Mac (aarch64-apple-darwin).
+          Sign locally with the Stage local code-signing identity before stage-install verification.
+          SHA-256 manifest: SHA256SUMS
+          EOF
+      - name: Upload unsigned platform-lab artifact with commit SHA
+        uses: actions/upload-artifact@v4
+        with:
+          name: stage-macos-${{ github.sha }}
+          path: dist/
+          retention-days: 3
+

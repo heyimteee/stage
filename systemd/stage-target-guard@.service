@@ -1,0 +1,11 @@
+# User unit; the instance is the escaped repository path:
+#   systemctl --user enable --now "stage-target-guard@$(systemd-escape --path "$PWD").timer"
+# Set TMPDIR in a drop-in if your test temp roots live outside /tmp.
+[Unit]
+Description=Keep Stage build output within its disk budget (%f)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I %f/dev/target-guard.py
+Nice=19
+IOSchedulingClass=idle

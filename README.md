@@ -36,7 +36,7 @@ Stage runs macOS applications and GUI workflows inside disposable sessions inste
 
 The intentional differences between modes are memory class, isolation level, SIP posture, and the capabilities derived from them. Tests declare requirements from a closed capability catalog and never branch on mode. Stage owns orchestration, leases, sessions, driver operations, artifacts, and evidence; shell scripts and adapters contain only test logic.
 
-The planning set is complete and consistent. The checked-in code is currently the v0 internal baseline being migrated to the architecture below; planned features should not be treated as shipped until their tracking issues are implemented.
+The checked-in code is currently the v0 internal baseline being migrated to the architecture below; planned features should not be treated as shipped until their tracking issues are implemented.
 
 ## Modes
 
@@ -109,7 +109,7 @@ The v1 runtime is local to macOS with no network listener or SSH control plane. 
 - [Grand Plan](docs/plan/GRAND-PLAN.md) — product principles, architecture, sprints, and resolved contracts.
 - Planning areas: [01 Error model](docs/plan/areas/01-error-model.md) · [02 Mode contract](docs/plan/areas/02-mode-contract-parity.md) · [03 Stagefile](docs/plan/areas/03-stagefile-declarative.md) · [04 Runtime](docs/plan/areas/04-runtime-architecture.md) · [05 Driver](docs/plan/areas/05-generic-driver-adapters.md) · [06 Security](docs/plan/areas/06-security-sip-trim-safety.md) · [07 Agent API](docs/plan/areas/07-agent-api-protocol.md) · [08 CLI/onboarding](docs/plan/areas/08-cli-onboarding-lifecycle.md) · [09 Evidence](docs/plan/areas/09-evidence-observability.md) · [10 Reliability](docs/plan/areas/10-reliability-conformance.md)
 - Implementation tracking: [Spec #1](https://github.com/heyimteee/stage/issues/1) and its sub-issue tickets.
-- Current v0 references: [SPEC](docs/SPEC.md) · [Standalone architecture](docs/STANDALONE-ARCHITECTURE.md) · [Shadow spec](docs/SHADOW-SPEC.md) · [Shadow Phase 2](docs/SHADOW-PHASE2-GLANCE.md)
+- Current v0 references: [SPEC](docs/SPEC.md) · [Standalone architecture](docs/STANDALONE-ARCHITECTURE.md) · [Shadow spec](docs/SHADOW-SPEC.md)
 
 ## Development
 
