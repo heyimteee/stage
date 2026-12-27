@@ -206,8 +206,8 @@ impl MacHelperClient {
         self
     }
 
-    fn map_operation(&self, operation: HelperOperation) -> HelperOp {
-        match operation {
+    fn map_operation(&self, operation: HelperOperation) -> Result<HelperOp, StageError> {
+        Ok(match operation {
             HelperOperation::SnapshotBaseline => HelperOp::SnapshotBaseline {
                 account: self.account.clone(),
                 uid: self.uid,
@@ -220,7 +220,14 @@ impl MacHelperClient {
                 account: self.account.clone(),
                 uid: self.uid,
             },
-        }
+            HelperOperation::MirrorInputSettings => {
+                return Err(StageError::new(
+                    ErrorCode::HarnessInvariantViolation,
+                    Phase::SessionStart,
+                    "the input mirror needs the console's preferences; use MirroringHelperClient",
+                ))
+            }
+        })
     }
 
     pub fn invoke_op(
@@ -310,7 +317,7 @@ fn remap_phase(mut error: StageError, phase: Phase) -> StageError {
 
 impl HelperClient for MacHelperClient {
     fn invoke(&self, request: &HelperRequest) -> Result<HelperResult, StageError> {
-        let operation = self.map_operation(request.operation);
+        let operation = self.map_operation(request.operation)?;
         self.invoke_op(&operation, Phase::Restore)
     }
 }
@@ -319,6 +326,7 @@ fn operation_for_result(operation: &HelperOp) -> HelperOperation {
     match operation {
         HelperOp::SnapshotBaseline { .. } => HelperOperation::SnapshotBaseline,
         HelperOp::RestoreBaseline { .. } => HelperOperation::RestoreBaseline,
+        HelperOp::MirrorInputSettings { .. } => HelperOperation::MirrorInputSettings,
         _ => HelperOperation::VerifyBaseline,
     }
 }

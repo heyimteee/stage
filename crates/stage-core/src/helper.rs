@@ -84,6 +84,57 @@ pub struct HelperPlanDetails {
     pub privileges: Vec<String>,
 }
 
+/// Input preference domains mirrored whole from the console user into the stage account.
+pub const INPUT_DOMAINS: &[&str] = &[
+    "com.apple.AppleMultitouchTrackpad",
+    "com.apple.driver.AppleBluetoothMultitouch.trackpad",
+    "com.apple.AppleMultitouchMouse",
+    "com.apple.driver.AppleBluetoothMultitouch.mouse",
+];
+
+/// Global (`-g`) and per-host (`-currentHost -g`) input keys mirrored one by one.
+pub const INPUT_GLOBAL_KEYS: &[&str] = &[
+    "com.apple.mouse.tapBehavior",
+    "com.apple.trackpad.scaling",
+    "com.apple.trackpad.forceClick",
+    "com.apple.swipescrolldirection",
+    "com.apple.mouse.scaling",
+    "com.apple.mouse.doubleClickThreshold",
+    "com.apple.keyboard.fnState",
+    "KeyRepeat",
+    "InitialKeyRepeat",
+];
+
+pub const MAX_INPUT_PREFS: usize = 128;
+
+/// Where a mirrored input preference lives in the stage account's `~/Library/Preferences`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "scope", content = "domain", rename_all = "snake_case")]
+pub enum InputTarget {
+    /// One of [`INPUT_DOMAINS`], by domain name.
+    Domain(String),
+    /// `.GlobalPreferences` (one of [`INPUT_GLOBAL_KEYS`]).
+    Global,
+    /// `ByHost/.GlobalPreferences.<host uuid>` (one of [`INPUT_GLOBAL_KEYS`]).
+    GlobalByHost,
+}
+
+/// A scalar preference value. Floats travel as their decimal text so the op is `Eq`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "value", rename_all = "snake_case")]
+pub enum InputValue {
+    Bool(bool),
+    Int(i64),
+    Real(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InputPref {
+    pub target: InputTarget,
+    pub key: String,
+    pub value: InputValue,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum HelperOp {
@@ -147,6 +198,16 @@ pub enum HelperOp {
         service: String,
         bundle_id: String,
     },
+    /// Write the console user's input preferences into the stage account's home BEFORE its
+    /// first login, so the login pushes the console user's own values into the shared HID driver
+    /// instead of the stage account's defaults.
+    MirrorInputSettings {
+        account: String,
+        uid: u32,
+        /// Hardware UUID naming the stage account's `ByHost` preference files.
+        host_uuid: String,
+        prefs: Vec<InputPref>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -174,7 +235,8 @@ pub fn helper_op_uid(op: &HelperOp) -> u32 {
         | HelperOp::VerifyBaseline { uid, .. }
         | HelperOp::LogoutStageSession { uid, .. }
         | HelperOp::ApplyFirewallRules { uid, .. }
-        | HelperOp::SeedTccApproval { uid, .. } => *uid,
+        | HelperOp::SeedTccApproval { uid, .. }
+        | HelperOp::MirrorInputSettings { uid, .. } => *uid,
     }
 }
 
@@ -191,7 +253,8 @@ pub fn helper_op_account(op: &HelperOp) -> Option<&str> {
         | HelperOp::RestoreBaseline { account, .. }
         | HelperOp::VerifyBaseline { account, .. }
         | HelperOp::LogoutStageSession { account, .. }
-        | HelperOp::SeedTccApproval { account, .. } => Some(account),
+        | HelperOp::SeedTccApproval { account, .. }
+        | HelperOp::MirrorInputSettings { account, .. } => Some(account),
         HelperOp::ApplyFirewallRules { .. } => None,
     }
 }
@@ -352,6 +415,7 @@ pub fn helper_is_mutating(op: &HelperOp) -> bool {
             | HelperOp::RestoreBaseline { .. }
             | HelperOp::ApplyFirewallRules { .. }
             | HelperOp::SeedTccApproval { .. }
+            | HelperOp::MirrorInputSettings { .. }
             | HelperOp::LogoutStageSession { .. }
     )
 }
@@ -371,6 +435,7 @@ pub fn helper_op_kind(op: &HelperOp) -> &'static str {
         HelperOp::LogoutStageSession { .. } => "logout-stage-session",
         HelperOp::ApplyFirewallRules { .. } => "apply-firewall-rules",
         HelperOp::SeedTccApproval { .. } => "seed-tcc-approval",
+        HelperOp::MirrorInputSettings { .. } => "mirror-input-settings",
     }
 }
 
@@ -929,6 +994,18 @@ pub fn helper_op_argv_tail(op: &HelperOp) -> Vec<String> {
             flag(&mut argv, "--service", service.clone());
             flag(&mut argv, "--bundle-id", bundle_id.clone());
         }
+        HelperOp::MirrorInputSettings {
+            account,
+            uid,
+            host_uuid,
+            prefs,
+        } => {
+            argv.push(String::from("mirror-input-settings"));
+            flag(&mut argv, "--account", account.clone());
+            flag(&mut argv, "--uid", uid.to_string());
+            flag(&mut argv, "--host-uuid", host_uuid.clone());
+            flag(&mut argv, "--prefs", format_input_prefs_json(prefs));
+        }
     }
     argv
 }
@@ -998,6 +1075,7 @@ pub fn parse_helper_op_args(args: &[String]) -> std::result::Result<HelperOp, St
             &["uid", "allow-localhost-only", "allow_localhost_only"]
         }
         "seed-tcc-approval" | "seed-tcc" => &["account", "uid", "service", "bundle-id"],
+        "mirror-input-settings" => &["account", "uid", "host-uuid", "prefs"],
         other => return Err(format!("unknown helper operation '{other}'")),
     };
     for (name, _) in &flags {
@@ -1117,6 +1195,13 @@ pub fn parse_helper_op_args(args: &[String]) -> std::result::Result<HelperOp, St
             uid: uid()?,
             service: required(&["service"])?,
             bundle_id: required(&["bundle-id"])?,
+        },
+        "mirror-input-settings" => HelperOp::MirrorInputSettings {
+            account: account()?,
+            uid: uid()?,
+            host_uuid: required(&["host-uuid"])?,
+            prefs: serde_json::from_str(&required(&["prefs"])?)
+                .map_err(|error| format!("invalid --prefs JSON: {error}"))?,
         },
         other => return Err(format!("unknown helper operation '{other}'")),
     };
@@ -1345,6 +1430,12 @@ pub fn validate_helper_op_args(op: &HelperOp) -> Result<()> {
             )]));
         }
     }
+    if let HelperOp::MirrorInputSettings {
+        host_uuid, prefs, ..
+    } = op
+    {
+        validate_mirror_input(host_uuid, prefs)?;
+    }
     if let HelperOp::SeedTccApproval {
         service, bundle_id, ..
     } = op
@@ -1361,6 +1452,208 @@ pub fn validate_helper_op_args(op: &HelperOp) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn format_input_prefs_json(prefs: &[InputPref]) -> String {
+    serde_json::Value::Array(
+        prefs
+            .iter()
+            .map(|pref| {
+                let target = match &pref.target {
+                    InputTarget::Domain(domain) => serde_json::json!({
+                        "scope": "domain",
+                        "domain": domain,
+                    }),
+                    InputTarget::Global => serde_json::json!({ "scope": "global" }),
+                    InputTarget::GlobalByHost => serde_json::json!({ "scope": "global_by_host" }),
+                };
+                let value = match &pref.value {
+                    InputValue::Bool(flag) => serde_json::json!({
+                        "type": "bool",
+                        "value": flag,
+                    }),
+                    InputValue::Int(number) => serde_json::json!({
+                        "type": "int",
+                        "value": number,
+                    }),
+                    InputValue::Real(text) => serde_json::json!({
+                        "type": "real",
+                        "value": text,
+                    }),
+                };
+                serde_json::json!({
+                    "target": target,
+                    "key": pref.key,
+                    "value": value,
+                })
+            })
+            .collect(),
+    )
+    .to_string()
+}
+
+fn valid_pref_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= 64
+        && !key.starts_with('-')
+        && !key.contains("..")
+        && key
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_'))
+}
+
+fn valid_host_uuid(host_uuid: &str) -> bool {
+    let mut parts = host_uuid.split('-');
+    let expected_lens = [8usize, 4, 4, 4, 12];
+    for expected in expected_lens {
+        let Some(part) = parts.next() else {
+            return false;
+        };
+        if part.len() != expected || !part.chars().all(|ch| ch.is_ascii_hexdigit()) {
+            return false;
+        }
+    }
+    parts.next().is_none()
+}
+
+fn valid_real_value(text: &str) -> bool {
+    if text.is_empty() || text.len() > 32 {
+        return false;
+    }
+    let finite = text.parse::<f64>().is_ok_and(f64::is_finite);
+    let plain = text
+        .chars()
+        .all(|ch| ch.is_ascii_digit() || matches!(ch, '.' | '-' | '+' | 'e' | 'E'));
+    finite && plain
+}
+
+fn valid_int_value(text: &str) -> bool {
+    if text.is_empty() || text.len() > 21 {
+        return false;
+    }
+    let plain = text
+        .strip_prefix('-')
+        .unwrap_or(text)
+        .bytes()
+        .all(|byte| byte.is_ascii_digit());
+    plain && text.parse::<i64>().is_ok()
+}
+
+fn validate_mirror_input(host_uuid: &str, prefs: &[InputPref]) -> Result<()> {
+    let refuse = |message: String| Err(Error::Refused(vec![message]));
+    if !valid_host_uuid(host_uuid) {
+        return refuse(format!("invalid host uuid {host_uuid:?}"));
+    }
+    if prefs.len() > MAX_INPUT_PREFS {
+        return refuse(format!(
+            "too many input preferences ({} > {MAX_INPUT_PREFS})",
+            prefs.len()
+        ));
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for pref in prefs {
+        if !valid_pref_key(&pref.key) {
+            return refuse(format!("invalid input preference key {:?}", pref.key));
+        }
+        let scope_key = match &pref.target {
+            InputTarget::Domain(domain) => {
+                if !INPUT_DOMAINS.contains(&domain.as_str()) {
+                    return refuse(format!("input domain {domain:?} is not mirrored"));
+                }
+                (domain.as_str(), pref.key.as_str())
+            }
+            InputTarget::Global => {
+                if !INPUT_GLOBAL_KEYS.contains(&pref.key.as_str()) {
+                    return refuse(format!("global input key {:?} is not mirrored", pref.key));
+                }
+                (".GlobalPreferences", pref.key.as_str())
+            }
+            InputTarget::GlobalByHost => {
+                if !INPUT_GLOBAL_KEYS.contains(&pref.key.as_str()) {
+                    return refuse(format!("global input key {:?} is not mirrored", pref.key));
+                }
+                ("ByHost/.GlobalPreferences", pref.key.as_str())
+            }
+        };
+        if !seen.insert(scope_key) {
+            return refuse(format!(
+                "duplicate input preference {} in {}",
+                pref.key, scope_key.0
+            ));
+        }
+        if let InputValue::Real(text) = &pref.value {
+            if !valid_real_value(text) {
+                return refuse(format!("invalid real input value {text:?}"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validate one `run-as-uid` inner argv emitted for [`HelperOp::MirrorInputSettings`] against
+/// the stage account's own `Library/Preferences` tree, allowlisted domains/global keys, UUID
+/// format, and scalar value syntax.
+pub fn validate_mirror_run_as_uid_argv(account: &str, inner: &[String]) -> bool {
+    if !valid_account(account) || RESERVED_ACCOUNTS.contains(&account) {
+        return false;
+    }
+    let prefs_dir = stage_account_home(account).join("Library/Preferences");
+    let by_host = prefs_dir.join("ByHost");
+    let by_host_str = by_host.to_string_lossy();
+    let global_str = prefs_dir
+        .join(".GlobalPreferences")
+        .to_string_lossy()
+        .into_owned();
+    let by_host_prefix = format!("{by_host_str}/.GlobalPreferences.");
+    let target_allowed = |path: &str, key: &str| -> bool {
+        if !valid_pref_key(key) {
+            return false;
+        }
+        if path == global_str
+            || path
+                .strip_prefix(&by_host_prefix)
+                .is_some_and(valid_host_uuid)
+        {
+            return INPUT_GLOBAL_KEYS.contains(&key);
+        }
+        INPUT_DOMAINS
+            .iter()
+            .any(|domain| path == prefs_dir.join(domain).to_string_lossy())
+    };
+    let parts: Vec<&str> = inner.iter().map(String::as_str).collect();
+    match parts.as_slice() {
+        ["/bin/mkdir", "-p", path] => *path == by_host_str,
+        ["/usr/bin/defaults", "write", path, key, flag, value] => {
+            target_allowed(path, key)
+                && match (*flag, *value) {
+                    ("-bool", "true" | "false") => true,
+                    ("-int", text) => valid_int_value(text),
+                    ("-float", text) => valid_real_value(text),
+                    _ => false,
+                }
+        }
+        ["/usr/bin/defaults", "read", path, key] => target_allowed(path, key),
+        _ => false,
+    }
+}
+
+/// The `defaults` domain argument (absolute path, no extension) for a mirrored target.
+fn input_target_path(home: &std::path::Path, target: &InputTarget, host_uuid: &str) -> String {
+    let prefs = home.join("Library/Preferences");
+    let path = match target {
+        InputTarget::Domain(domain) => prefs.join(domain),
+        InputTarget::Global => prefs.join(".GlobalPreferences"),
+        InputTarget::GlobalByHost => prefs.join(format!("ByHost/.GlobalPreferences.{host_uuid}")),
+    };
+    path.to_string_lossy().into_owned()
+}
+
+fn input_value_args(value: &InputValue) -> (&'static str, String) {
+    match value {
+        InputValue::Bool(flag) => ("-bool", flag.to_string()),
+        InputValue::Int(number) => ("-int", number.to_string()),
+        InputValue::Real(text) => ("-float", text.clone()),
+    }
 }
 
 fn build_helper_plan(
@@ -1438,6 +1731,10 @@ fn build_helper_plan(
         ),
         HelperOp::SeedTccApproval { account, uid, service, bundle_id } => format!(
             "seed TCC approval {service} for {bundle_id} into {account} (uid {uid})"
+        ),
+        HelperOp::MirrorInputSettings { account, uid, prefs, .. } => format!(
+            "mirror {} console input preference(s) into {account} (uid {uid}) before login",
+            prefs.len()
         ),
     };
 
@@ -1957,6 +2254,64 @@ pub fn helper_actions_with_context(
             details.files.push(tcc_db);
             details.privileges.push(format!(
                 "root helper (TCC seed {service}, requires approval)"
+            ));
+        }
+        HelperOp::MirrorInputSettings {
+            account,
+            uid,
+            host_uuid,
+            prefs,
+        } => {
+            validate_mirror_input(host_uuid, prefs)?;
+            let home = stage_account_home(account);
+            let as_stage = |inner: Vec<String>| -> Vec<String> {
+                let mut argv = vec![
+                    String::from(HELPER_INTERNAL_PROGRAM),
+                    String::from("run-as-uid"),
+                    String::from("--uid"),
+                    uid.to_string(),
+                    String::from("--group"),
+                    String::from("staff"),
+                    String::from("--"),
+                ];
+                argv.extend(inner);
+                argv
+            };
+            let by_host = home
+                .join("Library/Preferences/ByHost")
+                .to_string_lossy()
+                .into_owned();
+            details.commands.push(as_stage(vec![
+                String::from("/bin/mkdir"),
+                String::from("-p"),
+                by_host,
+            ]));
+            // Writes first, then one read-back per write: a write that did not land fails the op.
+            for pref in prefs {
+                let path = input_target_path(&home, &pref.target, host_uuid);
+                let (flag_name, value) = input_value_args(&pref.value);
+                details.commands.push(as_stage(vec![
+                    String::from("/usr/bin/defaults"),
+                    String::from("write"),
+                    path.clone(),
+                    pref.key.clone(),
+                    String::from(flag_name),
+                    value,
+                ]));
+                details.files.push(path);
+            }
+            for pref in prefs {
+                let path = input_target_path(&home, &pref.target, host_uuid);
+                details.commands.push(as_stage(vec![
+                    String::from("/usr/bin/defaults"),
+                    String::from("read"),
+                    path,
+                    pref.key.clone(),
+                ]));
+            }
+            details.users.push(account.clone());
+            details.privileges.push(String::from(
+                "root helper (run as stage uid: input preference mirror)",
             ));
         }
     }
@@ -3233,5 +3588,184 @@ mod tests {
             .argv
             .windows(2)
             .any(|pair| pair == ["--uid", "502"]));
+    }
+
+    fn mirror_op(prefs: Vec<InputPref>) -> HelperOp {
+        HelperOp::MirrorInputSettings {
+            account: String::from("stageaccount"),
+            uid: 502,
+            host_uuid: String::from("11111111-2222-3333-4444-555555555555"),
+            prefs,
+        }
+    }
+
+    fn domain_pref(key: &str, value: InputValue) -> InputPref {
+        InputPref {
+            target: InputTarget::Domain(String::from("com.apple.AppleMultitouchTrackpad")),
+            key: key.to_owned(),
+            value,
+        }
+    }
+
+    #[test]
+    fn input_mirror_plan_writes_then_reads_back_every_pref_as_the_stage_uid_shell_free() {
+        let op = mirror_op(vec![
+            domain_pref("Clicking", InputValue::Bool(true)),
+            InputPref {
+                target: InputTarget::Global,
+                key: String::from("KeyRepeat"),
+                value: InputValue::Int(2),
+            },
+            InputPref {
+                target: InputTarget::GlobalByHost,
+                key: String::from("com.apple.mouse.tapBehavior"),
+                value: InputValue::Real(String::from("1.5")),
+            },
+        ]);
+        let plan = plan_helper_op(op, None, 100).unwrap();
+        assert!(!plan.requires_approval);
+        let commands = &plan.details.commands;
+        assert_eq!(commands.len(), 1 + 3 + 3, "mkdir + writes + read-backs");
+        for argv in commands {
+            assert_eq!(argv[0], HELPER_INTERNAL_PROGRAM);
+            assert_eq!(
+                &argv[1..7],
+                ["run-as-uid", "--uid", "502", "--group", "staff", "--"]
+            );
+            assert!(!argv
+                .iter()
+                .any(|arg| matches!(arg.as_str(), "sh" | "bash" | "-c")));
+        }
+        let prefs_root = stage_account_home("stageaccount").join("Library/Preferences");
+        assert_eq!(
+            commands[0][7..],
+            [
+                "/bin/mkdir",
+                "-p",
+                prefs_root.join("ByHost").to_string_lossy().as_ref()
+            ]
+        );
+        assert_eq!(
+            commands[1][7..],
+            [
+                "/usr/bin/defaults",
+                "write",
+                prefs_root
+                    .join("com.apple.AppleMultitouchTrackpad")
+                    .to_string_lossy()
+                    .as_ref(),
+                "Clicking",
+                "-bool",
+                "true"
+            ]
+        );
+        assert_eq!(commands[2][8], "write");
+        assert!(commands[2][9].ends_with("/Library/Preferences/.GlobalPreferences"));
+        assert!(commands[3][9].ends_with(
+            "/Library/Preferences/ByHost/.GlobalPreferences.11111111-2222-3333-4444-555555555555"
+        ));
+        assert_eq!(commands[4][8], "read");
+        assert_eq!(commands[6][8], "read");
+    }
+
+    #[test]
+    fn input_mirror_round_trips_the_argv_and_binds_the_payload_in_the_digest() {
+        let op = mirror_op(vec![
+            domain_pref("Clicking", InputValue::Bool(true)),
+            InputPref {
+                target: InputTarget::Global,
+                key: String::from("KeyRepeat"),
+                value: InputValue::Int(2),
+            },
+            InputPref {
+                target: InputTarget::GlobalByHost,
+                key: String::from("com.apple.trackpad.scaling"),
+                value: InputValue::Real(String::from("1.5")),
+            },
+        ]);
+        let argv = helper_op_argv_tail(&op);
+        assert_eq!(parse_helper_op_args(&argv).unwrap(), op);
+        let other = mirror_op(vec![
+            domain_pref("Clicking", InputValue::Bool(false)),
+            InputPref {
+                target: InputTarget::Global,
+                key: String::from("KeyRepeat"),
+                value: InputValue::Int(2),
+            },
+            InputPref {
+                target: InputTarget::GlobalByHost,
+                key: String::from("com.apple.trackpad.scaling"),
+                value: InputValue::Real(String::from("1.5")),
+            },
+        ]);
+        assert_ne!(
+            helper_op_binding_digest(&op).unwrap(),
+            helper_op_binding_digest(&other).unwrap(),
+            "the mirrored values are covered by the approval binding digest"
+        );
+    }
+
+    #[test]
+    fn input_mirror_refuses_unlisted_domains_keys_values_and_the_console_user() {
+        let cases = [
+            domain_pref("Clicking", InputValue::Real(String::from("nan"))),
+            domain_pref("../x", InputValue::Bool(true)),
+            domain_pref("-flag", InputValue::Bool(true)),
+            domain_pref("a..b", InputValue::Bool(true)),
+            domain_pref("a b", InputValue::Bool(true)),
+            InputPref {
+                target: InputTarget::Domain(String::from("com.apple.dock")),
+                key: String::from("Clicking"),
+                value: InputValue::Bool(true),
+            },
+            InputPref {
+                target: InputTarget::Global,
+                key: String::from("AppleLanguages"),
+                value: InputValue::Int(1),
+            },
+        ];
+        for pref in cases {
+            let error = plan_helper_op(mirror_op(vec![pref.clone()]), None, 100)
+                .unwrap_err()
+                .to_string();
+            assert!(!error.is_empty(), "{pref:?} must be refused");
+        }
+        assert!(
+            plan_helper_op(
+                mirror_op(vec![
+                    domain_pref("Clicking", InputValue::Bool(true)),
+                    domain_pref("Clicking", InputValue::Bool(false)),
+                ]),
+                None,
+                100
+            )
+            .is_err(),
+            "duplicate domain/key entries must be refused"
+        );
+        for bad in [
+            "../../etc",
+            "------------------------------------",
+            "111111112222333344445555555555555555",
+        ] {
+            let bad_uuid = HelperOp::MirrorInputSettings {
+                account: String::from("stageaccount"),
+                uid: 502,
+                host_uuid: bad.to_owned(),
+                prefs: Vec::new(),
+            };
+            assert!(plan_helper_op(bad_uuid, None, 100).is_err(), "{bad:?}");
+        }
+        let console = ConsoleIdentity {
+            account: String::from("stageaccount"),
+            uid: 501,
+        };
+        assert!(
+            plan_helper_op_with_console(mirror_op(Vec::new()), None, 100, Some(&console)).is_err(),
+            "the op never targets the console account"
+        );
+        let too_many: Vec<InputPref> = (0..=MAX_INPUT_PREFS)
+            .map(|_| domain_pref("Clicking", InputValue::Bool(true)))
+            .collect();
+        assert!(plan_helper_op(mirror_op(too_many), None, 100).is_err());
     }
 }

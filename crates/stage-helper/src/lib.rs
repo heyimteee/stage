@@ -708,7 +708,48 @@ fn write_baseline(path: &Path, record: &HelperBaselineRecord) -> Result<()> {
     Ok(())
 }
 
-fn execute_run_as_uid_action(host: &dyn HelperHost, argv: &[String]) -> Result<CommandOutput> {
+/// Per-operation allowlist for `run-as-uid` helper commands: each op may run only its own exact
+/// program shape as its own validated stage uid/account.
+#[derive(Debug, Clone, Copy)]
+enum RunAsUidPolicy<'a> {
+    None,
+    SeedTcc { uid: u32 },
+    MirrorInput { account: &'a str, uid: u32 },
+}
+
+impl<'a> RunAsUidPolicy<'a> {
+    fn for_op(op: &'a HelperOp) -> Self {
+        match op {
+            HelperOp::SeedTccApproval { uid, .. } => Self::SeedTcc { uid: *uid },
+            HelperOp::MirrorInputSettings { account, uid, .. } => {
+                Self::MirrorInput { account, uid: *uid }
+            }
+            _ => Self::None,
+        }
+    }
+
+    fn allows(self, uid: u32, inner: &[String]) -> bool {
+        match self {
+            Self::None => false,
+            Self::SeedTcc { uid: expected_uid } => {
+                uid == expected_uid && inner.first().map(String::as_str) == Some("/usr/bin/sqlite3")
+            }
+            Self::MirrorInput {
+                account,
+                uid: expected_uid,
+            } => {
+                uid == expected_uid
+                    && stage_core::helper::validate_mirror_run_as_uid_argv(account, inner)
+            }
+        }
+    }
+}
+
+fn execute_run_as_uid_action(
+    host: &dyn HelperHost,
+    argv: &[String],
+    policy: RunAsUidPolicy<'_>,
+) -> Result<CommandOutput> {
     if argv.len() < 9 || argv[2] != "--uid" || argv[4] != "--group" || argv[6] != "--" {
         return Err(refusal(format!(
             "malformed run-as-uid helper action: {argv:?}"
@@ -725,16 +766,29 @@ fn execute_run_as_uid_action(host: &dyn HelperHost, argv: &[String]) -> Result<C
     let group = &argv[5];
     let gid = stage_platform::unix::group_gid(group).map_err(stage_failure)?;
     let inner = &argv[7..];
-    if inner.first().map(String::as_str) != Some("/usr/bin/sqlite3") {
-        return Err(refusal(format!(
-            "run-as-uid helper action only allows /usr/bin/sqlite3, got {inner:?}"
-        )));
+    if !policy.allows(uid, inner) {
+        let message = match policy {
+            RunAsUidPolicy::SeedTcc { .. } => format!(
+                "run-as-uid helper action only allows /usr/bin/sqlite3 for expected stage uid, got {inner:?}"
+            ),
+            RunAsUidPolicy::MirrorInput { account, .. } => format!(
+                "run-as-uid helper action only allows allowlisted preference reads/writes for '{account}' (uid {uid}), got {inner:?}"
+            ),
+            RunAsUidPolicy::None => {
+                format!("run-as-uid helper action is not allowed for this operation: {inner:?}")
+            }
+        };
+        return Err(refusal(message));
     }
     ensure_shell_free(std::slice::from_ref(&inner.to_vec()))?;
     host.run_as_uid(inner, 30_000, uid, gid)
 }
 
-fn execute_commands(host: &dyn HelperHost, commands: &[Vec<String>]) -> Result<Vec<String>> {
+fn execute_commands(
+    host: &dyn HelperHost,
+    commands: &[Vec<String>],
+    policy: RunAsUidPolicy<'_>,
+) -> Result<Vec<String>> {
     ensure_shell_free(commands)?;
     let mut outputs = Vec::new();
     for argv in commands {
@@ -745,7 +799,7 @@ fn execute_commands(host: &dyn HelperHost, commands: &[Vec<String>]) -> Result<V
                     "unsupported internal helper action '{verb}'"
                 )));
             }
-            execute_run_as_uid_action(host, argv)?
+            execute_run_as_uid_action(host, argv, policy)?
         } else {
             host.run(argv, 30_000)?
         };
@@ -781,7 +835,8 @@ fn execute_baseline_op(
     match op {
         HelperOp::SnapshotBaseline { uid, .. } => {
             ensure_shell_free(std::slice::from_ref(initial))?;
-            let outputs = execute_commands(host, std::slice::from_ref(initial))?;
+            let outputs =
+                execute_commands(host, std::slice::from_ref(initial), RunAsUidPolicy::None)?;
             let raw = match outputs.first() {
                 Some(output) => output.clone(),
                 None => String::new(),
@@ -814,7 +869,7 @@ fn execute_baseline_op(
             let path = baseline_path(state_dir, *uid);
             let baseline = read_baseline(&path)?;
             ensure_shell_free(commands)?;
-            let outputs = execute_commands(host, commands)?;
+            let outputs = execute_commands(host, commands, RunAsUidPolicy::None)?;
             let observed =
                 parse_launchctl_disabled_text(outputs.last().map(String::as_str).unwrap_or(""))?;
             ensure_protected_labels_enabled(&observed).map_err(|message| anyhow!(message))?;
@@ -838,7 +893,8 @@ fn execute_baseline_op(
             let path = baseline_path(state_dir, *uid);
             let baseline = read_baseline(&path)?;
             ensure_shell_free(std::slice::from_ref(initial))?;
-            let outputs = execute_commands(host, std::slice::from_ref(initial))?;
+            let outputs =
+                execute_commands(host, std::slice::from_ref(initial), RunAsUidPolicy::None)?;
             let observed =
                 parse_launchctl_disabled_text(outputs.first().map(String::as_str).unwrap_or(""))?;
             ensure_protected_labels_enabled(&observed).map_err(|message| anyhow!(message))?;
@@ -897,8 +953,51 @@ fn ensure_shell_free(commands: &[Vec<String>]) -> Result<()> {
     Ok(())
 }
 
+/// Compare each `defaults read` read-back with the value written. Outputs are in plan order:
+/// `mkdir`, one write per pref, one read per pref.
+fn validate_mirror_readback(
+    prefs: &[stage_core::helper::InputPref],
+    outputs: &[String],
+) -> Result<()> {
+    use stage_core::helper::InputValue;
+    if outputs.len() != 1 + prefs.len() * 2 {
+        return Err(failure(
+            ErrorCode::HostCommandFailed,
+            format!(
+                "input mirror produced {} outputs, expected {}",
+                outputs.len(),
+                1 + prefs.len() * 2
+            ),
+        ));
+    }
+    for (pref, read) in prefs.iter().zip(&outputs[1 + prefs.len()..]) {
+        let read = read.trim();
+        let matches = match &pref.value {
+            InputValue::Bool(flag) => read == if *flag { "1" } else { "0" },
+            InputValue::Int(number) => read.parse::<i64>().is_ok_and(|value| value == *number),
+            InputValue::Real(text) => match (read.parse::<f64>(), text.parse::<f64>()) {
+                (Ok(got), Ok(want)) if got.is_finite() && want.is_finite() => {
+                    (got - want).abs() < 1e-6
+                }
+                _ => false,
+            },
+        };
+        if !matches {
+            return Err(failure(
+                ErrorCode::HostCommandFailed,
+                format!(
+                    "input preference {} read back as {read:?}, not the mirrored value",
+                    pref.key
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub fn validate_execution(op: &HelperOp, outputs: &[String]) -> Result<()> {
     match op {
+        HelperOp::MirrorInputSettings { prefs, .. } => validate_mirror_readback(prefs, outputs)?,
         HelperOp::VerifyStageAccount { account, uid } => {
             let reported_uid_raw = outputs.first().map(String::as_str).unwrap_or("");
             let reported_uid = parse_id_uid_text(reported_uid_raw).map_err(|error| {
@@ -1343,6 +1442,7 @@ fn lock_account_lifecycle(
             | HelperOp::RemoveStageAccount { .. }
             | HelperOp::SeedGoldenHome { .. }
             | HelperOp::ResetHomeFromGolden { .. }
+            | HelperOp::MirrorInputSettings { .. }
     ) {
         return Ok(None);
     }
@@ -1397,7 +1497,7 @@ fn execute_channel_op_locked(
     }
     let commands = &plan.details.commands;
     ensure_shell_free(commands)?;
-    let outputs = execute_commands(host, commands)?;
+    let outputs = execute_commands(host, commands, RunAsUidPolicy::for_op(op))?;
     validate_execution(op, &outputs)?;
     Ok((outputs, plan.summary.clone()))
 }
@@ -1998,4 +2098,201 @@ pub fn print_dry_run_plan(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod input_mirror_tests {
+    use super::*;
+    use stage_core::helper::{InputPref, InputTarget, InputValue};
+
+    fn argv(parts: &[&str]) -> Vec<String> {
+        parts.iter().map(|part| (*part).to_owned()).collect()
+    }
+
+    #[test]
+    fn run_as_uid_allows_only_stage_preference_writes_and_reads() {
+        let home = stage_core::helper::stage_account_home("stageaccount");
+        let other_home = stage_core::helper::stage_account_home("otheraccount");
+        let prefs = home.join("Library/Preferences");
+        let prefs_str = prefs.to_string_lossy();
+        let other_prefs = other_home.join("Library/Preferences");
+        let uuid = "11111111-2222-3333-4444-555555555555";
+        let mirror = RunAsUidPolicy::MirrorInput {
+            account: "stageaccount",
+            uid: 502,
+        };
+        let tcc = RunAsUidPolicy::SeedTcc { uid: 502 };
+        let sqlite = argv(&["/usr/bin/sqlite3", "db", "sql"]);
+        let mkdir_by_host = argv(&["/bin/mkdir", "-p", &format!("{prefs_str}/ByHost")]);
+        let write_domain = argv(&[
+            "/usr/bin/defaults",
+            "write",
+            &format!("{prefs_str}/com.apple.AppleMultitouchTrackpad"),
+            "Clicking",
+            "-bool",
+            "true",
+        ]);
+        let read_global = argv(&[
+            "/usr/bin/defaults",
+            "read",
+            &format!("{prefs_str}/.GlobalPreferences"),
+            "KeyRepeat",
+        ]);
+        let write_by_host = argv(&[
+            "/usr/bin/defaults",
+            "write",
+            &format!("{prefs_str}/ByHost/.GlobalPreferences.{uuid}"),
+            "com.apple.trackpad.scaling",
+            "-float",
+            "1.5",
+        ]);
+        assert!(tcc.allows(502, &sqlite));
+        assert!(!tcc.allows(503, &sqlite));
+        assert!(!tcc.allows(502, &mkdir_by_host));
+        assert!(!tcc.allows(502, &write_domain));
+        assert!(!RunAsUidPolicy::None.allows(502, &sqlite));
+        assert!(!RunAsUidPolicy::None.allows(502, &write_domain));
+        assert!(!mirror.allows(502, &sqlite));
+        assert!(!mirror.allows(503, &write_domain));
+        assert!(mirror.allows(502, &mkdir_by_host));
+        assert!(mirror.allows(502, &write_domain));
+        assert!(mirror.allows(502, &read_global));
+        assert!(mirror.allows(502, &write_by_host));
+        for refused in [
+            argv(&["/bin/mkdir", "-p", &format!("{prefs_str}/../../x")]),
+            argv(&["/bin/mkdir", "-p", &format!("{prefs_str}/other")]),
+            argv(&[
+                "/bin/mkdir",
+                "-p",
+                &home.join("Documents").to_string_lossy(),
+            ]),
+            argv(&["/bin/mkdir", "-p", "/etc/x"]),
+            argv(&["/bin/mkdir", "-p", "Library/Preferences"]),
+            argv(&[
+                "/usr/bin/defaults",
+                "delete",
+                &format!("{prefs_str}/com.apple.AppleMultitouchTrackpad"),
+                "Clicking",
+            ]),
+            argv(&[
+                "/usr/bin/defaults",
+                "write",
+                &format!("{prefs_str}/com.apple.AppleMultitouchTrackpad"),
+                "Clicking",
+            ]),
+            argv(&[
+                "/usr/bin/defaults",
+                "write",
+                &format!(
+                    "{}/com.apple.AppleMultitouchTrackpad",
+                    other_prefs.to_string_lossy()
+                ),
+                "Clicking",
+                "-bool",
+                "true",
+            ]),
+            argv(&[
+                "/usr/bin/defaults",
+                "write",
+                &format!("{prefs_str}/com.apple.dock"),
+                "Clicking",
+                "-bool",
+                "true",
+            ]),
+            argv(&[
+                "/usr/bin/defaults",
+                "write",
+                &format!("{prefs_str}/.GlobalPreferences"),
+                "AppleLanguages",
+                "-int",
+                "1",
+            ]),
+            argv(&[
+                "/usr/bin/defaults",
+                "write",
+                &format!("{prefs_str}/com.apple.AppleMultitouchTrackpad"),
+                "-flag",
+                "-bool",
+                "true",
+            ]),
+            argv(&[
+                "/usr/bin/defaults",
+                "write",
+                &format!("{prefs_str}/com.apple.AppleMultitouchTrackpad"),
+                "Clicking",
+                "-string",
+                "anything",
+            ]),
+            argv(&[
+                "/usr/bin/defaults",
+                "write",
+                &format!("{prefs_str}/com.apple.AppleMultitouchTrackpad"),
+                "Clicking",
+                "-float",
+                "nan",
+            ]),
+            argv(&[
+                "/usr/bin/defaults",
+                "write",
+                &format!("{prefs_str}/ByHost/.GlobalPreferences.not-a-uuid"),
+                "KeyRepeat",
+                "-int",
+                "2",
+            ]),
+            argv(&["/usr/bin/defaults", "write", "/etc/x", "k", "-int", "1"]),
+            argv(&[
+                "/usr/bin/defaults",
+                "write",
+                &format!("{prefs_str}//com.apple.AppleMultitouchTrackpad"),
+                "Clicking",
+                "-int",
+                "1",
+            ]),
+            argv(&["/bin/rm", "-rf", &format!("{prefs_str}/x")]),
+            argv(&["/bin/sh", "-c", "id"]),
+        ] {
+            assert!(!mirror.allows(502, &refused), "{refused:?}");
+        }
+    }
+
+    fn pref(key: &str, value: InputValue) -> InputPref {
+        InputPref {
+            target: InputTarget::Global,
+            key: key.to_owned(),
+            value,
+        }
+    }
+
+    #[test]
+    fn mirror_readback_must_match_every_written_value() {
+        let prefs = vec![
+            pref("KeyRepeat", InputValue::Int(2)),
+            pref("com.apple.mouse.tapBehavior", InputValue::Bool(true)),
+            pref(
+                "com.apple.trackpad.scaling",
+                InputValue::Real(String::from("0.5")),
+            ),
+        ];
+        let out = |reads: [&str; 3]| -> Vec<String> {
+            let mut outputs = vec![String::new(); 4];
+            outputs.extend(reads.iter().map(|read| format!("{read}\n")));
+            outputs
+        };
+        assert!(validate_mirror_readback(&prefs, &out(["2", "1", "0.50"])).is_ok());
+        for bad in [
+            ["3", "1", "0.5"],
+            ["2", "0", "0.5"],
+            ["2", "1", "0.6"],
+            ["2", "1", "x"],
+        ] {
+            assert!(
+                validate_mirror_readback(&prefs, &out(bad)).is_err(),
+                "{bad:?}"
+            );
+        }
+        assert!(
+            validate_mirror_readback(&prefs, &[String::new()]).is_err(),
+            "a short output list is unknown, not clean"
+        );
+    }
 }

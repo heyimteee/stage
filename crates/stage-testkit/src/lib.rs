@@ -37,6 +37,7 @@ pub struct FakeFaults {
     pub fail_viewer_stop: bool,
     pub fail_verify_viewer_absent: bool,
     pub fail_helper_snapshot: bool,
+    pub fail_helper_mirror: bool,
     pub fail_helper_restore: bool,
     pub fail_helper_verify: bool,
     pub fail_reset_home: bool,
@@ -67,6 +68,8 @@ pub struct FakeSnapshot {
     pub session_login_count: u64,
     pub viewer_start_count: u64,
     pub helper_invocations: Vec<HelperOperation>,
+    /// Session login count observed at each input-mirror call (0 means before any login).
+    pub mirror_login_counts: Vec<u64>,
     pub input_events: Vec<FakeInputEvent>,
 }
 
@@ -85,6 +88,7 @@ struct FakeState {
     viewer_generation: u64,
     viewer_start_count: u64,
     helper_invocations: Vec<HelperOperation>,
+    mirror_login_counts: Vec<u64>,
     input_events: Vec<FakeInputEvent>,
     faults: FakeFaults,
 }
@@ -105,6 +109,7 @@ impl Default for FakeState {
             viewer_generation: 0,
             viewer_start_count: 0,
             helper_invocations: Vec::new(),
+            mirror_login_counts: Vec::new(),
             input_events: Vec::new(),
             faults: FakeFaults::default(),
         }
@@ -187,6 +192,7 @@ impl FakeInner {
             viewer_generation: guard.viewer_generation,
             viewer_start_count: guard.viewer_start_count,
             helper_invocations: guard.helper_invocations.clone(),
+            mirror_login_counts: guard.mirror_login_counts.clone(),
             input_events: guard.input_events.clone(),
             faults: guard.faults,
         }
@@ -505,6 +511,22 @@ impl HelperClient for FakeHelper {
                         operation: request.operation,
                         ok: true,
                         detail: String::from("baseline captured"),
+                    })
+                }
+                HelperOperation::MirrorInputSettings => {
+                    if state.faults.fail_helper_mirror {
+                        return Err(fake_error(
+                            ErrorCode::HostHelperUnavailable,
+                            Phase::SessionStart,
+                            "fake helper mirror-input-settings failed",
+                        ));
+                    }
+                    let logins = state.session_login_count;
+                    state.mirror_login_counts.push(logins);
+                    Ok(HelperResult {
+                        operation: request.operation,
+                        ok: true,
+                        detail: String::from("input settings mirrored"),
                     })
                 }
                 HelperOperation::RestoreBaseline => {
@@ -1176,6 +1198,7 @@ impl FakePlatform {
             session_login_count: state.session_login_count,
             viewer_start_count: state.viewer_start_count,
             helper_invocations: state.helper_invocations,
+            mirror_login_counts: state.mirror_login_counts,
             input_events: state.input_events,
         }
     }

@@ -161,6 +161,8 @@ pub enum HelperOperation {
     SnapshotBaseline,
     RestoreBaseline,
     VerifyBaseline,
+    /// Write the console user's input preferences into the stage account before its login.
+    MirrorInputSettings,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

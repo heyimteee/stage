@@ -357,3 +357,40 @@ fn up_snapshots_baseline_and_down_restores_same_epoch_or_refuses() {
     assert_eq!(refused.code, ErrorCode::DaemonRecoveryRequired);
     assert_eq!(refused.details["requires_recovery"], true);
 }
+
+#[test]
+fn up_mirrors_input_settings_before_any_login_and_aborts_before_login_on_failure() {
+    use stage_engine::platform::HelperOperation;
+
+    let root = TempRoot::new("mirror-input");
+    let platform = FakePlatform::new(1_790_000_000);
+    let engine = Engine::new(EngineRoots::under(&root), platform.bundle());
+    engine.lifecycle_up(&request("up-mirror", "demo")).unwrap();
+    let snap = platform.snapshot();
+    assert_eq!(
+        snap.mirror_login_counts,
+        vec![0],
+        "the mirror ran once, with no stage login yet"
+    );
+    assert!(snap
+        .helper_invocations
+        .contains(&HelperOperation::MirrorInputSettings));
+    assert_eq!(snap.session_login_count, 1);
+
+    let root = TempRoot::new("mirror-input-fail");
+    let platform = FakePlatform::new(1_790_000_000);
+    let engine = Engine::new(EngineRoots::under(&root), platform.bundle());
+    platform.set_faults(FakeFaults {
+        fail_helper_mirror: true,
+        ..FakeFaults::default()
+    });
+    let failed = engine
+        .lifecycle_up(&request("up-mirror-fail", "demo"))
+        .unwrap_err();
+    assert_eq!(failed.code, ErrorCode::HostHelperUnavailable);
+    assert_eq!(
+        platform.snapshot().session_login_count,
+        0,
+        "a failed mirror aborts the start before the login that would disturb the console user"
+    );
+}

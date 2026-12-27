@@ -297,7 +297,15 @@ pub struct MacPlatform {
 
 impl MacPlatform {
     pub fn from_env(roots: EngineRoots, clock: Arc<dyn Clock>) -> Result<Self, StageError> {
-        let config = MacHostConfig::from_env()?;
+        Self::from_config_path(None, roots, clock)
+    }
+
+    pub fn from_config_path(
+        path: Option<&std::path::Path>,
+        roots: EngineRoots,
+        clock: Arc<dyn Clock>,
+    ) -> Result<Self, StageError> {
+        let config = MacHostConfig::from_config_path(path)?;
         let runner: Arc<dyn ProcessRunner> = Arc::new(SystemProcessRunner::new(clock.clone()));
         let probe = Arc::new(CommandProbeSource::system(runner.clone(), clock.clone()));
         Self::build(
@@ -440,7 +448,12 @@ impl MacPlatform {
             account: self.account.clone(),
             session: self.session.clone(),
             viewer: self.viewer.clone(),
-            helper: self.helper.clone(),
+            helper: Arc::new(crate::input::MirroringHelperClient::new(
+                self.helper.clone(),
+                self.runner.clone(),
+                self.config.account.clone(),
+                self.config.uid,
+            )),
             clock: self.clock.clone(),
             processes,
             probe: process_probe,
@@ -1256,6 +1269,7 @@ impl ModeBackend for TwinBackend {
         }
         let machine_model = run(&["/usr/sbin/sysctl", "-n", "hw.model"])?;
         let power = run(&["/usr/bin/pmset", "-g", "custom"])?;
+        let hid_input = crate::input::hid_input_state(self.runner.as_ref())?;
         Ok(Some(json!({
             "source": "host_probe",
             "console": {
@@ -1266,6 +1280,7 @@ impl ModeBackend for TwinBackend {
             "machine_state": {
                 "model": machine_model,
                 "power_settings_sha256": stage_core::evidence_v2::sha256_hex(power.as_bytes()),
+                "hid_input": hid_input,
             },
         })))
     }

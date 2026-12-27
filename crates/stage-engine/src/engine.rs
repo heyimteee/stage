@@ -2580,6 +2580,13 @@ impl Engine {
                 }
             }
             if start_err.is_none() {
+                // Before the login that would push the stage account's own input settings into
+                // the shared HID driver.
+                if let Err(err) = self.mirror_input_settings(&op_id, &run_id) {
+                    start_err = Some(err);
+                }
+            }
+            if start_err.is_none() {
                 match self.platform.mode.acquire_session(
                     &ctx,
                     &crate::platform::PreparedMode {
@@ -6359,6 +6366,28 @@ impl Engine {
         (failed_step, residual)
     }
 
+    /// Mirror the console user's input preferences into the stage account. Runs before every
+    /// stage login; a failure aborts the start before the login can disturb the console user.
+    fn mirror_input_settings(&self, op_id: &str, run_id: &str) -> Result<(), StageError> {
+        match self.platform.helper.invoke(&HelperRequest {
+            op_id: op_id.to_owned(),
+            run_id: run_id.to_owned(),
+            operation: HelperOperation::MirrorInputSettings,
+        }) {
+            Ok(result) if result.ok => Ok(()),
+            Ok(result) => Err(error(
+                ErrorCode::HostHelperUnavailable,
+                Phase::SessionStart,
+                format!("helper mirror-input-settings failed: {}", result.detail),
+            )),
+            Err(err) => Err(map_cleanup_step_error(
+                "mirror_input",
+                ErrorCode::HostHelperUnavailable,
+                err,
+            )),
+        }
+    }
+
     /// Explicit `stages.up`: acquire and verify a session and viewer, leaving the stage ready.
     #[expect(
         clippy::too_many_lines,
@@ -6594,6 +6623,8 @@ impl Engine {
             }
             self.lifecycle_phase(&journal, &request.op_id, "prepare", now_unix)?;
             self.platform.mode.prepare(&ctx)?;
+            self.lifecycle_phase(&journal, &request.op_id, "mirror_input", now_unix)?;
+            self.mirror_input_settings(&request.op_id, &request.op_id)?;
             self.lifecycle_phase(&journal, &request.op_id, "session", now_unix)?;
             let binding = self.platform.mode.acquire_session(
                 &ctx,

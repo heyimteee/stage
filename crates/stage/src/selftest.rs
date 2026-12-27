@@ -27,6 +27,7 @@ fn selftest_machine_snapshot() -> std::result::Result<Value, StageError> {
     let console_account = console.account;
     let machine_model = run(&["/usr/sbin/sysctl", "-n", "hw.model"])?;
     let power = run(&["/usr/bin/pmset", "-g", "custom"])?;
+    let hid_input = stage_macos::input::hid_input_state(&runner)?;
     let processes = run(&["/bin/ps", "-axo", "uid=,lstart=,pid=,comm="])?;
     let console_loginwindow: Vec<&str> = processes
         .lines()
@@ -59,6 +60,7 @@ fn selftest_machine_snapshot() -> std::result::Result<Value, StageError> {
         "console_loginwindow_sha256": stage_core::evidence_v2::sha256_hex(console_session.as_bytes()),
         "machine_model": machine_model,
         "power_settings_sha256": stage_core::evidence_v2::sha256_hex(power.as_bytes()),
+        "hid_input": hid_input,
     }))
 }
 
