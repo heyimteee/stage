@@ -374,7 +374,23 @@ fn run_daemon_step(
 struct PriorDaemonConfig {
     plist: Option<(Vec<u8>, u32)>,
     socket_existed: bool,
+    out_log_existed: bool,
+    err_log_existed: bool,
     loaded_before: bool,
+}
+
+fn path_existed_nofollow(path: &Path, label: &str) -> std::result::Result<bool, StageError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(setup_error(
+            ErrorCode::HostIoError,
+            format!(
+                "unable to inspect prior {label} {}: {error}",
+                path.display()
+            ),
+        )),
+    }
 }
 
 fn capture_prior_daemon_config(
@@ -382,6 +398,7 @@ fn capture_prior_daemon_config(
     uid: u32,
     plist: &Path,
     socket: &Path,
+    logs_dir: &Path,
     runner: &dyn ProcessRunner,
 ) -> std::result::Result<PriorDaemonConfig, StageError> {
     let plist_data = match std::fs::symlink_metadata(plist) {
@@ -421,19 +438,11 @@ fn capture_prior_daemon_config(
             ))
         }
     };
-    let socket_existed = match std::fs::symlink_metadata(socket) {
-        Ok(_) => true,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-        Err(error) => {
-            return Err(setup_error(
-                ErrorCode::HostIoError,
-                format!(
-                    "unable to inspect prior daemon socket {}: {error}",
-                    socket.display()
-                ),
-            ))
-        }
-    };
+    let socket_existed = path_existed_nofollow(socket, "daemon socket")?;
+    let out_log_existed =
+        path_existed_nofollow(&logs_dir.join("staged.out.log"), "daemon stdout log")?;
+    let err_log_existed =
+        path_existed_nofollow(&logs_dir.join("staged.err.log"), "daemon stderr log")?;
     let print_argv = [
         String::from("/bin/launchctl"),
         String::from("print"),
@@ -465,19 +474,33 @@ fn capture_prior_daemon_config(
     Ok(PriorDaemonConfig {
         plist: plist_data,
         socket_existed,
+        out_log_existed,
+        err_log_existed,
         loaded_before,
     })
 }
 
-fn rollback_daemon_setup(
-    label: &str,
+struct DaemonRollbackTarget<'a> {
+    label: &'a str,
     uid: u32,
-    plist: &Path,
-    socket: &Path,
+    plist: &'a Path,
+    socket: &'a Path,
+    logs_dir: &'a Path,
+}
+
+fn rollback_daemon_setup(
+    target: &DaemonRollbackTarget<'_>,
     runner: &dyn ProcessRunner,
     prior: &PriorDaemonConfig,
     bootstrapped: bool,
 ) -> Vec<String> {
+    let DaemonRollbackTarget {
+        label,
+        uid,
+        plist,
+        socket,
+        logs_dir,
+    } = *target;
     let mut errors = Vec::new();
     if bootstrapped || prior.loaded_before {
         let bootout = vec![
@@ -555,6 +578,20 @@ fn rollback_daemon_setup(
         }
         if let Err(error) = verify_absent_path(socket, "daemon socket") {
             errors.push(error.message.clone());
+        }
+    }
+    for (existed, name) in [
+        (prior.out_log_existed, "staged.out.log"),
+        (prior.err_log_existed, "staged.err.log"),
+    ] {
+        if !existed {
+            let log_path = logs_dir.join(name);
+            if let Err(error) = stage_platform::store::remove_file_if_exists(&log_path) {
+                errors.push(format!("remove daemon log {name}: {}", error.message));
+            }
+            if let Err(error) = verify_absent_path(&log_path, name) {
+                errors.push(error.message.clone());
+            }
         }
     }
     if prior.plist.is_none() {
@@ -775,6 +812,7 @@ fn run_setup_action(cli: &Cli, action: &SetupCmd) -> std::result::Result<Value, 
                     inputs.uid,
                     &plist_path,
                     &inputs.socket,
+                    &inputs.logs_dir,
                     &runner,
                 )?)
             } else {
@@ -800,10 +838,13 @@ fn run_setup_action(cli: &Cli, action: &SetupCmd) -> std::result::Result<Value, 
                                 ));
                             };
                             let rollback = rollback_daemon_setup(
-                                &inputs.label,
-                                inputs.uid,
-                                &plist_path,
-                                &inputs.socket,
+                                &DaemonRollbackTarget {
+                                    label: &inputs.label,
+                                    uid: inputs.uid,
+                                    plist: &plist_path,
+                                    socket: &inputs.socket,
+                                    logs_dir: &inputs.logs_dir,
+                                },
                                 &runner,
                                 prior_config,
                                 bootstrapped,
@@ -998,6 +1039,8 @@ mod setup_tests {
                 .map(|duration| duration.as_nanos())
                 .unwrap_or(0)
         ));
+        let uid = stage_platform::unix::current_uid().unwrap();
+        stage_platform::store::create_private_dir_checked(&root, uid).unwrap();
         let plist = root.join("io.stage.staged.plist");
         let socket = root.join("control.sock");
         let prior_bytes = b"<plist>prior-config</plist>\n";
@@ -1008,11 +1051,30 @@ mod setup_tests {
             calls: Mutex::new(Vec::new()),
             loaded: Mutex::new(true),
         };
-        let prior = capture_prior_daemon_config("io.stage.staged", 501, &plist, &socket, &runner)
-            .expect("capture prior config");
+        let logs_dir = root.join("logs");
+        let prior = capture_prior_daemon_config(
+            "io.stage.staged",
+            501,
+            &plist,
+            &socket,
+            &logs_dir,
+            &runner,
+        )
+        .expect("capture prior config");
         assert!(prior.loaded_before);
         assert!(prior.socket_existed);
-        // Simulate a refresh that wrote a new plist and bootstrapped it before failing later.
+        assert!(!prior.out_log_existed);
+        assert!(!prior.err_log_existed);
+        // Simulate a refresh that wrote a new plist, created log files, and bootstrapped before failing.
+        stage_platform::store::create_private_dir_checked(
+            &logs_dir,
+            stage_platform::unix::current_uid().unwrap(),
+        )
+        .unwrap();
+        let out_log = logs_dir.join("staged.out.log");
+        let err_log = logs_dir.join("staged.err.log");
+        stage_platform::store::write_atomic_user_with_mode(&out_log, b"out\n", 0o600).unwrap();
+        stage_platform::store::write_atomic_user_with_mode(&err_log, b"err\n", 0o600).unwrap();
         stage_platform::store::write_atomic_user_with_mode(
             &plist,
             b"<plist>new-broken-config</plist>\n",
@@ -1020,15 +1082,26 @@ mod setup_tests {
         )
         .unwrap();
         let errors = rollback_daemon_setup(
-            "io.stage.staged",
-            501,
-            &plist,
-            &socket,
+            &DaemonRollbackTarget {
+                label: "io.stage.staged",
+                uid: 501,
+                plist: &plist,
+                socket: &socket,
+                logs_dir: &logs_dir,
+            },
             &runner,
             &prior,
             true,
         );
         assert!(errors.is_empty(), "{errors:?}");
+        assert!(
+            !out_log.exists(),
+            "newly created stdout log must be removed on rollback"
+        );
+        assert!(
+            !err_log.exists(),
+            "newly created stderr log must be removed on rollback"
+        );
         assert_eq!(std::fs::read(&plist).unwrap(), prior_bytes);
         assert!(
             socket.exists(),
@@ -1086,16 +1159,31 @@ mod setup_tests {
         };
         // Missing plist/socket + explicit launchctl "not loaded" output is a valid snapshot.
         let plist = root.join("io.stage.staged.plist");
-        let prior = capture_prior_daemon_config("io.stage.staged", 501, &plist, &socket, &runner)
-            .expect("absent prior config is valid when launchctl reports absent");
+        let logs_dir = root.join("logs");
+        let prior = capture_prior_daemon_config(
+            "io.stage.staged",
+            501,
+            &plist,
+            &socket,
+            &logs_dir,
+            &runner,
+        )
+        .expect("absent prior config is valid when launchctl reports absent");
         assert!(!prior.loaded_before);
         assert!(prior.plist.is_none());
         assert!(!prior.socket_existed);
 
         // A directory where the plist file belongs is unreadable, never treated as absent.
         stage_platform::store::create_private_dir_checked(&plist, uid).unwrap();
-        let error = capture_prior_daemon_config("io.stage.staged", 501, &plist, &socket, &runner)
-            .unwrap_err();
+        let error = capture_prior_daemon_config(
+            "io.stage.staged",
+            501,
+            &plist,
+            &socket,
+            &logs_dir,
+            &runner,
+        )
+        .unwrap_err();
         assert_eq!(error.code, ErrorCode::HostIoError);
         stage_platform::store::remove_dir_all_if_exists(&plist).unwrap();
 
@@ -1106,9 +1194,15 @@ mod setup_tests {
                 "launchctl: Operation not permitted",
             )),
         };
-        let error =
-            capture_prior_daemon_config("io.stage.staged", 501, &plist, &socket, &failed_runner)
-                .unwrap_err();
+        let error = capture_prior_daemon_config(
+            "io.stage.staged",
+            501,
+            &plist,
+            &socket,
+            &logs_dir,
+            &failed_runner,
+        )
+        .unwrap_err();
         assert_eq!(error.code, ErrorCode::HostCommandFailed);
 
         // Runner execution error is also an error, not "not loaded".
@@ -1119,9 +1213,15 @@ mod setup_tests {
                 "launchctl timed out",
             )),
         };
-        let error =
-            capture_prior_daemon_config("io.stage.staged", 501, &plist, &socket, &transport_runner)
-                .unwrap_err();
+        let error = capture_prior_daemon_config(
+            "io.stage.staged",
+            501,
+            &plist,
+            &socket,
+            &logs_dir,
+            &transport_runner,
+        )
+        .unwrap_err();
         assert_eq!(error.code, ErrorCode::TimeoutOperation);
         stage_platform::store::remove_dir_all_if_exists(&root).unwrap();
     }
