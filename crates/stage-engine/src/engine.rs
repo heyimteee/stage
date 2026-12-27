@@ -2579,7 +2579,7 @@ impl Engine {
                     }
                 }
             }
-            if start_err.is_none() {
+            if start_err.is_none() && ctx.mode == ModeId::Twin {
                 // Before the login that would push the stage account's own input settings into
                 // the shared HID driver.
                 if let Err(err) = self.mirror_input_settings(&op_id, &run_id) {
@@ -6380,11 +6380,15 @@ impl Engine {
                 Phase::SessionStart,
                 format!("helper mirror-input-settings failed: {}", result.detail),
             )),
-            Err(err) => Err(map_cleanup_step_error(
-                "mirror_input",
-                ErrorCode::HostHelperUnavailable,
-                err,
-            )),
+            Err(err) => {
+                let mut mapped = error(
+                    ErrorCode::HostHelperUnavailable,
+                    Phase::SessionStart,
+                    format!("helper mirror-input-settings failed: {}", err.message),
+                );
+                mapped.details = json!({"step": "mirror_input", "cause": err.code.as_str()});
+                Err(mapped)
+            }
         }
     }
 
@@ -6623,8 +6627,10 @@ impl Engine {
             }
             self.lifecycle_phase(&journal, &request.op_id, "prepare", now_unix)?;
             self.platform.mode.prepare(&ctx)?;
-            self.lifecycle_phase(&journal, &request.op_id, "mirror_input", now_unix)?;
-            self.mirror_input_settings(&request.op_id, &request.op_id)?;
+            if request.mode == ModeId::Twin {
+                self.lifecycle_phase(&journal, &request.op_id, "mirror_input", now_unix)?;
+                self.mirror_input_settings(&request.op_id, &request.op_id)?;
+            }
             self.lifecycle_phase(&journal, &request.op_id, "session", now_unix)?;
             let binding = self.platform.mode.acquire_session(
                 &ctx,
