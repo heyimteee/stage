@@ -720,6 +720,285 @@ pub fn lstat_identity(path: &Path) -> Result<(u32, u32, bool), StageError> {
     ))
 }
 
+fn validate_single_component(name: &str, what: &str) -> Result<(), StageError> {
+    if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\0') {
+        return Err(poly_error(what, format!("invalid path component '{name}'")));
+    }
+    Ok(())
+}
+
+fn verify_owned_dir_fd(fd: &OwnedFd, expected_uid: u32, display: &Path) -> Result<(), StageError> {
+    let stat = fstat(fd).map_err(|error| fs_error(format!("stat {}", display.display()), error))?;
+    let kind = SFlag::from_bits_truncate(stat.st_mode & SFlag::S_IFMT.bits());
+    if kind != SFlag::S_IFDIR || stat.st_uid != expected_uid {
+        return Err(poly_error(
+            "verify owned directory",
+            format!(
+                "'{}' must be a real directory owned by uid {expected_uid} (found uid {})",
+                display.display(),
+                stat.st_uid
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Open `base` and each subdirectory in `subdirs` without following symlinks, verifying every
+/// directory (starting at `base`) is a real directory owned by `uid`. Missing subdirectories are
+/// created exclusively with `mkdirat`, owned by `uid:gid`, and given `mode`.
+pub fn open_owned_dir_nofollow(
+    base: &Path,
+    subdirs: &[&str],
+    uid: u32,
+    gid: u32,
+    mode: u32,
+) -> Result<OwnedFd, StageError> {
+    let mut current = open_dir_path_nofollow(base)?;
+    verify_owned_dir_fd(&current, uid, base)?;
+    let mut walked = base.to_path_buf();
+    let dir_mode = mode_bits(mode)?;
+    for sub in subdirs {
+        validate_single_component(sub, "open owned directory")?;
+        walked.push(sub);
+        let child = match openat(&current, Path::new(sub), open_flags_dir(), Mode::empty()) {
+            Ok(fd) => {
+                verify_owned_dir_fd(&fd, uid, &walked)?;
+                fd
+            }
+            Err(Errno::ENOENT) => {
+                let created = crate::store::create_private_dir_exclusive_at(
+                    &current,
+                    OsStr::new(sub),
+                    &walked,
+                )?;
+                let fd = openat(&current, Path::new(sub), open_flags_dir(), Mode::empty())
+                    .map_err(|error| {
+                        poly_error(
+                            "open newly created directory without symlinks",
+                            format!("{}: {error}", walked.display()),
+                        )
+                    })?;
+                if !created {
+                    verify_owned_dir_fd(&fd, uid, &walked)?;
+                    fd
+                } else {
+                    let stat = fstat(&fd)
+                        .map_err(|error| fs_error(format!("stat {}", walked.display()), error))?;
+                    let kind = SFlag::from_bits_truncate(stat.st_mode & SFlag::S_IFMT.bits());
+                    if kind != SFlag::S_IFDIR {
+                        return Err(poly_error(
+                            "verify newly created directory",
+                            format!("'{}' is not a real directory", walked.display()),
+                        ));
+                    }
+                    nix::unistd::fchown(&fd, Some(Uid::from_raw(uid)), Some(Gid::from_raw(gid)))
+                        .map_err(|error| fs_error(format!("fchown {}", walked.display()), error))?;
+                    fchmod(&fd, dir_mode)
+                        .map_err(|error| fs_error(format!("fchmod {}", walked.display()), error))?;
+                    fd
+                }
+            }
+            Err(error) => {
+                return Err(poly_error(
+                    "open owned subdirectory without symlinks",
+                    format!("{}: {error}", walked.display()),
+                ))
+            }
+        };
+        current = child;
+    }
+    Ok(current)
+}
+
+/// Read a regular, non-hardlinked file owned by `expected_uid` relative to a verified directory
+/// descriptor without following symlinks. Returns `Ok(None)` if absent.
+pub fn read_regular_file_at_nofollow(
+    dir_fd: &OwnedFd,
+    name: &str,
+    expected_uid: u32,
+    max_bytes: usize,
+) -> Result<Option<Vec<u8>>, StageError> {
+    use std::io::Read as _;
+    validate_single_component(name, "read regular file without symlinks")?;
+    let fd = match openat(
+        dir_fd,
+        Path::new(name),
+        OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(Errno::ENOENT) => return Ok(None),
+        Err(error) => {
+            return Err(poly_error(
+                "open regular file without symlinks",
+                format!("{name}: {error}"),
+            ))
+        }
+    };
+    let stat = fstat(&fd).map_err(|error| fs_error(format!("stat {name}"), error))?;
+    let kind = SFlag::from_bits_truncate(stat.st_mode & SFlag::S_IFMT.bits());
+    if kind != SFlag::S_IFREG || stat.st_nlink != 1 || stat.st_uid != expected_uid {
+        return Err(poly_error(
+            "verify regular file",
+            format!(
+                "'{name}' must be a regular, single-linked file owned by uid {expected_uid} (found uid {}, nlink {})",
+                stat.st_uid, stat.st_nlink
+            ),
+        ));
+    }
+    let file = std::fs::File::from(fd);
+    let mut bytes = Vec::new();
+    let limit = u64::try_from(max_bytes)
+        .map_err(|_| fs_error("read regular file", "max_bytes conversion failed"))?
+        .saturating_add(1);
+    file.take(limit)
+        .read_to_end(&mut bytes)
+        .map_err(|error| fs_error(format!("read {name}"), error))?;
+    if bytes.len() > max_bytes {
+        return Err(poly_error(
+            "read regular file",
+            format!("'{name}' exceeds maximum size of {max_bytes} bytes"),
+        ));
+    }
+    Ok(Some(bytes))
+}
+
+/// Atomically write `bytes` into `dir_fd/name` using an exclusive `O_NOFOLLOW` temp file,
+/// `fchown(uid, gid)`, `fchmod(mode)`, `sync_all`, `renameat`, and parent dir `fsync`.
+pub fn write_atomic_regular_file_at_nofollow(
+    dir_fd: &OwnedFd,
+    name: &str,
+    bytes: &[u8],
+    uid: u32,
+    gid: u32,
+    mode: u32,
+) -> Result<(), StageError> {
+    use std::io::Write as _;
+    validate_single_component(name, "write atomic regular file")?;
+    let file_mode = mode_bits(mode)?;
+    let pid = std::process::id();
+    let mut attempt: u32 = 0;
+    let (tmp_name, tmp_fd) = loop {
+        let candidate = format!(".stage-tmp.{name}.{pid}.{attempt}");
+        match openat(
+            dir_fd,
+            Path::new(&candidate),
+            OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+            mode_bits(0o600)?,
+        ) {
+            Ok(fd) => break (candidate, fd),
+            Err(Errno::EEXIST) if attempt < 64 => attempt = attempt.saturating_add(1),
+            Err(error) => return Err(fs_error(format!("create temp file for {name}"), error)),
+        }
+    };
+    let mut file = std::fs::File::from(tmp_fd);
+    let write_result = (|| -> Result<(), StageError> {
+        file.write_all(bytes)
+            .map_err(|error| fs_error(format!("write temp file for {name}"), error))?;
+        nix::unistd::fchown(&file, Some(Uid::from_raw(uid)), Some(Gid::from_raw(gid)))
+            .map_err(|error| fs_error(format!("fchown temp file for {name}"), error))?;
+        fchmod(&file, file_mode)
+            .map_err(|error| fs_error(format!("fchmod temp file for {name}"), error))?;
+        file.sync_all()
+            .map_err(|error| fs_error(format!("fsync temp file for {name}"), error))?;
+        Ok(())
+    })();
+    drop(file);
+    if let Err(error) = write_result {
+        stage_core::error::best_effort(
+            unlinkat(dir_fd, Path::new(&tmp_name), UnlinkatFlags::NoRemoveDir),
+            "secure_fs.unlink_temp_after_write_error",
+        );
+        return Err(error);
+    }
+    if let Err(error) = renameat(dir_fd, Path::new(&tmp_name), dir_fd, Path::new(name)) {
+        stage_core::error::best_effort(
+            unlinkat(dir_fd, Path::new(&tmp_name), UnlinkatFlags::NoRemoveDir),
+            "secure_fs.unlink_temp_after_rename_error",
+        );
+        return Err(fs_error(format!("rename temp file to {name}"), error));
+    }
+    nix::unistd::fsync(dir_fd)
+        .map_err(|error| fs_error(format!("fsync parent of {name}"), error))?;
+    Ok(())
+}
+
+/// Verify `<home>/<rel_file>` resolves through no symlinks, with `<home>` and every parent
+/// directory real and owned by `expected_uid`, and the target file (if present) a regular,
+/// single-linked file owned by `expected_uid`.
+pub fn verify_stage_file_nofollow(
+    home: &Path,
+    rel_file: &Path,
+    expected_uid: u32,
+) -> Result<(), StageError> {
+    let file_name = rel_file
+        .file_name()
+        .and_then(OsStr::to_str)
+        .ok_or_else(|| {
+            poly_error(
+                "verify stage file without symlinks",
+                format!("'{}' has no valid file name", rel_file.display()),
+            )
+        })?;
+    validate_single_component(file_name, "verify stage file without symlinks")?;
+    let mut current = open_dir_path_nofollow(home)?;
+    verify_owned_dir_fd(&current, expected_uid, home)?;
+    let mut walked = home.to_path_buf();
+    if let Some(parent) = rel_file.parent() {
+        for component in parent.components() {
+            match component {
+                Component::Normal(name) => {
+                    let name_str = name.to_str().ok_or_else(|| {
+                        poly_error(
+                            "verify stage file without symlinks",
+                            format!("non-UTF-8 component in '{}'", rel_file.display()),
+                        )
+                    })?;
+                    validate_single_component(name_str, "verify stage file without symlinks")?;
+                    walked.push(name);
+                    current = openat(&current, Path::new(name), open_flags_dir(), Mode::empty())
+                        .map_err(|error| {
+                            poly_error(
+                                "open stage directory without symlinks",
+                                format!("{}: {error}", walked.display()),
+                            )
+                        })?;
+                    verify_owned_dir_fd(&current, expected_uid, &walked)?;
+                }
+                other => {
+                    return Err(poly_error(
+                        "verify stage file without symlinks",
+                        format!("unexpected component {other:?} in '{}'", rel_file.display()),
+                    ))
+                }
+            }
+        }
+    }
+    walked.push(file_name);
+    match fstatat(&current, Path::new(file_name), AtFlags::AT_SYMLINK_NOFOLLOW) {
+        Ok(stat) => {
+            let kind = SFlag::from_bits_truncate(stat.st_mode & SFlag::S_IFMT.bits());
+            if kind != SFlag::S_IFREG || stat.st_nlink != 1 || stat.st_uid != expected_uid {
+                return Err(poly_error(
+                    "verify stage file",
+                    format!(
+                        "'{}' must be a regular, single-linked file owned by uid {expected_uid} (found uid {}, nlink {})",
+                        walked.display(),
+                        stat.st_uid,
+                        stat.st_nlink
+                    ),
+                ));
+            }
+            Ok(())
+        }
+        Err(Errno::ENOENT) => Ok(()),
+        Err(error) => Err(poly_error(
+            "stat stage file without symlinks",
+            format!("{}: {error}", walked.display()),
+        )),
+    }
+}
+
 #[cfg(test)]
 mod fresh_dir_race_tests {
     use super::*;

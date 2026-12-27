@@ -53,8 +53,9 @@ fn command_error(message: impl Into<String>) -> StageError {
 }
 
 impl SystemProcessRunner {
-    /// Run one shell-free argv after dropping the child to `uid:gid` (and clearing supplemental
-    /// groups) before exec. Used for helper actions touching stage-owned trees.
+    /// Run one shell-free argv after dropping the child to `uid:gid` before exec. Used for
+    /// helper actions touching stage-owned trees. Note: `CommandExt::gid`/`uid` does not call
+    /// `setgroups`; callers must not assume supplemental groups are cleared.
     pub fn run_as_uid(
         &self,
         argv: &[String],

@@ -782,6 +782,50 @@ impl stage_helper::HomeResetFs for FakeHomeResetFs {
         );
         Ok(())
     }
+
+    fn mirror_input_prefs(
+        &self,
+        home: &Path,
+        uid: u32,
+        gid: u32,
+        host_uuid: &str,
+        _prefs: &[stage_core::helper::InputPref],
+    ) -> anyhow::Result<()> {
+        self.record(
+            "mirror-input-prefs",
+            &[
+                String::from("--home"),
+                home.display().to_string(),
+                String::from("--uid"),
+                uid.to_string(),
+                String::from("--gid"),
+                gid.to_string(),
+                String::from("--host-uuid"),
+                host_uuid.to_owned(),
+            ],
+        );
+        Ok(())
+    }
+
+    fn verify_stage_file_nofollow(
+        &self,
+        home: &Path,
+        rel_file: &Path,
+        expected_uid: u32,
+    ) -> anyhow::Result<()> {
+        self.record(
+            "verify-stage-file-nofollow",
+            &[
+                String::from("--home"),
+                home.display().to_string(),
+                String::from("--file"),
+                rel_file.display().to_string(),
+                String::from("--uid"),
+                expected_uid.to_string(),
+            ],
+        );
+        Ok(())
+    }
 }
 
 fn test_config(root: &Path) -> HelperConfig {
@@ -2356,56 +2400,31 @@ fn seed_tcc_executor_drops_to_stage_uid_and_rejects_root_inner_program() {
     assert!(plan.ok, "{plan:?}");
     let plan = plan.plan.expect("plan");
     assert_eq!(plan.details, preview.details);
-    let response = {
-        let preview = stage_core::helper::preview_helper_op_with_context(
-            op.clone(),
-            1_000,
-            None,
-            None,
-            &config.state_dir,
-            None,
-        )
-        .expect("preview");
-        let approval_request =
-            stage_core::helper::HelperApprovalRequest::from_plan(&op, &preview, 1_000)
-                .expect("approval request");
-        let state_dir = config.state_dir.clone();
-        stage_platform::store::create_private_dir_checked(
-            &state_dir,
-            stage_platform::unix::current_uid().expect("test fixture"),
-        )
-        .expect("test fixture");
-        let mut store = stage_core::helper::HelperApprovalStore::default();
-        store
-            .records
-            .push(stage_core::helper::HelperApprovalRecord {
-                id: String::from("apr-tcc"),
-                op_digest: approval_request.digest.clone(),
-                policy_digest: stage_core::helper::helper_policy_digest(),
-                summary: approval_request.summary.clone(),
-                approved_by_uid: 1000,
-                created_at_unix: 900,
-                expires_at_unix: 2_000,
-                used_at_unix: None,
-            });
-        std::fs::write(
-            config.state_dir.join("helper-approvals.json"),
-            serde_json::to_string_pretty(&store).expect("test fixture"),
-        )
-        .expect("test fixture");
-        handle_channel_request(
-            request(HelperChannelAction::Execute { op: op.clone() }),
-            &config,
-            &host,
-            1_000,
-        )
-    };
-    assert!(response.ok, "{response:?}");
+    let fake_fs = FakeHomeResetFs::default();
+    let (outputs, _detail) = stage_helper::execute_channel_op_with_fs(
+        &host,
+        &op,
+        &plan,
+        &config.state_dir,
+        1_000,
+        &fake_fs,
+    )
+    .expect("execute tcc with verified fs");
+    assert_eq!(outputs.len(), 1);
     let recorded = events.lock().expect("test fixture").clone();
     assert!(
         recorded.iter().any(|event| event.starts_with("run-as-uid:502:")
             && event.contains("/usr/bin/sqlite3")),
         "sqlite3 must run through the stage-uid drop: {recorded:?}"
+    );
+    assert!(
+        fake_fs
+            .events
+            .lock()
+            .expect("test fixture")
+            .iter()
+            .any(|call| call.contains("verify-stage-file-nofollow") && call.contains("TCC.db")),
+        "TCC.db path must be verified no-follow before sqlite3 runs"
     );
 
     // A tampered action list naming a different executable is refused before spawn.
@@ -2419,10 +2438,17 @@ fn seed_tcc_executor_drops_to_stage_uid_and_rejects_root_inner_program() {
             argv[program_index] = String::from("/usr/bin/id");
         }
     }
-    let error = stage_helper::execute_channel_op(&host, &op, &tampered, &config.state_dir, 1_000)
-        .expect_err("tampered internal command must be refused");
+    let error = stage_helper::execute_channel_op_with_fs(
+        &host,
+        &op,
+        &tampered,
+        &config.state_dir,
+        1_000,
+        &fake_fs,
+    )
+    .expect_err("tampered internal command must be refused");
     assert!(
-        format!("{error:#}").contains("only allows /usr/bin/sqlite3"),
+        format!("{error:#}").contains("does not match the canonical validated plan"),
         "{error:#}"
     );
     cleanup(&root);
@@ -2826,6 +2852,26 @@ impl stage_helper::HomeResetFs for SimResetFs {
         Err(anyhow::anyhow!(
             "prepare golden home not part of home reset"
         ))
+    }
+
+    fn mirror_input_prefs(
+        &self,
+        _home: &Path,
+        _uid: u32,
+        _gid: u32,
+        _host_uuid: &str,
+        _prefs: &[stage_core::helper::InputPref],
+    ) -> anyhow::Result<()> {
+        Err(anyhow::anyhow!("mirror input prefs not part of home reset"))
+    }
+
+    fn verify_stage_file_nofollow(
+        &self,
+        _home: &Path,
+        _rel_file: &Path,
+        _expected_uid: u32,
+    ) -> anyhow::Result<()> {
+        Err(anyhow::anyhow!("verify stage file not part of home reset"))
     }
 }
 

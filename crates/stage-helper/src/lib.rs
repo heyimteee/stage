@@ -708,38 +708,29 @@ fn write_baseline(path: &Path, record: &HelperBaselineRecord) -> Result<()> {
     Ok(())
 }
 
-/// Per-operation allowlist for `run-as-uid` helper commands: each op may run only its own exact
-/// program shape as its own validated stage uid/account.
+/// Per-operation allowlist for `run-as-uid` helper commands: only `SeedTccApproval` uses
+/// `run-as-uid`, and only for `/usr/bin/sqlite3` as its own validated stage uid and group `staff`.
 #[derive(Debug, Clone, Copy)]
-enum RunAsUidPolicy<'a> {
+enum RunAsUidPolicy {
     None,
     SeedTcc { uid: u32 },
-    MirrorInput { account: &'a str, uid: u32 },
 }
 
-impl<'a> RunAsUidPolicy<'a> {
-    fn for_op(op: &'a HelperOp) -> Self {
+impl RunAsUidPolicy {
+    fn for_op(op: &HelperOp) -> Self {
         match op {
             HelperOp::SeedTccApproval { uid, .. } => Self::SeedTcc { uid: *uid },
-            HelperOp::MirrorInputSettings { account, uid, .. } => {
-                Self::MirrorInput { account, uid: *uid }
-            }
             _ => Self::None,
         }
     }
 
-    fn allows(self, uid: u32, inner: &[String]) -> bool {
+    fn allows(self, uid: u32, group: &str, inner: &[String]) -> bool {
         match self {
             Self::None => false,
             Self::SeedTcc { uid: expected_uid } => {
-                uid == expected_uid && inner.first().map(String::as_str) == Some("/usr/bin/sqlite3")
-            }
-            Self::MirrorInput {
-                account,
-                uid: expected_uid,
-            } => {
                 uid == expected_uid
-                    && stage_core::helper::validate_mirror_run_as_uid_argv(account, inner)
+                    && group == "staff"
+                    && inner.first().map(String::as_str) == Some("/usr/bin/sqlite3")
             }
         }
     }
@@ -748,7 +739,7 @@ impl<'a> RunAsUidPolicy<'a> {
 fn execute_run_as_uid_action(
     host: &dyn HelperHost,
     argv: &[String],
-    policy: RunAsUidPolicy<'_>,
+    policy: RunAsUidPolicy,
 ) -> Result<CommandOutput> {
     if argv.len() < 9 || argv[2] != "--uid" || argv[4] != "--group" || argv[6] != "--" {
         return Err(refusal(format!(
@@ -764,15 +755,17 @@ fn execute_run_as_uid_action(
         )));
     }
     let group = &argv[5];
+    if group != "staff" {
+        return Err(refusal(format!(
+            "run-as-uid helper action only allows group 'staff', got '{group}'"
+        )));
+    }
     let gid = stage_platform::unix::group_gid(group).map_err(stage_failure)?;
     let inner = &argv[7..];
-    if !policy.allows(uid, inner) {
+    if !policy.allows(uid, group, inner) {
         let message = match policy {
             RunAsUidPolicy::SeedTcc { .. } => format!(
                 "run-as-uid helper action only allows /usr/bin/sqlite3 for expected stage uid, got {inner:?}"
-            ),
-            RunAsUidPolicy::MirrorInput { account, .. } => format!(
-                "run-as-uid helper action only allows allowlisted preference reads/writes for '{account}' (uid {uid}), got {inner:?}"
             ),
             RunAsUidPolicy::None => {
                 format!("run-as-uid helper action is not allowed for this operation: {inner:?}")
@@ -787,7 +780,7 @@ fn execute_run_as_uid_action(
 fn execute_commands(
     host: &dyn HelperHost,
     commands: &[Vec<String>],
-    policy: RunAsUidPolicy<'_>,
+    policy: RunAsUidPolicy,
 ) -> Result<Vec<String>> {
     ensure_shell_free(commands)?;
     let mut outputs = Vec::new();
@@ -953,51 +946,230 @@ fn ensure_shell_free(commands: &[Vec<String>]) -> Result<()> {
     Ok(())
 }
 
-/// Compare each `defaults read` read-back with the value written. Outputs are in plan order:
-/// `mkdir`, one write per pref, one read per pref.
-fn validate_mirror_readback(
-    prefs: &[stage_core::helper::InputPref],
-    outputs: &[String],
-) -> Result<()> {
+const MAX_PREF_PLIST_BYTES: usize = 4 * 1024 * 1024;
+
+fn input_value_to_plist(value: &stage_core::helper::InputValue) -> Result<plist::Value> {
     use stage_core::helper::InputValue;
-    if outputs.len() != 1 + prefs.len() * 2 {
-        return Err(failure(
-            ErrorCode::HostCommandFailed,
-            format!(
-                "input mirror produced {} outputs, expected {}",
-                outputs.len(),
-                1 + prefs.len() * 2
-            ),
-        ));
+    match value {
+        InputValue::Bool(flag) => Ok(plist::Value::Boolean(*flag)),
+        InputValue::Int(number) => Ok(plist::Value::Integer((*number).into())),
+        InputValue::Real(text) => {
+            let parsed = text.parse::<f64>().map_err(|error| {
+                refusal(format!("invalid real preference value {text:?}: {error}"))
+            })?;
+            if !parsed.is_finite() {
+                return Err(refusal(format!(
+                    "non-finite real preference value {text:?}"
+                )));
+            }
+            Ok(plist::Value::Real(parsed))
+        }
     }
-    for (pref, read) in prefs.iter().zip(&outputs[1 + prefs.len()..]) {
-        let read = read.trim();
-        let matches = match &pref.value {
-            InputValue::Bool(flag) => read == if *flag { "1" } else { "0" },
-            InputValue::Int(number) => read.parse::<i64>().is_ok_and(|value| value == *number),
-            InputValue::Real(text) => match (read.parse::<f64>(), text.parse::<f64>()) {
-                (Ok(got), Ok(want)) if got.is_finite() && want.is_finite() => {
-                    (got - want).abs() < 1e-6
-                }
-                _ => false,
-            },
-        };
-        if !matches {
+}
+
+fn plist_values_match(want: &stage_core::helper::InputValue, got: &plist::Value) -> bool {
+    use stage_core::helper::InputValue;
+    match (want, got) {
+        (InputValue::Bool(a), plist::Value::Boolean(b)) => a == b,
+        (InputValue::Int(a), plist::Value::Integer(b)) => b.as_signed() == Some(*a),
+        (InputValue::Real(text), plist::Value::Real(b)) => text
+            .parse::<f64>()
+            .is_ok_and(|a| a.is_finite() && b.is_finite() && (a - b).abs() == 0.0),
+        _ => false,
+    }
+}
+
+fn encode_plist_dict(dict: &plist::Dictionary) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    plist::Value::Dictionary(dict.clone())
+        .to_writer_xml(&mut bytes)
+        .map_err(|error| {
+            failure(
+                ErrorCode::HostIoError,
+                format!("encode mirrored preferences plist: {error}"),
+            )
+        })?;
+    Ok(bytes)
+}
+
+fn decode_plist_dict(bytes: &[u8], file_name: &str) -> Result<plist::Dictionary> {
+    let value = plist::Value::from_reader_xml(bytes).map_err(|error| {
+        failure(
+            ErrorCode::HostIoError,
+            format!("parse existing preferences plist '{file_name}': {error}"),
+        )
+    })?;
+    value.into_dictionary().ok_or_else(|| {
+        failure(
+            ErrorCode::HostIoError,
+            format!("existing preferences plist '{file_name}' is not a dictionary"),
+        )
+    })
+}
+
+/// Apply mirrored input preferences under `home/Library/Preferences` using FD-anchored,
+/// no-follow atomic writes owned by `uid:gid` (mode `0600`) with exact read-back verification.
+pub fn mirror_input_prefs_to_home(
+    home: &Path,
+    uid: u32,
+    gid: u32,
+    host_uuid: &str,
+    prefs: &[stage_core::helper::InputPref],
+) -> Result<()> {
+    use stage_core::helper::{valid_host_uuid, InputTarget};
+    use stage_platform::secure_fs::{
+        open_owned_dir_nofollow, read_regular_file_at_nofollow,
+        write_atomic_regular_file_at_nofollow,
+    };
+    use std::collections::BTreeMap;
+
+    if !valid_host_uuid(host_uuid) {
+        return Err(refusal(format!("invalid host uuid {host_uuid:?}")));
+    }
+    let mut domains: BTreeMap<String, Vec<&stage_core::helper::InputPref>> = BTreeMap::new();
+    let mut global = Vec::new();
+    let mut global_by_host = Vec::new();
+    for pref in prefs {
+        match &pref.target {
+            InputTarget::Domain(domain) => domains.entry(domain.clone()).or_default().push(pref),
+            InputTarget::Global => global.push(pref),
+            InputTarget::GlobalByHost => global_by_host.push(pref),
+        }
+    }
+    if domains.is_empty() && global.is_empty() && global_by_host.is_empty() {
+        return Ok(());
+    }
+    let prefs_fd = open_owned_dir_nofollow(home, &["Library", "Preferences"], uid, gid, 0o700)
+        .map_err(stage_failure)?;
+
+    // Whole domain files replace stale keys from prior stage settings.
+    for (domain, entries) in &domains {
+        if !stage_core::helper::INPUT_DOMAINS.contains(&domain.as_str()) {
+            return Err(refusal(format!("input domain {domain:?} is not mirrored")));
+        }
+        let file_name = format!("{domain}.plist");
+        let mut dict = plist::Dictionary::new();
+        for pref in entries {
+            dict.insert(pref.key.clone(), input_value_to_plist(&pref.value)?);
+        }
+        let encoded = encode_plist_dict(&dict)?;
+        write_atomic_regular_file_at_nofollow(&prefs_fd, &file_name, &encoded, uid, gid, 0o600)
+            .map_err(stage_failure)?;
+        let read_back =
+            read_regular_file_at_nofollow(&prefs_fd, &file_name, uid, MAX_PREF_PLIST_BYTES)
+                .map_err(stage_failure)?
+                .ok_or_else(|| {
+                    failure(
+                        ErrorCode::HostCommandFailed,
+                        format!("mirrored domain plist '{file_name}' missing after write"),
+                    )
+                })?;
+        let parsed = decode_plist_dict(&read_back, &file_name)?;
+        if parsed.len() != entries.len() {
             return Err(failure(
                 ErrorCode::HostCommandFailed,
                 format!(
-                    "input preference {} read back as {read:?}, not the mirrored value",
-                    pref.key
+                    "mirrored domain plist '{file_name}' has {} keys, expected {}",
+                    parsed.len(),
+                    entries.len()
                 ),
             ));
         }
+        for pref in entries {
+            let matches = parsed
+                .get(&pref.key)
+                .is_some_and(|value| plist_values_match(&pref.value, value));
+            if !matches {
+                return Err(failure(
+                    ErrorCode::HostCommandFailed,
+                    format!(
+                        "input preference {} in '{file_name}' did not match mirrored value on read-back",
+                        pref.key
+                    ),
+                ));
+            }
+        }
+    }
+
+    let merge_and_verify = |dir_fd: &std::os::fd::OwnedFd,
+                            file_name: &str,
+                            entries: &[&stage_core::helper::InputPref]|
+     -> Result<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let mut dict =
+            match read_regular_file_at_nofollow(dir_fd, file_name, uid, MAX_PREF_PLIST_BYTES)
+                .map_err(stage_failure)?
+            {
+                Some(existing) => decode_plist_dict(&existing, file_name)?,
+                None => plist::Dictionary::new(),
+            };
+        for pref in entries {
+            if !stage_core::helper::INPUT_GLOBAL_KEYS.contains(&pref.key.as_str()) {
+                return Err(refusal(format!(
+                    "global input key {:?} is not mirrored",
+                    pref.key
+                )));
+            }
+            dict.insert(pref.key.clone(), input_value_to_plist(&pref.value)?);
+        }
+        let encoded = encode_plist_dict(&dict)?;
+        write_atomic_regular_file_at_nofollow(dir_fd, file_name, &encoded, uid, gid, 0o600)
+            .map_err(stage_failure)?;
+        let read_back = read_regular_file_at_nofollow(dir_fd, file_name, uid, MAX_PREF_PLIST_BYTES)
+            .map_err(stage_failure)?
+            .ok_or_else(|| {
+                failure(
+                    ErrorCode::HostCommandFailed,
+                    format!("mirrored plist '{file_name}' missing after write"),
+                )
+            })?;
+        let parsed = decode_plist_dict(&read_back, file_name)?;
+        for pref in entries {
+            let matches = parsed
+                .get(&pref.key)
+                .is_some_and(|value| plist_values_match(&pref.value, value));
+            if !matches {
+                return Err(failure(
+                    ErrorCode::HostCommandFailed,
+                    format!(
+                        "input preference {} in '{file_name}' did not match mirrored value on read-back",
+                        pref.key
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    };
+
+    merge_and_verify(&prefs_fd, ".GlobalPreferences.plist", &global)?;
+    if !global_by_host.is_empty() {
+        let by_host_fd =
+            open_owned_dir_nofollow(home, &["Library", "Preferences", "ByHost"], uid, gid, 0o700)
+                .map_err(stage_failure)?;
+        merge_and_verify(
+            &by_host_fd,
+            &format!(".GlobalPreferences.{host_uuid}.plist"),
+            &global_by_host,
+        )?;
     }
     Ok(())
 }
 
 pub fn validate_execution(op: &HelperOp, outputs: &[String]) -> Result<()> {
     match op {
-        HelperOp::MirrorInputSettings { prefs, .. } => validate_mirror_readback(prefs, outputs)?,
+        HelperOp::MirrorInputSettings { .. } => {
+            if outputs.len() != 2 {
+                return Err(failure(
+                    ErrorCode::HostCommandFailed,
+                    format!(
+                        "input mirror produced {} outputs, expected 2",
+                        outputs.len()
+                    ),
+                ));
+            }
+        }
         HelperOp::VerifyStageAccount { account, uid } => {
             let reported_uid_raw = outputs.first().map(String::as_str).unwrap_or("");
             let reported_uid = parse_id_uid_text(reported_uid_raw).map_err(|error| {
@@ -1138,6 +1310,20 @@ macro_rules! home_reset_fs_trait {
                 mode: u32,
                 profile_hash: &str,
             ) -> Result<()>;
+            fn mirror_input_prefs(
+                &self,
+                home: &Path,
+                uid: u32,
+                gid: u32,
+                host_uuid: &str,
+                prefs: &[stage_core::helper::InputPref],
+            ) -> Result<()>;
+            fn verify_stage_file_nofollow(
+                &self,
+                home: &Path,
+                rel_file: &Path,
+                expected_uid: u32,
+            ) -> Result<()>;
         }
     };
 }
@@ -1201,6 +1387,27 @@ impl HomeResetFs for SystemHomeResetFs {
         profile_hash: &str,
     ) -> Result<()> {
         stage_platform::secure_fs::prepare_golden_home(home, uid, gid, mode, profile_hash)
+            .map_err(stage_failure)
+    }
+
+    fn mirror_input_prefs(
+        &self,
+        home: &Path,
+        uid: u32,
+        gid: u32,
+        host_uuid: &str,
+        prefs: &[stage_core::helper::InputPref],
+    ) -> Result<()> {
+        mirror_input_prefs_to_home(home, uid, gid, host_uuid, prefs)
+    }
+
+    fn verify_stage_file_nofollow(
+        &self,
+        home: &Path,
+        rel_file: &Path,
+        expected_uid: u32,
+    ) -> Result<()> {
+        stage_platform::secure_fs::verify_stage_file_nofollow(home, rel_file, expected_uid)
             .map_err(stage_failure)
     }
 }
@@ -1469,6 +1676,41 @@ fn execute_channel_op_inner(
     execute_channel_op_locked(host, op, plan, state_dir, now_unix, fs)
 }
 
+fn execute_mirror_input(
+    host: &dyn HelperHost,
+    op: &HelperOp,
+    plan: &HelperPlan,
+    state_dir: &Path,
+    fs: &dyn HomeResetFs,
+) -> Result<Vec<String>> {
+    let expected = helper_actions_with_context(op, None, state_dir, None)?;
+    if plan.details.commands != expected.commands {
+        return Err(refusal(
+            "input mirror plan action list does not match the canonical validated plan",
+        ));
+    }
+    let HelperOp::MirrorInputSettings {
+        account,
+        uid,
+        host_uuid,
+        prefs,
+    } = op
+    else {
+        return Err(refusal("expected MirrorInputSettings operation"));
+    };
+    let gid = stage_platform::unix::group_gid("staff").map_err(stage_failure)?;
+    verify_session_logged_out(host, *uid, account)?;
+    let home = stage_core::helper::stage_account_home(account);
+    fs.mirror_input_prefs(&home, *uid, gid, host_uuid, prefs)?;
+    Ok(vec![
+        format!("verified session logged out for uid {uid}"),
+        format!(
+            "mirrored {} console input preference(s) into {account} (uid {uid})",
+            prefs.len()
+        ),
+    ])
+}
+
 /// The executor body; the caller already holds the account lifecycle lock for `op`.
 fn execute_channel_op_locked(
     host: &dyn HelperHost,
@@ -1494,6 +1736,24 @@ fn execute_channel_op_locked(
         let outputs = execute_seed_golden_home(host, op, plan, state_dir, fs)?;
         validate_execution(op, &outputs)?;
         return Ok((outputs, plan.summary.clone()));
+    }
+    if matches!(op, HelperOp::MirrorInputSettings { .. }) {
+        let outputs = execute_mirror_input(host, op, plan, state_dir, fs)?;
+        validate_execution(op, &outputs)?;
+        return Ok((outputs, plan.summary.clone()));
+    }
+    let expected = helper_actions_with_context(op, None, state_dir, None)?;
+    if plan.details.commands != expected.commands {
+        return Err(refusal(
+            "helper plan action list does not match the canonical validated plan",
+        ));
+    }
+    if let HelperOp::SeedTccApproval { account, uid, .. } = op {
+        fs.verify_stage_file_nofollow(
+            &stage_core::helper::stage_account_home(account),
+            Path::new("Library/Application Support/com.apple.TCC/TCC.db"),
+            *uid,
+        )?;
     }
     let commands = &plan.details.commands;
     ensure_shell_free(commands)?;
@@ -2110,189 +2370,142 @@ mod input_mirror_tests {
     }
 
     #[test]
-    fn run_as_uid_allows_only_stage_preference_writes_and_reads() {
-        let home = stage_core::helper::stage_account_home("stageaccount");
-        let other_home = stage_core::helper::stage_account_home("otheraccount");
-        let prefs = home.join("Library/Preferences");
-        let prefs_str = prefs.to_string_lossy();
-        let other_prefs = other_home.join("Library/Preferences");
-        let uuid = "11111111-2222-3333-4444-555555555555";
-        let mirror = RunAsUidPolicy::MirrorInput {
-            account: "stageaccount",
-            uid: 502,
-        };
+    fn run_as_uid_allows_only_seed_tcc_sqlite3_as_staff_and_expected_uid() {
         let tcc = RunAsUidPolicy::SeedTcc { uid: 502 };
         let sqlite = argv(&["/usr/bin/sqlite3", "db", "sql"]);
-        let mkdir_by_host = argv(&["/bin/mkdir", "-p", &format!("{prefs_str}/ByHost")]);
-        let write_domain = argv(&[
-            "/usr/bin/defaults",
-            "write",
-            &format!("{prefs_str}/com.apple.AppleMultitouchTrackpad"),
-            "Clicking",
-            "-bool",
-            "true",
-        ]);
-        let read_global = argv(&[
-            "/usr/bin/defaults",
-            "read",
-            &format!("{prefs_str}/.GlobalPreferences"),
-            "KeyRepeat",
-        ]);
-        let write_by_host = argv(&[
-            "/usr/bin/defaults",
-            "write",
-            &format!("{prefs_str}/ByHost/.GlobalPreferences.{uuid}"),
-            "com.apple.trackpad.scaling",
-            "-float",
-            "1.5",
-        ]);
-        assert!(tcc.allows(502, &sqlite));
-        assert!(!tcc.allows(503, &sqlite));
-        assert!(!tcc.allows(502, &mkdir_by_host));
-        assert!(!tcc.allows(502, &write_domain));
-        assert!(!RunAsUidPolicy::None.allows(502, &sqlite));
-        assert!(!RunAsUidPolicy::None.allows(502, &write_domain));
-        assert!(!mirror.allows(502, &sqlite));
-        assert!(!mirror.allows(503, &write_domain));
-        assert!(mirror.allows(502, &mkdir_by_host));
-        assert!(mirror.allows(502, &write_domain));
-        assert!(mirror.allows(502, &read_global));
-        assert!(mirror.allows(502, &write_by_host));
-        for refused in [
-            argv(&["/bin/mkdir", "-p", &format!("{prefs_str}/../../x")]),
-            argv(&["/bin/mkdir", "-p", &format!("{prefs_str}/other")]),
-            argv(&[
-                "/bin/mkdir",
-                "-p",
-                &home.join("Documents").to_string_lossy(),
-            ]),
-            argv(&["/bin/mkdir", "-p", "/etc/x"]),
-            argv(&["/bin/mkdir", "-p", "Library/Preferences"]),
-            argv(&[
-                "/usr/bin/defaults",
-                "delete",
-                &format!("{prefs_str}/com.apple.AppleMultitouchTrackpad"),
-                "Clicking",
-            ]),
-            argv(&[
-                "/usr/bin/defaults",
-                "write",
-                &format!("{prefs_str}/com.apple.AppleMultitouchTrackpad"),
-                "Clicking",
-            ]),
-            argv(&[
-                "/usr/bin/defaults",
-                "write",
-                &format!(
-                    "{}/com.apple.AppleMultitouchTrackpad",
-                    other_prefs.to_string_lossy()
-                ),
-                "Clicking",
-                "-bool",
-                "true",
-            ]),
-            argv(&[
-                "/usr/bin/defaults",
-                "write",
-                &format!("{prefs_str}/com.apple.dock"),
-                "Clicking",
-                "-bool",
-                "true",
-            ]),
-            argv(&[
-                "/usr/bin/defaults",
-                "write",
-                &format!("{prefs_str}/.GlobalPreferences"),
-                "AppleLanguages",
-                "-int",
-                "1",
-            ]),
-            argv(&[
-                "/usr/bin/defaults",
-                "write",
-                &format!("{prefs_str}/com.apple.AppleMultitouchTrackpad"),
-                "-flag",
-                "-bool",
-                "true",
-            ]),
-            argv(&[
-                "/usr/bin/defaults",
-                "write",
-                &format!("{prefs_str}/com.apple.AppleMultitouchTrackpad"),
-                "Clicking",
-                "-string",
-                "anything",
-            ]),
-            argv(&[
-                "/usr/bin/defaults",
-                "write",
-                &format!("{prefs_str}/com.apple.AppleMultitouchTrackpad"),
-                "Clicking",
-                "-float",
-                "nan",
-            ]),
-            argv(&[
-                "/usr/bin/defaults",
-                "write",
-                &format!("{prefs_str}/ByHost/.GlobalPreferences.not-a-uuid"),
-                "KeyRepeat",
-                "-int",
-                "2",
-            ]),
-            argv(&["/usr/bin/defaults", "write", "/etc/x", "k", "-int", "1"]),
-            argv(&[
-                "/usr/bin/defaults",
-                "write",
-                &format!("{prefs_str}//com.apple.AppleMultitouchTrackpad"),
-                "Clicking",
-                "-int",
-                "1",
-            ]),
-            argv(&["/bin/rm", "-rf", &format!("{prefs_str}/x")]),
-            argv(&["/bin/sh", "-c", "id"]),
-        ] {
-            assert!(!mirror.allows(502, &refused), "{refused:?}");
-        }
-    }
-
-    fn pref(key: &str, value: InputValue) -> InputPref {
-        InputPref {
-            target: InputTarget::Global,
-            key: key.to_owned(),
-            value,
-        }
+        let defaults = argv(&["/usr/bin/defaults", "write", "x", "k", "-bool", "true"]);
+        let mkdir = argv(&["/bin/mkdir", "-p", "x"]);
+        assert!(tcc.allows(502, "staff", &sqlite));
+        assert!(!tcc.allows(503, "staff", &sqlite));
+        assert!(!tcc.allows(502, "wheel", &sqlite));
+        assert!(!tcc.allows(502, "staff", &defaults));
+        assert!(!tcc.allows(502, "staff", &mkdir));
+        assert!(!RunAsUidPolicy::None.allows(502, "staff", &sqlite));
     }
 
     #[test]
-    fn mirror_readback_must_match_every_written_value() {
-        let prefs = vec![
-            pref("KeyRepeat", InputValue::Int(2)),
-            pref("com.apple.mouse.tapBehavior", InputValue::Bool(true)),
-            pref(
-                "com.apple.trackpad.scaling",
-                InputValue::Real(String::from("0.5")),
-            ),
-        ];
-        let out = |reads: [&str; 3]| -> Vec<String> {
-            let mut outputs = vec![String::new(); 4];
-            outputs.extend(reads.iter().map(|read| format!("{read}\n")));
-            outputs
+    fn mirror_input_prefs_replaces_domains_merges_globals_and_refuses_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let root = stage_test_support::short_temp_root().expect("temp root");
+        let home = root.path();
+        let uid = stage_platform::unix::current_uid().expect("uid");
+        let gid = {
+            use std::os::unix::fs::MetadataExt as _;
+            std::fs::symlink_metadata(home).expect("home meta").gid()
         };
-        assert!(validate_mirror_readback(&prefs, &out(["2", "1", "0.50"])).is_ok());
-        for bad in [
-            ["3", "1", "0.5"],
-            ["2", "0", "0.5"],
-            ["2", "1", "0.6"],
-            ["2", "1", "x"],
-        ] {
-            assert!(
-                validate_mirror_readback(&prefs, &out(bad)).is_err(),
-                "{bad:?}"
-            );
-        }
+        let uuid = "11111111-2222-3333-4444-555555555555";
+        let prefs_dir = home.join("Library/Preferences");
+        let by_host_dir = prefs_dir.join("ByHost");
+        let prefs_fd = stage_platform::secure_fs::open_owned_dir_nofollow(
+            home,
+            &["Library", "Preferences"],
+            uid,
+            gid,
+            0o700,
+        )
+        .expect("prefs dir");
+        let _by_host_fd = stage_platform::secure_fs::open_owned_dir_nofollow(
+            home,
+            &["Library", "Preferences", "ByHost"],
+            uid,
+            gid,
+            0o700,
+        )
+        .expect("byhost dir");
+
+        // Pre-populate stale key in domain plist and unrelated key in global + by-host plists.
+        let mut stale_domain = plist::Dictionary::new();
+        stale_domain.insert(String::from("StaleKey"), plist::Value::Boolean(true));
+        stage_platform::secure_fs::write_atomic_regular_file_at_nofollow(
+            &prefs_fd,
+            "com.apple.AppleMultitouchTrackpad.plist",
+            &encode_plist_dict(&stale_domain).expect("encode"),
+            uid,
+            gid,
+            0o600,
+        )
+        .expect("write");
+
+        let mut existing_global = plist::Dictionary::new();
+        existing_global.insert(
+            String::from("AppleLanguages"),
+            plist::Value::Array(vec![plist::Value::String(String::from("en"))]),
+        );
+        stage_platform::secure_fs::write_atomic_regular_file_at_nofollow(
+            &prefs_fd,
+            ".GlobalPreferences.plist",
+            &encode_plist_dict(&existing_global).expect("encode"),
+            uid,
+            gid,
+            0o600,
+        )
+        .expect("write");
+
+        let prefs = vec![
+            InputPref {
+                target: InputTarget::Domain(String::from("com.apple.AppleMultitouchTrackpad")),
+                key: String::from("Clicking"),
+                value: InputValue::Bool(true),
+            },
+            InputPref {
+                target: InputTarget::Global,
+                key: String::from("KeyRepeat"),
+                value: InputValue::Int(-2),
+            },
+            InputPref {
+                target: InputTarget::GlobalByHost,
+                key: String::from("com.apple.trackpad.scaling"),
+                value: InputValue::Real(String::from("0.1234567890123456")),
+            },
+        ];
+        mirror_input_prefs_to_home(home, uid, gid, uuid, &prefs).expect("mirror");
+
+        // Domain plist replaced stale key.
+        let domain_bytes =
+            std::fs::read(prefs_dir.join("com.apple.AppleMultitouchTrackpad.plist")).expect("read");
+        let domain_dict = decode_plist_dict(&domain_bytes, "domain").expect("decode");
+        assert!(!domain_dict.contains_key("StaleKey"));
+        assert_eq!(
+            domain_dict.get("Clicking"),
+            Some(&plist::Value::Boolean(true))
+        );
+
+        // Global plist preserved unrelated key and wrote negative int.
+        let global_bytes = std::fs::read(prefs_dir.join(".GlobalPreferences.plist")).expect("read");
+        let global_dict = decode_plist_dict(&global_bytes, "global").expect("decode");
+        assert!(global_dict.contains_key("AppleLanguages"));
+        assert_eq!(
+            global_dict
+                .get("KeyRepeat")
+                .and_then(plist::Value::as_signed_integer),
+            Some(-2)
+        );
+
+        // ByHost plist preserved exact f64 precision.
+        let bh_bytes = std::fs::read(by_host_dir.join(format!(".GlobalPreferences.{uuid}.plist")))
+            .expect("read");
+        let bh_dict = decode_plist_dict(&bh_bytes, "byhost").expect("decode");
+        assert_eq!(
+            bh_dict
+                .get("com.apple.trackpad.scaling")
+                .and_then(plist::Value::as_real),
+            Some(0.1234567890123456)
+        );
+
+        // Symlink in GlobalPreferences is refused and target untouched.
+        let decoy = root.path().join("decoy.plist");
+        stage_platform::store::write_atomic_user_with_mode(&decoy, b"untouched", 0o600)
+            .expect("decoy");
+        let global_path = prefs_dir.join(".GlobalPreferences.plist");
+        stage_platform::store::remove_file_if_exists(&global_path).expect("rm");
+        symlink(&decoy, &global_path).expect("symlink");
+        assert!(mirror_input_prefs_to_home(home, uid, gid, uuid, &prefs).is_err());
+        assert_eq!(std::fs::read(&decoy).expect("decoy"), b"untouched");
+
+        // Wrong owner uid is refused.
         assert!(
-            validate_mirror_readback(&prefs, &[String::new()]).is_err(),
-            "a short output list is unknown, not clean"
+            mirror_input_prefs_to_home(home, uid.saturating_add(1), gid, uuid, &prefs).is_err()
         );
     }
 }

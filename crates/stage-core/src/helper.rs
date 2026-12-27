@@ -105,7 +105,7 @@ pub const INPUT_GLOBAL_KEYS: &[&str] = &[
     "InitialKeyRepeat",
 ];
 
-pub const MAX_INPUT_PREFS: usize = 128;
+pub const MAX_INPUT_PREFS: usize = 256;
 
 /// Where a mirrored input preference lives in the stage account's `~/Library/Preferences`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1492,7 +1492,7 @@ fn format_input_prefs_json(prefs: &[InputPref]) -> String {
     .to_string()
 }
 
-fn valid_pref_key(key: &str) -> bool {
+pub fn valid_pref_key(key: &str) -> bool {
     !key.is_empty()
         && key.len() <= 64
         && !key.starts_with('-')
@@ -1502,7 +1502,7 @@ fn valid_pref_key(key: &str) -> bool {
             .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_'))
 }
 
-fn valid_host_uuid(host_uuid: &str) -> bool {
+pub fn valid_host_uuid(host_uuid: &str) -> bool {
     let mut parts = host_uuid.split('-');
     let expected_lens = [8usize, 4, 4, 4, 12];
     for expected in expected_lens {
@@ -1525,18 +1525,6 @@ fn valid_real_value(text: &str) -> bool {
         .chars()
         .all(|ch| ch.is_ascii_digit() || matches!(ch, '.' | '-' | '+' | 'e' | 'E'));
     finite && plain
-}
-
-fn valid_int_value(text: &str) -> bool {
-    if text.is_empty() || text.len() > 21 {
-        return false;
-    }
-    let plain = text
-        .strip_prefix('-')
-        .unwrap_or(text)
-        .bytes()
-        .all(|byte| byte.is_ascii_digit());
-    plain && text.parse::<i64>().is_ok()
 }
 
 fn validate_mirror_input(host_uuid: &str, prefs: &[InputPref]) -> Result<()> {
@@ -1590,70 +1578,17 @@ fn validate_mirror_input(host_uuid: &str, prefs: &[InputPref]) -> Result<()> {
     Ok(())
 }
 
-/// Validate one `run-as-uid` inner argv emitted for [`HelperOp::MirrorInputSettings`] against
-/// the stage account's own `Library/Preferences` tree, allowlisted domains/global keys, UUID
-/// format, and scalar value syntax.
-pub fn validate_mirror_run_as_uid_argv(account: &str, inner: &[String]) -> bool {
-    if !valid_account(account) || RESERVED_ACCOUNTS.contains(&account) {
-        return false;
-    }
-    let prefs_dir = stage_account_home(account).join("Library/Preferences");
-    let by_host = prefs_dir.join("ByHost");
-    let by_host_str = by_host.to_string_lossy();
-    let global_str = prefs_dir
-        .join(".GlobalPreferences")
-        .to_string_lossy()
-        .into_owned();
-    let by_host_prefix = format!("{by_host_str}/.GlobalPreferences.");
-    let target_allowed = |path: &str, key: &str| -> bool {
-        if !valid_pref_key(key) {
-            return false;
-        }
-        if path == global_str
-            || path
-                .strip_prefix(&by_host_prefix)
-                .is_some_and(valid_host_uuid)
-        {
-            return INPUT_GLOBAL_KEYS.contains(&key);
-        }
-        INPUT_DOMAINS
-            .iter()
-            .any(|domain| path == prefs_dir.join(domain).to_string_lossy())
-    };
-    let parts: Vec<&str> = inner.iter().map(String::as_str).collect();
-    match parts.as_slice() {
-        ["/bin/mkdir", "-p", path] => *path == by_host_str,
-        ["/usr/bin/defaults", "write", path, key, flag, value] => {
-            target_allowed(path, key)
-                && match (*flag, *value) {
-                    ("-bool", "true" | "false") => true,
-                    ("-int", text) => valid_int_value(text),
-                    ("-float", text) => valid_real_value(text),
-                    _ => false,
-                }
-        }
-        ["/usr/bin/defaults", "read", path, key] => target_allowed(path, key),
-        _ => false,
-    }
-}
-
-/// The `defaults` domain argument (absolute path, no extension) for a mirrored target.
+/// The plist path for a mirrored target inside the stage account's `Library/Preferences`.
 fn input_target_path(home: &std::path::Path, target: &InputTarget, host_uuid: &str) -> String {
     let prefs = home.join("Library/Preferences");
     let path = match target {
-        InputTarget::Domain(domain) => prefs.join(domain),
-        InputTarget::Global => prefs.join(".GlobalPreferences"),
-        InputTarget::GlobalByHost => prefs.join(format!("ByHost/.GlobalPreferences.{host_uuid}")),
+        InputTarget::Domain(domain) => prefs.join(format!("{domain}.plist")),
+        InputTarget::Global => prefs.join(".GlobalPreferences.plist"),
+        InputTarget::GlobalByHost => {
+            prefs.join(format!("ByHost/.GlobalPreferences.{host_uuid}.plist"))
+        }
     };
     path.to_string_lossy().into_owned()
-}
-
-fn input_value_args(value: &InputValue) -> (&'static str, String) {
-    match value {
-        InputValue::Bool(flag) => ("-bool", flag.to_string()),
-        InputValue::Int(number) => ("-int", number.to_string()),
-        InputValue::Real(text) => ("-float", text.clone()),
-    }
 }
 
 fn build_helper_plan(
@@ -2264,54 +2199,37 @@ pub fn helper_actions_with_context(
         } => {
             validate_mirror_input(host_uuid, prefs)?;
             let home = stage_account_home(account);
-            let as_stage = |inner: Vec<String>| -> Vec<String> {
-                let mut argv = vec![
-                    String::from(HELPER_INTERNAL_PROGRAM),
-                    String::from("run-as-uid"),
+            details.commands.push(internal_action(
+                "verify-session-logged-out",
+                &[
                     String::from("--uid"),
                     uid.to_string(),
-                    String::from("--group"),
-                    String::from("staff"),
-                    String::from("--"),
-                ];
-                argv.extend(inner);
-                argv
-            };
-            let by_host = home
-                .join("Library/Preferences/ByHost")
-                .to_string_lossy()
-                .into_owned();
-            details.commands.push(as_stage(vec![
-                String::from("/bin/mkdir"),
-                String::from("-p"),
-                by_host,
-            ]));
-            // Writes first, then one read-back per write: a write that did not land fails the op.
+                    String::from("--account"),
+                    account.clone(),
+                ],
+            ));
+            details.commands.push(internal_action(
+                "mirror-input-prefs",
+                &[
+                    String::from("--account"),
+                    account.clone(),
+                    String::from("--uid"),
+                    uid.to_string(),
+                    String::from("--host-uuid"),
+                    host_uuid.clone(),
+                    String::from("--prefs"),
+                    format_input_prefs_json(prefs),
+                ],
+            ));
             for pref in prefs {
                 let path = input_target_path(&home, &pref.target, host_uuid);
-                let (flag_name, value) = input_value_args(&pref.value);
-                details.commands.push(as_stage(vec![
-                    String::from("/usr/bin/defaults"),
-                    String::from("write"),
-                    path.clone(),
-                    pref.key.clone(),
-                    String::from(flag_name),
-                    value,
-                ]));
-                details.files.push(path);
-            }
-            for pref in prefs {
-                let path = input_target_path(&home, &pref.target, host_uuid);
-                details.commands.push(as_stage(vec![
-                    String::from("/usr/bin/defaults"),
-                    String::from("read"),
-                    path,
-                    pref.key.clone(),
-                ]));
+                if !details.files.contains(&path) {
+                    details.files.push(path);
+                }
             }
             details.users.push(account.clone());
             details.privileges.push(String::from(
-                "root helper (run as stage uid: input preference mirror)",
+                "root helper (no-follow FD-anchored input preference mirror)",
             ));
         }
     }
@@ -3608,7 +3526,7 @@ mod tests {
     }
 
     #[test]
-    fn input_mirror_plan_writes_then_reads_back_every_pref_as_the_stage_uid_shell_free() {
+    fn input_mirror_plan_uses_in_process_logout_check_and_fd_anchored_mirror_action() {
         let op = mirror_op(vec![
             domain_pref("Clicking", InputValue::Bool(true)),
             InputPref {
@@ -3625,47 +3543,57 @@ mod tests {
         let plan = plan_helper_op(op, None, 100).unwrap();
         assert!(!plan.requires_approval);
         let commands = &plan.details.commands;
-        assert_eq!(commands.len(), 1 + 3 + 3, "mkdir + writes + read-backs");
+        assert_eq!(
+            commands.len(),
+            2,
+            "verify-session-logged-out + mirror-input-prefs"
+        );
         for argv in commands {
             assert_eq!(argv[0], HELPER_INTERNAL_PROGRAM);
-            assert_eq!(
-                &argv[1..7],
-                ["run-as-uid", "--uid", "502", "--group", "staff", "--"]
-            );
             assert!(!argv
                 .iter()
-                .any(|arg| matches!(arg.as_str(), "sh" | "bash" | "-c")));
+                .any(|arg| matches!(arg.as_str(), "run-as-uid" | "sh" | "bash" | "-c")));
         }
+        assert_eq!(
+            commands[0][1..],
+            [
+                "verify-session-logged-out",
+                "--uid",
+                "502",
+                "--account",
+                "stageaccount"
+            ]
+        );
+        assert_eq!(commands[1][1], "mirror-input-prefs");
+        assert_eq!(
+            commands[1][2..8],
+            [
+                "--account",
+                "stageaccount",
+                "--uid",
+                "502",
+                "--host-uuid",
+                "11111111-2222-3333-4444-555555555555"
+            ]
+        );
         let prefs_root = stage_account_home("stageaccount").join("Library/Preferences");
         assert_eq!(
-            commands[0][7..],
-            [
-                "/bin/mkdir",
-                "-p",
-                prefs_root.join("ByHost").to_string_lossy().as_ref()
-            ]
-        );
-        assert_eq!(
-            commands[1][7..],
-            [
-                "/usr/bin/defaults",
-                "write",
+            plan.details.files,
+            vec![
                 prefs_root
-                    .join("com.apple.AppleMultitouchTrackpad")
+                    .join("com.apple.AppleMultitouchTrackpad.plist")
                     .to_string_lossy()
-                    .as_ref(),
-                "Clicking",
-                "-bool",
-                "true"
+                    .into_owned(),
+                prefs_root
+                    .join(".GlobalPreferences.plist")
+                    .to_string_lossy()
+                    .into_owned(),
+                prefs_root
+                    .join("ByHost/.GlobalPreferences.11111111-2222-3333-4444-555555555555.plist")
+                    .to_string_lossy()
+                    .into_owned(),
             ]
         );
-        assert_eq!(commands[2][8], "write");
-        assert!(commands[2][9].ends_with("/Library/Preferences/.GlobalPreferences"));
-        assert!(commands[3][9].ends_with(
-            "/Library/Preferences/ByHost/.GlobalPreferences.11111111-2222-3333-4444-555555555555"
-        ));
-        assert_eq!(commands[4][8], "read");
-        assert_eq!(commands[6][8], "read");
     }
 
     #[test]
