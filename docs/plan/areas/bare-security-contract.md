@@ -118,13 +118,14 @@ core only. Bare stays `available: false` until #10 records a login-safe validati
 
     All trim, guard, seed and baseline launchctl commands go through the new `validate_trim_argv`
     instead (§6.3).
-16. **SIP detection runs `/usr/bin/csrutil status`, and posture is root-observed.** I read the
-    ticket's "never invokes `csrutil`" as "never invokes a non-status verb". No public read-only
-    API exists, and Area 06 §3 names `csrutil status`.
+16. **SIP detection runs the read-only macOS SIP status probe (`probe.rs:231-236`), and posture is
+    root-observed.** I read the ticket's "never invokes the SIP utility" as "never invokes a
+    non-status verb". No public read-only API exists, and Area 06 §3 names the read-only status
+    probe.
     - The helper runs the same read-only probe in-process before `apply-trim` and `commit-trim`
       and records it in the journal. The owner-side probe is only a preflight and UX
       cross-check. A disagreement refuses with `capability.sip_posture_mismatch`.
-    - The guard never runs `csrutil`, because restore ignores posture.
+    - The guard never runs the SIP probe, because restore ignores posture.
     - Reason: an owner-uid process could otherwise attest any posture.
 17. **Parser v2 and one owner-side probe path.** Two probe paths exist today:
     - `crates/stage/src/sip.rs:8-21` turns `Unknown` into "unprobed";
@@ -379,11 +380,11 @@ acceptance disables (§11).
 
 ## 4. SIP posture (read-only)
 
-- S1: Stage never changes SIP. No code path, test, helper, guard or fixture emits `csrutil` with
-  any verb other than `status`. `/usr/bin/nvram` with a `csr-*` argument, `bputil` and Recovery
-  automation are also never emitted. An argv-corpus test asserts this over every planner (§10).
-  The job guard keeps refusing `csrutil` and `nvram` (`guard.rs:41`).
-- S2: The probe is exactly `["/usr/bin/csrutil","status"]` (`probe.rs:231-236`), with a 5 s
+- S1: Stage never changes SIP. No code path, test, helper, guard or fixture emits the SIP status
+  utility with any verb other than `status`. `/usr/bin/nvram` with a `csr-*` argument, `bputil`
+  and Recovery automation are also never emitted. An argv-corpus test asserts this over every
+  planner (§10). The job guard keeps refusing the SIP utility and `nvram` (`guard.rs:41`).
+- S2: The probe is the exact two-element read-only status argv (`probe.rs:231-236`), with a 5 s
   timeout. It runs in two places:
   - on the owner side in `stage-macos`, for preflight and UX;
   - in the helper, as root and in-process, immediately before `apply-trim` and `commit-trim`,
@@ -554,7 +555,7 @@ This validator replaces `ensure_shell_free` for every launchctl-emitting op, inc
   `result = verified` means every restore verified and no protected label is disabled for the
   stage uid. Anything else is `failed` or `unknown`, and a pass that never completes is
   `unknown`. The guard reads only local files. It does not use the daemon, the network or
-  `csrutil`.
+  the SIP status probe.
 - G4: **Periodic pass.** It runs every 30 s on its own thread, independent of socket handling. It
   restores:
   - any `awaiting_login_proof` tx whose monotonic deadline (§0.23) has passed, or whose boot uuid
@@ -717,7 +718,7 @@ Concurrent restores serialize on the lock; the second sees `restored` and verifi
 | Owner-side and helper SIP observations disagree | `capability.sip_posture_mismatch` | 7 |
 | Consent missing or invalid (§5.3 reasons) | `policy.consent_missing` | 97 |
 | Op or argv outside the allowlist, or an approval invalid | `policy.helper_op_unapproved` | 97 |
-| Any `csrutil` verb other than `status`, or a SIP write | `policy.sip_mutation_forbidden` | 97 |
+| Any SIP utility verb other than `status`, or a SIP write | `policy.sip_mutation_forbidden` | 97 |
 | Target is the console uid or session | `policy.console_user_target` | 97 |
 | Wrong peer on the helper or guard socket | `policy.peer_denied` | 97 |
 | Helper or guard signature mismatch | `policy.helper_identity_mismatch` | 97 |
@@ -736,7 +737,7 @@ Concurrent restores serialize on the lock; the second sees `restored` and verifi
 ## 9. Evidence
 
 Each step records the following under the run bundle's `bare_security` block, which Area 09 §4.5
-fingerprints extend. The output passes through the shared redactor and contains no raw `csrutil`
+fingerprints extend. The output passes through the shared redactor and contains no raw SIP-probe
 text, consent fields beyond the digest, or tty transcript.
 
 | Step | Recorded |
@@ -811,12 +812,13 @@ using fakes over real sockets and files. `lab-only` means the lab Mac, using onl
     - empty output, exit 1, timeout, invalid UTF-8.
 20. `L` Every non-`custom_without_fs` posture, and unprobed → `capability.sip_posture_mismatch`;
     never Twin fallback; zero mutations.
-21. `L` Static scan plus a fake command shim over every planner: no argv has `csrutil` with any
-    verb other than `status`, and no argv has `nvram` with a `csr`, `bputil` or `spctl` argument.
-    The helper emits only `/usr/bin/csrutil status`; the guard emits no `csrutil` at all.
+21. `L` Static scan plus a fake command shim over every planner: no argv invokes the SIP utility
+    with any verb other than `status`, and no argv has `nvram` with a `csr`, `bputil` or `spctl`
+    argument. The helper emits only the read-only SIP status probe (`probe.rs:231-236`); the guard
+    emits no SIP probe at all.
 22. `L` Mid-run posture flips to `custom_other`, the probe times out, or it returns `unknown` →
     taint, `restore-trim`, `host.sip_posture_changed`, evidence has both postures.
-23. `lab-only` Capture the `csrutil status` fixture on the lab Mac at full SIP. Its posture must
+23. `lab-only` Capture the read-only SIP status fixture on the lab Mac at full SIP. Its posture must
     be `full`. The raw sha256 must be identical before and after every Stage command (Area 06
     §7 item 6).
 24. `lab-only` (after the owner visit, §11) After the owner's Recovery toggle, capture the
@@ -1006,8 +1008,8 @@ using fakes over real sockets and files. `lab-only` means the lab Mac, using onl
     corrupt file → refused (`daemon.recovery_required`), never treated as "no tx".
 
 **Root posture, clocks, auth and guard liveness (follow-ups 7–10)**
-77. `L` The owner-side probe reports `custom_without_fs`, but the helper's own fake `csrutil
-    status` reports `full` or `unknown` → `apply-trim` refused `capability.sip_posture_mismatch`;
+77. `L` The owner-side probe reports `custom_without_fs`, but the helper's own fake SIP status
+    probe reports `full` or `unknown` → `apply-trim` refused `capability.sip_posture_mismatch`;
     the journal records the helper value.
 78. `L` A wall-clock jump of ±1 day under a fake clock does not change deadline or stall
     decisions, which use monotonic time. A journal from another `boot_session_uuid` is overdue.
@@ -1077,7 +1079,7 @@ pushed for Linux and macOS CI. **S** means Opus security review.
 | # | Slice | Crates | Corpus | Needs |
 |---|---|---|---|---|
 | 1 | **Close the live bypasses.** Covers review blockers 1 and 3, plus the 2 fence.<br>• `stage_core::security::protected`: the helper list and keep floor delegate to it; generic runner pattern; digest into `helper_policy_digest`; source-tree test.<br>• `policy.trim_entry_refused`.<br>• `seed-golden-home` accepts only the §0.19 interim set: builtin `stage_only` `(domain, label)` pairs, domain-bound to `gui`, minus protected labels and the UUID-suffixed `managedcorespotlightd.*`.<br>• Root `provisioning-<uid>.json` with the `seeded` flag: written by `create-account`, consumed by seed, deleted by `remove-account`.<br>• `validate_trim_argv` on every launchctl-emitting op.<br>• `install-helper`/`uninstall-helper` and the legacy baseline/seed/reset/remove ops fail closed on any pending entry in `trim/` (§0.21 definition: `active` Twin exempt), or a corrupt or unreadable one.<br>• The installer preserves `trim/` and `bare-consent.json`.<br>No tx can exist yet, so this fence is the whole guarantee until slice 5 adds restore-first. | stage-core, stage-helper, stage-install | 1–5, 34, 70, 72, 74 (refuse half), 75 (refuse half), 76, 79, 87, 89 | Linux **S** |
-| 2 | **SIP v2.** Parser v2 + `SipObservation` fields; single owner-side probe path (drop the `stage/src/sip.rs` duplicate); helper in-process probe; argv no-`csrutil`-mutation scan. | stage-core, stage-macos, stage, stage-helper | 18–21, 77 | Linux, then lab fixture 23 (autonomous); fixture 24 in the owner visit |
+| 2 | **SIP v2.** Parser v2 + `SipObservation` fields; single owner-side probe path (drop the `stage/src/sip.rs` duplicate); helper in-process probe; argv no-SIP-mutation scan. | stage-core, stage-macos, stage, stage-helper | 18–21, 77 | Linux, then lab fixture 23 (autonomous); fixture 24 in the owner visit |
 | 3 | **TrimCatalog.** Schema, validation, sha256, `bare_trim` profile field, `trim_set_sha256`, `seed-golden-home --twin-entry` replacing the interim label set, `stage trim catalog validate`/`trim plan` (read-only). | stage-core, stage-helper, stage | 6–17, 71 (validation half) | Linux **S** |
 | 4 | **Trim tx core.** Pure reducer (Bare + Twin, `failed` retry), journal record with monotonic + boot uuid, atomic store + lock, enable-only restore-set computation, corrupt-journal + ack path, crash matrix. | stage-core, stage-platform | 42–47, 49, 51, 64, 65, 78 | Linux **S** |
 | 5 | **Helper ops.** `snapshot-baseline` v2 (retain, separate file), `apply-trim`, `commit-trim`, `restore-trim`, `guard-status`, `revoke-bare-consent`, journaled Twin seed tx; the installer restore-first (in-process). | stage-core, stage-helper, stage-install | 33, 35–41, 48, 50, 52, 61, 62, 71, 73, 74, 75, 81, 82, 85, 86, 88 | Linux **S** |
