@@ -993,7 +993,7 @@ fn encode_plist_dict(dict: &plist::Dictionary) -> Result<Vec<u8>> {
 }
 
 fn decode_plist_dict(bytes: &[u8], file_name: &str) -> Result<plist::Dictionary> {
-    let value = plist::Value::from_reader_xml(bytes).map_err(|error| {
+    let value = plist::Value::from_reader(std::io::Cursor::new(bytes)).map_err(|error| {
         failure(
             ErrorCode::HostIoError,
             format!("parse existing preferences plist '{file_name}': {error}"),
@@ -2507,5 +2507,150 @@ mod input_mirror_tests {
         assert!(
             mirror_input_prefs_to_home(home, uid.saturating_add(1), gid, uuid, &prefs).is_err()
         );
+    }
+
+    fn encode_binary_plist(dict: &plist::Dictionary) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        plist::Value::Dictionary(dict.clone())
+            .to_writer_binary(&mut bytes)
+            .expect("encode binary plist");
+        assert!(bytes.starts_with(b"bplist00"));
+        bytes
+    }
+
+    #[test]
+    fn mirror_input_prefs_merges_existing_binary_plists() {
+        let root = stage_test_support::short_temp_root().expect("temp root");
+        let home = root.path();
+        let uid = stage_platform::unix::current_uid().expect("uid");
+        let gid = {
+            use std::os::unix::fs::MetadataExt as _;
+            std::fs::symlink_metadata(home).expect("home meta").gid()
+        };
+        let uuid = "11111111-2222-3333-4444-555555555555";
+        let prefs_fd = stage_platform::secure_fs::open_owned_dir_nofollow(
+            home,
+            &["Library", "Preferences"],
+            uid,
+            gid,
+            0o700,
+        )
+        .expect("prefs dir");
+        let by_host_fd = stage_platform::secure_fs::open_owned_dir_nofollow(
+            home,
+            &["Library", "Preferences", "ByHost"],
+            uid,
+            gid,
+            0o700,
+        )
+        .expect("byhost dir");
+
+        let mut existing_global = plist::Dictionary::new();
+        existing_global.insert(
+            String::from("AppleLocale"),
+            plist::Value::String(String::from("en_US")),
+        );
+        stage_platform::secure_fs::write_atomic_regular_file_at_nofollow(
+            &prefs_fd,
+            ".GlobalPreferences.plist",
+            &encode_binary_plist(&existing_global),
+            uid,
+            gid,
+            0o600,
+        )
+        .expect("write global bplist");
+
+        let mut existing_byhost = plist::Dictionary::new();
+        existing_byhost.insert(String::from("PreserveMe"), plist::Value::Integer(42.into()));
+        let bh_name = format!(".GlobalPreferences.{uuid}.plist");
+        stage_platform::secure_fs::write_atomic_regular_file_at_nofollow(
+            &by_host_fd,
+            &bh_name,
+            &encode_binary_plist(&existing_byhost),
+            uid,
+            gid,
+            0o600,
+        )
+        .expect("write byhost bplist");
+
+        let prefs = vec![
+            InputPref {
+                target: InputTarget::Global,
+                key: String::from("KeyRepeat"),
+                value: InputValue::Int(2),
+            },
+            InputPref {
+                target: InputTarget::GlobalByHost,
+                key: String::from("com.apple.mouse.tapBehavior"),
+                value: InputValue::Bool(true),
+            },
+        ];
+        mirror_input_prefs_to_home(home, uid, gid, uuid, &prefs).expect("merge binary plists");
+
+        let global_bytes =
+            std::fs::read(home.join("Library/Preferences/.GlobalPreferences.plist")).expect("read");
+        let global_dict = decode_plist_dict(&global_bytes, "global").expect("decode");
+        assert_eq!(
+            global_dict
+                .get("AppleLocale")
+                .and_then(plist::Value::as_string),
+            Some("en_US")
+        );
+        assert_eq!(
+            global_dict
+                .get("KeyRepeat")
+                .and_then(plist::Value::as_signed_integer),
+            Some(2)
+        );
+
+        let bh_bytes = std::fs::read(home.join("Library/Preferences/ByHost").join(&bh_name))
+            .expect("read byhost");
+        let bh_dict = decode_plist_dict(&bh_bytes, "byhost").expect("decode byhost");
+        assert_eq!(
+            bh_dict
+                .get("PreserveMe")
+                .and_then(plist::Value::as_signed_integer),
+            Some(42)
+        );
+        assert_eq!(
+            bh_dict
+                .get("com.apple.mouse.tapBehavior")
+                .and_then(plist::Value::as_boolean),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn mirror_input_prefs_refuses_fifo_without_blocking() {
+        let root = stage_test_support::short_temp_root().expect("temp root");
+        let home = root.path();
+        let uid = stage_platform::unix::current_uid().expect("uid");
+        let gid = {
+            use std::os::unix::fs::MetadataExt as _;
+            std::fs::symlink_metadata(home).expect("home meta").gid()
+        };
+        let uuid = "11111111-2222-3333-4444-555555555555";
+        let _prefs_fd = stage_platform::secure_fs::open_owned_dir_nofollow(
+            home,
+            &["Library", "Preferences"],
+            uid,
+            gid,
+            0o700,
+        )
+        .expect("prefs dir");
+        let fifo = home.join("Library/Preferences/.GlobalPreferences.plist");
+        let status = std::process::Command::new("/usr/bin/mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo");
+        assert!(status.success());
+
+        let prefs = vec![InputPref {
+            target: InputTarget::Global,
+            key: String::from("KeyRepeat"),
+            value: InputValue::Int(2),
+        }];
+        let result = mirror_input_prefs_to_home(home, uid, gid, uuid, &prefs);
+        assert!(result.is_err(), "FIFO must fail closed immediately");
     }
 }

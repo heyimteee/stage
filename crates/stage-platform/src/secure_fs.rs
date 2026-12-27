@@ -823,7 +823,7 @@ pub fn read_regular_file_at_nofollow(
     let fd = match openat(
         dir_fd,
         Path::new(name),
-        OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC | OFlag::O_NONBLOCK,
         Mode::empty(),
     ) {
         Ok(fd) => fd,
@@ -877,9 +877,14 @@ pub fn write_atomic_regular_file_at_nofollow(
     validate_single_component(name, "write atomic regular file")?;
     let file_mode = mode_bits(mode)?;
     let pid = std::process::id();
+    let seq = {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+        TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+    };
     let mut attempt: u32 = 0;
     let (tmp_name, tmp_fd) = loop {
-        let candidate = format!(".stage-tmp.{name}.{pid}.{attempt}");
+        let candidate = format!(".stage-tmp.{name}.{pid}.{seq}.{attempt}");
         match openat(
             dir_fd,
             Path::new(&candidate),
@@ -1028,5 +1033,21 @@ mod fresh_dir_race_tests {
             std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
             0o700
         );
+    }
+
+    #[test]
+    fn read_regular_file_at_nofollow_rejects_fifo_without_blocking() {
+        let root = stage_test_support::short_temp_root().unwrap();
+        let uid = crate::unix::current_uid().unwrap();
+        let state = root.path().join("state");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&state)
+            .unwrap();
+        let fifo = state.join("trap.plist");
+        nix::unistd::mkfifo(&fifo, Mode::from_bits_truncate(0o600)).unwrap();
+        let dir_fd = open_dir_path_nofollow(&state).unwrap();
+        let result = read_regular_file_at_nofollow(&dir_fd, "trap.plist", uid, 1024);
+        assert!(result.is_err(), "FIFO must be rejected as non-regular");
     }
 }
