@@ -7,7 +7,7 @@
 )]
 
 use serde_json::Value;
-use stage_core::error::{ErrorClass, ErrorCode};
+use stage_core::error::{ErrorClass, ErrorCode, StageError};
 use stage_engine::locks::{HostLease, LockHolder, StageLock};
 use stage_engine::platform::ProcessProbe;
 use std::fs;
@@ -26,8 +26,8 @@ impl Probe {
 }
 
 impl ProcessProbe for Probe {
-    fn alive(&self, pid: u32) -> bool {
-        !self.dead.lock().unwrap().contains(&pid)
+    fn alive(&self, pid: u32) -> Result<bool, StageError> {
+        Ok(!self.dead.lock().unwrap().contains(&pid))
     }
 }
 

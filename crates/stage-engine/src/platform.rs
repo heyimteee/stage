@@ -1,3 +1,6 @@
+use nix::errno::Errno;
+use nix::sys::signal::kill;
+use nix::unistd::Pid;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -222,7 +225,7 @@ impl Clock for SystemClock {
 }
 
 pub trait ProcessProbe: Send + Sync {
-    fn alive(&self, pid: u32) -> bool;
+    fn alive(&self, pid: u32) -> Result<bool, StageError>;
     fn start_identity(&self, _pid: u32) -> Option<String> {
         None
     }
@@ -295,11 +298,19 @@ impl ProcessTable for SystemProcessTable {
                 let Ok(pid) = name.parse::<u32>() else {
                     continue;
                 };
-                let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
-                    continue;
-                };
-                if let Some(parsed) = parse_proc_stat_entry(pid, &stat) {
-                    processes.push(parsed);
+                match std::fs::read_to_string(entry.path().join("stat")) {
+                    Ok(stat) => {
+                        let parsed = parse_proc_stat_entry(pid, &stat)?;
+                        processes.push(parsed);
+                    }
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::NotFound
+                            && !entry.path().exists() =>
+                    {
+                        // The process exited between read_dir and reading its stat.
+                        continue;
+                    }
+                    Err(_) => return None,
                 }
             }
             Some(processes)
@@ -338,19 +349,36 @@ pub fn group_has_live(table: &dyn ProcessTable, pgid: u32) -> Option<bool> {
     })
 }
 
+fn probe_error(message: impl Into<String>) -> StageError {
+    StageError::new(ErrorCode::HostIoError, Phase::Execute, message)
+}
+
+/// Map a `kill(pid, 0)` error to liveness. `ESRCH` is definitely dead; `EPERM` is alive under
+/// another uid (common on macOS); every other errno is unknown and must stay an error.
+pub(crate) fn map_kill_errno(error: Errno, target: i32) -> Result<bool, StageError> {
+    match error {
+        Errno::ESRCH => Ok(false),
+        Errno::EPERM => Ok(true),
+        other => Err(probe_error(format!("probe process {target}: {other}"))),
+    }
+}
+
 impl ProcessProbe for SystemProcessProbe {
-    fn alive(&self, pid: u32) -> bool {
-        if let Some(live) = process_is_live(&SystemProcessTable, pid) {
-            return live;
+    fn alive(&self, pid: u32) -> Result<bool, StageError> {
+        if pid == 0 {
+            return Err(probe_error(format!(
+                "refusing to probe non-positive pid {pid}"
+            )));
         }
-        std::process::Command::new("kill")
-            .arg("-0")
-            .arg(pid.to_string())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .map(|status| status.success())
-            .unwrap_or(false)
+        let raw = i32::try_from(pid)
+            .map_err(|_| probe_error(format!("probe pid {pid} exceeds the platform range")))?;
+        match kill(Pid::from_raw(raw), None) {
+            Ok(()) => match process_is_live(&SystemProcessTable, pid) {
+                Some(false) => Ok(false),
+                _ => Ok(true),
+            },
+            Err(error) => map_kill_errno(error, raw),
+        }
     }
 
     fn start_identity(&self, pid: u32) -> Option<String> {
@@ -583,8 +611,8 @@ mod tests {
 
     #[test]
     fn kill_error_mapping_eperm_live_esrch_dead_other_error() {
-        assert_eq!(map_kill_errno(Errno::EPERM, 4242).unwrap(), true);
-        assert_eq!(map_kill_errno(Errno::ESRCH, 4242).unwrap(), false);
+        assert!(map_kill_errno(Errno::EPERM, 4242).unwrap());
+        assert!(!map_kill_errno(Errno::ESRCH, 4242).unwrap());
         let invalid = map_kill_errno(Errno::EINVAL, 4242).unwrap_err();
         assert_eq!(invalid.code, ErrorCode::HostIoError);
         let other = map_kill_errno(Errno::EIO, 4242).unwrap_err();

@@ -1479,7 +1479,7 @@ tests:
     let pid_text = artifact_text(&bundle_path, &manifest, "reports/survivor.pid");
     let pid: u32 = pid_text.trim().parse().unwrap();
     assert!(
-        !platform.bundle().probe.alive(pid),
+        !platform.bundle().probe.alive(pid).unwrap(),
         "background survivor {pid} survived the run"
     );
     let ledger =
@@ -1577,13 +1577,13 @@ fn cleanup_stop_jobs_and_watchdogs_are_scoped_to_current_owner() {
     );
     for pid in &owned {
         assert!(
-            !platform.bundle().probe.alive(*pid),
+            !platform.bundle().probe.alive(*pid).unwrap(),
             "owned ledger process {pid} survived cleanup"
         );
     }
     for pid in &cross {
         assert!(
-            platform.bundle().probe.alive(*pid),
+            platform.bundle().probe.alive(*pid).unwrap(),
             "cross-owner ledger process {pid} was killed by routine cleanup"
         );
         let _ignored = std::process::Command::new("kill")
@@ -6198,7 +6198,7 @@ fn recovery_skips_workspace_lock_busy_and_sweep_spares_skipped_process() {
     assert_eq!(skip.stage, "demo");
     assert_eq!(skip.holder.as_ref().unwrap()["op_id"], "workspace-other");
     assert!(
-        platform.bundle().probe.alive(pid),
+        platform.bundle().probe.alive(pid).unwrap(),
         "sweep must not kill processes of a stage skipped due to a busy workspace lock"
     );
     let mut child = child;
@@ -6206,7 +6206,7 @@ fn recovery_skips_workspace_lock_busy_and_sweep_spares_skipped_process() {
     let report = recovery.recover(now + 1001, 600).unwrap();
     assert_eq!(report.recovered_operations.len(), 1, "{report:?}");
     let _ignored = child.wait();
-    assert!(!platform.bundle().probe.alive(pid));
+    assert!(!platform.bundle().probe.alive(pid).unwrap());
     stage_testkit::cleanup_temp_root(&root);
 }
 

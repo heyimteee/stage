@@ -361,8 +361,13 @@ impl ProcessLedger {
         let mut live = Vec::new();
         let mut unverified = Vec::new();
         for record in active {
-            if !probe.alive(record.pid) {
-                continue;
+            match probe.alive(record.pid) {
+                Ok(false) => continue,
+                Err(_) => {
+                    unverified.push(record);
+                    continue;
+                }
+                Ok(true) => {}
             }
             let recorded = record
                 .start_identity
@@ -487,8 +492,13 @@ impl ProcessLedger {
                     continue;
                 }
             }
-            if !probe.alive(entry.pid) {
-                continue;
+            match probe.alive(entry.pid) {
+                Ok(false) => continue,
+                Err(_) => {
+                    report.unverified.push(entry.pid);
+                    continue;
+                }
+                Ok(true) => {}
             }
             let target = if entry.pgid > 1 && entry.pgid != std::process::id() {
                 entry.pgid
@@ -497,19 +507,19 @@ impl ProcessLedger {
             };
             send_group_signal(target, "TERM");
             let deadline = Instant::now() + Duration::from_millis(grace_ms);
-            while (probe.alive(entry.pid) || group_alive(target)) && Instant::now() < deadline {
+            while target_still_present(probe, entry.pid, target) && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(5));
             }
-            if probe.alive(entry.pid) || group_alive(target) {
+            if target_still_present(probe, entry.pid, target) {
                 send_group_signal(target, "KILL");
                 let kill_deadline = Instant::now() + Duration::from_secs(2);
-                while (probe.alive(entry.pid) || group_alive(target))
+                while target_still_present(probe, entry.pid, target)
                     && Instant::now() < kill_deadline
                 {
                     std::thread::sleep(Duration::from_millis(5));
                 }
             }
-            if probe.alive(entry.pid) || group_alive(target) {
+            if target_still_present(probe, entry.pid, target) {
                 report.remaining.push(entry.pid);
             } else {
                 report.stopped.push(entry.pid);
@@ -666,20 +676,47 @@ fn send_group_signal(pid: u32, signal: &str) {
     );
 }
 
-fn group_alive(pgid: u32) -> bool {
-    if let Some(live) = crate::platform::group_has_live(&crate::platform::SystemProcessTable, pgid)
-    {
-        return live;
+fn alive_or_unknown(probe: &dyn ProcessProbe, pid: u32) -> bool {
+    match probe.alive(pid) {
+        Ok(false) => false,
+        Ok(true) | Err(_) => true,
     }
-    Command::new("kill")
-        .arg("-0")
-        .arg("--")
-        .arg(format!("-{pgid}"))
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|status| status.success())
-        .unwrap_or(false)
+}
+
+fn group_alive_or_unknown(pgid: u32) -> bool {
+    match group_alive(pgid) {
+        Ok(false) => false,
+        Ok(true) | Err(_) => true,
+    }
+}
+
+fn target_still_present(probe: &dyn ProcessProbe, pid: u32, target: u32) -> bool {
+    alive_or_unknown(probe, pid) || group_alive_or_unknown(target)
+}
+
+fn group_alive(pgid: u32) -> Result<bool, StageError> {
+    if pgid <= 1 {
+        return Err(StageError::new(
+            ErrorCode::HostIoError,
+            Phase::Execute,
+            format!("refusing to probe invalid process group {pgid}"),
+        ));
+    }
+    let raw = i32::try_from(pgid).map_err(|_| {
+        StageError::new(
+            ErrorCode::HostIoError,
+            Phase::Execute,
+            format!("process group {pgid} exceeds the platform range"),
+        )
+    })?;
+    match nix::sys::signal::kill(nix::unistd::Pid::from_raw(-raw), None) {
+        Ok(()) => match crate::platform::group_has_live(&crate::platform::SystemProcessTable, pgid)
+        {
+            Some(false) => Ok(false),
+            _ => Ok(true),
+        },
+        Err(error) => crate::platform::map_kill_errno(error, -raw),
+    }
 }
 
 #[expect(
@@ -687,22 +724,23 @@ fn group_alive(pgid: u32) -> bool {
     reason = "process grace-period polling and ETXTBSY retry backoff"
 )]
 fn drain_group(pgid: u32, grace_ms: u64) -> bool {
-    if !group_alive(pgid) {
-        return false;
+    match group_alive(pgid) {
+        Ok(false) | Err(_) => return false,
+        Ok(true) => {}
     }
     send_group_signal(pgid, "TERM");
     let deadline = Instant::now() + Duration::from_millis(grace_ms);
-    while group_alive(pgid) && Instant::now() < deadline {
+    while group_alive_or_unknown(pgid) && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(5));
     }
-    if group_alive(pgid) {
+    if group_alive_or_unknown(pgid) {
         send_group_signal(pgid, "KILL");
         let kill_deadline = Instant::now() + Duration::from_secs(3);
-        while group_alive(pgid) && Instant::now() < kill_deadline {
+        while group_alive_or_unknown(pgid) && Instant::now() < kill_deadline {
             std::thread::sleep(Duration::from_millis(5));
         }
     }
-    !group_alive(pgid)
+    matches!(group_alive(pgid), Ok(false))
 }
 
 #[expect(

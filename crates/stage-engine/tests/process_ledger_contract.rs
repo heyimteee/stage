@@ -26,7 +26,7 @@ fn spawn_group_sleeper() -> std::process::Child {
 }
 
 fn alive(pid: u32) -> bool {
-    SystemProcessProbe.alive(pid)
+    SystemProcessProbe.alive(pid).unwrap()
 }
 
 fn record(pid: u32, pgid: u32, identity: Option<String>, kind: ProcessKind) -> ProcessLedgerRecord {

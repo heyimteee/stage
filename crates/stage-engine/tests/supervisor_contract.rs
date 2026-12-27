@@ -36,7 +36,9 @@ fn supervisor() -> LocalSupervisor {
 
 fn alive(pid: u32) -> bool {
     use stage_engine::platform::ProcessProbe;
-    stage_engine::platform::SystemProcessProbe.alive(pid)
+    stage_engine::platform::SystemProcessProbe
+        .alive(pid)
+        .unwrap()
 }
 
 #[test]
@@ -273,8 +275,8 @@ fn supervisor_refuses_to_run_ledgered_process_without_start_identity() {
     use stage_engine::supervisor::{ProcessKind, ProcessLedger, ProcessLedgerConfig};
     struct NoIdentity;
     impl ProcessProbe for NoIdentity {
-        fn alive(&self, _pid: u32) -> bool {
-            true
+        fn alive(&self, _pid: u32) -> Result<bool, stage_core::error::StageError> {
+            Ok(true)
         }
     }
     let root = temp_root("no-identity");

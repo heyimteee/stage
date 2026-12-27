@@ -6,7 +6,7 @@
     )
 )]
 
-use stage_core::error::ErrorCode;
+use stage_core::error::{ErrorCode, StageError};
 use stage_engine::locks::{HostLease, StageLock};
 use stage_engine::platform::ProcessProbe;
 use std::fs;
@@ -15,8 +15,8 @@ use std::path::{Path, PathBuf};
 struct Probe;
 
 impl ProcessProbe for Probe {
-    fn alive(&self, _pid: u32) -> bool {
-        true
+    fn alive(&self, _pid: u32) -> Result<bool, StageError> {
+        Ok(true)
     }
 }
 

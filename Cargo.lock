@@ -902,6 +902,7 @@ name = "stage-engine"
 version = "0.1.0"
 dependencies = [
  "globset",
+ "nix",
  "serde",
  "serde_json",
  "sha2",
