@@ -7,25 +7,8 @@ use serde::{Deserialize, Serialize};
 use crate::approvals::ApprovalRequest;
 use crate::helper::{plan_helper_op, HelperOp, HelperPlan};
 use crate::profile::{builtin_catalog, validate_profile, StageKind, StageProfile, ToggleScope};
+use crate::security::protected::is_protected;
 use crate::{Error, Result};
-
-pub const KEEP_FLOOR_LABELS: [&str; 15] = [
-    "com.apple.Finder",
-    "com.apple.Dock.agent",
-    "com.apple.controlcenter",
-    "com.apple.notificationcenterui.agent",
-    "com.apple.pboard",
-    "com.apple.universalaccessd",
-    "com.apple.tccd",
-    "com.apple.secd",
-    "com.apple.trustd.agent",
-    "com.apple.lsd",
-    "com.apple.cfprefsd",
-    "com.apple.distnoted.xpc.agent",
-    "com.apple.wallpaper.agent",
-    "com.apple.WindowManager.agent",
-    "dev.glance.lab.twin-runner",
-];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -148,6 +131,37 @@ fn launchd_labels(toggle_id: &str) -> Vec<(LaunchdDomain, &'static str)> {
     }
 }
 
+/// Slice-1 interim allowed `(domain, label)` pairs for `seed-golden-home` (bare-security
+/// contract §0.19): `stage_only` builtin catalog entries, domain-bound to `gui/`, minus
+/// protected labels and UUID-suffixed labels.
+pub fn interim_seed_gui_labels() -> &'static [&'static str] {
+    static LABELS: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
+    LABELS
+        .get_or_init(|| {
+            let mut labels = Vec::new();
+            for entry in builtin_catalog()
+                .into_iter()
+                .filter(|entry| entry.scope == ToggleScope::StageOnly)
+            {
+                for (domain, label) in launchd_labels(&entry.id) {
+                    if domain == LaunchdDomain::Gui
+                        && !is_protected(label)
+                        && !crate::security::has_uuid_segment(label)
+                    {
+                        labels.push(label);
+                    }
+                }
+            }
+            labels
+        })
+        .as_slice()
+}
+
+/// True when `(domain, label)` is in the Slice-1 interim `seed-golden-home` allowlist (§0.19).
+pub fn is_allowed_interim_seed_label(domain: LaunchdDomain, label: &str) -> bool {
+    domain == LaunchdDomain::Gui && interim_seed_gui_labels().contains(&label)
+}
+
 struct DefaultsSpec {
     domain: &'static str,
     key: &'static str,
@@ -239,9 +253,9 @@ pub fn compile_apply_plan(profile: &StageProfile, uid: u32) -> Result<ApplyPlan>
         let mut mapped = false;
         for (domain, label) in launchd_labels(&entry.id) {
             mapped = true;
-            if KEEP_FLOOR_LABELS.contains(&label) {
+            if is_protected(label) {
                 return Err(Error::Refused(vec![format!(
-                    "refusing to emit an action for KEEP floor label {label}"
+                    "refusing to emit an action for protected label {label}"
                 )]));
             }
             let target = format!("{}/{}/{}", domain.as_str(), uid, label);
@@ -344,12 +358,24 @@ pub fn compile_provision_plan(
         approval,
         now_unix,
     )?;
+    let seed_labels: Vec<String> = apply_plan
+        .steps
+        .iter()
+        .filter_map(|step| match step {
+            ApplyStep::LaunchctlDisable {
+                domain: LaunchdDomain::Gui,
+                label,
+                ..
+            } if !crate::security::has_uuid_segment(label) => Some(label.clone()),
+            _ => None,
+        })
+        .collect();
     let seed = plan_helper_op(
         HelperOp::SeedGoldenHome {
             account: account.to_owned(),
             uid,
             profile_hash: apply_plan.profile_hash.clone(),
-            prelogin_disable_labels: apply_plan.disable_labels.clone(),
+            prelogin_disable_labels: seed_labels,
         },
         None,
         now_unix,
@@ -385,18 +411,10 @@ mod tests {
         }
     }
 
-    fn floor() -> Vec<&'static str> {
-        KEEP_FLOOR_LABELS.to_vec()
-    }
-
     #[test]
-    fn keep_floor_labels_are_the_expected_fifteen_and_unique() {
-        assert_eq!(KEEP_FLOOR_LABELS.len(), 15);
-        let mut sorted = KEEP_FLOOR_LABELS.to_vec();
-        sorted.sort();
-        sorted.dedup();
-        assert_eq!(sorted.len(), 15);
+    fn keep_floor_labels_are_all_protected_by_the_single_catalog() {
         for required in [
+            "com.apple.SystemUIServer.agent",
             "com.apple.Finder",
             "com.apple.Dock.agent",
             "com.apple.controlcenter",
@@ -411,9 +429,10 @@ mod tests {
             "com.apple.distnoted.xpc.agent",
             "com.apple.wallpaper.agent",
             "com.apple.WindowManager.agent",
+            "dev.stage.runner.session",
             "dev.glance.lab.twin-runner",
         ] {
-            assert!(KEEP_FLOOR_LABELS.contains(&required), "{required}");
+            assert!(is_protected(required), "{required}");
         }
     }
 
@@ -486,9 +505,8 @@ mod tests {
             );
         }
 
-        let floor = floor();
         for label in &plan.disable_labels {
-            assert!(!floor.contains(&label.as_str()), "floor label {label}");
+            assert!(!is_protected(label), "floor label {label}");
         }
         for step in &plan.steps {
             if let ApplyStep::LaunchctlDisable {
@@ -498,7 +516,7 @@ mod tests {
                 argv,
             } = step
             {
-                assert!(!floor.contains(&label.as_str()), "floor step {label}");
+                assert!(!is_protected(label), "floor step {label}");
                 assert_eq!(*uid, 502);
                 assert_eq!(
                     argv,
@@ -592,9 +610,8 @@ mod tests {
         for label in &plan.enable_labels {
             assert!(!plan.disable_labels.contains(label));
         }
-        let floor = floor();
         for label in &plan.disable_labels {
-            assert!(!floor.contains(&label.as_str()), "{label}");
+            assert!(!is_protected(label), "{label}");
         }
         let enable_steps = plan
             .steps
@@ -751,11 +768,10 @@ mod tests {
                 assert_eq!(account, "glance-stage");
                 assert_eq!(*uid, 502);
                 assert_eq!(profile_hash, &provision.apply_plan.profile_hash);
-                assert_eq!(
-                    prelogin_disable_labels,
-                    &provision.apply_plan.disable_labels
-                );
-                assert_eq!(prelogin_disable_labels.len(), 33);
+                assert_eq!(prelogin_disable_labels.len(), 31);
+                assert!(prelogin_disable_labels
+                    .iter()
+                    .all(|label| is_allowed_interim_seed_label(LaunchdDomain::Gui, label)));
             }
             other => panic!("unexpected seed helper op {other:?}"),
         }

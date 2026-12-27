@@ -28,6 +28,7 @@ pub mod observe;
 pub mod profile;
 pub mod redact;
 pub mod registry;
+pub mod security;
 pub mod shadow;
 pub mod shellquote;
 pub mod sip;

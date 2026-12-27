@@ -49,23 +49,6 @@ const RESERVED_ACCOUNTS: [&str; 7] = [
 ];
 const TCC_SERVICES: [&str; 3] = ["accessibility", "listen_event", "screen_capture"];
 const PROTECTED_BUNDLES: [&str; 2] = ["com.heyimteee.glance", "com.hnc.Discord"];
-/// Protected login-quorum/session/capture labels that the helper never disables.
-const PROTECTED_LABELS: [&str; 14] = [
-    "com.apple.SystemUIServer.agent",
-    "com.apple.Finder",
-    "com.apple.Dock.agent",
-    "com.apple.controlcenter",
-    "com.apple.notificationcenterui.agent",
-    "com.apple.pboard",
-    "com.apple.universalaccessd",
-    "com.apple.AccessibilityUIServer",
-    "com.apple.TextInputMenuAgent",
-    "com.apple.tccd",
-    "com.apple.secd",
-    "com.apple.trustd.agent",
-    "com.apple.screensharing.agent",
-    "com.apple.screensharing",
-];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConsoleIdentity {
@@ -287,11 +270,11 @@ fn valid_tcc_bundle_id(value: &str) -> bool {
 }
 
 pub fn is_protected_label(label: &str) -> bool {
-    PROTECTED_LABELS.contains(&label)
+    crate::security::protected::is_protected(label)
 }
 
 pub fn protected_labels() -> &'static [&'static str] {
-    &PROTECTED_LABELS
+    crate::security::protected::protected_exact_labels()
 }
 
 fn require_approval(
@@ -390,10 +373,10 @@ pub const HELPER_APPROVAL_TTL_SECS: u64 = 600;
 
 pub fn helper_policy_digest() -> String {
     let policy = format!(
-        "{}|uid_min=502|reserved={}|protected={}|tcc_services={}",
+        "{}|uid_min=502|reserved={}|protected_catalog={}|tcc_services={}",
         HELPER_POLICY_VERSION,
         RESERVED_ACCOUNTS.join(","),
-        PROTECTED_LABELS.join(","),
+        crate::security::protected::protected_catalog_sha256(),
         TCC_SERVICES.join(",")
     );
     crate::evidence_v2::sha256_hex(policy.as_bytes())
@@ -797,11 +780,8 @@ pub fn parse_launchctl_disabled(output: &str) -> Result<Vec<String>> {
 }
 /// Validate that protected labels are enabled (not in the disabled set).
 pub fn ensure_protected_labels_enabled(disabled: &[String]) -> std::result::Result<(), String> {
-    for label in PROTECTED_LABELS {
-        if disabled
-            .iter()
-            .any(|disabled_label| disabled_label == label)
-        {
+    for label in disabled {
+        if is_protected_label(label) {
             return Err(format!(
                 "protected label {label} is disabled; baseline restore required"
             ));
@@ -1312,21 +1292,58 @@ pub fn validate_helper_op_args(op: &HelperOp) -> Result<()> {
     } = op
     {
         if prelogin_disable_labels.len() > MAX_PRELOGIN_DISABLE_LABELS {
-            return Err(Error::Refused(vec![format!(
-                "too many prelogin disable labels ({} > {MAX_PRELOGIN_DISABLE_LABELS})",
-                prelogin_disable_labels.len()
-            )]));
+            return Err(Error::Stage(Box::new(
+                crate::error::StageError::new(
+                    crate::error::ErrorCode::PolicyTrimEntryRefused,
+                    crate::error::Phase::Preflight,
+                    format!(
+                        "too many prelogin disable labels ({} > {MAX_PRELOGIN_DISABLE_LABELS})",
+                        prelogin_disable_labels.len()
+                    ),
+                )
+                .with_details(serde_json::json!({"reason": "raw_label"})),
+            )));
         }
         for label in prelogin_disable_labels {
-            if !valid_label(label) {
-                return Err(Error::Refused(vec![format!(
-                    "invalid launchd label '{label}' for prelogin disable"
-                )]));
-            }
             if is_protected_label(label) {
-                return Err(Error::Refused(vec![format!(
-                    "protected login/session/capture label '{label}' cannot be disabled"
-                )]));
+                return Err(Error::Stage(Box::new(crate::error::StageError::new(
+                    crate::error::ErrorCode::PolicyProtectedLabel,
+                    crate::error::Phase::Preflight,
+                    format!("protected login/session/capture label '{label}' cannot be disabled"),
+                ))));
+            }
+            if !valid_label(label) {
+                return Err(Error::Stage(Box::new(
+                    crate::error::StageError::new(
+                        crate::error::ErrorCode::PolicyTrimEntryRefused,
+                        crate::error::Phase::Preflight,
+                        format!("invalid launchd label '{label}' for prelogin disable"),
+                    )
+                    .with_details(serde_json::json!({"reason": "broad_or_invalid_label"})),
+                )));
+            }
+            if crate::security::has_uuid_segment(label) {
+                return Err(Error::Stage(Box::new(
+                    crate::error::StageError::new(
+                        crate::error::ErrorCode::PolicyTrimEntryRefused,
+                        crate::error::Phase::Preflight,
+                        format!("UUID-suffixed launchd label '{label}' cannot be seeded"),
+                    )
+                    .with_details(serde_json::json!({"reason": "uuid_label"})),
+                )));
+            }
+            if !crate::apply::is_allowed_interim_seed_label(crate::apply::LaunchdDomain::Gui, label)
+            {
+                return Err(Error::Stage(Box::new(
+                    crate::error::StageError::new(
+                        crate::error::ErrorCode::PolicyTrimEntryRefused,
+                        crate::error::Phase::Preflight,
+                        format!(
+                            "launchd label '{label}' is outside the gui-domain builtin catalog for seed-golden-home"
+                        ),
+                    )
+                    .with_details(serde_json::json!({"reason": "raw_label"})),
+                )));
             }
         }
     }
@@ -1574,11 +1591,22 @@ pub fn helper_actions_with_context(
                 .push(internal_action("prepare-golden-home", &prepare_args));
             for label in prelogin_disable_labels {
                 let target = format!("gui/{uid}/{label}");
-                details.commands.push(vec![
+                let argv = vec![
                     String::from("/bin/launchctl"),
                     String::from("disable"),
                     target.clone(),
-                ]);
+                ];
+                let allow_seed = |domain: &str, candidate: &str| {
+                    domain == "gui"
+                        && candidate == label
+                        && crate::apply::is_allowed_interim_seed_label(
+                            crate::apply::LaunchdDomain::Gui,
+                            candidate,
+                        )
+                };
+                crate::security::trim_argv::validate_trim_argv(&argv, *uid, &allow_seed)
+                    .map_err(|error| Error::Stage(Box::new(error)))?;
+                details.commands.push(argv);
                 details.launchd_labels.push(target);
             }
             details.users.push(account.clone());
@@ -1787,11 +1815,15 @@ pub fn helper_actions_with_context(
                 .push(String::from("read-only golden-home probe"));
         }
         HelperOp::SnapshotBaseline { uid, .. } => {
-            details.commands.push(vec![
+            let argv = vec![
                 String::from("/bin/launchctl"),
                 String::from("print-disabled"),
                 format!("gui/{uid}"),
-            ]);
+            ];
+            let deny_disable = |_: &str, _: &str| false;
+            crate::security::trim_argv::validate_trim_argv(&argv, *uid, &deny_disable)
+                .map_err(|error| Error::Stage(Box::new(error)))?;
+            details.commands.push(argv);
             details.launchd_labels.push(format!("gui/{uid}"));
             details
                 .privileges
@@ -1823,6 +1855,9 @@ pub fn helper_actions_with_context(
             let mut labels = baseline.disabled_labels.clone();
             labels.sort();
             labels.dedup();
+            let allow_baseline = |domain: &str, candidate: &str| {
+                domain == "gui" && labels.iter().any(|item| item == candidate)
+            };
             for label in &labels {
                 if !valid_label(label) {
                     return Err(Error::Refused(vec![format!(
@@ -1835,11 +1870,14 @@ pub fn helper_actions_with_context(
                     )]));
                 }
                 let target = format!("gui/{uid}/{label}");
-                details.commands.push(vec![
+                let argv = vec![
                     String::from("/bin/launchctl"),
                     String::from("disable"),
                     target.clone(),
-                ]);
+                ];
+                crate::security::trim_argv::validate_trim_argv(&argv, *uid, &allow_baseline)
+                    .map_err(|error| Error::Stage(Box::new(error)))?;
+                details.commands.push(argv);
                 details.launchd_labels.push(target);
             }
             let mut observed_labels = observed.to_vec();
@@ -1855,30 +1893,40 @@ pub fn helper_actions_with_context(
                     continue;
                 }
                 let target = format!("gui/{uid}/{label}");
-                details.commands.push(vec![
+                let argv = vec![
                     String::from("/bin/launchctl"),
                     String::from("enable"),
                     target.clone(),
-                ]);
+                ];
+                crate::security::trim_argv::validate_trim_argv(&argv, *uid, &allow_baseline)
+                    .map_err(|error| Error::Stage(Box::new(error)))?;
+                details.commands.push(argv);
                 details.launchd_labels.push(target);
             }
             let verify_target = format!("gui/{uid}");
-            details.commands.push(vec![
+            let verify_argv = vec![
                 String::from("/bin/launchctl"),
                 String::from("print-disabled"),
                 verify_target.clone(),
-            ]);
+            ];
+            crate::security::trim_argv::validate_trim_argv(&verify_argv, *uid, &allow_baseline)
+                .map_err(|error| Error::Stage(Box::new(error)))?;
+            details.commands.push(verify_argv);
             details.launchd_labels.push(verify_target);
             details
                 .privileges
                 .push(String::from("root helper (baseline)"));
         }
         HelperOp::VerifyBaseline { uid, .. } => {
-            details.commands.push(vec![
+            let argv = vec![
                 String::from("/bin/launchctl"),
                 String::from("print-disabled"),
                 format!("gui/{uid}"),
-            ]);
+            ];
+            let deny_disable = |_: &str, _: &str| false;
+            crate::security::trim_argv::validate_trim_argv(&argv, *uid, &deny_disable)
+                .map_err(|error| Error::Stage(Box::new(error)))?;
+            details.commands.push(argv);
             details.launchd_labels.push(format!("gui/{uid}"));
             details
                 .privileges
@@ -2110,8 +2158,8 @@ mod tests {
             uid: 502,
             profile_hash: String::from("deadbeef"),
             prelogin_disable_labels: vec![
-                String::from("com.apple.Siri.agent"),
-                String::from("com.apple.spotlight"),
+                String::from("com.apple.mediaremoteagent"),
+                String::from("com.apple.corespotlightd"),
             ],
         };
         let plan = plan_helper_op(seed, None, 100).expect("seed golden");
@@ -2129,9 +2177,9 @@ mod tests {
                 "--profile-hash",
                 "deadbeef",
                 "--prelogin-disable-label",
-                "com.apple.Siri.agent",
+                "com.apple.mediaremoteagent",
                 "--prelogin-disable-label",
-                "com.apple.spotlight",
+                "com.apple.corespotlightd",
             ]
         );
         assert_shell_free(&plan);
@@ -2579,7 +2627,7 @@ mod tests {
                 account: account.clone(),
                 uid,
                 profile_hash: String::from("abc123"),
-                prelogin_disable_labels: vec![String::from("com.example.prelogin")],
+                prelogin_disable_labels: vec![String::from("com.apple.mediaremoteagent")],
             },
             HelperOp::ResetHomeFromGolden {
                 account: account.clone(),
@@ -3115,14 +3163,6 @@ mod tests {
         };
         assert!(preview_helper_op(op, 100, None).is_err());
 
-        let label_ok = "a".repeat(MAX_LABEL_LEN);
-        let op = HelperOp::SeedGoldenHome {
-            account: String::from("stageaccount"),
-            uid: 502,
-            profile_hash: String::from("h"),
-            prelogin_disable_labels: vec![label_ok],
-        };
-        assert!(preview_helper_op(op, 100, None).is_ok());
         let label_too_long = "a".repeat(MAX_LABEL_LEN + 1);
         let op = HelperOp::SeedGoldenHome {
             account: String::from("stageaccount"),
@@ -3132,18 +3172,8 @@ mod tests {
         };
         assert!(preview_helper_op(op, 100, None).is_err());
 
-        let labels_ok: Vec<String> = (0..MAX_PRELOGIN_DISABLE_LABELS)
-            .map(|index| format!("com.example.label-{index}"))
-            .collect();
-        let op = HelperOp::SeedGoldenHome {
-            account: String::from("stageaccount"),
-            uid: 502,
-            profile_hash: String::from("h"),
-            prelogin_disable_labels: labels_ok,
-        };
-        assert!(preview_helper_op(op, 100, None).is_ok());
         let labels_too_many: Vec<String> = (0..=MAX_PRELOGIN_DISABLE_LABELS)
-            .map(|index| format!("com.example.label-{index}"))
+            .map(|_| String::from("com.apple.mediaremoteagent"))
             .collect();
         let op = HelperOp::SeedGoldenHome {
             account: String::from("stageaccount"),

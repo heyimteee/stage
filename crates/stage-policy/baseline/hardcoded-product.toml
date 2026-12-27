@@ -1,7 +1,7 @@
 [[finding]]
 path = "crates/stage-core/src/apply.rs"
 pattern = "glance"
-count = 14
+count = 13
 
 [[finding]]
 path = "crates/stage-core/src/approvals.rs"

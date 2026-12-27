@@ -349,6 +349,7 @@ define_error_codes!(
     PolicyHelperOpUnapproved => ("policy.helper_op_unapproved", PolicyRefusal, 97, Never),
     PolicyShadowDisabled => ("policy.shadow_disabled", PolicyRefusal, 97, Never),
     PolicyConsentMissing => ("policy.consent_missing", PolicyRefusal, 97, Never),
+    PolicyTrimEntryRefused => ("policy.trim_entry_refused", PolicyRefusal, 97, Never),
     LifecycleInvalidTransition => ("lifecycle.invalid_transition", PolicyRefusal, 97, Never),
     CapabilityMissing => ("capability.missing", CapabilityFailure, 7, Never),
     CapabilityModeUnavailable => ("capability.mode_unavailable", CapabilityFailure, 7, Never),
@@ -1810,7 +1811,13 @@ pub fn from_legacy_error(error: &crate::Error) -> StageError {
         Error::Refused(problems) => {
             let joined = problems.join("; ");
             let lower = joined.to_ascii_lowercase();
-            let code = if lower.contains("protected label") || lower.contains("com.apple.") {
+            let code = if lower.contains("protected label")
+                || lower.contains("protected login/session/capture label")
+            {
+                ErrorCode::PolicyProtectedLabel
+            } else if lower.contains("trim_entry_refused") || lower.contains("prelogin disable") {
+                ErrorCode::PolicyTrimEntryRefused
+            } else if lower.contains("com.apple.") {
                 ErrorCode::PolicyProtectedLabel
             } else if lower.contains("lease") {
                 ErrorCode::PolicyLeaseConflict
