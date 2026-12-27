@@ -2010,20 +2010,30 @@ fn collect_trash_entries_nofollow(root: &Path) -> Result<Vec<(PathBuf, bool)>, S
     };
     let mut paths: Vec<PathBuf> = Vec::new();
     for entry in entries {
-        let entry = entry.map_err(|error| {
-            io_error(format!("read evidence trash {}: {error}", trash.display()))
-        })?;
-        paths.push(entry.path());
+        match entry {
+            Ok(entry) => paths.push(entry.path()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(io_error(format!(
+                    "read evidence trash {}: {error}",
+                    trash.display()
+                )))
+            }
+        }
     }
     paths.sort();
     let mut validated = Vec::with_capacity(paths.len());
     for path in paths {
-        let meta = fs::symlink_metadata(&path).map_err(|error| {
-            io_error(format!(
-                "stat evidence trash entry {}: {error}",
-                path.display()
-            ))
-        })?;
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(io_error(format!(
+                    "stat evidence trash entry {}: {error}",
+                    path.display()
+                )))
+            }
+        };
         if meta.file_type().is_symlink()
             || !(meta.file_type().is_dir() || meta.file_type().is_file())
         {

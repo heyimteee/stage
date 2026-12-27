@@ -1287,7 +1287,15 @@ fn extract_host_key(bundle_dir: &Path) -> Result<Option<String>, StageError> {
         );
     };
     match state {
-        "unprobed" => Ok(None),
+        "unprobed" => {
+            if obj.contains_key("value") {
+                return Err(schema_error(
+                    "fingerprint.json extensions.host_key unprobed state must not carry a value",
+                )
+                .with_details(json!({"reason": "malformed"})));
+            }
+            Ok(None)
+        }
         "observed" => {
             let Some(raw) = obj.get("value").and_then(Value::as_str) else {
                 return Err(schema_error(
@@ -1338,7 +1346,10 @@ impl<W: Write> Write for LeakGateWriter<'_, W> {
                 "output leak gate rejected entry",
             ));
         }
-        self.inner.write(buffer)
+        // Write the entire buffer before returning so callers using `Write::write_all` never
+        // re-push the unwritten tail into `self.scanner` and corrupt its carry state.
+        self.inner.write_all(buffer)?;
+        Ok(buffer.len())
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
@@ -3585,5 +3596,60 @@ mod stream_redaction_tests {
             "{}",
             error.message
         );
+    }
+
+    #[test]
+    fn leak_gate_writer_survives_short_writes_without_corrupting_carry() {
+        struct ShortWriter {
+            limit: usize,
+            out: Vec<u8>,
+        }
+        impl Write for ShortWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                let n = buf.len().min(self.limit);
+                self.out.extend_from_slice(&buf[..n]);
+                Ok(n)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let redactor = redactor();
+        // Word needle ending at chunk boundary followed by space: short writes must not re-push
+        // the tail and corrupt the carry into "local-userlocal-user ".
+        let mut inner = ShortWriter {
+            limit: 5,
+            out: Vec::new(),
+        };
+        let mut scanner = LeakScanner::new(&redactor, &[]);
+        {
+            let mut gate = LeakGateWriter {
+                inner: &mut inner,
+                scanner: &mut scanner,
+                hit: None,
+            };
+            gate.write_all(b"header local-user").unwrap();
+            let err = gate.write_all(b" tail");
+            assert!(err.is_err(), "short-write stream must still detect leak");
+            assert_eq!(gate.hit, Some(LeakClass::Account));
+        }
+        // Word needle ending at chunk boundary followed by 's': must NOT false-positive.
+        let mut inner = ShortWriter {
+            limit: 5,
+            out: Vec::new(),
+        };
+        let mut scanner = LeakScanner::new(&redactor, &[]);
+        {
+            let mut gate = LeakGateWriter {
+                inner: &mut inner,
+                scanner: &mut scanner,
+                hit: None,
+            };
+            gate.write_all(b"header local-user").unwrap();
+            gate.write_all(b"s tail").unwrap();
+            assert_eq!(gate.hit, None);
+        }
+        assert_eq!(scanner.finish(), None);
+        assert_eq!(inner.out, b"header local-users tail");
     }
 }

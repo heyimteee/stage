@@ -1183,11 +1183,11 @@ pub fn make_tree_writable(path: &Path) -> Result<(), StageError> {
     durable::tag(
         "store.make_tree_writable",
         DurableWriteClass::Authoritative,
-        make_tree_writable_inner(path),
+        make_tree_writable_inner(path, false),
     )
 }
 
-fn make_tree_writable_inner(path: &Path) -> Result<(), StageError> {
+fn make_tree_writable_inner(path: &Path, tolerate_not_found: bool) -> Result<(), StageError> {
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -1199,8 +1199,13 @@ fn make_tree_writable_inner(path: &Path) -> Result<(), StageError> {
     let mut changed = false;
     let mut stack = vec![path.to_path_buf()];
     while let Some(current) = stack.pop() {
-        let metadata =
-            fs::symlink_metadata(&current).map_err(|error| io_error("stat tree path", error))?;
+        let metadata = match fs::symlink_metadata(&current) {
+            Ok(metadata) => metadata,
+            Err(error) if tolerate_not_found && error.kind() == std::io::ErrorKind::NotFound => {
+                continue
+            }
+            Err(error) => return Err(io_error("stat tree path", error)),
+        };
         if metadata.file_type().is_symlink() {
             continue;
         }
@@ -1209,25 +1214,53 @@ fn make_tree_writable_inner(path: &Path) -> Result<(), StageError> {
             {
                 use std::os::unix::fs::PermissionsExt;
                 if metadata.permissions().mode() & 0o700 != 0o700 {
-                    fs::set_permissions(&current, fs::Permissions::from_mode(0o700))
-                        .map_err(|error| io_error("make directory writable", error))?;
-                    changed = true;
+                    match fs::set_permissions(&current, fs::Permissions::from_mode(0o700)) {
+                        Ok(()) => changed = true,
+                        Err(error)
+                            if tolerate_not_found
+                                && error.kind() == std::io::ErrorKind::NotFound =>
+                        {
+                            continue
+                        }
+                        Err(error) => return Err(io_error("make directory writable", error)),
+                    }
                 }
             }
-            let entries =
-                fs::read_dir(&current).map_err(|error| io_error("read tree directory", error))?;
+            let entries = match fs::read_dir(&current) {
+                Ok(entries) => entries,
+                Err(error)
+                    if tolerate_not_found && error.kind() == std::io::ErrorKind::NotFound =>
+                {
+                    continue
+                }
+                Err(error) => return Err(io_error("read tree directory", error)),
+            };
             for entry in entries {
-                let entry = entry.map_err(|error| io_error("read tree entry", error))?;
-                stack.push(entry.path());
+                match entry {
+                    Ok(entry) => stack.push(entry.path()),
+                    Err(error)
+                        if tolerate_not_found && error.kind() == std::io::ErrorKind::NotFound =>
+                    {
+                        continue
+                    }
+                    Err(error) => return Err(io_error("read tree entry", error)),
+                }
             }
         } else if metadata.is_file() {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
                 if metadata.permissions().mode() & 0o600 != 0o600 {
-                    fs::set_permissions(&current, fs::Permissions::from_mode(0o600))
-                        .map_err(|error| io_error("make file writable", error))?;
-                    changed = true;
+                    match fs::set_permissions(&current, fs::Permissions::from_mode(0o600)) {
+                        Ok(()) => changed = true,
+                        Err(error)
+                            if tolerate_not_found
+                                && error.kind() == std::io::ErrorKind::NotFound =>
+                        {
+                            continue
+                        }
+                        Err(error) => return Err(io_error("make file writable", error)),
+                    }
                 }
             }
         }
@@ -1303,10 +1336,16 @@ pub fn remove_dir_all_if_exists(path: &Path) -> Result<(), StageError> {
     )
 }
 
+fn make_tree_writable_tolerant(path: &Path) -> Result<(), StageError> {
+    durable::tag(
+        "store.make_tree_writable",
+        DurableWriteClass::Authoritative,
+        make_tree_writable_inner(path, true),
+    )
+}
+
 fn remove_dir_all_if_exists_inner(path: &Path) -> Result<(), StageError> {
-    if path.exists() {
-        make_tree_writable(path)?;
-    }
+    make_tree_writable_tolerant(path)?;
     match fs::remove_dir_all(path) {
         Ok(()) => {
             if let Some(parent) = path.parent() {
@@ -1446,17 +1485,24 @@ pub fn lock_exclusive_timeout(
     path: &Path,
     budget: std::time::Duration,
 ) -> Result<Option<LockGuard>, StageError> {
-    let deadline = std::time::Instant::now() + budget;
+    let deadline = std::time::Instant::now().checked_add(budget);
     loop {
         if let Some(guard) = try_lock_exclusive(path)? {
             return Ok(Some(guard));
         }
-        let now = std::time::Instant::now();
-        if now >= deadline {
-            return Ok(None);
-        }
-        let remaining = deadline.saturating_duration_since(now);
-        lock_retry_backoff(remaining.min(std::time::Duration::from_millis(10)));
+        let step = match deadline {
+            Some(deadline) => {
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    return Ok(None);
+                }
+                deadline
+                    .saturating_duration_since(now)
+                    .min(std::time::Duration::from_millis(10))
+            }
+            None => std::time::Duration::from_millis(10),
+        };
+        lock_retry_backoff(step);
     }
 }
 
@@ -1615,13 +1661,20 @@ fn open_lock_file_inner(path: &Path) -> Result<File, StageError> {
                 ) {
                     Ok(fd) => (File::from(fd), false),
                     Err(nix::errno::Errno::EEXIST) => {
-                        let fd = nix::fcntl::openat(
+                        let fd = match nix::fcntl::openat(
                             &parent_file,
                             file_name,
                             no_create,
                             nix::sys::stat::Mode::empty(),
-                        )
-                        .map_err(|error| io_error("open lock file", std::io::Error::from(error)))?;
+                        ) {
+                            Ok(fd) => fd,
+                            Err(nix::errno::Errno::ELOOP) => {
+                                return Err(unsafe_lock_error(path, "lock path is a symlink"));
+                            }
+                            Err(error) => {
+                                return Err(io_error("open lock file", std::io::Error::from(error)))
+                            }
+                        };
                         (File::from(fd), true)
                     }
                     Err(error) => {

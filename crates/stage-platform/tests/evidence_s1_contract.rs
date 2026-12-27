@@ -776,12 +776,49 @@ mod tests {
         assert!(String::from_utf8_lossy(&art_entry.1).contains("artifact saw <REDACTED>"));
     }
 
+    fn incompressible_blob(len: usize, seed: u64) -> Vec<u8> {
+        let mut state = seed;
+        let mut blob = Vec::with_capacity(len);
+        blob.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        while blob.len() < len {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            let byte = (state >> 56) as u8;
+            // Keep bytes outside ASCII printable delimiters/alpha so random data cannot accidentally
+            // match our ASCII identity needles (or percent/unicode escapes).
+            blob.push(byte | 0x80);
+        }
+        blob
+    }
+
+    #[test]
+    fn leak_gate_handles_incompressible_short_writes_without_corrupting_carry() {
+        // Incompressible >64 KiB payload forces flate2::GzEncoder::write to return short writes
+        // (< 64 KiB); the gate must not re-push unwritten tail bytes into the scanner carry.
+        let needle = b"/tmp/local-home/x";
+        let mut leaking = incompressible_blob(160_000, 0x1234_5678_9abc_def0);
+        let at = 64 * 1024 - 5;
+        leaking[at..at + needle.len()].copy_from_slice(needle);
+        let (_root, out, result) = export_visual(&leaking);
+        let error = result.expect_err("straddling needle in incompressible stream must fail gate");
+        assert_gate_failure(&error, "home_path", "/tmp/local-home");
+        assert!(!out.exists());
+
+        // Clean >128 KiB incompressible payload must pass with zero false positives.
+        let clean = incompressible_blob(160_000, 0xfedc_ba98_7654_3210);
+        let (_root, out, result) = export_visual(&clean);
+        result.expect("clean incompressible stream must pass the gate");
+        assert!(out.exists());
+    }
+
     #[test]
     fn export_rejects_malformed_empty_or_whitespace_host_key() {
         for bad_value in [
             serde_json::json!({"state": "observed", "value": "", "source": "host_probe", "observed_at_unix": 1}),
             serde_json::json!({"state": "observed", "value": "   ", "source": "host_probe", "observed_at_unix": 1}),
             serde_json::json!({"state": "observed", "value": 123, "source": "host_probe", "observed_at_unix": 1}),
+            serde_json::json!({"state": "unprobed", "value": "unexpected"}),
             serde_json::json!({"state": "unknown_state"}),
         ] {
             let root = Tmp::new();
@@ -933,6 +970,47 @@ mod tests {
                         .expect("every tombstone line must be valid JSON");
                     assert!(parsed.is_object());
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn concurrent_trash_cleanup_never_fails_with_not_found() {
+        let root = Tmp::new();
+        for round in 0..8 {
+            let trash = root.join(".trash");
+            make_dir(&trash);
+            for i in 0..16 {
+                let dir = trash.join(format!("run-round{round}-item{i}"));
+                let nested = dir.join("a/b/c");
+                make_dir(&nested);
+                for f in 0..4 {
+                    let file = nested.join(format!("f{f}.txt"));
+                    fs::write(&file, b"trash").unwrap();
+                    fs::set_permissions(&file, fs::Permissions::from_mode(0o400)).unwrap();
+                }
+                fs::set_permissions(&nested, fs::Permissions::from_mode(0o500)).unwrap();
+                fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).unwrap();
+            }
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+            let mut handles = Vec::new();
+            for _ in 0..4 {
+                let r = root.path.clone();
+                let b = std::sync::Arc::clone(&barrier);
+                handles.push(std::thread::spawn(move || {
+                    b.wait();
+                    match safe_user_scope_fixes(&r, NOW) {
+                        Ok(_) => {}
+                        Err(error) => assert_eq!(
+                            error.code,
+                            ErrorCode::DaemonBusy,
+                            "concurrent trash cleanup must never fail with I/O error: {error:?}"
+                        ),
+                    }
+                }));
+            }
+            for handle in handles {
+                handle.join().unwrap();
             }
         }
     }
