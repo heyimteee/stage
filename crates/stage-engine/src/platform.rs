@@ -574,3 +574,20 @@ pub fn missing_capabilities_error(mode: ModeId, check: &RequirementCheck) -> Sta
     });
     error
 }
+
+#[cfg(test)]
+mod tests {
+    use super::map_kill_errno;
+    use nix::errno::Errno;
+    use stage_core::error::ErrorCode;
+
+    #[test]
+    fn kill_error_mapping_eperm_live_esrch_dead_other_error() {
+        assert_eq!(map_kill_errno(Errno::EPERM, 4242).unwrap(), true);
+        assert_eq!(map_kill_errno(Errno::ESRCH, 4242).unwrap(), false);
+        let invalid = map_kill_errno(Errno::EINVAL, 4242).unwrap_err();
+        assert_eq!(invalid.code, ErrorCode::HostIoError);
+        let other = map_kill_errno(Errno::EIO, 4242).unwrap_err();
+        assert_eq!(other.code, ErrorCode::HostIoError);
+    }
+}
