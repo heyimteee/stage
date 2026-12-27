@@ -1172,3 +1172,220 @@ fn printed_bootstrap_command_is_shell_quoted_and_round_trips_to_the_argv() {
         plan.bootstrap_command
     );
 }
+
+#[test]
+fn corpus_74_75_install_and_uninstall_plans_fence_trim_state_first_and_preserve_trim_and_consent() {
+    let root = TempRoot::new("plan-trim-fence");
+    let config = fixture_config(&root);
+    let installer_source = root.join("built/stage-install");
+    std::fs::write(&installer_source, b"installer-binary").unwrap();
+
+    let install =
+        plan_for_verb(&config, &installer_source, InstallVerb::InstallHelper, true).unwrap();
+    assert_eq!(
+        install.steps.first().map(|step| step.id.as_str()),
+        Some("check-trim-state"),
+        "install-helper must check/fence trim state before any mutation: {:?}",
+        install
+            .steps
+            .iter()
+            .map(|step| step.id.as_str())
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        install.steps[0].in_process.as_deref(),
+        Some("check_trim_state")
+    );
+    let trim_path = config.helper_state_dir.join("trim");
+    let consent_path = config.helper_state_dir.join("bare-consent.json");
+    for spec in &install.files {
+        assert!(!spec.path.starts_with(&trim_path));
+        assert_ne!(spec.path, consent_path);
+    }
+
+    let uninstall = plan_for_verb(
+        &config,
+        &installer_source,
+        InstallVerb::UninstallHelper,
+        true,
+    )
+    .unwrap();
+    assert_eq!(
+        uninstall.steps.first().map(|step| step.id.as_str()),
+        Some("check-trim-state"),
+        "uninstall-helper must check/fence trim state before bootout or file removal: {:?}",
+        uninstall
+            .steps
+            .iter()
+            .map(|step| step.id.as_str())
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        uninstall.steps[0].in_process.as_deref(),
+        Some("check_trim_state")
+    );
+    for removed in &uninstall.removed_files {
+        assert!(!removed.starts_with(&trim_path));
+        assert_ne!(removed, &consent_path);
+    }
+}
+
+#[test]
+fn corpus_79_sudoers_drop_in_enforces_zero_timestamp_timeout_and_passwords_consent_bare() {
+    let root = TempRoot::new("sudoers-consent");
+    let config = fixture_config(&root);
+    let drop_in = config.sudoers_content().unwrap();
+    let installer = config.installer_path.to_string_lossy();
+
+    let expected_defaults = format!("Defaults!{installer} timestamp_timeout=0");
+    assert!(
+        drop_in.lines().any(|line| line.trim() == expected_defaults),
+        "missing timestamp_timeout=0 line in:\n{drop_in}"
+    );
+    assert!(
+        !drop_in.contains("consent-bare"),
+        "consent-bare must never appear in NOPASSWD drop-in:\n{drop_in}"
+    );
+    assert!(
+        !drop_in.contains("approve"),
+        "approve must never appear in NOPASSWD drop-in:\n{drop_in}"
+    );
+
+    // Fake sudo policy evaluator over the rendered drop-in: parses Defaults! and NOPASSWD rules.
+    let mut timestamp_timeout_zero = false;
+    let mut nopasswd_commands: Vec<String> = Vec::new();
+    for line in drop_in.lines().map(str::trim) {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line == expected_defaults {
+            timestamp_timeout_zero = true;
+        } else if let Some(rest) =
+            line.strip_prefix(&format!("{} ALL=(root) NOPASSWD:", config.owner))
+        {
+            for cmd in rest.split(',') {
+                nopasswd_commands.push(cmd.trim().to_owned());
+            }
+        }
+    }
+    assert!(timestamp_timeout_zero);
+
+    let requires_password = |invoked_cmd: &str| -> bool {
+        let is_nopasswd = nopasswd_commands
+            .iter()
+            .any(|allowed| allowed == invoked_cmd);
+        !is_nopasswd
+    };
+    let can_reuse_cached_credential = || -> bool { !timestamp_timeout_zero };
+
+    assert!(!requires_password(&format!("{installer} install-helper")));
+    assert!(!requires_password(&format!("{installer} uninstall-helper")));
+    assert!(!requires_password(&format!("{installer} status")));
+    assert!(requires_password(&format!("{installer} consent-bare")));
+    assert!(requires_password(&format!(
+        "{installer} --config /etc/stage.json consent-bare --disclosure-sha256 a --trim-set-sha256 b"
+    )));
+    assert!(requires_password(&format!(
+        "{installer} approve {}",
+        "a".repeat(64)
+    )));
+    assert!(!can_reuse_cached_credential());
+}
+
+#[test]
+fn corpus_74_75_76_installer_trim_fence_refuses_pending_failed_corrupt_unreadable_and_preserves_state(
+) {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let blocking_cases: &[(&str, &str, &[u8])] = &[
+        (
+            "bare-awaiting-login-proof",
+            "tx-503.json",
+            br#"{"mode":"bare","state":"awaiting_login_proof"}"#,
+        ),
+        (
+            "bare-active",
+            "tx-503.json",
+            br#"{"mode":"bare","state":"active"}"#,
+        ),
+        (
+            "bare-failed",
+            "tx-503.json",
+            br#"{"mode":"bare","state":"failed"}"#,
+        ),
+        (
+            "twin-applying",
+            "tx-503.json",
+            br#"{"mode":"twin","state":"applying"}"#,
+        ),
+        (
+            "twin-failed",
+            "tx-503.json",
+            br#"{"mode":"twin","state":"failed"}"#,
+        ),
+        ("corrupt-unacked", "tx-503.corrupt-1700000000", b"corrupt"),
+    ];
+
+    for (name, file_name, bytes) in blocking_cases {
+        let root = TempRoot::new("install-fence-block");
+        let state_dir = root.join("state");
+        let trim = state_dir.join("trim");
+        std::fs::create_dir_all(&trim).unwrap();
+        let entry_path = trim.join(file_name);
+        std::fs::write(&entry_path, bytes).unwrap();
+        let consent_path = state_dir.join("bare-consent.json");
+        let consent_bytes = br#"{"schema_version":1,"consent_id":"bc-0123456789abcdef"}"#;
+        std::fs::write(&consent_path, consent_bytes).unwrap();
+
+        for verb in [InstallVerb::InstallHelper, InstallVerb::UninstallHelper] {
+            let err = stage_install::enforce_trim_fence_for_verb(&state_dir, verb).unwrap_err();
+            assert_eq!(
+                err.code,
+                ErrorCode::DaemonRecoveryRequired,
+                "{name}/{verb:?}: {err:?}"
+            );
+            assert_eq!(err.details["reason"], "bare_tx_pending");
+        }
+        assert_eq!(std::fs::read(&entry_path).unwrap(), *bytes);
+        assert_eq!(std::fs::read(&consent_path).unwrap(), consent_bytes);
+    }
+
+    // Corpus 76: unreadable trim/ refuses both install-helper and uninstall-helper (never "no tx").
+    let root = TempRoot::new("install-fence-unreadable");
+    let state_dir = root.join("state");
+    let trim = state_dir.join("trim");
+    std::fs::create_dir_all(&trim).unwrap();
+    std::fs::set_permissions(&trim, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let readable = std::fs::read_dir(&trim).is_ok();
+    if !readable {
+        for verb in [InstallVerb::InstallHelper, InstallVerb::UninstallHelper] {
+            let err = stage_install::enforce_trim_fence_for_verb(&state_dir, verb).unwrap_err();
+            assert_eq!(err.code, ErrorCode::DaemonRecoveryRequired);
+            assert_eq!(err.details["reason"], "bare_tx_pending");
+        }
+    }
+    std::fs::set_permissions(&trim, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    // Clean trim/ (with provisioning-<uid>.json, active Twin tx, and bare-consent.json) passes and
+    // leaves every byte untouched.
+    let root = TempRoot::new("install-fence-clean");
+    let state_dir = root.join("state");
+    let trim = state_dir.join("trim");
+    std::fs::create_dir_all(&trim).unwrap();
+    let prov = trim.join("provisioning-503.json");
+    let prov_bytes = br#"{"schema_version":1,"uid":503,"created_at":100,"seeded":true}"#;
+    std::fs::write(&prov, prov_bytes).unwrap();
+    let twin_tx = trim.join("tx-503.json");
+    let twin_bytes = br#"{"mode":"twin","state":"active"}"#;
+    std::fs::write(&twin_tx, twin_bytes).unwrap();
+    let consent = state_dir.join("bare-consent.json");
+    let consent_bytes = br#"{"schema_version":1,"consent_id":"bc-0123456789abcdef"}"#;
+    std::fs::write(&consent, consent_bytes).unwrap();
+
+    for verb in [InstallVerb::InstallHelper, InstallVerb::UninstallHelper] {
+        stage_install::enforce_trim_fence_for_verb(&state_dir, verb).unwrap();
+    }
+    assert_eq!(std::fs::read(&prov).unwrap(), prov_bytes);
+    assert_eq!(std::fs::read(&twin_tx).unwrap(), twin_bytes);
+    assert_eq!(std::fs::read(&consent).unwrap(), consent_bytes);
+}

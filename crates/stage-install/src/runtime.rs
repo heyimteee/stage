@@ -18,7 +18,14 @@ use crate::config::{
     check_root_owned_file, check_root_owned_path, layout_path_for_installer,
     read_root_file_metadata, verify_path_ancestors, InstallConfig,
 };
-use crate::plan::{InstallFileSpec, InstallPlan};
+use crate::plan::{InstallFileSpec, InstallPlan, InstallVerb};
+
+/// Fail-closed trim-state fence for `install-helper` and `uninstall-helper` (§0.22, Slice 1):
+/// refuses any pending, failed, corrupt-unacknowledged, unknown or unreadable entry under
+/// `<helper state>/trim/` (`active` Twin exempt) while preserving `trim/` and `bare-consent.json`.
+pub fn enforce_trim_fence_for_verb(state_dir: &Path, verb: InstallVerb) -> Result<(), StageError> {
+    stage_core::security::trim_state::ensure_no_pending_trim(state_dir, verb.as_str())
+}
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -947,6 +954,10 @@ impl InstallStepContext<'_> {
                     }
                     Ok(())
                 }
+                "check_trim_state" => stage_core::security::trim_state::ensure_no_pending_trim(
+                    &config.helper_state_dir,
+                    &plan.verb,
+                ),
                 "verify_state_dir" => {
                     let path = step.target_path.as_deref().ok_or_else(|| {
                         runtime_error(
@@ -1022,6 +1033,7 @@ pub fn execute_install(
     runner: &dyn ProcessRunner,
 ) -> Result<serde_json::Value, StageError> {
     config.validate()?;
+    enforce_trim_fence_for_verb(&config.helper_state_dir, InstallVerb::InstallHelper)?;
     if !bootstrap {
         check_installer_binary(&config.installer_path)?;
     }
@@ -1138,6 +1150,7 @@ pub fn execute_uninstall(
     runner: &dyn ProcessRunner,
 ) -> Result<serde_json::Value, StageError> {
     config.validate()?;
+    enforce_trim_fence_for_verb(&config.helper_state_dir, InstallVerb::UninstallHelper)?;
     check_installer_binary(&config.installer_path)?;
     let policy = resolve_policy(config, false)?;
     if config.helper_dest.exists() {
@@ -1172,7 +1185,7 @@ pub fn execute_uninstall(
             records: &empty_records,
         };
         if let Err(error) = context.apply(step) {
-            if step.id == "verify-removed" {
+            if step.id == "check-trim-state" || step.id == "verify-removed" {
                 return Err(error);
             }
             if first_error.is_none() {

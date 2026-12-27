@@ -370,6 +370,18 @@ pub fn plan_install_with_hashes(
         sudoers_spec.clone(),
     ];
     let mut steps = Vec::new();
+    let mut check_trim = step(
+        "check-trim-state",
+        "verify-trim-state",
+        format!(
+            "verify no pending or corrupt trim transaction blocks install-helper under {} (preserves trim/ and bare-consent.json)",
+            config.helper_state_dir.display()
+        ),
+        true,
+    );
+    check_trim.target_path = Some(config.helper_state_dir.clone());
+    check_trim.in_process = Some(String::from("check_trim_state"));
+    steps.push(check_trim);
     let mut verify_helper = step(
         "verify-helper-signature",
         "verify-signature",
@@ -651,6 +663,18 @@ pub fn plan_uninstall(config: &InstallConfig, dry_run: bool) -> Result<InstallPl
         },
     ];
     let mut steps = Vec::new();
+    let mut check_trim = step(
+        "check-trim-state",
+        "verify-trim-state",
+        format!(
+            "verify no pending or corrupt trim transaction blocks uninstall-helper under {} (preserves trim/ and bare-consent.json)",
+            config.helper_state_dir.display()
+        ),
+        true,
+    );
+    check_trim.target_path = Some(config.helper_state_dir.clone());
+    check_trim.in_process = Some(String::from("check_trim_state"));
+    steps.push(check_trim);
     let mut verify_installer = step(
         "verify-installer-trust",
         "verify",
