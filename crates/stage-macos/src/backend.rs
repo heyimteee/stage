@@ -129,7 +129,12 @@ impl MacHostConfig {
     }
 
     pub fn from_env() -> Result<Self, StageError> {
-        let cfg = stage_platform::config::load(None).map_err(|error| {
+        Self::from_config_path(None)
+    }
+
+    /// Load the platform config from `path` (or `$STAGE_CONFIG` / the default file when `None`).
+    pub fn from_config_path(path: Option<&std::path::Path>) -> Result<Self, StageError> {
+        let cfg = stage_platform::config::load(path).map_err(|error| {
             StageError::new(
                 ErrorCode::ConfigInvalidToml,
                 Phase::Preflight,

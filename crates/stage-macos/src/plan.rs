@@ -111,6 +111,9 @@ pub struct DaemonPlanInputs {
     pub socket: PathBuf,
     pub launch_agents_dir: PathBuf,
     pub logs_dir: PathBuf,
+    /// Resolved config file the daemon is started with (`--config`), so the daemon and the CLI
+    /// read one config.
+    pub config: PathBuf,
     pub uid: u32,
     pub action: PlanAction,
 }
@@ -132,7 +135,15 @@ impl PlanAction {
     }
 }
 
-fn plist_xml(label: &str, program: &str, socket: &str, logs_dir: &str, backend: &str) -> String {
+fn plist_xml(
+    label: &str,
+    program: &str,
+    socket: &str,
+    logs_dir: &str,
+    backend: &str,
+    config: &str,
+) -> String {
+    let config = xml_escape(config);
     let label = xml_escape(label);
     let program = xml_escape(program);
     let socket = xml_escape(socket);
@@ -152,6 +163,8 @@ fn plist_xml(label: &str, program: &str, socket: &str, logs_dir: &str, backend: 
     <string>{backend}</string>
     <string>--socket</string>
     <string>{socket}</string>
+    <string>--config</string>
+    <string>{config}</string>
   </array>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
@@ -186,6 +199,7 @@ pub fn plan_daemon_setup(inputs: &DaemonPlanInputs) -> Result<SetupPlan, StageEr
     let socket = ensure_absolute_safe(&inputs.socket, "daemon socket")?;
     let launch_agents = ensure_absolute_safe(&inputs.launch_agents_dir, "LaunchAgents dir")?;
     let logs_dir = ensure_absolute_safe(&inputs.logs_dir, "daemon log dir")?;
+    let config = ensure_absolute_safe(&inputs.config, "daemon config")?;
     let plist_path = PathBuf::from(&launch_agents).join(format!("{}.plist", inputs.label));
     let plist = plist_path.to_string_lossy().into_owned();
     let target = format!("gui/{}/{}", inputs.uid, inputs.label);
@@ -203,7 +217,26 @@ pub fn plan_daemon_setup(inputs: &DaemonPlanInputs) -> Result<SetupPlan, StageEr
     };
     match inputs.action {
         PlanAction::Setup => {
-            let contents = plist_xml(&inputs.label, &program, &socket, &logs_dir, &inputs.backend);
+            // launchd opens StandardOutPath/StandardErrorPath itself and does not create the
+            // directory; without it the job fails to start.
+            let mut logs = SetupPlanStep::new(
+                "ensure-log-dir",
+                format!("create private log directory {logs_dir} (0700)"),
+                Vec::new(),
+            );
+            logs.action = String::from("ensure-private-dir");
+            logs.files.push(logs_dir.clone());
+            logs.privileges.push(String::from("current user"));
+            plan.steps.push(logs);
+            plan.files.push(logs_dir.clone());
+            let contents = plist_xml(
+                &inputs.label,
+                &program,
+                &socket,
+                &logs_dir,
+                &inputs.backend,
+                &config,
+            );
             let mut write = SetupPlanStep::new(
                 "write-launch-agent",
                 format!(
@@ -307,6 +340,20 @@ pub fn plan_daemon_setup(inputs: &DaemonPlanInputs) -> Result<SetupPlan, StageEr
             remove_socket.action = String::from("remove-file");
             remove_socket.files.push(socket.clone());
             plan.steps.push(remove_socket);
+            // The log directory itself stays (it lives in the shared state root); the files the
+            // daemon wrote into it go with the agent.
+            for name in ["staged.out.log", "staged.err.log"] {
+                let file = format!("{logs_dir}/{name}");
+                let mut remove_log = SetupPlanStep::new(
+                    &format!("remove-{name}"),
+                    format!("remove daemon log {file} via store primitive"),
+                    Vec::new(),
+                );
+                remove_log.action = String::from("remove-file");
+                remove_log.files.push(file.clone());
+                plan.steps.push(remove_log);
+                plan.files.push(file);
+            }
             let mut verify = SetupPlanStep::new(
                 "verify-absent",
                 format!(

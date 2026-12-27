@@ -363,6 +363,7 @@ fn daemon_and_account_setup_plans_render_exact_steps_and_refuse_console() {
         socket: root.join("run/control.sock"),
         launch_agents_dir: root.join("LaunchAgents"),
         logs_dir: root.join("logs"),
+        config: root.join("stage.toml"),
         uid: 502,
         action: PlanAction::Setup,
     })
@@ -385,11 +386,35 @@ fn daemon_and_account_setup_plans_render_exact_steps_and_refuse_console() {
         socket: root.join("run/control.sock"),
         launch_agents_dir: root.join("LaunchAgents"),
         logs_dir: root.join("logs"),
+        config: root.join("stage.toml"),
         uid: 502,
         action: PlanAction::Uninstall,
     })
     .unwrap();
+    // The plist hands the daemon its config, and the log dir exists before bootstrap.
+    let write = daemon
+        .steps
+        .iter()
+        .find(|step| step.id == "write-launch-agent")
+        .unwrap();
+    let plist = write.file_contents.as_deref().unwrap();
+    assert!(plist.contains(&format!(
+        "<string>--config</string>\n    <string>{}</string>",
+        root.join("stage.toml").display()
+    )));
+    let ids: Vec<&str> = daemon.steps.iter().map(|step| step.id.as_str()).collect();
+    let position = |id: &str| ids.iter().position(|found| *found == id).unwrap();
+    assert!(position("ensure-log-dir") < position("write-launch-agent"));
+    assert!(position("ensure-log-dir") < position("bootstrap"));
+    let logs = &daemon.steps[position("ensure-log-dir")];
+    assert_eq!(logs.action, "ensure-private-dir");
+    assert_eq!(logs.files, vec![root.join("logs").display().to_string()]);
     assert_eq!(uninstall.action, "uninstall");
+    assert!(uninstall
+        .steps
+        .iter()
+        .any(|step| step.id == "remove-staged.out.log"
+            && step.files[0].ends_with("logs/staged.out.log")));
     assert!(uninstall
         .steps
         .iter()
@@ -401,6 +426,7 @@ fn daemon_and_account_setup_plans_render_exact_steps_and_refuse_console() {
         socket: root.join("run/control.sock"),
         launch_agents_dir: root.join("LaunchAgents"),
         logs_dir: root.join("logs"),
+        config: root.join("stage.toml"),
         uid: 502,
         action: PlanAction::Setup,
     })
@@ -1820,4 +1846,21 @@ fn console_identity_is_unobserved_without_exactly_one_on_console_session() {
             "{name}: {error:?}"
         );
     }
+}
+
+#[test]
+fn host_config_is_loaded_from_the_named_file() -> Result<(), Box<dyn std::error::Error>> {
+    let root = TempRoot::new("named-config");
+    let path = root.join("named.toml");
+    std::fs::write(
+        &path,
+        format!(
+            "[stage]\nname = \"named\"\naccount = \"named-account\"\nuid = 777\nsecret_file = \"/srv/operator/secret\"\nshared = \"{}/Shared/named\"\nevidence = \"/srv/operator/evidence\"\n[mac]\nconsole_user = \"operator\"\n",
+            stage_core::helper::MACOS_USERS_ROOT
+        ),
+    )?;
+    let host = MacHostConfig::from_config_path(Some(&path))?;
+    assert_eq!(host.account, "named-account");
+    assert_eq!(host.uid, 777);
+    Ok(())
 }

@@ -81,7 +81,10 @@ fn fake_factory(clock: Arc<dyn Clock>) -> Result<PlatformFactory, StageError> {
     }
 }
 
-fn macos_factory(clock: Arc<dyn Clock>) -> Result<PlatformFactory, StageError> {
+fn macos_factory(
+    clock: Arc<dyn Clock>,
+    config: Option<&std::path::Path>,
+) -> Result<PlatformFactory, StageError> {
     if !cfg!(target_os = "macos") {
         return Err(startup_error(
             ErrorCode::CapabilityModeUnavailable,
@@ -89,7 +92,9 @@ fn macos_factory(clock: Arc<dyn Clock>) -> Result<PlatformFactory, StageError> {
         ));
     }
     let roots = EngineRoots::from_env();
-    let platform = Arc::new(stage_macos::MacPlatform::from_env(roots, clock)?);
+    let platform = Arc::new(stage_macos::MacPlatform::from_config_path(
+        config, roots, clock,
+    )?);
     Ok(Arc::new(move |mode| {
         if mode != ModeId::Twin {
             return Err(startup_error(
@@ -139,7 +144,7 @@ fn run(cli: Cli) -> Result<(), StageError> {
     let backend = cli.backend.as_deref().unwrap_or("");
     let factory = match backend {
         "fake" => fake_factory(clock.clone())?,
-        "macos" => macos_factory(clock.clone())?,
+        "macos" => macos_factory(clock.clone(), cli.config.as_deref())?,
         "" => {
             return Err(startup_error(
                 ErrorCode::CapabilityModeUnavailable,

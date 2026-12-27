@@ -263,6 +263,18 @@ fn run_daemon_step(
                 "sha256": stage_core::evidence_v2::sha256_hex(contents.as_bytes()),
             }))
         }
+        "ensure-private-dir" => {
+            for file in &step.files {
+                stage_platform::store::ensure_private_dir(&PathBuf::from(file))?;
+            }
+            Ok(json!({
+                "id": step.id,
+                "action": "ensure-private-dir",
+                "ok": true,
+                "verified": true,
+                "dirs": step.files,
+            }))
+        }
         "remove-file" => {
             let mut removed = Vec::new();
             for file in &step.files {
@@ -718,6 +730,24 @@ fn run_setup_action(cli: &Cli, action: &SetupCmd) -> std::result::Result<Value, 
                 logs_dir: stage_engine::roots::EngineRoots::from_env()
                     .state_root
                     .join("logs"),
+                config: {
+                    let path = cli
+                        .config
+                        .clone()
+                        .unwrap_or_else(stage_platform::config::default_path);
+                    if path.is_absolute() {
+                        path
+                    } else {
+                        std::env::current_dir()
+                            .map_err(|error| {
+                                setup_error(
+                                    ErrorCode::HostIoError,
+                                    format!("resolve current directory for --config: {error}"),
+                                )
+                            })?
+                            .join(path)
+                    }
+                },
                 uid: stage_platform::unix::current_uid()?,
                 action: if *uninstall {
                     stage_macos::plan::PlanAction::Uninstall
