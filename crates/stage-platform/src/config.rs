@@ -69,14 +69,27 @@ pub fn socket_path(cfg: &Config) -> PathBuf {
 /// configured secret file that exists but cannot be read is an error, never a silently
 /// weaker redactor.
 pub fn redactor_for_config(cfg: &Config) -> std::result::Result<Redactor, StageError> {
-    let homes = vec![
-        format!("/Users/{}", cfg.mac.console_user),
-        format!("/Users/{}", cfg.stage.account),
-        cfg.stage.shared.clone(),
-        cfg.stage.evidence.clone(),
-        cfg.stage.secret_file.clone(),
-    ];
-    let users = vec![cfg.mac.console_user.clone(), cfg.stage.account.clone()];
+    let mut homes = Vec::new();
+    let mut users = Vec::new();
+    if !cfg.mac.console_user.trim().is_empty() {
+        homes.push(format!(
+            "{}/{}",
+            stage_core::helper::MACOS_USERS_ROOT,
+            cfg.mac.console_user
+        ));
+        users.push(cfg.mac.console_user.clone());
+    }
+    if !cfg.stage.account.trim().is_empty() {
+        homes.push(format!(
+            "{}/{}",
+            stage_core::helper::MACOS_USERS_ROOT,
+            cfg.stage.account
+        ));
+        users.push(cfg.stage.account.clone());
+    }
+    homes.push(cfg.stage.shared.clone());
+    homes.push(cfg.stage.evidence.clone());
+    homes.push(cfg.stage.secret_file.clone());
     let mut secrets = Vec::new();
     let secret_path = expand(&cfg.stage.secret_file);
     match std::fs::read_to_string(&secret_path) {

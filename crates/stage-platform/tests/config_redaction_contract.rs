@@ -277,3 +277,26 @@ fn local_topology_with_no_hostnames_scrubs_nothing_extra() -> Result<(), Box<dyn
     assert!(!scrubbed.contains("lab-host"), "{scrubbed}");
     Ok(())
 }
+
+#[test]
+fn empty_console_user_and_stage_account_do_not_break_generic_home_redaction(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let root = TempRoot(
+        std::env::temp_dir().join(format!("stage-config-empty-users-{}", std::process::id())),
+    );
+    fs::create_dir_all(&root.0)?;
+    let mut cfg = plain_config(
+        root.0.join("absent-secret").display().to_string(),
+        root.0.join("evidence").display().to_string(),
+    );
+    cfg.mac = stage_core::config::Mac::default();
+    cfg.stage.account = String::new();
+    let sample = format!(
+        "{}/alice/docs by alice",
+        stage_core::helper::MACOS_USERS_ROOT
+    );
+    let scrubbed = redactor_for_config(&cfg)?.scrub_str(&sample);
+    assert_eq!(scrubbed, "<HOME>/docs by <USER>");
+    assert!(!scrubbed.contains("alice"), "{scrubbed}");
+    Ok(())
+}
